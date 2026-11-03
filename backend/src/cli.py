@@ -17,6 +17,7 @@ import getpass
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 from sqlmodel import Session, col, select
 
@@ -27,6 +28,7 @@ from src.core.problem import Problem
 from src.modules.auth import passwords, service, tokens
 from src.modules.auth.entity import AccountRow
 from src.modules.company import service as company_service
+from src.platform import audit
 from src.platform.context import WorkspaceRow
 from src.platform.instance import check_instance
 
@@ -82,9 +84,26 @@ def create_company(
     tax_id: str,
     industry: str = "retail",
 ) -> None:
-    """以老闆身分建立公司（自架版已有公司時 409 single_company）。呼叫端負責提交。"""
-    company_service.create_company(
-        db, settings, account.id, tax_id=tax_id, name=name, industry=industry, now=clock.utcnow()
+    """以老闆身分建立公司（自架版已有公司時 409 single_company）。呼叫端負責提交。
+
+    與網頁建立公司相同，在同一個交易寫入稽核紀錄（沒有 IP 與 User-Agent）。"""
+    now = clock.utcnow()
+    company = company_service.create_company(
+        db, settings, account.id, tax_id=tax_id, name=name, industry=industry, now=now
+    )
+    fields = {
+        "company_name": company.company_name,
+        "tax_id": company.tax_id,
+        "industry": company.industry,
+    }
+    audit.record(
+        SimpleNamespace(db=db, now=now),
+        "company.create",
+        "company",
+        str(company.id),
+        audit.diff({}, fields, frozenset()),
+        company_id=company.id,
+        account_id=account.id,
     )
 
 
@@ -146,8 +165,19 @@ def _invite_link(args: argparse.Namespace, settings: Settings) -> None:
         ).first()
         if company is None:
             raise CliError("company_missing", "尚未建立公司，請先執行 create-owner")
-        _row, token = company_service.issue_invitation(
-            db, company, email=email, key=key, roles=roles, invited_by=None, now=clock.utcnow()
+        now = clock.utcnow()
+        row, token = company_service.issue_invitation(
+            db, company, email=email, key=key, roles=roles, invited_by=None, now=now
+        )
+        # 命令列沒有操作的帳號；受邀人的 email 是個資，只記已變更
+        audit.record(
+            SimpleNamespace(db=db, now=now),
+            "company.invite",
+            "invitation",
+            str(row.id),
+            audit.diff({}, {"email": email, "roles": roles}, frozenset({"email"})),
+            company_id=company.id,
+            account_id=None,
         )
         db.commit()
     _print_link(settings, "invite", token, "邀請連結（7 天內有效，只能使用一次）：")

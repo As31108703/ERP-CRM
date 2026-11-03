@@ -40,7 +40,7 @@ from src.modules.company.entity import (
     MembershipRow,
 )
 from src.modules.guide.entity import GUIDED, GuideStateRow
-from src.platform import permissions
+from src.platform import audit, permissions
 from src.platform.context import CommandContext, WorkspaceRow
 
 NAME_MAX = 100
@@ -250,6 +250,19 @@ def create(ctx: auth_service.AuthContext, body: dict[str, Any]) -> dict[str, Any
         now=ctx.now,
     )
     csrf = _set_active_company(ctx.db, session, company.id)
+    fields = {
+        "company_name": company.company_name,
+        "tax_id": company.tax_id,
+        "industry": company.industry,
+    }
+    audit.record(
+        ctx,
+        "company.create",
+        "company",
+        str(company.id),
+        audit.diff({}, fields, frozenset()),
+        company_id=company.id,
+    )
     return {"company": company_out(company), "roles": [permissions.OWNER], "csrf": csrf}
 
 
@@ -268,6 +281,7 @@ def switch(ctx: auth_service.AuthContext, body: dict[str, Any]) -> dict[str, Any
         ctx.db, account.id, company_id, deployment=ctx.settings.app.deployment
     )
     csrf = _set_active_company(ctx.db, session, company_id)
+    audit.record(ctx, "company.switch", "company", str(company_id), None, company_id=company_id)
     return {"active_company_id": str(company_id), "csrf": csrf, "roles": sorted(roles)}
 
 
@@ -292,6 +306,7 @@ def update_company(ctx: CommandContext, body: dict[str, Any]) -> str:
         # 只改產業標示；啟用的模組不變
         company.industry = get_template(body["industry"], production=True).id
     ctx.db.add(company)
+    # 名稱與產業的差異由稽核紀錄的通用方式推得（見 entity 的登記）
     return str(company.id)
 
 
@@ -384,6 +399,7 @@ def revoke_invitation(ctx: CommandContext, body: dict[str, Any], invitation_id: 
         raise Problem(404, "invitation_missing", "找不到這份邀請")
     row.revoked_at = ctx.now
     ctx.db.add(row)
+    audit.note(ctx, target_kind="invitation", target_id=str(row.id), changes=None)
     return str(row.id)
 
 
@@ -450,6 +466,12 @@ def update_member(ctx: CommandContext, body: dict[str, Any], account_id: str) ->
     if permissions.OWNER in current and permissions.OWNER not in roles:
         _ensure_other_owner(ctx.db, company.id)
     _replace_roles(ctx.db, company.id, target, roles)
+    audit.note(
+        ctx,
+        target_kind="member",
+        target_id=str(target),
+        changes=audit.diff({"roles": current}, {"roles": roles}, frozenset()),
+    )
     return str(target)
 
 
@@ -468,6 +490,12 @@ def remove_member(ctx: CommandContext, body: dict[str, Any], account_id: str) ->
     membership.status = REMOVED
     membership.removed_at = ctx.now
     ctx.db.add(membership)
+    audit.note(
+        ctx,
+        target_kind="member",
+        target_id=str(target),
+        changes={"status": {"from": ACTIVE, "to": REMOVED}},
+    )
     return str(target)
 
 
@@ -560,7 +588,17 @@ def invite(ctx: CommandContext, body: dict[str, Any]) -> str:
     # 同一個 email 每小時的寄信上限與驗證信共用；超過時不寄，回應不變
     if throttle.allow_mail(ctx.db, key, ctx.now):
         ctx.mails.append((email, *_invite_mail(ctx.settings, company, token)))
+    # 受邀人的 email 是個資，只記已變更；權杖不寫入
+    audit.note(
+        ctx,
+        target_kind="invitation",
+        target_id=str(row.id),
+        changes=audit.diff({}, {"email": email, "roles": roles}, _INVITE_PERSONAL),
+    )
     return str(row.id)
+
+
+_INVITE_PERSONAL = frozenset({"email"})
 
 
 def _token_invalid() -> Problem:
@@ -626,14 +664,17 @@ def _join(
     invitation: InvitationRow,
     account_id: uuid.UUID,
     now: datetime,
-) -> list[str]:
-    """依邀請加入公司（公司列與邀請已由 `_lock_invitation` 鎖住），回傳加入後的角色。
+) -> tuple[list[str] | None, list[str]]:
+    """依邀請加入公司（公司列與邀請已由 `_lock_invitation` 鎖住），回傳
+    (加入前的角色（原本不是有效成員時為 None）, 加入後的角色)。
 
     已是有效成員時角色取聯集，不會因此移除任何角色（最後一位 owner 的規則不受影響）；
     先前被移除的成員恢復為 active。"""
     membership = db.get(MembershipRow, (company.id, account_id))
+    prior: list[str] | None = None
     if membership is not None and membership.status == ACTIVE:
-        roles = sorted(set(_member_roles(db, company.id, account_id)) | set(invitation.roles))
+        prior = _member_roles(db, company.id, account_id)
+        roles = sorted(set(prior) | set(invitation.roles))
     else:
         roles = sorted(set(invitation.roles))
         if membership is None:
@@ -651,7 +692,31 @@ def _join(
     invitation.accepted_by = account_id
     db.add(invitation)
     db.flush()
-    return roles
+    return prior, roles
+
+
+def _record_join(
+    ctx: auth_service.AuthContext,
+    event: str,
+    company: WorkspaceRow,
+    invitation: InvitationRow,
+    account_id: uuid.UUID,
+    prior: list[str] | None,
+    roles: list[str],
+) -> None:
+    """接受邀請不經過命令管線，在同一個交易另外寫入稽核紀錄（目標是加入的成員）。"""
+    audit.record(
+        ctx,
+        event,
+        "member",
+        str(account_id),
+        {
+            "roles": {"from": prior, "to": roles},
+            "invitation_id": {"from": None, "to": str(invitation.id)},
+        },
+        company_id=company.id,
+        account_id=account_id,
+    )
 
 
 def accept(ctx: auth_service.AuthContext, body: dict[str, Any]) -> dict[str, Any]:
@@ -664,7 +729,8 @@ def accept(ctx: auth_service.AuthContext, body: dict[str, Any]) -> dict[str, Any
         raise Problem(
             403, "invitation_email_mismatch", "這份邀請寄給另一個 email，請以受邀的 email 登入"
         )
-    roles = _join(ctx.db, company, invitation, account.id, ctx.now)
+    prior, roles = _join(ctx.db, company, invitation, account.id, ctx.now)
+    _record_join(ctx, "company.accept", company, invitation, account.id, prior, roles)
     # 接受邀請的權杖證明擁有信箱（鎖的順序：公司列 → 邀請 → 帳號）
     if account.email_verified_at is None:
         account.email_verified_at = ctx.now
@@ -710,7 +776,8 @@ def signup(ctx: auth_service.AuthContext, body: dict[str, Any]) -> dict[str, Any
         tokens.revoke(ctx.db, "verify_email", account.id, ctx.now)
         ctx.db.add(account)
         ctx.db.flush()
-    _join(ctx.db, company, invitation, account.id, ctx.now)
+    prior, roles = _join(ctx.db, company, invitation, account.id, ctx.now)
+    _record_join(ctx, "company.signup", company, invitation, account.id, prior, roles)
     session = auth_service.start_session(ctx, account)
     _set_active_company(ctx.db, session, company.id)
     return auth_service.session_payload(ctx.db, account, session, ctx.settings)

@@ -39,6 +39,7 @@ from src.middleware.session import (
 )
 from src.modules.auth import mailer, passwords, throttle, tokens, totp
 from src.modules.auth.entity import AccountRow, AuthSessionRow, AuthTokenRow, KnownDeviceRow
+from src.platform import audit
 
 IDLE_TIMEOUT = timedelta(hours=12)
 ABSOLUTE_TIMEOUT = timedelta(days=7)
@@ -562,12 +563,21 @@ def _reauth(ctx: AuthContext, body: dict[str, Any], field_name: str = "password"
 
 
 def _fail(
-    ctx: AuthContext, code: str = "login_failed", message: str = LOGIN_FAILED_MESSAGE
+    ctx: AuthContext,
+    code: str = "login_failed",
+    message: str = LOGIN_FAILED_MESSAGE,
+    *,
+    audit_account: AccountRow | None = None,
 ) -> NoReturn:
+    """記一次失敗並 401。`audit_account` 是登入失敗的帳號（存在時才寫稽核紀錄），
+    稽核紀錄排在節流計數之後寫入。"""
     keys, now, db = ctx.throttle_keys, ctx.now, ctx.db
     if keys is None:
         raise RuntimeError("需要先以 lock_login 或 lock_reauth 鎖住節流列")
     ctx.after_failure.append(lambda: throttle.record_failure(db, keys, now))
+    if audit_account is not None:
+        account_id = audit_account.id
+        ctx.after_failure.append(lambda: _audit_login_failed(ctx, account_id))
     raise Problem(401, code, message)
 
 
@@ -592,13 +602,28 @@ def _second_factor(ctx: AuthContext, account: AccountRow, code: object) -> bool:
     return True
 
 
+def _audit_login_failed(ctx: AuthContext, account_id: uuid.UUID) -> None:
+    """登入失敗的稽核紀錄：在 handler 的 SAVEPOINT 回滾之後執行並提交，才不會隨失敗一起消失。
+
+    排在節流的失敗計數之後，並包在自己的 SAVEPOINT 裡：寫入出錯時只記一筆不含任何資料的
+    警告，節流計數照常提交。只記帳號 id，不記輸入的 email、密碼或驗證碼。"""
+    try:
+        with ctx.db.begin_nested():
+            audit.record(
+                ctx, "auth.login_failed", None, None, None, account_id=account_id, company_id=None
+            )
+    except Exception as exc:
+        logger.warning("登入失敗的稽核紀錄寫入失敗（{}）", type(exc).__name__)
+
+
 def login(ctx: AuthContext, body: dict[str, Any]) -> dict[str, Any]:
     key = _login_key(body)
     password = body.get("password")
     account = account_by_key(ctx.db, key, lock=True)
     ok = passwords.verify(account.password_hash if account is not None else None, password)
     if not ok or account is None or account.disabled_at is not None:
-        _fail(ctx)
+        # 帳號不存在時不記稽核紀錄：沒有任何公司讀得到，只會讓人灌爆只能新增的資料表
+        _fail(ctx, audit_account=account)
     if account.email_verified_at is None:
         raise Problem(403, "email_unverified", "請先完成 email 驗證")
     if account.totp_enabled:
@@ -606,7 +631,7 @@ def login(ctx: AuthContext, body: dict[str, Any]) -> dict[str, Any]:
         if code is None or code == "":
             raise Problem(401, "totp_required", "請輸入兩步驟驗證碼")
         if not _second_factor(ctx, account, code):
-            _fail(ctx, "totp_invalid", "驗證碼不正確")
+            _fail(ctx, "totp_invalid", "驗證碼不正確", audit_account=account)
     if passwords.needs_rehash(account.password_hash):
         account.password_hash = passwords.hash_password(password)  # type: ignore[arg-type]
     ctx.db.add(account)
@@ -614,8 +639,15 @@ def login(ctx: AuthContext, body: dict[str, Any]) -> dict[str, Any]:
     throttle.clear(ctx.db, ctx.throttle_keys)
     session = _create_session(ctx, account)
     _remember_device(ctx, account)
+    _audit(ctx, "auth.login", account)
     logger.info("帳號登入成功")
     return session_payload(ctx.db, account, session, ctx.settings)
+
+
+def _audit(ctx: AuthContext, event: str, account: AccountRow) -> None:
+    """驗證事件的稽核紀錄（屬於帳號，不屬於任何公司），在 handler 的交易內寫入：
+    操作失敗時隨 SAVEPOINT 一起回滾。不記任何密碼、權杖、金鑰、備用碼或 csrf。"""
+    audit.record(ctx, event, None, None, None, account_id=account.id, company_id=None)
 
 
 def _clear_cookie(ctx: AuthContext) -> None:
@@ -623,9 +655,10 @@ def _clear_cookie(ctx: AuthContext) -> None:
 
 
 def logout(ctx: AuthContext, _body: dict[str, Any]) -> dict[str, str]:
-    _, session = ctx.require()
+    account, session = ctx.require()
     ctx.db.execute(delete(AuthSessionRow).where(AuthSessionRow.id == session.id))
     _clear_cookie(ctx)
+    _audit(ctx, "auth.logout", account)
     return {"status": "logged_out"}
 
 
@@ -671,6 +704,7 @@ def reset_password(ctx: AuthContext, body: dict[str, Any]) -> dict[str, str]:
     # 帳號可能已被別人登入過：已知裝置一併作廢；重設權杖證明擁有信箱，這個瀏覽器成為已知裝置
     ctx.db.execute(delete(KnownDeviceRow).where(KnownDeviceRow.account_id == account.id))
     _remember_device(ctx, account)
+    _audit(ctx, "auth.password_reset", account)
     logger.info("帳號已重設密碼")
     return {"status": "reset"}
 
@@ -685,6 +719,7 @@ def change_password(ctx: AuthContext, body: dict[str, Any]) -> dict[str, str]:
     assert ctx.throttle_keys is not None
     throttle.clear(ctx.db, ctx.throttle_keys)
     session = _create_session(ctx, account)
+    _audit(ctx, "auth.password_changed", account)
     logger.info("帳號已修改密碼")
     return {"status": "changed", "csrf": session.csrf}
 
@@ -726,6 +761,7 @@ def totp_enable(ctx: AuthContext, body: dict[str, Any]) -> dict[str, list[str]]:
     account.backup_code_hashes = [totp.hash_backup_code(ctx.settings, c) for c in codes]
     ctx.db.add(account)
     _drop_sessions(ctx.db, account.id, keep=session.id)
+    _audit(ctx, "auth.totp_enabled", account)
     logger.info("帳號已啟用兩步驟驗證")
     return {"backup_codes": codes}
 
@@ -740,6 +776,7 @@ def totp_disable(ctx: AuthContext, body: dict[str, Any]) -> dict[str, str]:
     ctx.db.add(account)
     assert ctx.throttle_keys is not None
     throttle.clear(ctx.db, ctx.throttle_keys)
+    _audit(ctx, "auth.totp_disabled", account)
     logger.info("帳號已關閉兩步驟驗證")
     return {"status": "disabled"}
 
