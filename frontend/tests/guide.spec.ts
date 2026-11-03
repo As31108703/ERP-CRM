@@ -3,7 +3,7 @@ import { createPinia, setActivePinia } from "pinia";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMemoryHistory, createRouter } from "vue-router";
 import App from "../src/App.vue";
-import { setSession } from "../src/api/client";
+import { getSession, setSession } from "../src/api/client";
 import type { Guide, GuideStepView } from "../src/api/types";
 import { useGuideStore } from "../src/stores/guide";
 import { useUiStore } from "../src/stores/ui";
@@ -252,6 +252,78 @@ describe("guide", () => {
     });
     await flush();
     expect(wrapper.get("[data-testid=guide-bar]").text()).toContain("你完成了一筆完整交易");
+  });
+
+  it("reaching done on a module page unlocks once and the bar points to the overview", async () => {
+    const setupDone = setupGuide().steps.map((s) => ({ ...s, done: true }));
+    const flowSteps = (shipped: boolean) => [
+      ...setupDone,
+      step("order", "flow", "sales", "order", true),
+      step("pay", "flow", "sales", "order", true),
+      step("ship", "flow", "sales", "order", shipped),
+    ];
+    const shipping = setupGuide({ stage: "flow", flow: "sales", steps: flowSteps(false), current: "ship", flow_total: 3, flow_done: 2 });
+    const { wrapper, g } = await mountApp("/m/sales", shipping);
+    const posts: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (init?.method === "POST") {
+          posts.push(url);
+          return json(200, FULL_GUIDE);
+        }
+        return json(404, { error: { code: "not_found", message: "找不到資源" } });
+      }),
+    );
+    expect(wrapper.get("[data-testid=guide-bar]").text()).toContain("第 3 步／共 3 步：步驟標題-ship");
+
+    // 出貨後重新判定為 done：不必按按鈕，自動解鎖一次。
+    g.guide = setupGuide({ stage: "done", flow: "sales", steps: flowSteps(true), current: null, flow_total: 3, flow_done: 3 });
+    await flush();
+    await flush();
+    expect(posts).toEqual(["/api/v1/guide/finish"]);
+    expect(g.active).toBe(false);
+    expect(wrapper.find("[data-testid=guide-steps]").exists()).toBe(false);
+
+    // 留在銷售頁：提示列改為完成訊息，連到工作總覽的完成卡片。
+    const bar = wrapper.get("[data-testid=guide-bar]");
+    expect(bar.text()).toContain("你完成了一筆完整交易");
+    const home = bar.get("[data-testid=guide-bar-home]");
+    expect(home.attributes("href")).toBe("/overview");
+    expect(wrapper.find("[data-testid=guide-home]").exists()).toBe(false);
+
+    // 關閉完成卡片後提示列也消失；同一個狀態不會再送 finish。
+    g.dismissCompletion();
+    await flush();
+    expect(wrapper.find("[data-testid=guide-bar]").exists()).toBe(false);
+    expect(posts).toHaveLength(1);
+  });
+
+  it("guide write 403 refreshes the workspace like a stale tab", async () => {
+    const seen: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        seen.push(`${init?.method ?? "GET"} ${url}`);
+        if (init?.method === "POST") return json(403, { error: { code: "csrf_invalid", message: "CSRF 驗證失敗" } });
+        if (url === "/api/v1/workspace/view") return json(200, { workspace: null, csrf: "fresh", version: 0 });
+        return json(404, { error: { code: "not_found", message: "找不到資源" } });
+      }),
+    );
+    setActivePinia(createPinia());
+    setSession({ csrf: "stale", version: 4 });
+    const store = useWorkspaceStore();
+    store.view = { workspace: workspace(), csrf: "stale", version: 4 };
+    const g = useGuideStore();
+    g.guide = setupGuide();
+    expect(await g.skip()).toBeNull();
+    // 另一個分頁已清除工作區：重新讀取後取得新的 CSRF，引導回到沒有工作區的狀態。
+    expect(seen).toContain("GET /api/v1/workspace/view");
+    expect(getSession().csrf).toBe("fresh");
+    expect(store.hasWorkspace).toBe(false);
+    expect(g.guide).toBeNull();
+    expect(g.error).toBe("CSRF 驗證失敗");
+    expect(g.busy).toBe(false);
   });
 
   it("step without a module goes to the guide home", () => {

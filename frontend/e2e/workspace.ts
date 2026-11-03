@@ -18,13 +18,13 @@ export async function buildWorkspace(page: Page, company: string, industry = "ge
   await expect(page.getByTestId("build-summary")).toContainText(company);
   await page.getByTestId("build-create").click();
   await expect(page).toHaveURL(/#\/overview$/);
-  await expect(page.locator("div[data-testid=guide-home]")).toBeVisible();
+  await expect(page.getByTestId("guide-home")).toBeVisible();
 }
 
 /** 在引導首頁按「跳過引導」，回到完整的工作總覽。 */
 export async function skipGuide(page: Page): Promise<void> {
   await page.goto("/#/overview");
-  await page.locator("div[data-testid=guide-home]").getByTestId("guide-skip").click();
+  await page.getByTestId("guide-home").getByTestId("guide-skip").click();
   await expect(page.getByTestId("page-overview")).toBeVisible();
   await expect(page.getByTestId("guide-steps")).toHaveCount(0);
 }

@@ -12,7 +12,8 @@ import FlowPicker from "./FlowPicker.vue";
 
 /**
  * 引導首頁（引導模式下取代工作總覽）：只放一條段落進度，加上眼前這一件事——
- * 目前步驟卡片、選流程，或結束卡片。其他首頁區塊解鎖後才出現（設計 §6）。
+ * 目前步驟卡片、選流程，或結束卡片。兩段都走完後自動解鎖（設計 §5.4），
+ * 其他首頁區塊解鎖後才出現（設計 §6）；完成卡片改由完整首頁顯示一次。
  */
 const store = useWorkspaceStore();
 const guide = useGuideStore();
@@ -28,7 +29,9 @@ const progress = computed(() => {
   const stage = inFlow ? "flow" : "setup";
   const steps = v.steps.filter((s) => s.stage === stage);
   if (!steps.length) return null;
-  const label = inFlow ? (v.available_flows.find((f) => f.id === v.flow)?.title ?? "業務流程") : "開店設定";
+  const stageName = inFlow ? (v.available_flows.find((f) => f.id === v.flow)?.title ?? "業務流程") : "開店設定";
+  // StepProgress 在標籤後顯示「已完成數／總數」；標明是已完成，避免與步驟卡片的「第 n 步」混淆。
+  const label = `${stageName}・已完成`;
   const at = steps.findIndex((s) => s.id === v.current);
   return { label, titles: steps.map((s) => s.title), current: at >= 0 ? at : steps.length };
 });
@@ -51,7 +54,8 @@ async function focusHeading(): Promise<void> {
   document.getElementById("workspace-overview-heading")?.focus();
 }
 
-async function finish(): Promise<void> {
+/** 自動解鎖失敗時（例如網路中斷）才出現的重試；成功後整頁換成完整首頁與完成卡片。 */
+async function retryFinish(): Promise<void> {
   if (await guide.finish()) await focusHeading();
 }
 
@@ -73,7 +77,7 @@ async function skip(): Promise<void> {
     <header class="gh__head">
       <p class="gh__code num" aria-hidden="true">BRIDGE · GUIDE · {{ g.stage.toUpperCase() }}</p>
       <h1 id="workspace-overview-heading" class="gh__title" tabindex="-1">{{ ws.company_name }}</h1>
-      <p class="gh__sub">新手引導：一次只做一件事，照順序完成後就會開啟完整功能。</p>
+      <p class="gh__sub">新手引導：一次只做一件事，照順序完成全部步驟後會自動開啟完整功能。</p>
     </header>
 
     <!-- 段落狀態：選流程、完成步驟後的變化以 polite 宣告 -->
@@ -114,14 +118,24 @@ async function skip(): Promise<void> {
       <p class="gh__body">
         {{
           setupOnly(g)
-            ? "這個工作區沒有可練習的業務流程，開店設定完成後就可以開啟完整功能。"
+            ? "這個工作區沒有可練習的業務流程，開店設定完成後就會開啟完整功能。"
             : "剛才的每一步都是在真正的操作頁面完成的，結果已經反映在模擬報表上。"
         }}
       </p>
+      <p class="gh__hint" data-testid="guide-finish-status">
+        {{ guide.error ? "完整功能尚未開啟，可以重試。" : "正在開啟完整功能…" }}
+      </p>
       <div class="gh__actions">
         <RouterLink :to="reportsPath" class="btn" data-testid="guide-reports">查看模擬報表</RouterLink>
-        <button type="button" class="btn btn--primary" data-testid="guide-finish-unlock" :disabled="guide.busy" @click="finish">
-          {{ guide.busy ? "處理中…" : "進入完整模式" }}
+        <button
+          v-if="guide.error"
+          type="button"
+          class="btn btn--primary"
+          data-testid="guide-finish-retry"
+          :disabled="guide.busy"
+          @click="retryFinish"
+        >
+          {{ guide.busy ? "處理中…" : "重試開啟完整功能" }}
         </button>
       </div>
     </HudPanel>

@@ -1,7 +1,8 @@
 import { defineStore } from "pinia";
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { ApiError, get, preference } from "../api/client";
 import type { Guide, GuideStepView } from "../api/types";
+import { completionHeading, setupOnly } from "../lib/guide";
 import { moduleOfKind, modulePath } from "../lib/records";
 import { useWorkspaceStore } from "./workspace";
 
@@ -28,15 +29,28 @@ function messageOf(err: unknown): string {
   return "發生未預期的錯誤，請重新讀取。";
 }
 
+/** 引導結束後在完整首頁顯示一次的完成卡片內容；只存在記憶體，重新整理後不再出現。 */
+export interface GuideCompletion {
+  heading: string;
+  setupOnly: boolean;
+}
+
+/** 讀到的引導已全部完成、但仍在引導模式：此時自動結束引導。 */
+function readyToFinish(g: Guide | null): boolean {
+  return g?.mode === "guided" && g.stage === "done";
+}
+
 /**
  * 新手引導狀態。`load()` 在每次工作區 view 重新讀取後執行（由 workspace store 呼叫）；
  * 讀取失敗時 guide 為 null，畫面回到完整選單，不擋住任何操作。
  * 寫入走偏好端點（只帶 CSRF），不改變工作區版本。
+ * 兩段都走完（stage 為 done）時自動呼叫 finish 解鎖（設計 §5.4），不需要使用者再按按鈕。
  */
 export const useGuideStore = defineStore("guide", () => {
   const guide = ref<Guide | null>(null);
   const busy = ref(false);
   const error = ref("");
+  const completion = ref<GuideCompletion | null>(null);
 
   const active = computed(() => guide.value?.mode === "guided");
   const currentStep = computed<GuideStepView | null>(() => {
@@ -62,6 +76,7 @@ export const useGuideStore = defineStore("guide", () => {
     const ticket = ++seq;
     if (!useWorkspaceStore().view?.workspace) {
       guide.value = null;
+      completion.value = null;
       return;
     }
     let next: Guide | null = null;
@@ -85,10 +100,15 @@ export const useGuideStore = defineStore("guide", () => {
       return guide.value;
     } catch (err) {
       error.value = messageOf(err);
+      const message = error.value;
       // 409（例如流程不在可選清單、尚未完成）代表畫面上的狀態已過期，重新讀取。
       if (err instanceof ApiError && err.status === 409) {
-        const message = error.value;
         await load();
+        error.value = message;
+      }
+      // 403（例如另一個分頁清除了工作區，CSRF 已失效）：重新讀取整個工作區，取得新的 CSRF 與狀態。
+      if (err instanceof ApiError && err.status === 403) {
+        await useWorkspaceStore().refresh();
         error.value = message;
       }
       return null;
@@ -98,9 +118,55 @@ export const useGuideStore = defineStore("guide", () => {
   }
 
   const skip = () => write(GUIDE_API.skip);
-  const restart = () => write(GUIDE_API.restart);
   const chooseFlow = (id: string) => write(GUIDE_API.flow, { flow: id });
-  const finish = () => write(GUIDE_API.finish);
 
-  return { guide, busy, error, active, currentStep, stepPath, load, skip, restart, chooseFlow, finish };
+  async function restart(): Promise<Guide | null> {
+    completion.value = null;
+    return write(GUIDE_API.restart);
+  }
+
+  /** 結束引導；成功進入完整模式時記下完成卡片（依結束前的引導判斷文案）。 */
+  async function finish(): Promise<Guide | null> {
+    const before = guide.value;
+    const result = await write(GUIDE_API.finish);
+    if (result?.mode === "full" && before && readyToFinish(before)) {
+      completion.value = { heading: completionHeading(before), setupOnly: setupOnly(before) };
+    }
+    return result;
+  }
+
+  function dismissCompletion(): void {
+    completion.value = null;
+  }
+
+  /**
+   * 自動解鎖：每進入一次「引導中且已完成」只送一次 finish。失敗（例如 409）時維持目前狀態，
+   * 重新讀取後仍是 done 也不再重送；離開這個狀態（解鎖、重新開啟引導）後才重新計算。
+   */
+  let autoFinishing = false;
+  watch(guide, (g) => {
+    if (!readyToFinish(g)) {
+      autoFinishing = false;
+      return;
+    }
+    if (autoFinishing) return;
+    autoFinishing = true;
+    void finish();
+  });
+
+  return {
+    guide,
+    busy,
+    error,
+    completion,
+    active,
+    currentStep,
+    stepPath,
+    load,
+    skip,
+    restart,
+    chooseFlow,
+    finish,
+    dismissCompletion,
+  };
 });

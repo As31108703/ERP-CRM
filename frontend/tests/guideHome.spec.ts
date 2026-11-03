@@ -169,7 +169,8 @@ describe("guide home", () => {
 
     const progress = wrapper.findAll("[data-testid=guide-progress]");
     expect(progress).toHaveLength(1);
-    expect(progress[0].text()).toContain("開店設定");
+    // 進度標明「已完成」幾步，不會與步驟卡片的「第 3 步」混淆。
+    expect(progress[0].text()).toContain("開店設定・已完成");
     expect(progress[0].text()).toContain("2／5");
     expect(progress[0].find("[aria-current=step]").text()).toContain("步驟標題-fund-business");
 
@@ -189,7 +190,7 @@ describe("guide home", () => {
     stubFetch({});
     const { wrapper } = await mountPage("/overview", flowGuide());
     const progress = wrapper.get("[data-testid=guide-progress]");
-    expect(progress.text()).toContain("完成一筆銷售");
+    expect(progress.text()).toContain("完成一筆銷售・已完成");
     expect(progress.text()).toContain("1／3");
     expect(progress.text()).not.toContain("開店設定");
     expect(wrapper.get("[data-testid=guide-step-card]").text()).toContain("第 2 步／共 3 步");
@@ -248,56 +249,79 @@ describe("guide home", () => {
     expect(h.wrapper.get("[data-testid=guide-setup-complete]").text()).toContain("開店設定完成");
   });
 
-  it("done stage shows finish card then unlocks", async () => {
+  it("done stage unlocks automatically and shows the completion card once", async () => {
     const calls = stubFetch({ "/api/v1/guide/finish": fullGuide() });
     const { wrapper, g, router } = await mountPage("/overview", doneGuide());
-    const card = wrapper.get("[data-testid=guide-finish]");
+    await flush();
+    // 不需要按任何按鈕：讀到 done 就自動送出一次 finish。
+    expect(calls.filter((c) => c === "POST /api/v1/guide/finish")).toHaveLength(1);
+    expect(g.active).toBe(false);
+    expect(wrapper.find("[data-testid=guide-home]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=guide-finish-unlock]").exists()).toBe(false);
+    expect(document.body.textContent).not.toContain("進入完整模式");
+
+    // 完整首頁：完成卡片加上原本的各區塊。
+    const card = wrapper.get("[data-testid=guide-complete]");
     expect(card.text()).toContain("你完成了一筆完整交易");
     expect(card.text()).not.toContain("開店設定完成");
     const report = card.get("[data-testid=guide-reports]");
     expect(report.text()).toContain("查看模擬報表");
     expect(report.attributes("href")).toBe("/reports");
-    expect(wrapper.find("[data-testid=guide-step-card]").exists()).toBe(false);
-    expectNoFullOverview(wrapper);
-
-    const finish = vi.spyOn(g, "finish");
-    await card.get("[data-testid=guide-finish-unlock]").trigger("click");
-    await flush();
-    expect(finish).toHaveBeenCalledTimes(1);
-    expect(calls).toContain("POST /api/v1/guide/finish");
-    // 不重新整理就回到完整首頁。
-    expect(wrapper.find("[data-testid=guide-home]").exists()).toBe(false);
     for (const id of ["role-center", "pinned-records", "work-queue"]) {
       expect(wrapper.find(`[data-testid=${id}]`).exists(), id).toBe(true);
     }
     expect(router.currentRoute.value.path).toBe("/overview");
+
+    // 關閉後不再出現，也不會再送 finish。
+    await card.get("[data-testid=guide-complete-dismiss]").trigger("click");
+    await flush();
+    expect(wrapper.find("[data-testid=guide-complete]").exists()).toBe(false);
+    expect(g.completion).toBeNull();
+    expect(calls.filter((c) => c === "POST /api/v1/guide/finish")).toHaveLength(1);
   });
 
   it("done stage without a flow only claims setup complete", async () => {
-    stubFetch({});
+    stubFetch({ "/api/v1/guide/finish": fullGuide() });
     const { wrapper } = await mountPage(
       "/overview",
       setupGuide({ stage: "done", available_flows: [], steps: SETUP_STEPS(5), current: null, setup_done: 5 }),
     );
-    const card = wrapper.get("[data-testid=guide-finish]");
+    await flush();
+    const card = wrapper.get("[data-testid=guide-complete]");
     expect(card.text()).toContain("開店設定完成");
     expect(card.text()).not.toContain("完整交易");
-    expect(card.find("[data-testid=guide-finish-unlock]").exists()).toBe(true);
+    expect(card.find("[data-testid=guide-reports]").exists()).toBe(true);
   });
 
-  it("finish failure keeps the guide and shows the error", async () => {
-    stubFetch({}, (url, init) =>
+  it("finish failure keeps the guide, does not loop, and offers a retry", async () => {
+    let finishStatus = 409;
+    const calls = stubFetch({}, (url, init) =>
       init?.method === "POST" && url === "/api/v1/guide/finish"
-        ? json(409, { error: { code: "guide_incomplete", message: "引導尚未完成" } })
+        ? finishStatus === 409
+          ? json(409, { error: { code: "guide_incomplete", message: "引導尚未完成" } })
+          : json(200, fullGuide())
         : url === "/api/v1/guide"
           ? json(200, doneGuide())
           : null,
     );
-    const { wrapper } = await mountPage("/overview", doneGuide());
-    await wrapper.get("[data-testid=guide-finish-unlock]").trigger("click");
+    const { wrapper, g } = await mountPage("/overview", doneGuide());
     await flush();
+    await flush();
+    // 409 後重新讀取仍是 done：維持目前狀態，不再自動重送。
+    expect(calls.filter((c) => c === "POST /api/v1/guide/finish")).toHaveLength(1);
+    expect(g.active).toBe(true);
+    expect(g.completion).toBeNull();
     expect(wrapper.find("[data-testid=guide-home]").exists()).toBe(true);
     expect(wrapper.get("[data-testid=guide-error]").text()).toContain("引導尚未完成");
+    const card = wrapper.get("[data-testid=guide-finish]");
+    expect(card.text()).toContain("你完成了一筆完整交易");
+    expect(card.find("[data-testid=guide-finish-unlock]").exists()).toBe(false);
+
+    finishStatus = 200;
+    await card.get("[data-testid=guide-finish-retry]").trigger("click");
+    await flush();
+    expect(calls.filter((c) => c === "POST /api/v1/guide/finish")).toHaveLength(2);
+    expect(wrapper.get("[data-testid=guide-complete]").text()).toContain("你完成了一筆完整交易");
   });
 
   it("full mode keeps the current overview unchanged", async () => {
@@ -368,7 +392,11 @@ describe("guide skip and restart", () => {
     stubFetch({});
     let h = await mountPage("/settings", setupGuide());
     expect(h.wrapper.find("[data-testid=guide-restart]").exists()).toBe(false);
-    expect(h.wrapper.get("[data-testid=guide-settings]").text()).toContain("引導進行中");
+    const note = h.wrapper.get("[data-testid=guide-settings]").text();
+    expect(note).toContain("引導進行中");
+    // 不論有沒有可練習的流程都成立的說法，不提「一筆交易」。
+    expect(note).toContain("完成引導步驟後會自動開啟完整功能");
+    expect(note).not.toContain("一筆交易");
     h.wrapper.unmount();
 
     h = await mountPage("/settings", null);

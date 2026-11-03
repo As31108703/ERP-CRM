@@ -161,7 +161,7 @@ async function confirmClear(): Promise<void> {
 
       <HudPanel v-if="guide.guide" title="新手引導" code="GUIDE-04" data-testid="guide-settings">
         <template v-if="guide.active">
-          <p class="set__note set__note--first">引導進行中，照首頁的步驟完成開店設定與一筆交易後會自動開啟完整功能。</p>
+          <p class="set__note set__note--first">引導進行中，完成引導步驟後會自動開啟完整功能。</p>
           <div class="set__actions">
             <RouterLink to="/overview" class="btn">回到引導首頁</RouterLink>
           </div>

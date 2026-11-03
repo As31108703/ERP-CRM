@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
+import { RouterLink } from "vue-router";
 import { get } from "../../api/client";
 import type { LearningListing } from "../../api/types";
 import { formatDateTime, formatSim } from "../../lib/format";
 import { MODULE_USES, moduleLabel } from "../../lib/modules";
-import { rowsOf } from "../../lib/records";
+import { modulePath, rowsOf } from "../../lib/records";
 import { useGuideStore } from "../../stores/guide";
 import { useUiStore } from "../../stores/ui";
 import { useWorkspaceStore } from "../../stores/workspace";
@@ -17,7 +18,8 @@ import WorkQueue from "./WorkQueue.vue";
 
 /**
  * 工作總覽（F§1 overview）：上手引導、日常工作台、數據、釘選、待處理工作、已啟用功能與目前範本。
- * 新手引導模式下整頁換成引導首頁（GuideHome），解鎖後才回到這裡的完整內容。
+ * 新手引導模式下整頁換成引導首頁（GuideHome），解鎖後才回到這裡的完整內容；
+ * 引導剛自動解鎖時在頁首下方顯示一次完成卡片（存在 guide store 的記憶體中，關閉或重新整理後消失）。
  */
 const store = useWorkspaceStore();
 const ui = useUiStore();
@@ -54,6 +56,8 @@ async function loadLearning(open: boolean): Promise<void> {
   }
 }
 
+const reportsPath = modulePath("reports");
+
 const retention = computed(() =>
   store.view?.expires_at
     ? `公開 SIM 試用 · 一段時間未使用會自動清除，目前期限：${formatDateTime(store.view.expires_at)}`
@@ -72,6 +76,30 @@ const retention = computed(() =>
         <span class="badge badge--accent">SIM 獨立工作區</span>
       </p>
     </header>
+
+    <HudPanel
+      v-if="guide.completion"
+      tone="accent"
+      :title="guide.completion.heading"
+      eyebrow="引導完成"
+      code="DONE"
+      role="status"
+      data-testid="guide-complete"
+    >
+      <p class="ov-tile__text ov__done-text">
+        {{
+          guide.completion.setupOnly
+            ? "開店設定都完成了，完整功能已經開啟，左側選單與首頁的所有區塊都回來了。"
+            : "剛才的每一步都是在真正的操作頁面完成的，結果已經反映在模擬報表上；完整功能也已經開啟。"
+        }}
+      </p>
+      <div class="ov-row">
+        <RouterLink :to="reportsPath" class="btn btn--primary ov__done-link" data-testid="guide-reports">查看模擬報表</RouterLink>
+        <button type="button" class="btn btn--ghost" data-testid="guide-complete-dismiss" @click="guide.dismissCompletion()">
+          知道了
+        </button>
+      </div>
+    </HudPanel>
 
     <FirstRunGuide />
     <RoleCenter />
@@ -150,6 +178,12 @@ const retention = computed(() =>
   gap: 8px;
   align-items: center;
   color: var(--ink-dim);
+}
+.ov__done-text {
+  margin: 0 0 12px;
+}
+.ov__done-link {
+  text-decoration: none;
 }
 .ov__pair {
   display: grid;

@@ -10,7 +10,7 @@ const BUYER = "引導練習買家";
 const PRODUCT = "示範陶瓷杯"; // 零售範本的種子商品
 
 function guideHome(page: Page): Locator {
-  return page.locator("div[data-testid=guide-home]");
+  return page.getByTestId("guide-home");
 }
 
 /** 送出目前對話框並等它關閉。 */
@@ -96,18 +96,24 @@ test("beginner completes retail setup and sales flow then unlocks", async ({ pag
   await submit(page, "確認付款");
   await expectCurrent(page, 3, 3, "出貨");
 
-  // 流程第 3 步：全部出貨
+  // 流程第 3 步：全部出貨。最後一步完成後不必再按按鈕，自動解鎖。
   await order.getByRole("button", { name: "分批出貨" }).click();
   await page.getByRole("dialog").getByLabel(new RegExp(PRODUCT)).fill("2");
   await submit(page, "確認出貨");
-  await goNext(page, 3, 3, "出貨");
 
-  // 結束卡片：查看報表或進入完整模式
+  // 仍在銷售頁：完整選單回來，提示列改為完成訊息並連到工作總覽
+  await expect(page).toHaveURL(/#\/m\/sales$/);
+  await expect(page.getByTestId("guide-steps")).toHaveCount(0);
+  const bar = page.getByTestId("guide-bar");
+  await expect(bar).toContainText("你完成了一筆完整交易");
+  await expect(page.getByText("進入完整模式")).toHaveCount(0);
+  await bar.getByTestId("guide-bar-home").click();
+
+  // 工作總覽顯示一次完成卡片：可以查看模擬報表或關閉
   await expect(page).toHaveURL(/#\/overview$/);
-  const finish = guideHome(page).getByTestId("guide-finish");
-  await expect(finish).toContainText("你完成了一筆完整交易");
-  await expect(finish.getByTestId("guide-reports")).toBeVisible();
-  await finish.getByTestId("guide-finish-unlock").click();
+  const done = page.getByTestId("guide-complete");
+  await expect(done).toContainText("你完成了一筆完整交易");
+  await expect(done.getByTestId("guide-reports")).toBeVisible();
 
   // 完整模式：工作總覽與完整選單回來，引導步驟清單與「其他功能」消失
   await expect(page.getByTestId("page-overview")).toBeVisible();
@@ -119,6 +125,9 @@ test("beginner completes retail setup and sales flow then unlocks", async ({ pag
     await expect(nav.getByRole("link", { name: label })).toBeVisible();
   }
   await expect(page.locator(".cbar__search")).toHaveCount(1);
+
+  await done.getByTestId("guide-complete-dismiss").click();
+  await expect(page.getByTestId("guide-complete")).toHaveCount(0);
 });
 
 test("expert skips guide", async ({ page }) => {
@@ -133,6 +142,15 @@ test("expert skips guide", async ({ page }) => {
   await page.getByTestId("guide-restart").click();
   await expect(page).toHaveURL(/#\/overview$/);
   await expect(guideHome(page).getByTestId("guide-step-card")).toContainText("第 2 步／共 5 步");
+
+  // 建置精靈頁（已有工作區）也能跳過引導
+  await page.goto("/#/build");
+  const existing = page.getByTestId("build-existing");
+  await existing.getByTestId("guide-skip").click();
+  await expect(existing.getByTestId("guide-skip")).toHaveCount(0);
+  await page.goto("/#/overview");
+  await expect(page.getByTestId("page-overview")).toBeVisible();
+  await expect(page.getByTestId("guide-steps")).toHaveCount(0);
 });
 
 test("font scale persists", async ({ page }) => {

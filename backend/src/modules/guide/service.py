@@ -10,7 +10,7 @@ from sqlmodel import Session
 
 from src.core.problem import Problem, ensure
 from src.modules.guide.entity import FULL, GUIDED, GuideStateRow, add_state
-from src.modules.guide.evaluate import evaluate
+from src.modules.guide.evaluate import evaluate, full_view
 from src.modules.workspace.service import snapshot
 from src.platform.context import CommandContext, WorkspaceRow
 
@@ -20,10 +20,16 @@ def load_state(db: Session, workspace: WorkspaceRow) -> GuideStateRow | None:
 
 
 def view(ctx: CommandContext) -> dict[str, Any]:
-    """`GET /api/v1/guide`：沒有工作區時 409 workspace_missing。"""
+    """`GET /api/v1/guide`：沒有工作區時 409 workspace_missing。
+
+    先讀引導狀態：沒有狀態或不在引導中時只依已啟用模組回傳完整模式，不建整份快照。
+    """
     workspace = ctx.require_workspace()
+    state = load_state(ctx.db, workspace)
+    if state is None or state.mode != GUIDED:
+        return full_view(workspace.modules)
     world = snapshot(ctx.db, workspace, ctx.session_row.version)
-    return evaluate(world, load_state(ctx.db, workspace))
+    return evaluate(world, state)
 
 
 def _empty_body(body: dict[str, Any]) -> None:

@@ -19,6 +19,8 @@ BACKUP_FORMAT_VERSION = 1
 INT4_MAX = 2**31 - 1
 # history.version 的上限：匯入後 session 版本會追到這個值，之後每個命令再加一，
 # 版本欄位（session、收據、history）都是 INT，必須遠低於 INT4_MAX 留出空間
+# 已知限制：從接近上限的備份匯入的工作區，之後版本一旦超過上限，匯出的備份就無法再匯入；
+# 只有刻意構造的備份會落到這裡，一般使用累積不到這個量級
 HISTORY_VERSION_MAX = 1_000_000_000
 # 以 SMALLINT 編號的巢狀陣列（訂單品項、BOM 材料、流水分錄）；實際筆數規則由 invariants 檢查
 NESTED_MAX = 1000

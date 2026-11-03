@@ -7,6 +7,8 @@ import pytest
 from sqlalchemy import Engine, text
 
 from src.core import clock
+from src.modules.guide import service as guide_service
+from src.modules.guide.evaluate import evaluate
 from src.modules.guide.flows import FLOWS, SETUP_STEPS, module_of
 from tests.helpers import ApiClient, wallet_of
 
@@ -185,6 +187,38 @@ def test_preexisting_workspace_is_full(api: ApiClient, db_engine: Engine) -> Non
     assert g["mode"] == "full"
     assert g["steps"] == []
     assert g["current"] is None
+
+
+@pytest.mark.parametrize(
+    ("industry", "modules", "no_state"),
+    [
+        ("retail", None, False),
+        ("general", None, True),
+        ("general", ["crm"], False),
+    ],
+)
+def test_full_mode_view_skips_snapshot(
+    api: ApiClient,
+    db_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    industry: str,
+    modules: list[str] | None,
+    no_state: bool,
+) -> None:
+    """完整模式（或沒有引導狀態）只看已啟用模組，不建整份快照；內容與以快照判定的結果完全相同。"""
+    api.setup(industry, modules=modules)
+    _post(api, "skip")
+    if no_state:
+        with db_engine.begin() as conn:
+            conn.execute(text("DELETE FROM guide_state"))
+    expected = evaluate(api.snapshot(), None)
+
+    def no_snapshot(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("完整模式不應建立工作區快照")
+
+    monkeypatch.setattr(guide_service, "snapshot", no_snapshot)
+    assert _guide(api) == expected
+    assert expected["mode"] == "full"
 
 
 def test_guide_requires_workspace(api: ApiClient) -> None:
@@ -491,6 +525,15 @@ def test_guide_preference_csrf(api: ApiClient) -> None:
     version = _version(api)
     r = api.mutate("POST", f"{GUIDE}/skip", csrf="wrong-token")
     assert _error(r) == (403, "csrf_invalid")
+    assert _version(api) == version
+    assert _guide(api)["mode"] == "guided"
+
+
+def test_guide_preference_origin(api: ApiClient) -> None:
+    api.setup("retail")
+    version = _version(api)
+    r = api.mutate("POST", f"{GUIDE}/skip", origin="http://evil.example")
+    assert _error(r) == (403, "origin_invalid")
     assert _version(api) == version
     assert _guide(api)["mode"] == "guided"
 

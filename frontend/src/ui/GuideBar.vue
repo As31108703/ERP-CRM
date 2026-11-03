@@ -11,6 +11,8 @@ import { ICONS } from "./icons";
  * - 在目前步驟的頁面：「第 N 步／共 M 步：〈標題〉」加一句說明。
  * - 剛完成的步驟頁面：出現「前往下一步」。
  * - 其他頁面：「回到第 N 步」。
+ * - 兩段走完後引導自動解鎖：完整模式下若有尚未關閉的完成卡片，在首頁以外的頁面顯示完成訊息，
+ *   連到工作總覽查看完成卡片（例如在銷售頁出貨後解鎖）。
  * 760px 以下只有一行標題加一個按鈕，說明預設收合。
  */
 const guide = useGuideStore();
@@ -47,7 +49,17 @@ const working = ref<{ id: string; path: string } | null>(null);
 
 const view = computed<BarView | null>(() => {
   const g = guide.guide;
-  if (!g || !guide.active || route.path === GUIDE_HOME) return null;
+  if (route.path === GUIDE_HOME) return null;
+  const done = guide.completion;
+  if (!guide.active && done) {
+    return {
+      key: "completed",
+      heading: done.heading,
+      body: "完整功能已經開啟，左側選單已恢復；到工作總覽查看完成摘要與模擬報表。",
+      action: { label: "前往工作總覽", to: GUIDE_HOME, testid: "guide-bar-home" },
+    };
+  }
+  if (!g || !guide.active) return null;
   const current = guide.currentStep;
   const currentPath = current ? guide.stepPath(current) : GUIDE_HOME;
 
@@ -56,7 +68,7 @@ const view = computed<BarView | null>(() => {
       key: `current:${current.id}`,
       heading: heading(current),
       body: current.body,
-      action: { label: "查看引導進度", to: GUIDE_HOME, testid: "guide-home" },
+      action: { label: "查看引導進度", to: GUIDE_HOME, testid: "guide-bar-home" },
     };
   }
   const finished = working.value?.path === route.path ? g.steps.find((s) => s.id === working.value?.id && s.done) : undefined;
@@ -81,7 +93,7 @@ const view = computed<BarView | null>(() => {
     key: `stage:${g.stage}`,
     heading: completionHeading(g),
     body: nextStageText(g),
-    action: { label: "回到引導首頁", to: GUIDE_HOME, testid: "guide-home" },
+    action: { label: "回到引導首頁", to: GUIDE_HOME, testid: "guide-bar-home" },
   };
 });
 
@@ -97,8 +109,8 @@ watch(
 
 function nextStageText(g: Guide): string {
   if (g.stage === "choose") return "回到引導首頁，選擇要先練習的業務流程。";
-  if (setupOnly(g)) return "這個工作區沒有可練習的業務流程，回到引導首頁即可開啟完整功能。";
-  return "回到引導首頁，結束引導並開啟完整功能。";
+  if (setupOnly(g)) return "這個工作區沒有可練習的業務流程，正在自動開啟完整功能。";
+  return "引導步驟都完成了，正在自動開啟完整功能。";
 }
 
 // 手機上換了步驟或頁面時，維持收合，只露出一行標題。

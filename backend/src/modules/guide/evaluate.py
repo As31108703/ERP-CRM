@@ -75,6 +75,11 @@ def _full(flows: list[GuideFlow]) -> dict[str, Any]:
     }
 
 
+def full_view(modules: list[str]) -> dict[str, Any]:
+    """完整模式的內容：只依已啟用模組列出可用流程，不需要工作區快照。"""
+    return _full(available_flows(list(modules)))
+
+
 def selected_flow(state: GuideStateRow, flows: list[GuideFlow]) -> GuideFlow | None:
     """已選定的流程；只有一條可用流程時自動視為選定。"""
     for f in flows:
@@ -86,9 +91,9 @@ def selected_flow(state: GuideStateRow, flows: list[GuideFlow]) -> GuideFlow | N
 def evaluate(world: dict[str, Any], state: GuideStateRow | None) -> dict[str, Any]:
     """`GET /api/v1/guide` 的內容。沒有引導狀態的工作區一律視為完整模式。"""
     modules = list(world["modules"])
-    flows = available_flows(modules)
     if state is None or state.mode != GUIDED:
-        return _full(flows)
+        return full_view(modules)
+    flows = available_flows(modules)
 
     needed = {sid for f in flows for sid in f.setup}
     setup = [s for s in SETUP_STEPS if s.id in needed and s.module in modules]
