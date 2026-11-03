@@ -7,7 +7,7 @@ collections 是各模組 `ModuleSpec.snapshot` 的集合加上 history，不含 
 1. 嚴格結構檢查（422 import_invalid），以及工作區設定、識別碼與資料表外鍵參照的前置檢查；
 2. 刪除現有工作區（業務資料以外鍵串聯刪除）；
 3. 建立新工作區（新 generation_id），依 registry 順序執行每個模組的 restore，不論模組是否啟用；
-4. 還原 history；
+4. 還原 history，並把 session 版本提高到不低於 history 的最大版本；
 之後由命令管線把版本號加 1、執行 `invariants.check_all`（含最終的工作區大小檢查）。
 """
 
@@ -25,6 +25,7 @@ from src.core.ids import token_hex
 from src.core.problem import Problem, ensure
 from src.modules.backup.schema import BACKUP_FORMAT, BACKUP_FORMAT_VERSION, Backup, Collections
 from src.modules.catalog.templates import get_template, resolve_modules
+from src.modules.guide.entity import FULL, add_state
 from src.modules.wallets.entity import WALLET_KINDS
 from src.modules.workspace.service import SCHEMA_VERSION, normalize_company_name, snapshot
 from src.platform import registry
@@ -210,4 +211,11 @@ def import_backup(ctx: CommandContext, payload: dict[str, Any]) -> str | None:
     for spec in registry.all_specs():
         spec.restore(db, workspace_id, collections)
     _restore_history(db, workspace.id, backup.collections)
+    # history 保留備份中的原版本號；session 版本至少追到其中最大值，命令管線再加一，
+    # 之後命令的 history 版本才一定大於匯入的每一列（history 依版本排序保持單調）
+    ctx.session_row.version = max(
+        [ctx.session_row.version, *(h.version for h in backup.collections.history)]
+    )
+    # 匯入的工作區本來就有資料，直接進入完整模式
+    add_state(ctx, FULL)
     return workspace.generation_id
