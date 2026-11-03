@@ -1,25 +1,12 @@
 import { readFile } from "node:fs/promises";
 import { expect, test, type Page } from "@playwright/test";
+import { buildFullWorkspace as buildWorkspace } from "./workspace";
 
 /**
  * 煙霧測試：每個測試都是全新的瀏覽器 context（新 session、新工作區），
  * 從建置精靈開始，走過一條真實的前端 → API → 資料庫路徑。
+ * 新工作區預設進入新手引導；這裡的測試針對完整模式，建置後先跳過引導。
  */
-
-async function buildWorkspace(page: Page, company: string, industry = "general"): Promise<void> {
-  await page.goto("/#/build");
-  await expect(page.getByTestId("page-build")).toBeVisible();
-  await page.getByTestId("company-input").fill(company);
-  await page.locator(`[data-industry="${industry}"]`).click();
-  await page.getByTestId("build-next").click();
-  await expect(page.getByTestId("step-heading")).toHaveText("確認推薦功能");
-  await page.getByTestId("build-next").click();
-  await expect(page.getByTestId("step-heading")).toHaveText("建立我的系統");
-  await expect(page.getByTestId("build-summary")).toContainText(company);
-  await page.getByTestId("build-create").click();
-  await expect(page).toHaveURL(/#\/overview$/);
-  await expect(page.getByTestId("page-overview")).toBeVisible();
-}
 
 /** 表單對話框的送出鈕（FormDialog 的 type=submit 按鈕）。 */
 function submitButton(page: Page, label: string) {
