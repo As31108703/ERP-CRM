@@ -2,19 +2,26 @@
 
 import base64
 import json
+import threading
 import uuid
 from datetime import timedelta
 from typing import Any
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import APIRouter, Depends, FastAPI, Request
 from sqlalchemy import Engine, text
 from sqlmodel import Session
 
 from src.core import clock
+from src.core.problem import Problem
+from src.modules.crm import invariants as crm_invariants
 from src.modules.crm import service as crm_service
 from src.modules.crm.entity import CrmRecordRow
+from src.platform import commands, records
+from src.platform.commands import Command
+from src.platform.context import CommandContext
+from src.platform.pipeline import CommandPipeline, MutationResponse, get_pipeline, raw_body
 from tests.helpers import ApiClient
 from tests.prod_helpers import CLOUD_MAIL, CUSTOMERS, SITE, TAX_IDS, User, error
 from tests.test_company import join
@@ -41,10 +48,52 @@ SIMULATION_RECORD_KEYS = {
 }
 
 
+RAW_ACTION = "test.crm_raw_write"
+
+
+def _raw_write(ctx: CommandContext, body: dict) -> str:
+    """不經過 crm 的任何輔助函式，直接以 ORM 寫入 crm 紀錄（模擬日後新增的寫入路徑）。"""
+    ws = ctx.require_workspace().id
+    ref = uuid.UUID(body["customer_id"])
+    if "contact_id" in body:
+        row = ctx.db.get(CrmRecordRow, {"workspace_id": ws, "id": uuid.UUID(body["contact_id"])})
+        assert row is not None
+        row.customer_id = ref
+    else:
+        row = CrmRecordRow(
+            workspace_id=ws,
+            collection="contacts",
+            name="直接寫入",
+            customer_id=ref,
+            created_at=ctx.now,
+            updated_at=ctx.now,
+        )
+        ctx.db.add(row)
+    return str(row.id)
+
+
+def _raw_router() -> APIRouter:
+    router = APIRouter(prefix="/api/v1/_test")
+
+    @router.post("/crm-raw")
+    def raw_write(
+        request: Request,
+        raw: bytes = Depends(raw_body),
+        pipeline: CommandPipeline = Depends(get_pipeline),
+    ) -> MutationResponse:
+        return pipeline.mutate(request, raw, action=RAW_ACTION, handler=_raw_write)
+
+    return router
+
+
 @pytest.fixture
-def app(make_prod_client) -> FastAPI:
+def app(make_prod_client):
+    """雲端正式模式的 app；`/_test/crm-raw` 的命令在 fixture 內登記（未登記的命令一律 404）。"""
+    commands.register("test", Command(RAW_ACTION, "crm:write", "system"))
     client = make_prod_client(deployment="cloud", mail=CLOUD_MAIL, public_url=SITE)
-    return client.app
+    client.app.include_router(_raw_router())
+    yield client.app
+    commands._COMMANDS.pop(RAW_ACTION, None)
 
 
 def _send(
@@ -286,6 +335,100 @@ def test_production_rejects_dangling_reference(app, prod_engine: Engine, monkeyp
     )
     assert record(a, contact, "contacts")["customer_id"] == customer
     assert record(a, contact, "contacts")["row_version"] == 1
+
+
+def test_unregistered_write_path_still_checked(app, prod_engine: Engine):
+    """參照檢查從 Session 機械收集這次寫入的 crm 紀錄，不依賴寫入路徑自行登記。"""
+    a = _owner(app, prod_engine)
+    customer = a.create_customer()
+    contact = a.post(CONTACTS, {"name": "聯絡人", "customer_id": customer}).json()["result"]
+    dangling = str(uuid.uuid4())
+    # 新增（Session.new）
+    res = a.post("/api/v1/_test/crm-raw", {"customer_id": dangling})
+    assert error(res) == (404, "record_missing")
+    # 修改既有紀錄（Session.dirty）
+    res = a.post("/api/v1/_test/crm-raw", {"customer_id": dangling, "contact_id": contact})
+    assert error(res) == (404, "record_missing")
+    assert record(a, contact, "contacts")["customer_id"] == customer
+    # 合法的參照可以寫入
+    res = a.post("/api/v1/_test/crm-raw", {"customer_id": customer})
+    assert res.status_code == 200, res.text
+
+
+def _dangling_contact(db: Session, ws: uuid.UUID) -> None:
+    now = clock.utcnow()
+    db.add(
+        CrmRecordRow(
+            workspace_id=ws,
+            collection="contacts",
+            name="懸空",
+            customer_id=uuid.uuid4(),
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    db.flush()
+
+
+def test_reference_check_mode_fallback(app, prod_engine: Engine):
+    """模式不明時退回完整檢查；正式模式只檢查這個 Session 寫入的紀錄。"""
+    a = _owner(app, prod_engine)
+    ws = uuid.UUID(a.company_id)
+    with Session(prod_engine) as db:
+        _dangling_contact(db, ws)
+        # 沒有標記模式：完整檢查，找到懸空參照
+        with pytest.raises(Problem) as exc:
+            crm_invariants.check_references(db, str(ws))
+        assert exc.value.code == "record_missing"
+        db.commit()
+    with Session(prod_engine) as db:
+        db.info[records.MODE_KEY] = "production"
+        # 正式模式、這個 Session 沒有寫入：不載入既有紀錄
+        crm_invariants.check_references(db, str(ws))
+        _dangling_contact(db, ws)
+        with pytest.raises(Problem):
+            crm_invariants.check_references(db, str(ws))
+        db.rollback()
+
+
+def test_concurrent_patch_same_version(app, prod_engine: Engine, outbox: list):
+    a = _owner(app, prod_engine)
+    b = User(app, prod_engine, "b@example.com")
+    join(a, b, outbox, ["sales"])
+    customer = a.create_customer()
+    barrier = threading.Barrier(2)
+    results: list[httpx.Response] = []
+
+    def run(user: User, name: str) -> None:
+        barrier.wait()
+        results.append(update(user, f"{CUSTOMERS}/{customer}", {"name": name}, 1))
+
+    threads = [threading.Thread(target=run, args=(u, n)) for u, n in ((a, "甲改"), (b, "乙改"))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    statuses = sorted(r.status_code for r in results)
+    assert statuses == [200, 409], [r.text for r in results]
+    loser = next(r for r in results if r.status_code == 409)
+    assert loser.json()["error"] == loser.json()["error"] | {
+        "code": "record_stale",
+        "detail": {"current_version": 2},
+    }
+    assert record(a, customer)["row_version"] == 2
+
+
+def test_read_only_role_cannot_archive(app, prod_engine: Engine, outbox: list):
+    a = _owner(app, prod_engine)
+    w = User(app, prod_engine, "w@example.com")
+    join(a, w, outbox, ["warehouse"])
+    customer = a.create_customer()
+    # crm:read 可以讀
+    assert [i["id"] for i in page(w, collection="customers")["items"]] == [customer]
+    assert error(archive(w, "customers", customer, 1)) == (403, "permission_denied")
+    assert archive(a, "customers", customer, 1).status_code == 200
+    assert error(restore(w, "customers", customer, 2)) == (403, "permission_denied")
+    assert record(a, customer)["row_version"] == 2
 
 
 # --- 分頁讀取 ------------------------------------------------------------------------

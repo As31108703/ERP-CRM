@@ -6,7 +6,7 @@
 正式模式（`ctx.mode == "production"`）另外：
 - 更新、封存、還原必須帶 `If-Match-Record`（紀錄的 `row_version`），成功後 `row_version + 1`；
 - 已封存的紀錄不能更新（409 record_archived）；新建或改指向已封存的客戶也是 409 record_archived；
-- 這次寫入的紀錄 id 記在 `db.info[TOUCHED_KEY]`，一致性檢查只檢查這些紀錄的參照
+- 一致性檢查只檢查這次寫入的紀錄的參照，由 Session 的 flush 事件自動收集
   （見 `invariants.check_references`），不載入整家公司的紀錄。
 模擬模式的行為不變（不讀寫 row_version、archived_at）。
 """
@@ -34,9 +34,6 @@ from src.platform.records import (
     scoped_get,
 )
 
-# 正式模式：這次命令建立或修改的 crm 紀錄 id（`set[uuid.UUID]`），供一致性檢查使用
-TOUCHED_KEY = "crm_touched_records"
-
 
 def _fields_invalid() -> Problem:
     return Problem(422, "fields_invalid", "欄位不符")
@@ -46,18 +43,24 @@ def find_record(
     ctx: CommandContext, collection: str, record_id: object, *, expect_version: int | None = None
 ) -> CrmRecordRow:
     """工作區內指定集合的紀錄；不存在（或屬於其他集合）時 404 record_missing。
-    `expect_version` 與 `row_version` 不同時 409 record_stale（見 `scoped_get`）。"""
+
+    `expect_version`（正式模式的寫入）：以 `SELECT … FOR UPDATE` 鎖住這一列再比對
+    `row_version`，不同時 409 record_stale（見 `scoped_get`）。公司列鎖已讓同公司的寫入依序
+    執行，列鎖是額外的保障：即使日後有不經公司列鎖的寫入路徑，版本比對與加 1 也不會交錯。"""
     row = scoped_get(ctx.db, CrmRecordRow, ctx.workspace_id, record_id)
     if row is None or row.collection != collection:
         raise crm_record_missing()
     if expect_version is not None:
         # 先確認集合再比對版本：其他集合的紀錄一律 404，不回報版本
-        scoped_get(ctx.db, CrmRecordRow, ctx.workspace_id, row.id, expect_version=expect_version)
+        scoped_get(
+            ctx.db,
+            CrmRecordRow,
+            ctx.workspace_id,
+            row.id,
+            lock=True,
+            expect_version=expect_version,
+        )
     return row
-
-
-def _touch(ctx: CommandContext, row: CrmRecordRow) -> None:
-    ctx.db.info.setdefault(TOUCHED_KEY, set()).add(row.id)
 
 
 def _archived() -> Problem:
@@ -145,8 +148,6 @@ def generic_create(ctx: CommandContext, collection: str, payload: dict[str, Any]
         _check_customer_active(ctx, row, None)
     ctx.db.add(row)
     ctx.db.flush()
-    if ctx.mode == "production":
-        _touch(ctx, row)
     return str(row.id)
 
 
@@ -180,7 +181,6 @@ def generic_update(
     row.row_version += 1
     row.updated_at = ctx.now
     ctx.db.flush()
-    _touch(ctx, row)
     return str(row.id)
 
 
@@ -215,5 +215,4 @@ def set_archived(
     row.row_version += 1
     row.updated_at = ctx.now
     ctx.db.flush()
-    _touch(ctx, row)
     return str(row.id)

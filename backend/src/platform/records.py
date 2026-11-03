@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import func, select
+from sqlalchemy.orm import Session as OrmSession
 from sqlmodel import Session, SQLModel
 
 from src.core.money import check_int
@@ -156,13 +157,20 @@ def scoped_get[T: SQLModel](
     業務資料的 id 只在工作區內唯一（同一份備份可匯入多個工作區），所以一律帶著工作區查詢，
     其他工作區的同 id 資料視為不存在，不會跨工作區讀到或洩漏。
 
-    `expect_version`（正式模式的 If-Match-Record）：資料列的 `row_version` 不同時
-    409 record_stale，`detail` 帶 `{current_version}`。資料列不存在時仍回 None。"""
+    `expect_version`（正式模式的 If-Match-Record）：重新讀取資料列（搭配 `lock` 時加列鎖），
+    `row_version` 不同時 409 record_stale，`detail` 帶 `{current_version}`。
+    資料列不存在時仍回 None。"""
     parsed = parse_id(record_id)
     if parsed is None:
         return None
     ws = workspace_id if isinstance(workspace_id, uuid.UUID) else uuid.UUID(workspace_id)
-    row = db.get(model, {"workspace_id": ws, "id": parsed}, with_for_update=lock or None)
+    # 比對版本時一律重新讀取資料庫的值（identity map 中的物件可能是加鎖前載入的舊值）
+    row = db.get(
+        model,
+        {"workspace_id": ws, "id": parsed},
+        with_for_update=lock or None,
+        populate_existing=expect_version is not None,
+    )
     if row is not None and expect_version is not None:
         current = row.row_version  # type: ignore[attr-defined]
         if current != expect_version:
@@ -198,10 +206,16 @@ def record_missing(code: str = "simulation_record_missing") -> Problem:
 PRODUCTION_LIMIT_KEY = "production_record_limit"
 
 
-def is_production(db: Session) -> bool:
-    """這個資料庫 Session 是否屬於正式模式的請求：正式模式的管線（`company_context`）一律寫入
-    `PRODUCTION_LIMIT_KEY`，模擬模式不會。一致性檢查只拿得到 db 與工作區 id，以此分辨模式。"""
-    return PRODUCTION_LIMIT_KEY in db.info
+# 命令或讀取所屬的模式（"production"），由正式模式的管線（`company_context`）寫進 `Session.info`。
+# 一致性檢查的簽名只有 db 與工作區 id，以此分辨模式；沒有標記時視為未知，檢查走完整路徑。
+MODE_KEY = "mode"
+PRODUCTION = "production"
+
+
+def session_mode(db: OrmSession) -> str | None:
+    """這個資料庫 Session 標記的模式；沒有標記時為 None（呼叫端應採用最完整的檢查）。"""
+    mode = db.info.get(MODE_KEY)
+    return mode if isinstance(mode, str) else None
 
 
 def record_limit(db: Session) -> int | None:

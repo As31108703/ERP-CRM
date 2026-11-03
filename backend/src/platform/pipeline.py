@@ -325,8 +325,9 @@ def company_context(
         roles, firm_id = permissions.effective_roles(
             db, account.id, company_id, deployment=deployment
         )
-    # 一致性檢查的筆數上限（見 records.record_limit）
+    # 一致性檢查的筆數上限（見 records.record_limit）與模式（見 records.session_mode）
     db.info[records.PRODUCTION_LIMIT_KEY] = settings.app.record_limit
+    db.info[records.MODE_KEY] = records.PRODUCTION
     return CommandContext(
         db=db,
         session_row=None,
