@@ -111,7 +111,7 @@ function isActive(item: NavItem): boolean {
   justify-content: space-between;
   margin: 0 0 6px;
   padding: 0 8px;
-  font-size: 0.7rem;
+  font-size: 0.85rem;
   letter-spacing: 0.2em;
   color: var(--ink-faint);
 }
@@ -135,7 +135,7 @@ function isActive(item: NavItem): boolean {
   padding: 0 10px;
   color: var(--ink-dim);
   text-decoration: none;
-  font-size: 0.9rem;
+  font-size: 1rem;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
   transition:
@@ -178,7 +178,7 @@ function isActive(item: NavItem): boolean {
 .rail__foot {
   margin: auto 0 0;
   padding: 0 8px;
-  font-size: 0.7rem;
+  font-size: 0.8rem;
   color: var(--ink-faint);
 }
 
@@ -216,7 +216,7 @@ function isActive(item: NavItem): boolean {
     min-width: 68px;
     min-height: 58px;
     padding: 4px 6px;
-    font-size: 0.66rem;
+    font-size: 0.75rem;
     border: 0;
     border-radius: 0;
   }

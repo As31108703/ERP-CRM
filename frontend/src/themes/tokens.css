@@ -13,7 +13,9 @@
   --motion-fast: 120ms ease-out;
   --motion-base: 200ms;
   --motion-slow: 480ms ease-out;
-  --rail-width: 228px;
+  /* 使用者字級倍率（preferences 寫在 <html> 的 style 上）；側欄寬度隨之縮放 */
+  --font-scale: 1;
+  --rail-width: calc(236px * var(--font-scale));
   --bar-height: 56px;
   /* 舒適密度 */
   --pad: 16px;

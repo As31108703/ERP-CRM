@@ -7,7 +7,8 @@
 }
 
 html {
-  font-size: var(--font-size);
+  /* 根字級 = 密度基準 × 使用者字級倍率；元件一律用 rem，跟著整體縮放 */
+  font-size: calc(var(--font-size) * var(--font-scale, 1));
   background: var(--bg);
   color: var(--ink);
   font-family: var(--font-body);

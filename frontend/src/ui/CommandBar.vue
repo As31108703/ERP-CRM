@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from "vue";
 import { RouterLink, useRouter } from "vue-router";
-import { usePreferencesStore, type Density, type SchemePref } from "../stores/preferences";
+import { usePreferencesStore, type Density, type FontScale, type SchemePref } from "../stores/preferences";
 import { useWorkspaceStore } from "../stores/workspace";
 import { ICONS } from "./icons";
 import StatusSignal from "./StatusSignal.vue";
@@ -34,6 +34,12 @@ const SCHEME_OPTIONS: { value: SchemePref; label: string }[] = [
 const DENSITY_OPTIONS: { value: Density; label: string }[] = [
   { value: "comfortable", label: "舒適" },
   { value: "compact", label: "緊湊" },
+];
+const FONT_SCALE_OPTIONS: { value: FontScale; label: string }[] = [
+  { value: "sm", label: "小" },
+  { value: "md", label: "標準" },
+  { value: "lg", label: "大" },
+  { value: "xl", label: "特大" },
 ];
 
 const open = ref(false);
@@ -149,6 +155,20 @@ function browseThemes(): void {
                 type="button"
                 :aria-pressed="prefs.density === o.value"
                 @click="prefs.setDensity(o.value)"
+              >
+                {{ o.label }}
+              </button>
+            </div>
+          </div>
+          <div class="field">
+            <span class="field__label">字級</span>
+            <div class="segmented" role="group" aria-label="字級">
+              <button
+                v-for="o in FONT_SCALE_OPTIONS"
+                :key="o.value"
+                type="button"
+                :aria-pressed="prefs.fontScale === o.value"
+                @click="prefs.setFontScale(o.value)"
               >
                 {{ o.label }}
               </button>
@@ -314,6 +334,8 @@ function browseThemes(): void {
     right: 16px;
     top: calc(var(--bar-height) + 8px);
     width: auto;
+    max-height: calc(100dvh - var(--bar-height) - 24px);
+    overflow-y: auto;
   }
 }
 </style>

@@ -6,10 +6,20 @@ import { useWorkspaceStore } from "./workspace";
 
 export const THEME_KEY = "erpcrm.theme.v1";
 export const INTERFACE_KEY = "erpcrm.interface.v1";
+export const FONT_SCALE_KEY = "erpcrm.font-scale.v1";
 const INTERFACE_MAX = 256;
 
 export type SchemePref = "system" | "light" | "dark";
 export type Density = "comfortable" | "compact";
+export type FontScale = "sm" | "md" | "lg" | "xl";
+
+/** 根字級倍率：「標準」維持原本根字級，其餘三段整體縮放。 */
+export const FONT_SCALE_FACTORS: Readonly<Record<FontScale, number>> = { sm: 0.9, md: 1, lg: 1.12, xl: 1.25 };
+const DEFAULT_FONT_SCALE: FontScale = "md";
+
+function isFontScale(value: unknown): value is FontScale {
+  return typeof value === "string" && Object.hasOwn(FONT_SCALE_FACTORS, value);
+}
 
 const SCHEMES: readonly SchemePref[] = ["system", "light", "dark"];
 const DENSITIES: readonly Density[] = ["comfortable", "compact"];
@@ -46,6 +56,21 @@ function readInterface(): { theme: SchemePref; density: Density } {
   }
 }
 
+function readFontScale(): FontScale {
+  try {
+    const raw = safeLocal.get(FONT_SCALE_KEY);
+    if (!raw || raw.length > INTERFACE_MAX) return DEFAULT_FONT_SCALE;
+    const data = JSON.parse(raw) as unknown;
+    if (data && typeof data === "object" && !Array.isArray(data)) {
+      const { version, scale } = data as Record<string, unknown>;
+      if (version === 1 && isFontScale(scale)) return scale;
+    }
+  } catch {
+    /* 格式錯誤：退回預設 */
+  }
+  return DEFAULT_FONT_SCALE;
+}
+
 /** 寫入後讀回比對；不一致或失敗時回傳 false，介面改提示「只保留在本分頁」。 */
 function writeVerified(key: string, value: string): boolean {
   safeLocal.set(key, value);
@@ -76,6 +101,7 @@ export const usePreferencesStore = defineStore("preferences", () => {
   const initial = readInterface();
   const scheme = ref<SchemePref>(initial.theme);
   const density = ref<Density>(initial.density);
+  const fontScale = ref<FontScale>(readFontScale());
   const persisted = ref(!safeLocal.volatile);
 
   const media = systemPrefersDark();
@@ -101,6 +127,7 @@ export const usePreferencesStore = defineStore("preferences", () => {
     ds.themeId = activeThemeId.value;
     ds.theme = resolvedScheme.value;
     ds.density = density.value;
+    document.documentElement.style.setProperty("--font-scale", String(FONT_SCALE_FACTORS[fontScale.value]));
   });
 
   function previewTheme(id: ThemeId): void {
@@ -145,6 +172,12 @@ export const usePreferencesStore = defineStore("preferences", () => {
     saveInterface();
   }
 
+  function setFontScale(value: FontScale): void {
+    if (!isFontScale(value)) return;
+    fontScale.value = value;
+    persisted.value = writeVerified(FONT_SCALE_KEY, JSON.stringify({ version: 1, scale: value }));
+  }
+
   /** 「到工作台看效果」：保留試看並允許下一次離開主題圖庫的導覽。 */
   function keepPreviewForNextNavigation(): void {
     keepPreviewOnce = previewing.value;
@@ -175,6 +208,7 @@ export const usePreferencesStore = defineStore("preferences", () => {
     previewId,
     scheme,
     density,
+    fontScale,
     persisted,
     previewing,
     activeThemeId,
@@ -186,6 +220,7 @@ export const usePreferencesStore = defineStore("preferences", () => {
     cancelPreview,
     setScheme,
     setDensity,
+    setFontScale,
     keepPreviewForNextNavigation,
     navigated,
   };
