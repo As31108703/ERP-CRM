@@ -316,6 +316,8 @@ export interface CompanySummary {
 export interface SessionPayload {
   account: AuthAccount;
   csrf: string;
+  /** 工作階段的 id（不是權杖）；pending 依此判斷是不是同一個工作階段送出的。 */
+  session_id?: string;
   companies: CompanySummary[];
   firms: FirmSummary[];
   active_company_id: string | null;

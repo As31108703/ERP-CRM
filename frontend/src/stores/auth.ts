@@ -1,6 +1,6 @@
 import { defineStore } from "pinia";
 import { computed, ref } from "vue";
-import { accountPost, ApiError, dropPending, get, setAccountId, setCompanyId, setCsrf, setMode } from "../api/client";
+import { accountPost, accountWrite, ApiError, dropPending, get, setAccountId, setCompanyId, setCsrf, setMode, setSessionId } from "../api/client";
 import type { AppMode, AuthAccount, CompanySummary, Deployment, FirmSummary, HealthResponse, SessionPayload } from "../api/types";
 import { safeSession } from "../lib/storage";
 import { useGuideStore } from "./guide";
@@ -86,6 +86,7 @@ export const useAuthStore = defineStore("auth", () => {
   setMode(mode.value);
   setCompanyId(null);
   setAccountId(null);
+  setSessionId(null);
 
   let healthLoad: Promise<void> | null = null;
   let meLoad: Promise<SessionPayload | null> | null = null;
@@ -155,6 +156,7 @@ export const useAuthStore = defineStore("auth", () => {
     const prevCompany = activeCompanyId.value;
     account.value = payload.account;
     setAccountId(payload.account?.id ?? null);
+    setSessionId(typeof payload.session_id === "string" ? payload.session_id : null);
     companies.value = Array.isArray(payload.companies) ? payload.companies : [];
     firms.value = Array.isArray(payload.firms) ? payload.firms : [];
     checked.value = true;
@@ -177,6 +179,7 @@ export const useAuthStore = defineStore("auth", () => {
     safeSession.remove(LOST_KEY);
     account.value = null;
     setAccountId(null);
+    setSessionId(null);
     companies.value = [];
     firms.value = [];
     setActiveCompany(null);
@@ -310,6 +313,12 @@ export const useAuthStore = defineStore("auth", () => {
     if (account.value) account.value = { ...account.value, ...patch };
   }
 
+  /** 修改自己的顯示名稱（`PATCH /auth/me`）；回應與 me 相同，只取帳號資料。 */
+  async function updateDisplayName(displayName: string): Promise<void> {
+    const payload = await accountWrite<SessionPayload>("PATCH", AUTH_API.me, { display_name: displayName });
+    if (payload?.account) updateAccount({ display_name: payload.account.display_name });
+  }
+
   return {
     mode,
     deployment,
@@ -343,5 +352,6 @@ export const useAuthStore = defineStore("auth", () => {
     expire,
     clear,
     updateAccount,
+    updateDisplayName,
   };
 });

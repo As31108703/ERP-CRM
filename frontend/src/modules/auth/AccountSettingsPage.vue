@@ -10,7 +10,7 @@ import PageHead from "../shared/PageHead.vue";
 import "./auth.css";
 
 /**
- * 帳號設定：個人資料、修改密碼、兩步驟驗證、登出。
+ * 帳號設定：個人資料（可修改顯示名稱）、修改密碼、兩步驟驗證、登出。
  * 改密碼與兩步驟驗證都要再輸入一次目前的密碼；連續輸錯 5 次會自動登出（後端作廢這個工作階段，
  * 下一個請求回 401，由路由導向登入頁）。
  */
@@ -21,6 +21,51 @@ const account = computed(() => auth.account);
 
 function reauthMessage(err: unknown): string {
   return authErrorMessage(err, "reauth");
+}
+
+// ── 顯示名稱 ──
+const NAME_MAX = 100;
+const nameEditing = ref(false);
+const nameDraft = ref("");
+const nameBusy = ref(false);
+const nameError = ref("");
+const nameDone = ref(false);
+
+function startNameEdit(): void {
+  nameDraft.value = account.value?.display_name ?? "";
+  nameError.value = "";
+  nameDone.value = false;
+  nameEditing.value = true;
+}
+
+function cancelNameEdit(): void {
+  nameEditing.value = false;
+  nameError.value = "";
+}
+
+async function saveName(): Promise<void> {
+  if (nameBusy.value) return;
+  nameError.value = "";
+  nameDone.value = false;
+  const name = nameDraft.value.trim();
+  if (!name) {
+    nameError.value = "請填寫名字。";
+    return;
+  }
+  if (name.length > NAME_MAX) {
+    nameError.value = `名字最多 ${NAME_MAX} 個字。`;
+    return;
+  }
+  nameBusy.value = true;
+  try {
+    await auth.updateDisplayName(name);
+    nameEditing.value = false;
+    nameDone.value = true;
+  } catch (err) {
+    nameError.value = authErrorMessage(err);
+  } finally {
+    nameBusy.value = false;
+  }
 }
 
 // ── 修改密碼 ──
@@ -166,7 +211,12 @@ async function signOut(all: boolean): Promise<void> {
         <h2 id="acc-profile" class="auth-section__title">個人資料</h2>
         <dl class="account-page__dl">
           <dt>名字</dt>
-          <dd data-testid="account-name">{{ account.display_name || "（未填寫）" }}</dd>
+          <dd>
+            <span data-testid="account-name">{{ account.display_name || "（未填寫）" }}</span>
+            <button v-if="!nameEditing" type="button" class="btn btn--ghost account-page__edit" data-testid="name-edit" @click="startNameEdit">
+              修改
+            </button>
+          </dd>
           <dt>Email</dt>
           <dd data-testid="account-email">{{ account.email }}</dd>
           <dt>信箱驗證</dt>
@@ -174,6 +224,20 @@ async function signOut(all: boolean): Promise<void> {
           <dt>兩步驟驗證</dt>
           <dd>{{ account.totp_enabled ? "已開啟" : "未開啟" }}</dd>
         </dl>
+        <form v-if="nameEditing" class="auth-form" novalidate data-testid="name-form" @submit.prevent="saveName">
+          <label class="field">
+            <span class="field__label">新的名字（同事在成員清單與操作紀錄裡會看到）</span>
+            <input v-model="nameDraft" type="text" autocomplete="name" :maxlength="NAME_MAX + 20" data-testid="name-input" />
+          </label>
+          <div class="auth-links">
+            <button type="submit" class="btn btn--primary" :disabled="nameBusy" data-testid="name-save">
+              {{ nameBusy ? "儲存中…" : "儲存" }}
+            </button>
+            <button type="button" class="btn btn--ghost" :disabled="nameBusy" @click="cancelNameEdit">取消</button>
+          </div>
+        </form>
+        <p v-if="nameError" class="auth-error" role="alert" data-testid="name-error">{{ nameError }}</p>
+        <p v-if="nameDone" class="auth-ok" role="status" data-testid="name-done">名字已更新。</p>
       </section>
 
       <section class="auth-section" aria-labelledby="acc-password">
@@ -303,6 +367,10 @@ async function signOut(all: boolean): Promise<void> {
 .account-page__dl dd {
   margin: 0;
   overflow-wrap: anywhere;
+}
+.account-page__edit {
+  margin-left: 8px;
+  padding: 2px 10px;
 }
 .account-page__qr {
   width: 200px;

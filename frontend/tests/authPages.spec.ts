@@ -400,6 +400,44 @@ describe("account settings", () => {
     expect(router.currentRoute.value.name).toBe("login");
     expect(useAuthStore().isAuthenticated).toBe(false);
   });
+  it("edits the display name", async () => {
+    const { wrapper, fetchMock } = await mountAccount({
+      "PATCH /api/v1/auth/me": (_url: string, init: RequestInit) => {
+        const name = (JSON.parse(String(init.body)) as { display_name: string }).display_name;
+        return json(200, session({ account: account({ display_name: name.trim() }) }));
+      },
+    });
+    expect(wrapper.get("[data-testid=account-name]").text()).toBe("王小明");
+    await wrapper.get("[data-testid=name-edit]").trigger("click");
+    await wrapper.get("[data-testid=name-input]").setValue(" 陳大文 ");
+    await wrapper.get("[data-testid=name-form]").trigger("submit");
+    await settle();
+    const [call] = callsTo(fetchMock, "/api/v1/auth/me", "PATCH");
+    expect(bodyOf(call)).toEqual({ display_name: "陳大文" });
+    expect(header(call, "x-csrf-token")).toBe("csrf-1");
+    expect(wrapper.get("[data-testid=account-name]").text()).toBe("陳大文");
+    expect(wrapper.get("[data-testid=name-done]").text()).toContain("名字已更新");
+    expect(useAuthStore().account?.display_name).toBe("陳大文");
+  });
+
+  it("display name errors are explained and keep the old name", async () => {
+    const { wrapper, fetchMock } = await mountAccount({
+      "PATCH /api/v1/auth/me": () =>
+        json(422, { error: { code: "payload_invalid", message: "名稱需為 1 到 100 個字元，不可含控制字元" } }),
+    });
+    await wrapper.get("[data-testid=name-edit]").trigger("click");
+    await wrapper.get("[data-testid=name-input]").setValue("   ");
+    await wrapper.get("[data-testid=name-form]").trigger("submit");
+    await settle();
+    // 空白名字在前端就擋下，不送出
+    expect(callsTo(fetchMock, "/api/v1/auth/me", "PATCH")).toHaveLength(0);
+    expect(wrapper.get("[data-testid=name-error]").text()).toContain("請填寫名字");
+    await wrapper.get("[data-testid=name-input]").setValue("新名字");
+    await wrapper.get("[data-testid=name-form]").trigger("submit");
+    await settle();
+    expect(wrapper.get("[data-testid=name-error]").text()).toContain("1 到 100 個字元");
+    expect(useAuthStore().account?.display_name).toBe("王小明");
+  });
 });
 
 describe("review fixes", () => {

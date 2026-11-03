@@ -64,6 +64,7 @@ export function setCsrf(csrf: string): void {
 let mode: AppMode = "simulation";
 let companyId: string | null = null;
 let accountId: string | null = null;
+let sessionId: string | null = null;
 let authRequired: ((err: ApiError) => void) | null = null;
 let companyMissing: ((err: ApiError, companyId: string | null) => void) | null = null;
 
@@ -81,6 +82,11 @@ export function getMode(): AppMode {
 /** 正式模式目前登入的帳號（pending 記下它，換帳號後不重送）。 */
 export function setAccountId(id: string | null): void {
   accountId = id;
+}
+
+/** 正式模式目前的工作階段 id（`/auth/me` 的 `session_id`，不是權杖）；pending 記下它，換了工作階段就不重送。 */
+export function setSessionId(id: string | null): void {
+  sessionId = id;
 }
 
 /** 正式模式目前操作的公司；之後每個請求都帶 `X-Company-Id`。 */
@@ -239,10 +245,54 @@ async function settle<T>(call: Promise<T>): Promise<T> {
   }
 }
 
+/** csrf 重新取得後仍不被接受時的說明（例如這個分頁已被別的分頁登出或換了帳號）。 */
+export const CSRF_STALE = "這個分頁的登入資訊已過期，請重新整理";
+const ME_PATH = "/api/v1/auth/me";
+
+function csrfStale(): ApiError {
+  return new ApiError(403, "csrf_invalid", CSRF_STALE);
+}
+
+function isCsrfInvalid(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 403 && err.code === "csrf_invalid";
+}
+
+function sendOnce<T>(op: PendingOperation): Promise<T> {
+  return request<T>(op.path, { method: op.method, headers: writeHeaders(op), body: JSON.stringify(op.body ?? {}) });
+}
+
+/**
+ * 正式模式的寫入收到 403 `csrf_invalid`（另一個分頁切換公司或改密碼，csrf 已經輪換）：
+ * 以 `GET /auth/me` 取得目前的 csrf，用同一把 Idempotency-Key 重送一次。只重送一次；
+ * 再失敗、或登入的帳號已經不是送出時的帳號，就以白話說明請使用者重新整理。
+ */
+async function sendWithCsrfRefresh<T>(op: PendingOperation): Promise<T> {
+  try {
+    return await sendOnce<T>(op);
+  } catch (err) {
+    if (mode !== "production" || !isCsrfInvalid(err)) throw err;
+  }
+  let fresh: { csrf?: unknown; account?: { id?: unknown } | null };
+  try {
+    fresh = await get<typeof fresh>(ME_PATH);
+  } catch (err) {
+    // 401 已由 notify 導向登入頁；其他失敗一律請使用者重新整理
+    if (err instanceof ApiError && err.status === 401) throw err;
+    throw csrfStale();
+  }
+  if (typeof fresh?.csrf !== "string" || !fresh.csrf || (op.accountId !== undefined && fresh.account?.id !== op.accountId)) {
+    throw csrfStale();
+  }
+  setCsrf(fresh.csrf);
+  try {
+    return await sendOnce<T>(op);
+  } catch (err) {
+    throw isCsrfInvalid(err) ? csrfStale() : err;
+  }
+}
+
 function send<T>(op: PendingOperation): Promise<T> {
-  return settle(
-    request<T>(op.path, { method: op.method, headers: writeHeaders(op), body: JSON.stringify(op.body ?? {}) }),
-  );
+  return settle(sendWithCsrfRefresh<T>(op));
 }
 
 export interface MutateOptions {
@@ -261,6 +311,7 @@ function prepare(method: MutateMethod, path: string, body: unknown, options: Mut
     // 重送時沿用原本的公司與紀錄版本（收據以公司為範圍）
     if (companyId) op.companyId = companyId;
     if (accountId) op.accountId = accountId;
+    if (sessionId) op.sessionId = sessionId;
     if (options.recordVersion !== undefined) op.recordVersion = options.recordVersion;
   }
   // 超過 pending 上限（32 KiB，例如備份匯入）時不保存，結果仍依同一套規則處理
@@ -293,8 +344,8 @@ export function accountPost<T>(path: string, body: unknown = {}): Promise<T> {
   return accountWrite<T>("POST", path, body);
 }
 
-/** 帳號層級的寫入（例如事務所端移除同仁的 DELETE）：與 `accountPost` 相同，只帶 csrf。 */
-export function accountWrite<T>(method: "POST" | "DELETE", path: string, body: unknown = {}): Promise<T> {
+/** 帳號層級的寫入（例如事務所端移除同仁的 DELETE、修改顯示名稱的 PATCH）：與 `accountPost` 相同，只帶 csrf。 */
+export function accountWrite<T>(method: "POST" | "PATCH" | "DELETE", path: string, body: unknown = {}): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json", "Content-Type": "application/json" };
   if (session.csrf) headers["x-csrf-token"] = session.csrf;
   return request<T>(path, { method, headers, body: JSON.stringify(body ?? {}) });
@@ -352,8 +403,11 @@ export function upload<T>(method: MutateMethod, path: string, body: unknown, han
 export async function retryPending<T>(): Promise<T | null> {
   const op = readPending();
   if (!op) return null;
-  // 正式模式：只在同一個帳號、同一家公司重送；其他情況收據不在這個範圍，重送會變成重複寫入
-  if (mode === "production" && (!op.accountId || op.accountId !== accountId || (op.companyId ?? null) !== companyId)) {
+  // 正式模式：只在同一個帳號、同一個工作階段、同一家公司重送；其他情況收據不在這個範圍，重送會變成重複寫入
+  if (
+    mode === "production" &&
+    (!op.accountId || op.accountId !== accountId || (op.sessionId ?? null) !== sessionId || (op.companyId ?? null) !== companyId)
+  ) {
     clearPending();
     throw new ApiError(0, "pending_unverifiable", `${PENDING_UNVERIFIABLE}。`);
   }

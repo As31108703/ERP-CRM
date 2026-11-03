@@ -462,4 +462,106 @@ describe("mode switch", () => {
     await auth.loadHealth();
     expect(auth.mode).toBe("production");
   });
+
+  it("a stale csrf is refreshed once and the write is resent with the same key", async () => {
+    let csrfNow = "csrf-1";
+    const fetchMock = stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": () => json(200, session({ csrf: csrfNow })),
+      "PATCH /api/v1/crm/records/r1": (_url: string, init: RequestInit) =>
+        new Headers(init.headers).get("x-csrf-token") === "csrf-other-tab"
+          ? json(200, { result: "r1", version: 9 })
+          : json(403, { error: { code: "csrf_invalid", message: "CSRF 驗證失敗" } }),
+    });
+    const auth = useAuthStore();
+    await auth.ready();
+    // 另一個分頁切換了公司，csrf 已經輪換
+    csrfNow = "csrf-other-tab";
+    const res = await mutate<{ result: string }>("PATCH", "/api/v1/crm/records/r1", { name: "甲" }, { recordVersion: 3 });
+    expect(res.result).toBe("r1");
+    const [first, again] = callsTo(fetchMock, "/api/v1/crm/records/r1", "PATCH");
+    expect(header(again, "Idempotency-Key")).toBe(header(first, "Idempotency-Key"));
+    expect(header(again, "x-csrf-token")).toBe("csrf-other-tab");
+    expect(header(again, "If-Match-Record")).toBe("3");
+    expect(getSession().csrf).toBe("csrf-other-tab");
+    expect(readPending()).toBeNull();
+  });
+
+  it("a stale csrf is resent only once, then explained in plain words", async () => {
+    const fetchMock = stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": session(),
+      "POST /api/v1/crm/records": () => json(403, { error: { code: "csrf_invalid", message: "CSRF 驗證失敗" } }),
+    });
+    const auth = useAuthStore();
+    await auth.ready();
+    const err = await mutate("POST", "/api/v1/crm/records", { name: "甲" }).catch((e: unknown) => e as ApiError);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).code).toBe("csrf_invalid");
+    expect((err as ApiError).message).toBe("這個分頁的登入資訊已過期，請重新整理");
+    const writes = callsTo(fetchMock, "/api/v1/crm/records", "POST");
+    expect(writes).toHaveLength(2);
+    expect(header(writes[1], "Idempotency-Key")).toBe(header(writes[0], "Idempotency-Key"));
+    expect(callsTo(fetchMock, "/api/v1/auth/me", "GET")).toHaveLength(2);
+    expect(readPending()).toBeNull();
+  });
+
+  it("a stale csrf in simulation mode is not resent", async () => {
+    const fetchMock = stubApi({
+      "POST /api/v1/crm/records": () => json(403, { error: { code: "csrf_invalid", message: "CSRF 驗證失敗" } }),
+    });
+    await mutate("POST", "/api/v1/crm/records", { name: "甲" }).catch(() => undefined);
+    expect(callsTo(fetchMock, "/api/v1/crm/records", "POST")).toHaveLength(1);
+    expect(callsTo(fetchMock, "/api/v1/auth/me", "GET")).toHaveLength(0);
+  });
+
+  it("a pending write from another session of the same account is not replayed", async () => {
+    let sessionId = "s1";
+    const fetchMock = stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": () => json(200, session({ session_id: sessionId })),
+      "PATCH /api/v1/crm/records/r1": () => json(502, { error: { code: "bad_gateway", message: "閘道錯誤" } }),
+    });
+    const auth = useAuthStore();
+    await auth.ready();
+    await mutate("PATCH", "/api/v1/crm/records/r1", { name: "甲" }, { recordVersion: 3 }).catch(() => undefined);
+    expect(readPending()).toMatchObject({ accountId: "a1", companyId: C1, sessionId: "s1" });
+    // 重新登入（同一個帳號、新的工作階段）
+    sessionId = "s2";
+    await auth.me();
+    const err = await retryPending().catch((e: unknown) => e as ApiError);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).message).toContain("上次操作的結果無法確認，請先檢查資料");
+    expect(readPending()).toBeNull();
+    expect(callsTo(fetchMock, "/api/v1/crm/records/r1", "PATCH")).toHaveLength(1);
+  });
+
+  it("a pending write from the same session is replayed", async () => {
+    let fail = true;
+    const fetchMock = stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": session({ session_id: "s1" }),
+      "PATCH /api/v1/crm/records/r1": () =>
+        fail ? json(502, { error: { code: "bad_gateway", message: "閘道錯誤" } }) : json(200, { result: "r1", version: 9 }),
+    });
+    const auth = useAuthStore();
+    await auth.ready();
+    await mutate("PATCH", "/api/v1/crm/records/r1", { name: "甲" }, { recordVersion: 3 }).catch(() => undefined);
+    await auth.me();
+    fail = false;
+    await retryPending();
+    expect(callsTo(fetchMock, "/api/v1/crm/records/r1", "PATCH")).toHaveLength(2);
+  });
+
+  it("an email link page stays usable when the login check fails", async () => {
+    stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": () => json(503, { error: { code: "unavailable", message: "暫時無法服務" } }),
+      "POST /api/v1/auth/verify": { status: "verified" },
+    });
+    const { wrapper, router } = await mountApp("/verify");
+    expect(router.currentRoute.value.name).toBe("verify");
+    expect(wrapper.find("[data-testid=auth-check-failed]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=page-verify]").exists()).toBe(true);
+  });
 });
