@@ -58,6 +58,9 @@ def _auto_setup(request: Request, ctx: CommandContext) -> None:
 
 @router.get("/view")
 def view(request: Request, ctx: CommandContext = Touch) -> dict[str, Any]:
+    # 正式模式：touch_session 已確認帳號、公司與 company:read；auto_setup 由設定檢查禁止
+    if ctx.mode == "production":
+        return service.view(ctx)
     if service.should_auto_setup(ctx):
         _auto_setup(request, ctx)
     return service.view(ctx)
@@ -65,6 +68,15 @@ def view(request: Request, ctx: CommandContext = Touch) -> dict[str, Any]:
 
 @router.get("/receipts/{key}")
 def receipt(key: str, ctx: CommandContext = Touch) -> dict[str, Any]:
+    if ctx.mode == "production":
+        # 範圍 (工作階段, 公司, key)，與命令管線相同
+        assert ctx.auth_session is not None
+        found = receipts.find_production(
+            ctx.db, ctx.auth_session.id, ctx.require_workspace().id, key
+        )
+        if found is None:
+            raise Problem(404, "receipt_missing", "找不到收據")
+        return {"receipt": receipts.production_out(found)}
     row = receipts.find(ctx.db, ctx.session_row.id, key)
     if row is None:
         raise Problem(404, "receipt_missing", "找不到收據")

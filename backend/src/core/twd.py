@@ -7,6 +7,9 @@ from contextlib import AbstractContextManager
 from decimal import ROUND_HALF_UP, Context, Decimal, localcontext
 from typing import Any
 
+CURRENCY = "TWD"
+"""正式模式的幣別代碼。"""
+
 Cents = int
 """單價與成本，單位為分（1/100 元）。"""
 

@@ -4,10 +4,17 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from src.core import twd
 from src.core.problem import Problem, ensure
 from src.platform.registry import MODULE_DEPENDENCIES, MODULES, production_ready_modules
 
 DEFAULT_CONFIG: dict[str, Any] = {"currency": "SIM", "simulation": True, "real_finance": False}
+# 正式模式的公司以新臺幣記帳，不是模擬資料；子專案 1 沒有任何真實金流（付款在子專案 3）
+PRODUCTION_CONFIG: dict[str, Any] = {
+    "currency": twd.CURRENCY,
+    "simulation": False,
+    "real_finance": False,
+}
 
 
 class Terminology(BaseModel):
@@ -43,10 +50,16 @@ class Template(BaseModel):
 
         正式模式只列出 production_ready 的模組。"""
         out = self.model_dump(exclude_none=True)
-        if production:
-            out["modules"] = _production_modules(self.modules)
         out["module_dependencies"] = {k: list(v) for k, v in MODULE_DEPENDENCIES.items()}
         out["default_config"] = dict(DEFAULT_CONFIG)
+        if production:
+            # 正式模式：只有 production_ready 的模組與它們之間的相依，幣別是新臺幣
+            out["modules"] = _production_modules(self.modules)
+            ready = set(production_ready_modules())
+            out["module_dependencies"] = {
+                k: list(v) for k, v in MODULE_DEPENDENCIES.items() if k in ready
+            }
+            out["default_config"] = dict(PRODUCTION_CONFIG)
         return out
 
 

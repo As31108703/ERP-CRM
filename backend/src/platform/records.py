@@ -165,10 +165,29 @@ def record_missing(code: str = "simulation_record_missing") -> Problem:
     return Problem(404, code, "找不到這個模擬世界的紀錄。")
 
 
+# 正式模式的命令管線把筆數上限放在 `Session.info`（一致性檢查的簽名只有 db 與工作區 id）
+PRODUCTION_LIMIT_KEY = "production_record_limit"
+
+
+def record_limit(db: Session) -> int | None:
+    """目前命令適用的每個集合筆數上限：模擬模式固定 500；正式模式是 `APP__RECORD_LIMIT`
+    （None 表示不限制），由命令管線寫進 `db.info[PRODUCTION_LIMIT_KEY]`。"""
+    if PRODUCTION_LIMIT_KEY in db.info:
+        return db.info[PRODUCTION_LIMIT_KEY]
+    return RECORD_LIMIT
+
+
+def within_limit(db: Session, count: int) -> bool:
+    limit = record_limit(db)
+    return limit is None or count <= limit
+
+
 def check_record_limit(db: Session, model: Any, workspace_id: str) -> None:
-    """集合（資料表）在該工作區的筆數不得超過 500，否則 422 record_limit。"""
+    """集合（資料表）在該工作區的筆數不得超過上限（見 `record_limit`），否則 422 record_limit。"""
+    if record_limit(db) is None:
+        return
     stmt = select(func.count()).select_from(model).where(model.workspace_id == workspace_id)
-    ensure(db.execute(stmt).scalar_one() <= RECORD_LIMIT, 422, "record_limit", "紀錄超出上限")
+    ensure(within_limit(db, db.execute(stmt).scalar_one()), 422, "record_limit", "紀錄超出上限")
 
 
 def check_safe(n: int) -> int:

@@ -1,0 +1,120 @@
+"""正式模式的角色與權限（細部設計 §5.5）。
+
+`ROLE_PERMISSIONS` 是產品規則本身（每個角色能做什麼），不是比對資料用的別名表；
+之後的子專案新增模組時，在同一張表加入新的權限。
+
+有效角色每次請求都重新計算（`effective_roles`），不做快取：成員被移除、角色被調整，
+下一個請求就生效。
+"""
+
+import uuid
+
+from sqlalchemy import text
+from sqlmodel import Session
+
+from src.core.problem import Problem
+from src.platform.context import CommandContext
+
+OWNER = "owner"
+ACCOUNTANT = "accountant"
+SALES = "sales"
+WAREHOUSE = "warehouse"
+BOOKKEEPER = "bookkeeper"
+
+_ALL = (OWNER, ACCOUNTANT, SALES, WAREHOUSE, BOOKKEEPER)
+
+
+def _granted(*roles: str) -> set[str]:
+    return set(roles)
+
+
+# 權限 → 擁有它的角色（照抄 §5.5 的表格，一列一個權限）
+_TABLE: dict[str, set[str]] = {
+    "crm:read": _granted(*_ALL),
+    "crm:write": _granted(OWNER, ACCOUNTANT, SALES),
+    "company:read": _granted(*_ALL),
+    "company:manage": _granted(OWNER),
+    "company:manage_members": _granted(OWNER),
+    "company:manage_engagements": _granted(OWNER, ACCOUNTANT),
+    "audit:read": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
+    "guide:write": _granted(OWNER, ACCOUNTANT, SALES, WAREHOUSE),
+}
+
+ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
+    role: frozenset(p for p, roles in _TABLE.items() if role in roles) for role in _ALL
+}
+
+# 公司內可以直接指派的角色。bookkeeper 在雲端版只能經由事務所委任取得（Task 7），
+# 自架版沒有事務所，改為公司內直接指派（§9 第 8 點）
+COMPANY_ROLES = (OWNER, ACCOUNTANT, SALES, WAREHOUSE)
+SELF_HOSTED_ROLES = (*COMPANY_ROLES, BOOKKEEPER)
+
+
+def assignable_roles(deployment: str) -> tuple[str, ...]:
+    return SELF_HOSTED_ROLES if deployment == "self_hosted" else COMPANY_ROLES
+
+
+def permissions_of(roles: frozenset[str]) -> frozenset[str]:
+    """角色的權限聯集；未知角色沒有任何權限。"""
+    out: set[str] = set()
+    for role in roles:
+        out |= ROLE_PERMISSIONS.get(role, frozenset())
+    return frozenset(out)
+
+
+def has(roles: frozenset[str], permission: str) -> bool:
+    return permission in permissions_of(roles)
+
+
+def check(ctx: CommandContext, permission: str) -> None:
+    """目前的有效角色沒有這個權限時 403 permission_denied。"""
+    if not has(ctx.roles, permission):
+        raise Problem(403, "permission_denied", "您的角色沒有這項操作的權限")
+
+
+def company_missing() -> Problem:
+    """不是公司成員、也不是有效的記帳士：與公司不存在相同，不透露公司是否存在。"""
+    return Problem(404, "company_missing", "找不到這家公司，或您沒有存取權")
+
+
+_MEMBER_ROLES = text(
+    """
+    SELECT r.role
+    FROM membership m
+    JOIN workspace w ON w.id = m.company_id
+    JOIN membership_role r ON r.company_id = m.company_id AND r.account_id = m.account_id
+    WHERE m.company_id = :company AND m.account_id = :account
+      AND m.status = 'active' AND w.archived_at IS NULL AND w.tax_id IS NOT NULL
+    """
+)
+
+
+def member_roles(db: Session, account_id: uuid.UUID, company_id: uuid.UUID) -> frozenset[str]:
+    """自己的 membership 角色（成員資格有效、公司未封存）。"""
+    rows = db.execute(_MEMBER_ROLES, {"company": company_id, "account": account_id})
+    return frozenset(rows.scalars())
+
+
+def _engagement_roles(
+    _db: Session, _account_id: uuid.UUID, _company_id: uuid.UUID
+) -> tuple[frozenset[str], uuid.UUID | None]:
+    """雲端版：有 active 委任，且本人是事務所的 firm_owner 或被指派的同仁 → bookkeeper。
+    事務所在 Task 7 加入，在此之前沒有任何委任。"""
+    return frozenset(), None
+
+
+def effective_roles(
+    db: Session, account_id: uuid.UUID, company_id: uuid.UUID
+) -> tuple[frozenset[str], uuid.UUID | None]:
+    """帳號在公司內的有效角色與（以記帳士身分進入時的）事務所 id。
+
+    來源依序為：
+    1. 自己的 membership 角色（自架版直接指派的 bookkeeper 也在這裡）；
+    2. 雲端版的事務所委任（Task 7）。
+    兩者都沒有時 404 company_missing。每次請求都重新計算。"""
+    roles = member_roles(db, account_id, company_id)
+    firm_roles, firm_id = _engagement_roles(db, account_id, company_id)
+    roles |= firm_roles
+    if not roles:
+        raise company_missing()
+    return roles, firm_id if firm_roles else None

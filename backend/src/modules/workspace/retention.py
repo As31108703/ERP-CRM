@@ -4,7 +4,7 @@
   沒帶 cookie 的 `/api/v1` 請求每次都會建立一列，不清會一直累積；
 - 公開展示模式另外把 72 小時無存取的 session 連同工作區、收據與業務資料整筆刪除。
 - 正式模式不刪任何公司資料：即使 public_demo 被設為 true（設定檢查已禁止）也不清除工作區；
-  另外清除失效的登入工作階段、過期的一次性權杖與閒置的登入節流計數。
+  另外清除失效的登入工作階段、過期的一次性權杖、閒置的登入節流計數與超過 24 小時的收據。
 """
 
 from datetime import datetime, timedelta
@@ -16,6 +16,7 @@ from sqlmodel import Session
 
 from src.core import clock
 from src.modules.auth import service as auth_service
+from src.platform import receipts
 from src.platform.context import WorkspaceRow, WorkspaceSessionRow
 
 RETENTION_HOURS = 72
@@ -109,7 +110,10 @@ def _job(engine: Engine, *, public_demo: bool) -> None:
 def _auth_job(engine: Engine) -> None:
     try:
         with Session(engine) as db:
-            auth_service.purge(db, clock.utcnow())
+            now = clock.utcnow()
+            auth_service.purge(db, now)
+            # 正式模式的冪等收據保留 24 小時
+            receipts.purge_production(db, now)
             db.commit()
     except Exception:
         logger.exception("清除失效的登入工作階段失敗")

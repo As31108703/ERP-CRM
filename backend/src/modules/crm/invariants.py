@@ -16,11 +16,20 @@ from src.modules.crm.service import (
     list_quotes,
     quote_digest,
 )
-from src.platform.records import LOST, RECORD_LIMIT, check_record_limit, crm_record_missing
+from src.platform.records import (
+    LOST,
+    check_record_limit,
+    crm_record_missing,
+    record_limit,
+    within_limit,
+)
 
 
 def check_record_limits(db: Session, workspace_id: str) -> None:
-    """每個通用紀錄集合與報價各最多 500 筆，否則 422 record_limit。"""
+    """每個通用紀錄集合與報價各最多 500 筆（正式模式依 APP__RECORD_LIMIT，預設不限制），
+    否則 422 record_limit。"""
+    if record_limit(db) is None:
+        return
     stmt = (
         select(func.count())
         .select_from(CrmRecordRow)
@@ -28,7 +37,7 @@ def check_record_limits(db: Session, workspace_id: str) -> None:
         .group_by(CrmRecordRow.collection)  # type: ignore[arg-type]
     )
     ensure(
-        all(n <= RECORD_LIMIT for n in db.execute(stmt).scalars()),
+        all(within_limit(db, n) for n in db.execute(stmt).scalars()),
         422,
         "record_limit",
         "紀錄超出上限",

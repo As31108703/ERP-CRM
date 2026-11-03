@@ -11,7 +11,13 @@
 from typing import Any
 
 from src.modules.guide.entity import GUIDED, GuideStateRow
-from src.modules.guide.flows import FLOWS, SETUP_STEPS, GuideFlow, GuideStep
+from src.modules.guide.flows import (
+    FLOWS,
+    PRODUCTION_SETUP_STEPS,
+    SETUP_STEPS,
+    GuideFlow,
+    GuideStep,
+)
 
 WORKSPACE_STEP = {
     "id": "workspace",
@@ -21,6 +27,12 @@ WORKSPACE_STEP = {
     "module": None,
     "kind": None,
     "done": True,
+}
+
+# 正式模式的第一步：建立公司（id 與模擬模式相同，前端以 id 判斷）
+PRODUCTION_WORKSPACE_STEP = WORKSPACE_STEP | {
+    "title": "建立公司",
+    "body": "已填好統一編號、公司名稱與產業，接著完成開店設定。",
 }
 
 
@@ -94,15 +106,43 @@ def evaluate(world: dict[str, Any], state: GuideStateRow | None) -> dict[str, An
     if state is None or state.mode != GUIDED:
         return full_view(modules)
     flows = available_flows(modules)
-
     needed = {sid for f in flows for sid in f.setup}
     setup = [s for s in SETUP_STEPS if s.id in needed and s.module in modules]
+    history = [h for h in world["history"] if h["version"] > state.started_version]
+    return _assemble(state, flows, setup, WORKSPACE_STEP, world, _records(world), history)
+
+
+def evaluate_production(
+    modules: list[str],
+    state: GuideStateRow | None,
+    records: dict[str, dict[str, Any]],
+    history: list[dict[str, Any]],
+    platform_modules: tuple[str, ...],
+) -> dict[str, Any]:
+    """正式模式的判定：不建整份快照，由呼叫端直接查詢 history（`version` 為 seq）與
+    result 所指的紀錄。第一段是 PRODUCTION_SETUP_STEPS 中模組已啟用（或屬於平台功能，
+    例如公司）的步驟；可用流程沿用相同的推導，目前沒有可跑的流程，第一段完成就解鎖。"""
+    if state is None or state.mode != GUIDED:
+        return full_view(modules)
+    flows = available_flows(modules)
+    enabled = set(modules) | set(platform_modules)
+    setup = [s for s in PRODUCTION_SETUP_STEPS if s.module in enabled]
+    history = [h for h in history if h["version"] > state.started_version]
+    return _assemble(state, flows, setup, PRODUCTION_WORKSPACE_STEP, {}, records, history)
+
+
+def _assemble(
+    state: GuideStateRow,
+    flows: list[GuideFlow],
+    setup: list[GuideStep],
+    first_step: dict[str, Any],
+    world: dict[str, Any],
+    records: dict[str, dict[str, Any]],
+    history: list[dict[str, Any]],
+) -> dict[str, Any]:
     flow = selected_flow(state, flows)
     flow_steps = list(flow.steps) if flow is not None else []
-
-    records = _records(world)
-    history = [h for h in world["history"] if h["version"] > state.started_version]
-    steps: list[dict[str, Any]] = [dict(WORKSPACE_STEP)]
+    steps: list[dict[str, Any]] = [dict(first_step)]
     blocked = False
     for stage, step in [("setup", s) for s in setup] + [("flow", s) for s in flow_steps]:
         done = not blocked and _step_done(step, world, records, history)

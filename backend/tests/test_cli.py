@@ -33,12 +33,21 @@ def _login(client: TestClient, email: str, password: str):
     return client.post(f"{AUTH}/login", json={"email": email, "password": password}, headers=ORIGIN)
 
 
-@pytest.mark.xfail(strict=True, reason="建立公司的服務在 Task 4 提供")
 def test_cli_create_owner_and_reset_password(
     make_prod_client, prod_settings: Settings, monkeypatch, capsys, outbox
 ):
     client = make_prod_client()
-    argv = ["create-owner", "--email", "boss@example.com", "--name", "老闆", "--company", "甲公司"]
+    argv = [
+        "create-owner",
+        "--email",
+        "boss@example.com",
+        "--name",
+        "老闆",
+        "--company",
+        "甲公司",
+        "--tax-id",
+        "22099131",
+    ]
     code, out, err = run(argv, prod_settings, monkeypatch, capsys, stdin=PASSWORD + "\n")
     assert code == 0, err
     assert PASSWORD not in out + err
@@ -56,10 +65,60 @@ def test_cli_create_owner_and_reset_password(
     )
     assert res.status_code == 200, res.text
 
-    argv2 = ["create-owner", "--email", "two@example.com", "--name", "二", "--company", "乙公司"]
+    argv2 = [
+        "create-owner",
+        "--email",
+        "two@example.com",
+        "--name",
+        "二",
+        "--company",
+        "乙公司",
+        "--tax-id",
+        "53100003",
+    ]
     code, out, err = run(argv2, prod_settings, monkeypatch, capsys, stdin=PASSWORD + "\n")
     assert code != 0
     assert "single_company" in err
+    # 交易整筆回滾：第二個帳號沒有留下來
+    assert _login(client, "two@example.com", PASSWORD).status_code == 401
+
+
+def test_cli_create_owner_rejects_bad_tax_id(prod_settings, prod_engine, monkeypatch, capsys):
+    argv = ["create-owner", "--email", "a@example.com", "--name", "甲", "--company", "甲"]
+    argv += ["--tax-id", "22099132"]
+    code, _out, err = run(argv, prod_settings, monkeypatch, capsys, stdin=PASSWORD + "\n")
+    assert code != 0
+    assert "tax_id_invalid" in err
+    with cli.session_for(prod_settings) as db:
+        assert db.execute(text("SELECT count(*) FROM account")).scalar_one() == 0
+
+
+def test_cli_invite_link(make_prod_client, prod_settings: Settings, monkeypatch, capsys):
+    """沒有寄信設定的自架版：印出邀請連結，被邀請的人以連結設定密碼並加入公司。"""
+    client = make_prod_client()
+    argv = ["invite-link", "keeper@example.com", "--role", "bookkeeper"]
+    code, _out, err = run(argv, prod_settings, monkeypatch, capsys)
+    assert code != 0
+    assert "company_missing" in err
+    owner = ["create-owner", "--email", "boss@example.com", "--name", "老闆", "--company", "甲"]
+    owner += ["--tax-id", "22099131"]
+    assert run(owner, prod_settings, monkeypatch, capsys, stdin=PASSWORD + "\n")[0] == 0
+    code, _out, err = run(
+        ["invite-link", "keeper@example.com", "--role", "admin"], prod_settings, monkeypatch, capsys
+    )
+    assert code != 0
+    assert "roles_invalid" in err
+    code, out, err = run(argv, prod_settings, monkeypatch, capsys)
+    assert code == 0, err
+    assert "/accept-invite#token=" in out
+    token = _TOKEN_RE.search(out).group(1)
+    res = client.post(
+        "/api/v1/company/invitations/signup",
+        json={"token": token, "password": PASSWORD, "display_name": "記帳士"},
+        headers=ORIGIN,
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["companies"][0]["roles"] == ["bookkeeper"]
 
 
 def test_cli_owner_account_and_reset_link(
@@ -130,6 +189,7 @@ def test_cli_create_owner_refused_on_cloud(prod_settings, prod_engine, monkeypat
         }
     )
     argv = ["create-owner", "--email", "a@example.com", "--name", "甲", "--company", "甲"]
+    argv += ["--tax-id", "22099131"]
     code, _out, err = run(argv, cloud, monkeypatch, capsys, stdin=PASSWORD + "\n")
     assert code != 0
     assert "自架版" in err

@@ -22,8 +22,9 @@ from typing import Any, NoReturn
 
 from fastapi import Request, Response
 from loguru import logger
-from sqlalchemy import delete, func, text
+from sqlalchemy import delete, func, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlmodel import Session, select
 
 from src.config.settings import Settings
@@ -170,11 +171,24 @@ def touch(
     now: datetime,
     rate_limit: int | None,
 ) -> None:
-    """計入帳號速率（鎖帳號列）後更新最後存取時間（鎖工作階段列）。呼叫端提交。"""
+    """計入帳號速率（鎖帳號列）後更新最後存取時間（鎖工作階段列）。呼叫端提交。
+
+    工作階段在讀取之後可能已被並行的請求作廢（登出、改密碼、再次驗證失敗過多）：
+    以條件式 `UPDATE … RETURNING` 更新，比對不到列時 401 auth_required，不會變成 500。"""
     if rate_limit is not None:
         throttle.hit_account(db, account.id, now, rate_limit)
-    session.last_seen_at = max(now, session.last_seen_at)
-    db.add(session)
+    seen = max(now, session.last_seen_at)
+    updated = db.execute(
+        update(AuthSessionRow)
+        .where(AuthSessionRow.id == session.id)  # type: ignore[arg-type]
+        .values(last_seen_at=seen)
+        .returning(AuthSessionRow.id)  # type: ignore[arg-type]
+        .execution_options(synchronize_session=False)
+    ).first()
+    if updated is None:
+        raise _auth_required()
+    # 只同步記憶體中的值，不讓 ORM 再送一次 UPDATE
+    set_committed_value(session, "last_seen_at", seen)
 
 
 def current_account(request: Request, db: Session) -> AccountRow | None:
@@ -243,6 +257,14 @@ def _create_session(ctx: AuthContext, account: AccountRow) -> AuthSessionRow:
     return session
 
 
+def start_session(ctx: AuthContext, account: AccountRow) -> AuthSessionRow:
+    """登入這個瀏覽器（新的工作階段與 csrf），並把它記為帳號的已知裝置。
+    用於能證明擁有信箱的流程（例如以邀請連結設定密碼）。"""
+    session = _create_session(ctx, account)
+    _remember_device(ctx, account)
+    return session
+
+
 def _drop_sessions(db: Session, account_id: uuid.UUID, keep: uuid.UUID | None = None) -> None:
     stmt = delete(AuthSessionRow).where(AuthSessionRow.account_id == account_id)
     if keep is not None:
@@ -260,9 +282,12 @@ def _account_out(account: AccountRow) -> dict[str, Any]:
     }
 
 
-def _memberships(_db: Session, _account: AccountRow) -> tuple[list[dict], list[dict]]:
-    """帳號可進入的公司與事務所：公司在 Task 4、事務所在 Task 7 加入，在此之前都是空的。"""
-    return [], []
+def _memberships(db: Session, account: AccountRow) -> tuple[list[dict], list[dict]]:
+    """帳號可進入的公司（有效成員資格）與事務所（Task 7 加入，在此之前是空的）。"""
+    # 公司模組依賴本模組（帳號與工作階段），在函式內匯入避免循環
+    from src.modules.company import service as company_service
+
+    return company_service.companies_of(db, account.id), []
 
 
 def session_payload(db: Session, account: AccountRow, session: AuthSessionRow) -> dict[str, Any]:

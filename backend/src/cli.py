@@ -1,12 +1,14 @@
 """正式模式的命令列工具：`python -m src.cli <子命令>`。
 
-- `create-owner --email E --name N --company C [--tax-id T]`：自架版第一次啟動時建立老闆帳號與公司。
+- `create-owner --email E --name N --company C --tax-id T [--industry retail|manufacturing]`：
+  自架版第一次啟動時建立老闆帳號與公司（統一編號必填，一個統一編號就是一家公司）。
   密碼從標準輸入讀取（終端機時以不回顯的方式詢問），不接受命令列參數，
   避免出現在行程列表與 shell 歷史；
 - `reset-password EMAIL`：沒有寄信設定時，印出一次性重設密碼連結（1 小時內有效）；
-- `invite-link EMAIL`：印出加入公司的邀請連結。
+- `invite-link EMAIL --role R [--role R ...]`：沒有寄信設定時，印出加入公司的邀請連結
+  （7 天內有效）；自架版只有一家公司，邀請一律加入這家公司。
 
-連結的網址開頭取自 `APP__ALLOWED_ORIGINS` 的第一個；沒有設定時只印出路徑。
+連結的網址開頭是 `APP__PUBLIC_URL`；沒有設定時只印出路徑。
 連結只印到標準輸出給執行的人，不寫進日誌。
 """
 
@@ -16,7 +18,7 @@ import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from sqlmodel import Session
+from sqlmodel import Session, col, select
 
 from src.config.settings import Settings
 from src.core import clock
@@ -24,6 +26,8 @@ from src.core.db import make_engine
 from src.core.problem import Problem
 from src.modules.auth import passwords, service, tokens
 from src.modules.auth.entity import AccountRow
+from src.modules.company import service as company_service
+from src.platform.context import WorkspaceRow
 from src.platform.instance import check_instance
 
 
@@ -71,10 +75,17 @@ def create_owner_account(
 
 
 def create_company(
-    db: Session, settings: Settings, account: AccountRow, name: str, tax_id: str | None
+    db: Session,
+    settings: Settings,
+    account: AccountRow,
+    name: str,
+    tax_id: str,
+    industry: str = "retail",
 ) -> None:
-    """以老闆身分建立公司。公司與成員由下一階段（Task 4）的公司服務提供。"""
-    raise CliError("not_available", "建立公司的功能尚未提供")
+    """以老闆身分建立公司（自架版已有公司時 409 single_company）。呼叫端負責提交。"""
+    company_service.create_company(
+        db, settings, account.id, tax_id=tax_id, name=name, industry=industry, now=clock.utcnow()
+    )
 
 
 def _read_password() -> str:
@@ -100,7 +111,7 @@ def _print_link(settings: Settings, purpose: tokens.Purpose, token: str, note: s
     print(note)
     print(link)
     if not service.public_origin(settings):
-        print("（未設定 APP__ALLOWED_ORIGINS，請在路徑前加上網站網址）")
+        print("（未設定 APP__PUBLIC_URL，請在路徑前加上網站網址）")
 
 
 def _create_owner(args: argparse.Namespace, settings: Settings) -> None:
@@ -109,7 +120,7 @@ def _create_owner(args: argparse.Namespace, settings: Settings) -> None:
     password = _read_password()
     with session_for(settings) as db:
         account = create_owner_account(db, settings, args.email, args.name, password)
-        create_company(db, settings, account, args.company, args.tax_id)
+        create_company(db, settings, account, args.company, args.tax_id, args.industry)
         db.commit()
     print("已建立老闆帳號與公司，請用 email 與密碼登入。")
 
@@ -123,8 +134,23 @@ def _reset_password(args: argparse.Namespace, settings: Settings) -> None:
 
 
 def _invite_link(args: argparse.Namespace, settings: Settings) -> None:
-    # 邀請要綁定公司與角色，由下一階段（Task 4）的公司服務提供
-    raise CliError("not_available", "邀請連結的功能尚未提供")
+    if settings.app.deployment != "self_hosted":
+        raise CliError("not_available", "invite-link 只用於自架版；雲端版請由公司設定寄出邀請")
+    roles = company_service.parse_roles(args.role, settings)
+    email, key = service.parse_email(args.email)
+    with session_for(settings) as db:
+        company = db.exec(
+            select(WorkspaceRow).where(
+                col(WorkspaceRow.tax_id).is_not(None), col(WorkspaceRow.archived_at).is_(None)
+            )
+        ).first()
+        if company is None:
+            raise CliError("company_missing", "尚未建立公司，請先執行 create-owner")
+        _row, token = company_service.issue_invitation(
+            db, company, email=email, key=key, roles=roles, invited_by=None, now=clock.utcnow()
+        )
+        db.commit()
+    _print_link(settings, "invite", token, "邀請連結（7 天內有效，只能使用一次）：")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -137,7 +163,10 @@ def _parser() -> argparse.ArgumentParser:
     owner.add_argument("--email", required=True)
     owner.add_argument("--name", required=True, help="顯示名稱")
     owner.add_argument("--company", required=True, help="公司名稱")
-    owner.add_argument("--tax-id", default=None, help="統一編號（選填）")
+    owner.add_argument("--tax-id", required=True, help="統一編號（8 碼）")
+    owner.add_argument(
+        "--industry", default="retail", help="產業範本：retail（零售）或 manufacturing（製造）"
+    )
     owner.set_defaults(run=_create_owner)
 
     reset = sub.add_parser("reset-password", help="印出一次性重設密碼連結")
@@ -146,6 +175,12 @@ def _parser() -> argparse.ArgumentParser:
 
     invite = sub.add_parser("invite-link", help="印出加入公司的邀請連結")
     invite.add_argument("email")
+    invite.add_argument(
+        "--role",
+        action="append",
+        required=True,
+        help="角色，可重複：owner、accountant、sales、warehouse、bookkeeper",
+    )
     invite.set_defaults(run=_invite_link)
     return parser
 

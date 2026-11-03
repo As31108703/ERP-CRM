@@ -13,10 +13,11 @@ from src.core.ids import new_id, token_hex
 from src.core.problem import Problem, ensure
 from src.modules.catalog.seed import seed_workspace
 from src.modules.catalog.templates import get_template, resolve_modules
+from src.modules.guide import production as guide_production
 from src.modules.guide.entity import GUIDED, add_state
 from src.modules.reports.service import build_report
 from src.modules.workspace.retention import RETENTION_HOURS
-from src.platform import registry
+from src.platform import permissions, registry
 from src.platform.context import CommandContext, HistoryRow, WorkspaceRow, WorkspaceSessionRow
 
 SCHEMA_VERSION = 1
@@ -143,7 +144,31 @@ def check_workspace_limit(db: Session, workspace_id: str) -> None:
     )
 
 
+def production_view(ctx: CommandContext) -> dict[str, Any]:
+    """正式模式的 `GET /api/v1/workspace/view`：只回傳公司基本資料、目前帳號在這家公司的
+    角色與權限、開放的模組、引導狀態與 csrf，不回傳整份快照與報表（細部設計 §9 第 4 點）。"""
+    company = ctx.require_workspace()
+    assert ctx.auth_session is not None
+    ready = set(registry.production_ready_modules())
+    return {
+        "mode": "production",
+        "company": {
+            "id": str(company.id),
+            "name": company.company_name,
+            "tax_id": company.tax_id,
+            "industry": company.industry,
+        },
+        "roles": sorted(ctx.roles),
+        "permissions": sorted(permissions.permissions_of(ctx.roles)),
+        "modules": [m for m in company.modules if m in ready],
+        "guide": guide_production.view(ctx.db, company),
+        "csrf": ctx.auth_session.csrf,
+    }
+
+
 def view(ctx: CommandContext) -> dict[str, Any]:
+    if ctx.mode == "production":
+        return production_view(ctx)
     row = ctx.session_row
     public_demo = ctx.settings.app.public_demo
     workspace = None

@@ -96,10 +96,12 @@ def register_final(name: str, check: Check) -> None:
     _FINALS[name] = check
 
 
-def final_invariants() -> list[Check]:
-    """依 FINAL_ORDER 排序；不在清單中的檢查排在最後，彼此維持登錄順序。"""
+def final_invariants(exclude: tuple[str, ...] = ()) -> list[Check]:
+    """依 FINAL_ORDER 排序；不在清單中的檢查排在最後，彼此維持登錄順序。`exclude` 的檢查略過。"""
     rank = {name: i for i, name in enumerate(FINAL_ORDER)}
-    names = sorted(_FINALS, key=lambda n: rank.get(n, len(FINAL_ORDER)))
+    names = sorted(
+        (n for n in _FINALS if n not in exclude), key=lambda n: rank.get(n, len(FINAL_ORDER))
+    )
     return [_FINALS[n] for n in names]
 
 

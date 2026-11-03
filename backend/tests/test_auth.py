@@ -811,7 +811,8 @@ def _routes(app) -> list[tuple[str, str]]:
         if route.path.startswith("/api/v1/_test"):
             continue
         name = route.path.removeprefix(f"{AUTH}/")
-        if name in PRE_SESSION:
+        # 沒有工作階段的路由（以邀請連結建立帳號也是，見 test_company）
+        if name in PRE_SESSION or route.path == "/api/v1/company/invitations/signup":
             continue
         path = re.sub(r"\{[^}]+\}", "x", route.path)
         for method in route.methods:
@@ -836,11 +837,16 @@ def test_production_routes_require_auth(prod: TestClient, outbox: list):
 
 
 def test_logged_in_without_company(prod: TestClient, outbox: list):
-    """公司在下一階段加入；在此之前已登入的帳號讀寫業務資料回 404 company_missing，
-    也不會建立模擬模式的 session。"""
+    """已登入但沒有公司：沒有指定公司時 422 company_required，指定一家沒有存取權的公司時
+    404 company_missing；業務資料不會被讀寫，也不會建立模擬模式的 session。"""
     csrf = logged_in(prod, outbox)
-    assert error(prod.get(VIEW)) == (404, "company_missing")
-    res = prod.post(CUSTOMERS, json={"name": "甲"}, headers={**ORIGIN, "x-csrf-token": csrf})
+    assert error(prod.get(VIEW)) == (422, "company_required")
+    other = {"X-Company-Id": "00000000-0000-4000-8000-000000000000"}
+    assert error(prod.get(VIEW, headers=other)) == (404, "company_missing")
+    headers = {**ORIGIN, "x-csrf-token": csrf, "Idempotency-Key": "k" * 16}
+    res = prod.post(CUSTOMERS, json={"name": "甲"}, headers=headers)
+    assert error(res) == (422, "company_required")
+    res = prod.post(CUSTOMERS, json={"name": "甲"}, headers=headers | other)
     assert error(res) == (404, "company_missing")
     res = prod.post(CUSTOMERS, json={"name": "甲"}, headers=ORIGIN)
     assert error(res) == (403, "csrf_invalid")

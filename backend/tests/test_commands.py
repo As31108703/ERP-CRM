@@ -192,12 +192,28 @@ def test_simulation_only_routes_hidden_in_production(make_prod_client, method: s
         ("POST", "/api/v1/guide/skip"),
     ],
 )
-def test_production_routes_reach_pipeline(make_prod_client, method: str, path: str):
-    """開放的命令照常進入管線，沒有 Origin 時由 Origin 檢查擋下。"""
+def test_production_routes_reach_pipeline(
+    make_prod_client, prod_engine: Engine, method: str, path: str
+):
+    """開放的命令照常進入管線（不是 404）。正式模式的順序是可用性 → 帳號 → 帳號速率 →
+    Origin＋CSRF → X-Company-Id：未登入時由帳號檢查擋下（401），已登入但沒有 Origin 時
+    由 Origin 檢查擋下（403），Origin 與 CSRF 正確但沒有指定公司時 422 company_required。"""
+    from tests.prod_helpers import ORIGIN, User
+
     client = make_prod_client()
     res = client.request(method, path, content=b"{}")
-    assert res.status_code == 403, res.text
-    assert res.json()["error"]["code"] == "origin_invalid"
+    assert (res.status_code, res.json()["error"]["code"]) == (401, "auth_required"), res.text
+    res = client.request(method, path, content=b"{}", headers={"Origin": ORIGIN})
+    assert (res.status_code, res.json()["error"]["code"]) == (401, "auth_required"), res.text
+
+    user = User(client.app, prod_engine, "a@example.com")
+    res = user.client.request(method, path, content=b"{}")
+    assert (res.status_code, res.json()["error"]["code"]) == (403, "origin_invalid"), res.text
+    res = user.client.request(method, path, content=b"{}", headers={"Origin": ORIGIN})
+    assert (res.status_code, res.json()["error"]["code"]) == (403, "csrf_invalid"), res.text
+    headers = {"Origin": ORIGIN, "x-csrf-token": user.csrf}
+    res = user.client.request(method, path, content=b"{}", headers=headers)
+    assert (res.status_code, res.json()["error"]["code"]) == (422, "company_required"), res.text
 
 
 @pytest.mark.parametrize(

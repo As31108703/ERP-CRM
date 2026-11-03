@@ -1,8 +1,9 @@
 """平台資料列與命令執行時的 context。"""
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from sqlalchemy import ARRAY, Column, DateTime, Text
 from sqlmodel import Field, Session, SQLModel
@@ -10,6 +11,9 @@ from sqlmodel import Field, Session, SQLModel
 from src.config.settings import Settings
 from src.core import clock
 from src.core.problem import Problem
+
+if TYPE_CHECKING:
+    from src.modules.auth.entity import AccountRow, AuthSessionRow
 
 
 def _tz() -> Column:  # type: ignore[type-arg]
@@ -37,10 +41,12 @@ class WorkspaceSessionRow(SQLModel, table=True):
 
 
 class WorkspaceRow(SQLModel, table=True):
+    """模擬工作區（有 session_id）或正式模式的公司（沒有 session_id、有統一編號）。"""
+
     __tablename__ = "workspace"
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
-    session_id: uuid.UUID
+    session_id: uuid.UUID | None = None
     generation_id: str
     industry: str
     company_name: str
@@ -48,6 +54,12 @@ class WorkspaceRow(SQLModel, table=True):
     template_version: int
     schema_version: int = 1
     created_at: datetime = Field(default_factory=_now, sa_column=_tz())
+    # 正式模式：統一編號、命令序號（每個命令加 1）、封存時間
+    tax_id: str | None = None
+    seq: int = 0
+    archived_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
 
 
 class HistoryRow(SQLModel, table=True):
@@ -59,15 +71,31 @@ class HistoryRow(SQLModel, table=True):
     result: str | None = None
     version: int
     created_at: datetime = Field(default_factory=_now, sa_column=_tz())
+    # 正式模式的命令序號（= workspace.seq）；模擬模式為 None
+    seq: int | None = None
 
 
 @dataclass
 class CommandContext:
+    """命令與讀取共用的 context。
+
+    模擬模式：`session_row` 是瀏覽器的 workspace_session，`workspace` 是它的工作區。
+    正式模式：`session_row` 為 None；身分是 `account`／`auth_session`，`workspace` 是請求
+    `X-Company-Id` 指定、且帳號有權存取的公司，`roles` 是每次請求重新計算的有效角色，
+    以記帳士身分進入時 `firm_id` 是事務所。"""
+
     db: Session
-    session_row: WorkspaceSessionRow
+    session_row: WorkspaceSessionRow | None
     workspace: WorkspaceRow | None
     now: datetime
     settings: Settings
+    mode: str = "simulation"
+    account: "AccountRow | None" = None
+    auth_session: "AuthSessionRow | None" = None
+    roles: frozenset[str] = frozenset()
+    firm_id: uuid.UUID | None = None
+    # 正式模式：提交之後才寄出的信（收件者, 主旨, 內容），以背景工作送出
+    mails: list[tuple[str, str, str]] = field(default_factory=list)
 
     @property
     def workspace_id(self) -> str:

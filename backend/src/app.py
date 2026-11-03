@@ -13,6 +13,7 @@ from src.modules.auth.router import router as auth_router
 from src.modules.backup.launch_kit import check_auto_setup_defaults
 from src.modules.backup.router import router as backup_router
 from src.modules.catalog.router import router as catalog_router
+from src.modules.company.router import router as company_router
 from src.modules.crm.router import router as crm_router
 from src.modules.guide.router import router as guide_router
 from src.modules.inventory.router import router as inventory_router
@@ -118,7 +119,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     register_error_handlers(app)
     for router in ROUTERS:
         app.include_router(router)
-    # 帳號與登入只存在於正式模式；模擬模式沒有這些路由（404）
+    # 帳號、登入與公司只存在於正式模式；模擬模式沒有這些路由（404）
     if settings.app.mode == "production":
         app.include_router(auth_router)
+        app.include_router(company_router)
     return app
