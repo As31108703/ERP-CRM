@@ -127,7 +127,9 @@ def _service_accepted(_world: World, service: Record) -> bool:
 
 
 def _service_paid(_world: World, service: Record) -> bool:
-    return service.get("paid_minor", 0) > 0
+    # 服務可以分期付款，付清才算完成
+    amount = service.get("amount_minor", 0)
+    return 0 < amount <= service.get("paid_minor", 0)
 
 
 def _work_order_reached(*statuses: str) -> Done:

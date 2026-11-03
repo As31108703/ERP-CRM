@@ -324,7 +324,7 @@ def test_general_requires_choice(api: ApiClient) -> None:
         409,
         "guide_flow_invalid",
     )
-    assert _error(api.mutate("POST", f"{GUIDE}/flow", {"flow": 1})) == (409, "guide_flow_invalid")
+    assert _error(api.mutate("POST", f"{GUIDE}/flow", {"flow": 1})) == (422, "payload_invalid")
     assert _error(api.mutate("POST", f"{GUIDE}/flow", {"flow": "sales", "x": 1})) == (
         422,
         "payload_invalid",
@@ -374,11 +374,22 @@ def test_service_flow_full_run(api: ApiClient) -> None:
     assert g["current"] == "pay"
     # 確認、交付的狀態已往後推進，前面的步驟仍算完成
     assert all(_done(g)[sid] for sid in ("confirm-service", "deliver", "accept"))
+    # 分期付款：只付一部分時「收款」還不算完成
     api.ok(
         "POST",
         f"{SERVICES}/{service}/pay",
-        {"buyer_wallet_id": ids["buyer"], "amount_minor": 30_000},
+        {"buyer_wallet_id": ids["buyer"], "amount_minor": 10_000},
     )
+    g = _guide(api)
+    assert g["current"] == "pay"
+    assert g["stage"] == "flow"
+    api.ok(
+        "POST",
+        f"{SERVICES}/{service}/pay",
+        {"buyer_wallet_id": ids["buyer"], "amount_minor": 20_000},
+    )
+    row = next(s for s in api.snapshot()["services"] if s["id"] == service)
+    assert 0 < row["amount_minor"] <= row["paid_minor"]
     g = _guide(api)
     assert g["stage"] == "done"
     assert g["flow_done"] == g["flow_total"] == 8
@@ -491,6 +502,38 @@ def test_import_sets_full(api: ApiClient) -> None:
     g = _guide(api)
     assert g["mode"] == "full"
     assert g["steps"] == []
+
+
+def test_restart_after_import_ignores_imported_history(api: ApiClient, make_client) -> None:
+    # 來源工作區累積大量 history，並把第一段與流程全部走完
+    api.setup("retail")
+    _fund(api, "business", 80_000)
+    product = _product(api, "測試燈具", "T-LAMP", 6_000, 2_000)
+    for _ in range(10):
+        _receive(api, product, 1)
+    buyer = _buyer(api)
+    _fund(api, buyer, 200_000)
+    order = _order(api, buyer, product, 2)
+    _pay(api, order)
+    _ship(api, order)
+    assert _guide(api)["stage"] == "done"
+    backup = api.get(EXPORT).json()
+    imported_max = max(h["version"] for h in backup["collections"]["history"])
+
+    other = ApiClient(make_client())
+    other.ok("POST", IMPORT, backup)
+    assert _guide(other)["mode"] == "full"
+    assert _version(other) > imported_max
+    restarted = _post(other, "restart")
+    done = _done(restarted)
+    assert done.pop("workspace") is True
+    assert not any(done.values())
+    assert restarted["current"] == "fund-business"
+    # 重新開啟後真正做的設定步驟照常打勾
+    _fund(other, "business", 1_000)
+    g = _guide(other)
+    assert _done(g)["fund-business"] is True
+    assert g["current"] == "receive"
 
 
 def test_clear_then_setup_is_guided(api: ApiClient) -> None:

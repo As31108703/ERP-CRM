@@ -144,6 +144,32 @@ def test_export_import_roundtrip(api: ApiClient) -> None:
     assert after["history"] == before["history"]
 
 
+def test_import_raises_session_version_past_imported_history(api: ApiClient, make_client) -> None:
+    """匯入到版本較低的 session 後，版本號不低於備份 history 的最大版本，
+    之後命令的 history 版本一定大於所有匯入的版本（history 依版本排序仍單調）。"""
+    _demo_world(api)
+    backup = _export(api)
+    imported_max = max(h["version"] for h in backup["collections"]["history"])
+
+    other = ApiClient(make_client())
+    other.setup("retail", company="新的店")
+    state = other.state()
+    assert state["version"] < imported_max
+    r = _import(other, backup)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["version"] == imported_max + 1
+    assert body["receipt"]["version"] == body["version"]
+    assert other.state()["version"] == body["version"] >= imported_max
+    buyer = _wallet(other.snapshot(), "buyer")["id"]
+    other.ok("POST", f"/api/v1/wallets/{buyer}/fund", {"amount_minor": 10})
+    history = other.snapshot()["history"]
+    assert history[-1]["action"] == "wallet.fund"
+    assert all(h["version"] < history[-1]["version"] for h in history[:-1])
+    versions = [h["version"] for h in history]
+    assert versions == sorted(versions)
+
+
 def test_import_replaces_other_workspace(api: ApiClient) -> None:
     """備份匯入到另一個工作區（不同 session）也整筆取代原本的資料。"""
     _demo_world(api)

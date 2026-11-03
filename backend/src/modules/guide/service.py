@@ -35,11 +35,15 @@ def _state(ctx: CommandContext) -> GuideStateRow:
     return load_state(ctx.db, ctx.require_workspace()) or add_state(ctx, FULL)
 
 
-def _save(ctx: CommandContext, state: GuideStateRow, **values: Any) -> dict[str, Any]:
+def _touch(ctx: CommandContext, state: GuideStateRow, **values: Any) -> None:
     for key, value in values.items():
         setattr(state, key, value)
     state.updated_at = ctx.now
     ctx.db.flush()
+
+
+def _save(ctx: CommandContext, state: GuideStateRow, **values: Any) -> dict[str, Any]:
+    _touch(ctx, state, **values)
     return view(ctx)
 
 
@@ -56,17 +60,36 @@ def restart(ctx: CommandContext, body: dict[str, Any]) -> dict[str, Any]:
 
 
 def choose_flow(ctx: CommandContext, body: dict[str, Any]) -> dict[str, Any]:
-    """`{flow}`：只能在 stage 為 choose 時選擇可用流程，否則 409 guide_flow_invalid。"""
-    ensure(set(body) == {"flow"}, 422, "payload_invalid", "參數不符")
-    current = view(ctx)
+    """`{flow}`：flow 須為字串（否則 422 payload_invalid）；只能在 stage 為 choose 時
+    選擇可用流程，否則 409 guide_flow_invalid。"""
+    ensure(
+        set(body) == {"flow"} and isinstance(body["flow"], str),
+        422,
+        "payload_invalid",
+        "參數不符",
+    )
+    workspace = ctx.require_workspace()
+    world = snapshot(ctx.db, workspace, ctx.session_row.version)
+    state = load_state(ctx.db, workspace)
+    current = evaluate(world, state)
     available = [f["id"] for f in current["available_flows"]]
-    if current["stage"] != "choose" or body["flow"] not in available:
+    # stage 為 choose 表示正在引導中，一定有引導狀態
+    if state is None or current["stage"] != "choose" or body["flow"] not in available:
         raise Problem(409, "guide_flow_invalid", "目前不能選擇這條流程")
-    return _save(ctx, _state(ctx), flow=body["flow"])
+    _touch(ctx, state, flow=body["flow"])
+    # 選定流程不改變任何紀錄，沿用同一份快照重新判定
+    return evaluate(world, state)
 
 
 def finish(ctx: CommandContext, body: dict[str, Any]) -> dict[str, Any]:
     """伺服器重新判定，兩段都完成時才進入完整模式，否則 409 guide_incomplete。"""
     _empty_body(body)
-    ensure(view(ctx)["stage"] == "done", 409, "guide_incomplete", "引導步驟尚未全部完成")
-    return _save(ctx, _state(ctx), mode=FULL)
+    workspace = ctx.require_workspace()
+    world = snapshot(ctx.db, workspace, ctx.session_row.version)
+    state = load_state(ctx.db, workspace)
+    ensure(
+        evaluate(world, state)["stage"] == "done", 409, "guide_incomplete", "引導步驟尚未全部完成"
+    )
+    state = state or add_state(ctx, FULL)
+    _touch(ctx, state, mode=FULL)
+    return evaluate(world, state)
