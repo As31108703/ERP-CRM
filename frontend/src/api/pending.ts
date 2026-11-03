@@ -12,11 +12,16 @@ export interface PendingOperation {
   path: string;
   body: unknown;
   version: number;
+  /** 正式模式：送出時的公司（重送時沿用，收據以公司為範圍）。模擬模式沒有這個欄位。 */
+  companyId?: string;
+  /** 正式模式：被修改紀錄的 row_version（`If-Match-Record`）；建立新紀錄時沒有。 */
+  recordVersion?: number;
 }
 
 const KEY_PATTERN = /^[A-Za-z0-9_-]{8,100}$/;
 // 只允許同源的 API 路徑，避免被竄改的暫存資料把請求送到別處
 const PATH_PATTERN = /^\/api\/(v1\/)?[A-Za-z0-9_\-/.]+$/;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function byteLength(text: string): number {
   return new TextEncoder().encode(text).length;
@@ -34,6 +39,8 @@ export function isValidPending(value: unknown): value is PendingOperation {
     !p.path.includes("..") &&
     Number.isSafeInteger(p.version) &&
     (p.version as number) >= 0 &&
+    (p.companyId === undefined || (typeof p.companyId === "string" && UUID_PATTERN.test(p.companyId))) &&
+    (p.recordVersion === undefined || (Number.isSafeInteger(p.recordVersion) && (p.recordVersion as number) >= 0)) &&
     "body" in p &&
     byteLength(JSON.stringify(p.body ?? null)) <= PENDING_BODY_LIMIT
   );

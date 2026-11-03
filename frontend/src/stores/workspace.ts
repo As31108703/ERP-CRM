@@ -1,8 +1,20 @@
 import { defineStore } from "pinia";
 import { computed, ref } from "vue";
-import { ApiError, get, mutate, retryPending, setSession, upload as uploadRequest, type UploadHandlers } from "../api/client";
+import {
+  ApiError,
+  get,
+  getMode,
+  mutate,
+  retryPending,
+  setCsrf,
+  setSession,
+  upload as uploadRequest,
+  type MutateOptions,
+  type UploadHandlers,
+} from "../api/client";
 import { readPending, type MutateMethod, type PendingOperation } from "../api/pending";
-import type { MutationResult, TemplatesResponse, Workbench, WorkspaceView } from "../api/types";
+import type { MutationResult, ProductionView, TemplatesResponse, Workbench, WorkspaceView } from "../api/types";
+import { authErrorMessage } from "../lib/authErrors";
 import { useGuideStore } from "./guide";
 
 export const API = {
@@ -16,9 +28,12 @@ export const PENDING_BLOCKED = "上次操作的結果尚未確認，請先按「
 export const BUSY_BLOCKED = "上一個操作仍在處理中，請稍候。";
 export const NO_VIEW_BLOCKED = "尚未取得工作區狀態，請按「重新讀取」。";
 export const SAVED_MESSAGE = "已儲存模擬操作。";
+export const SAVED_PRODUCTION_MESSAGE = "已儲存。";
 export const RECOVERED_MESSAGE = "已確認並恢復原操作。";
 
 function messageOf(err: unknown): string {
+  // 正式模式的帳號／公司錯誤改用白話說明（模擬模式維持原本的訊息）
+  if (getMode() === "production") return authErrorMessage(err);
   if (err instanceof ApiError) return err.message;
   return "發生未預期的錯誤，請重新讀取。";
 }
@@ -35,6 +50,8 @@ async function optional<T>(path: string): Promise<T | null> {
 
 export const useWorkspaceStore = defineStore("workspace", () => {
   const view = ref<WorkspaceView | null>(null);
+  /** 正式模式的 view（公司、角色、權限、模組、引導與 csrf）；模擬模式一律為 null，`view` 則相反。 */
+  const companyView = ref<ProductionView | null>(null);
   const templates = ref<TemplatesResponse | null>(null);
   const workbench = ref<Workbench | null>(null);
   const busy = ref(false);
@@ -49,7 +66,9 @@ export const useWorkspaceStore = defineStore("workspace", () => {
    * 已讀取過但沒有 view（請求失敗）：狀態未知，不能當成「沒有工作區」導向 /build，
    * 由 App 顯示錯誤與「重新讀取」。
    */
-  const loadFailed = computed(() => loaded.value && view.value === null);
+  const loadFailed = computed(
+    () => loaded.value && (getMode() === "production" ? companyView.value === null : view.value === null),
+  );
 
   let firstLoad: Promise<void> | null = null;
 
@@ -58,6 +77,7 @@ export const useWorkspaceStore = defineStore("workspace", () => {
    * 只記錄錯誤，不得丟棄 view。沒有工作區時不讀 workbench。
    */
   async function refresh(): Promise<void> {
+    if (getMode() === "production") return refreshProduction();
     const failures: unknown[] = [];
     try {
       const [v, t] = await Promise.allSettled([
@@ -93,6 +113,32 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     }
   }
 
+  /**
+   * 正式模式：view 只有公司資料與 csrf（沒有快照與版本號），不讀 workbench。
+   * 請求由 api client 帶上目前公司的 `X-Company-Id`。
+   */
+  async function refreshProduction(): Promise<void> {
+    try {
+      const [v, t] = await Promise.allSettled([get<ProductionView>(API.view), optional<TemplatesResponse>(API.templates)]);
+      const failures: unknown[] = [];
+      if (v.status === "fulfilled" && v.value) {
+        companyView.value = v.value;
+        setCsrf(v.value.csrf);
+      } else {
+        companyView.value = null;
+        if (v.status === "rejected") failures.push(v.reason);
+      }
+      if (t.status === "fulfilled") templates.value = t.value;
+      else failures.push(t.reason);
+      workbench.value = null;
+      await useGuideStore().load();
+      error.value = failures.length ? messageOf(failures[0]) : "";
+    } finally {
+      pending.value = readPending();
+      loaded.value = true;
+    }
+  }
+
   /** 第一次讀取完成前，路由守衛等待這個 promise，避免在狀態未知時誤導向。 */
   function ready(): Promise<void> {
     if (loaded.value) return Promise.resolve();
@@ -119,7 +165,7 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     if (designPreview.value) return DESIGN_PREVIEW_BLOCKED;
     if (busy.value) return BUSY_BLOCKED;
     if (pending.value) return PENDING_BLOCKED;
-    if (!view.value) return NO_VIEW_BLOCKED;
+    if (getMode() === "production" ? !companyView.value : !view.value) return NO_VIEW_BLOCKED;
     return null;
   }
 
@@ -150,13 +196,20 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     }
   }
 
-  async function run<T = MutationResult>(method: MutateMethod, path: string, body: unknown): Promise<T | null> {
+  /** `options.recordVersion`：正式模式修改既有紀錄時的 row_version（送 `If-Match-Record`）。 */
+  async function run<T = MutationResult>(
+    method: MutateMethod,
+    path: string,
+    body: unknown,
+    options?: MutateOptions,
+  ): Promise<T | null> {
     const blocked = blockedReason();
     if (blocked) {
       error.value = blocked;
       return null;
     }
-    return execute(() => mutate<T>(method, path, body), SAVED_MESSAGE);
+    const saved = getMode() === "production" ? SAVED_PRODUCTION_MESSAGE : SAVED_MESSAGE;
+    return execute(() => mutate<T>(method, path, body, options), saved);
   }
 
   /** 大型寫入（備份匯入）：與 run 相同的鎖定與重新讀取規則，另外回報上傳進度。 */
@@ -184,8 +237,20 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     message.value = "";
   }
 
+  /** 切換公司或登出時丟掉上一家公司的資料，下次 ready() 重新讀取。 */
+  function reset(): void {
+    view.value = null;
+    companyView.value = null;
+    workbench.value = null;
+    error.value = "";
+    message.value = "";
+    loaded.value = false;
+    firstLoad = null;
+  }
+
   return {
     view,
+    companyView,
     templates,
     workbench,
     busy,
@@ -205,5 +270,6 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     formBlockedReason,
     setDesignPreview,
     dismissMessage,
+    reset,
   };
 });

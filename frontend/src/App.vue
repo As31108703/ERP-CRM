@@ -2,8 +2,10 @@
 import { computed, watch } from "vue";
 import { RouterView, useRoute, useRouter } from "vue-router";
 import { pendingStorageVolatile } from "./api/pending";
+import AuthLayout from "./modules/auth/AuthLayout.vue";
 import GlobalSearch from "./modules/overview/GlobalSearch.vue";
 import QuickCreate from "./modules/overview/QuickCreate.vue";
+import { useAuthStore } from "./stores/auth";
 import { useGuideStore } from "./stores/guide";
 import { useUiStore } from "./stores/ui";
 import { NO_VIEW_BLOCKED, useWorkspaceStore } from "./stores/workspace";
@@ -14,6 +16,11 @@ const store = useWorkspaceStore();
 const ui = useUiStore();
 const route = useRoute();
 const router = useRouter();
+const auth = useAuthStore();
+/** 正式模式的登入、註冊與信件連結頁：不用工作台外殼。 */
+const bare = computed(() => auth.isProduction && (route.meta.auth === "guest" || route.meta.auth === "public"));
+/** 帳號設定、建立公司：需要登入但不需要公司資料，不等 view。 */
+const accountPage = computed(() => auth.isProduction && route.meta.auth === "account");
 const volatile = computed(() => store.pending !== null && pendingStorageVolatile());
 const targeted = computed(
   () =>
@@ -47,7 +54,10 @@ function clearTarget(): void {
 </script>
 
 <template>
-  <AppShell @search="ui.openSearch()" @quick-create="ui.openQuickCreate()">
+  <AuthLayout v-if="bare">
+    <RouterView />
+  </AuthLayout>
+  <AppShell v-else @search="ui.openSearch()" @quick-create="ui.openQuickCreate()">
     <template #notices>
       <template v-if="store.loaded">
         <Toast v-if="store.error && !store.loadFailed" tone="danger" title="操作尚未完成">
@@ -71,14 +81,17 @@ function clearTarget(): void {
         </Toast>
       </template>
     </template>
-    <p v-if="!store.loaded" class="app-loading">
+    <RouterView v-if="accountPage" />
+    <p v-else-if="!store.loaded" class="app-loading">
       <span class="app-loading__orbit" aria-hidden="true" />
-      準備你的測試工作區
+      {{ auth.isProduction ? "正在讀取公司資料" : "準備你的測試工作區" }}
     </p>
     <section v-else-if="store.loadFailed" class="app-failed" role="alert" data-testid="load-failed">
-      <h1 class="app-failed__title">無法取得工作區狀態</h1>
+      <h1 class="app-failed__title">{{ auth.isProduction ? "無法取得公司資料" : "無法取得工作區狀態" }}</h1>
       <p>{{ store.error || NO_VIEW_BLOCKED }}</p>
-      <p class="app-failed__note">工作區資料沒有變動，請稍候再按「重新讀取」。</p>
+      <p class="app-failed__note">
+        {{ auth.isProduction ? "資料沒有變動，請稍候再按「重新讀取」。" : "工作區資料沒有變動，請稍候再按「重新讀取」。" }}
+      </p>
       <button type="button" class="btn btn--primary" data-testid="load-retry" :disabled="store.busy" @click="store.refresh()">
         重新讀取
       </button>

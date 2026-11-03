@@ -1,4 +1,4 @@
-import { ApiError, decodeError, inflight } from "../api/client";
+import { ApiError, companyHeaders, decodeError, inflight } from "../api/client";
 
 /** 物件網址保留一下再釋放，讓瀏覽器有時間開始下載。 */
 export const REVOKE_DELAY_MS = 1000;
@@ -12,7 +12,9 @@ export async function downloadFile(url: string, filename: string): Promise<strin
   try {
     let res: Response;
     try {
-      res = await fetch(url, { credentials: "same-origin" });
+      // 正式模式帶 X-Company-Id；模擬模式的請求維持原樣
+      const headers = companyHeaders();
+      res = await fetch(url, Object.keys(headers).length ? { credentials: "same-origin", headers } : { credentials: "same-origin" });
     } catch {
       return new ApiError(0, "network_error", "無法連線到伺服器，請確認網路後再試。").message;
     }

@@ -1,0 +1,62 @@
+/* 帳號頁共用樣式：置中的卡片與表單。 */
+.auth-card {
+  width: min(440px, 100%);
+  display: grid;
+  gap: 16px;
+  padding: calc(var(--pad) * 1.25);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  clip-path: var(--panel-clip);
+}
+.auth-card__title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1.35rem;
+  letter-spacing: 0.04em;
+}
+.auth-card__lead {
+  margin: 0;
+  color: var(--ink-dim);
+}
+.auth-form {
+  display: grid;
+  gap: 12px;
+}
+.auth-form input {
+  width: 100%;
+}
+.auth-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  font-size: 0.9rem;
+}
+.auth-links a {
+  color: var(--accent);
+}
+.auth-error {
+  margin: 0;
+  padding: 8px 12px;
+  border-left: 3px solid var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
+.auth-ok {
+  margin: 0;
+  padding: 8px 12px;
+  border-left: 3px solid var(--ok);
+  background: color-mix(in srgb, var(--ok) 10%, transparent);
+}
+.auth-hint-warn {
+  color: var(--warn);
+}
+.auth-section {
+  display: grid;
+  gap: 12px;
+  padding: var(--pad);
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.auth-section__title {
+  margin: 0;
+  font-size: 1.05rem;
+}
