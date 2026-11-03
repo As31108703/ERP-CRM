@@ -8,9 +8,17 @@ export function setupOnly(g: Guide): boolean {
   return g.stage === "choose" || (g.stage === "done" && (g.flow === null || g.flow_total === 0));
 }
 
+/** 第一段結束的文案；首頁里程碑、提示列與結束卡片共用這一份。 */
+export const SETUP_COMPLETE = "開店設定完成";
+
+/** 第一段已完成、第二段尚在進行（選流程或跑流程）：首頁顯示「開店設定完成」里程碑。 */
+export function setupFinished(g: Guide): boolean {
+  return g.stage === "choose" || g.stage === "flow";
+}
+
 /** 段落完成時的標題：只完成開店設定，或真的跑完一條流程。 */
 export function completionHeading(g: Guide): string {
-  return setupOnly(g) ? "開店設定完成" : "你完成了一筆完整交易";
+  return setupOnly(g) ? SETUP_COMPLETE : "你完成了一筆完整交易";
 }
 
 /** 步驟在所屬段落內的位置：「第 n 步／共 m 步」的 n 與 m 依當前段落計算。 */

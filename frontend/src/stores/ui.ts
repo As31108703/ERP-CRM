@@ -4,6 +4,7 @@ import { useRouter, type Router } from "vue-router";
 import type { RoleViewId, TargetRef, WorkspaceView } from "../api/types";
 import { findRow, isRecordKind, modulePath, moduleOfKind, RECORD_KINDS, targetLocation } from "../lib/records";
 import { safeSession } from "../lib/storage";
+import { useGuideStore } from "./guide";
 import { useWorkspaceStore } from "./workspace";
 
 export const PIN_LIMIT = 24;
@@ -182,8 +183,9 @@ export const useUiStore = defineStore("ui", () => {
   const searchOpen = ref(false);
   const quickCreateOpen = ref(false);
 
+  /** 全站搜尋：新手引導期間不開啟（設計 §6：解鎖後才出現）。 */
   function openSearch(): boolean {
-    if (!workspace.hasWorkspace) return false;
+    if (!workspace.hasWorkspace || useGuideStore().active) return false;
     quickCreateOpen.value = false;
     searchOpen.value = true;
     return true;

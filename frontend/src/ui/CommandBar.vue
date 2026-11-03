@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from "vue";
 import { RouterLink, useRouter } from "vue-router";
+import { useGuideStore } from "../stores/guide";
 import { usePreferencesStore, type Density, type FontScale, type SchemePref } from "../stores/preferences";
 import { useWorkspaceStore } from "../stores/workspace";
 import { ICONS } from "./icons";
@@ -10,6 +11,7 @@ import StatusSignal from "./StatusSignal.vue";
 const emit = defineEmits<{ search: []; "quick-create": [] }>();
 
 const store = useWorkspaceStore();
+const guide = useGuideStore();
 const prefs = usePreferencesStore();
 const router = useRouter();
 
@@ -94,7 +96,7 @@ function browseThemes(): void {
 
     <div class="cbar__actions">
       <button
-        v-if="store.hasWorkspace"
+        v-if="store.hasWorkspace && !guide.active"
         type="button"
         class="btn btn--ghost cbar__search"
         aria-label="搜尋工作區"

@@ -2,7 +2,7 @@ import { defineStore } from "pinia";
 import { computed, ref } from "vue";
 import { ApiError, get, preference } from "../api/client";
 import type { Guide, GuideStepView } from "../api/types";
-import { modulePath } from "../lib/records";
+import { moduleOfKind, modulePath } from "../lib/records";
 import { useWorkspaceStore } from "./workspace";
 
 export const GUIDE_API = {
@@ -46,13 +46,14 @@ export const useGuideStore = defineStore("guide", () => {
   });
 
   /**
-   * 步驟對應的頁面：`modulePath(step.module)`。沒有模組的步驟（例如「建立工作區」，
-   * module 為 null）或模組未啟用的步驟沒有自己的模組頁，回到引導首頁。
+   * 步驟對應的頁面。有紀錄種類時依 `moduleOfKind(kind, modules)` 決定（例如報價在啟用服務模組時
+   * 歸到服務頁），與搜尋、釘選前往紀錄的規則一致；沒有種類時用步驟的 `module`。
+   * 沒有模組的步驟（例如「建立工作區」）或模組未啟用時沒有自己的頁面，回到引導首頁。
    */
   function stepPath(step: GuideStepView): string {
-    if (step.module === null) return GUIDE_HOME;
     const modules = useWorkspaceStore().view?.workspace?.modules ?? [];
-    return modules.includes(step.module) ? modulePath(step.module) : GUIDE_HOME;
+    const module = (step.kind !== null && moduleOfKind(step.kind, modules)) || step.module;
+    return module && modules.includes(module) ? modulePath(module) : GUIDE_HOME;
   }
 
   let seq = 0;

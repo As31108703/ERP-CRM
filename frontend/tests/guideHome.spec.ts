@@ -214,6 +214,24 @@ describe("guide home", () => {
     expect(wrapper.find("[data-testid=flow-picker]").exists()).toBe(false);
     expect(wrapper.get("[data-testid=guide-progress]").text()).toContain("完成一筆銷售");
     expect(wrapper.get("[data-testid=guide-step-card]").text()).toContain("步驟標題-pay");
+    // FlowPicker 卸載後焦點不能掉回 body，並以 aria-live 宣告新狀態。
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement?.textContent).toContain("步驟標題-pay");
+    expect(wrapper.get("[data-testid=guide-status]").attributes("aria-live")).toBe("polite");
+    expect(wrapper.get("[data-testid=guide-status]").text()).toContain("完成一筆銷售");
+  });
+
+  it("step without its own page shows a hint instead of an action", async () => {
+    stubFetch({});
+    const g = setupGuide({
+      steps: [...SETUP_STEPS(2).slice(0, 2), step("bom", "setup", "manufacturing", "bom", false)],
+      current: "bom",
+      setup_total: 3,
+    });
+    const { wrapper } = await mountPage("/overview", g);
+    const card = wrapper.get("[data-testid=guide-step-card]");
+    expect(card.find("[data-testid=guide-step-go]").exists()).toBe(false);
+    expect(card.get("[data-testid=guide-step-hint]").text()).toContain("跳過引導");
   });
 
   it("setup complete message", async () => {
@@ -295,6 +313,11 @@ describe("guide home", () => {
 
     const full = await mountPage("/overview", fullGuide());
     expect(full.wrapper.html()).toBe(expected);
+    // 完整首頁的各區塊都要在（教學數需展開才讀取、收合鈕只在隱藏上手引導時出現，不列入）。
+    for (const id of FULL_ONLY.filter((x) => x !== "first-run-reopen" && x !== "learning-path-count")) {
+      expect(full.wrapper.find(`[data-testid=${id}]`).exists(), id).toBe(true);
+    }
+    expect(full.wrapper.findAll("[data-testid=module-tile]")).toHaveLength(5);
   });
 });
 

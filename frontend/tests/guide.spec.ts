@@ -6,11 +6,22 @@ import App from "../src/App.vue";
 import { setSession } from "../src/api/client";
 import type { Guide, GuideStepView } from "../src/api/types";
 import { useGuideStore } from "../src/stores/guide";
+import { useUiStore } from "../src/stores/ui";
 import { useWorkspaceStore } from "../src/stores/workspace";
 import { json } from "./overviewHarness";
 import { flush, workspace } from "./pageHarness";
 
+/** 掛載過的 App 在每個測試後卸載，避免殘留的鍵盤監聽影響下一個測試。 */
+const mounted: { unmount: () => void }[] = [];
+
 afterEach(() => {
+  for (const w of mounted.splice(0)) {
+    try {
+      w.unmount();
+    } catch {
+      // 測試中已自行卸載
+    }
+  }
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   document.body.innerHTML = "";
@@ -90,6 +101,7 @@ async function mountApp(path: string, guide: Guide | null) {
   await router.push(path);
   await router.isReady();
   const wrapper = mount(App, { global: { plugins: [router] }, attachTo: document.body });
+  mounted.push(wrapper);
   await flush();
   return { wrapper, router, store, g };
 }
@@ -248,6 +260,70 @@ describe("guide", () => {
     const g = useGuideStore();
     expect(g.stepPath(step("workspace", "setup", null, null, true))).toBe("/overview");
     expect(g.stepPath(step("customer", "setup", "crm", "customer", true))).toBe("/m/crm");
+  });
+
+  it("step page follows the record kind", () => {
+    setActivePinia(createPinia());
+    const store = useWorkspaceStore();
+    store.view = { workspace: workspace({ modules: ["crm", "services", "sales"] }), csrf: "c", version: 1 };
+    const g = useGuideStore();
+    // 報價在啟用服務模組時歸到服務頁（moduleOfKind），不是步驟上的 crm。
+    expect(g.stepPath(step("quote", "flow", "crm", "quote", false))).toBe("/m/services");
+    store.view = { workspace: workspace({ modules: ["crm", "sales"] }), csrf: "c", version: 1 };
+    expect(g.stepPath(step("quote", "flow", "crm", "quote", false))).toBe("/m/crm");
+    // 種類對應的模組未啟用：回到引導首頁。
+    expect(g.stepPath(step("order", "flow", "sales", "order", false))).toBe("/m/sales");
+    expect(g.stepPath(step("bom", "flow", "manufacturing", "bom", false))).toBe("/overview");
+    // 沒有種類時沿用 module。
+    expect(g.stepPath(step("misc", "flow", "sales", null, false))).toBe("/m/sales");
+    expect(g.stepPath(step("misc", "flow", "inventory", null, false))).toBe("/overview");
+  });
+
+  it("guide bar treats the kind page as the current step page", async () => {
+    const quoteGuide = setupGuide({
+      stage: "flow",
+      flow: "service",
+      steps: [...setupGuide().steps.map((s) => ({ ...s, done: true })), step("quote", "flow", "crm", "quote", false)],
+      current: "quote",
+      setup_done: 5,
+      flow_total: 1,
+    });
+    const { wrapper, router } = await mountApp("/m/services", quoteGuide);
+    expect(wrapper.get("[data-testid=guide-bar]").text()).toContain("第 1 步／共 1 步");
+    expect(wrapper.find("[data-testid=guide-return]").exists()).toBe(false);
+    await router.push("/m/crm");
+    await flush();
+    expect(wrapper.get("[data-testid=guide-return]").attributes("href")).toBe("/m/services");
+  });
+
+  it("guided mode hides global search and its shortcut", async () => {
+    const { wrapper } = await mountApp("/overview", setupGuide());
+    const ui = useUiStore();
+    expect(wrapper.findAll("button").some((b) => b.text().includes("搜尋工作區"))).toBe(false);
+    expect(wrapper.findAll("button").some((b) => b.text().includes("快速新增"))).toBe(true);
+    const event = new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true, cancelable: true });
+    document.body.dispatchEvent(event);
+    await flush();
+    expect(ui.searchOpen).toBe(false);
+    expect(event.defaultPrevented).toBe(false);
+    expect(ui.openSearch()).toBe(false);
+  });
+
+  it("full mode keeps global search and its shortcut", async () => {
+    const { wrapper } = await mountApp("/overview", FULL_GUIDE);
+    const ui = useUiStore();
+    expect(wrapper.findAll("button").some((b) => b.text().includes("搜尋工作區"))).toBe(true);
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true, cancelable: true }));
+    await flush();
+    expect(ui.searchOpen).toBe(true);
+  });
+
+  it("guide error clears on navigation", async () => {
+    const { g, router } = await mountApp("/settings", FULL_GUIDE);
+    g.error = "舊的錯誤";
+    await router.push("/m/sales");
+    await flush();
+    expect(g.error).toBe("");
   });
 
   it("desktop guide bar starts expanded", async () => {

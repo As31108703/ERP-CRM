@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { ApiError, get } from "../../api/client";
 import type { SearchItem, SearchResponse } from "../../api/types";
 import { moduleLabel } from "../../lib/modules";
+import { useGuideStore } from "../../stores/guide";
 import { useUiStore } from "../../stores/ui";
 import { useWorkspaceStore } from "../../stores/workspace";
 import Dialog from "../../ui/Dialog.vue";
@@ -18,6 +19,7 @@ const DEBOUNCE_MS = 150;
 
 const store = useWorkspaceStore();
 const ui = useUiStore();
+const guide = useGuideStore();
 
 const open = computed(() => ui.searchOpen && store.hasWorkspace);
 const query = ref("");
@@ -117,7 +119,7 @@ function typing(target: EventTarget | null): boolean {
 
 function onKey(event: KeyboardEvent): void {
   if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== "k") return;
-  if (!store.hasWorkspace || typing(event.target)) return;
+  if (!store.hasWorkspace || guide.active || typing(event.target)) return;
   if (document.querySelector("[data-erpcrm-dialog]")) return;
   event.preventDefault();
   ui.openSearch();

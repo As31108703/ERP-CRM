@@ -4,6 +4,7 @@ import { RouterView, useRoute, useRouter } from "vue-router";
 import { pendingStorageVolatile } from "./api/pending";
 import GlobalSearch from "./modules/overview/GlobalSearch.vue";
 import QuickCreate from "./modules/overview/QuickCreate.vue";
+import { useGuideStore } from "./stores/guide";
 import { useUiStore } from "./stores/ui";
 import { NO_VIEW_BLOCKED, useWorkspaceStore } from "./stores/workspace";
 import AppShell from "./ui/AppShell.vue";
@@ -26,6 +27,15 @@ watch(
   () => store.loadFailed,
   (failed, was) => {
     if (was && !failed) void router.replace({ path: route.path, query: route.query, hash: route.hash, force: true });
+  },
+);
+
+// 引導的寫入錯誤只屬於發生時的那一頁；換頁就清掉，避免舊訊息出現在別頁。
+const guide = useGuideStore();
+watch(
+  () => route.path,
+  () => {
+    guide.error = "";
   },
 );
 

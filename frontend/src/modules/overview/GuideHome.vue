@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick } from "vue";
+import { computed, nextTick, ref } from "vue";
 import { RouterLink } from "vue-router";
 import type { Guide } from "../../api/types";
-import { completionHeading, setupOnly, stepPosition } from "../../lib/guide";
+import { completionHeading, SETUP_COMPLETE, setupFinished, setupOnly, stepPosition } from "../../lib/guide";
 import { modulePath } from "../../lib/records";
 import { GUIDE_HOME, useGuideStore } from "../../stores/guide";
 import { useWorkspaceStore } from "../../stores/workspace";
@@ -42,8 +42,8 @@ const step = computed(() => {
   return { ...current, n, m, path: path === GUIDE_HOME ? null : path };
 });
 
-/** 第一段已完成（正在選流程或跑流程）時的里程碑。 */
-const setupComplete = computed(() => g.value?.stage === "choose" || g.value?.stage === "flow");
+const setupComplete = computed(() => (g.value ? setupFinished(g.value) : false));
+const stepCard = ref<HTMLElement | null>(null);
 const reportsPath = modulePath("reports");
 
 async function focusHeading(): Promise<void> {
@@ -55,8 +55,12 @@ async function finish(): Promise<void> {
   if (await guide.finish()) await focusHeading();
 }
 
+/** 選定流程後 FlowPicker 會卸載：把焦點移到新出現的步驟卡片（沒有時移到頁首），不讓焦點掉回 body。 */
 async function choose(id: string): Promise<void> {
-  await guide.chooseFlow(id);
+  if (!(await guide.chooseFlow(id))) return;
+  await nextTick();
+  if (stepCard.value) stepCard.value.focus();
+  else document.getElementById("workspace-overview-heading")?.focus();
 }
 
 async function skip(): Promise<void> {
@@ -72,30 +76,37 @@ async function skip(): Promise<void> {
       <p class="gh__sub">新手引導：一次只做一件事，照順序完成後就會開啟完整功能。</p>
     </header>
 
-    <p v-if="setupComplete" class="gh__milestone" data-testid="guide-setup-complete">
-      <span class="gh__check" aria-hidden="true">✓</span>開店設定完成
-    </p>
+    <!-- 段落狀態：選流程、完成步驟後的變化以 polite 宣告 -->
+    <div class="gh__status" aria-live="polite" data-testid="guide-status">
+      <p v-if="setupComplete" class="gh__milestone" data-testid="guide-setup-complete">
+        <span class="gh__check" aria-hidden="true">✓</span>{{ SETUP_COMPLETE }}
+      </p>
 
-    <StepProgress
-      v-if="progress"
-      class="gh__progress"
-      :steps="progress.titles"
-      :current="progress.current"
-      :label="progress.label"
-      data-testid="guide-progress"
-    />
+      <StepProgress
+        v-if="progress"
+        class="gh__progress"
+        :steps="progress.titles"
+        :current="progress.current"
+        :label="progress.label"
+        data-testid="guide-progress"
+      />
+    </div>
 
-    <HudPanel
-      v-if="step"
-      tone="accent"
-      :title="step.title"
-      :eyebrow="`第 ${step.n} 步／共 ${step.m} 步`"
-      code="NOW"
-      data-testid="guide-step-card"
-    >
-      <p class="gh__body">{{ step.body }}</p>
-      <RouterLink v-if="step.path" :to="step.path" class="btn btn--primary gh__go" data-testid="guide-step-go">前往這一步 →</RouterLink>
-    </HudPanel>
+    <div v-if="step" ref="stepCard" class="gh__focus" tabindex="-1">
+      <HudPanel
+        tone="accent"
+        :title="step.title"
+        :eyebrow="`第 ${step.n} 步／共 ${step.m} 步`"
+        code="NOW"
+        data-testid="guide-step-card"
+      >
+        <p class="gh__body">{{ step.body }}</p>
+        <RouterLink v-if="step.path" :to="step.path" class="btn btn--primary gh__go" data-testid="guide-step-go">前往這一步 →</RouterLink>
+        <p v-else class="gh__hint" data-testid="guide-step-hint">
+          這一步沒有對應的操作頁面，可能是需要的模組尚未啟用；可以跳過引導，直接使用完整功能。
+        </p>
+      </HudPanel>
+    </div>
 
     <FlowPicker v-else-if="g.stage === 'choose'" :flows="g.available_flows" :busy="guide.busy" @choose="choose" />
 
@@ -149,6 +160,17 @@ async function skip(): Promise<void> {
 .gh__sub {
   margin: 0;
   color: var(--ink-dim);
+}
+.gh__status {
+  display: grid;
+  gap: calc(var(--gap) * 1.5);
+}
+.gh__focus {
+  outline: none;
+}
+.gh__focus:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
 }
 .gh__milestone {
   margin: 0;
