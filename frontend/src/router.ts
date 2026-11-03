@@ -169,10 +169,25 @@ export function createAppRouter(history: RouterHistory = createWebHashHistory())
         const auth = useAuthStore();
         const payload = await auth.me().catch(() => null);
         if (!payload) return;
-        // 記帳士失去客戶公司的存取權（委任結束、被取消指派）：離開這家公司，回到客戶清單
+        // 記帳士失去客戶公司的存取權（委任結束、被取消指派）：
+        // 有自己的公司就切換過去（後端一起改記，重新整理不會再遇到同一個錯誤）；
+        // 沒有的話離開這家公司並記下來，回到客戶清單
         if (missingId !== null && auth.activeCompanyId === missingId && !auth.companies.some((c) => c.id === missingId)) {
-          auth.leaveCompany();
-          await router.replace(homePath());
+          const own = auth.companies[0];
+          let switched = false;
+          if (own) {
+            switched = await auth
+              .switchCompany(own.id)
+              .then(() => true)
+              .catch(() => false);
+          }
+          if (switched) {
+            useWorkspaceStore().reset();
+            await router.replace({ path: "/overview", force: true });
+          } else {
+            auth.leaveCompany(true);
+            await router.replace(homePath());
+          }
           return;
         }
         // 後端仍把這家公司列為目前公司時不重試，避免來回導覽；錯誤訊息留在畫面上

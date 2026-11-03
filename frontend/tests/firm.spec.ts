@@ -127,6 +127,63 @@ describe("losing a client", () => {
     expect(getCompanyId()).toBeNull();
   });
 
+  it("an account with its own company switches back to it when a client is lost", async () => {
+    const OWN = { id: C2, name: "第二間公司", tax_id: "12345675", roles: ["owner"] };
+    const fetchMock = stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": session({ companies: [OWN], firms: [FIRM], active_company_id: CLIENT }),
+      "/api/v1/workspace/view": (_u: string, init: RequestInit) =>
+        new Headers(init.headers).get("X-Company-Id") === C2
+          ? json(200, roleView("owner", C2))
+          : json(404, { error: { code: "company_missing", message: "找不到公司" } }),
+      "POST /api/v1/company/switch": { active_company_id: C2, csrf: "csrf-2", roles: ["owner"] },
+    });
+    const { router } = await mountApp("/m/crm");
+    await vi.waitFor(() => expect(useAuthStore().activeCompanyId).toBe(C2), { timeout: 5000 });
+    // 後端也記住新的公司，重新整理不會再遇到同一個 company_missing
+    expect(bodyOf(callsTo(fetchMock, "/api/v1/company/switch")[0])).toEqual({ company_id: C2 });
+    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe("/overview"), { timeout: 5000 });
+  });
+
+  it("a firm-only account that lost a client does not retry it after reloading", async () => {
+    const routes = {
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": firmSession({ active_company_id: CLIENT }),
+      "/api/v1/workspace/view": () => json(404, { error: { code: "company_missing", message: "找不到公司" } }),
+      [`/api/v1/firm/${F1}`]: FIRM_READ,
+      [`/api/v1/firm/${F1}/clients`]: { clients: [], outgoing: [] },
+    };
+    stubApi(routes);
+    const first = await mountApp("/m/crm");
+    await vi.waitFor(() => expect(first.router.currentRoute.value.path).toBe(`/firm/${F1}`), { timeout: 5000 });
+    first.wrapper.unmount();
+    // 重新整理：新的 pinia 與 client，但同一個分頁（sessionStorage 還在）
+    const { setActivePinia, createPinia } = await import("pinia");
+    setActivePinia(createPinia());
+    const fetchMock = stubApi(routes);
+    const { router } = await mountApp("/m/crm");
+    expect(router.currentRoute.value.path).toBe(`/firm/${F1}`);
+    expect(callsTo(fetchMock, "/api/v1/workspace/view", "GET")).toHaveLength(0);
+  });
+
+  it("home is the clients list inside a client, and the own company otherwise", async () => {
+    const OWN = { id: C2, name: "第二間公司", tax_id: "12345675", roles: ["owner"] };
+    stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": session({ companies: [OWN], firms: [FIRM], active_company_id: C2 }),
+      "/api/v1/workspace/view": roleView("owner", C2),
+    });
+    const { router } = await mountApp("/overview");
+    expect(router.currentRoute.value.path).toBe("/overview");
+    const { homePath } = await import("../src/modules/company/production");
+    expect(homePath()).toBe("/overview");
+    const { setCompanyId } = await import("../src/api/client");
+    useAuthStore().activeCompanyId = CLIENT;
+    setCompanyId(CLIENT);
+    expect(useAuthStore().inClientCompany).toBe(true);
+    expect(homePath()).toBe(`/firm/${F1}`);
+  });
+
   it("self-hosted deployments have no firm pages", async () => {
     stubApi({
       "/api/health": { ...PROD_HEALTH, deployment: "self_hosted" },

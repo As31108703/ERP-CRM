@@ -62,24 +62,64 @@ function changedKeys(entry: AuditEntry): string[] {
   return entry.changes && typeof entry.changes === "object" ? Object.keys(entry.changes) : [];
 }
 
+/**
+ * 系統類事件（切換公司、接受邀請）沒有固定的動詞，依事件本身的目標判斷：
+ * 目標是公司本身 → 進入了這家公司；目標是做這件事的人自己（成員）→ 加入了這家公司。
+ * 其他情況寫「處理了…」。
+ */
+function systemPhrase(entry: AuditEntry, target: string): string {
+  if (entry.target_kind === "company") return "進入了這家公司";
+  if (entry.target_kind === "member" && entry.actor && entry.target_id === entry.actor.id) return "加入了這家公司";
+  return `處理了${target}`;
+}
+
+/** 句子的述語（主詞之後的部分），例如「修改了客戶『好客商行』的電話」。 */
+function predicate(entry: AuditEntry, target: string): string {
+  switch (entry.event_kind) {
+    case "auth":
+      return entry.event_label ?? "帳號操作";
+    case "create":
+      return `新增了${target}`;
+    case "update": {
+      const labels = [...new Set(changedKeys(entry).map((k) => fieldLabel(entry.target_kind, k)))];
+      return labels.length ? `修改了${target}的${labels.join("、")}` : `修改了${target}`;
+    }
+    case "transition":
+      return `變更了${target}的狀態`;
+    case "system":
+      return systemPhrase(entry, target);
+    default:
+      return `處理了${target}`;
+  }
+}
+
 export function auditSentence(entry: AuditEntry, ctx: AuditContext): string {
   const actor = entry.actor ? entry.actor.display_name || "一位成員" : "系統";
   const firm = entry.firm ? `（代表 ${entry.firm.name || ctx.firmName(entry.firm.id) || "記帳事務所"}）` : "";
-  const who = `${actor}${firm}`;
-  if (entry.event_kind === "auth") return `${who}${entry.event_label ?? "帳號操作"}`;
   const name = entry.target_kind && entry.target_id ? ctx.targetName(entry.target_kind, entry.target_id) : null;
   const target = `${targetNoun(entry.target_kind)}${name ? `『${name}』` : ""}`;
+  return `${actor}${firm}${predicate(entry, target)}`;
+}
+
+/**
+ * 動作篩選選單的文字：由這筆紀錄的事件種類與目標組成（例如「修改客戶」「登入」），
+ * 不含人名、目標名稱與欄位，同一個 `event` 一定得到同一段文字。
+ */
+export function actionLabel(entry: AuditEntry): string {
+  const noun = targetNoun(entry.target_kind);
   switch (entry.event_kind) {
+    case "auth":
+      return entry.event_label ?? entry.event;
     case "create":
-      return `${who}新增了${target}`;
-    case "update": {
-      const labels = [...new Set(changedKeys(entry).map((k) => fieldLabel(entry.target_kind, k)))];
-      return labels.length ? `${who}修改了${target}的${labels.join("、")}` : `${who}修改了${target}`;
-    }
+      return `新增${noun}`;
+    case "update":
+      return `修改${noun}`;
     case "transition":
-      return `${who}變更了${target}的狀態`;
+      return `變更${noun}狀態`;
+    case "system":
+      return systemPhrase(entry, noun).replace(/了/g, "");
     default:
-      return `${who}處理了${target}`;
+      return `處理${noun}`;
   }
 }
 

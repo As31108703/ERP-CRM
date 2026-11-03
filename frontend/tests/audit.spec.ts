@@ -111,6 +111,41 @@ describe("audit page", () => {
     expect(url.searchParams.get("limit")).toBe("50");
   });
 
+  it("filters by action with options taken from the loaded records", async () => {
+    const fetchMock = stubAudit();
+    const { wrapper } = await mountApp("/company/audit");
+    const select = wrapper.get("[data-testid=audit-filter-event]");
+    const values = select.findAll("option").map((o) => o.attributes("value"));
+    // 第一項是「所有動作」，其餘是已載入紀錄中出現過的動作（不重複）
+    expect(values).toEqual(["", "customer.update", "customer.create", "contact.update", "customer.archive", "auth.login"]);
+    const labels = select.findAll("option").map((o) => o.text());
+    expect(labels).toContain("修改客戶");
+    expect(labels).toContain("登入");
+    fetchMock.mockClear();
+    await select.setValue("customer.create");
+    await wrapper.get("form").trigger("submit");
+    await settle();
+    const call = fetchMock.mock.calls.find((c) => String(c[0]).startsWith("/api/v1/company/audit?"));
+    const url = new URL(String(call?.[0]), "http://x");
+    expect(url.searchParams.get("event")).toBe("customer.create");
+    // 篩選後的結果較少，已選的動作仍留在選單中
+    expect(wrapper.get("[data-testid=audit-filter-event]").findAll("option").map((o) => o.attributes("value"))).toContain("customer.update");
+  });
+
+  it("the person filter includes actors from the records, not only current members", async () => {
+    stubAudit();
+    const { wrapper } = await mountApp("/company/audit");
+    const options = wrapper.get("[data-testid=audit-filter-account]").findAll("option");
+    expect(options.map((o) => o.attributes("value"))).toEqual(["", "a9", "a2"]);
+    expect(options.map((o) => o.text())).toContain("陳美玲");
+  });
+
+  it("system events read naturally", () => {
+    const ctx = { firmName: () => null, targetName: () => null };
+    expect(auditSentence(entry({ event: "company.switch", event_kind: "system", target_kind: "company", target_id: "x" }), ctx)).toBe("王小明進入了這家公司");
+    expect(auditSentence(entry({ event: "company.accept", event_kind: "system", target_kind: "member", target_id: "a9" }), ctx)).toBe("王小明加入了這家公司");
+  });
+
   it("sentence verbs follow event_kind", () => {
     const ctx = { firmName: () => null, targetName: () => null };
     expect(auditSentence(entry({ event_kind: "create", event: "contact.create", target_kind: "contact" }), ctx)).toBe("王小明新增了聯絡人");

@@ -60,10 +60,13 @@ export function usePermissions() {
   return { perms, can: (permission: string) => perms.value.has(permission) };
 }
 
-/** 正式模式的首頁：有事務所的帳號（記帳士）是客戶清單，其他是公司首頁。 */
+/**
+ * 正式模式的首頁：在客戶公司裡（記帳士身分）或還沒進入任何公司時，是事務所的客戶清單；
+ * 在自己的公司裡是那家公司的首頁（同時有事務所的帳號也一樣）。
+ */
 export function homePath(): string {
   const auth = useAuthStore();
   const firm = auth.firms[0];
-  if (firm && (auth.activeCompanyId === null || auth.companies.length === 0)) return `/firm/${firm.id}`;
+  if (firm && (auth.activeCompanyId === null || auth.inClientCompany)) return `/firm/${firm.id}`;
   return "/overview";
 }

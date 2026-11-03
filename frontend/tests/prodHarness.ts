@@ -22,6 +22,7 @@ const PERMS: Record<string, string[]> = {
   owner: ["audit:read", "company:manage", "company:manage_engagements", "company:manage_members", "company:read", "crm:read", "crm:write", "guide:write"],
   accountant: ["audit:read", "company:manage_engagements", "company:read", "crm:read", "crm:write", "guide:write"],
   sales: ["company:read", "crm:read", "crm:write", "guide:write"],
+  warehouse: ["company:read", "crm:read", "guide:write"],
   bookkeeper: ["audit:read", "company:read", "crm:read"],
 };
 

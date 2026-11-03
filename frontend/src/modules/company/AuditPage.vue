@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref } from "vue";
 import { get } from "../../api/client";
 import type { AuditEntry, CompanyEngagement, CompanyMember, CrmRecord, Page } from "../../api/types";
 import { authErrorMessage } from "../../lib/authErrors";
 import { formatDateTime } from "../../lib/format";
 import { useAuthStore } from "../../stores/auth";
 import PageHead from "../shared/PageHead.vue";
-import { auditSentence, changeLines, type AuditContext } from "./auditText";
+import { actionLabel, auditSentence, changeLines, type AuditContext } from "./auditText";
 import { COMPANY_API, usePermissions } from "./production";
 
 /**
@@ -26,7 +26,29 @@ const loading = ref(false);
 const error = ref("");
 const open = reactive(new Set<number>());
 const members = ref<CompanyMember[]>([]);
-const filter = reactive({ account: "", from: "", to: "" });
+const filter = reactive({ account: "", event: "", from: "", to: "" });
+/**
+ * 篩選選單的選項由已載入的紀錄累積而來（不另外維護動作或人員清單）：
+ * 動作是出現過的 `event`，人員是目前成員加上紀錄中出現過的人（記帳士、已離開的成員）。
+ * 篩選之後結果變少，已出現過的選項仍保留。
+ */
+const seenActions = reactive(new Map<string, string>());
+const seenActors = reactive(new Map<string, string>());
+
+const actionOptions = computed(() => [...seenActions].map(([value, label]) => ({ value, label })));
+const personOptions = computed(() => {
+  const out = new Map<string, string>();
+  for (const m of members.value) out.set(m.account_id, m.display_name || m.email);
+  for (const [id, name] of seenActors) if (!out.has(id)) out.set(id, name);
+  return [...out].map(([value, label]) => ({ value, label }));
+});
+
+function remember(entries: AuditEntry[]): void {
+  for (const e of entries) {
+    if (!seenActions.has(e.event)) seenActions.set(e.event, actionLabel(e));
+    if (e.actor && !seenActors.has(e.actor.id)) seenActors.set(e.actor.id, e.actor.display_name || "（未命名）");
+  }
+}
 
 const firmNames = reactive(new Map<string, string>());
 const customerNames = reactive(new Map<string, string>());
@@ -42,6 +64,7 @@ const ctx: AuditContext = {
 function query(next: string | null): string {
   const params = new URLSearchParams();
   if (filter.account) params.set("account", filter.account);
+  if (filter.event) params.set("event", filter.event);
   if (filter.from) params.set("from", localMidnight(filter.from, 0));
   if (filter.to) params.set("to", localMidnight(filter.to, 1));
   if (next) params.set("cursor", next);
@@ -66,6 +89,7 @@ async function load(more = false): Promise<void> {
     const page = await get<Page<AuditEntry>>(query(more ? cursor.value : null));
     items.value = more ? [...items.value, ...page.items] : page.items;
     cursor.value = page.next_cursor;
+    remember(page.items);
     if (!more) open.clear();
     await resolveNames(page.items);
   } catch (err) {
@@ -123,6 +147,7 @@ function apply(): void {
 
 function clearFilter(): void {
   filter.account = "";
+  filter.event = "";
   filter.from = "";
   filter.to = "";
   void load();
@@ -146,7 +171,14 @@ onMounted(async () => {
           <span class="field__label">人員</span>
           <select v-model="filter.account" data-testid="audit-filter-account">
             <option value="">所有人</option>
-            <option v-for="m in members" :key="m.account_id" :value="m.account_id">{{ m.display_name || m.email }}</option>
+            <option v-for="p in personOptions" :key="p.value" :value="p.value">{{ p.label }}</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="field__label">動作</span>
+          <select v-model="filter.event" data-testid="audit-filter-event">
+            <option value="">所有動作</option>
+            <option v-for="a in actionOptions" :key="a.value" :value="a.value">{{ a.label }}</option>
           </select>
         </label>
         <label class="field">

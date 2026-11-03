@@ -233,6 +233,8 @@ export const useWorkspaceStore = defineStore("workspace", () => {
   ): Promise<T | null> {
     const blocked = blockedReason();
     if (blocked) {
+      // 被擋下不是這次寫入的錯誤：清掉上一次的錯誤物件，頁面改以 error 說明原因
+      lastError.value = null;
       error.value = blocked;
       return null;
     }
@@ -250,6 +252,8 @@ export const useWorkspaceStore = defineStore("workspace", () => {
   ): Promise<T | null> {
     const blocked = blockedReason();
     if (blocked) {
+      // 被擋下不是這次寫入的錯誤：清掉上一次的錯誤物件，頁面改以 error 說明原因
+      lastError.value = null;
       error.value = blocked;
       return null;
     }
