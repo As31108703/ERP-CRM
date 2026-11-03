@@ -5,6 +5,7 @@ import { useAuthStore } from "../stores/auth";
 import { useGuideStore } from "../stores/guide";
 import { usePreferencesStore, type Density, type FontScale, type SchemePref } from "../stores/preferences";
 import { useWorkspaceStore } from "../stores/workspace";
+import CompanySwitcher from "../modules/company/CompanySwitcher.vue";
 import { ICONS } from "./icons";
 import ProductionBadge from "./ProductionBadge.vue";
 import ProductionBand from "./ProductionBand.vue";
@@ -88,7 +89,7 @@ function browseThemes(): void {
 <template>
   <header class="cbar" :class="{ 'cbar--production': auth.isProduction }">
     <ProductionBand v-if="auth.isProduction" />
-    <RouterLink :to="store.hasWorkspace ? '/overview' : '/build'" class="cbar__brand" aria-label="星軌 ERP-CRM 首頁">
+    <RouterLink :to="auth.isProduction ? '/' : store.hasWorkspace ? '/overview' : '/build'" class="cbar__brand" aria-label="星軌 ERP-CRM 首頁">
       <svg class="cbar__logo" viewBox="0 0 32 32" aria-hidden="true">
         <ellipse cx="16" cy="16" rx="14" ry="6" transform="rotate(-24 16 16)" />
         <circle cx="16" cy="16" r="4.5" class="cbar__core" />
@@ -99,7 +100,8 @@ function browseThemes(): void {
     </RouterLink>
 
     <div class="cbar__context">
-      <span v-if="company" class="cbar__company">{{ company }}</span>
+      <CompanySwitcher v-if="auth.isProduction && auth.account" />
+      <span v-else-if="company" class="cbar__company">{{ company }}</span>
       <span v-if="!auth.isProduction" class="cbar__rev num" title="工作區版本">REV {{ revision }}</span>
       <StatusSignal class="cbar__signal" :title="signal.label" :tone="signal.tone" :label="signal.label" :pulse="store.busy" />
     </div>

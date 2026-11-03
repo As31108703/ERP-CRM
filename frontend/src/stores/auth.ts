@@ -1,9 +1,20 @@
 import { defineStore } from "pinia";
 import { computed, ref } from "vue";
 import { accountPost, ApiError, dropPending, get, setAccountId, setCompanyId, setCsrf, setMode } from "../api/client";
-import type { AppMode, AuthAccount, CompanySummary, Deployment, HealthResponse, SessionPayload } from "../api/types";
+import type { AppMode, AuthAccount, CompanySummary, Deployment, FirmSummary, HealthResponse, SessionPayload } from "../api/types";
+import { safeSession } from "../lib/storage";
 import { useGuideStore } from "./guide";
 import { useWorkspaceStore } from "./workspace";
+
+/**
+ * 記帳士失去存取權的客戶公司（`帳號:公司`，存在這個分頁）。只有事務所的帳號沒有別家公司可以
+ * 切換，後端仍記著那家公司；重新整理時不再自動進入它，避免每次都先撞到 company_missing。
+ */
+const LOST_KEY = "erpcrm.lostCompany.v1";
+
+function lostMarker(accountId: string | null | undefined, companyId: string | null | undefined): string | null {
+  return accountId && companyId ? `${accountId}:${companyId}` : null;
+}
 
 /** 登入狀態暫時無法確認（後端 5xx、429 或網路錯誤）時的說明；這時不把使用者送去登入頁。 */
 export const CHECK_FAILED = "無法確認登入狀態，請重新讀取";
@@ -25,6 +36,7 @@ export const AUTH_API = {
   companySwitch: "/api/v1/company/switch",
   inviteAccept: "/api/v1/company/invitations/accept",
   inviteSignup: "/api/v1/company/invitations/signup",
+  firmInviteAccept: "/api/v1/firm/invitations/accept",
 } as const;
 
 export interface LoginInput {
@@ -51,7 +63,7 @@ export const useAuthStore = defineStore("auth", () => {
   const deployment = ref<Deployment | null>(null);
   const account = ref<AuthAccount | null>(null);
   const companies = ref<CompanySummary[]>([]);
-  const firms = ref<Record<string, unknown>[]>([]);
+  const firms = ref<FirmSummary[]>([]);
   const activeCompanyId = ref<string | null>(null);
   /** 已向後端確認過登入狀態（`/auth/me`）。 */
   const checked = ref(false);
@@ -65,6 +77,10 @@ export const useAuthStore = defineStore("auth", () => {
   /** 自架版不開放註冊（後端 404）；不知道部署方式時也不顯示。 */
   const canRegister = computed(() => isProduction.value && deployment.value === "cloud");
   const activeCompany = computed(() => companies.value.find((c) => c.id === activeCompanyId.value) ?? null);
+  /** 雲端版才有記帳事務所。 */
+  const isCloud = computed(() => isProduction.value && deployment.value === "cloud");
+  /** 目前公司不是自己的公司：以記帳士身分進入事務所的客戶公司。 */
+  const inClientCompany = computed(() => activeCompanyId.value !== null && activeCompany.value === null);
 
   // api client 的模式、帳號與公司是模組層級的狀態；store 建立時與預設值同步
   setMode(mode.value);
@@ -144,9 +160,13 @@ export const useAuthStore = defineStore("auth", () => {
     checked.value = true;
     sessionExpired.value = false;
     setCsrf(payload.csrf);
-    // 後端記住的「上次停在哪家公司」不在清單中（例如已被移除）時，改用第一家
+    // 後端記住的「上次停在哪家公司」不在清單中（例如已被移除）時，改用第一家。
+    // 事務所的客戶公司不列在 companies：有事務所的帳號保留後端記住的公司（存取權由後端每次檢查，
+    // 失去委任時請求回 company_missing，由路由回到客戶清單）。
     const remembered = payload.active_company_id;
-    const known = companies.value.some((c) => c.id === remembered);
+    const lost = remembered !== null && safeSession.get(LOST_KEY) === lostMarker(payload.account?.id, remembered);
+    const known =
+      companies.value.some((c) => c.id === remembered) || (remembered !== null && firms.value.length > 0 && !lost);
     setActiveCompany(known ? remembered : (companies.value[0]?.id ?? null));
     const accountChanged = prevAccount !== null && prevAccount !== payload.account?.id;
     const companyChanged = prevCompany !== null && prevCompany !== activeCompanyId.value;
@@ -154,6 +174,7 @@ export const useAuthStore = defineStore("auth", () => {
   }
 
   function clear(): void {
+    safeSession.remove(LOST_KEY);
     account.value = null;
     setAccountId(null);
     companies.value = [];
@@ -227,7 +248,21 @@ export const useAuthStore = defineStore("auth", () => {
    */
   async function switchCompany(id: string): Promise<void> {
     const res = await accountPost<CsrfRotated>(AUTH_API.companySwitch, { company_id: id });
+    // 後端已改記新的公司，先前記下的失效公司不再需要
+    safeSession.remove(LOST_KEY);
     applyRotation(res, id);
+  }
+
+  /**
+   * 離開目前公司（例如記帳士失去客戶的委任）：之後的請求不帶公司，資料一併丟掉。
+   * `lost`：記下這家公司，重新整理時不再自動進入（後端仍記著它，直到切換到別家公司）。
+   */
+  function leaveCompany(lost = false): void {
+    if (activeCompanyId.value === null) return;
+    const marker = lostMarker(account.value?.id, activeCompanyId.value);
+    if (lost && marker) safeSession.set(LOST_KEY, marker);
+    setActiveCompany(null);
+    resetData();
   }
 
   /**
@@ -289,6 +324,9 @@ export const useAuthStore = defineStore("auth", () => {
     isAuthenticated,
     canRegister,
     activeCompany,
+    isCloud,
+    inClientCompany,
+    leaveCompany,
     loadHealth,
     ready,
     retryCheck,

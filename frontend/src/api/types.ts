@@ -1,7 +1,7 @@
 /** 後端回應型別。只列出前端骨架用得到的欄位，其餘集合以索引簽章保留。 */
 
 export interface ErrorBody {
-  error: { code: string; message: string; retry_after_ms?: number };
+  error: { code: string; message: string; retry_after_ms?: number; detail?: Record<string, unknown> };
 }
 
 export interface WorkspaceSnapshot {
@@ -317,7 +317,7 @@ export interface SessionPayload {
   account: AuthAccount;
   csrf: string;
   companies: CompanySummary[];
-  firms: Record<string, unknown>[];
+  firms: FirmSummary[];
   active_company_id: string | null;
 }
 
@@ -337,4 +337,110 @@ export interface ProductionView {
   modules: string[];
   guide: unknown;
   csrf: string;
+}
+
+// ── 正式模式：公司、成員、事務所、委任、稽核與客戶管理 ──
+
+/** `/auth/me` 的 firms：帳號為有效成員的記帳事務所。 */
+export interface FirmSummary {
+  id: string;
+  name: string;
+  tax_id: string | null;
+  role: "firm_owner" | "firm_staff";
+}
+
+export interface CompanyMember {
+  account_id: string;
+  email: string;
+  display_name: string;
+  roles: string[];
+  joined_at: string;
+}
+
+export interface CompanyInvitation {
+  id: string;
+  email: string;
+  roles: string[];
+  created_at: string;
+  expires_at: string;
+}
+
+/** 發起方的委任邀請寄出紀錄：對方接受之前只看得到自己填的 email。 */
+export interface OutgoingInvite {
+  invite_id: string;
+  invitee_email: string;
+  sent_at: string;
+  status: "pending" | "accepted" | "revoked";
+}
+
+export interface CompanyEngagement {
+  id: string;
+  firm: { id: string; name: string; tax_id: string | null };
+  status: "pending" | "active" | "declined" | "ended";
+  initiated_by: "company" | "firm";
+  created_at: string;
+  activated_at: string | null;
+  ended_at: string | null;
+}
+
+export interface FirmMember {
+  account_id: string;
+  email: string;
+  display_name: string;
+  role: "firm_owner" | "firm_staff";
+  joined_at: string;
+}
+
+export interface FirmDetail {
+  firm: { id: string; name: string; tax_id: string | null; created_at: string };
+  role: "firm_owner" | "firm_staff";
+  members: FirmMember[];
+  invitations?: { id: string; email: string; created_at: string; expires_at: string }[];
+}
+
+export interface FirmClient {
+  engagement_id: string;
+  company_id: string;
+  name: string;
+  tax_id: string | null;
+  engagement_status: "pending" | "active";
+  initiated_by: "company" | "firm";
+  created_at: string;
+  activated_at: string | null;
+  assignees?: string[];
+}
+
+/** 稽核紀錄一筆（白話句子由前端組成）。 */
+export interface AuditEntry {
+  at: string;
+  actor: { id: string; display_name: string } | null;
+  firm: { id: string; name: string | null } | null;
+  event: string;
+  event_kind: string | null;
+  event_label: string | null;
+  target_kind: string | null;
+  target_id: string | null;
+  changes: Record<string, unknown> | null;
+  ip: string | null;
+  user_agent: string | null;
+}
+
+/** 正式模式的客戶或聯絡人（`GET /crm/records`）。 */
+export interface CrmRecord {
+  id: string;
+  name: string | null;
+  customer_id: string | null;
+  email: string | null;
+  phone: string | null;
+  notes: string | null;
+  collection: string;
+  row_version: number;
+  archived_at: string | null;
+  updated_at: string;
+  [field: string]: unknown;
+}
+
+export interface Page<T> {
+  items: T[];
+  next_cursor: string | null;
 }

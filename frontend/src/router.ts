@@ -2,12 +2,16 @@ import {
   createRouter,
   createWebHashHistory,
   type RouteLocationNormalized,
+  type RouteComponent,
   type RouteLocationRaw,
   type RouterHistory,
   type RouteRecordRaw,
 } from "vue-router";
-import { onAuthRequired, onCompanyMissing } from "./api/client";
+import { getMode, onAuthRequired, onCompanyMissing } from "./api/client";
 import { safeRedirect } from "./lib/redirect";
+// 建立公司是新帳號登入後的第一頁，直接打包進主程式（登入後立即顯示，不必等延遲載入）
+import CreateCompanyPage from "./modules/company/CreateCompanyPage.vue";
+import { homePath } from "./modules/company/production";
 import { useAuthStore } from "./stores/auth";
 import { usePreferencesStore } from "./stores/preferences";
 import { MODULE_ROUTES } from "./lib/records";
@@ -19,10 +23,12 @@ export { MODULE_ROUTES };
 export const SETUP_ROUTES = ["design", "custom", "capabilities", "blueprint", "build"] as const;
 
 const Placeholder = () => import("./views/PlaceholderView.vue");
+const ProductionHome = () => import("./modules/company/ProductionHomePage.vue");
 const DesignStudio = () => import("./modules/design/DesignStudio.vue");
 const PAGES: Record<string, () => Promise<unknown>> = {
   design: DesignStudio,
-  overview: () => import("./modules/overview/OverviewPage.vue"),
+  // 正式模式的首頁另有元件（路由守衛已確定模式後才載入元件，同一個 router 只會載入其中一個）
+  overview: () => (getMode() === "production" ? ProductionHome() : import("./modules/overview/OverviewPage.vue")),
   learning: () => import("./modules/learning/LearningStudio.vue"),
   build: () => import("./modules/build/BuildWizard.vue"),
   custom: () => import("./modules/build/CustomSetup.vue"),
@@ -63,11 +69,31 @@ export const AUTH_ROUTES = {
   reset: "reset-password",
   acceptInvite: "accept-invite",
   account: "account",
-  /** 建立公司頁由 Task 10 提供元件；已登入但沒有公司時導向這裡。 */
+  /** 已登入但沒有公司也沒有事務所時導向這裡。 */
   companyCreate: "company-create",
+  firmCreate: "firm-create",
+  firmHome: "firm-home",
+  firmMembers: "firm-members",
+  firmEngagements: "firm-engagements",
+  acceptFirmInvite: "accept-firm-invite",
 } as const;
 
-const authRoutes: { path: string; name: string; title: string; auth: AuthAccess; component: () => Promise<unknown> }[] = [
+/** 只在雲端正式模式存在的頁面（自架版沒有記帳事務所）。 */
+const CLOUD_ONLY = new Set<string>([
+  AUTH_ROUTES.firmCreate,
+  AUTH_ROUTES.firmHome,
+  AUTH_ROUTES.firmMembers,
+  AUTH_ROUTES.firmEngagements,
+  AUTH_ROUTES.acceptFirmInvite,
+  "company-engagements",
+]);
+
+/** 模擬模式專用的頁面：正式模式前往時回到首頁。 */
+const SIMULATION_ONLY = new Set<string>(["build", "custom", "learning", "capabilities", "blueprint", "administration", "reports", "settings"]);
+/** 正式模式開放的模組頁（其餘模組留到之後的子專案）。 */
+const PRODUCTION_MODULES = new Set<string>(["crm"]);
+
+const authRoutes: { path: string; name: string; title: string; auth: AuthAccess; component: RouteComponent | (() => Promise<unknown>) }[] = [
   { path: "/login", name: AUTH_ROUTES.login, title: "登入", auth: "guest", component: () => import("./modules/auth/LoginPage.vue") },
   { path: "/register", name: AUTH_ROUTES.register, title: "註冊", auth: "guest", component: () => import("./modules/auth/RegisterPage.vue") },
   { path: "/forgot-password", name: AUTH_ROUTES.forgot, title: "忘記密碼", auth: "guest", component: () => import("./modules/auth/ForgotPage.vue") },
@@ -75,12 +101,31 @@ const authRoutes: { path: string; name: string; title: string; auth: AuthAccess;
   { path: "/reset-password", name: AUTH_ROUTES.reset, title: "重設密碼", auth: "public", component: () => import("./modules/auth/ResetPage.vue") },
   { path: "/accept-invite", name: AUTH_ROUTES.acceptInvite, title: "接受邀請", auth: "public", component: () => import("./modules/auth/AcceptInvitePage.vue") },
   { path: "/account", name: AUTH_ROUTES.account, title: "帳號設定", auth: "account", component: () => import("./modules/auth/AccountSettingsPage.vue") },
-  { path: "/company/new", name: AUTH_ROUTES.companyCreate, title: "建立公司", auth: "account", component: Placeholder },
+  { path: "/company/new", name: AUTH_ROUTES.companyCreate, title: "建立公司", auth: "account", component: CreateCompanyPage },
+  { path: "/firm/new", name: AUTH_ROUTES.firmCreate, title: "建立記帳事務所", auth: "account", component: () => import("./modules/firm/CreateFirmPage.vue") },
+  { path: "/firm/:firmId", name: AUTH_ROUTES.firmHome, title: "客戶清單", auth: "account", component: () => import("./modules/firm/ClientsHomePage.vue") },
+  { path: "/firm/:firmId/members", name: AUTH_ROUTES.firmMembers, title: "事務所同仁", auth: "account", component: () => import("./modules/firm/FirmMembersPage.vue") },
+  { path: "/firm/:firmId/engagements", name: AUTH_ROUTES.firmEngagements, title: "委任與邀請", auth: "account", component: () => import("./modules/firm/FirmEngagementsPage.vue") },
+  { path: "/accept-firm-invite", name: AUTH_ROUTES.acceptFirmInvite, title: "加入事務所", auth: "public", component: () => import("./modules/firm/AcceptFirmInvitePage.vue") },
+];
+
+/** 正式模式公司範圍內的頁面：`permission` 是進入這一頁需要的權限（view 的 permissions）。 */
+const companyRoutes: { path: string; name: string; title: string; permission: string; component: () => Promise<unknown> }[] = [
+  { path: "/company", name: "company-profile", title: "公司資料", permission: "company:read", component: () => import("./modules/company/CompanyProfilePage.vue") },
+  { path: "/company/members", name: "company-members", title: "成員與權限", permission: "company:read", component: () => import("./modules/company/MembersPage.vue") },
+  { path: "/company/engagements", name: "company-engagements", title: "委任記帳", permission: "company:manage_engagements", component: () => import("./modules/company/EngagementsPage.vue") },
+  { path: "/company/audit", name: "company-audit", title: "操作紀錄", permission: "audit:read", component: () => import("./modules/company/AuditPage.vue") },
 ];
 
 export const routes: RouteRecordRaw[] = [
   { path: "/", redirect: "/overview" },
   ...authRoutes.map(({ path, name, title, auth, component }) => ({ path, name, component, meta: { title, auth } })),
+  ...companyRoutes.map(({ path, name, title, permission, component }) => ({
+    path,
+    name,
+    component,
+    meta: { title, production: true, permission },
+  })),
   ...named.map(({ name, title }) => ({
     path: `/${name}`,
     name,
@@ -124,6 +169,27 @@ export function createAppRouter(history: RouterHistory = createWebHashHistory())
         const auth = useAuthStore();
         const payload = await auth.me().catch(() => null);
         if (!payload) return;
+        // 記帳士失去客戶公司的存取權（委任結束、被取消指派）：
+        // 有自己的公司就切換過去（後端一起改記，重新整理不會再遇到同一個錯誤）；
+        // 沒有的話離開這家公司並記下來，回到客戶清單
+        if (missingId !== null && auth.activeCompanyId === missingId && !auth.companies.some((c) => c.id === missingId)) {
+          const own = auth.companies[0];
+          let switched = false;
+          if (own) {
+            switched = await auth
+              .switchCompany(own.id)
+              .then(() => true)
+              .catch(() => false);
+          }
+          if (switched) {
+            useWorkspaceStore().reset();
+            await router.replace({ path: "/overview", force: true });
+          } else {
+            auth.leaveCompany(true);
+            await router.replace(homePath());
+          }
+          return;
+        }
         // 後端仍把這家公司列為目前公司時不重試，避免來回導覽；錯誤訊息留在畫面上
         if (auth.activeCompanyId === missingId && missingId !== null) return;
         useWorkspaceStore().reset();
@@ -144,8 +210,8 @@ export function createAppRouter(history: RouterHistory = createWebHashHistory())
     await auth.ready().catch(() => undefined);
     const access = to.meta.auth as AuthAccess | undefined;
     if (auth.isProduction) return productionGuard(to, access);
-    // 帳號頁只在正式模式存在
-    if (access) return { path: "/overview" };
+    // 帳號頁與公司頁只在正式模式存在
+    if (access || to.meta.production) return { path: "/overview" };
 
     const store = useWorkspaceStore();
     await store.ready();
@@ -166,16 +232,37 @@ export function createAppRouter(history: RouterHistory = createWebHashHistory())
    */
   async function productionGuard(to: RouteLocationNormalized, access: AuthAccess | undefined) {
     const auth = useAuthStore();
+    const name = typeof to.name === "string" ? to.name : "";
+    // 自架版沒有記帳事務所
+    if (CLOUD_ONLY.has(name) && !auth.isCloud && auth.deployment !== null) return { path: "/" };
     if (access === "public") return true;
     // 登入狀態暫時無法確認（不是 401）：留在原路由，由 App 顯示說明與「重新讀取」
     if (auth.checkError) return true;
     if (access === "guest") return auth.isAuthenticated ? (safeRedirect(to.query.redirect) ?? "/") : true;
     if (!auth.isAuthenticated) return loginLocation(to);
     if (access === "account") return true;
-    if (auth.companies.length === 0) return { name: AUTH_ROUTES.companyCreate };
+    // 沒有公司也沒有事務所：先建立公司（只有事務所的帳號以客戶清單為首頁）
+    if (auth.companies.length === 0 && auth.firms.length === 0) return { name: AUTH_ROUTES.companyCreate };
+    // 記帳士的首頁是客戶清單；還沒進入任何公司時，公司範圍的頁面也回到客戶清單
+    const home = homePath();
+    if (name === "overview" && home !== "/overview") return home;
+    if (!auth.activeCompanyId) return home;
     const store = useWorkspaceStore();
     await store.ready();
+    // 讀取失敗時留在原路由，由 App 顯示錯誤與重試
+    if (store.loadFailed) return true;
+    if (SIMULATION_ONLY.has(name)) return { path: "/overview" };
+    if (name === "module" && !productionModuleOpen(String(to.params.module ?? ""))) return { path: "/overview" };
+    const permission = to.meta.permission;
+    if (typeof permission === "string" && !(store.companyView?.permissions ?? []).includes(permission)) return { path: "/overview" };
     return true;
+  }
+
+  /** 正式模式的模組頁：已上線、公司有啟用，且有讀取權限。 */
+  function productionModuleOpen(module: string): boolean {
+    const view = useWorkspaceStore().companyView;
+    if (!PRODUCTION_MODULES.has(module) || !view?.modules.includes(module)) return false;
+    return view.permissions.includes(`${module}:read`);
   }
 
   // 前往主題圖庫以外的頁面即取消外觀試看（「到工作台看效果」那一次除外）。

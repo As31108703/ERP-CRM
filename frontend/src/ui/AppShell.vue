@@ -28,7 +28,7 @@ const preview = computed(() => prefs.previewThemeDef);
 watchEffect(() => {
   const page = typeof route.meta.title === "string" ? route.meta.title : "";
   if (auth.isProduction) {
-    document.title = `${auth.activeCompany?.name || page || "星軌 ERP-CRM"}｜正式環境`;
+    document.title = `${auth.activeCompany?.name || store.companyView?.company.name || page || "星軌 ERP-CRM"}｜正式環境`;
     return;
   }
   const ws = store.view?.workspace;

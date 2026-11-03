@@ -4,7 +4,7 @@ import { safeSession } from "../lib/storage";
 export const PENDING_KEY = "erpcrm.pending.v1";
 export const PENDING_BODY_LIMIT = 32_768;
 
-export type MutateMethod = "POST" | "PATCH";
+export type MutateMethod = "POST" | "PATCH" | "DELETE";
 
 export interface PendingOperation {
   key: string;
@@ -35,7 +35,8 @@ export function isValidPending(value: unknown): value is PendingOperation {
   return (
     typeof p.key === "string" &&
     KEY_PATTERN.test(p.key) &&
-    (p.method === "POST" || p.method === "PATCH") &&
+    // DELETE 只出現在正式模式（移除成員、撤回邀請），一定帶公司
+    (p.method === "POST" || p.method === "PATCH" || (p.method === "DELETE" && p.companyId !== undefined)) &&
     typeof p.path === "string" &&
     PATH_PATTERN.test(p.path) &&
     !p.path.includes("..") &&

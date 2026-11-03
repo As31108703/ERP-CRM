@@ -61,6 +61,8 @@ export const useWorkspaceStore = defineStore("workspace", () => {
   const message = ref("");
   const loaded = ref(false);
   const designPreview = ref(false);
+  /** 最近一次寫入失敗的錯誤物件（成功或重新送出時清除），頁面依錯誤碼顯示自己的說明。 */
+  const lastError = ref<unknown>(null);
 
   const hasWorkspace = computed(() => Boolean(view.value?.workspace));
   /**
@@ -193,10 +195,11 @@ export const useWorkspaceStore = defineStore("workspace", () => {
    * 寫入的共用流程：標記處理中、成功後顯示訊息並重新讀取；失敗時顯示錯誤、
    * 重讀 pending，遇到 409／412 也重新讀取以取得最新版本號。
    */
-  async function execute<T>(call: () => Promise<T>, success: string): Promise<T | null> {
+  async function execute<T>(call: () => Promise<T>, success: string, local = false): Promise<T | null> {
     busy.value = true;
     error.value = "";
     message.value = "";
+    lastError.value = null;
     try {
       const result = await call();
       pending.value = readPending();
@@ -204,11 +207,13 @@ export const useWorkspaceStore = defineStore("workspace", () => {
       await refresh();
       return result;
     } catch (err) {
-      error.value = messageOf(err);
+      lastError.value = err;
+      // local：錯誤由頁面自己說明（`lastError`），不放進全域通知
+      if (!local) error.value = messageOf(err);
       pending.value = readPending();
       if (err instanceof ApiError && (err.status === 409 || err.status === 412)) {
         await refresh();
-        error.value = messageOf(err);
+        if (!local) error.value = messageOf(err);
       }
       return null;
     } finally {
@@ -216,20 +221,26 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     }
   }
 
-  /** `options.recordVersion`：正式模式修改既有紀錄時的 row_version（送 `If-Match-Record`）。 */
+  /**
+   * `options.recordVersion`：正式模式修改既有紀錄時的 row_version（送 `If-Match-Record`）。
+   * `options.localError`：失敗時不放進全域通知，由頁面以 `lastError` 自行說明。
+   */
   async function run<T = MutationResult>(
     method: MutateMethod,
     path: string,
     body: unknown,
-    options?: MutateOptions,
+    options?: MutateOptions & { localError?: boolean },
   ): Promise<T | null> {
     const blocked = blockedReason();
     if (blocked) {
+      // 被擋下不是這次寫入的錯誤：清掉上一次的錯誤物件，頁面改以 error 說明原因
+      lastError.value = null;
       error.value = blocked;
       return null;
     }
     const saved = getMode() === "production" ? SAVED_PRODUCTION_MESSAGE : SAVED_MESSAGE;
-    return execute(() => mutate<T>(method, path, body, options), saved);
+    const { localError = false, ...mutateOptions } = options ?? {};
+    return execute(() => mutate<T>(method, path, body, mutateOptions), saved, localError);
   }
 
   /** 大型寫入（備份匯入）：與 run 相同的鎖定與重新讀取規則，另外回報上傳進度。 */
@@ -241,6 +252,8 @@ export const useWorkspaceStore = defineStore("workspace", () => {
   ): Promise<T | null> {
     const blocked = blockedReason();
     if (blocked) {
+      // 被擋下不是這次寫入的錯誤：清掉上一次的錯誤物件，頁面改以 error 說明原因
+      lastError.value = null;
       error.value = blocked;
       return null;
     }
@@ -271,6 +284,7 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     workbench.value = null;
     error.value = "";
     message.value = "";
+    lastError.value = null;
     loaded.value = false;
     firstLoad = null;
   }
@@ -287,6 +301,7 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     message,
     loaded,
     designPreview,
+    lastError,
     hasWorkspace,
     loadFailed,
     refresh,
