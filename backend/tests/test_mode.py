@@ -213,9 +213,15 @@ def test_health_reports_mode_only_in_production(client, make_prod_client):
 
     prod = make_prod_client()
     body = prod.get("/api/health").json()
-    assert body["mode"] == "production"
-    assert body["deployment"] == "self_hosted"
-    assert {k: v for k, v in body.items() if k not in ("mode", "deployment")} == simulated
+    assert body == {
+        "name": simulated["name"],
+        "version": simulated["version"],
+        "simulation": False,
+        "real_finance": False,
+        "currency": "TWD",
+        "mode": "production",
+        "deployment": "self_hosted",
+    }
 
 
 def test_make_prod_client_cloud_override(make_prod_client, outbox):

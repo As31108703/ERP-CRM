@@ -41,10 +41,20 @@ TEST_PROD_DATABASE_URL = os.environ.get(
 )
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 
-_url = urlsplit(TEST_DATABASE_URL)
-TEST_DB_NAME = _url.path.lstrip("/")
-# 連到維護用的 postgres 資料庫，才能 drop / create 測試資料庫
-ADMIN_DATABASE_URL = urlunsplit(_url._replace(path="/postgres"))
+
+def _db_identity(url: str) -> tuple[str, int, str]:
+    parts = urlsplit(url)
+    return (parts.hostname or "localhost", parts.port or 5432, parts.path.lstrip("/"))
+
+
+# 兩種模式的測試資料庫都會被 DROP 重建，而且一個資料庫只能有一種模式標記，絕不能是同一個。
+# 訊息只列主機、埠號與資料庫名稱，不印出含密碼的連線字串
+if _db_identity(TEST_DATABASE_URL) == _db_identity(TEST_PROD_DATABASE_URL):
+    _host, _port, _name = _db_identity(TEST_DATABASE_URL)
+    raise RuntimeError(
+        "TEST_DATABASE_URL 與 TEST_PROD_DATABASE_URL 指向同一個資料庫"
+        f"（{_host}:{_port}/{_name}），請改用不同的資料庫名稱"
+    )
 
 # 正式模式測試的金鑰：長度剛好符合下限
 TEST_SECRET_KEY = "test-secret-key-for-production-0"
@@ -119,7 +129,10 @@ def _truncate_tables(db_engine: Engine) -> Iterator[None]:
 
 @pytest.fixture(scope="session")
 def prod_settings() -> Settings:
-    """正式模式的測試設定：自架版（不必設定寄信）、寄信關閉、測試用金鑰。"""
+    """正式模式的測試設定：自架版（不必設定寄信）、寄信關閉、測試用金鑰。
+
+    只提供設定值，不會建立正式測試資料庫，也不會在測試後清空。需要連資料庫的測試
+    必須透過 `make_prod_client` 或 `prod_engine`，資料庫才會建立並在每個測試後清空。"""
     return Settings(
         app=AppConfig(
             mode="production",

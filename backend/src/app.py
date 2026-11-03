@@ -42,9 +42,11 @@ def health(request: Request) -> dict[str, object]:
         "real_finance": False,
         "currency": "SIM",
     }
-    # 只有正式模式才加上 mode／deployment；前端把沒有這兩個欄位的回應視為模擬模式
+    # 只有正式模式才改成新臺幣並加上 mode／deployment；前端把沒有這兩個欄位的回應視為模擬模式
     app_config = request.app.state.settings.app
     if app_config.mode == "production":
+        body["simulation"] = False
+        body["currency"] = "TWD"
         body["mode"] = app_config.mode
         body["deployment"] = app_config.deployment
     return body
