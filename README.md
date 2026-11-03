@@ -2,6 +2,8 @@
 
 星軌 ERP-CRM 是一套「SIM 模擬」用的 ERP／CRM 工作台，介面採科幻艦橋風格。商品、訂單、錢包、客戶、報價、製造工單與行政排班都可以實際操作，資料也會照規則串在一起。但所有金額都是 SIM 測試幣，所有人物與公司都是假資料，用途是練習與展示業務流程。
 
+另有開發中的「正式模式」（`APP__MODE=production`）：真實帳號、公司、成員權限、記帳事務所與操作紀錄，幣別為新臺幣，目前只開放客戶管理，見[正式模式](#正式模式)。以下沒有特別註明的內容都是模擬模式。
+
 後端使用 Python 3.12＋FastAPI＋PostgreSQL，前端使用 Vue 3＋TypeScript＋Vite，兩者放在不同資料夾，用 docker compose 一鍵啟動。
 
 ## SIM 模擬的限制（請先讀）
@@ -228,6 +230,8 @@ curl http://localhost:8080/api/health
 | `APP__DEFAULT_COMPANY` | （未列） | `星軌示範商店` | 預設公司名稱。只在自架模式下預先填入建置精靈 |
 | `APP__DEFAULT_MODULES` | （未列） | 未設定 | 預設啟用的模組，JSON 陣列。未設定時沿用範本的推薦模組 |
 
+正式模式另有 `APP__MODE`、`APP__DEPLOYMENT`、`APP__SECRET_KEY`、`APP__PUBLIC_URL`、`MAIL__*` 等設定，見[正式模式的環境變數](#環境變數正式模式)。
+
 後三項通常由本機啟動包寫入。自架模式開啟 `APP__AUTO_SETUP` 時，後端啟動會以啟動包相同的規則檢查這三項（產業須為已知範本、公司名稱 1 到 100 字且不含控制字元、模組非空且相依齊全），不合法就直接啟動失敗，日誌只列出錯誤原因，不印出設定值。
 
 ## 公開試用與自架模式
@@ -253,6 +257,168 @@ curl http://localhost:8080/api/health
 把這四個檔案解壓縮到專案根目錄（與 `docker-compose.yaml` 同一層；原有的 `.env` 會被覆蓋），執行 `./start.sh`（Windows 用 `start.cmd`），再開啟 <http://localhost:8080>。第一次進站就會依設定自動建立工作區。
 
 PostgreSQL 只在 `./data/postgres` 第一次建立時設定密碼，之後一律沿用。原本的 `.env` 若改過 `DATABASE__PASSWORD`（或 `FRONTEND_PORT`），請把同樣的值填回新的 `.env`，否則後端會連不上資料庫。啟動包的 `README.txt` 也有同樣的提醒。
+
+## 正式模式
+
+正式模式（`APP__MODE=production`）有真實的帳號、公司、成員、記帳事務所與操作紀錄，幣別是新臺幣（`/api/health` 回 `"simulation":false,"currency":"TWD"`，並多了 `mode` 與 `deployment`）。前端依 `/api/health` 切換畫面：頂列固定顯示紅色的「正式環境」標籤與色帶，模擬模式的 SIM 標示不會出現。模擬模式的行為、畫面與資料格式都不受影響。
+
+子專案 1 的正式模式只開放客戶管理（crm 的「客戶」與「聯絡人」），其他模組在正式模式回 404 `not_available_in_production`，之後的子專案再逐一開放。
+
+### 兩種模式必須使用不同的資料庫
+
+- 資料庫有模式標記（`app_instance` 資料表，只有一列）。後端啟動時比對：
+  - 沒有標記、也沒有任何工作區：寫入目前的 `APP__MODE`；
+  - 沒有標記、但已有工作區：視為模擬模式；
+  - 標記與 `APP__MODE` 不符：拒絕啟動，訊息為「此資料庫屬於 X 模式，與 APP__MODE=Y 不符」。
+- 兩種模式共用同一組 migration，但一個資料庫只能屬於一種模式。本機的正式模式使用同一個 postgres 容器裡的 `erpcrm_prod`，模擬模式維持 `erpcrm`。
+- 後端測試同樣分成兩個資料庫：`TEST_DATABASE_URL`（模擬）與 `TEST_PROD_DATABASE_URL`（正式，預設 `erpcrm_test_prod`），兩者相同時測試直接中止。
+
+### 環境變數（正式模式）
+
+| 變數 | 預設值 | 說明 |
+| --- | --- | --- |
+| `APP__MODE` | `simulation` | `production` 為正式模式 |
+| `APP__DEPLOYMENT` | `cloud` | `cloud`（雲端版，開放註冊、有記帳事務所）或 `self_hosted`（自架版，見下方） |
+| `APP__SECRET_KEY` | 未設定 | 正式模式必填，至少 32 字元。用來加密兩步驟驗證的金鑰與簽署權杖，設定後不要更換 |
+| `APP__PUBLIC_URL` | 未設定 | 對外網址，例如 `https://erp.example.com`。信件與命令列印出的連結以它開頭；寄信（`MAIL__BACKEND=smtp`）時必填。不從請求的 Host 推得，避免連結被指到別的網站 |
+| `APP__RATE_LIMIT_PER_MINUTE` | `600` | 每個帳號每分鐘的請求上限 |
+| `APP__RECORD_LIMIT` | 不限制 | 每類資料的筆數上限（模擬模式固定 500 筆，不讀這個設定） |
+| `MAIL__BACKEND` | `disabled` | `smtp` 或 `disabled`。雲端版必須是 `smtp`（註冊驗證、重設密碼與邀請都靠寄信） |
+| `MAIL__HOST`、`MAIL__PORT` | 空字串、`587` | SMTP 伺服器 |
+| `MAIL__USER`、`MAIL__PASSWORD` | 空字串 | SMTP 帳密；帳號留空時不登入 |
+| `MAIL__SENDER` | 空字串 | 寄件者，例如 `ERP-CRM <noreply@example.com>` |
+| `MAIL__TLS` | `starttls` | `starttls`（伺服器必須支援，不會退回明文）、`ssl`（直接以 TLS 連線，通常是 465 埠）或 `none`（不加密，雲端版只允許主機是 `localhost` 或 `mailpit`） |
+
+以下情況後端拒絕啟動，錯誤訊息只說明原因，不印出設定值：
+
+- 正式模式開啟 `APP__PUBLIC_DEMO` 或 `APP__AUTO_SETUP`；
+- 缺少 `APP__SECRET_KEY`，或長度不足 32 字元；
+- 雲端版的 `MAIL__BACKEND=disabled`；
+- 寄信卻沒有設定 `APP__PUBLIC_URL`；
+- 雲端版的 `MAIL__TLS=none`，但主機不是 `localhost` 或 `mailpit`。
+
+`docker-compose.production.yaml` 另外讀取兩個 compose 變數（寫在根目錄 `.env`）：
+
+| 變數 | 預設值 | 說明 |
+| --- | --- | --- |
+| `PROD_SECRET_KEY` | 無，必填 | 交給 backend-prod 的 `APP__SECRET_KEY`。沒有設定時 compose 會直接報錯 |
+| `FRONTEND_PROD_PORT` | `18081` | 正式模式前端的主機連接埠；`APP__PUBLIC_URL` 也跟著用這個埠 |
+
+### 本機啟動（雲端版＋Mailpit）
+
+`docker-compose.production.yaml` 是覆寫檔，和模擬模式並排執行，共用既有的 `db` 容器：
+
+| 服務 | 內容 |
+| --- | --- |
+| `prod-db-init` | 一次性工作：`erpcrm_prod` 不存在才建立，不會刪除任何資料庫 |
+| `backend-prod` | 正式模式的雲端版後端，資料庫 `erpcrm_prod`，寄信到 Mailpit |
+| `frontend-prod` | 正式模式前端，<http://localhost:18081> |
+| `mailpit` | 本機收信，所有信件都留在這裡，不會寄到外部。網頁介面 <http://localhost:8025>（只綁 `127.0.0.1`） |
+
+```sh
+# 第一次：產生正式模式的金鑰，寫進根目錄 .env（不要提交 .env）
+echo "PROD_SECRET_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')" >> .env
+
+docker compose -f docker-compose.yaml -f docker-compose.production.yaml up -d --build
+curl http://localhost:18081/api/health
+# {"name":"erpcrm","version":"0.1.0","simulation":false,"real_finance":false,"currency":"TWD","mode":"production","deployment":"cloud"}
+```
+
+開啟 <http://localhost:18081> 註冊帳號，到 <http://localhost:8025> 點驗證信中的連結，登入後建立公司。模擬模式仍在 `FRONTEND_PORT`（預設 8080）照常運作。
+
+- 只想啟動正式模式的服務時，在指令最後加上 `prod-db-init mailpit backend-prod frontend-prod`；只停止正式模式時用 `stop backend-prod frontend-prod mailpit`。不要執行 `down -v`，那會刪掉資料。
+- 正式模式的前端與後端在獨立的 `prod` 網路，那裡的後端別名也是 `backend`，所以兩邊共用同一份 `frontend/nginx.conf`。
+- backend-prod 以 uvicorn 的 `--proxy-headers` 執行，只信任 frontend-prod（固定 IP `172.31.181.10`）送來的 `X-Forwarded-For`，登入節流與操作紀錄才會記到真正的用戶端 IP。backend-prod 不對主機開放連接埠，只能經由 frontend-prod 進入。這個網段（`172.31.181.0/24`）和其他 docker 網路衝突時，請把覆寫檔中的網段與兩處 IP 一起改掉。
+- 這份覆寫檔只用於本機驗證：Mailpit 不加密，對外網址是 `http://localhost`。真正上線時請改用有 TLS 的寄信服務、`https` 的 `APP__PUBLIC_URL`，並在前面加一層 HTTPS 反向代理。
+
+### 帳號、公司與事務所
+
+**帳號**
+
+- 雲端版任何人都能註冊：填 email、名稱與密碼後寄出驗證信，驗證完成才能建立公司或事務所。email 不分大小寫，一個 email 一個帳號。
+- 密碼至少 12 個字元，不限制字元種類，以 argon2id 雜湊。可以啟用兩步驟驗證（TOTP），啟用時給 10 組只顯示一次的備用碼。
+- 工作階段 cookie 為 `erpcrm_auth`（HttpOnly、SameSite=Strict，https 時加上 Secure），閒置 12 小時或登入滿 7 天後失效。改密碼會登出其他裝置。
+- 登入失敗時一律回「帳號或密碼錯誤」，不透露帳號是否存在。同一 email 加同一 IP 連續失敗 5 次後，等待時間依次加倍，最長 15 分鐘；每個 email 每小時另有總上限。
+- 忘記密碼時寄出重設連結（1 小時內有效），重設後所有裝置都會登出。
+
+**公司與成員**
+
+- 建立公司時填名稱、統一編號（8 碼，依財政部規則檢查碼，全平台唯一）與產業範本（零售或製造），不會產生任何示範資料。建立的人就是老闆。
+- 一個帳號可以屬於多家公司，從頂列的公司切換器切換。每個請求都帶 `X-Company-Id`，不是成員的公司一律回 404 `company_missing`，不透露公司是否存在。
+- 老闆在「成員與權限」輸入 email 與角色寄出邀請（7 天內有效）。對方必須用同一個 email 登入，或點信中連結直接設定密碼建立帳號。一個人可以兼任多個角色；每家公司至少要留一位老闆（409 `last_owner`）。
+- 同一筆資料兩個人同時修改時，後送出的人收到 409 `record_stale`，畫面說明「這筆資料剛被某人修改了，請重新整理後再改」。
+- 資料不會刪除，客戶與聯絡人不再往來時改為封存。
+
+**記帳事務所（只在雲端版）**
+
+- 任何已驗證的帳號都能建立事務所，成為負責人（`firm_owner`），再邀請同仁（`firm_staff`）。同仁要先註冊並驗證，登入後點邀請信的連結加入。
+- 委任可以雙向發起：公司的老闆或會計輸入事務所負責人的 email，或事務所負責人輸入公司老闆的 email。回應一律是「邀請已送出」，對方接受之前，發起方看不到對方是誰，也不知道對方有沒有帳號。對方在自己的委任清單接受或拒絕。
+- 負責人可以進入所有委任中的公司，同仁只能進入被指派的公司。進入客戶公司後的角色是「記帳士」（`bookkeeper`），只能查看資料與操作紀錄。同仁被移出事務所、任一方結束委任後，下一個請求就失去存取權。
+- 每個帳號每小時最多寄出 20 封邀請（委任邀請與同仁邀請合計），每個收件 email 每小時最多收到 5 封邀請信。超過時回應不變，但不會寄出。
+
+**操作紀錄**
+
+所有寫入、登入與登出都記在只能新增的操作紀錄裡，包含人、時間、IP、改了哪些欄位的前後值。電話、email、地址、身分證字號、聯絡人姓名只記「已變更」。記帳士的操作會標示「代表 某某記帳事務所」。可以依人員、動作與日期篩選。
+
+### 權限表
+
+角色與權限的對應定義在 `backend/src/platform/permissions.py`：
+
+| 權限 | 老闆 `owner` | 會計 `accountant` | 業務 `sales` | 倉管 `warehouse` | 記帳士 `bookkeeper` |
+| --- | :-: | :-: | :-: | :-: | :-: |
+| `crm:read` 查看客戶與聯絡人 | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `crm:write` 新增、修改、封存客戶與聯絡人 | ✓ | ✓ | ✓ | | |
+| `company:read` 查看公司資料與成員名單 | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `company:manage` 修改公司資料與模組 | ✓ | | | | |
+| `company:manage_members` 邀請、調整角色、移出成員 | ✓ | | | | |
+| `company:manage_engagements` 委任記帳事務所 | ✓ | ✓ | | | |
+| `audit:read` 查看操作紀錄 | ✓ | ✓ | | | ✓ |
+| `guide:write` 新手引導 | ✓ | ✓ | ✓ | ✓ | |
+
+- 沒有權限時回 403 `permission_denied`，畫面上也不顯示對應的入口。
+- 雲端版的記帳士只能經由委任取得；自架版沒有事務所，記帳士是公司內可以直接指派的角色。
+- 事務所內的操作（邀請同仁、委任、指派）只看事務所的身分：負責人全部可以，同仁只能查看客戶清單。
+
+### 正式模式關閉的功能
+
+以下功能只在模擬模式提供。正式模式的畫面上沒有入口，直接呼叫 API 也回 404 `not_available_in_production`：
+
+- 錢包與補測試幣；
+- 清除工作區、SIM JSON 備份匯出與匯入、本機啟動包；
+- 行政工作台的合成示範資料、流程教學；
+- 公開試用、自動建立工作區、工作區大小與每類 500 筆的上限。
+
+正式模式不會自動刪除任何公司資料，只清除過期的工作階段、一次性權杖與節流計數。
+
+### 自架版（`APP__DEPLOYMENT=self_hosted`）
+
+單一公司自行架設時使用。與雲端版的差異：
+
+- 不開放註冊：`POST /api/v1/auth/register` 回 404，註冊頁改為說明「請向公司負責人索取邀請」。成員只能經由邀請加入。
+- 只能有一家公司，建立第二家時回 409 `single_company`。
+- 沒有記帳事務所，事務所與委任的路由一律回 404 `not_available_in_production`；記帳士改為公司內直接指派的角色。
+- 可以不設定寄信（`MAIL__BACKEND=disabled`），驗證、重設密碼與邀請改由命令列工具印出連結。有設定寄信時同樣需要 `APP__PUBLIC_URL`。
+
+本機的覆寫檔執行的是雲端版。要改跑自架版，把 backend-prod 的 `APP__DEPLOYMENT` 改成 `self_hosted`，並建議換一個新的資料庫名稱，不要和雲端版的資料混在一起。
+
+**命令列工具**（`python -m src.cli`，只在正式模式可用，在後端容器內執行）：
+
+```sh
+# 第一次啟動：建立老闆帳號與公司。密碼從標準輸入讀取（終端機會以不回顯的方式詢問），不接受命令列參數
+docker compose exec backend python -m src.cli create-owner \
+  --email owner@example.com --name 王老闆 --company 晨光商行 --tax-id 統一編號 --industry retail
+
+# 沒有寄信設定時：印出一次性重設密碼連結（1 小時內有效）
+docker compose exec backend python -m src.cli reset-password someone@example.com
+
+# 沒有寄信設定時：印出加入公司的邀請連結（7 天內有效），角色可重複指定
+docker compose exec backend python -m src.cli invite-link staff@example.com --role sales --role warehouse
+```
+
+- `create-owner` 建立的帳號直接視為已驗證。統一編號已被使用時回 `tax_id_taken`。
+- 連結以 `APP__PUBLIC_URL` 開頭；沒有設定時只印出路徑（例如 `/accept-invite#token=…`），請自行加上網址。連結只印到標準輸出，不寫進日誌，請直接交給本人。
+- 受邀的人打開邀請連結後設定名字與密碼，就會建立帳號並加入公司。
+- 在本機的覆寫檔中執行時，把 `docker compose exec backend` 換成 `docker compose -f docker-compose.yaml -f docker-compose.production.yaml exec backend-prod`。
 
 ## 本機開發
 
@@ -303,7 +469,7 @@ cd backend
 
 也可以在容器內執行：`docker compose exec backend ./scripts/migrate.sh status`。
 
-目前共有 10 個 migration，最新的是 `20261102000010_create_guide.sql`（新手引導狀態 `guide_state`，以 `workspace_id` 為主鍵，工作區刪除時一併刪除）。
+目前共有 16 個 migration，最新的是 `20261103000006_firms.sql`（記帳事務所、同仁、委任與指派）。`20261103…` 系列是正式模式的資料表（模式標記、帳號、公司與成員、紀錄版本、操作紀錄、事務所），模擬與正式模式套用同一組 migration。
 
 ## 測試
 
@@ -325,11 +491,17 @@ npx playwright install chromium   # 第一次執行前
 npx playwright test               # 預設 http://localhost:8080
 E2E_BASE_URL=http://localhost:18080 npx playwright test   # 前端改用其他埠時
 
+# 正式模式的端對端測試：先啟動正式模式的覆寫檔（見「正式模式」），兩種模式一起跑
+docker compose -f docker-compose.yaml -f docker-compose.production.yaml up -d --build
+cd frontend
+E2E_BASE_URL=http://localhost:18080 E2E_PROD_BASE_URL=http://localhost:18081 npx playwright test
+npx playwright test --project production   # 只跑正式模式（預設 http://localhost:18081）
+
 # 全庫文字檢查：參考專案名稱與簡體字
 uv run --with opencc-python-reimplemented python scripts/check_repo_text.py
 ```
 
-`TEST_DATABASE_URL` 未設定時，預設為 `postgresql://erpcrm:erpcrm@localhost:5436/erpcrm_test`。請勿指向正式資料庫。
+`TEST_DATABASE_URL` 未設定時，預設為 `postgresql://erpcrm:erpcrm@localhost:5436/erpcrm_test`；正式模式的測試另用 `TEST_PROD_DATABASE_URL`（預設 `erpcrm_test_prod`），兩者不能相同。測試會刪除並重建這兩個資料庫，請勿指向任何有資料的資料庫。
 
 Playwright 測試位於 `frontend/e2e/`。每個測試都使用全新的瀏覽器 context，會各自建立新的工作區，涵蓋以下流程：
 
@@ -343,6 +515,21 @@ Playwright 測試位於 `frontend/e2e/`。每個測試都使用全新的瀏覽�
 - 字級選「特大」後重新整理仍保留
 
 原有的煙霧測試針對完整模式，建置工作區後會先跳過引導（共用的 `e2e/workspace.ts`）。
+
+正式模式的測試在 `frontend/e2e/production.spec.ts`（Playwright 專案 `production`），透過 Mailpit API（`http://localhost:8025/api/v1/messages`，以 `E2E_MAILPIT_URL` 指定）收驗證信與邀請信：
+
+- 註冊、驗證信箱、建立公司、邀請業務，業務點邀請連結設定密碼後加入
+- 兩位員工各用自己的瀏覽器修改同一位客戶，後送出的人看到「剛被某人修改」的提示，重新整理後可以再改
+- 公司邀請事務所、事務所邀請公司兩個方向的委任，負責人指派同仁，同仁（記帳士）從客戶清單切換兩家公司
+- 操作紀錄顯示新增客戶與「代表 事務所」的記帳士操作，並可依動作篩選
+- 畫面上沒有補測試幣、清除工作區、匯入與流程教學的入口，直接呼叫這些 API 回 404
+- 390px 手機寬度下登入、客戶清單、搜尋與新增表單都能使用，畫面不會左右捲動
+
+每次執行都用新的 email、公司名稱與統一編號，可以重複執行。註冊、驗證、登入、以邀請建立帳號這類沒有工作階段的請求，每個 IP 每分鐘最多 30 次；一次完整執行約 22 次，後四個測試共用同一組帳號。短時間內連續重跑碰到 429 時，測試的 API 步驟會依 `Retry-After` 等待後重試；若仍被擋，等一分鐘再跑即可。要在本機立刻清掉節流計數，可以刪除正式模式資料庫中的計數（只限本機的 `erpcrm_prod`，不要對真正上線的資料庫這樣做）：
+
+```sh
+docker compose exec db sh -c 'psql -U "$POSTGRES_USER" -d erpcrm_prod -c "DELETE FROM login_attempt"'
+```
 
 ## 備份與還原
 
@@ -366,8 +553,8 @@ docker compose exec -T db sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB
 
 ## 已知限制
 
-- 只做 SIM 模擬：沒有真實金流、稅務、發票、會計、物流或薪資，也不提供任何串接。
-- 沒有使用者帳號、角色與權限。工作區綁在瀏覽器 cookie 上，換瀏覽器或清除 cookie 就無法回到原工作區，請用 SIM JSON 備份搬移資料。
+- 只做 SIM 模擬：沒有真實金流、稅務、發票、會計、物流或薪資，也不提供任何串接。正式模式目前也只有客戶管理，其他模組在後續子專案開放。
+- 模擬模式沒有使用者帳號、角色與權限（這些只在正式模式提供）。工作區綁在瀏覽器 cookie 上，換瀏覽器或清除 cookie 就無法回到原工作區，請用 SIM JSON 備份搬移資料。
 - 公開試用模式下，資料 72 小時沒有存取會自動刪除，無法復原。
 - 每個集合最多 500 筆、每個工作區每分鐘最多 120 個請求、備份最大 3 MiB，不適合當作大量資料或正式營運使用。
 - 時間以 Asia/Taipei 顯示與計算週次（週一為一週的第一天），不支援其他時區設定。
