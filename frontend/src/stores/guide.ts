@@ -46,10 +46,11 @@ export const useGuideStore = defineStore("guide", () => {
   });
 
   /**
-   * 步驟對應的頁面：`modulePath(step.module)`。模組鍵不在工作區已啟用模組裡的步驟
-   * （例如「建立工作區」）沒有自己的模組頁，回到引導首頁。
+   * 步驟對應的頁面：`modulePath(step.module)`。沒有模組的步驟（例如「建立工作區」，
+   * module 為 null）或模組未啟用的步驟沒有自己的模組頁，回到引導首頁。
    */
   function stepPath(step: GuideStepView): string {
+    if (step.module === null) return GUIDE_HOME;
     const modules = useWorkspaceStore().view?.workspace?.modules ?? [];
     return modules.includes(step.module) ? modulePath(step.module) : GUIDE_HOME;
   }

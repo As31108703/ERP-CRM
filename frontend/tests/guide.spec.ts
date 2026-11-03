@@ -16,14 +16,14 @@ afterEach(() => {
   document.body.innerHTML = "";
 });
 
-function step(id: string, stage: "setup" | "flow", module: string, kind: string, done: boolean): GuideStepView {
+function step(id: string, stage: "setup" | "flow", module: string | null, kind: string | null, done: boolean): GuideStepView {
   return { id, stage, title: `步驟標題-${id}`, body: `步驟說明-${id}`, module, kind, done };
 }
 
 /** 第一段五步：工作區（已完成）、客戶（已完成）、充值（current）、進貨、買家錢包。 */
 function setupGuide(over: Partial<Guide> = {}): Guide {
   const steps = [
-    step("workspace", "setup", "workspace", "workspace", true),
+    step("workspace", "setup", null, null, true),
     step("customer", "setup", "crm", "customer", true),
     step("fund-business", "setup", "wallets", "wallet", false),
     step("receive", "setup", "inventory", "product", false),
@@ -200,13 +200,54 @@ describe("guide", () => {
     const toggle = bar.get("[data-testid=guide-toggle]");
     expect(toggle.attributes("aria-expanded")).toBe("false");
     expect(toggle.text()).toContain("第 3 步／共 5 步：步驟標題-fund-business");
-    expect(bar.find("[data-testid=guide-body]").exists()).toBe(false);
+    // aria-controls 指向的元素一直存在，收合時以 hidden 隱藏。
+    const controls = toggle.attributes("aria-controls")!;
+    const body = bar.get(`#${controls}`);
+    expect(body.attributes("data-testid")).toBe("guide-body");
+    expect(body.attributes("hidden")).toBeDefined();
     expect(bar.findAll("a")).toHaveLength(1);
     await toggle.trigger("click");
     expect(toggle.attributes("aria-expanded")).toBe("true");
+    expect(bar.get(`#${controls}`).attributes("hidden")).toBeUndefined();
     expect(bar.get("[data-testid=guide-body]").text()).toContain("步驟說明-fund-business");
     await toggle.trigger("click");
-    expect(bar.find("[data-testid=guide-body]").exists()).toBe(false);
+    expect(bar.get(`#${controls}`).attributes("hidden")).toBeDefined();
+  });
+
+  it("no-flow workspace finishing setup does not claim a transaction", async () => {
+    const setupDone = setupGuide().steps.map((s) => ({ ...s, done: true }));
+    const noFlow = setupGuide({ available_flows: [], stage: "done", flow: null, current: null, steps: setupDone, setup_done: 5 });
+    const { wrapper, g } = await mountApp("/m/sales", noFlow);
+    let bar = wrapper.get("[data-testid=guide-bar]");
+    expect(bar.text()).toContain("開店設定完成");
+    expect(bar.text()).not.toContain("完整交易");
+
+    // 選流程階段同樣是開店設定完成。
+    g.guide = setupGuide({ stage: "choose", current: null, steps: setupDone });
+    await flush();
+    bar = wrapper.get("[data-testid=guide-bar]");
+    expect(bar.text()).toContain("開店設定完成");
+    expect(bar.text()).toContain("選擇");
+
+    // 真的跑完一條流程才是完整交易。
+    g.guide = setupGuide({
+      stage: "done",
+      flow: "sales",
+      current: null,
+      steps: [...setupDone, step("order", "flow", "sales", "order", true)],
+      flow_total: 1,
+      flow_done: 1,
+    });
+    await flush();
+    expect(wrapper.get("[data-testid=guide-bar]").text()).toContain("你完成了一筆完整交易");
+  });
+
+  it("step without a module goes to the guide home", () => {
+    setActivePinia(createPinia());
+    useWorkspaceStore().view = { workspace: workspace(), csrf: "c", version: 1 };
+    const g = useGuideStore();
+    expect(g.stepPath(step("workspace", "setup", null, null, true))).toBe("/overview");
+    expect(g.stepPath(step("customer", "setup", "crm", "customer", true))).toBe("/m/crm");
   });
 
   it("desktop guide bar starts expanded", async () => {

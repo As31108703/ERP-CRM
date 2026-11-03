@@ -261,8 +261,9 @@ export interface GuideStepView {
   stage: "setup" | "flow";
   title: string;
   body: string;
-  module: string;
-  kind: string;
+  /** 「建立工作區」這類沒有自己模組頁的步驟為 null。 */
+  module: string | null;
+  kind: string | null;
   done: boolean;
 }
 

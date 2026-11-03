@@ -89,14 +89,21 @@ function browseThemes(): void {
     <div class="cbar__context">
       <span v-if="company" class="cbar__company">{{ company }}</span>
       <span class="cbar__rev num" title="工作區版本">REV {{ revision }}</span>
-      <StatusSignal :tone="signal.tone" :label="signal.label" :pulse="store.busy" />
+      <StatusSignal class="cbar__signal" :title="signal.label" :tone="signal.tone" :label="signal.label" :pulse="store.busy" />
     </div>
 
     <div class="cbar__actions">
-      <button v-if="store.hasWorkspace" type="button" class="btn btn--ghost cbar__search" @click="emit('search')">
+      <button
+        v-if="store.hasWorkspace"
+        type="button"
+        class="btn btn--ghost cbar__search"
+        aria-label="搜尋工作區"
+        title="搜尋工作區（Ctrl K）"
+        @click="emit('search')"
+      >
         <svg viewBox="0 0 24 24" class="cbar__icon" aria-hidden="true"><path :d="ICONS.search" /></svg>
-        <span class="cbar__hide-sm">搜尋工作區</span>
-        <kbd class="cbar__hide-sm">Ctrl K</kbd>
+        <span class="cbar__hide-sm cbar__hide-md">搜尋工作區</span>
+        <kbd class="cbar__hide-sm cbar__hide-lg">Ctrl K</kbd>
       </button>
       <button
         v-if="store.hasWorkspace"
@@ -253,8 +260,10 @@ function browseThemes(): void {
   flex: 1;
   padding-left: var(--gap);
   border-left: 1px solid var(--line);
+  overflow: hidden;
 }
 .cbar__company {
+  flex-shrink: 2;
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
@@ -269,6 +278,24 @@ function browseThemes(): void {
   display: flex;
   align-items: center;
   gap: 8px;
+  /* 按鈕不被擠壓；空間不足時由左側的公司名稱與訊號燈讓出（截斷），不會互相重疊 */
+  flex-shrink: 0;
+}
+.cbar__rev {
+  flex-shrink: 0;
+}
+.cbar__signal {
+  min-width: 0;
+  flex-shrink: 1;
+  /* 父層 overflow: hidden 時保留訊號燈的光暈 */
+  padding: 6px 8px 6px 4px;
+}
+.cbar__signal :deep(.signal__lamp) {
+  flex-shrink: 0;
+}
+.cbar__signal :deep(.signal__label) {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .cbar__icon {
   width: 16px;
@@ -314,19 +341,40 @@ function browseThemes(): void {
   font-size: 0.75rem;
   color: var(--warn);
 }
+/* 窄桌面（特大字級時按鈕更寬）：先收掉快捷鍵提示與品牌副標，再收掉搜尋按鈕的文字 */
+@media (max-width: 1099.98px) {
+  .cbar__hide-lg,
+  .cbar__suffix {
+    display: none;
+  }
+}
 @media (max-width: 959.98px) {
-  .cbar__rev {
+  .cbar__rev,
+  .cbar__hide-md {
     display: none;
   }
 }
 @media (max-width: 759.98px) {
   .cbar__hide-sm,
-  .cbar__suffix {
+  .cbar__suffix,
+  .cbar__company {
     display: none;
   }
   .cbar__context {
     border-left: 0;
     padding-left: 0;
+  }
+  /* 手機只留訊號燈；文字仍給螢幕閱讀器（與 title 提示），不被截成半個字 */
+  .cbar__signal {
+    flex-shrink: 0;
+  }
+  .cbar__signal :deep(.signal__label) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
   }
   .cbar__popover {
     position: fixed;

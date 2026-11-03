@@ -364,13 +364,19 @@ watch(
   border-color: var(--accent);
   box-shadow: 0 0 8px var(--glow);
 }
-/* 其他功能：淡化，但仍是可點擊的連結 */
-.rail__group--dim {
-  opacity: 0.55;
-  transition: opacity var(--motion-fast);
+/* 其他功能：文字改用主題的淡色墨水（各主題自行保證對比），只淡化圖示；仍是可點擊的連結 */
+.rail__group--dim .rail__link:not(.is-active) {
+  color: var(--ink-dim);
 }
-.rail__group--dim:hover,
-.rail__group--dim:focus-within {
+.rail__group--dim .rail__link:not(.is-active) .rail__icon {
+  opacity: 0.5;
+}
+.rail__group--dim .rail__link:hover,
+.rail__group--dim .rail__link:focus-visible {
+  color: var(--ink);
+}
+.rail__group--dim .rail__link:hover .rail__icon,
+.rail__group--dim .rail__link:focus-visible .rail__icon {
   opacity: 1;
 }
 

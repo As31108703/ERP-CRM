@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { RouterLink, useRoute } from "vue-router";
-import type { GuideStepView } from "../api/types";
+import type { Guide, GuideStepView } from "../api/types";
 import { GUIDE_HOME, useGuideStore } from "../stores/guide";
 import { ICONS } from "./icons";
 
@@ -64,7 +64,7 @@ const view = computed<BarView | null>(() => {
     return {
       key: `done:${finished.id}`,
       heading: `已完成 ${heading(finished)}`,
-      body: current ? `下一步：${current.title}` : nextStageText(g.stage),
+      body: current ? `下一步：${current.title}` : nextStageText(g),
       action: { label: "前往下一步", to: currentPath, testid: "guide-next" },
     };
   }
@@ -79,8 +79,8 @@ const view = computed<BarView | null>(() => {
   }
   return {
     key: `stage:${g.stage}`,
-    heading: g.stage === "choose" ? "開店設定完成" : "你完成了一筆完整交易",
-    body: nextStageText(g.stage),
+    heading: setupOnly(g) ? "開店設定完成" : "你完成了一筆完整交易",
+    body: nextStageText(g),
     action: { label: "回到引導首頁", to: GUIDE_HOME, testid: "guide-home" },
   };
 });
@@ -95,8 +95,18 @@ watch(
   { immediate: true },
 );
 
-function nextStageText(stage: string): string {
-  return stage === "choose" ? "回到引導首頁，選擇要先練習的業務流程。" : "回到引導首頁，結束引導並開啟完整功能。";
+/**
+ * 只完成了開店設定（還沒有跑過任何業務流程）：選流程階段，或沒有可用流程而直接 done
+ * （後端此時 flow 為 null、flow_total 為 0）。依資料判斷，不看文案。
+ */
+function setupOnly(g: Guide): boolean {
+  return g.stage === "choose" || (g.stage === "done" && (g.flow === null || g.flow_total === 0));
+}
+
+function nextStageText(g: Guide): string {
+  if (g.stage === "choose") return "回到引導首頁，選擇要先練習的業務流程。";
+  if (setupOnly(g)) return "這個工作區沒有可練習的業務流程，回到引導首頁即可開啟完整功能。";
+  return "回到引導首頁，結束引導並開啟完整功能。";
 }
 
 // 手機上換了步驟或頁面時，維持收合，只露出一行標題。
@@ -127,7 +137,7 @@ watch(
     <RouterLink :to="view.action.to" class="btn btn--primary btn--sm guide-bar__action" :data-testid="view.action.testid">
       {{ view.action.label }}
     </RouterLink>
-    <p v-if="expanded" id="guide-bar-body" class="guide-bar__body" data-testid="guide-body">{{ view.body }}</p>
+    <p id="guide-bar-body" class="guide-bar__body" data-testid="guide-body" :hidden="!expanded">{{ view.body }}</p>
   </section>
 </template>
 
@@ -186,6 +196,9 @@ watch(
 .guide-bar__action {
   white-space: nowrap;
   text-decoration: none;
+}
+.guide-bar__body[hidden] {
+  display: none;
 }
 .guide-bar__body {
   grid-column: 1 / -1;
