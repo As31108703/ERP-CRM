@@ -13,7 +13,7 @@ from src.modules.crm.service import all_records, followups_of, list_quotes
 from src.platform.records import RECORD_COLLECTIONS
 
 
-def _iso(value: datetime | None) -> str | None:
+def iso_or_none(value: datetime | None) -> str | None:
     return clock.iso(value) if value is not None else None
 
 
@@ -31,7 +31,7 @@ def record_out(r: CrmRecordRow) -> dict[str, Any]:
         "status": r.status,
         "notes": r.notes,
         "lost_reason": r.lost_reason,
-        "due_at": _iso(r.due_at),
+        "due_at": iso_or_none(r.due_at),
         "email": r.email,
         "phone": r.phone,
         "amount_minor": r.amount_minor,
@@ -48,7 +48,7 @@ def quote_out(q: QuoteRow) -> dict[str, Any]:
         "expires_at": clock.iso(q.expires_at),
         "status": q.status,
         "digest": q.digest,
-        "issued_at": _iso(q.issued_at),
+        "issued_at": iso_or_none(q.issued_at),
         "created_at": clock.iso(q.created_at),
         "updated_at": clock.iso(q.updated_at),
         "legal_confirmation": False,

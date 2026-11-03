@@ -99,6 +99,19 @@ def _not_available() -> Problem:
     return Problem(404, "not_available_in_production", "正式版不提供這項功能")
 
 
+def not_available() -> Problem:
+    """404 not_available_in_production（給需要自行判斷集合的讀取路由）。"""
+    return _not_available()
+
+
+def production_only(request: Request) -> None:
+    """正式模式專用路由的 FastAPI 依賴：模擬模式回 404 not_found，與路由不存在相同。
+    掛在路由的 `dependencies`，在身分檢查之前執行，模擬模式不會因此建立 session。"""
+    settings: Settings = request.app.state.settings
+    if settings.app.mode != "production":
+        raise Problem(404, "not_found", "找不到指定的 API")
+
+
 def route_path(request: Request) -> str | None:
     """請求比對到的路由樣板（例如 `/api/v1/crm/contacts/{record_id}`），不是原始 URL；
     以樣板判斷集合，不受編碼、重複斜線等 URL 寫法影響。尚未比對到路由時為 None。"""

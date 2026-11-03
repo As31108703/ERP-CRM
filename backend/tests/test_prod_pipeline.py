@@ -140,8 +140,8 @@ def test_cross_company_read_write_hidden(app, prod_engine: Engine):
     assert error(a.get(f"{COMPANY}/members", company=b.company_id)) == (404, "company_missing")
     assert error(a.post(CUSTOMERS, {"name": "x"}, company=b.company_id)) == (404, "company_missing")
     assert error(a.patch(COMPANY, {"name": "x"}, company=b.company_id)) == (404, "company_missing")
-    # A 在自己的公司修改 B 的客戶：視為不存在
-    res = a.patch(f"{CUSTOMERS}/{b_customer}", {"name": "改"})
+    # A 在自己的公司修改 B 的客戶（帶 If-Match-Record，Task 5）：視為不存在
+    res = a.patch(f"{CUSTOMERS}/{b_customer}", {"name": "改"}, record_version=1)
     assert error(res) == (404, "record_missing")
     with prod_engine.connect() as conn:
         name = conn.execute(
@@ -161,7 +161,8 @@ def test_permission_matrix(app, prod_engine: Engine, outbox: list):
     join(owner, sales, outbox, ["sales"])
     # crm:write 可以
     customer = sales.create_customer()
-    assert sales.patch(f"{CUSTOMERS}/{customer}", {"name": "改名"}).status_code == 200
+    res = sales.patch(f"{CUSTOMERS}/{customer}", {"name": "改名"}, record_version=1)
+    assert res.status_code == 200, res.text
     # company:manage_members 不行
     res = sales.post(f"{COMPANY}/members/invite", {"email": "x@example.com", "roles": ["sales"]})
     assert error(res) == (403, "permission_denied")
@@ -271,7 +272,8 @@ def test_seq_and_history(app, prod_engine: Engine):
     assert (r1.json()["version"], r2.json()["version"]) == (1, 2)
     assert r2.json()["receipt"]["expected_version"] == 1
     # 失敗的命令不增加序號、不寫 history
-    assert error(a.patch(f"{CUSTOMERS}/{uuid.uuid4()}", {"name": "x"})) == (404, "record_missing")
+    res = a.patch(f"{CUSTOMERS}/{uuid.uuid4()}", {"name": "x"}, record_version=1)
+    assert error(res) == (404, "record_missing")
     r3 = a.post(CUSTOMERS, {"name": "丙"})
     assert r3.json()["version"] == 3
     with prod_engine.connect() as conn:

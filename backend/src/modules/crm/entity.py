@@ -42,6 +42,9 @@ class CrmRecordRow(SQLModel, table=True):
     created_at: datetime = Field(sa_column=_tz())
     updated_at: datetime = Field(sa_column=_tz())
     seq: int | None = Field(default=None, sa_column=_seq())
+    # 正式模式：紀錄版本（If-Match-Record）與封存時間；模擬模式維持預設值，不進快照
+    row_version: int = 1
+    archived_at: datetime | None = Field(default=None, sa_column=_tz_null())
 
 
 class DealFollowupRow(SQLModel, table=True):

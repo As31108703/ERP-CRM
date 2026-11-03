@@ -105,10 +105,13 @@ class User:
         *,
         company: Any = _DEFAULT,
         key: str | None = None,
+        record_version: int | None = None,
     ) -> httpx.Response:
-        return self.client.request(
-            method, path, json=body or {}, headers=self.headers(company, key)
-        )
+        headers = self.headers(company, key)
+        if record_version is not None:
+            # 正式模式更新 crm 紀錄時的紀錄版本（Task 5）
+            headers["If-Match-Record"] = str(record_version)
+        return self.client.request(method, path, json=body or {}, headers=headers)
 
     def post(self, path: str, body: dict[str, Any] | None = None, **kw: Any) -> httpx.Response:
         return self.send("POST", path, body, **kw)

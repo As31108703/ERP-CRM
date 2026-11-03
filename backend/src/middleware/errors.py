@@ -1,4 +1,4 @@
-"""錯誤格式：`{"error": {"code", "message", "retry_after_ms"?}}`。"""
+"""錯誤格式：`{"error": {"code", "message", "retry_after_ms"?, "detail"?}}`。"""
 
 import math
 
@@ -25,6 +25,8 @@ def problem_response(p: Problem) -> JSONResponse:
     if p.retry_after_ms is not None:
         error["retry_after_ms"] = p.retry_after_ms
         headers["Retry-After"] = str(math.ceil(p.retry_after_ms / 1000))
+    if p.detail is not None:
+        error["detail"] = p.detail
     return JSONResponse({"error": error}, status_code=p.status, headers=headers)
 
 

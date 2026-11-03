@@ -8,6 +8,7 @@ from sqlmodel import Session, select
 from src.core.money import check_int
 from src.core.problem import Problem, ensure
 from src.modules.crm.entity import CrmRecordRow, QuoteRow
+from src.modules.crm.records import TOUCHED_KEY
 from src.modules.crm.service import (
     DRAFT,
     ISSUED,
@@ -20,6 +21,7 @@ from src.platform.records import (
     LOST,
     check_record_limit,
     crm_record_missing,
+    is_production,
     record_limit,
     within_limit,
 )
@@ -47,7 +49,14 @@ def check_record_limits(db: Session, workspace_id: str) -> None:
 
 def check_references(db: Session, workspace_id: str) -> None:
     """contacts、deals、cases、tasks、milestones 的 customer_id／case_id，以及報價的 case_id，
-    都必須指向同工作區對應集合的紀錄，否則 404 record_missing。客戶本身的參照不檢查（照 B§2）。"""
+    都必須指向同工作區對應集合的紀錄，否則 404 record_missing。客戶本身的參照不檢查（照 B§2）。
+
+    正式模式沒有筆數上限，不載入整家公司的紀錄：只檢查這次命令建立或修改的紀錄
+    （`records.TOUCHED_KEY`），參照以主鍵 (workspace_id, id) 查詢。正式模式不提供刪除，
+    也沒有報價，既有紀錄的參照只會因這次寫入的紀錄而改變。"""
+    if is_production(db):
+        _check_touched_references(db, uuid.UUID(workspace_id))
+        return
     rows = all_records(db, workspace_id)
     customers = {r.id for r in rows if r.collection == "customers"}
     cases = {r.id for r in rows if r.collection == "cases"}
@@ -60,6 +69,24 @@ def check_references(db: Session, workspace_id: str) -> None:
             raise crm_record_missing()
     for q in list_quotes(db, workspace_id):
         if q.case_id not in cases:
+            raise crm_record_missing()
+
+
+def _refers_to(db: Session, workspace_id: uuid.UUID, ref: uuid.UUID, collection: str) -> bool:
+    target = db.get(CrmRecordRow, {"workspace_id": workspace_id, "id": ref})
+    return target is not None and target.collection == collection
+
+
+def _check_touched_references(db: Session, workspace_id: uuid.UUID) -> None:
+    for record_id in sorted(db.info.get(TOUCHED_KEY, ())):
+        row = db.get(CrmRecordRow, {"workspace_id": workspace_id, "id": record_id})
+        if row is None or row.collection == "customers":
+            continue
+        if row.customer_id is not None and not _refers_to(
+            db, workspace_id, row.customer_id, "customers"
+        ):
+            raise crm_record_missing()
+        if row.case_id is not None and not _refers_to(db, workspace_id, row.case_id, "cases"):
             raise crm_record_missing()
 
 
