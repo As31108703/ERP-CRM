@@ -14,6 +14,7 @@ import EmptyState from "../../ui/EmptyState.vue";
 import HudPanel from "../../ui/HudPanel.vue";
 import StatusSignal from "../../ui/StatusSignal.vue";
 import StepProgress from "../../ui/StepProgress.vue";
+import { useGuideStore } from "../../stores/guide";
 import { useWorkspaceStore } from "../../stores/workspace";
 import { defaultDraft, loadDraft, saveDraft, type Destination } from "./draft";
 import ModuleChecklist from "./ModuleChecklist.vue";
@@ -24,6 +25,12 @@ const STEPS = ["店名與行業", "確認推薦功能", "建立我的系統"];
 
 const store = useWorkspaceStore();
 const router = useRouter();
+const guide = useGuideStore();
+
+/** 工作區已建立、仍在新手引導中：熟手可以直接跳過，回到完整的工作總覽。 */
+async function skipGuide(): Promise<void> {
+  if (await guide.skip()) await router.push("/overview");
+}
 
 const config = ref<BuildConfig>({ industry: "", company: "", modules: [] });
 const destination = ref<Destination>("public");
@@ -142,6 +149,13 @@ const companyShown = computed(() => config.value.company.trim() || "（尚未命
 
     <HudPanel v-if="store.hasWorkspace" tone="warn" title="目前的工作區會完整保留" code="WS-OK" data-testid="build-existing">
       <p class="wizard__note">在這裡規劃另一套系統只會產生本機啟動包，不會影響你正在使用的工作區。</p>
+      <div v-if="guide.active" class="wizard__guide">
+        <p class="wizard__note">你的工作區已建立，目前正在新手引導中。熟悉 ERP 的話可以直接跳過。</p>
+        <button type="button" class="btn btn--sm" data-testid="guide-skip" :disabled="guide.busy" @click="skipGuide">
+          跳過引導，直接使用完整功能
+        </button>
+        <p v-if="guide.error" class="wizard__error" role="alert">{{ guide.error }}</p>
+      </div>
       <template #actions>
         <button type="button" class="btn btn--sm" @click="router.push('/overview')">回到目前工作區</button>
       </template>
@@ -387,6 +401,14 @@ const companyShown = computed(() => config.value.company.trim() || "（尚未命
   margin: 0;
   max-width: 64ch;
   color: var(--ink-dim);
+}
+.wizard__guide {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
 }
 .wizard__retry {
   display: flex;

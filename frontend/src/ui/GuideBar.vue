@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { RouterLink, useRoute } from "vue-router";
 import type { Guide, GuideStepView } from "../api/types";
+import { completionHeading, setupOnly, stepPosition } from "../lib/guide";
 import { GUIDE_HOME, useGuideStore } from "../stores/guide";
 import { ICONS } from "./icons";
 
@@ -26,8 +27,7 @@ onBeforeUnmount(() => media?.removeEventListener?.("change", onMedia));
 
 /** 在所屬段落內的位置：N 與 M 依當前段落計算。 */
 function position(step: GuideStepView): { n: number; m: number } {
-  const same = (guide.guide?.steps ?? []).filter((s) => s.stage === step.stage);
-  return { n: same.findIndex((s) => s.id === step.id) + 1, m: same.length };
+  return guide.guide ? stepPosition(guide.guide, step) : { n: 0, m: 0 };
 }
 
 function heading(step: GuideStepView): string {
@@ -79,7 +79,7 @@ const view = computed<BarView | null>(() => {
   }
   return {
     key: `stage:${g.stage}`,
-    heading: setupOnly(g) ? "開店設定完成" : "你完成了一筆完整交易",
+    heading: completionHeading(g),
     body: nextStageText(g),
     action: { label: "回到引導首頁", to: GUIDE_HOME, testid: "guide-home" },
   };
@@ -94,14 +94,6 @@ watch(
   },
   { immediate: true },
 );
-
-/**
- * 只完成了開店設定（還沒有跑過任何業務流程）：選流程階段，或沒有可用流程而直接 done
- * （後端此時 flow 為 null、flow_total 為 0）。依資料判斷，不看文案。
- */
-function setupOnly(g: Guide): boolean {
-  return g.stage === "choose" || (g.stage === "done" && (g.flow === null || g.flow_total === 0));
-}
 
 function nextStageText(g: Guide): string {
   if (g.stage === "choose") return "回到引導首頁，選擇要先練習的業務流程。";

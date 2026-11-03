@@ -5,17 +5,23 @@ import type { LearningListing } from "../../api/types";
 import { formatDateTime, formatSim } from "../../lib/format";
 import { MODULE_USES, moduleLabel } from "../../lib/modules";
 import { rowsOf } from "../../lib/records";
+import { useGuideStore } from "../../stores/guide";
 import { useUiStore } from "../../stores/ui";
 import { useWorkspaceStore } from "../../stores/workspace";
 import HudPanel from "../../ui/HudPanel.vue";
 import FirstRunGuide from "./FirstRunGuide.vue";
+import GuideHome from "./GuideHome.vue";
 import PinnedRecords from "./PinnedRecords.vue";
 import RoleCenter from "./RoleCenter.vue";
 import WorkQueue from "./WorkQueue.vue";
 
-/** 工作總覽（F§1 overview）：上手引導、日常工作台、數據、釘選、待處理工作、已啟用功能與目前範本。 */
+/**
+ * 工作總覽（F§1 overview）：上手引導、日常工作台、數據、釘選、待處理工作、已啟用功能與目前範本。
+ * 新手引導模式下整頁換成引導首頁（GuideHome），解鎖後才回到這裡的完整內容。
+ */
 const store = useWorkspaceStore();
 const ui = useUiStore();
+const guide = useGuideStore();
 
 const ws = computed(() => store.view?.workspace ?? null);
 const template = computed(() => store.templates?.items.find((t) => t.id === ws.value?.industry) ?? null);
@@ -56,7 +62,8 @@ const retention = computed(() =>
 </script>
 
 <template>
-  <div v-if="ws" class="ov" data-testid="page-overview">
+  <GuideHome v-if="ws && guide.active" />
+  <div v-else-if="ws" class="ov" data-testid="page-overview">
     <header class="ov__head">
       <p class="ov__code num" aria-hidden="true">BRIDGE · OVERVIEW · {{ String(ws.version).padStart(4, "0") }}</p>
       <h1 id="workspace-overview-heading" class="ov__title" tabindex="-1">{{ ws.company_name }}</h1>

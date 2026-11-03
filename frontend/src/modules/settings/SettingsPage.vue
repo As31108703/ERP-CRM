@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
-import { useRouter } from "vue-router";
+import { RouterLink, useRouter } from "vue-router";
 import { formatDateTime } from "../../lib/format";
 import { moduleLabel } from "../../lib/modules";
 import { list, num, str } from "../../lib/records";
+import { useGuideStore } from "../../stores/guide";
 import { useWorkspaceStore } from "../../stores/workspace";
 import Dialog from "../../ui/Dialog.vue";
 import HudPanel from "../../ui/HudPanel.vue";
@@ -20,6 +21,13 @@ const CLEAR_PATH = "/api/v1/workspace/clear";
 
 const store = useWorkspaceStore();
 const router = useRouter();
+const guide = useGuideStore();
+
+/** 重新開啟引導：從開店設定重新開始，成功後回到引導首頁。 */
+async function restartGuide(): Promise<void> {
+  const next = await guide.restart();
+  if (next?.mode === "guided") await router.push("/overview");
+}
 
 const ws = computed(() => store.view?.workspace ?? null);
 const blocked = computed(() => store.blockedReason());
@@ -151,6 +159,26 @@ async function confirmClear(): Promise<void> {
         </details>
       </HudPanel>
 
+      <HudPanel v-if="guide.guide" title="新手引導" code="GUIDE-04" data-testid="guide-settings">
+        <template v-if="guide.active">
+          <p class="set__note set__note--first">引導進行中，照首頁的步驟完成開店設定與一筆交易後會自動開啟完整功能。</p>
+          <div class="set__actions">
+            <RouterLink to="/overview" class="btn">回到引導首頁</RouterLink>
+          </div>
+        </template>
+        <template v-else>
+          <p class="set__note set__note--first">
+            重新開啟後從開店設定重新開始，只計算重新開啟之後的操作；現有資料不會刪除。
+          </p>
+          <div class="set__actions">
+            <button type="button" class="btn" data-testid="guide-restart" :disabled="guide.busy" @click="restartGuide">
+              {{ guide.busy ? "處理中…" : "重新開啟引導" }}
+            </button>
+          </div>
+        </template>
+        <p v-if="guide.error" class="set__error" role="alert">{{ guide.error }}</p>
+      </HudPanel>
+
       <HudPanel title="備份與資料" code="BKP-02">
         <div class="set__actions">
           <button type="button" class="btn btn--primary" data-testid="export-backup" :disabled="exporting" @click="exportBackup">
@@ -256,6 +284,12 @@ async function confirmClear(): Promise<void> {
   margin: 10px 0 0;
   font-size: 0.85rem;
   color: var(--ink-dim);
+}
+.set__note--first {
+  margin: 0 0 10px;
+}
+.set__actions .btn {
+  text-decoration: none;
 }
 .set__ok {
   margin: 10px 0 0;
