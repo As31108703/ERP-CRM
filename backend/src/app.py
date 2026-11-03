@@ -1,9 +1,9 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import APIRouter, FastAPI
+from fastapi import APIRouter, FastAPI, Request
 
-from src.config.settings import Settings
+from src.config.settings import Settings, check_production_settings
 from src.core.db import make_engine
 from src.middleware.errors import register_error_handlers
 from src.middleware.headers import SecurityHeadersMiddleware
@@ -25,6 +25,7 @@ from src.modules.wallets.router import router as wallets_router
 from src.modules.workbench.router import router as workbench_router
 from src.modules.workspace.retention import start_scheduler
 from src.modules.workspace.router import router as workspace_router
+from src.platform.instance import check_instance
 
 APP_NAME = "erpcrm"
 APP_VERSION = "0.1.0"
@@ -33,14 +34,20 @@ health_router = APIRouter()
 
 
 @health_router.get("/api/health")
-def health() -> dict[str, object]:
-    return {
+def health(request: Request) -> dict[str, object]:
+    body: dict[str, object] = {
         "name": APP_NAME,
         "version": APP_VERSION,
         "simulation": True,
         "real_finance": False,
         "currency": "SIM",
     }
+    # 只有正式模式才加上 mode／deployment；前端把沒有這兩個欄位的回應視為模擬模式
+    app_config = request.app.state.settings.app
+    if app_config.mode == "production":
+        body["mode"] = app_config.mode
+        body["deployment"] = app_config.deployment
+    return body
 
 
 # 新模組的 router 加在這個清單即可，create_app 會依序掛上
@@ -68,6 +75,8 @@ ROUTERS: list[APIRouter] = [
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
+    # Settings 的 validator 已檢查過，但 model_copy(update=...) 會略過 validator，這裡再檢查一次
+    check_production_settings(settings.app, settings.mail)
     # 自動建立工作區的預設值不合法時直接啟動失敗，不要等到每個新 session 才出錯
     check_auto_setup_defaults(settings.app)
     # 引擎採延遲連線，建立 app 時不會連資料庫
@@ -75,6 +84,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        # 資料庫的模式標記與 APP__MODE 不符時拒絕啟動
+        try:
+            check_instance(engine, settings)
+        except Exception:
+            engine.dispose()
+            raise
         # 兩種模式都清除從未寫入的 session；72 小時保留只在公開展示模式
         app.state.scheduler = start_scheduler(engine, public_demo=settings.app.public_demo)
         try:
