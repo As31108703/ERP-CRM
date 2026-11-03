@@ -220,8 +220,11 @@ class CommandPipeline:
         並檢查 Origin、CSRF 與 body，但不需要 Idempotency-Key 與 If-Match-Version，
         也不增加版本號、不寫 history 與收據。handler 失敗時只回滾 SAVEPOINT。
 
-        `action` 是命令表宣告的偏好命令；正式模式下先確認可用，再做 Origin 與 CSRF 檢查。"""
+        `action` 是命令表宣告的偏好命令；正式模式下先確認可用，再鎖 session 與檢查 Origin、CSRF。"""
         settings = _settings(request)
+        # 正式模式下關閉的功能在任何資料庫動作之前回 404：不建立 session、不計入速率，
+        # 也不會被 429、Origin 或 CSRF 蓋掉；模擬模式不檢查
+        commands.require_available(settings, action, None, path=commands.route_path(request))
         token = session_token(request)
         with Session(request.app.state.engine, expire_on_commit=False) as db:
             try:
@@ -235,7 +238,6 @@ class CommandPipeline:
 
             savepoint = db.begin_nested()
             try:
-                commands.require_available(settings, action, None, path=request.url.path)
                 check_origin_csrf(request, settings, row)
                 body = parse_body(raw, body_limit)
                 workspace = load_workspace(db, row.id)
@@ -267,6 +269,8 @@ class CommandPipeline:
         bypass_receipt_cap: bool = False,
     ) -> MutationResponse:
         settings = _settings(request)
+        # 同 preference：關閉的命令在鎖 session 與速率計數之前回 404；模擬模式不檢查
+        commands.require_available(settings, action, module, path=commands.route_path(request))
         token = session_token(request)
         with Session(request.app.state.engine, expire_on_commit=False) as db:
             try:
@@ -325,8 +329,6 @@ class CommandPipeline:
         bypass_receipt_cap: bool,
     ) -> MutationResponse:
         headers = request.headers
-        # 正式模式先確認命令可用，404 不會被 Origin、CSRF 或身分檢查蓋掉；模擬模式不檢查
-        commands.require_available(settings, action, module, path=request.url.path)
         # 4–5：Origin 與 CSRF
         check_origin_csrf(request, settings, row)
         # 6：Idempotency-Key

@@ -142,7 +142,8 @@ commands.register(
 
 # 讀取路由也一併關閉；依賴在 touch_session 之前執行
 router = APIRouter(
-    prefix="/api/v1/administration", dependencies=[Depends(commands.available(MODULE))]
+    prefix="/api/v1/administration",
+    dependencies=[Depends(commands.available(MODULE, simulation_only=True))],
 )
 Pipeline = Depends(get_pipeline)
 Raw = Depends(raw_body)

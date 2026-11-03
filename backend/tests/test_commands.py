@@ -106,7 +106,7 @@ def test_require_available_in_production(prod_settings: Settings):
         prod_settings, "customer.create", "crm", path="/api/v1/crm/customers"
     )
     commands.require_available(
-        prod_settings, "contact.update", "crm", path="/api/v1/crm/contacts/x"
+        prod_settings, "contact.update", "crm", path="/api/v1/crm/contacts/{record_id}"
     )
     commands.require_available(prod_settings, "guide.skip", None)
     blocked = [
@@ -116,6 +116,8 @@ def test_require_available_in_production(prod_settings: Settings):
         # 路徑不屬於模組時視為集合不明，一律關閉
         ("customer.create", "crm", "/api/v1/learning/x/execute"),
         ("customer.create", "crm", None),
+        # 管線的模組閘是未知模組時一律關閉
+        ("guide.skip", "moon", None),
         ("workspace.setup", None, None),
         ("test.echo", None, None),
     ]
@@ -198,19 +200,51 @@ def test_production_routes_reach_pipeline(make_prod_client, method: str, path: s
 
 
 @pytest.mark.parametrize(
-    ("method", "path"),
+    ("method", "path", "status", "code"),
     [
-        ("POST", "/api/v1/wallets/x/fund"),
-        ("POST", "/api/v1/workspace/clear"),
-        ("GET", "/api/v1/backup/export"),
-        ("GET", "/api/v1/reports"),
-        ("POST", "/api/v1/crm/deals"),
+        *((m, p, 403, "origin_invalid") for m, p in HIDDEN_ROUTES if m != "GET"),
+        ("GET", "/api/v1/backup/export", 409, "workspace_missing"),
+        ("GET", "/api/v1/reports", 409, "workspace_missing"),
+        ("GET", "/api/v1/workbench", 409, "workspace_missing"),
+        ("GET", "/api/v1/administration/overview", 409, "workspace_missing"),
     ],
 )
-def test_simulation_routes_unchanged(client, method: str, path: str):
-    """模擬模式不受開關影響：沒有 Origin 的寫入照舊回 403，讀取照舊回工作區錯誤或成功。"""
+def test_simulation_routes_unchanged(client, method: str, path: str, status: int, code: str):
+    """模擬模式不受開關影響：沒有 Origin 的寫入照舊回 403 origin_invalid，
+    沒有工作區的讀取照舊回 409 workspace_missing。"""
     res = client.request(method, path, content=b"{}")
-    assert res.status_code != 404 or res.json()["error"]["code"] != NOT_AVAILABLE
+    assert (res.status_code, res.json()["error"]["code"]) == (status, code), res.text
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/api/v1/learning"),
+        ("GET", "/api/v1/backup/launch-kit?industry=retail&company_name=A"),
+    ],
+)
+def test_simulation_reads_unchanged(client, method: str, path: str):
+    assert client.request(method, path).status_code == 200
+
+
+def test_available_unknown_module_fails_closed(make_prod_client):
+    """讀取依賴的模組名稱不是已登錄的模組或平台功能時，正式模式一律關閉。"""
+    from fastapi import Depends
+
+    client = make_prod_client()
+    app = client.app
+
+    @app.get("/api/v1/_test/unknown-module", dependencies=[Depends(commands.available("moon"))])
+    def _unknown() -> dict[str, str]:
+        return {"ok": "yes"}
+
+    @app.get("/api/v1/_test/known-feature", dependencies=[Depends(commands.available("guide"))])
+    def _known() -> dict[str, str]:
+        return {"ok": "yes"}
+
+    res = client.get("/api/v1/_test/unknown-module")
+    assert (res.status_code, res.json()["error"]["code"]) == (404, NOT_AVAILABLE)
+    assert client.get("/api/v1/_test/known-feature").status_code == 200
 
 
 def test_production_templates_limited(make_prod_client):
@@ -261,6 +295,36 @@ def test_hidden_reads_gate_before_session(make_prod_client, prod_engine: Engine,
     assert client.get(path).status_code == 404
     with prod_engine.connect() as conn:
         assert conn.execute(text("SELECT count(*) FROM workspace_session")).scalar_one() == 0
+
+
+def _session_count(engine: Engine) -> int:
+    with engine.connect() as conn:
+        return conn.execute(text("SELECT count(*) FROM workspace_session")).scalar_one()
+
+
+@pytest.mark.parametrize(("method", "path"), [(m, p) for m, p in HIDDEN_ROUTES if m != "GET"])
+def test_hidden_writes_gate_before_session(
+    make_prod_client, prod_engine: Engine, method: str, path: str
+):
+    """寫入路由的開關在鎖住 session 列之前執行：關閉的路由不建立 session、不計入速率。"""
+    client = make_prod_client()
+    res = client.request(method, path, content=b"{}")
+    assert (res.status_code, res.json()["error"]["code"]) == (404, NOT_AVAILABLE)
+    assert _session_count(prod_engine) == 0
+
+
+def test_throttled_client_still_gets_404(make_prod_client, prod_engine: Engine):
+    """速率已滿的 session 呼叫關閉的路由仍回 404，不回 429，也不透露路由存在。"""
+    client = make_prod_client()
+    # 開放的命令會建立 session 並計數（沒有 Origin 而回 403）
+    assert client.post("/api/v1/crm/customers", content=b"{}").status_code == 403
+    assert _session_count(prod_engine) == 1
+    with prod_engine.begin() as conn:
+        conn.execute(text("UPDATE workspace_session SET rate_count = 1000, rate_start = now()"))
+    assert client.post("/api/v1/crm/customers", content=b"{}").status_code == 429
+    for method, path in HIDDEN_ROUTES:
+        res = client.request(method, path, content=b"{}")
+        assert (res.status_code, res.json()["error"]["code"]) == (404, NOT_AVAILABLE), path
 
 
 def test_production_scheduler_never_purges_workspaces():

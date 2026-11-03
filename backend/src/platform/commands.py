@@ -99,8 +99,20 @@ def _not_available() -> Problem:
     return Problem(404, "not_available_in_production", "正式版不提供這項功能")
 
 
+def route_path(request: Request) -> str | None:
+    """請求比對到的路由樣板（例如 `/api/v1/crm/contacts/{record_id}`），不是原始 URL；
+    以樣板判斷集合，不受編碼、重複斜線等 URL 寫法影響。尚未比對到路由時為 None。"""
+    return getattr(request.scope.get("route"), "path", None)
+
+
+def _platform_features() -> set[str]:
+    """平台功能：在命令表宣告過命令、但沒有 ModuleSpec 的模組（workspace、backup、guide、
+    learning…）。由各模組自己的宣告推得，不另外維護清單。"""
+    return {m for m, _ in _COMMANDS.values() if registry.get_spec(m) is None}
+
+
 def _collection(module: str, path: str | None) -> str | None:
-    """`/api/v1/<module>/<collection>/...` 的集合；路徑不屬於這個模組時為 None。"""
+    """路由樣板 `/api/v1/<module>/<collection>/...` 的集合；路徑不屬於這個模組時為 None。"""
     prefix = f"{_API_PREFIX}{module}/"
     if path is None or not path.startswith(prefix):
         return None
@@ -108,11 +120,11 @@ def _collection(module: str, path: str | None) -> str | None:
 
 
 def _module_available(module: str, path: str | None, *, check_collection: bool) -> bool:
-    """模組是否開放；沒有 ModuleSpec 的平台功能（workspace、backup、guide…）不在此限，
-    由命令或依賴本身的 simulation_only 決定。"""
+    """模組是否開放。平台功能（見 `_platform_features`）由命令或依賴本身的 simulation_only
+    決定；既不是業務模組也不是平台功能的名稱一律關閉。"""
     spec = registry.get_spec(module)
     if spec is None:
-        return True
+        return module in _platform_features()
     if not spec.production_ready:
         return False
     if check_collection and spec.production_collections:
@@ -126,7 +138,8 @@ def require_available(
     """正式模式下，命令不可用時拋出 404 not_available_in_production；模擬模式不檢查。
 
     `module` 是管線的模組閘（可能是 None，例如 `office.enable`）；命令宣告的模組也一併檢查。
-    `path` 是請求路徑，用來判斷 crm 這類只開放部分集合的模組；路徑不屬於該模組時視為未開放。
+    `path` 是請求比對到的路由樣板（`route_path(request)`），用來判斷 crm 這類只開放部分集合
+    的模組；路徑不屬於該模組時視為未開放。
     未宣告的命令在正式模式一律不可用。"""
     if settings.app.mode != "production":
         return
@@ -158,7 +171,7 @@ def available(module: str | None, *, simulation_only: bool = False) -> Callable[
         if simulation_only:
             raise _not_available()
         if module is not None and not _module_available(
-            module, request.url.path, check_collection=False
+            module, route_path(request), check_collection=False
         ):
             raise _not_available()
 
