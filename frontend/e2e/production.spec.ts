@@ -3,6 +3,7 @@ import {
   createCompany,
   inviteAndSignup,
   mailLink,
+  mailSnapshot,
   PASSWORD,
   ProdApi,
   registerVerified,
@@ -57,7 +58,7 @@ interface World {
 let shared: Promise<World> | null = null;
 
 /**
- * 後四個測試共用的帳號：兩家公司的老闆、事務所負責人與同仁。
+ * 後五個測試共用的帳號：兩家公司的老闆、事務所負責人與同仁。
  * 註冊、驗證、登入都算在每個 IP 每分鐘 30 次的上限內，共用帳號讓一次執行遠低於上限。
  * 各測試仍自行建立它要檢查的資料（事務所、委任、客戶），不依賴其他測試先跑。
  * 測試失敗時 Playwright 會換新的 worker，這份共用資料會重新建立。
@@ -95,6 +96,7 @@ test.describe("production", () => {
     const company = uniqueName("晨光商行");
 
     // 註冊（介面）→ 驗證信 → 驗證完成
+    const verifyBefore = await mailSnapshot(owner.api.request, email);
     await page.goto("/#/register");
     await expect(page.getByTestId("page-register")).toBeVisible();
     await page.getByTestId("register-email").fill(email);
@@ -102,7 +104,7 @@ test.describe("production", () => {
     await page.getByTestId("register-password").fill(PASSWORD);
     await page.getByTestId("register-submit").click();
     await expect(page.getByTestId("register-sent")).toBeVisible();
-    await page.goto(await mailLink(owner.api.request, email, "verify"));
+    await page.goto(await mailLink(owner.api.request, email, "verify", verifyBefore));
     await expect(page.getByTestId("verify-done")).toBeVisible();
     // 權杖不留在網址列
     expect(page.url()).not.toContain("token=");
@@ -119,7 +121,7 @@ test.describe("production", () => {
 
     // 邀請一位業務
     const staffEmail = uniqueEmail("sales");
-    const since = Date.now() - 1000;
+    const since = await mailSnapshot(owner.api.request, staffEmail);
     await page.goto("/#/company/members");
     await expect(page.getByTestId("page-members")).toBeVisible();
     await page.getByTestId("invite-email").fill(staffEmail);
@@ -204,7 +206,7 @@ test.describe("production", () => {
     await firmOwner.api.me();
 
     // 邀請同仁，同仁登入後點信中連結加入
-    const since = Date.now() - 1000;
+    const since = await mailSnapshot(staff.api.request, staff.account.email);
     await fp.goto(`/#/firm/${firmId}/members`);
     await fp.getByTestId("firm-invite-email").fill(staff.account.email);
     await fp.getByTestId("firm-invite-form").locator('button[type="submit"]').click();
@@ -307,8 +309,12 @@ test.describe("production", () => {
     await expect(page.getByTestId("page-audit")).toBeVisible();
     const sentences = page.getByTestId("audit-sentence");
     await expect(sentences.filter({ hasText: customer }).first()).toContainText("乙公司老闆");
+    // 代表事務所的紀錄（事務所名稱由後端一併回傳）：這家事務所寄出的委任邀請，
+    // 以及記帳士以委任身分「進入了這家公司」。同一位負責人的另一家事務所（上一個測試）也委任了乙公司，
+    // 切換公司時代表的是哪一家由後端的有效角色決定，這裡只檢查動作與人
     const byFirm = sentences.filter({ hasText: `代表 ${firmName}` });
-    await expect(byFirm.first()).toContainText("張記帳士");
+    await expect(byFirm.filter({ hasText: "新增了記帳委任" }).first()).toHaveText(`張記帳士（代表 ${firmName}）新增了記帳委任`);
+    await expect(sentences.filter({ hasText: /^張記帳士（代表 .+）進入了這家公司$/ }).first()).toBeVisible();
 
     // 依動作篩選：只看「新增客戶」
     const filter = page.getByTestId("audit-filter-event");
@@ -338,8 +344,13 @@ test.describe("production", () => {
       await expect(page.locator("body")).not.toContainText(forbidden);
     }
 
-    // 直接呼叫 API 也是 404
+    // 直接呼叫 API 也是 404，而且是「正式版不提供」，不是路徑打錯
     const api = owner.api;
+    const unavailable = async (res: Awaited<ReturnType<typeof api.get>>, label: string) => {
+      expect(res.status(), label).toBe(404);
+      const body = (await res.json()) as { error?: { code?: string } };
+      expect(body.error?.code, label).toBe("not_available_in_production");
+    };
     const fakeId = "00000000-0000-4000-8000-000000000000";
     const writes: [string, unknown][] = [
       [`/api/v1/wallets/${fakeId}/fund`, { amount: 1000 }],
@@ -350,12 +361,10 @@ test.describe("production", () => {
       ["/api/v1/learning/sales/start", {}],
     ];
     for (const [path, body] of writes) {
-      const res = await api.send("POST", path, body, { company });
-      expect(res.status(), `POST ${path}`).toBe(404);
+      await unavailable(await api.send("POST", path, body, { company }), `POST ${path}`);
     }
     for (const path of ["/api/v1/learning", "/api/v1/backup/export", "/api/v1/backup/launch-kit"]) {
-      const res = await api.get(path, company);
-      expect(res.status(), `GET ${path}`).toBe(404);
+      await unavailable(await api.get(path, company), `GET ${path}`);
     }
   });
 
@@ -388,7 +397,32 @@ test.describe("production", () => {
     await page.getByTestId("crm-create").click();
     await expect(page.getByTestId("crm-form")).toBeVisible();
     await noSideScroll();
+    // 實際送出：新增的客戶出現在清單
+    const added = uniqueName("手機新增客戶");
+    await page.getByTestId("crm-field-name").fill(added);
+    await page.getByTestId("crm-save").click();
+    await expect(page.getByTestId("crm-form")).toHaveCount(0);
+    await page.getByTestId("crm-search").fill(added);
+    await page.getByTestId("crm-search").press("Enter");
+    await expect(page.getByTestId("crm-row").filter({ hasText: added })).toBeVisible();
+    await noSideScroll();
 
     await mobile.context.close();
+  });
+
+  test("forged X-Forwarded-For is not trusted", async ({ browser, baseURL }) => {
+    const { ownerA: owner, companyA: company } = await world(browser, baseURL!);
+    // 用偽造的 X-Forwarded-For 登入：後端只信任前端 nginx 加上的連線來源，稽核紀錄的 IP 不是偽造值
+    const forged = "203.0.113.77";
+    const spoof = await actor(browser, baseURL!, { extraHTTPHeaders: { "X-Forwarded-For": forged } });
+    const session = await spoof.api.login(owner.account);
+    const query = `/api/v1/company/audit?event=auth.login&account=${session.accountId}&limit=1`;
+    const res = await owner.api.get(query, company);
+    expect(res.ok(), `GET ${query} → ${res.status()}`).toBeTruthy();
+    const [latest] = ((await res.json()) as { items: { ip: string | null }[] }).items;
+    expect(latest, "剛才的登入寫入了稽核紀錄").toBeTruthy();
+    expect(latest.ip).toBeTruthy();
+    expect(latest.ip).not.toContain("203.0.113.");
+    await spoof.context.close();
   });
 });

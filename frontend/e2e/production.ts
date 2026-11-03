@@ -7,7 +7,9 @@ import { expect, type APIRequestContext, type APIResponse, type Page } from "@pl
  * - 信件連結格式為 `<APP__PUBLIC_URL>/<路徑>#token=…`，取出路徑與片段後改用測試的 baseURL 開啟。
  * - 每次執行都用新的 email 與統一編號，重複執行不會撞到既有資料。
  * - 沒有工作階段的驗證路由（註冊、驗證、登入、以邀請建立帳號）每個 IP 每分鐘最多 30 次；
- *   測試全部從同一個 IP 送出，遇到 429 時依 Retry-After 等待後重試，不放寬正式環境的設定。
+ *   測試全部從同一個 IP 送出，只有這種 429（`rate_limit`）依 Retry-After 等待後重試，
+ *   不放寬正式環境的設定；其他 429 直接讓測試失敗。
+ * - 信件以寄信前記下的既有信件 id 區分新舊（`mailSnapshot`），不比較時間。
  */
 
 export const MAILPIT_URL = process.env.E2E_MAILPIT_URL ?? "http://localhost:8025";
@@ -50,25 +52,36 @@ export function validTaxId(): string {
 interface MailSummary {
   ID: string;
   To: { Address: string }[];
-  Created: string;
+}
+
+/** 寄給 `email` 的信（Mailpit search API，依收件人查詢）。 */
+async function mailsTo(request: APIRequestContext, email: string): Promise<MailSummary[]> {
+  const query = encodeURIComponent(`to:"${email}"`);
+  const res = await request.get(`${MAILPIT_URL}/api/v1/search?query=${query}&limit=200`);
+  expect(res.ok(), "Mailpit API 無法連線：請確認 docker compose 的 mailpit 服務已啟動").toBeTruthy();
+  const list = (await res.json()) as { messages: MailSummary[] };
+  const want = email.toLowerCase();
+  return list.messages.filter((m) => m.To.some((t) => t.Address.toLowerCase() === want));
 }
 
 /**
- * 等寄給 `email` 的信中出現 `/<path>#token=` 連結，回傳「路徑＋片段」（不含網址開頭）。
- * `after` 之後收到的信才算，避免拿到同一個人先前的連結。
+ * 寄信「之前」先記下寄給 `email` 的既有信件 id；之後的 `mailLink`／`mailCount` 只認新增的信。
+ * 不靠時鐘比較（測試機與容器的時間可能不同步）。
  */
-export async function mailLink(request: APIRequestContext, email: string, path: string, after = 0): Promise<string> {
+export async function mailSnapshot(request: APIRequestContext, email: string): Promise<Set<string>> {
+  return new Set((await mailsTo(request, email)).map((m) => m.ID));
+}
+
+/**
+ * 等寄給 `email` 的新信中出現 `/<path>#token=` 連結，回傳「路徑＋片段」（不含網址開頭）。
+ * `before`（`mailSnapshot` 的結果）中的信不算，避免拿到同一個人先前的連結。
+ */
+export async function mailLink(request: APIRequestContext, email: string, path: string, before: Set<string> = new Set()): Promise<string> {
   const pattern = new RegExp(`https?://[^\\s/]+(/${path}#token=[^\\s>"]+)`);
   const deadline = Date.now() + 30_000;
-  const want = email.toLowerCase();
   while (Date.now() < deadline) {
-    const res = await request.get(`${MAILPIT_URL}/api/v1/messages?limit=200`);
-    expect(res.ok(), "Mailpit API 無法連線：請確認 docker compose 的 mailpit 服務已啟動").toBeTruthy();
-    const list = (await res.json()) as { messages: MailSummary[] };
-    const mine = list.messages.filter(
-      (m) => m.To.some((t) => t.Address.toLowerCase() === want) && Date.parse(m.Created) >= after,
-    );
-    for (const m of mine) {
+    for (const m of await mailsTo(request, email)) {
+      if (before.has(m.ID)) continue;
       const full = (await (await request.get(`${MAILPIT_URL}/api/v1/message/${m.ID}`)).json()) as { Text: string };
       const match = pattern.exec(full.Text);
       if (match) return match[1];
@@ -78,12 +91,9 @@ export async function mailLink(request: APIRequestContext, email: string, path: 
   throw new Error(`30 秒內沒有收到寄給 ${email} 的 /${path} 連結`);
 }
 
-/** 寄給 `email`、`after` 之後收到的信件數（委任通知等不含連結的信）。 */
-export async function mailCount(request: APIRequestContext, email: string, after: number): Promise<number> {
-  const res = await request.get(`${MAILPIT_URL}/api/v1/messages?limit=200`);
-  const list = (await res.json()) as { messages: MailSummary[] };
-  const want = email.toLowerCase();
-  return list.messages.filter((m) => m.To.some((t) => t.Address.toLowerCase() === want) && Date.parse(m.Created) >= after).length;
+/** 寄給 `email` 的新信件數（`before` 之外；委任通知等不含連結的信）。 */
+export async function mailCount(request: APIRequestContext, email: string, before: Set<string>): Promise<number> {
+  return (await mailsTo(request, email)).filter((m) => !before.has(m.ID)).length;
 }
 
 // ── API 準備步驟 ─────────────────────────────────────────────────────────
@@ -100,6 +110,16 @@ export interface Session {
   companies: { id: string; name: string }[];
   firms: { id: string; name: string }[];
 }
+
+/** 沒有工作階段、以每個 IP 每分鐘 30 次節流的驗證路由（後端 `throttle.hit_ip`）。 */
+const IP_LIMITED = new Set([
+  "/api/v1/auth/register",
+  "/api/v1/auth/verify",
+  "/api/v1/auth/login",
+  "/api/v1/auth/password/forgot",
+  "/api/v1/auth/password/reset",
+  "/api/v1/company/invitations/signup",
+]);
 
 /**
  * 以某個瀏覽器 context 的 `request`（與頁面共用 cookie）呼叫正式模式 API。
@@ -123,7 +143,11 @@ export class ProdApi {
     return new URL(path, this.baseURL).toString();
   }
 
-  /** 送出寫入；遇到 429 依 Retry-After 等待後重試（最多 3 次）。 */
+  /**
+   * 送出寫入。只有沒有工作階段的驗證路由被「每個 IP 每分鐘」節流（429 `rate_limit`）時，
+   * 依 Retry-After 等待後重試（最多 3 次）；其他 429（例如登入失敗太多次、邀請太多）照實回傳，
+   * 讓測試直接失敗。
+   */
   async send(
     method: "POST" | "PATCH" | "DELETE",
     path: string,
@@ -137,7 +161,9 @@ export class ProdApi {
     if (opts.recordVersion !== undefined) headers["If-Match-Record"] = String(opts.recordVersion);
     for (let attempt = 0; ; attempt++) {
       const res = await this.request.fetch(this.url(path), { method, headers, data: body === undefined ? undefined : JSON.stringify(body) });
-      if (res.status() !== 429 || attempt >= 3) return res;
+      if (res.status() !== 429 || attempt >= 3 || !IP_LIMITED.has(path)) return res;
+      const code = ((await res.json().catch(() => null)) as { error?: { code?: string } } | null)?.error?.code;
+      if (code !== "rate_limit") return res;
       const wait = Number(res.headers()["retry-after"] ?? "5");
       await new Promise((r) => setTimeout(r, (Math.min(Math.max(wait, 1), 70) + 1) * 1000));
     }
@@ -183,13 +209,14 @@ export class ProdApi {
 /** 以 API 註冊並點驗證信，回傳帳號（尚未登入）。 */
 export async function registerVerified(api: ProdApi, tag: string, name: string): Promise<Account> {
   const account = { email: uniqueEmail(tag), name, password: PASSWORD };
+  const before = await mailSnapshot(api.request, account.email);
   const res = await api.send("POST", "/api/v1/auth/register", {
     email: account.email,
     password: account.password,
     display_name: account.name,
   });
   expect(res.status(), `註冊 → ${await res.text()}`).toBe(202);
-  const link = await mailLink(api.request, account.email, "verify");
+  const link = await mailLink(api.request, account.email, "verify", before);
   const token = new URL(link, api.baseURL).hash.replace(/^#token=/, "");
   await api.ok("POST", "/api/v1/auth/verify", { token });
   return account;
@@ -212,9 +239,9 @@ export async function inviteAndSignup(
   roles: string[],
 ): Promise<Account> {
   const account = { email: uniqueEmail(tag), name, password: PASSWORD };
-  const since = Date.now() - 1000;
+  const before = await mailSnapshot(owner.request, account.email);
   await owner.ok("POST", "/api/v1/company/members/invite", { email: account.email, roles }, { company });
-  const link = await mailLink(owner.request, account.email, "accept-invite", since);
+  const link = await mailLink(owner.request, account.email, "accept-invite", before);
   const token = new URL(link, owner.baseURL).hash.replace(/^#token=/, "");
   await staffApi.ok("POST", "/api/v1/company/invitations/signup", { token, password: account.password, display_name: name });
   await staffApi.me();
