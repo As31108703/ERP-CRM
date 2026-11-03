@@ -1,0 +1,165 @@
+"""宣告式命令表：每個模組在載入時宣告自己的命令（action、權限、類型、是否只在模擬模式提供）。
+
+- 啟動時 `validate_all` 檢查：每個命令都要宣告權限；正式模式不能有 `delete` 類型的命令
+  （只在模擬模式提供的除外）。不通過就拒絕啟動。
+- 正式模式下，命令管線在 Origin、CSRF 與身分檢查之前呼叫 `require_available`：
+  模擬專用的命令、未標記 `production_ready` 的模組、未開放的集合一律回 404
+  `not_available_in_production`，不透露功能是否存在或需要什麼權限。
+- 讀取路由以 `available(...)` 依賴做同樣的檢查。
+- 模擬模式只做宣告，不檢查可用性與權限，行為與加入命令表之前完全相同。
+
+權限名稱：`<module>:read|write`，平台另有 `PLATFORM_PERMISSIONS`。
+"""
+
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Literal
+
+from fastapi import Request
+
+from src.config.settings import Settings
+from src.core.problem import Problem
+from src.platform import registry
+
+Kind = Literal["create", "update", "transition", "delete", "preference", "system"]
+
+PLATFORM_PERMISSIONS = frozenset(
+    {
+        "company:read",
+        "company:manage",
+        "company:manage_members",
+        "company:manage_engagements",
+        "audit:read",
+        "guide:write",
+    }
+)
+_MODULE_PERMISSION_RE = re.compile(r"[a-z_]+:(read|write)", re.ASCII)
+_API_PREFIX = "/api/v1/"
+
+
+@dataclass(frozen=True)
+class Command:
+    action: str
+    permission: str
+    kind: Kind
+    simulation_only: bool = False
+
+
+# action → (宣告的模組, 命令)；同一模組重新載入時取代原本的宣告
+_COMMANDS: dict[str, tuple[str, Command]] = {}
+
+
+def register(module: str, *cmds: Command) -> None:
+    """宣告模組的命令。同一個 action 不能屬於兩個模組。"""
+    for cmd in cmds:
+        prior = _COMMANDS.get(cmd.action)
+        if prior is not None and prior[0] != module:
+            raise ValueError(f"命令 {cmd.action} 已由 {prior[0]} 宣告，不能再由 {module} 宣告")
+        _COMMANDS[cmd.action] = (module, cmd)
+
+
+def get(action: str) -> Command:
+    """取得命令宣告；未宣告時拋出 KeyError。"""
+    return _COMMANDS[action][1]
+
+
+def module_of(action: str) -> str:
+    """宣告命令的模組；未宣告時拋出 KeyError。"""
+    return _COMMANDS[action][0]
+
+
+def all_commands() -> list[tuple[str, Command]]:
+    """所有已宣告的 `(模組, 命令)`，依 action 排序。"""
+    return [_COMMANDS[action] for action in sorted(_COMMANDS)]
+
+
+def _permission_ok(permission: str) -> bool:
+    return permission in PLATFORM_PERMISSIONS or (
+        _MODULE_PERMISSION_RE.fullmatch(permission) is not None
+    )
+
+
+def validate_all(settings: Settings) -> None:
+    """啟動檢查；不通過時拋出 ValueError，訊息列出所有不合規的命令。"""
+    production = settings.app.mode == "production"
+    errors: list[str] = []
+    for module, cmd in all_commands():
+        if not cmd.permission:
+            errors.append(f"{module} 的命令 {cmd.action} 沒有宣告權限")
+        elif not _permission_ok(cmd.permission):
+            errors.append(f"{module} 的命令 {cmd.action} 權限名稱不符：{cmd.permission}")
+        if production and cmd.kind == "delete" and not cmd.simulation_only:
+            errors.append(f"{module} 的命令 {cmd.action} 是刪除類型，正式模式不提供刪除")
+    if errors:
+        raise ValueError("命令表檢查失敗：" + "；".join(errors))
+
+
+def _not_available() -> Problem:
+    return Problem(404, "not_available_in_production", "正式版不提供這項功能")
+
+
+def _collection(module: str, path: str | None) -> str | None:
+    """`/api/v1/<module>/<collection>/...` 的集合；路徑不屬於這個模組時為 None。"""
+    prefix = f"{_API_PREFIX}{module}/"
+    if path is None or not path.startswith(prefix):
+        return None
+    return path[len(prefix) :].split("/", 1)[0] or None
+
+
+def _module_available(module: str, path: str | None, *, check_collection: bool) -> bool:
+    """模組是否開放；沒有 ModuleSpec 的平台功能（workspace、backup、guide…）不在此限，
+    由命令或依賴本身的 simulation_only 決定。"""
+    spec = registry.get_spec(module)
+    if spec is None:
+        return True
+    if not spec.production_ready:
+        return False
+    if check_collection and spec.production_collections:
+        return _collection(module, path) in spec.production_collections
+    return True
+
+
+def require_available(
+    settings: Settings, action: str, module: str | None, *, path: str | None = None
+) -> None:
+    """正式模式下，命令不可用時拋出 404 not_available_in_production；模擬模式不檢查。
+
+    `module` 是管線的模組閘（可能是 None，例如 `office.enable`）；命令宣告的模組也一併檢查。
+    `path` 是請求路徑，用來判斷 crm 這類只開放部分集合的模組；路徑不屬於該模組時視為未開放。
+    未宣告的命令在正式模式一律不可用。"""
+    if settings.app.mode != "production":
+        return
+    entry = _COMMANDS.get(action)
+    if entry is None:
+        raise _not_available()
+    owner, cmd = entry
+    if cmd.simulation_only:
+        raise _not_available()
+    if not _module_available(owner, path, check_collection=True):
+        raise _not_available()
+    if (
+        module is not None
+        and module != owner
+        and not _module_available(module, path, check_collection=True)
+    ):
+        raise _not_available()
+
+
+def available(module: str | None, *, simulation_only: bool = False) -> Callable[[Request], None]:
+    """讀取路由用的 FastAPI 依賴：正式模式下，模擬專用或模組未開放時回 404。
+
+    掛在路由或 router 的 `dependencies`，會在 `touch_session`（建立 session、計入速率）之前執行。"""
+
+    def check(request: Request) -> None:
+        settings: Settings = request.app.state.settings
+        if settings.app.mode != "production":
+            return
+        if simulation_only:
+            raise _not_available()
+        if module is not None and not _module_available(
+            module, request.url.path, check_collection=False
+        ):
+            raise _not_available()
+
+    return check

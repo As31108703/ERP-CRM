@@ -5,7 +5,8 @@ from fastapi import APIRouter, Depends, Request
 from src.modules.catalog.seed import SEED_CRM, register_seeder
 from src.modules.crm import invariants, service, snapshot
 from src.modules.crm import records as crm_records
-from src.platform import records, registry
+from src.platform import commands, records, registry
+from src.platform.commands import Command
 from src.platform.context import CommandContext
 from src.platform.pipeline import CommandPipeline, MutationResponse, get_pipeline, raw_body
 from src.platform.records import RECORD_COLLECTIONS, Handler
@@ -54,8 +55,23 @@ SPEC = registry.ModuleSpec(
     ),
     # 通用紀錄（含 projects 的 tasks、milestones）由 crm 的快照輸出
     id_paths=(*RECORD_COLLECTIONS, "deals.followups", "quotes"),
+    # 正式模式只開放客戶與聯絡人；商機、案件、追蹤、報價是模擬幣流程，留到子專案 2 改寫
+    production_ready=True,
+    production_collections=("customers", "contacts"),
 )
 registry.register(SPEC)
+commands.register(
+    MODULE,
+    *(
+        Command(f"{prefix}.{verb}", "crm:write", verb)
+        for prefix in COLLECTIONS.values()
+        for verb in ("create", "update")
+    ),
+    Command("followup.create", "crm:write", "create"),
+    Command("quote.create", "crm:write", "create"),
+    Command("quote.issue", "crm:write", "transition"),
+    Command("quote.confirm", "crm:write", "transition"),
+)
 register_seeder(MODULE, service.seed_crm, order=SEED_CRM)
 
 router = APIRouter(prefix="/api/v1/crm")

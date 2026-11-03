@@ -5,7 +5,7 @@ from typing import Any
 from fastapi import APIRouter, Request
 
 from src.config.settings import Settings
-from src.modules.catalog.templates import TEMPLATES, known_modules
+from src.modules.catalog.templates import available_templates, known_modules
 from src.modules.workspace.retention import RETENTION_HOURS
 
 router = APIRouter()
@@ -26,7 +26,10 @@ def template_defaults(settings: Settings) -> dict[str, Any]:
 @router.get("/api/templates")
 def list_templates(request: Request) -> dict[str, Any]:
     settings: Settings = request.app.state.settings
+    production = settings.app.mode == "production"
     return {
-        "items": [t.public() for t in TEMPLATES.values()],
+        "items": [
+            t.public(production=production) for t in available_templates(production=production)
+        ],
         "defaults": template_defaults(settings),
     }

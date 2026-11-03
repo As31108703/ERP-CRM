@@ -12,10 +12,15 @@ from src.modules.learning.service import available_paths
 from src.modules.workbench import index, queue, readiness, roles
 from src.modules.workbench.first_run import first_run
 from src.modules.workspace import service as workspace_service
+from src.platform import commands
 from src.platform.context import CommandContext
 from src.platform.pipeline import touch_session
 
-router = APIRouter(prefix="/api/v1/workbench")
+# 工作台以整份工作區快照與流程教學計算，只在模擬模式提供
+router = APIRouter(
+    prefix="/api/v1/workbench",
+    dependencies=[Depends(commands.available("workbench", simulation_only=True))],
+)
 Touch = Depends(touch_session)
 SEARCH_PAGE_MAX = 50
 

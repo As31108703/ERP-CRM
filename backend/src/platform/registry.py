@@ -38,6 +38,10 @@ class ModuleSpec:
     # 快照中以 id 識別的資料列位置，以點分隔（例如 "orders.lines"）；匯入時由 record_ids
     # 收集所有模組的 id，在同一個集合中檢查是否重複（B§2 id_collision）
     id_paths: tuple[str, ...] = ()
+    # 正式模式是否開放；未標記的模組，路由在正式模式一律回 404 not_available_in_production
+    production_ready: bool = False
+    # 正式模式開放的集合（路徑 `/api/v1/<模組>/<集合>`）；空的表示整個模組都開放
+    production_collections: tuple[str, ...] = ()
 
 
 # 快照、一致性檢查與還原的固定執行順序，與模組匯入或登錄的先後無關：
@@ -60,6 +64,15 @@ _SPECS: dict[str, ModuleSpec] = {}
 
 def register(spec: ModuleSpec) -> None:
     _SPECS[spec.name] = spec
+
+
+def get_spec(name: str) -> ModuleSpec | None:
+    return _SPECS.get(name)
+
+
+def production_ready_modules() -> list[str]:
+    """正式模式開放的模組，依 MODULES 的順序。"""
+    return [m for m in MODULES if (spec := _SPECS.get(m)) is not None and spec.production_ready]
 
 
 def all_specs() -> list[ModuleSpec]:

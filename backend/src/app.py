@@ -25,6 +25,7 @@ from src.modules.wallets.router import router as wallets_router
 from src.modules.workbench.router import router as workbench_router
 from src.modules.workspace.retention import start_scheduler
 from src.modules.workspace.router import router as workspace_router
+from src.platform import commands
 from src.platform.instance import check_instance
 
 APP_NAME = "erpcrm"
@@ -81,6 +82,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     check_production_settings(settings.app, settings.mail)
     # 自動建立工作區的預設值不合法時直接啟動失敗，不要等到每個新 session 才出錯
     check_auto_setup_defaults(settings.app)
+    # 命令表（各 router 匯入時宣告）：缺少權限、正式模式有刪除命令時拒絕啟動
+    commands.validate_all(settings)
     # 引擎採延遲連線，建立 app 時不會連資料庫
     engine = make_engine(settings)
 
@@ -93,7 +96,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             engine.dispose()
             raise
         # 兩種模式都清除從未寫入的 session；72 小時保留只在公開展示模式
-        app.state.scheduler = start_scheduler(engine, public_demo=settings.app.public_demo)
+        app.state.scheduler = start_scheduler(
+            engine,
+            public_demo=settings.app.public_demo,
+            production=settings.app.mode == "production",
+        )
         try:
             yield
         finally:

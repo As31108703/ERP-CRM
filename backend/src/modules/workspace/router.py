@@ -7,7 +7,8 @@ from fastapi import APIRouter, Depends, Request
 from src.core.problem import Problem
 from src.middleware.session import session_token
 from src.modules.workspace import service
-from src.platform import invariants, receipts, registry
+from src.platform import commands, invariants, receipts, registry
+from src.platform.commands import Command
 from src.platform.context import CommandContext
 from src.platform.pipeline import (
     CommandPipeline,
@@ -22,6 +23,12 @@ from src.platform.pipeline import (
 
 # 工作區大小在所有一致性檢查的最後（B§2 validateWorld 的最後一項）
 registry.register_final("workspace_limit", service.check_workspace_limit)
+# 模擬工作區的建立與清除；正式模式改走建立公司（Task 4），不提供清除
+commands.register(
+    "workspace",
+    Command("workspace.setup", "company:manage", "system", simulation_only=True),
+    Command("workspace.clear", "company:manage", "delete", simulation_only=True),
+)
 
 router = APIRouter(prefix="/api/v1/workspace")
 Pipeline = Depends(get_pipeline)

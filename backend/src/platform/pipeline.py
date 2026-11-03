@@ -23,7 +23,7 @@ from src.core.canonical import digest
 from src.core.ids import token_hex
 from src.core.problem import Problem, ensure
 from src.middleware.session import hash_token, request_scheme, session_token
-from src.platform import invariants, ratelimit, receipts
+from src.platform import commands, invariants, ratelimit, receipts
 from src.platform.context import CommandContext, HistoryRow, WorkspaceRow, WorkspaceSessionRow
 from src.platform.receipts import RECEIPT_CAP, ReceiptOut, ReceiptRow
 
@@ -212,12 +212,15 @@ class CommandPipeline:
         request: Request,
         raw: bytes,
         *,
+        action: str,
         handler: Callable[[CommandContext, dict[str, Any]], T],
         body_limit: int = BODY_LIMIT,
     ) -> T:
         """不影響業務資料的偏好寫入（例如教學畫面設定）：同樣鎖住 session 列、計入速率限制，
         並檢查 Origin、CSRF 與 body，但不需要 Idempotency-Key 與 If-Match-Version，
-        也不增加版本號、不寫 history 與收據。handler 失敗時只回滾 SAVEPOINT。"""
+        也不增加版本號、不寫 history 與收據。handler 失敗時只回滾 SAVEPOINT。
+
+        `action` 是命令表宣告的偏好命令；正式模式下先確認可用，再做 Origin 與 CSRF 檢查。"""
         settings = _settings(request)
         token = session_token(request)
         with Session(request.app.state.engine, expire_on_commit=False) as db:
@@ -232,6 +235,7 @@ class CommandPipeline:
 
             savepoint = db.begin_nested()
             try:
+                commands.require_available(settings, action, None, path=request.url.path)
                 check_origin_csrf(request, settings, row)
                 body = parse_body(raw, body_limit)
                 workspace = load_workspace(db, row.id)
@@ -321,6 +325,8 @@ class CommandPipeline:
         bypass_receipt_cap: bool,
     ) -> MutationResponse:
         headers = request.headers
+        # 正式模式先確認命令可用，404 不會被 Origin、CSRF 或身分檢查蓋掉；模擬模式不檢查
+        commands.require_available(settings, action, module, path=request.url.path)
         # 4–5：Origin 與 CSRF
         check_origin_csrf(request, settings, row)
         # 6：Idempotency-Key
