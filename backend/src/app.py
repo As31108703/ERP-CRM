@@ -9,6 +9,7 @@ from src.middleware.errors import register_error_handlers
 from src.middleware.headers import SecurityHeadersMiddleware
 from src.middleware.session import SessionCookieMiddleware
 from src.modules.administration.router import router as administration_router
+from src.modules.auth.router import router as auth_router
 from src.modules.backup.launch_kit import check_auto_setup_defaults
 from src.modules.backup.router import router as backup_router
 from src.modules.catalog.router import router as catalog_router
@@ -117,4 +118,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     register_error_handlers(app)
     for router in ROUTERS:
         app.include_router(router)
+    # 帳號與登入只存在於正式模式；模擬模式沒有這些路由（404）
+    if settings.app.mode == "production":
+        app.include_router(auth_router)
     return app

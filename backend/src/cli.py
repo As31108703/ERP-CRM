@@ -1,0 +1,167 @@
+"""正式模式的命令列工具：`python -m src.cli <子命令>`。
+
+- `create-owner --email E --name N --company C [--tax-id T]`：自架版第一次啟動時建立老闆帳號與公司。
+  密碼從標準輸入讀取（終端機時以不回顯的方式詢問），不接受命令列參數，
+  避免出現在行程列表與 shell 歷史；
+- `reset-password EMAIL`：沒有寄信設定時，印出一次性重設密碼連結（1 小時內有效）；
+- `invite-link EMAIL`：印出加入公司的邀請連結。
+
+連結的網址開頭取自 `APP__ALLOWED_ORIGINS` 的第一個；沒有設定時只印出路徑。
+連結只印到標準輸出給執行的人，不寫進日誌。
+"""
+
+import argparse
+import getpass
+import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+from sqlmodel import Session
+
+from src.config.settings import Settings
+from src.core import clock
+from src.core.db import make_engine
+from src.core.problem import Problem
+from src.modules.auth import passwords, service, tokens
+from src.modules.auth.entity import AccountRow
+from src.platform.instance import check_instance
+
+
+class CliError(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+@contextmanager
+def session_for(settings: Settings) -> Iterator[Session]:
+    """連到設定的資料庫；先確認資料庫的模式標記與 APP__MODE 相符。"""
+    engine = make_engine(settings)
+    try:
+        check_instance(engine, settings)
+        with Session(engine, expire_on_commit=False) as db:
+            yield db
+    finally:
+        engine.dispose()
+
+
+def create_owner_account(
+    db: Session, settings: Settings, email: str, name: str, password: str
+) -> AccountRow:
+    """建立已驗證的老闆帳號（由管理者在主機上建立，不需要驗證信）。呼叫端負責提交。"""
+    address, key = service.parse_email(email)
+    display_name = service.parse_display_name(name)
+    passwords.check_policy(password)
+    now = clock.utcnow()
+    account_id = service.insert_account(
+        db,
+        now,
+        email=address,
+        key=key,
+        display_name=display_name,
+        password_hash=passwords.hash_password(password),
+        verified=True,
+    )
+    if account_id is None:
+        raise Problem(409, "account_exists", "這個 email 已經有帳號")
+    account = db.get(AccountRow, account_id)
+    assert account is not None
+    return account
+
+
+def create_company(
+    db: Session, settings: Settings, account: AccountRow, name: str, tax_id: str | None
+) -> None:
+    """以老闆身分建立公司。公司與成員由下一階段（Task 4）的公司服務提供。"""
+    raise CliError("not_available", "建立公司的功能尚未提供")
+
+
+def _read_password() -> str:
+    if sys.stdin.isatty():
+        first = getpass.getpass("密碼（至少 12 個字元）：")
+        second = getpass.getpass("再輸入一次：")
+        if first != second:
+            raise CliError("password_mismatch", "兩次輸入的密碼不同")
+        return first
+    return sys.stdin.readline().rstrip("\r\n")
+
+
+def _account(db: Session, email: str) -> AccountRow:
+    _address, key = service.parse_email(email)
+    account = service.account_by_key(db, key)
+    if account is None or account.disabled_at is not None:
+        raise CliError("account_missing", "找不到這個帳號")
+    return account
+
+
+def _print_link(settings: Settings, purpose: tokens.Purpose, token: str, note: str) -> None:
+    link = tokens.link(service.public_origin(settings), purpose, token)
+    print(note)
+    print(link)
+    if not service.public_origin(settings):
+        print("（未設定 APP__ALLOWED_ORIGINS，請在路徑前加上網站網址）")
+
+
+def _create_owner(args: argparse.Namespace, settings: Settings) -> None:
+    if settings.app.deployment != "self_hosted":
+        raise CliError("not_available", "create-owner 只用於自架版；雲端版請由網頁註冊")
+    password = _read_password()
+    with session_for(settings) as db:
+        account = create_owner_account(db, settings, args.email, args.name, password)
+        create_company(db, settings, account, args.company, args.tax_id)
+        db.commit()
+    print("已建立老闆帳號與公司，請用 email 與密碼登入。")
+
+
+def _reset_password(args: argparse.Namespace, settings: Settings) -> None:
+    with session_for(settings) as db:
+        account = _account(db, args.email)
+        token = tokens.issue(db, "reset_password", clock.utcnow(), account_id=account.id)
+        db.commit()
+    _print_link(settings, "reset_password", token, "重設密碼連結（1 小時內有效，只能使用一次）：")
+
+
+def _invite_link(args: argparse.Namespace, settings: Settings) -> None:
+    # 邀請要綁定公司與角色，由下一階段（Task 4）的公司服務提供
+    raise CliError("not_available", "邀請連結的功能尚未提供")
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m src.cli", description="星軌 ERP-CRM 正式模式工具"
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    owner = sub.add_parser("create-owner", help="自架版：建立第一個老闆帳號與公司")
+    owner.add_argument("--email", required=True)
+    owner.add_argument("--name", required=True, help="顯示名稱")
+    owner.add_argument("--company", required=True, help="公司名稱")
+    owner.add_argument("--tax-id", default=None, help="統一編號（選填）")
+    owner.set_defaults(run=_create_owner)
+
+    reset = sub.add_parser("reset-password", help="印出一次性重設密碼連結")
+    reset.add_argument("email")
+    reset.set_defaults(run=_reset_password)
+
+    invite = sub.add_parser("invite-link", help="印出加入公司的邀請連結")
+    invite.add_argument("email")
+    invite.set_defaults(run=_invite_link)
+    return parser
+
+
+def main(argv: list[str] | None = None, *, settings: Settings | None = None) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        settings = settings or Settings()
+        if settings.app.mode != "production":
+            raise CliError("not_available", "命令列工具只用於正式模式（APP__MODE=production）")
+        args.run(args, settings)
+    except (CliError, Problem) as exc:
+        print(f"錯誤（{exc.code}）：{exc.message}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,5 +1,6 @@
 """宣告式命令表與正式模式的功能開關。"""
 
+import re
 from datetime import timedelta
 
 import pytest
@@ -313,18 +314,28 @@ def test_hidden_writes_gate_before_session(
     assert _session_count(prod_engine) == 0
 
 
-def test_throttled_client_still_gets_404(make_prod_client, prod_engine: Engine):
-    """速率已滿的 session 呼叫關閉的路由仍回 404，不回 429，也不透露路由存在。"""
+def test_throttled_client_still_gets_404(make_prod_client, prod_engine: Engine, outbox):
+    """速率已滿的帳號呼叫關閉的路由仍回 404，不回 429，也不透露路由存在。
+
+    正式模式改以 `erpcrm_auth` 帳號計算速率（不再建立模擬 session），因此改用登入的帳號。"""
     client = make_prod_client()
-    # 開放的命令會建立 session 並計數（沒有 Origin 而回 403）
-    assert client.post("/api/v1/crm/customers", content=b"{}").status_code == 403
-    assert _session_count(prod_engine) == 1
+    origin = {"Origin": "http://testserver"}
+    body = {"email": "a@example.com", "password": "correct horse battery", "display_name": "甲"}
+    assert client.post("/api/v1/auth/register", json=body, headers=origin).status_code == 202
+    token = re.search(r"token=([0-9a-f]{64})", outbox[-1]["body"]).group(1)
+    assert (
+        client.post("/api/v1/auth/verify", json={"token": token}, headers=origin).status_code == 200
+    )
+    res = client.post("/api/v1/auth/login", json=body, headers=origin)
+    csrf = res.json()["csrf"]
     with prod_engine.begin() as conn:
-        conn.execute(text("UPDATE workspace_session SET rate_count = 1000, rate_start = now()"))
-    assert client.post("/api/v1/crm/customers", content=b"{}").status_code == 429
+        conn.execute(text("UPDATE account SET rate_count = 100000, rate_start = now()"))
+    headers = {**origin, "x-csrf-token": csrf}
+    assert client.post("/api/v1/crm/customers", content=b"{}", headers=headers).status_code == 429
     for method, path in HIDDEN_ROUTES:
-        res = client.request(method, path, content=b"{}")
+        res = client.request(method, path, content=b"{}", headers=headers)
         assert (res.status_code, res.json()["error"]["code"]) == (404, NOT_AVAILABLE), path
+    assert _session_count(prod_engine) == 0
 
 
 def test_production_scheduler_never_purges_workspaces():

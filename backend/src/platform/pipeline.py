@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterator
 from datetime import datetime
 from typing import Any, NoReturn, TypedDict, TypeVar
 
-from fastapi import Request
+from fastapi import BackgroundTasks, Request, Response
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlmodel import Session, select
 
@@ -23,6 +23,8 @@ from src.core.canonical import digest
 from src.core.ids import token_hex
 from src.core.problem import Problem, ensure
 from src.middleware.session import hash_token, request_scheme, session_token
+from src.modules.auth import service as auth_service
+from src.modules.auth import throttle as auth_throttle
 from src.platform import commands, invariants, ratelimit, receipts
 from src.platform.context import CommandContext, HistoryRow, WorkspaceRow, WorkspaceSessionRow
 from src.platform.receipts import RECEIPT_CAP, ReceiptOut, ReceiptRow
@@ -35,6 +37,7 @@ _VERSION_RE = re.compile(r"[0-9]+", re.ASCII)
 _VERSION_MAX_DIGITS = 18
 
 Handler = Callable[[CommandContext, dict[str, Any]], str | None]
+AuthHandler = Callable[[auth_service.AuthContext, dict[str, Any]], Any]
 T = TypeVar("T")
 
 
@@ -133,7 +136,11 @@ def begin_consistent_read(db: Session, row: WorkspaceSessionRow) -> None:
 
 def touch_session(request: Request) -> Iterator[CommandContext]:
     """GET 用的 FastAPI 依賴：計入速率限制、更新最後存取時間並提交，
-    再以單一 REPEATABLE READ 交易交出唯讀用的 context。"""
+    再以單一 REPEATABLE READ 交易交出唯讀用的 context。
+
+    正式模式改以 `erpcrm_auth` 確認帳號（見 `production_identity`），不建立模擬 session。"""
+    if _settings(request).app.mode == "production":
+        production_identity(request, write=False)
     with Session(request.app.state.engine, expire_on_commit=False) as db:
         try:
             row = lock_session(db, session_token(request), clock.utcnow())
@@ -188,14 +195,45 @@ def _parse_json(raw: bytes) -> Any:
 
 def check_origin_csrf(request: Request, settings: Settings, row: WorkspaceSessionRow) -> None:
     """寫入請求的 Origin 與 CSRF 檢查（命令管線第 4–5 步，偏好寫入共用）。"""
+    check_origin(request, settings)
+    check_csrf(request, row.csrf)
+
+
+def check_origin(request: Request, settings: Settings) -> None:
     ensure(_origin_ok(request, settings), 403, "origin_invalid", "拒絕跨來源寫入")
+
+
+def check_csrf(request: Request, expected: str) -> None:
     csrf = request.headers.get("x-csrf-token", "")
     ensure(
-        hmac.compare_digest(csrf.encode("utf-8"), row.csrf.encode("utf-8")),
+        hmac.compare_digest(csrf.encode("utf-8"), expected.encode("utf-8")),
         403,
         "csrf_invalid",
         "工作區驗證失敗",
     )
+
+
+def production_identity(request: Request, *, write: bool) -> NoReturn:
+    """正式模式的身分：只認 `erpcrm_auth` → `auth_session` → 帳號，絕不建立模擬 session。
+
+    順序：Origin（寫入）→ 帳號（401 auth_required）→ 帳號速率 → CSRF（寫入）。
+    公司、成員與權限在下一階段（Task 4）接上；在那之前，已登入的帳號沒有可進入的公司，
+    一律回 404 company_missing，業務資料不會被讀寫。"""
+    settings = _settings(request)
+    if write:
+        check_origin(request, settings)
+    with Session(request.app.state.engine, expire_on_commit=False) as db:
+        try:
+            now = clock.utcnow()
+            account, auth_session = auth_service.require_account(request, db, now=now)
+            auth_throttle.hit_account(db, account.id, now, settings.app.rate_limit_per_minute)
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+    if write:
+        check_csrf(request, auth_session.csrf)
+    raise Problem(404, "company_missing", "請先建立或加入公司")
 
 
 def parse_body(raw: bytes, body_limit: int = BODY_LIMIT) -> dict[str, Any]:
@@ -225,6 +263,8 @@ class CommandPipeline:
         # 正式模式下關閉的功能在任何資料庫動作之前回 404：不建立 session、不計入速率，
         # 也不會被 429、Origin 或 CSRF 蓋掉；模擬模式不檢查
         commands.require_available(settings, action, None, path=commands.route_path(request))
+        if settings.app.mode == "production":
+            production_identity(request, write=True)
         token = session_token(request)
         with Session(request.app.state.engine, expire_on_commit=False) as db:
             try:
@@ -271,6 +311,8 @@ class CommandPipeline:
         settings = _settings(request)
         # 同 preference：關閉的命令在鎖 session 與速率計數之前回 404；模擬模式不檢查
         commands.require_available(settings, action, module, path=commands.route_path(request))
+        if settings.app.mode == "production":
+            production_identity(request, write=True)
         token = session_token(request)
         with Session(request.app.state.engine, expire_on_commit=False) as db:
             try:
@@ -310,6 +352,75 @@ class CommandPipeline:
                 raise
             db.commit()
             return response
+
+    def auth_write(
+        self,
+        request: Request,
+        raw: bytes,
+        *,
+        action: str,
+        handler: AuthHandler,
+        response: Response,
+        background: BackgroundTasks,
+        requires_session: bool,
+        lock: AuthHandler | None = None,
+        body_limit: int = BODY_LIMIT,
+    ) -> Any:
+        """正式模式驗證路由的寫入（註冊、登入、登出、密碼、兩步驟驗證）。
+
+        1. 功能可用性（命令表）；2. Origin；
+        3. 有工作階段的路由：`erpcrm_auth` 對應的帳號（401 auth_required）、帳號速率限制；
+           沒有工作階段的五個路由（register、verify、login、password/forgot、password/reset）：
+           每個 IP 的速率限制。這一步失敗時整筆回滾，超過上限的請求不計數；
+        4. 有工作階段的路由檢查 CSRF（`auth_session.csrf`）；5. body；
+        6. `lock`（例如登入節流）在 SAVEPOINT 之外鎖住計數列，回滾 SAVEPOINT 不會釋放；
+        7. handler 在 SAVEPOINT 內執行；失敗時只回滾 SAVEPOINT，再執行 `ctx.after_failure`
+           （例如登入失敗計數）並提交，速率與失敗計數因此保留；
+        8. 提交之後才排入寄信（背景工作，在回應送出後執行），寄信耗時不影響回應時間，
+           也不會寄出交易沒有成功的連結。"""
+        settings = _settings(request)
+        commands.require_available(settings, action, None, path=commands.route_path(request))
+        check_origin(request, settings)
+        with Session(request.app.state.engine, expire_on_commit=False) as db:
+            now = clock.utcnow()
+            ctx = auth_service.new_context(request, db, now, response)
+            try:
+                if requires_session:
+                    ctx.account, ctx.auth_session = auth_service.require_account(
+                        request, db, now=now
+                    )
+                    auth_throttle.hit_account(
+                        db, ctx.account.id, now, settings.app.rate_limit_per_minute
+                    )
+                else:
+                    auth_throttle.hit_ip(db, ctx.ip, now)
+                db.flush()
+            except BaseException:
+                db.rollback()
+                raise
+
+            savepoint = None
+            try:
+                if ctx.auth_session is not None:
+                    check_csrf(request, ctx.auth_session.csrf)
+                body = parse_body(raw, body_limit)
+                if lock is not None:
+                    lock(ctx, body)
+                savepoint = db.begin_nested()
+                out = handler(ctx, body)
+                db.flush()
+                savepoint.commit()
+            except BaseException:
+                if savepoint is not None and savepoint.is_active:
+                    savepoint.rollback()
+                for after in ctx.after_failure:
+                    after()
+                db.commit()
+                raise
+            db.commit()
+        for to, subject, content in ctx.mails:
+            background.add_task(auth_service.deliver, settings, to, subject, content)
+        return out
 
     def _run(
         self,

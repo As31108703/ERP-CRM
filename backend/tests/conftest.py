@@ -4,7 +4,6 @@
 因為一個資料庫只能有一種模式標記（見 `src/platform/instance.py`）。
 """
 
-import importlib
 import os
 import subprocess
 import time
@@ -23,6 +22,7 @@ from sqlalchemy import Engine, create_engine, text
 from src.app import create_app
 from src.config.settings import AppConfig, DatabaseConfig, MailConfig, Settings
 from src.core.problem import Problem
+from src.modules.auth import mailer
 from src.platform.context import CommandContext, HistoryRow
 from src.platform.pipeline import (
     CommandPipeline,
@@ -298,23 +298,12 @@ def make_prod_client(
         c.__exit__(None, None, None)
 
 
-_MAILER_MODULE = "src.modules.auth.mailer"
-
-
 @pytest.fixture
 def outbox(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, str]]:
     """攔截寄出的信件：每封記成 `{"to", "subject", "body"}`，不真的寄出。
 
-    取代的是 `mailer.send`，呼叫端要以 `mailer.send(...)` 取用才會被攔截。
-    寄信模組尚未建立時（帳號功能之前）沒有可攔截的對象，回傳空清單。"""
+    取代的是 `mailer.send`，呼叫端要以 `mailer.send(...)` 取用才會被攔截。"""
     sent: list[dict[str, str]] = []
-    try:
-        mailer = importlib.import_module(_MAILER_MODULE)
-    except ModuleNotFoundError as exc:
-        # 只容忍寄信模組（或其上層套件）本身不存在；模組內部的匯入錯誤照常拋出
-        if exc.name is None or not (_MAILER_MODULE + ".").startswith(exc.name + "."):
-            raise
-        return sent
 
     def fake_send(_settings: Settings, to: str, subject: str, body: str) -> None:
         sent.append({"to": to, "subject": subject, "body": body})

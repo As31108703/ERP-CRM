@@ -1,0 +1,599 @@
+"""帳號、登入與工作階段的業務邏輯（只在正式模式）。
+
+工作階段：cookie `erpcrm_auth` 的權杖只存 sha256；閒置 12 小時或建立後 7 天失效。
+改密碼、重設密碼與 logout-all 時作廢該帳號的其他工作階段（重設密碼連目前的也作廢）。
+
+敏感值：密碼、權杖、TOTP 金鑰與備用碼不寫進日誌、錯誤訊息或回應；唯一的例外是
+`totp/setup` 回傳的 `secret_uri` 與 `totp/enable` 回傳的備用碼，那是交付給使用者本人的地方。
+"""
+
+import re
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Any, NoReturn
+
+from fastapi import Request, Response
+from loguru import logger
+from sqlalchemy import delete, func
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlmodel import Session, select
+
+from src.config.settings import Settings
+from src.core import clock
+from src.core.ids import token_hex
+from src.core.problem import Problem
+from src.middleware.session import (
+    auth_cookie_header,
+    auth_token,
+    hash_token,
+    request_scheme,
+)
+from src.modules.auth import mailer, passwords, throttle, tokens, totp
+from src.modules.auth.entity import AccountRow, AuthSessionRow, AuthTokenRow
+
+IDLE_TIMEOUT = timedelta(hours=12)
+ABSOLUTE_TIMEOUT = timedelta(days=7)
+DISPLAY_NAME_MAX = 100
+EMAIL_MAX = 254
+USER_AGENT_MAX = 300
+# 只做最基本的形狀檢查（有 @、兩邊非空、沒有空白），能不能收信由驗證信決定
+_EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+")
+LOGIN_FAILED_MESSAGE = "帳號或密碼錯誤"
+
+
+def email_key(raw: str) -> str:
+    """email 比對鍵：去除前後空白後 casefold。通用的機械正規化，不維護任何對照表。"""
+    return raw.strip().casefold()
+
+
+def parse_email(raw: object) -> tuple[str, str]:
+    """回傳 (去除前後空白的 email, 比對鍵)；格式不符時 422 payload_invalid。"""
+    if not isinstance(raw, str):
+        raise Problem(422, "payload_invalid", "請填寫有效的 email")
+    email = raw.strip()
+    if len(email) > EMAIL_MAX or _EMAIL_RE.fullmatch(email) is None:
+        raise Problem(422, "payload_invalid", "請填寫有效的 email")
+    return email, email_key(email)
+
+
+def parse_display_name(raw: object) -> str:
+    if not isinstance(raw, str) or not 1 <= len(raw.strip()) <= DISPLAY_NAME_MAX:
+        raise Problem(422, "payload_invalid", f"名稱需為 1 到 {DISPLAY_NAME_MAX} 個字元")
+    return raw.strip()
+
+
+def public_origin(settings: Settings) -> str:
+    """信件與命令列連結的網址開頭：`APP__ALLOWED_ORIGINS` 的第一個。
+
+    不從請求的 Host、X-Forwarded-Host 或 Origin 推得：那些值可以由請求者指定，
+    寄給別人的重設密碼連結會因此指向攻擊者的網站。沒有設定時只輸出路徑。"""
+    origins = settings.app.allowed_origins
+    return origins[0].rstrip("/") if origins else ""
+
+
+@dataclass
+class AuthContext:
+    """`CommandPipeline.auth_write` 交給 handler 的 context。"""
+
+    db: Session
+    now: datetime
+    settings: Settings
+    request: Request
+    response: Response
+    ip: str
+    account: AccountRow | None = None
+    auth_session: AuthSessionRow | None = None
+    # 提交之後才寄出的信：(收件者, 主旨, 內容)
+    mails: list[tuple[str, str, str]] = field(default_factory=list)
+    # handler 失敗、SAVEPOINT 回滾之後執行並提交（例如登入失敗計數）
+    after_failure: list[Callable[[], None]] = field(default_factory=list)
+    # lock_login 鎖住的節流鍵
+    throttle_keys: list[str] = field(default_factory=list)
+
+    def require(self) -> tuple[AccountRow, AuthSessionRow]:
+        if self.account is None or self.auth_session is None:
+            raise RuntimeError("此操作需要登入")
+        return self.account, self.auth_session
+
+
+def new_context(request: Request, db: Session, now: datetime, response: Response) -> AuthContext:
+    return AuthContext(
+        db=db,
+        now=now,
+        settings=request.app.state.settings,
+        request=request,
+        response=response,
+        ip=throttle.client_ip(request),
+    )
+
+
+# --- 工作階段 ------------------------------------------------------------------------
+
+
+def _auth_required() -> Problem:
+    return Problem(401, "auth_required", "請先登入")
+
+
+def _find_session(
+    db: Session, token: str | None, now: datetime
+) -> tuple[AccountRow, AuthSessionRow] | None:
+    if token is None:
+        return None
+    row = db.exec(
+        select(AuthSessionRow, AccountRow)
+        .join(AccountRow, AccountRow.id == AuthSessionRow.account_id)  # type: ignore[arg-type]
+        .where(AuthSessionRow.token_hash == hash_token(token))
+        .execution_options(populate_existing=True)
+    ).first()
+    if row is None:
+        return None
+    session, account = row
+    if account.disabled_at is not None or account.email_verified_at is None:
+        return None
+    # 時鐘可能小幅倒退；以較晚者為準
+    seen = max(now, session.last_seen_at)
+    if seen - session.last_seen_at >= IDLE_TIMEOUT or seen >= session.expires_at:
+        return None
+    session.last_seen_at = seen
+    db.add(session)
+    return account, session
+
+
+def current_account(request: Request, db: Session) -> AccountRow | None:
+    """目前登入的帳號；沒有登入、工作階段過期或帳號停用時為 None。
+
+    會更新最後存取時間，由呼叫端提交。"""
+    found = _find_session(db, auth_token(request), clock.utcnow())
+    return found[0] if found is not None else None
+
+
+def require_account(
+    request: Request, db: Session, *, now: datetime | None = None
+) -> tuple[AccountRow, AuthSessionRow]:
+    """目前登入的帳號與工作階段；沒有登入時 401 auth_required。更新最後存取時間（呼叫端提交）。"""
+    found = _find_session(db, auth_token(request), now or clock.utcnow())
+    if found is None:
+        raise _auth_required()
+    return found
+
+
+def _set_cookie(ctx: AuthContext, token: str, max_age: int) -> None:
+    secure = request_scheme(ctx.request.scope, ctx.request.headers) == "https"
+    ctx.response.headers.append("set-cookie", auth_cookie_header(token, max_age, secure))
+
+
+def _create_session(ctx: AuthContext, account: AccountRow) -> AuthSessionRow:
+    """建立新的工作階段並寫入 cookie；同一個瀏覽器原本的工作階段一併作廢。
+
+    csrf 每次登入都重新產生。"""
+    previous = auth_token(ctx.request)
+    if previous is not None:
+        ctx.db.execute(
+            delete(AuthSessionRow).where(AuthSessionRow.token_hash == hash_token(previous))
+        )
+    token = token_hex(32)
+    user_agent = ctx.request.headers.get("user-agent", "")[:USER_AGENT_MAX]
+    session = AuthSessionRow(
+        token_hash=hash_token(token),
+        account_id=account.id,
+        csrf=token_hex(32),
+        created_at=ctx.now,
+        last_seen_at=ctx.now,
+        expires_at=ctx.now + ABSOLUTE_TIMEOUT,
+        ip=ctx.ip,
+        user_agent=user_agent or None,
+    )
+    ctx.db.add(session)
+    ctx.db.flush()
+    _set_cookie(ctx, token, int(ABSOLUTE_TIMEOUT.total_seconds()))
+    return session
+
+
+def _drop_sessions(db: Session, account_id: uuid.UUID, keep: uuid.UUID | None = None) -> None:
+    stmt = delete(AuthSessionRow).where(AuthSessionRow.account_id == account_id)
+    if keep is not None:
+        stmt = stmt.where(AuthSessionRow.id != keep)
+    db.execute(stmt)
+
+
+def _account_out(account: AccountRow) -> dict[str, Any]:
+    return {
+        "id": str(account.id),
+        "email": account.email,
+        "display_name": account.display_name,
+        "email_verified": account.email_verified_at is not None,
+        "totp_enabled": account.totp_enabled,
+    }
+
+
+def _memberships(_db: Session, _account: AccountRow) -> tuple[list[dict], list[dict]]:
+    """帳號可進入的公司與事務所：公司在 Task 4、事務所在 Task 7 加入，在此之前都是空的。"""
+    return [], []
+
+
+def session_payload(db: Session, account: AccountRow, session: AuthSessionRow) -> dict[str, Any]:
+    """login 與 me 共用的回應。除了 csrf 之外不含任何機密。"""
+    companies, firms = _memberships(db, account)
+    return {
+        "account": _account_out(account),
+        "csrf": session.csrf,
+        "companies": companies,
+        "firms": firms,
+        "active_company_id": (
+            str(session.active_company_id) if session.active_company_id is not None else None
+        ),
+    }
+
+
+def me(request: Request, db: Session) -> dict[str, Any]:
+    now = clock.utcnow()
+    account, session = require_account(request, db, now=now)
+    throttle.hit_account(db, account.id, now, request.app.state.settings.app.rate_limit_per_minute)
+    return session_payload(db, account, session)
+
+
+# --- 寄信 ----------------------------------------------------------------------------
+
+
+def _queue_mail(ctx: AuthContext, account_email: str, key: str, subject: str, body: str) -> None:
+    """排入提交後寄出的信；同一個 email 每小時超過上限時不寄，回應不變。"""
+    if throttle.allow_mail(ctx.db, key, ctx.now):
+        ctx.mails.append((account_email, subject, body))
+
+
+def deliver(settings: Settings, to: str, subject: str, body: str) -> None:
+    """在回應送出後寄信（背景工作）。失敗時只記錄不含內容的訊息。"""
+    try:
+        mailer.send(settings, to, subject, body)
+    except mailer.MailError as exc:
+        logger.warning("寄信失敗：{}", str(exc))
+
+
+def _verify_mail(ctx: AuthContext, name: str, token: str) -> tuple[str, str]:
+    link = tokens.link(public_origin(ctx.settings), "verify_email", token)
+    return (
+        "請驗證您的 email",
+        f"{name} 您好：\n\n請在 48 小時內開啟以下連結，完成 email 驗證：\n{link}\n\n"
+        "如果您沒有申請帳號，請忽略這封信。\n",
+    )
+
+
+def _exists_mail() -> tuple[str, str]:
+    return (
+        "有人以您的 email 申請帳號",
+        "這個 email 已經有帳號。如果是您本人，請直接登入；忘記密碼時可以在登入頁申請重設。\n"
+        "如果不是您本人，請忽略這封信，您的帳號不受影響。\n",
+    )
+
+
+def _reset_mail(ctx: AuthContext, name: str, token: str) -> tuple[str, str]:
+    link = tokens.link(public_origin(ctx.settings), "reset_password", token)
+    return (
+        "重設密碼",
+        f"{name} 您好：\n\n請在 1 小時內開啟以下連結重設密碼：\n{link}\n\n"
+        "如果您沒有申請重設密碼，請忽略這封信，原本的密碼仍然有效。\n",
+    )
+
+
+# --- 註冊與驗證 ----------------------------------------------------------------------
+
+
+def account_by_key(db: Session, key: str, *, lock: bool = False) -> AccountRow | None:
+    stmt = (
+        select(AccountRow)
+        .where(AccountRow.email_key == key)
+        .execution_options(populate_existing=True)
+    )
+    if lock:
+        stmt = stmt.with_for_update()
+    return db.exec(stmt).first()
+
+
+def _account_by_id(db: Session, account_id: uuid.UUID, *, lock: bool = False) -> AccountRow | None:
+    stmt = (
+        select(AccountRow)
+        .where(AccountRow.id == account_id)
+        .execution_options(populate_existing=True)
+    )
+    if lock:
+        stmt = stmt.with_for_update()
+    return db.exec(stmt).first()
+
+
+def insert_account(
+    db: Session,
+    now: datetime,
+    *,
+    email: str,
+    key: str,
+    display_name: str,
+    password_hash: str,
+    verified: bool,
+) -> uuid.UUID | None:
+    """新增帳號；email 已存在時回 None（並行註冊同一個 email 也只會有一筆）。"""
+    account_id = uuid.uuid4()
+    inserted = db.execute(
+        pg_insert(AccountRow.__table__)
+        .values(
+            id=account_id,
+            email=email,
+            email_key=key,
+            display_name=display_name,
+            password_hash=password_hash,
+            totp_enabled=False,
+            backup_code_hashes=[],
+            email_verified_at=now if verified else None,
+            rate_start=now,
+            rate_count=0,
+            created_at=now,
+        )
+        .on_conflict_do_nothing(index_elements=["email_key"])
+        .returning(AccountRow.__table__.c.id)
+    ).first()
+    return inserted[0] if inserted is not None else None
+
+
+def register(ctx: AuthContext, body: dict[str, Any]) -> dict[str, str]:
+    """任何人都能註冊；email 已存在時回應完全相同（一律 202 sent），改寄一封提醒信。"""
+    email, key = parse_email(body.get("email"))
+    password = passwords.check_policy(body.get("password"))
+    name = parse_display_name(body.get("display_name"))
+    # 不論 email 是否存在都做一次雜湊，回應時間不透露帳號是否存在
+    password_hash = passwords.hash_password(password)
+    account_id = insert_account(
+        ctx.db,
+        ctx.now,
+        email=email,
+        key=key,
+        display_name=name,
+        password_hash=password_hash,
+        verified=False,
+    )
+    existing = None if account_id is not None else account_by_key(ctx.db, key)
+    if account_id is not None or (
+        existing is not None and existing.email_verified_at is None and existing.disabled_at is None
+    ):
+        target = account_id if account_id is not None else existing.id  # type: ignore[union-attr]
+        token = tokens.issue(
+            ctx.db,
+            "verify_email",
+            ctx.now,
+            account_id=target,
+            password_hash=password_hash,
+            display_name=name,
+        )
+        _queue_mail(ctx, email, key, *_verify_mail(ctx, name, token))
+    elif existing is not None and existing.disabled_at is None:
+        _queue_mail(ctx, existing.email, key, *_exists_mail())
+    return {"status": "sent"}
+
+
+def verify(ctx: AuthContext, body: dict[str, Any]) -> dict[str, str]:
+    row = tokens.consume(ctx.db, "verify_email", body.get("token"), ctx.now)
+    account = _account_by_id(ctx.db, row.account_id, lock=True) if row.account_id else None
+    if account is None or account.disabled_at is not None:
+        raise Problem(410, "token_invalid", "連結已失效，請重新申請")
+    if account.email_verified_at is None:
+        account.email_verified_at = ctx.now
+        # 套用這個連結那次註冊所填的密碼與名稱
+        if row.password_hash is not None:
+            account.password_hash = row.password_hash
+        if row.display_name is not None:
+            account.display_name = row.display_name
+    # 驗證完成後，其他尚未使用的驗證連結一律作廢，不能再改寫密碼
+    tokens.revoke(ctx.db, "verify_email", account.id, ctx.now)
+    ctx.db.add(account)
+    return {"status": "verified"}
+
+
+# --- 登入與登出 ----------------------------------------------------------------------
+
+
+def _login_key(body: dict[str, Any]) -> str:
+    raw = body.get("email")
+    if not isinstance(raw, str) or len(raw) > EMAIL_MAX * 2:
+        raise Problem(422, "payload_invalid", "請填寫 email 與密碼")
+    return email_key(raw)
+
+
+def lock_login(ctx: AuthContext, body: dict[str, Any]) -> None:
+    """登入前鎖住 email 與 IP 的失敗計數列（SAVEPOINT 之外），鎖定期間 429 login_throttled。"""
+    ctx.throttle_keys = throttle.lock_login(ctx.db, _login_key(body), ctx.ip, ctx.now)
+
+
+def lock_reauth(ctx: AuthContext, _body: dict[str, Any]) -> None:
+    """已登入但需要再次輸入密碼的操作（改密碼、關閉兩步驟驗證），與登入共用失敗計數。"""
+    account, _ = ctx.require()
+    ctx.throttle_keys = throttle.lock_login(ctx.db, account.email_key, ctx.ip, ctx.now)
+
+
+def _fail(
+    ctx: AuthContext, code: str = "login_failed", message: str = LOGIN_FAILED_MESSAGE
+) -> NoReturn:
+    keys, now, db = ctx.throttle_keys, ctx.now, ctx.db
+    ctx.after_failure.append(lambda: throttle.record_failure(db, keys, now))
+    raise Problem(401, code, message)
+
+
+def _second_factor(ctx: AuthContext, account: AccountRow, code: object) -> bool:
+    """TOTP（不可重複使用同一期）或尚未用過的備用碼；通過時更新帳號（呼叫端已鎖住該列）。"""
+    if not isinstance(code, str) or not code.strip() or len(code) > 64:
+        return False
+    code = code.strip()
+    if totp.is_code_format(code):
+        if account.totp_secret_enc is None:
+            return False
+        secret = totp.decrypt_secret(ctx.settings, account.totp_secret_enc)
+        step = totp.match_step(secret, code, ctx.now, account.totp_last_step)
+        if step is None:
+            return False
+        account.totp_last_step = step
+        return True
+    remaining = totp.take_backup_code(ctx.settings, account.backup_code_hashes, code)
+    if remaining is None:
+        return False
+    account.backup_code_hashes = remaining
+    return True
+
+
+def login(ctx: AuthContext, body: dict[str, Any]) -> dict[str, Any]:
+    key = _login_key(body)
+    password = body.get("password")
+    account = account_by_key(ctx.db, key, lock=True)
+    ok = passwords.verify(account.password_hash if account is not None else None, password)
+    if not ok or account is None or account.disabled_at is not None:
+        _fail(ctx)
+    if account.email_verified_at is None:
+        raise Problem(403, "email_unverified", "請先完成 email 驗證")
+    if account.totp_enabled:
+        code = body.get("totp")
+        if code is None or code == "":
+            raise Problem(401, "totp_required", "請輸入兩步驟驗證碼")
+        if not _second_factor(ctx, account, code):
+            _fail(ctx, "totp_invalid", "驗證碼不正確")
+    if passwords.needs_rehash(account.password_hash):
+        account.password_hash = passwords.hash_password(password)  # type: ignore[arg-type]
+    ctx.db.add(account)
+    throttle.clear(ctx.db, ctx.throttle_keys)
+    session = _create_session(ctx, account)
+    logger.info("帳號登入成功")
+    return session_payload(ctx.db, account, session)
+
+
+def _clear_cookie(ctx: AuthContext) -> None:
+    _set_cookie(ctx, "", 0)
+
+
+def logout(ctx: AuthContext, _body: dict[str, Any]) -> dict[str, str]:
+    _, session = ctx.require()
+    ctx.db.execute(delete(AuthSessionRow).where(AuthSessionRow.id == session.id))
+    _clear_cookie(ctx)
+    return {"status": "logged_out"}
+
+
+def logout_all(ctx: AuthContext, _body: dict[str, Any]) -> dict[str, str]:
+    """作廢這個帳號的其他工作階段，目前的保留。"""
+    account, session = ctx.require()
+    _drop_sessions(ctx.db, account.id, keep=session.id)
+    return {"status": "ok"}
+
+
+# --- 密碼 ----------------------------------------------------------------------------
+
+
+def forgot_password(ctx: AuthContext, body: dict[str, Any]) -> dict[str, str]:
+    """一律 202 sent；帳號存在且未停用時才寄出重設連結。"""
+    _email, key = parse_email(body.get("email"))
+    account = account_by_key(ctx.db, key)
+    if account is not None and account.disabled_at is None:
+        token = tokens.issue(ctx.db, "reset_password", ctx.now, account_id=account.id)
+        _queue_mail(ctx, account.email, key, *_reset_mail(ctx, account.display_name, token))
+    return {"status": "sent"}
+
+
+def set_password(db: Session, account: AccountRow, password: str, now: datetime) -> None:
+    account.password_hash = passwords.hash_password(password)
+    # 能收到重設信就證明擁有這個 email
+    if account.email_verified_at is None:
+        account.email_verified_at = now
+    tokens.revoke(db, "verify_email", account.id, now)
+    tokens.revoke(db, "reset_password", account.id, now)
+    db.add(account)
+
+
+def reset_password(ctx: AuthContext, body: dict[str, Any]) -> dict[str, str]:
+    """以一次性連結重設密碼，並作廢該帳號所有工作階段（含目前的）。不會自動登入。"""
+    password = passwords.check_policy(body.get("password"))
+    row = tokens.consume(ctx.db, "reset_password", body.get("token"), ctx.now)
+    account = _account_by_id(ctx.db, row.account_id, lock=True) if row.account_id else None
+    if account is None or account.disabled_at is not None:
+        raise Problem(410, "token_invalid", "連結已失效，請重新申請")
+    set_password(ctx.db, account, password, ctx.now)
+    _drop_sessions(ctx.db, account.id)
+    throttle.clear(ctx.db, [throttle.key("login_email", account.email_key)])
+    logger.info("帳號已重設密碼")
+    return {"status": "reset"}
+
+
+def change_password(ctx: AuthContext, body: dict[str, Any]) -> dict[str, str]:
+    account, session = ctx.require()
+    password = passwords.check_policy(body.get("password"))
+    if not passwords.verify(account.password_hash, body.get("current")):
+        _fail(ctx)
+    set_password(ctx.db, account, password, ctx.now)
+    _drop_sessions(ctx.db, account.id, keep=session.id)
+    throttle.clear(ctx.db, ctx.throttle_keys)
+    logger.info("帳號已修改密碼")
+    return {"status": "changed"}
+
+
+# --- 兩步驟驗證 ----------------------------------------------------------------------
+
+
+def totp_setup(ctx: AuthContext, _body: dict[str, Any]) -> dict[str, str]:
+    """產生新的 TOTP 金鑰（尚未啟用），回傳給前端產生 QR code 的 otpauth URI。"""
+    account, _ = ctx.require()
+    if account.totp_enabled:
+        raise Problem(409, "totp_already_enabled", "已啟用兩步驟驗證，請先關閉再重新設定")
+    secret = totp.new_secret()
+    account.totp_secret_enc = totp.encrypt_secret(ctx.settings, secret)
+    account.totp_last_step = None
+    ctx.db.add(account)
+    return {"secret_uri": totp.provisioning_uri(secret, account.email)}
+
+
+def totp_enable(ctx: AuthContext, body: dict[str, Any]) -> dict[str, list[str]]:
+    """以驗證器產生的碼確認設定，啟用後回傳 10 組備用碼（只顯示這一次）。"""
+    account, _ = ctx.require()
+    if account.totp_enabled:
+        raise Problem(409, "totp_already_enabled", "已啟用兩步驟驗證")
+    if account.totp_secret_enc is None:
+        raise Problem(409, "totp_not_set_up", "請先產生兩步驟驗證的金鑰")
+    code = body.get("code")
+    secret = totp.decrypt_secret(ctx.settings, account.totp_secret_enc)
+    step = totp.match_step(secret, code, ctx.now, None) if isinstance(code, str) else None
+    if step is None:
+        raise Problem(401, "totp_invalid", "驗證碼不正確")
+    codes = totp.new_backup_codes()
+    account.totp_enabled = True
+    account.totp_last_step = step
+    account.backup_code_hashes = [totp.hash_backup_code(ctx.settings, c) for c in codes]
+    ctx.db.add(account)
+    logger.info("帳號已啟用兩步驟驗證")
+    return {"backup_codes": codes}
+
+
+def totp_disable(ctx: AuthContext, body: dict[str, Any]) -> dict[str, str]:
+    account, _ = ctx.require()
+    if not passwords.verify(account.password_hash, body.get("password")):
+        _fail(ctx)
+    account.totp_enabled = False
+    account.totp_secret_enc = None
+    account.totp_last_step = None
+    account.backup_code_hashes = []
+    ctx.db.add(account)
+    throttle.clear(ctx.db, ctx.throttle_keys)
+    logger.info("帳號已關閉兩步驟驗證")
+    return {"status": "disabled"}
+
+
+# --- 保留排程 ------------------------------------------------------------------------
+
+
+def purge(db: Session, now: datetime) -> None:
+    """清除失效的工作階段、過期一天以上的一次性權杖與閒置的節流計數。呼叫端負責提交。"""
+    db.execute(
+        delete(AuthSessionRow).where(
+            (AuthSessionRow.expires_at <= now)  # type: ignore[operator]
+            | (AuthSessionRow.last_seen_at <= now - IDLE_TIMEOUT)  # type: ignore[operator]
+        )
+    )
+    db.execute(
+        delete(AuthTokenRow).where(
+            func.coalesce(AuthTokenRow.used_at, AuthTokenRow.expires_at)  # type: ignore[arg-type]
+            < now - timedelta(days=1)
+        )
+    )
+    throttle.purge(db, now)

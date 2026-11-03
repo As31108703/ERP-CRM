@@ -1,9 +1,17 @@
 """Session cookie：`/api/v1` 底下的每個請求都帶一個 64 位小寫 hex 權杖。
 
-這個 middleware 只處理 cookie，不碰資料庫，也不拋出 Problem：
+這個 middleware 只處理 cookie，不碰資料庫，也不拋出 Problem。
+
+模擬模式（`erpcrm_session`）：
 - 請求沒有 cookie、或格式不對時，產生新權杖；
 - 權杖放在 `request.state.session_token`，由命令管線與 `touch_session` 對應到資料庫的 session 列；
 - 每個回應都重新寫入 cookie，延長 Max-Age。
+
+正式模式（`erpcrm_auth`）：
+- 只讀取 `erpcrm_auth`，放在 `request.state.auth_token`（沒有或格式不對時為 None），
+  由驗證模組對應到 `auth_session`；cookie 只在登入、登出時由驗證路由寫入；
+- 絕不產生或讀取 `erpcrm_session`，也不設定 `request.state.session_token`：
+  模擬模式的程式路徑若在正式模式被執行到，`session_token()` 會直接失敗，不會默默建立模擬 session。
 """
 
 import hashlib
@@ -17,6 +25,7 @@ from src.config.settings import Settings
 from src.core.ids import token_hex
 
 COOKIE_NAME = "erpcrm_session"
+AUTH_COOKIE_NAME = "erpcrm_auth"
 MAX_AGE_PUBLIC_DEMO = 259_200  # 72 小時
 MAX_AGE_PRIVATE = 31_536_000  # 365 天
 _TOKEN_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
@@ -35,13 +44,19 @@ def session_token(request: Request) -> str:
     return token
 
 
-def _read_token(headers: Headers) -> str | None:
+def auth_token(request: Request) -> str | None:
+    """正式模式 `erpcrm_auth` cookie 的權杖；沒有登入時為 None。"""
+    token = getattr(request.state, "auth_token", None)
+    return token if isinstance(token, str) else None
+
+
+def _read_token(headers: Headers, name: str = COOKIE_NAME) -> str | None:
     raw = headers.get("cookie")
     if not raw:
         return None
     # 用與瀏覽器相容的寬鬆解析：SimpleCookie 遇到同站其他不合 RFC 的 cookie
     # 會整串放棄，導致 session 權杖遺失
-    token = cookie_parser(raw).get(COOKIE_NAME)
+    token = cookie_parser(raw).get(name)
     if token is None or _TOKEN_RE.fullmatch(token) is None:
         return None
     return token
@@ -62,6 +77,13 @@ def cookie_header(token: str, settings: Settings, secure: bool) -> str:
     return value + "; Secure" if secure else value
 
 
+def auth_cookie_header(token: str, max_age: int, secure: bool) -> str:
+    """`erpcrm_auth`：屬性與模擬模式相同（HttpOnly、SameSite=Strict、https 時 Secure）。
+    max_age 為 0 時清除 cookie（登出）。"""
+    value = f"{AUTH_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}"
+    return value + "; Secure" if secure else value
+
+
 class SessionCookieMiddleware:
     """純 ASGI middleware：解析或產生 session 權杖，並在回應寫入 cookie。"""
 
@@ -74,9 +96,14 @@ class SessionCookieMiddleware:
             return
 
         headers = Headers(scope=scope)
+        settings: Settings = scope["app"].state.settings
+        if settings.app.mode == "production":
+            scope.setdefault("state", {})["auth_token"] = _read_token(headers, AUTH_COOKIE_NAME)
+            await self.app(scope, receive, send)
+            return
+
         token = _read_token(headers) or token_hex(32)
         scope.setdefault("state", {})["session_token"] = token
-        settings: Settings = scope["app"].state.settings
         cookie = cookie_header(token, settings, request_scheme(scope, headers) == "https")
 
         async def send_with_cookie(message: Message) -> None:
