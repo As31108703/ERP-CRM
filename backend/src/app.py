@@ -15,6 +15,7 @@ from src.modules.backup.router import router as backup_router
 from src.modules.catalog.router import router as catalog_router
 from src.modules.company.router import router as company_router
 from src.modules.crm.router import router as crm_router
+from src.modules.firm.router import router as firm_router
 from src.modules.guide.router import router as guide_router
 from src.modules.inventory.router import router as inventory_router
 from src.modules.learning.router import router as learning_router
@@ -123,4 +124,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     if settings.app.mode == "production":
         app.include_router(auth_router)
         app.include_router(company_router)
+        # 記帳事務所只在雲端版提供；自架版的路由一律 404 not_available_in_production
+        app.include_router(firm_router)
     return app

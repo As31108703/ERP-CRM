@@ -285,11 +285,17 @@ def _account_out(account: AccountRow) -> dict[str, Any]:
 def _memberships(
     db: Session, account: AccountRow, settings: Settings
 ) -> tuple[list[dict], list[dict]]:
-    """帳號可進入的公司（有效成員資格）與事務所（Task 7 加入，在此之前是空的）。"""
-    # 公司模組依賴本模組（帳號與工作階段），在函式內匯入避免循環
-    from src.modules.company import service as company_service
+    """帳號可進入的公司（有效成員資格）與事務所（有效成員，只在雲端版）。
 
-    return company_service.companies_of(db, account.id, settings.app.deployment), []
+    事務所的客戶公司不列在 companies：記帳士由事務所的客戶清單進入（`/firm/{id}/clients`）。"""
+    # 公司與事務所模組依賴本模組（帳號與工作階段），在函式內匯入避免循環
+    from src.modules.company import service as company_service
+    from src.modules.firm import service as firm_service
+
+    deployment = settings.app.deployment
+    companies = company_service.companies_of(db, account.id, deployment)
+    firms = firm_service.firms_of(db, account.id) if deployment == "cloud" else []
+    return companies, firms
 
 
 def session_payload(

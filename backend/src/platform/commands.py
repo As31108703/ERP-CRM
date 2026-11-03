@@ -44,6 +44,8 @@ class Command:
     permission: str
     kind: Kind
     simulation_only: bool = False
+    # 只在雲端部署提供（例如記帳事務所）；自架版一律 404 not_available_in_production
+    cloud_only: bool = False
 
 
 # action → (宣告的模組, 命令)；同一模組重新載入時取代原本的宣告
@@ -161,6 +163,8 @@ def require_available(
         raise _not_available()
     owner, cmd = entry
     if cmd.simulation_only:
+        raise _not_available()
+    if cmd.cloud_only and settings.app.deployment != "cloud":
         raise _not_available()
     if not _module_available(owner, path, check_collection=True):
         raise _not_available()
