@@ -3,6 +3,7 @@ import { computed, ref } from "vue";
 import { ApiError, get, mutate, retryPending, setSession, upload as uploadRequest, type UploadHandlers } from "../api/client";
 import { readPending, type MutateMethod, type PendingOperation } from "../api/pending";
 import type { MutationResult, TemplatesResponse, Workbench, WorkspaceView } from "../api/types";
+import { useGuideStore } from "./guide";
 
 export const API = {
   view: "/api/v1/workspace/view",
@@ -72,6 +73,8 @@ export const useWorkspaceStore = defineStore("workspace", () => {
       if (t.status === "fulfilled") templates.value = t.value;
       else failures.push(t.reason);
 
+      // 引導狀態跟著每次 view 重新讀取；load() 不會丟出錯誤，失敗時回到完整選單。
+      const guide = useGuideStore().load();
       if (view.value?.workspace) {
         try {
           workbench.value = await optional<Workbench>(API.workbench);
@@ -82,6 +85,7 @@ export const useWorkspaceStore = defineStore("workspace", () => {
       } else {
         workbench.value = null;
       }
+      await guide;
       error.value = failures.length ? messageOf(failures[0]) : "";
     } finally {
       pending.value = readPending();

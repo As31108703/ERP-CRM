@@ -244,3 +244,38 @@ export interface LearningListing {
 }
 
 export type LearningViewPatch = Partial<Pick<LearningSession, "paused" | "scope" | "compact" | "quiz_choice" | "selected_step">>;
+
+/** 新手引導（`GET /api/v1/guide` 與四個偏好寫入端點的回應）。 */
+export type GuideMode = "guided" | "full";
+export type GuideStage = "setup" | "choose" | "flow" | "done";
+
+export interface GuideFlowOption {
+  id: string;
+  title: string;
+  modules: string[];
+}
+
+/** 一個引導步驟：`module` 是模組鍵（決定前往哪一頁），`kind` 是紀錄種類，文案由後端提供。 */
+export interface GuideStepView {
+  id: string;
+  stage: "setup" | "flow";
+  title: string;
+  body: string;
+  module: string;
+  kind: string;
+  done: boolean;
+}
+
+export interface Guide {
+  mode: GuideMode;
+  stage: GuideStage;
+  flow: string | null;
+  available_flows: GuideFlowOption[];
+  steps: GuideStepView[];
+  /** 第一個未完成步驟的 id；`choose`／`done` 時為 null。 */
+  current: string | null;
+  setup_total: number;
+  setup_done: number;
+  flow_total: number;
+  flow_done: number;
+}

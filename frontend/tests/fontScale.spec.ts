@@ -32,6 +32,7 @@ describe("fontScale", () => {
       JSON.stringify({ version: 2, scale: "lg" }),
       JSON.stringify(["lg"]),
       JSON.stringify("lg"),
+      "x".repeat(300),
     ];
     for (const raw of cases) {
       vi.resetModules();

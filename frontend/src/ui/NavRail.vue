@@ -1,10 +1,15 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import { RouterLink, useRoute } from "vue-router";
+import type { GuideStepView } from "../api/types";
+import { useGuideStore } from "../stores/guide";
 import { useWorkspaceStore } from "../stores/workspace";
 import { ICONS, MODULE_LABELS } from "./icons";
 
-/** 艦橋導覽軌：桌面為左側軌道（分組），760px 以下收成底部列。 */
+/**
+ * 艦橋導覽軌：桌面為左側軌道（分組），760px 以下收成底部列。
+ * 新手引導模式：上方是依序排列的步驟清單，其他功能收在下方「其他功能」，淡化但仍可點。
+ */
 
 interface NavItem {
   key: string;
@@ -14,10 +19,20 @@ interface NavItem {
   testid?: string;
 }
 
+interface NavGroup {
+  title: string;
+  code: string;
+  items: NavItem[];
+  dim?: boolean;
+  testid?: string;
+}
+
 const store = useWorkspaceStore();
+const guide = useGuideStore();
 const route = useRoute();
 
-const groups = computed<{ title: string; code: string; items: NavItem[] }[]>(() => {
+/** 完整模式的選單；引導模式的「其他功能」也由它攤平而來，不另外維護清單。 */
+const fullGroups = computed<NavGroup[]>(() => {
   const ws = store.view?.workspace;
   if (!ws) {
     return [
@@ -34,7 +49,7 @@ const groups = computed<{ title: string; code: string; items: NavItem[] }[]>(() 
     ];
   }
   const modules = ws.modules.filter((m) => m in MODULE_LABELS);
-  return [
+  const groups: NavGroup[] = [
     {
       title: "艦橋",
       code: "BRG",
@@ -60,17 +75,113 @@ const groups = computed<{ title: string; code: string; items: NavItem[] }[]>(() 
         { key: "settings", label: "設定與資料", to: "/settings", icon: "settings" },
       ],
     },
-  ].filter((g) => g.items.length > 0);
+  ];
+  return groups.filter((g) => g.items.length > 0);
+});
+
+const guided = computed(() => Boolean(store.view?.workspace) && guide.active);
+
+/** 引導首頁（工作總覽）放在步驟清單上方，不淡化。 */
+const HOME_KEY = "overview";
+/** 流程教學入口在引導期間不顯示（§5.2）。 */
+const HIDDEN_WHILE_GUIDED = "learning";
+
+const homeItem = computed(() => fullGroups.value.flatMap((g) => g.items).find((i) => i.key === HOME_KEY) ?? null);
+
+const groups = computed<NavGroup[]>(() => {
+  if (!guided.value) return fullGroups.value;
+  const items = fullGroups.value
+    .flatMap((g) => g.items)
+    .filter((i) => i.key !== HOME_KEY && i.key !== HIDDEN_WHILE_GUIDED);
+  return [{ title: "其他功能", code: "ETC", items, dim: true, testid: "guide-others" }];
+});
+
+/** 步驟依段落分組；段落名稱來自資料：第一段固定是開店設定，第二段是所選流程的標題。 */
+const sections = computed(() => {
+  const g = guide.guide;
+  if (!guided.value || !g) return [];
+  const flowTitle = g.available_flows.find((f) => f.id === g.flow)?.title ?? "業務流程";
+  return (["setup", "flow"] as const)
+    .map((stage) => ({
+      stage,
+      title: stage === "setup" ? "開店設定" : flowTitle,
+      steps: g.steps.filter((s) => s.stage === stage),
+    }))
+    .filter((sec) => sec.steps.length > 0);
 });
 
 function isActive(item: NavItem): boolean {
   return route.path === item.to;
 }
+
+function isCurrent(step: GuideStepView): boolean {
+  return guide.guide?.current === step.id;
+}
+
+// 手機底部列可橫向捲動：目前步驟變動時捲到看得見的位置。
+const stepsEl = ref<HTMLElement | null>(null);
+watch(
+  () => (guided.value ? guide.guide?.current : null),
+  async (id) => {
+    if (!id) return;
+    await nextTick();
+    const el = stepsEl.value?.querySelector<HTMLElement>("[aria-current=step]");
+    el?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  },
+  { immediate: true },
+);
 </script>
 
 <template>
-  <nav class="rail" aria-label="艦橋導覽">
-    <div v-for="group in groups" :key="group.code" class="rail__group">
+  <nav class="rail" :class="{ 'rail--guided': guided }" aria-label="艦橋導覽">
+    <div v-if="guided" class="rail__group rail__group--guide">
+      <p class="rail__group-title">
+        <span>新手引導</span>
+        <span class="num rail__group-code" aria-hidden="true">GDE</span>
+      </p>
+      <ul v-if="homeItem" class="rail__list">
+        <li>
+          <RouterLink
+            :to="homeItem.to"
+            class="rail__link"
+            :class="{ 'is-active': isActive(homeItem) }"
+            :aria-current="isActive(homeItem) ? 'page' : undefined"
+          >
+            <svg class="rail__icon" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS[homeItem.icon]" /></svg>
+            <span class="rail__label">{{ homeItem.label }}</span>
+          </RouterLink>
+        </li>
+      </ul>
+      <div ref="stepsEl" class="rail__steps" data-testid="guide-steps">
+        <template v-for="sec in sections" :key="sec.stage">
+          <p class="rail__stage">{{ sec.title }}</p>
+          <ol class="rail__list" :aria-label="sec.title">
+            <li v-for="(step, i) in sec.steps" :key="step.id">
+              <RouterLink
+                :to="guide.stepPath(step)"
+                class="rail__link rail__step"
+                :class="{ 'is-done': step.done, 'is-current': isCurrent(step) }"
+                :aria-current="isCurrent(step) ? 'step' : undefined"
+              >
+                <span class="rail__marker num" aria-hidden="true">
+                  <svg v-if="step.done" class="rail__check" viewBox="0 0 24 24"><path :d="ICONS.check" /></svg>
+                  <template v-else>{{ i + 1 }}</template>
+                </span>
+                <span v-if="step.done" class="sr-only" data-testid="guide-step-done">已完成：</span>
+                <span class="rail__label rail__step-title" data-testid="guide-step-title">{{ step.title }}</span>
+              </RouterLink>
+            </li>
+          </ol>
+        </template>
+      </div>
+    </div>
+    <div
+      v-for="group in groups"
+      :key="group.code"
+      class="rail__group"
+      :class="{ 'rail__group--dim': group.dim }"
+      :data-testid="group.testid"
+    >
       <p class="rail__group-title">
         <span>{{ group.title }}</span>
         <span class="num rail__group-code" aria-hidden="true">{{ group.code }}</span>
@@ -182,6 +293,87 @@ function isActive(item: NavItem): boolean {
   color: var(--ink-faint);
 }
 
+/* 新手引導：步驟清單 */
+.rail__steps {
+  display: grid;
+  gap: 4px;
+  margin-top: 4px;
+}
+.rail__stage {
+  margin: 6px 0 2px;
+  padding: 0 10px;
+  font-size: 0.8rem;
+  color: var(--ink-faint);
+}
+.rail__step {
+  min-height: var(--control-h);
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+.rail__step-title {
+  /* 窄桌面 + 特大字級（軌道約 295px）時標題換行，不撐開軌道 */
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.3;
+}
+.rail__marker {
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 1.4em;
+  height: 1.4em;
+  font-size: 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  color: var(--ink-faint);
+}
+.rail__check {
+  width: 0.95em;
+  height: 0.95em;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.rail__step.is-done {
+  color: var(--ink-faint);
+}
+.rail__step.is-done .rail__marker {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.rail__step.is-current {
+  color: var(--ink);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 22%, transparent), transparent);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+}
+.rail__step.is-current::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 6px;
+  bottom: 6px;
+  width: 3px;
+  background: var(--accent);
+  box-shadow: 0 0 10px var(--accent);
+}
+.rail__step.is-current .rail__marker {
+  color: var(--accent-ink);
+  background: var(--accent);
+  border-color: var(--accent);
+  box-shadow: 0 0 8px var(--glow);
+}
+/* 其他功能：淡化，但仍是可點擊的連結 */
+.rail__group--dim {
+  opacity: 0.55;
+  transition: opacity var(--motion-fast);
+}
+.rail__group--dim:hover,
+.rail__group--dim:focus-within {
+  opacity: 1;
+}
+
 /* 手機寬度：底部列 */
 @media (max-width: 759.98px) {
   .rail {
@@ -232,6 +424,29 @@ function isActive(item: NavItem): boolean {
     height: 3px;
   }
   .rail__link.is-active {
+    background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 20%, transparent), transparent);
+  }
+  .rail__steps {
+    display: contents;
+  }
+  .rail__stage {
+    display: none;
+  }
+  .rail__step-title {
+    max-width: 6.5em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    overflow-wrap: normal;
+  }
+  .rail__step.is-current::before {
+    left: 12px;
+    right: 12px;
+    top: -1px;
+    bottom: auto;
+    width: auto;
+    height: 3px;
+  }
+  .rail__step.is-current {
     background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 20%, transparent), transparent);
   }
 }

@@ -5,11 +5,12 @@ import { usePreferencesStore } from "../stores/preferences";
 import { useWorkspaceStore } from "../stores/workspace";
 import CommandBar from "./CommandBar.vue";
 import GlobalLoadingBar from "./GlobalLoadingBar.vue";
+import GuideBar from "./GuideBar.vue";
 import NavRail from "./NavRail.vue";
 
 /**
  * 外殼版面：頂部指令列、左側艦橋導覽軌（760px 以下成為底部列）、主區。
- * 主題試看期間顯示試看列，提醒資料操作已暫停。
+ * 主題試看期間顯示試看列，提醒資料操作已暫停；新手引導模式在主內容上方顯示提示列。
  */
 const emit = defineEmits<{ search: []; "quick-create": [] }>();
 
@@ -42,6 +43,7 @@ watchEffect(() => {
           <button type="button" class="btn btn--primary btn--sm" @click="prefs.applyTheme(preview.id)">套用這個主題</button>
         </span>
       </div>
+      <GuideBar v-if="store.hasWorkspace" />
       <div class="shell__notices"><slot name="notices" /></div>
       <slot />
     </main>
