@@ -15,8 +15,11 @@ from src.platform.records import MAX_SAFE_INTEGER
 
 BACKUP_FORMAT = "erpcrm-sim-backup"
 BACKUP_FORMAT_VERSION = 1
-# INT 欄位（history.version、template_version）的上限
+# INT 欄位（template_version）的上限
 INT4_MAX = 2**31 - 1
+# history.version 的上限：匯入後 session 版本會追到這個值，之後每個命令再加一，
+# 版本欄位（session、收據、history）都是 INT，必須遠低於 INT4_MAX 留出空間
+HISTORY_VERSION_MAX = 1_000_000_000
 # 以 SMALLINT 編號的巢狀陣列（訂單品項、BOM 材料、流水分錄）；實際筆數規則由 invariants 檢查
 NESTED_MAX = 1000
 
@@ -235,7 +238,7 @@ class History(_Strict):
     action: str
     result: str | None
     created_at: Instant
-    version: Annotated[int, Field(ge=0, le=INT4_MAX)]
+    version: Annotated[int, Field(ge=0, le=HISTORY_VERSION_MAX)]
 
 
 class Collections(_Strict):

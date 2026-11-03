@@ -170,6 +170,30 @@ def test_import_raises_session_version_past_imported_history(api: ApiClient, mak
     assert versions == sorted(versions)
 
 
+def test_import_rejects_history_version_above_limit(api: ApiClient) -> None:
+    """history 版本上限 1,000,000,000：命令管線之後還要加一，版本欄位是 INT，須留足空間。"""
+    _demo_world(api)
+    backup = _export(api)
+    backup["collections"]["history"][-1]["version"] = 1_000_000_001
+    before = api.snapshot()
+    assert _error(_import(api, backup)) == (422, "import_invalid")
+    assert api.snapshot() == before
+
+
+def test_import_accepts_history_version_at_limit(api: ApiClient) -> None:
+    _demo_world(api)
+    backup = _export(api)
+    backup["collections"]["history"][-1]["version"] = 1_000_000_000
+    r = _import(api, backup)
+    assert r.status_code == 200, r.text
+    assert r.json()["version"] == 1_000_000_001
+    buyer = _wallet(api.snapshot(), "buyer")["id"]
+    fund = api.ok("POST", f"/api/v1/wallets/{buyer}/fund", {"amount_minor": 10})
+    assert fund["version"] == 1_000_000_002
+    assert api.snapshot()["history"][-1]["version"] == 1_000_000_002
+    api.ok("POST", "/api/v1/workspace/clear")
+
+
 def test_import_replaces_other_workspace(api: ApiClient) -> None:
     """備份匯入到另一個工作區（不同 session）也整筆取代原本的資料。"""
     _demo_world(api)
