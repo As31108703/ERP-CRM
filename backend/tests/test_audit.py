@@ -80,7 +80,7 @@ def test_diff_masks_personal_fields():
 
 def test_command_writes_audit_with_diff(cloud: TestClient, prod_engine: Engine):
     owner, cid = _owner_with_customer(cloud.app, prod_engine)
-    res = owner.patch(f"{CUSTOMERS}/{cid}", {"name": "新"})
+    res = owner.patch(f"{CUSTOMERS}/{cid}", {"name": "新"}, record_version=1)
     assert res.status_code == 200, res.text
     rows = _rows(prod_engine, "event = 'customer.update'")
     assert len(rows) == 1
@@ -113,7 +113,9 @@ def test_command_writes_audit_with_diff(cloud: TestClient, prod_engine: Engine):
 
 def test_personal_fields_masked(cloud: TestClient, prod_engine: Engine):
     owner, cid = _owner_with_customer(cloud.app, prod_engine)
-    res = owner.patch(f"{CUSTOMERS}/{cid}", {"phone": "0987-654-321", "notes": "備註"})
+    res = owner.patch(
+        f"{CUSTOMERS}/{cid}", {"phone": "0987-654-321", "notes": "備註"}, record_version=1
+    )
     assert res.status_code == 200, res.text
     rows = _rows(prod_engine, "event = 'customer.update'")
     assert len(rows) == 1
@@ -152,7 +154,7 @@ def test_failed_command_not_audited(cloud: TestClient, prod_engine: Engine, outb
     sales = User(cloud.app, prod_engine, "sales@example.com")
     _join(owner, sales, outbox, ["sales"])
     before = len(_rows(prod_engine))
-    res = owner.patch(f"{CUSTOMERS}/{cid}", {"bogus": 1})
+    res = owner.patch(f"{CUSTOMERS}/{cid}", {"bogus": 1}, record_version=1)
     assert res.status_code == 422
     res = owner.post(CUSTOMERS, {"name": 5})
     assert res.status_code == 422
@@ -166,7 +168,9 @@ def test_failed_command_not_audited(cloud: TestClient, prod_engine: Engine, outb
 def test_replayed_command_not_audited_twice(cloud: TestClient, prod_engine: Engine):
     owner, cid = _owner_with_customer(cloud.app, prod_engine)
     for _ in range(2):
-        res = owner.patch(f"{CUSTOMERS}/{cid}", {"name": "新"}, key="same-key-123")
+        res = owner.patch(
+            f"{CUSTOMERS}/{cid}", {"name": "新"}, key="same-key-123", record_version=1
+        )
         assert res.status_code == 200, res.text
     assert len(_rows(prod_engine, "event = 'customer.update'")) == 1
 
@@ -305,7 +309,7 @@ def test_audit_read_permission_and_scope(cloud: TestClient, prod_engine: Engine,
 def test_audit_paging_and_filters(cloud: TestClient, prod_engine: Engine):
     owner, cid = _owner_with_customer(cloud.app, prod_engine)
     for i in range(5):
-        res = owner.patch(f"{CUSTOMERS}/{cid}", {"notes": f"n{i}"})
+        res = owner.patch(f"{CUSTOMERS}/{cid}", {"notes": f"n{i}"}, record_version=i + 1)
         assert res.status_code == 200, res.text
     total = owner.get(AUDIT).json()["items"]
     seen: list[str] = []
@@ -480,7 +484,7 @@ def test_member_actions_at_other_company_invisible(
     company_a = member.company_id
     member.create_company(TAX_IDS[1], name="乙公司")
     customer = member.create_customer("乙的客戶")
-    res = member.patch(f"{CUSTOMERS}/{customer}", {"notes": "備註"})
+    res = member.patch(f"{CUSTOMERS}/{customer}", {"notes": "備註"}, record_version=1)
     assert res.status_code == 200, res.text
     events = _events_of(owner, member.account_id)
     assert "company.accept" in events
@@ -559,7 +563,7 @@ def test_failure_after_audit_rolls_back_audit(
 
     monkeypatch.setattr(audit, "command", spy)
     monkeypatch.setattr(receipts, "record_production", boom)
-    res = owner.patch(f"{CUSTOMERS}/{cid}", {"name": "新"})
+    res = owner.patch(f"{CUSTOMERS}/{cid}", {"name": "新"}, record_version=1)
     assert error(res) == (409, "receipt_boom")
     assert calls == ["customer.update"]
     assert len(_rows(prod_engine)) == before
