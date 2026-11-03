@@ -1,6 +1,9 @@
 -- +goose Up
 -- +goose StatementBegin
--- 正式模式的稽核紀錄（細部設計 §5.8），只能新增：UPDATE 與 DELETE 一律由 trigger 拒絕。
+-- 正式模式的稽核紀錄（細部設計 §5.8），只能新增：UPDATE、DELETE 與 TRUNCATE 一律由 trigger 拒絕。
+-- 這只擋應用程式與一般操作：superuser 或資料表擁有者仍能以 ALTER TABLE … DISABLE TRIGGER、
+-- SET session_replication_role = replica 或 DROP TABLE 繞過；正式環境的應用程式帳號不應該
+-- 擁有這些權限（雜湊鏈等更強的防竄改留待子專案 3 依法規決定）。
 -- 不設外鍵：稽核紀錄要比它提到的帳號、公司與事務所活得久，外鍵的串聯動作（SET NULL、
 -- CASCADE）本身也是 UPDATE 或 DELETE，會被 trigger 擋下。
 -- company_id 可以是 null：驗證事件（登入、登入失敗…）屬於帳號，不屬於任何公司；
@@ -38,10 +41,16 @@ $$;
 CREATE TRIGGER audit_log_immutable
     BEFORE UPDATE OR DELETE ON audit_log
     FOR EACH ROW EXECUTE FUNCTION audit_log_immutable();
+
+-- TRUNCATE 不觸發逐列的 trigger，另外以語句層級的 trigger 拒絕
+CREATE TRIGGER audit_log_no_truncate
+    BEFORE TRUNCATE ON audit_log
+    FOR EACH STATEMENT EXECUTE FUNCTION audit_log_immutable();
 -- +goose StatementEnd
 
 -- +goose Down
 -- +goose StatementBegin
+DROP TRIGGER IF EXISTS audit_log_no_truncate ON audit_log;
 DROP TRIGGER IF EXISTS audit_log_immutable ON audit_log;
 DROP FUNCTION IF EXISTS audit_log_immutable();
 DROP TABLE IF EXISTS audit_log;

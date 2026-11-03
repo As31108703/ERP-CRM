@@ -563,12 +563,21 @@ def _reauth(ctx: AuthContext, body: dict[str, Any], field_name: str = "password"
 
 
 def _fail(
-    ctx: AuthContext, code: str = "login_failed", message: str = LOGIN_FAILED_MESSAGE
+    ctx: AuthContext,
+    code: str = "login_failed",
+    message: str = LOGIN_FAILED_MESSAGE,
+    *,
+    audit_account: AccountRow | None = None,
 ) -> NoReturn:
+    """記一次失敗並 401。`audit_account` 是登入失敗的帳號（存在時才寫稽核紀錄），
+    稽核紀錄排在節流計數之後寫入。"""
     keys, now, db = ctx.throttle_keys, ctx.now, ctx.db
     if keys is None:
         raise RuntimeError("需要先以 lock_login 或 lock_reauth 鎖住節流列")
     ctx.after_failure.append(lambda: throttle.record_failure(db, keys, now))
+    if audit_account is not None:
+        account_id = audit_account.id
+        ctx.after_failure.append(lambda: _audit_login_failed(ctx, account_id))
     raise Problem(401, code, message)
 
 
@@ -593,15 +602,18 @@ def _second_factor(ctx: AuthContext, account: AccountRow, code: object) -> bool:
     return True
 
 
-def _audit_login_failed(ctx: AuthContext, account: AccountRow | None) -> None:
-    """登入失敗的稽核紀錄：在 SAVEPOINT 回滾之後寫入並提交，才不會隨失敗一起消失。
-    只記帳號 id（帳號不存在時為 null），不記輸入的 email、密碼或驗證碼。"""
-    account_id = account.id if account is not None else None
-    ctx.after_failure.append(
-        lambda: audit.record(
-            ctx, "auth.login_failed", None, None, None, account_id=account_id, company_id=None
-        )
-    )
+def _audit_login_failed(ctx: AuthContext, account_id: uuid.UUID) -> None:
+    """登入失敗的稽核紀錄：在 handler 的 SAVEPOINT 回滾之後執行並提交，才不會隨失敗一起消失。
+
+    排在節流的失敗計數之後，並包在自己的 SAVEPOINT 裡：寫入出錯時只記一筆不含任何資料的
+    警告，節流計數照常提交。只記帳號 id，不記輸入的 email、密碼或驗證碼。"""
+    try:
+        with ctx.db.begin_nested():
+            audit.record(
+                ctx, "auth.login_failed", None, None, None, account_id=account_id, company_id=None
+            )
+    except Exception as exc:
+        logger.warning("登入失敗的稽核紀錄寫入失敗（{}）", type(exc).__name__)
 
 
 def login(ctx: AuthContext, body: dict[str, Any]) -> dict[str, Any]:
@@ -610,8 +622,8 @@ def login(ctx: AuthContext, body: dict[str, Any]) -> dict[str, Any]:
     account = account_by_key(ctx.db, key, lock=True)
     ok = passwords.verify(account.password_hash if account is not None else None, password)
     if not ok or account is None or account.disabled_at is not None:
-        _audit_login_failed(ctx, account)
-        _fail(ctx)
+        # 帳號不存在時不記稽核紀錄：沒有任何公司讀得到，只會讓人灌爆只能新增的資料表
+        _fail(ctx, audit_account=account)
     if account.email_verified_at is None:
         raise Problem(403, "email_unverified", "請先完成 email 驗證")
     if account.totp_enabled:
@@ -619,8 +631,7 @@ def login(ctx: AuthContext, body: dict[str, Any]) -> dict[str, Any]:
         if code is None or code == "":
             raise Problem(401, "totp_required", "請輸入兩步驟驗證碼")
         if not _second_factor(ctx, account, code):
-            _audit_login_failed(ctx, account)
-            _fail(ctx, "totp_invalid", "驗證碼不正確")
+            _fail(ctx, "totp_invalid", "驗證碼不正確", audit_account=account)
     if passwords.needs_rehash(account.password_hash):
         account.password_hash = passwords.hash_password(password)  # type: ignore[arg-type]
     ctx.db.add(account)

@@ -4,7 +4,8 @@
 - 命令：命令管線在正式模式每個成功的命令後（第 14 步，與命令的效果同一個交易）呼叫
   `command(ctx, action, result)`，命令失敗或回滾時稽核紀錄一併消失；回放收據不再寫入。
 - 驗證事件（`AUTH_EVENTS`）由 auth 模組以 `record(...)` 寫入；登入失敗在 handler 的
-  SAVEPOINT 回滾之後另外寫入並提交（`AuthContext.after_failure`）。
+  SAVEPOINT 回滾之後另外寫入並提交（`AuthContext.after_failure`，排在節流計數之後）；
+  帳號不存在的登入失敗不寫入（沒有任何公司讀得到，只會被拿來灌爆資料表）。
 - 不經過命令管線的帳號層級操作（建立公司、接受邀請、以邀請建立帳號、切換公司）由公司模組
   自己呼叫 `record(...)`。
 
@@ -54,7 +55,7 @@ _UNSET: Any = object()
 
 
 class AuditLogRow(SQLModel, table=True):
-    """稽核紀錄（只能新增；資料庫 trigger 拒絕 UPDATE 與 DELETE）。"""
+    """稽核紀錄（只能新增；資料庫 trigger 拒絕 UPDATE、DELETE 與 TRUNCATE）。"""
 
     __tablename__ = "audit_log"
 

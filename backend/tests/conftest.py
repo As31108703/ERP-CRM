@@ -103,6 +103,9 @@ def _truncate_all(engine: Engine) -> None:
         ).scalars()
         names = ", ".join(f'"public"."{t}"' for t in tables)
         if names:
+            # 稽核紀錄以 trigger 拒絕 TRUNCATE；測試清空資料時在這個交易內略過 trigger
+            # （只影響這個交易，需要 superuser，測試資料庫的帳號就是）
+            conn.execute(text("SET LOCAL session_replication_role = replica"))
             conn.execute(text(f"TRUNCATE {names} CASCADE"))
 
 

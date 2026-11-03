@@ -140,6 +140,7 @@ def test_audit_append_only(cloud: TestClient, prod_engine: Engine):
         "UPDATE audit_log SET event = 'x'",
         "UPDATE audit_log SET changes = NULL WHERE id = (SELECT min(id) FROM audit_log)",
         "DELETE FROM audit_log",
+        "TRUNCATE audit_log",
     ):
         with prod_engine.begin() as conn, pytest.raises(DBAPIError, match="只能新增"):
             conn.execute(text(stmt))
@@ -185,7 +186,7 @@ def test_auth_events_audited(cloud: TestClient, prod_engine: Engine):
     owner, _ = _owner_with_customer(cloud.app, prod_engine)
     wrong = "this is the wrong password"
     assert error(_login(owner.client, owner.email, wrong)) == (401, "login_failed")
-    # 不存在的帳號也記一筆，但沒有帳號 id，也不記輸入的 email
+    # 不存在的帳號不記錄：沒有任何公司讀得到，記下來只會讓人灌爆只能新增的資料表
     assert error(_login(owner.client, "nobody@example.com", wrong)) == (401, "login_failed")
     res = _login(owner.client, owner.email, PASSWORD)
     assert res.status_code == 200, res.text
@@ -199,9 +200,9 @@ def test_auth_events_audited(cloud: TestClient, prod_engine: Engine):
     assert res.status_code == 200, res.text
 
     failed = _rows(prod_engine, "event = 'auth.login_failed'")
-    assert len(failed) == 2
+    assert len(failed) == 1
     assert str(failed[0]["account_id"]) == str(owner.account_id)
-    assert failed[1]["account_id"] is None
+    assert not _rows(prod_engine, "account_id IS NULL")
     assert all(r["company_id"] is None for r in failed)
     assert failed[0]["user_agent"] == UA and failed[0]["ip"] == "testclient"
     # User() 建立時登入一次，這裡再登入一次
@@ -217,7 +218,6 @@ def test_auth_events_audited(cloud: TestClient, prod_engine: Engine):
     assert ("auth.login_failed", "auth", "登入失敗") in kinds
     assert ("auth.login", "auth", "登入") in kinds
     assert ("auth.password_changed", "auth", "修改密碼") in kinds
-    # 不存在帳號的登入失敗不屬於任何公司
     assert sum(i["event"] == "auth.login_failed" for i in items) == 1
 
 
@@ -416,3 +416,178 @@ def test_retention_keeps_audit_log(cloud: TestClient, prod_engine: Engine):
         auth_service.purge(db, later)
         db.commit()
     assert len(_rows(prod_engine)) == count
+
+
+# --- 修正回合 1 ------------------------------------------------------------------------
+
+
+def test_simulation_only_crm_collections_not_audited(cloud: TestClient, prod_engine: Engine):
+    """正式模式的 crm 只開放客戶與聯絡人；報價、追蹤在任何檢查之前就回 404，不會寫入稽核紀錄。"""
+    owner, _ = _owner_with_customer(cloud.app, prod_engine)
+    before = len(_rows(prod_engine))
+    res = owner.post(
+        "/api/v1/crm/quotes",
+        {"case_id": owner.company_id, "amount_minor": 100, "expires_at": "2999-01-01"},
+    )
+    assert error(res) == (404, "not_available_in_production")
+    assert len(_rows(prod_engine)) == before
+    assert not _rows(prod_engine, "event LIKE 'quote.%'")
+
+
+def _relogin(user: User) -> None:
+    res = user.login()
+    assert res.status_code == 200, res.text
+
+
+def _events_of(viewer: User, account_id) -> list[str]:
+    items = viewer.get(f"{AUDIT}?account={account_id}&limit=200").json()["items"]
+    return [i["event"] for i in items]
+
+
+def test_member_auth_events_only_during_membership(
+    cloud: TestClient, prod_engine: Engine, outbox: list
+):
+    """公司頁只看得到成員「在成員期間」的驗證事件。"""
+    owner = User(cloud.app, prod_engine, "owner@example.com")
+    owner.create_company(TAX_IDS[0], name="甲公司")
+    # 加入之前的登入（User 建立時登入一次）看不到
+    member = User(cloud.app, prod_engine, "member@example.com")
+    _join(owner, member, outbox, ["sales"])
+    assert "auth.login" not in _events_of(owner, member.account_id)
+    # 成員期間的登入看得到
+    _relogin(member)
+    assert _events_of(owner, member.account_id).count("auth.login") == 1
+    # 移除之後的登入看不到
+    res = owner.send("DELETE", f"{COMPANY}/members/{member.account_id}")
+    assert res.status_code == 200, res.text
+    _relogin(member)
+    _relogin(member)
+    assert _events_of(owner, member.account_id).count("auth.login") == 1
+    assert (
+        len(_rows(prod_engine, "event = 'auth.login' AND account_id = :a", a=member.account_id))
+        == 4
+    )
+
+
+def test_member_actions_at_other_company_invisible(
+    cloud: TestClient, prod_engine: Engine, outbox: list
+):
+    """成員在 B 公司的操作（建立公司、客戶）不會出現在 A 公司的稽核頁。"""
+    owner = User(cloud.app, prod_engine, "owner@example.com")
+    owner.create_company(TAX_IDS[0], name="甲公司")
+    member = User(cloud.app, prod_engine, "member@example.com")
+    _join(owner, member, outbox, ["sales"])
+    company_a = member.company_id
+    member.create_company(TAX_IDS[1], name="乙公司")
+    customer = member.create_customer("乙的客戶")
+    res = member.patch(f"{CUSTOMERS}/{customer}", {"notes": "備註"})
+    assert res.status_code == 200, res.text
+    events = _events_of(owner, member.account_id)
+    assert "company.accept" in events
+    assert not any(e in events for e in ("company.create", "customer.create", "customer.update"))
+    assert "乙" not in owner.get(AUDIT).text
+    # B 公司自己看得到（member.company_id 已切換到 B）
+    b_events = [i["event"] for i in member.get(AUDIT).json()["items"]]
+    assert {"company.create", "customer.create", "customer.update"} <= set(b_events)
+    assert company_a != member.company_id
+
+
+def _totp_code(secret: str) -> str:
+    import pyotp
+
+    from src.core import clock
+
+    return pyotp.TOTP(secret).at(clock.utcnow())
+
+
+def test_totp_events_audited(cloud: TestClient, prod_engine: Engine):
+    """啟用、關閉兩步驟驗證各一筆；驗證碼錯誤的登入記為登入失敗。紀錄不含金鑰或備用碼。"""
+    import pyotp
+
+    owner = User(cloud.app, prod_engine, "owner@example.com")
+
+    def post(path: str, body: dict):
+        return owner.client.post(
+            f"/api/v1/auth/{path}",
+            json=body,
+            headers={"Origin": ORIGIN, "x-csrf-token": owner.csrf},
+        )
+
+    res = post("totp/setup", {"password": PASSWORD})
+    assert res.status_code == 200, res.text
+    secret = pyotp.parse_uri(res.json()["secret_uri"]).secret
+    res = post("totp/enable", {"password": PASSWORD, "code": _totp_code(secret)})
+    assert res.status_code == 200, res.text
+    backup_codes = res.json()["backup_codes"]
+    assert len(_rows(prod_engine, "event = 'auth.totp_enabled'")) == 1
+
+    res = owner.client.post(
+        "/api/v1/auth/login",
+        json={"email": owner.email, "password": PASSWORD, "totp": "000000"},
+        headers={"Origin": ORIGIN},
+    )
+    assert error(res) == (401, "totp_invalid")
+    failed = _rows(prod_engine, "event = 'auth.login_failed'")
+    assert len(failed) == 1 and str(failed[0]["account_id"]) == str(owner.account_id)
+
+    res = post("totp/disable", {"password": PASSWORD})
+    assert res.status_code == 200, res.text
+    assert len(_rows(prod_engine, "event = 'auth.totp_disabled'")) == 1
+    dump = json.dumps([{k: str(v) for k, v in r.items()} for r in _rows(prod_engine)])
+    for value in (secret, *backup_codes, owner.csrf, PASSWORD):
+        assert value not in dump
+
+
+def test_failure_after_audit_rolls_back_audit(
+    cloud: TestClient, prod_engine: Engine, monkeypatch: pytest.MonkeyPatch
+):
+    """稽核紀錄已經寫入、之後的收據步驟失敗：整筆回滾，不留稽核紀錄。"""
+    from src.core.problem import Problem
+    from src.platform import receipts
+
+    owner, cid = _owner_with_customer(cloud.app, prod_engine)
+    before = len(_rows(prod_engine))
+    calls: list[str] = []
+    real_command = audit.command
+
+    def spy(ctx, action, result):
+        real_command(ctx, action, result)
+        calls.append(action)
+
+    def boom(*_args, **_kwargs):
+        raise Problem(409, "receipt_boom", "測試用的收據失敗")
+
+    monkeypatch.setattr(audit, "command", spy)
+    monkeypatch.setattr(receipts, "record_production", boom)
+    res = owner.patch(f"{CUSTOMERS}/{cid}", {"name": "新"})
+    assert error(res) == (409, "receipt_boom")
+    assert calls == ["customer.update"]
+    assert len(_rows(prod_engine)) == before
+    with prod_engine.connect() as conn:
+        name = conn.execute(text("SELECT name FROM crm_record WHERE id = :id"), {"id": cid})
+        assert name.scalar_one() == "舊"
+
+
+def test_login_failed_audit_error_keeps_throttle_count(
+    cloud: TestClient, prod_engine: Engine, monkeypatch: pytest.MonkeyPatch
+):
+    """寫入登入失敗的稽核紀錄出錯時，節流的失敗計數仍然保留，回應仍是 401。"""
+    owner = User(cloud.app, prod_engine, "owner@example.com")
+    real_record = audit.record
+
+    def broken(ctx, event, *args, **kwargs):
+        if event == "auth.login_failed":
+            ctx.db.execute(text("SELECT 1/0"))
+        return real_record(ctx, event, *args, **kwargs)
+
+    monkeypatch.setattr(audit, "record", broken)
+    assert error(_login(owner.client, owner.email, "this is the wrong password")) == (
+        401,
+        "login_failed",
+    )
+    with prod_engine.connect() as conn:
+        after = conn.execute(
+            text("SELECT count(*) FROM login_attempt WHERE failures > 0")
+        ).scalar_one()
+    assert after >= 1
+    assert not _rows(prod_engine, "event = 'auth.login_failed'")
