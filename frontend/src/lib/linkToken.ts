@@ -1,5 +1,5 @@
 /**
- * 信件中的一次性連結（驗證信箱、重設密碼、接受邀請）格式為 `<網址>/verify#token=…`：
+ * 信件中的一次性連結（驗證信箱、重設密碼、接受公司或事務所的邀請）格式為 `<網址>/verify#token=…`：
  * 權杖放在網址片段，瀏覽器不會把它送到伺服器或寫進 Referer。
  *
  * 前端用 hash 路由，所以在建立路由之前（main.ts）先把權杖取出、只存在記憶體，
@@ -7,7 +7,7 @@
  */
 
 /** 信件連結的路徑 → 前端路由名稱（同名）。 */
-export const LINK_ROUTES = ["verify", "reset-password", "accept-invite"] as const;
+export const LINK_ROUTES = ["verify", "reset-password", "accept-invite", "accept-firm-invite"] as const;
 export type LinkRoute = (typeof LINK_ROUTES)[number];
 
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,256}$/;

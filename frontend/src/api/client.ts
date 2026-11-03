@@ -13,13 +13,22 @@ export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
   readonly retryAfterMs: number | null;
+  /** 後端錯誤的結構化資訊（例如 record_stale 的 `current_version`）；沒有時為 null。 */
+  readonly detail: Record<string, unknown> | null;
 
-  constructor(status: number, code: string, message: string, retryAfterMs: number | null = null) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    retryAfterMs: number | null = null,
+    detail: Record<string, unknown> | null = null,
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.retryAfterMs = retryAfterMs;
+    this.detail = detail;
   }
 }
 
@@ -136,12 +145,15 @@ function errorFrom(status: number, text: string, retryAfter: string | null): Api
   let code = `http_${status}`;
   let message = `請求失敗（HTTP ${status}）`;
   let retryAfterMs: number | null = null;
+  let detail: Record<string, unknown> | null = null;
   try {
     const data = JSON.parse(text) as Partial<ErrorBody> & { message?: string; code?: string };
     if (data?.error) {
       code = data.error.code || code;
       message = data.error.message || message;
       if (typeof data.error.retry_after_ms === "number") retryAfterMs = data.error.retry_after_ms;
+      const d = data.error.detail;
+      if (d && typeof d === "object" && !Array.isArray(d)) detail = d as Record<string, unknown>;
     } else {
       code = data?.code || code;
       message = data?.message || message;
@@ -153,7 +165,7 @@ function errorFrom(status: number, text: string, retryAfter: string | null): Api
     const seconds = retryAfter === null ? NaN : Number(retryAfter);
     if (Number.isFinite(seconds) && seconds >= 0) retryAfterMs = seconds * 1000;
   }
-  return new ApiError(status, code, message, retryAfterMs);
+  return new ApiError(status, code, message, retryAfterMs, detail);
 }
 
 /** 把非 2xx 的 fetch 回應解成 ApiError（下載等非 JSON 請求也共用）。 */
@@ -278,9 +290,14 @@ export function preference<T>(method: MutateMethod, path: string, body: unknown)
  * （沒有工作階段的路由後端不檢查），不帶冪等鍵、版本號與公司，也不存 pending。
  */
 export function accountPost<T>(path: string, body: unknown = {}): Promise<T> {
+  return accountWrite<T>("POST", path, body);
+}
+
+/** 帳號層級的寫入（例如事務所端移除同仁的 DELETE）：與 `accountPost` 相同，只帶 csrf。 */
+export function accountWrite<T>(method: "POST" | "DELETE", path: string, body: unknown = {}): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json", "Content-Type": "application/json" };
   if (session.csrf) headers["x-csrf-token"] = session.csrf;
-  return request<T>(path, { method: "POST", headers, body: JSON.stringify(body ?? {}) });
+  return request<T>(path, { method, headers, body: JSON.stringify(body ?? {}) });
 }
 
 export interface UploadHandlers {

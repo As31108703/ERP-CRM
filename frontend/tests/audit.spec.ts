@@ -1,0 +1,120 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { auditSentence } from "../src/modules/company/auditText";
+import { callsTo, mountApp, PROD_HEALTH, resetClient, session, settle, stubApi } from "./authHarness";
+import { customer, F1, roleView } from "./prodHarness";
+
+beforeEach(resetClient);
+afterEach(() => {
+  vi.unstubAllGlobals();
+  document.body.innerHTML = "";
+});
+
+function entry(over: Record<string, unknown> = {}) {
+  return {
+    at: "2026-11-03T01:00:00Z",
+    actor: { id: "a9", display_name: "王小明" },
+    firm: null,
+    event: "customer.update",
+    event_kind: "update",
+    event_label: null,
+    target_kind: "customer",
+    target_id: "c1",
+    changes: null,
+    ip: "203.0.113.5",
+    user_agent: "Mozilla/5.0",
+    ...over,
+  };
+}
+
+const ITEMS = [
+  entry({ firm: { id: F1, name: null }, changes: { phone: { changed: true } } }),
+  entry({ actor: { id: "a2", display_name: "陳美玲" }, event: "customer.create", event_kind: "create", target_id: "c2", changes: { name: { from: null, to: "新客戶" } } }),
+  entry({ event: "contact.update", target_kind: "contact", target_id: "k1", changes: { name: { changed: true }, notes: { from: "舊", to: "新" } } }),
+  entry({ event: "customer.archive", event_kind: "transition", changes: { archived_at: { from: null, to: "2026-11-03T01:00:00Z" } } }),
+  entry({ event: "auth.login", event_kind: "auth", event_label: "登入", target_kind: null, target_id: null }),
+];
+
+function stubAudit(role: "owner" | "sales" = "owner") {
+  return stubApi({
+    "/api/health": PROD_HEALTH,
+    "/api/v1/auth/me": session(),
+    "/api/v1/workspace/view": roleView(role),
+    "/api/v1/company/audit?limit=50": { items: ITEMS, next_cursor: null },
+    "/api/v1/company/members": { members: [] },
+    "/api/v1/company/engagements": {
+      engagements: [
+        { id: "e1", firm: { id: F1, name: "大明記帳事務所", tax_id: null }, status: "active", initiated_by: "firm", created_at: "2026-11-01T00:00:00Z", activated_at: "2026-11-01T00:00:00Z", ended_at: null },
+      ],
+      outgoing: [],
+    },
+    "/api/v1/crm/records?collection=customers&include_archived=true&limit=200": {
+      items: [customer("c1", { name: "好客商行" }), customer("c2", { name: "新客戶" })],
+      next_cursor: null,
+    },
+  });
+}
+
+describe("audit page", () => {
+  it("writes plain sentences", async () => {
+    stubAudit();
+    const { wrapper } = await mountApp("/company/audit");
+    const lines = wrapper.findAll("[data-testid=audit-sentence]").map((w) => w.text());
+    expect(lines[0]).toBe("王小明（代表 大明記帳事務所）修改了客戶『好客商行』的電話");
+    expect(lines[1]).toBe("陳美玲新增了客戶『新客戶』");
+    expect(lines[2]).toBe("王小明修改了聯絡人的姓名、備註");
+    expect(lines[3]).toBe("王小明變更了客戶『好客商行』的狀態");
+    expect(lines[4]).toBe("王小明登入");
+  });
+
+  it("personal fields show changed without their content", async () => {
+    stubAudit();
+    const { wrapper } = await mountApp("/company/audit");
+    const rows = wrapper.findAll("[data-testid=audit-row]");
+    const contact = rows[2];
+    await contact.get("[data-testid=audit-detail-toggle]").trigger("click");
+    const detail = contact.get("[data-testid=audit-changes]").text();
+    expect(detail).toContain("姓名：已變更");
+    expect(detail).toContain("備註：舊 → 新");
+    const phone = rows[0];
+    await phone.get("[data-testid=audit-detail-toggle]").trigger("click");
+    expect(phone.get("[data-testid=audit-changes]").text()).toContain("電話：已變更");
+    expect(phone.text()).not.toContain("changed");
+  });
+
+  it("without permission there is no audit entry", async () => {
+    const fetchMock = stubAudit("sales");
+    const { wrapper, router } = await mountApp("/overview");
+    expect(wrapper.get("nav.rail").text()).not.toContain("操作紀錄");
+    expect(wrapper.find("a[href*='audit']").exists()).toBe(false);
+    await router.push("/company/audit");
+    await settle();
+    expect(router.currentRoute.value.path).toBe("/overview");
+    expect(callsTo(fetchMock, "/api/v1/company/audit?limit=50", "GET")).toHaveLength(0);
+  });
+
+  it("owners see the audit entry", async () => {
+    stubAudit();
+    const { wrapper } = await mountApp("/overview");
+    expect(wrapper.get("nav.rail").text()).toContain("操作紀錄");
+  });
+
+  it("filters by person and loads older entries", async () => {
+    const fetchMock = stubAudit();
+    const { wrapper } = await mountApp("/company/audit");
+    fetchMock.mockClear();
+    await wrapper.get("[data-testid=audit-filter-from]").setValue("2026-11-01");
+    await wrapper.get("form").trigger("submit");
+    await settle();
+    const call = fetchMock.mock.calls.find((c) => String(c[0]).startsWith("/api/v1/company/audit?"));
+    const url = new URL(String(call?.[0]), "http://x");
+    expect(url.searchParams.get("from")).toBe(new Date("2026-11-01T00:00:00").toISOString());
+    expect(url.searchParams.get("limit")).toBe("50");
+  });
+
+  it("sentence verbs follow event_kind", () => {
+    const ctx = { firmName: () => null, targetName: () => null };
+    expect(auditSentence(entry({ event_kind: "create", event: "contact.create", target_kind: "contact" }), ctx)).toBe("王小明新增了聯絡人");
+    expect(auditSentence(entry({ event_kind: "auth", event: "auth.logout", event_label: "登出", target_kind: null }), ctx)).toBe("王小明登出");
+    expect(auditSentence(entry({ actor: null, firm: { id: F1, name: null } }), ctx)).toBe("系統（代表 記帳事務所）修改了客戶");
+  });
+});

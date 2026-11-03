@@ -20,6 +20,12 @@ export const ICONS: Record<string, string> = {
   plus: "M12 5v14M5 12h14",
   check: "M5 12.5 10 17.5 19 7",
   chevron: "M6 9l6 6 6-6",
+  company: "M3 21h18M5 21V5l7-2v18m0-12h7v12M8 8h1m-1 4h1m-1 4h1m6-4h1m-1 4h1",
+  members: "M8 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Zm-6 9c0-3.3 2.7-6 6-6s6 2.7 6 6m3-12v6m3-3h-6",
+  engagements: "M3 11l4-4 4 3 3-3 4 1 3 3-6 6-4-3-3 3-5-6Zm8-1 4 4",
+  audit: "M9 4h6v3H9zM7 5H5v16h14V5h-2M8 11h8m-8 4h8m-8 4h5",
+  firm: "M4 8h16v12H4zM9 8V5h6v3M4 13h16",
+  clients: "M4 5h16M4 12h16M4 19h10",
   appearance: "M12 3v2m0 14v2M5.6 5.6l1.4 1.4m10 10 1.4 1.4M3 12h2m14 0h2M5.6 18.4 7 17M17 7l1.4-1.4M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z",
 };
 

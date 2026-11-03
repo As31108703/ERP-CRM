@@ -49,6 +49,50 @@ export function authErrorMessage(err: unknown, context: "login" | "reauth" | "ge
       return "這份邀請是寄給另一個 email 的。請登出後，改用收到邀請的 email 登入。";
     case "account_exists":
       return "這個 email 已經有帳號了，請先登入，登入後就能接受邀請。";
+    // ── 公司與成員 ──
+    case "tax_id_invalid":
+      return "統一編號不正確：請輸入公司登記的 8 位數字統一編號，再確認一次有沒有打錯。";
+    case "tax_id_taken":
+      return "這個統一編號已經有人建立過公司了。如果是你的公司，請公司負責人寄邀請給你。";
+    case "single_company":
+      return "這套系統只能建立一家公司，已經有公司了。請向公司負責人索取邀請。";
+    case "name_invalid":
+      return "名稱請填 1 到 100 個字。";
+    case "industry_invalid":
+      return "請選擇一個產業。";
+    case "roles_invalid":
+      return "請至少選一個角色。";
+    case "last_owner":
+      return "公司至少要留一位老闆。請先把另一位成員設為老闆，再調整這個人。";
+    case "member_exists":
+      return "這個 email 已經是成員了，直接調整他的角色就可以。";
+    case "member_missing":
+      return "找不到這位成員，可能已經被移除了。請重新整理。";
+    case "invitation_missing":
+    case "invite_missing":
+      return "找不到這份邀請，可能已經撤回或被接受了。請重新整理。";
+    case "permission_denied":
+      return "你的角色沒有這項操作的權限，需要的話請找公司老闆幫忙。";
+    // ── 記帳事務所與委任 ──
+    case "engagement_state":
+      return "這筆委任的狀態已經改變了，請重新整理後再操作。";
+    case "engagement_missing":
+      return "找不到這筆委任，請重新整理。";
+    case "assignees_invalid":
+      return "只能指派這家事務所的同仁。";
+    case "firm_missing":
+      return "找不到這家事務所，或你已經不是事務所的成員。";
+    case "not_available_in_production":
+      return "這個版本沒有提供這項功能。";
+    // ── 客戶管理 ──
+    case "record_archived":
+      return "這筆資料已經封存了，要先還原才能修改。";
+    case "record_not_archived":
+      return "這筆資料沒有封存，不需要還原。";
+    case "record_version_required":
+      return "請重新整理後再修改這筆資料。";
+    case "record_missing":
+      return "找不到這筆資料，可能已經被刪除，請重新整理。";
     default:
       return err.message;
   }

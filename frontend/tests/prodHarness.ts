@@ -1,0 +1,69 @@
+import { C1, C2 } from "./authHarness";
+// 先載入正式模式的延遲載入頁，路由切換時不必等模組轉譯
+import "../src/modules/company/CreateCompanyPage.vue";
+import "../src/modules/company/MembersPage.vue";
+import "../src/modules/company/CompanyProfilePage.vue";
+import "../src/modules/company/EngagementsPage.vue";
+import "../src/modules/company/AuditPage.vue";
+import "../src/modules/company/ProductionHomePage.vue";
+import "../src/modules/firm/CreateFirmPage.vue";
+import "../src/modules/firm/FirmMembersPage.vue";
+import "../src/modules/firm/ClientsHomePage.vue";
+import "../src/modules/firm/FirmEngagementsPage.vue";
+import "../src/modules/firm/AcceptFirmInvitePage.vue";
+import "../src/modules/crm/CrmProductionPage.vue";
+
+export { C1, C2 };
+export const F1 = "33333333-3333-4333-8333-333333333333";
+export const ME = "a1";
+
+/** 各角色的權限（與後端 §5.5 的表相同，只供測試組出 view）。 */
+const PERMS: Record<string, string[]> = {
+  owner: ["audit:read", "company:manage", "company:manage_engagements", "company:manage_members", "company:read", "crm:read", "crm:write", "guide:write"],
+  accountant: ["audit:read", "company:manage_engagements", "company:read", "crm:read", "crm:write", "guide:write"],
+  sales: ["company:read", "crm:read", "crm:write", "guide:write"],
+  bookkeeper: ["audit:read", "company:read", "crm:read"],
+};
+
+export function roleView(role: keyof typeof PERMS, companyId = C1, csrf = "csrf-view") {
+  return {
+    mode: "production",
+    company: { id: companyId, name: companyId === C1 ? "好客商行" : companyId === C2 ? "第二間公司" : "客戶公司", tax_id: "04595257", industry: "retail" },
+    roles: [role],
+    permissions: PERMS[role],
+    modules: ["crm"],
+    guide: null,
+    csrf,
+  };
+}
+
+export function customer(id: string, over: Record<string, unknown> = {}) {
+  return {
+    id,
+    name: `客戶${id}`,
+    title: null,
+    customer_id: null,
+    case_id: null,
+    status: null,
+    notes: null,
+    lost_reason: null,
+    due_at: null,
+    email: null,
+    phone: null,
+    amount_minor: null,
+    created_at: "2026-11-01T00:00:00Z",
+    updated_at: "2026-11-01T00:00:00Z",
+    collection: "customers",
+    row_version: 1,
+    archived_at: null,
+    ...over,
+  };
+}
+
+export const TEMPLATES = {
+  items: [
+    { id: "retail", name: "零售", purpose: "門市與網路商店", modules: ["crm"], version: 1 },
+    { id: "services", name: "服務業", purpose: "接案與維修", modules: ["crm"], version: 1 },
+  ],
+  defaults: { industry: "retail", company_name: "", public_demo: false, retention_hours: null },
+};
