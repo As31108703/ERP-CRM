@@ -147,7 +147,19 @@ def test_company_invites_firm_and_assign(cloud: TestClient, prod_engine: Engine,
             db, owner.account_id, uuid.UUID(owner.company_id)
         )
     assert own_firm is None
-    pytest.skip("等 Task 6 合併後接上稽核")
+    # 事務所層級的操作寫入稽核紀錄：帶事務所 id 與客戶公司 id，公司的稽核頁看得到
+    with Session(prod_engine) as db:
+        row = db.execute(
+            text(
+                "SELECT firm_id, company_id, account_id FROM audit_log"
+                " WHERE event = 'firm.engagement_assign'"
+            )
+        ).one()
+    assert row.firm_id == uuid.UUID(firm_id)
+    assert row.company_id == uuid.UUID(owner.company_id)
+    assert row.account_id == boss.account_id
+    events = [i["event"] for i in owner.get("/api/v1/company/audit").json()["items"]]
+    assert "firm.engagement_assign" in events
 
 
 def test_firm_invites_company(cloud: TestClient, prod_engine: Engine, outbox: list):

@@ -23,6 +23,7 @@
 import re
 import uuid
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 from sqlalchemy import delete, text, update
@@ -56,6 +57,7 @@ from src.modules.firm.entity import (
     FirmMemberRow,
     FirmRow,
 )
+from src.platform import audit
 from src.platform.context import CommandContext, WorkspaceRow
 
 NAME_MAX = 100
@@ -69,7 +71,7 @@ SENT: dict[str, str] = {"status": "sent"}
 
 
 def _audit_firm_event(
-    db: Session,
+    ctx: auth_service.AuthContext,
     *,
     action: str,
     firm_id: uuid.UUID,
@@ -77,13 +79,25 @@ def _audit_firm_event(
     actor_account_id: uuid.UUID,
     target: str | None = None,
 ) -> None:
-    """事務所層級（不經過公司命令管線）操作的稽核紀錄。
+    """事務所層級（不經過公司命令管線）操作的稽核紀錄，與操作本身在同一個交易寫入。
 
-    TODO(T6 merge): 接上 `audit.record`（firm_id 一律寫入；涉及客戶公司時帶 company_id）。"""
-    del db, action, firm_id, company_id, actor_account_id, target
-
-
-# --- 共用 ----------------------------------------------------------------------------
+    一律帶事務所 id；涉及客戶公司（委任）時帶公司 id，公司的稽核頁就看得到。"""
+    if "engagement" in action:
+        kind = "engagement"
+    elif "member" in action:
+        kind = "firm_member"
+    else:
+        kind = "firm"
+    acting = SimpleNamespace(db=ctx.db, now=ctx.now, request=ctx.request, firm_id=firm_id)
+    audit.record(
+        acting,
+        action,
+        kind,
+        target or str(firm_id),
+        None,
+        company_id=company_id,
+        account_id=actor_account_id,
+    )
 
 
 def _firm_missing() -> Problem:
@@ -362,7 +376,7 @@ def create(ctx: auth_service.AuthContext, body: dict[str, Any]) -> dict[str, Any
         )
     )
     ctx.db.flush()
-    _audit_firm_event(ctx.db, action="firm.create", firm_id=firm.id, actor_account_id=account.id)
+    _audit_firm_event(ctx, action="firm.create", firm_id=firm.id, actor_account_id=account.id)
     return {"firm": firm_out(firm), "role": FIRM_OWNER}
 
 
@@ -537,7 +551,7 @@ def invite_member(
     ctx.db.flush()
     _queue(ctx.mails, ctx.db, email, key, ctx.now, _member_invite_mail(ctx.settings, firm, token))
     _audit_firm_event(
-        ctx.db,
+        ctx,
         action="firm.member_invite",
         firm_id=firm_id,
         actor_account_id=account.id,
@@ -607,7 +621,7 @@ def accept_invitation(ctx: auth_service.AuthContext, body: dict[str, Any]) -> di
         ctx.db.add(account)
     ctx.db.flush()
     _audit_firm_event(
-        ctx.db,
+        ctx,
         action="firm.accept",
         firm_id=firm.id,
         actor_account_id=account.id,
@@ -658,7 +672,7 @@ def remove_member(
     )
     ctx.db.flush()
     _audit_firm_event(
-        ctx.db,
+        ctx,
         action="firm.member_remove",
         firm_id=firm_id,
         actor_account_id=account.id,
@@ -755,7 +769,7 @@ def invite_company(
         if eid is not None:
             created.append(company.company_name)
             _audit_firm_event(
-                ctx.db,
+                ctx,
                 action="firm.engagement_invite",
                 firm_id=firm_id,
                 company_id=company.id,
@@ -914,7 +928,7 @@ def firm_revoke_invite(
     ctx.db.flush()
     for company_id in _end_pending_of_invite(ctx.db, row.id, ctx.now):
         _audit_firm_event(
-            ctx.db,
+            ctx,
             action="firm.engagement_invite_revoke",
             firm_id=firm_id,
             company_id=company_id,
@@ -1053,7 +1067,7 @@ def firm_transition(
     ctx.db.add(row)
     ctx.db.flush()
     _audit_firm_event(
-        ctx.db,
+        ctx,
         action=f"firm.engagement_{op}",
         firm_id=firm_id,
         company_id=row.company_id,
@@ -1105,7 +1119,7 @@ def assign(
         )
     ctx.db.flush()
     _audit_firm_event(
-        ctx.db,
+        ctx,
         action="firm.engagement_assign",
         firm_id=firm_id,
         company_id=row.company_id,
