@@ -40,7 +40,10 @@ CREATE TABLE auth_session (
     last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     expires_at TIMESTAMPTZ NOT NULL,
     ip TEXT,
-    user_agent VARCHAR(300)
+    user_agent VARCHAR(300),
+    -- 這個工作階段累計的再次驗證（改密碼、兩步驟驗證）失敗次數，不分 IP；
+    -- 達到上限即刪除工作階段，偷到 cookie 的人無法換 IP 慢慢猜密碼
+    reauth_failures INT NOT NULL DEFAULT 0
 );
 
 CREATE INDEX auth_session_account_idx ON auth_session (account_id);

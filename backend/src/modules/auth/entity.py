@@ -52,6 +52,7 @@ class AuthSessionRow(SQLModel, table=True):
     expires_at: datetime = Field(sa_column=_tz())
     ip: str | None = None
     user_agent: str | None = None
+    reauth_failures: int = 0
 
 
 class AuthTokenRow(SQLModel, table=True):

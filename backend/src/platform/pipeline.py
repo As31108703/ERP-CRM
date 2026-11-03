@@ -16,6 +16,7 @@ from typing import Any, NoReturn, TypedDict, TypeVar
 
 import psycopg
 from fastapi import BackgroundTasks, Request, Response
+from loguru import logger
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError
 from sqlmodel import Session, select
@@ -228,6 +229,8 @@ def retry_on_lock_conflict() -> Iterator[None]:
         yield
     except DBAPIError as exc:
         if isinstance(exc.orig, _RETRYABLE):
+            # 只記錯誤類型，不記 SQL、參數或任何請求資料
+            logger.warning("資料庫鎖衝突（{}），回 429 請稍後再試", type(exc.orig).__name__)
             raise Problem(429, "rate_limit", "操作較密集，請稍候再試", _RETRY_AFTER_MS) from None
         raise
 

@@ -22,7 +22,7 @@ from typing import Any, NoReturn
 
 from fastapi import Request, Response
 from loguru import logger
-from sqlalchemy import delete, func
+from sqlalchemy import delete, func, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlmodel import Session, select
 
@@ -55,6 +55,8 @@ MAIL_GREETING = "您好："
 # 只做最基本的形狀檢查（有 @、兩邊非空、沒有空白），能不能收信由驗證信決定
 _EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+")
 LOGIN_FAILED_MESSAGE = "帳號或密碼錯誤"
+# 同一個工作階段累計幾次再次驗證失敗就作廢（不分 IP）
+REAUTH_FAILURE_LIMIT = 5
 
 
 def email_key(raw: str) -> str:
@@ -506,10 +508,27 @@ def lock_reauth(ctx: AuthContext, _body: dict[str, Any] | None = None) -> None:
     )
 
 
+_REAUTH_FAILED = text(
+    "UPDATE auth_session SET reauth_failures = reauth_failures + 1 WHERE id = :id "
+    "RETURNING reauth_failures"
+)
+
+
+def _count_reauth_failure(db: Session, session_id: uuid.UUID) -> None:
+    """工作階段的再次驗證失敗加一；達到上限時刪除這個工作階段（下一個請求 401）。
+    成功不會歸零：計數只隨工作階段結束而消失。"""
+    failures = db.execute(_REAUTH_FAILED, {"id": session_id}).scalar()
+    if failures is not None and failures >= REAUTH_FAILURE_LIMIT:
+        db.execute(delete(AuthSessionRow).where(AuthSessionRow.id == session_id))
+        logger.info("工作階段再次驗證失敗次數過多，已作廢")
+
+
 def _reauth(ctx: AuthContext, body: dict[str, Any], field_name: str = "password") -> None:
-    """確認再次輸入的密碼；錯誤時記一次失敗並 401 login_failed。"""
-    account, _ = ctx.require()
+    """確認再次輸入的密碼；錯誤時記一次失敗（email＋IP、IP 與這個工作階段）並 401 login_failed。"""
+    account, session = ctx.require()
     if not passwords.verify(account.password_hash, body.get(field_name)):
+        db, session_id = ctx.db, session.id
+        ctx.after_failure.append(lambda: _count_reauth_failure(db, session_id))
         _fail(ctx)
 
 
@@ -620,8 +639,9 @@ def reset_password(ctx: AuthContext, body: dict[str, Any]) -> dict[str, str]:
         raise Problem(410, "token_invalid", "連結已失效，請重新申請")
     set_password(ctx.db, account, password, ctx.now)
     _drop_sessions(ctx.db, account.id)
-    # 帳號可能已被別人登入過：已知裝置一併作廢
+    # 帳號可能已被別人登入過：已知裝置一併作廢；重設權杖證明擁有信箱，這個瀏覽器成為已知裝置
     ctx.db.execute(delete(KnownDeviceRow).where(KnownDeviceRow.account_id == account.id))
+    _remember_device(ctx, account)
     logger.info("帳號已重設密碼")
     return {"status": "reset"}
 

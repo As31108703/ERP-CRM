@@ -302,9 +302,15 @@ def test_email_global_cap_known_device(prod: TestClient, outbox: list, new_clien
     # 曾登入成功的裝置仍可登入
     assert login(prod, ip="10.0.0.4").status_code == 200
     # 別的帳號的裝置 cookie 不算
+    # 帳號 X 真正發出的已知裝置 cookie，不能拿來越過帳號 Y 的上限
+    other = "other@example.com"
+    verified_account(new_client(), outbox, other)
+    _set_email_failures(prod.app.state.engine, other, 50)
     borrowed = new_client()
-    borrowed.cookies.set(DEVICE_COOKIE, "0" * 64)
-    assert error(login(borrowed, ip="10.0.0.5")) == (429, "login_throttled")
+    borrowed.cookies.set(DEVICE_COOKIE, token, path="/api/v1/auth")
+    assert error(login(borrowed, email=other, ip="10.0.0.5")) == (429, "login_throttled")
+    # 同一個 cookie 對帳號 X 仍有效
+    assert login(borrowed, ip="10.0.0.5").status_code == 200
 
 
 def test_email_global_cap_unknown_email_identical(prod: TestClient, outbox: list, new_client):
@@ -332,7 +338,61 @@ def test_email_global_cap_decays(prod: TestClient, outbox: list, new_client, fak
     assert login(new_client(), ip="10.0.0.8").status_code == 200
 
 
-def test_deadlock_is_not_500(prod: TestClient, outbox: list, monkeypatch: pytest.MonkeyPatch):
+def test_password_reset_marks_known_device(prod: TestClient, outbox: list, new_client):
+    """重設密碼成功證明擁有信箱：這個瀏覽器成為已知裝置，email 超過上限時仍能登入。"""
+    verified_account(prod, outbox)
+    browser = new_client()
+    post(browser, "password/forgot", {"email": EMAIL})
+    res = post(
+        browser, "password/reset", {"token": token_from(outbox[-1]), "password": NEW_PASSWORD}
+    )
+    assert res.status_code == 200, res.text
+    device = next(
+        c for c in res.headers.get_list("set-cookie") if c.startswith(f"{DEVICE_COOKIE}=")
+    )
+    assert "HttpOnly" in device and "SameSite=Strict" in device
+    assert browser.cookies.get(DEVICE_COOKIE)
+    _set_email_failures(prod.app.state.engine, EMAIL, 50)
+    assert error(login(new_client(), password=NEW_PASSWORD)) == (429, "login_throttled")
+    assert login(browser, password=NEW_PASSWORD).status_code == 200
+
+
+def _wrong_change(client: TestClient, csrf: str, ip: str):
+    body = {"current": "wrong password!", "password": NEW_PASSWORD}
+    return post(client, "password/change", body, csrf=csrf, ip=ip)
+
+
+def test_reauth_failures_end_session_across_ips(prod: TestClient, outbox: list):
+    """偷到工作階段的人換 IP 猜密碼：同一個工作階段累計 5 次再次驗證失敗就作廢，
+    下一個請求（任何路由）回 401，必須重新登入。"""
+    csrf = logged_in(prod, outbox)
+    for i in range(5):
+        assert error(_wrong_change(prod, csrf, f"10.1.0.{i}")) == (401, "login_failed")
+    assert error(prod.get(f"{AUTH}/me")) == (401, "auth_required")
+    assert error(post(prod, "logout", csrf=csrf, ip="10.1.0.9")) == (401, "auth_required")
+    assert count(prod.app.state.engine, "auth_session") == 0
+    # 本人重新登入即可
+    assert login(prod, ip="10.1.0.9").status_code == 200
+
+
+def test_reauth_failures_cumulative_and_correct_password_works(prod: TestClient, outbox: list):
+    csrf = logged_in(prod, outbox)
+    for i in range(4):
+        assert error(_wrong_change(prod, csrf, f"10.2.0.{i}")) == (401, "login_failed")
+    # 前 4 次之內輸入正確密碼可以完成操作
+    res = post(prod, "totp/setup", {"password": PASSWORD}, csrf=csrf, ip="10.2.0.8")
+    assert res.status_code == 200, res.text
+    assert prod.get(f"{AUTH}/me").status_code == 200
+    # 成功不會把計數歸零：再錯一次就達到 5 次
+    wrong = {"password": "wrong password!"}
+    res = post(prod, "totp/setup", wrong, csrf=csrf, ip="10.2.0.9")
+    assert error(res) == (401, "login_failed")
+    assert error(prod.get(f"{AUTH}/me")) == (401, "auth_required")
+
+
+def test_deadlock_is_not_500(
+    prod: TestClient, outbox: list, monkeypatch: pytest.MonkeyPatch, log_text
+):
     """資料庫偵測到死結時回 429 稍後再試，不是 500。"""
     import psycopg
     from sqlalchemy.exc import OperationalError
@@ -344,6 +404,7 @@ def test_deadlock_is_not_500(prod: TestClient, outbox: list, monkeypatch: pytest
     monkeypatch.setattr(throttle, "hit_ip", deadlock)
     res = login(prod)
     assert error(res) == (429, "rate_limit")
+    assert "資料庫鎖衝突" in log_text()
     assert res.json()["error"]["retry_after_ms"] > 0
     monkeypatch.setattr(throttle, "hit_account", deadlock)
     assert error(prod.get(f"{AUTH}/me")) == (429, "rate_limit")
@@ -677,9 +738,15 @@ def test_totp_setup_and_enable_require_password(prod: TestClient, outbox: list, 
     assert error(res) == (401, "login_failed")
     res = post(prod, "totp/enable", {"code": code}, csrf=csrf)
     assert error(res) == (401, "login_failed")
-    # 錯誤密碼已累積 4 次，再錯一次就進入退避
-    post(prod, "totp/setup", wrong, csrf=csrf)
+    # 第 5 次錯誤：這個工作階段作廢（不分 IP 的計數），下一個請求 401
+    assert error(post(prod, "totp/setup", wrong, csrf=csrf)) == (401, "login_failed")
     res = post(prod, "totp/enable", {"code": code, "password": PASSWORD}, csrf=csrf)
+    assert error(res) == (401, "auth_required")
+    # 從別的 IP 重新登入後，原本的 IP 仍在 email＋IP 的退避期間（與登入共用失敗計數）
+    res = login(prod, ip="10.9.9.9")
+    assert res.status_code == 200, res.text
+    csrf = res.json()["csrf"]
+    res = post(prod, "totp/setup", {"password": PASSWORD}, csrf=csrf)
     assert error(res) == (429, "login_throttled")
     assert prod.get(f"{AUTH}/me").json()["account"]["totp_enabled"] is False
 
