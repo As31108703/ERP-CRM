@@ -3,6 +3,7 @@ import { computed, ref } from "vue";
 import {
   ApiError,
   get,
+  getCompanyId,
   getMode,
   mutate,
   retryPending,
@@ -71,6 +72,10 @@ export const useWorkspaceStore = defineStore("workspace", () => {
   );
 
   let firstLoad: Promise<void> | null = null;
+  /** 正式模式 view 讀取的世代；reset() 時加一，讓進行中的讀取結果作廢。 */
+  let generation = 0;
+  /** 換帳號、登出或換公司時丟掉了未確認的寫入：提示使用者先檢查資料（reset 不清掉它）。 */
+  const pendingDropped = ref(false);
 
   /**
    * view 是寫入所需的 csrf／版本號來源，必須獨立套用：templates 或 workbench 失敗時
@@ -118,8 +123,13 @@ export const useWorkspaceStore = defineStore("workspace", () => {
    * 請求由 api client 帶上目前公司的 `X-Company-Id`。
    */
   async function refreshProduction(): Promise<void> {
+    // 送出時記下世代與公司；回來時已 reset() 或已換公司就丟掉，不覆寫 csrf 與 companyView
+    const gen = ++generation;
+    const company = getCompanyId();
+    const current = () => gen === generation && getCompanyId() === company;
     try {
       const [v, t] = await Promise.allSettled([get<ProductionView>(API.view), optional<TemplatesResponse>(API.templates)]);
+      if (!current()) return;
       const failures: unknown[] = [];
       if (v.status === "fulfilled" && v.value) {
         companyView.value = v.value;
@@ -132,19 +142,29 @@ export const useWorkspaceStore = defineStore("workspace", () => {
       else failures.push(t.reason);
       workbench.value = null;
       await useGuideStore().load();
+      if (!current()) return;
       error.value = failures.length ? messageOf(failures[0]) : "";
     } finally {
-      pending.value = readPending();
-      loaded.value = true;
+      if (current()) {
+        pending.value = readPending();
+        loaded.value = true;
+      }
     }
   }
 
+
   /** 第一次讀取完成前，路由守衛等待這個 promise，避免在狀態未知時誤導向。 */
-  function ready(): Promise<void> {
-    if (loaded.value) return Promise.resolve();
-    firstLoad ??= refresh();
-    return firstLoad;
+  async function ready(): Promise<void> {
+    // 讀取途中被 reset()（例如換公司）作廢時，以新的狀態重新讀取
+    while (!loaded.value) {
+      // 正式模式沒有目前公司（已登出、工作階段失效）時沒有東西可讀
+      if (getMode() === "production" && !getCompanyId()) return;
+      const load = (firstLoad ??= refresh());
+      await load;
+      if (!loaded.value && firstLoad === load) firstLoad = null;
+    }
   }
+
 
   /** 由外觀設定（Task 20 的 preferences store）在試看開始／結束時呼叫。 */
   function setDesignPreview(active: boolean): void {
@@ -233,12 +253,19 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     return execute(() => retryPending<T>(), RECOVERED_MESSAGE);
   }
 
+  function dismissPendingDropped(): void {
+    pendingDropped.value = false;
+  }
+
   function dismissMessage(): void {
     message.value = "";
   }
 
   /** 切換公司或登出時丟掉上一家公司的資料，下次 ready() 重新讀取。 */
-  function reset(): void {
+  function reset(options: { droppedPending?: boolean } = {}): void {
+    generation++;
+    if (options.droppedPending) pendingDropped.value = true;
+    pending.value = readPending();
     view.value = null;
     companyView.value = null;
     workbench.value = null;
@@ -251,6 +278,7 @@ export const useWorkspaceStore = defineStore("workspace", () => {
   return {
     view,
     companyView,
+    pendingDropped,
     templates,
     workbench,
     busy,
@@ -270,6 +298,7 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     formBlockedReason,
     setDesignPreview,
     dismissMessage,
+    dismissPendingDropped,
     reset,
   };
 });

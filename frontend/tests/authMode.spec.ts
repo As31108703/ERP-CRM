@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { get, mutate } from "../src/api/client";
+import { ApiError, get, getCompanyId, getSession, mutate, onAuthRequired, retryPending, setCsrf } from "../src/api/client";
+import { readPending, savePending } from "../src/api/pending";
 import { useAuthStore } from "../src/stores/auth";
 import { useWorkspaceStore } from "../src/stores/workspace";
 import {
+  account,
   bodyOf,
   C1,
   C2,
@@ -116,22 +118,81 @@ describe("mode switch", () => {
     const fetchMock = stubApi({
       "/api/health": PROD_HEALTH,
       "/api/v1/auth/me": session(),
-      "POST /api/v1/company/switch": { active_company_id: C2, csrf: "csrf-2", roles: ["sales"] },
       "PATCH /api/v1/crm/records/r1": () =>
         fail ? json(502, { error: { code: "bad_gateway", message: "閘道錯誤" } }) : json(200, { result: "r1", version: 9 }),
     });
     const auth = useAuthStore();
     await auth.ready();
     await mutate("PATCH", "/api/v1/crm/records/r1", { name: "甲" }, { recordVersion: 3 }).catch(() => undefined);
-    await auth.switchCompany(C2);
+    expect(readPending()).toMatchObject({ accountId: "a1", companyId: C1, recordVersion: 3 });
+    // 同一個帳號、同一家公司（例如重新整理頁面後）可以重送；csrf 用目前的
+    setCsrf("csrf-now");
     fail = false;
-    const { retryPending } = await import("../src/api/client");
     await retryPending();
     const [first, again] = callsTo(fetchMock, "/api/v1/crm/records/r1", "PATCH");
     expect(header(again, "Idempotency-Key")).toBe(header(first, "Idempotency-Key"));
     expect(header(again, "X-Company-Id")).toBe(C1);
     expect(header(again, "If-Match-Record")).toBe("3");
-    expect(header(again, "x-csrf-token")).toBe("csrf-2");
+    expect(header(again, "x-csrf-token")).toBe("csrf-now");
+  });
+
+  it("switching company drops the pending write instead of replaying it", async () => {
+    const fetchMock = stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": session(),
+      "POST /api/v1/company/switch": { active_company_id: C2, csrf: "csrf-2", roles: ["sales"] },
+      "PATCH /api/v1/crm/records/r1": () => json(502, { error: { code: "bad_gateway", message: "閘道錯誤" } }),
+    });
+    const auth = useAuthStore();
+    await auth.ready();
+    await mutate("PATCH", "/api/v1/crm/records/r1", { name: "甲" }, { recordVersion: 3 }).catch(() => undefined);
+    expect(readPending()).not.toBeNull();
+    await auth.switchCompany(C2);
+    expect(readPending()).toBeNull();
+    expect(useWorkspaceStore().pendingDropped).toBe(true);
+    expect(await retryPending()).toBeNull();
+    expect(callsTo(fetchMock, "/api/v1/crm/records/r1", "PATCH")).toHaveLength(1);
+  });
+
+  it("a pending write from another account is never replayed", async () => {
+    const fetchMock = stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": session({ account: account({ id: "b2", email: "b@example.com" }) }),
+    });
+    // 上一個帳號留下的 pending（例如同一個分頁先登出、別人登入後重新整理）
+    savePending({ key: "abcdefgh12", method: "POST", path: "/api/v1/crm/records", body: {}, version: 0, accountId: "a1", companyId: C1 });
+    const auth = useAuthStore();
+    await auth.ready();
+    const err = await retryPending().catch((e: unknown) => e as ApiError);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).message).toContain("上次操作的結果無法確認，請先檢查資料");
+    expect(readPending()).toBeNull();
+    expect(callsTo(fetchMock, "/api/v1/crm/records")).toHaveLength(0);
+  });
+
+  it("logout drops the pending write, company header and csrf, and warns after the next login", async () => {
+    const fetchMock = stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": session(),
+      "/api/v1/workspace/view": prodView(),
+      "POST /api/v1/auth/logout": { status: "logged_out" },
+      "POST /api/v1/auth/login": session(),
+      "PATCH /api/v1/crm/records/r1": () => json(502, { error: { code: "bad_gateway", message: "閘道錯誤" } }),
+    });
+    const { wrapper, router } = await mountApp("/account");
+    await mutate("PATCH", "/api/v1/crm/records/r1", { name: "甲" }, { recordVersion: 3 }).catch(() => undefined);
+    const auth = useAuthStore();
+    await auth.logout();
+    expect(getCompanyId()).toBeNull();
+    expect(getSession().csrf).toBe("");
+    expect(readPending()).toBeNull();
+    await router.push("/login");
+    await settle();
+    await auth.login({ email: "boss@example.com", password: "x" });
+    await router.push("/account");
+    await settle();
+    expect(wrapper.get("[data-testid=pending-dropped]").text()).toContain("上次操作的結果無法確認，請先檢查資料");
+    expect(callsTo(fetchMock, "/api/v1/crm/records/r1", "PATCH")).toHaveLength(1);
   });
 
   it("production unauthenticated redirects to login", async () => {
@@ -232,5 +293,173 @@ describe("mode switch", () => {
     const panel = wrapper.get("[data-testid=load-failed]");
     expect(panel.text()).toContain("無法取得公司資料");
     expect(panel.text()).toContain("你已經不是這家公司的成員");
+  });
+
+  it("another account logging in refetches the company data", async () => {
+    let who: "a" | "b" = "a";
+    const fetchMock = stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": session(),
+      "/api/v1/workspace/view": () => json(200, who === "a" ? prodView(C1, "csrf-a") : prodView(C2, "csrf-b")),
+      "POST /api/v1/auth/logout": { status: "logged_out" },
+      "POST /api/v1/auth/login": () =>
+        json(200, session({ account: account({ id: "b2", email: "b@example.com" }), companies: [{ id: C2, name: "第二間公司", tax_id: "12345675", roles: ["owner"] }], active_company_id: C2, csrf: "csrf-login-b" })),
+    });
+    const { router } = await mountApp("/overview");
+    const store = useWorkspaceStore();
+    expect(store.companyView?.company.id).toBe(C1);
+    const auth = useAuthStore();
+    await auth.logout();
+    expect(store.companyView).toBeNull();
+    expect(store.loaded).toBe(false);
+    await router.push("/login");
+    await settle();
+    who = "b";
+    await auth.login({ email: "b@example.com", password: "x" });
+    await router.push("/overview");
+    await settle();
+    expect(callsTo(fetchMock, "/api/v1/workspace/view", "GET")).toHaveLength(2);
+    expect(store.companyView?.company.id).toBe(C2);
+    const last = callsTo(fetchMock, "/api/v1/workspace/view", "GET")[1];
+    expect(header(last, "X-Company-Id")).toBe(C2);
+  });
+
+  it("401 clears the company header and csrf", async () => {
+    let expired = false;
+    stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": session(),
+      "/api/v1/crm/records": () =>
+        expired ? json(401, { error: { code: "auth_required", message: "請先登入" } }) : json(200, { items: [] }),
+    });
+    const { router } = await mountApp("/account");
+    expect(getCompanyId()).toBe(C1);
+    expired = true;
+    await get("/api/v1/crm/records").catch(() => undefined);
+    await settle();
+    expect(getCompanyId()).toBeNull();
+    expect(getSession().csrf).toBe("");
+    expect(router.currentRoute.value.name).toBe("login");
+  });
+
+  it("fetchText and downloadFile send the company header and report auth_required", async () => {
+    const { downloadFile, fetchText } = await import("../src/lib/download");
+    const fetchMock = stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": session(),
+      "/api/v1/x.csv": () => json(401, { error: { code: "auth_required", message: "請先登入" } }),
+    });
+    const auth = useAuthStore();
+    await auth.ready();
+    const seen = vi.fn();
+    onAuthRequired(seen);
+    expect(await fetchText("/api/v1/x.csv")).toEqual({ error: "請先登入" });
+    expect(await downloadFile("/api/v1/x.csv", "x.csv")).toBe("請先登入");
+    expect(seen).toHaveBeenCalledTimes(2);
+    for (const call of callsTo(fetchMock, "/api/v1/x.csv", "GET")) expect(header(call, "X-Company-Id")).toBe(C1);
+    onAuthRequired(null);
+  });
+
+  it("fetchText in simulation keeps the original request", async () => {
+    const { fetchText } = await import("../src/lib/download");
+    const fetchMock = stubApi({ "/api/v1/x.csv": () => new Response("a,b", { status: 200 }) });
+    expect(await fetchText("/api/v1/x.csv")).toEqual({ text: "a,b" });
+    expect(fetchMock).toHaveBeenCalledWith("/api/v1/x.csv", { credentials: "same-origin" });
+  });
+
+  it("a view response that arrives after a company switch is discarded", async () => {
+    let release!: (r: Response) => void;
+    const slow = new Promise<Response>((r) => (release = r));
+    let first = true;
+    stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": session(),
+      "/api/v1/workspace/view": () => {
+        if (first) {
+          first = false;
+          return slow;
+        }
+        return json(200, prodView(C2, "csrf-c2-view"));
+      },
+      "POST /api/v1/company/switch": { active_company_id: C2, csrf: "csrf-2", roles: ["sales"] },
+    });
+    const auth = useAuthStore();
+    await auth.ready();
+    const store = useWorkspaceStore();
+    const loading = store.ready();
+    await settle();
+    await auth.switchCompany(C2);
+    release(json(200, prodView(C1, "csrf-stale")));
+    await loading;
+    await settle();
+    expect(store.companyView?.company.id).toBe(C2);
+    expect(getSession().csrf).toBe("csrf-c2-view");
+  });
+
+  it("company_missing reloads the company list and moves to the next company", async () => {
+    let removed = false;
+    const fetchMock = stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": () =>
+        json(200, removed ? session({ companies: [session().companies[1]], active_company_id: C2 }) : session()),
+      "/api/v1/workspace/view": (_url: string, init: RequestInit) => {
+        const company = new Headers(init.headers).get("X-Company-Id");
+        if (company === C1) {
+          removed = true;
+          return json(404, { error: { code: "company_missing", message: "找不到公司" } });
+        }
+        return json(200, prodView(C2));
+      },
+    });
+    const { router } = await mountApp("/overview");
+    await vi.waitFor(() => expect(useWorkspaceStore().companyView?.company.id).toBe(C2), { timeout: 5000 });
+    expect(router.currentRoute.value.path).toBe("/overview");
+    expect(useAuthStore().activeCompanyId).toBe(C2);
+    expect(callsTo(fetchMock, "/api/v1/auth/me", "GET")).toHaveLength(2);
+  });
+
+  it("company_missing with no company left goes to the create-company page", async () => {
+    let removed = false;
+    stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": () =>
+        json(200, removed ? session({ companies: [], active_company_id: null }) : session({ companies: [session().companies[0]] })),
+      "/api/v1/workspace/view": () => {
+        removed = true;
+        return json(404, { error: { code: "company_missing", message: "找不到公司" } });
+      },
+    });
+    const { router } = await mountApp("/overview");
+    await vi.waitFor(() => expect(router.currentRoute.value.name).toBe("company-create"), { timeout: 5000 });
+  });
+
+  it("a non-401 failure while checking the login shows a retry instead of the login page", async () => {
+    let down = true;
+    stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": () => (down ? json(503, { error: { code: "unavailable", message: "暫時無法服務" } }) : json(200, session())),
+      "/api/v1/workspace/view": prodView(),
+    });
+    const { wrapper, router } = await mountApp("/account");
+    expect(router.currentRoute.value.name).toBe("account");
+    expect(wrapper.get("[data-testid=auth-check-failed]").text()).toContain("無法確認登入狀態，請重新讀取");
+    down = false;
+    await wrapper.get("[data-testid=auth-check-retry]").trigger("click");
+    await settle();
+    expect(wrapper.find("[data-testid=auth-check-failed]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=page-account]").exists()).toBe(true);
+  });
+
+  it("a failed health check is retried later", async () => {
+    let down = true;
+    stubApi({
+      "/api/health": () => (down ? json(502, { error: { code: "bad_gateway", message: "閘道錯誤" } }) : json(200, PROD_HEALTH)),
+    });
+    const auth = useAuthStore();
+    await auth.loadHealth();
+    expect(auth.mode).toBe("simulation");
+    down = false;
+    await auth.loadHealth();
+    expect(auth.mode).toBe("production");
   });
 });

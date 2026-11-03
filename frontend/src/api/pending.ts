@@ -14,6 +14,8 @@ export interface PendingOperation {
   version: number;
   /** 正式模式：送出時的公司（重送時沿用，收據以公司為範圍）。模擬模式沒有這個欄位。 */
   companyId?: string;
+  /** 正式模式：送出時的帳號；換了帳號就不能重送（收據屬於原本的工作階段）。 */
+  accountId?: string;
   /** 正式模式：被修改紀錄的 row_version（`If-Match-Record`）；建立新紀錄時沒有。 */
   recordVersion?: number;
 }
@@ -40,6 +42,7 @@ export function isValidPending(value: unknown): value is PendingOperation {
     Number.isSafeInteger(p.version) &&
     (p.version as number) >= 0 &&
     (p.companyId === undefined || (typeof p.companyId === "string" && UUID_PATTERN.test(p.companyId))) &&
+    (p.accountId === undefined || (typeof p.accountId === "string" && p.accountId.length > 0 && p.accountId.length <= 64)) &&
     (p.recordVersion === undefined || (Number.isSafeInteger(p.recordVersion) && (p.recordVersion as number) >= 0)) &&
     "body" in p &&
     byteLength(JSON.stringify(p.body ?? null)) <= PENDING_BODY_LIMIT

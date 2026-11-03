@@ -54,7 +54,12 @@ export function setCsrf(csrf: string): void {
 // 模式由 auth store 依 `/api/health` 設定；預設模擬模式，所有請求的行為與原本完全相同。
 let mode: AppMode = "simulation";
 let companyId: string | null = null;
+let accountId: string | null = null;
 let authRequired: ((err: ApiError) => void) | null = null;
+let companyMissing: ((err: ApiError, companyId: string | null) => void) | null = null;
+
+/** 上次未確認的寫入屬於另一個工作階段、帳號或公司時的說明（不重送，以免重複寫入或以別人的名義寫入）。 */
+export const PENDING_UNVERIFIABLE = "上次操作的結果無法確認，請先檢查資料";
 
 export function setMode(next: AppMode): void {
   mode = next;
@@ -62,6 +67,11 @@ export function setMode(next: AppMode): void {
 
 export function getMode(): AppMode {
   return mode;
+}
+
+/** 正式模式目前登入的帳號（pending 記下它，換帳號後不重送）。 */
+export function setAccountId(id: string | null): void {
+  accountId = id;
 }
 
 /** 正式模式目前操作的公司；之後每個請求都帶 `X-Company-Id`。 */
@@ -86,9 +96,35 @@ export function onAuthRequired(handler: ((err: ApiError) => void) | null): void 
   authRequired = handler;
 }
 
-function notify(err: ApiError): ApiError {
+/** 正式模式請求回 404 `company_missing`（被移出公司、公司已封存）時呼叫，由路由重新讀取公司清單。 */
+export function onCompanyMissing(handler: ((err: ApiError, companyId: string | null) => void) | null): void {
+  companyMissing = handler;
+}
+
+/**
+ * 錯誤回應的共用處理：401 `auth_required` 與 404 `company_missing` 交給路由註冊的處理函式。
+ * 自行呼叫 fetch 的地方（下載、讀取文字）也要經過這裡。
+ */
+export function notify(err: ApiError): ApiError {
   if (err.status === 401 && err.code === "auth_required") authRequired?.(err);
+  else if (mode === "production" && err.status === 404 && err.code === "company_missing") companyMissing?.(err, companyId);
   return err;
+}
+
+/** 下載等自行呼叫 fetch 的 GET：模擬模式只帶 credentials（與原本相同），正式模式另帶 `X-Company-Id`。 */
+export function plainGetInit(): RequestInit {
+  const headers = companyHeaders();
+  return Object.keys(headers).length ? { credentials: "same-origin", headers } : { credentials: "same-origin" };
+}
+
+/**
+ * 換帳號、登出、工作階段失效或換公司時呼叫：上次未確認的寫入不能再重送，直接清掉。
+ * 回傳是否真的清掉了一筆（呼叫端據此提示「上次操作的結果無法確認」）。
+ */
+export function dropPending(): boolean {
+  const had = readPending() !== null;
+  clearPending();
+  return had;
 }
 
 function newKey(): string {
@@ -212,6 +248,7 @@ function prepare(method: MutateMethod, path: string, body: unknown, options: Mut
   if (mode === "production") {
     // 重送時沿用原本的公司與紀錄版本（收據以公司為範圍）
     if (companyId) op.companyId = companyId;
+    if (accountId) op.accountId = accountId;
     if (options.recordVersion !== undefined) op.recordVersion = options.recordVersion;
   }
   // 超過 pending 上限（32 KiB，例如備份匯入）時不保存，結果仍依同一套規則處理
@@ -298,5 +335,10 @@ export function upload<T>(method: MutateMethod, path: string, body: unknown, han
 export async function retryPending<T>(): Promise<T | null> {
   const op = readPending();
   if (!op) return null;
+  // 正式模式：只在同一個帳號、同一家公司重送；其他情況收據不在這個範圍，重送會變成重複寫入
+  if (mode === "production" && (!op.accountId || op.accountId !== accountId || (op.companyId ?? null) !== companyId)) {
+    clearPending();
+    throw new ApiError(0, "pending_unverifiable", `${PENDING_UNVERIFIABLE}。`);
+  }
   return send<T>(op);
 }

@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import { RouterView, useRoute, useRouter } from "vue-router";
+import { PENDING_UNVERIFIABLE } from "./api/client";
 import { pendingStorageVolatile } from "./api/pending";
 import AuthLayout from "./modules/auth/AuthLayout.vue";
 import GlobalSearch from "./modules/overview/GlobalSearch.vue";
@@ -21,6 +22,18 @@ const auth = useAuthStore();
 const bare = computed(() => auth.isProduction && (route.meta.auth === "guest" || route.meta.auth === "public"));
 /** 帳號設定、建立公司：需要登入但不需要公司資料，不等 view。 */
 const accountPage = computed(() => auth.isProduction && route.meta.auth === "account");
+
+// 登入狀態無法確認時的「重新讀取」：再確認一次，成功後以目前路由重新導覽讓守衛決定去處
+const checking = ref(false);
+async function retryCheck(): Promise<void> {
+  checking.value = true;
+  try {
+    await auth.retryCheck();
+    if (!auth.checkError) await router.replace({ path: route.path, query: route.query, hash: route.hash, force: true });
+  } finally {
+    checking.value = false;
+  }
+}
 const volatile = computed(() => store.pending !== null && pendingStorageVolatile());
 const targeted = computed(
   () =>
@@ -54,11 +67,26 @@ function clearTarget(): void {
 </script>
 
 <template>
-  <AuthLayout v-if="bare">
-    <RouterView />
+  <AuthLayout v-if="bare || auth.checkError">
+    <section v-if="auth.checkError" class="auth-check" role="alert" data-testid="auth-check-failed">
+      <p>{{ auth.checkError }}。伺服器可能暫時忙碌，或網路不穩。</p>
+      <button type="button" class="btn btn--primary" :disabled="checking" data-testid="auth-check-retry" @click="retryCheck">
+        重新讀取
+      </button>
+    </section>
+    <RouterView v-else />
   </AuthLayout>
   <AppShell v-else @search="ui.openSearch()" @quick-create="ui.openQuickCreate()">
     <template #notices>
+      <Toast
+        v-if="store.pendingDropped"
+        tone="warn"
+        dismissible
+        data-testid="pending-dropped"
+        @dismiss="store.dismissPendingDropped()"
+      >
+        {{ PENDING_UNVERIFIABLE }}。
+      </Toast>
       <template v-if="store.loaded">
         <Toast v-if="store.error && !store.loadFailed" tone="danger" title="操作尚未完成">
           {{ store.error }}
@@ -105,6 +133,18 @@ function clearTarget(): void {
 </template>
 
 <style scoped>
+.auth-check {
+  display: grid;
+  gap: 12px;
+  justify-items: start;
+  max-width: 440px;
+  padding: 16px 18px;
+  border-left: 3px solid var(--danger);
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+}
+.auth-check p {
+  margin: 0;
+}
 .app-loading {
   display: flex;
   align-items: center;

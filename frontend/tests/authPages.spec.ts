@@ -401,3 +401,74 @@ describe("account settings", () => {
     expect(useAuthStore().isAuthenticated).toBe(false);
   });
 });
+
+describe("review fixes", () => {
+  it("redirect to another site is ignored after login", async () => {
+    stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": NOT_LOGGED_IN,
+      "POST /api/v1/auth/login": session({ companies: [], active_company_id: null }),
+    });
+    const { wrapper, router } = await mountApp("/login?redirect=//evil.com");
+    await wrapper.get("[data-testid=login-email]").setValue("boss@example.com");
+    await wrapper.get("[data-testid=login-password]").setValue("correct horse battery");
+    await wrapper.get("form").trigger("submit");
+    await settle();
+    expect(router.currentRoute.value.fullPath).not.toContain("evil");
+    expect(router.currentRoute.value.name).toBe("company-create");
+  });
+
+  it("verify keeps the token after a temporary error so the user can retry", async () => {
+    holdLinkToken("verify", TOKEN);
+    const replies = [
+      json(429, { error: { code: "rate_limit", message: "操作較密集，請稍候再試", retry_after_ms: 2000 } }),
+      json(200, { status: "verified" }),
+    ];
+    const fetchMock = stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": NOT_LOGGED_IN,
+      "POST /api/v1/auth/verify": () => replies.shift(),
+    });
+    const { wrapper } = await mountApp("/verify");
+    expect(wrapper.get("[data-testid=verify-error]").text()).toContain("2 秒");
+    expect(peekLinkToken("verify")).toBe(TOKEN);
+    await wrapper.get("[data-testid=verify-retry]").trigger("click");
+    await settle();
+    expect(callsTo(fetchMock, "/api/v1/auth/verify")).toHaveLength(2);
+    expect(wrapper.find("[data-testid=verify-done]").exists()).toBe(true);
+    expect(peekLinkToken("verify")).toBeNull();
+  });
+
+  it("accept succeeds but the follow-up me() fails: still enters the company", async () => {
+    holdLinkToken("accept-invite", TOKEN);
+    let accepted = false;
+    stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": () =>
+        accepted
+          ? json(503, { error: { code: "unavailable", message: "暫時無法服務" } })
+          : json(200, session({ companies: [], active_company_id: null })),
+      "POST /api/v1/company/invitations/accept": () => {
+        accepted = true;
+        return json(200, { company: { id: C1, name: "好客商行", tax_id: "04595257", industry: "retail" }, roles: ["sales"], csrf: "csrf-new" });
+      },
+      "/api/v1/workspace/view": prodView(C1, "csrf-new"),
+    });
+    const { wrapper, router } = await mountApp("/accept-invite");
+    await wrapper.get("[data-testid=invite-accept]").trigger("click");
+    await settle();
+    const auth = useAuthStore();
+    expect(auth.companies.map((c) => c.id)).toEqual([C1]);
+    expect(auth.activeCompanyId).toBe(C1);
+    expect(getSession().csrf).toBe("csrf-new");
+    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe("/overview"), { timeout: 5000 });
+    expect(peekLinkToken("accept-invite")).toBeNull();
+  });
+
+  it("logout-all says it includes this device", async () => {
+    stubApi({ "/api/health": PROD_HEALTH, "/api/v1/auth/me": session() });
+    const { wrapper } = await mountApp("/account");
+    expect(wrapper.get("[data-testid=logout-all]").text()).toContain("包括這台");
+  });
+});
+

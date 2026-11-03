@@ -276,7 +276,7 @@ async function signOut(all: boolean): Promise<void> {
         <div class="auth-links">
           <button type="button" class="btn" :disabled="outBusy" data-testid="logout" @click="signOut(false)">登出這台裝置</button>
           <button type="button" class="btn btn--danger" :disabled="outBusy" data-testid="logout-all" @click="signOut(true)">
-            登出所有裝置
+            登出所有裝置（包括這台）
           </button>
         </div>
       </section>

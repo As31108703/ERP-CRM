@@ -154,7 +154,17 @@ export const useGuideStore = defineStore("guide", () => {
     void finish();
   });
 
+  /** 換帳號、換公司或登出時丟掉上一份引導狀態；進行中的讀取結果也一併作廢。 */
+  function reset(): void {
+    seq++;
+    guide.value = null;
+    error.value = "";
+    completion.value = null;
+    busy.value = false;
+  }
+
   return {
+    reset,
     guide,
     busy,
     error,

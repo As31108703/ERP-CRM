@@ -6,7 +6,7 @@ import {
   type RouterHistory,
   type RouteRecordRaw,
 } from "vue-router";
-import { onAuthRequired } from "./api/client";
+import { onAuthRequired, onCompanyMissing } from "./api/client";
 import { safeRedirect } from "./lib/redirect";
 import { useAuthStore } from "./stores/auth";
 import { usePreferencesStore } from "./stores/preferences";
@@ -103,15 +103,40 @@ export function createAppRouter(history: RouterHistory = createWebHashHistory())
   onAuthRequired(() => {
     const auth = useAuthStore();
     // 還沒登入（例如守衛正在確認登入狀態）時由守衛決定去處；只有原本已登入、或健康檢查讀不到
-    // 而暫時當成模擬模式時才需要在這裡導向登入頁
+    // 而暫時當成模擬模式時才需要在這裡導向登入頁。expire() 會一併丟掉公司資料與未確認的寫入。
     const relevant = auth.isAuthenticated || !auth.isProduction;
     auth.expire();
     if (!relevant) return;
-    useWorkspaceStore().reset();
     const current = router.currentRoute.value;
     const access = current.meta.auth as AuthAccess | undefined;
     if (access === "guest" || access === "public") return;
     void router.replace(loginLocation(current));
+  });
+
+  // 404 company_missing（被移出公司、公司已封存）：重新讀取公司清單（這家公司會消失，改用剩下的第一家），
+  // 丟掉這家公司的資料後重新導覽；一家都不剩時前往建立公司頁。
+  let recovering = false;
+  onCompanyMissing((_err, missingId) => {
+    if (recovering) return;
+    recovering = true;
+    void (async () => {
+      try {
+        const auth = useAuthStore();
+        const payload = await auth.me().catch(() => null);
+        if (!payload) return;
+        // 後端仍把這家公司列為目前公司時不重試，避免來回導覽；錯誤訊息留在畫面上
+        if (auth.activeCompanyId === missingId && missingId !== null) return;
+        useWorkspaceStore().reset();
+        const current = router.currentRoute.value;
+        if (auth.companies.length === 0 && auth.firms.length === 0) {
+          await router.replace({ name: AUTH_ROUTES.companyCreate });
+        } else {
+          await router.replace({ path: current.path, query: current.query, hash: current.hash, force: true });
+        }
+      } finally {
+        recovering = false;
+      }
+    })();
   });
 
   router.beforeEach(async (to) => {
@@ -142,6 +167,8 @@ export function createAppRouter(history: RouterHistory = createWebHashHistory())
   async function productionGuard(to: RouteLocationNormalized, access: AuthAccess | undefined) {
     const auth = useAuthStore();
     if (access === "public") return true;
+    // 登入狀態暫時無法確認（不是 401）：留在原路由，由 App 顯示說明與「重新讀取」
+    if (auth.checkError) return true;
     if (access === "guest") return auth.isAuthenticated ? (safeRedirect(to.query.redirect) ?? "/") : true;
     if (!auth.isAuthenticated) return loginLocation(to);
     if (access === "account") return true;
