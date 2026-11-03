@@ -277,11 +277,20 @@ def switch(ctx: auth_service.AuthContext, body: dict[str, Any]) -> dict[str, Any
     company_id = _parse_uuid(body["company_id"])
     if company_id is None:
         raise permissions.company_missing()
-    roles, _firm = permissions.effective_roles(
+    roles, firm_id = permissions.effective_roles(
         ctx.db, account.id, company_id, deployment=ctx.settings.app.deployment
     )
     csrf = _set_active_company(ctx.db, session, company_id)
-    audit.record(ctx, "company.switch", "company", str(company_id), None, company_id=company_id)
+    # 記帳士以委任身分切進客戶公司時，紀錄帶代表的事務所
+    audit.record(
+        ctx,
+        "company.switch",
+        "company",
+        str(company_id),
+        None,
+        company_id=company_id,
+        firm_id=firm_id,
+    )
     return {"active_company_id": str(company_id), "csrf": csrf, "roles": sorted(roles)}
 
 
@@ -573,21 +582,26 @@ def invite(ctx: CommandContext, body: dict[str, Any]) -> str:
     roles = parse_roles(body["roles"], ctx.settings)
     email, key = auth_service.parse_email(body["email"])
     company = ctx.require_workspace()
+    account = ctx.account
+    assert account is not None
+    # 命令管線已鎖住公司列；邀請計入發起帳號每小時的上限（與委任、同仁邀請合計）。
+    # 邀請人是公司的 owner，超過時直接告知（被擋下的請求隨交易回滾，不計數）
+    if not throttle.allow_invite(ctx.db, account.id, ctx.now):
+        raise Problem(429, "rate_limit", "這一小時寄出的邀請較多，請稍候再試")
     if _member_by_email(ctx.db, company.id, key):
         raise Problem(409, "member_exists", "這個 email 已經是公司成員")
-    account = ctx.account
     row, token = issue_invitation(
         ctx.db,
         company,
         email=email,
         key=key,
         roles=roles,
-        invited_by=account.id if account is not None else None,
+        invited_by=account.id,
         now=ctx.now,
     )
-    # 邀請信有自己的收件人額度（與驗證、重設密碼信分開，大量邀請不會擋掉收件人自己的
-    # 驗證與重設密碼信）；超過時不寄，回應不變
-    if throttle.allow_invite_mail(ctx.db, key, ctx.now):
+    # 邀請信有自己的收件人額度，以（這家公司, 收件人）計算（與驗證、重設密碼信分開，大量邀請
+    # 不會擋掉收件人自己的驗證與重設密碼信）；超過時不寄，回應不變
+    if throttle.allow_invite_mail(ctx.db, company.id, key, ctx.now):
         ctx.mails.append((email, *_invite_mail(ctx.settings, company, token)))
     # 受邀人的 email 是個資，只記已變更；權杖不寫入
     audit.note(

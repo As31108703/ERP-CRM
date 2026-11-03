@@ -597,3 +597,23 @@ def test_cloud_ignores_direct_bookkeeper_role(cloud: TestClient, prod_engine: En
     assert keeper.client.get("/api/v1/auth/me").json()["companies"] == []
     me = member.client.get("/api/v1/auth/me").json()
     assert me["companies"][0]["roles"] == ["sales"]
+
+
+def test_member_invite_sender_cap(cloud: TestClient, prod_engine: Engine, outbox: list):
+    """F1：公司成員邀請也計入發起帳號每小時的邀請上限；第 21 封回 429 rate_limit
+    （邀請人是 owner，不需要隱藏是否被擋下），不建立邀請、不寄信。"""
+    from src.modules.auth import throttle
+
+    owner = User(cloud.app, prod_engine, "owner@example.com")
+    owner.create_company(TAX_IDS[0])
+    path = f"{COMPANY}/members/invite"
+    for i in range(throttle.INVITE_SENDER_LIMIT):
+        res = owner.post(path, {"email": f"m{i}@example.com", "roles": ["sales"]})
+        assert res.status_code == 200, (i, res.text)
+    sent = len(outbox)
+    res = owner.post(path, {"email": "over@example.com", "roles": ["sales"]})
+    assert error(res) == (429, "rate_limit")
+    assert len(outbox) == sent
+    with prod_engine.connect() as conn:
+        n = conn.execute(text("SELECT count(*) FROM invitation")).scalar_one()
+    assert n == throttle.INVITE_SENDER_LIMIT

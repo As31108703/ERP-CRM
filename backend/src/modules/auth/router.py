@@ -32,6 +32,7 @@ commands.register(
     Command("auth.login", "auth:write", "system"),
     Command("auth.logout", "auth:write", "system"),
     Command("auth.logout_all", "auth:write", "system"),
+    Command("auth.profile_update", "auth:write", "update"),
     Command("auth.password_forgot", "auth:write", "system"),
     Command("auth.password_reset", "auth:write", "update"),
     Command("auth.password_change", "auth:write", "update"),
@@ -55,6 +56,7 @@ def _route(
     lock: AuthHandler | None = None,
     status_code: int = 200,
     cloud_only: bool = False,
+    method: str = "POST",
 ) -> None:
     def endpoint(
         request: Request,
@@ -77,7 +79,7 @@ def _route(
             lock=lock,
         )
 
-    router.add_api_route(path, endpoint, methods=["POST"], status_code=status_code, name=action)
+    router.add_api_route(path, endpoint, methods=[method], status_code=status_code, name=action)
 
 
 # 沒有工作階段：不檢查 CSRF，以 Origin 與 IP 節流保護
@@ -104,6 +106,8 @@ _route("/password/reset", "auth.password_reset", service.reset_password, require
 # 已登入：檢查 CSRF 與帳號速率
 _route("/logout", "auth.logout", service.logout, requires_session=True)
 _route("/logout-all", "auth.logout_all", service.logout_all, requires_session=True)
+# 修改自己的顯示名稱（回應與 GET /me 相同）
+_route("/me", "auth.profile_update", service.update_profile, requires_session=True, method="PATCH")
 _route(
     "/password/change",
     "auth.password_change",

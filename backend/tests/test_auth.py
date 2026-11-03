@@ -1081,3 +1081,81 @@ def test_auth_responses_and_logs_hide_secrets(
         assert value not in setup_body
     for value in [*passwords, *tokens, TEST_SECRET_KEY, secret]:
         assert value not in enable_body
+
+
+# --- 最終修正波次 ----------------------------------------------------------------------
+
+
+def _session_row(engine: Engine) -> tuple[str, str]:
+    with engine.connect() as conn:
+        row = conn.execute(text("SELECT id, token_hash FROM auth_session")).one()
+    return str(row.id), row.token_hash
+
+
+def test_session_payload_has_session_id(prod: TestClient, outbox: list):
+    """F6：login 與 me 回傳工作階段的 id（不是權杖），前端用它判斷暫存的寫入屬於哪個工作階段。"""
+    verified_account(prod, outbox)
+    res = login(prod)
+    assert res.status_code == 200, res.text
+    session_id, _hash = _session_row(prod.app.state.engine)
+    assert res.json()["session_id"] == session_id
+    assert prod.get(f"{AUTH}/me").json()["session_id"] == session_id
+    assert prod.cookies.get("erpcrm_auth") != session_id
+    # 重新登入換一個工作階段
+    assert login(prod).json()["session_id"] != session_id
+
+
+def test_logout_all_audited(prod: TestClient, outbox: list):
+    """F5：登出其他裝置寫入 auth.logout_all 稽核事件。"""
+    csrf = logged_in(prod, outbox)
+    assert post(prod, "logout-all", csrf=csrf).status_code == 200
+    with prod.app.state.engine.connect() as conn:
+        rows = conn.execute(
+            text("SELECT account_id, company_id FROM audit_log WHERE event = 'auth.logout_all'")
+        ).all()
+    assert len(rows) == 1 and rows[0].account_id is not None and rows[0].company_id is None
+
+
+def patch_me(client: TestClient, body: dict, *, csrf: str | None = None):
+    headers = dict(ORIGIN)
+    if csrf is not None:
+        headers["x-csrf-token"] = csrf
+    return client.patch(f"{AUTH}/me", json=body, headers=headers)
+
+
+def test_update_display_name(prod: TestClient, outbox: list):
+    """F7：PATCH /auth/me 修改顯示名稱，寫入 auth.profile_updated（只記已變更）。"""
+    csrf = logged_in(prod, outbox)
+    res = patch_me(prod, {"display_name": "  陳大文  "}, csrf=csrf)
+    assert res.status_code == 200, res.text
+    assert res.json()["account"]["display_name"] == "陳大文"
+    assert prod.get(f"{AUTH}/me").json()["account"]["display_name"] == "陳大文"
+    with prod.app.state.engine.connect() as conn:
+        rows = conn.execute(
+            text("SELECT changes FROM audit_log WHERE event = 'auth.profile_updated'")
+        ).all()
+    assert [r.changes for r in rows] == [{"display_name": {"changed": True}}]
+    # 名稱沒變也成功，但不寫稽核
+    assert patch_me(prod, {"display_name": "陳大文"}, csrf=csrf).status_code == 200
+    with prod.app.state.engine.connect() as conn:
+        n = conn.execute(
+            text("SELECT count(*) FROM audit_log WHERE event = 'auth.profile_updated'")
+        ).scalar_one()
+    assert n == 1
+
+
+@pytest.mark.parametrize(
+    "body", [{"display_name": ""}, {"display_name": "a\x00b"}, {"display_name": 1}, {}]
+)
+def test_update_display_name_validation(prod: TestClient, outbox: list, body: dict):
+    csrf = logged_in(prod, outbox)
+    assert error(patch_me(prod, body, csrf=csrf)) == (422, "payload_invalid")
+    assert prod.get(f"{AUTH}/me").json()["account"]["display_name"] == "王小明"
+
+
+def test_update_display_name_requires_session_and_csrf(prod: TestClient, outbox: list):
+    assert error(patch_me(prod, {"display_name": "甲"})) == (401, "auth_required")
+    logged_in(prod, outbox)
+    assert error(patch_me(prod, {"display_name": "甲"})) == (403, "csrf_invalid")
+    assert error(patch_me(prod, {"display_name": "甲"}, csrf="wrong")) == (403, "csrf_invalid")
+    assert prod.get(f"{AUTH}/me").json()["account"]["display_name"] == "王小明"

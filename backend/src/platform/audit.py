@@ -41,6 +41,8 @@ AUTH_EVENTS: dict[str, str] = {
     "auth.login": "登入",
     "auth.login_failed": "登入失敗",
     "auth.logout": "登出",
+    "auth.logout_all": "登出其他裝置",
+    "auth.profile_updated": "修改顯示名稱",
     "auth.password_changed": "修改密碼",
     "auth.password_reset": "重設密碼",
     "auth.totp_enabled": "啟用兩步驟驗證",
@@ -249,6 +251,7 @@ def record(
     *,
     company_id: uuid.UUID | None = _UNSET,
     account_id: uuid.UUID | None = _UNSET,
+    firm_id: uuid.UUID | None = _UNSET,
 ) -> None:
     """在 `ctx.db` 目前的交易寫入一筆稽核紀錄。
 
@@ -256,7 +259,8 @@ def record(
     - 公司：預設取 `ctx.workspace`（命令）；驗證事件沒有公司。帳號層級的公司操作以
       `company_id=` 指定；
     - 帳號：預設取 `ctx.account`；以 `account_id=` 指定（例如登入失敗、以邀請建立帳號）；
-    - 事務所：`ctx.firm_id`（以記帳士身分操作時）；
+    - 事務所：`ctx.firm_id`（以記帳士身分操作時）；帳號層級的操作以 `firm_id=` 指定
+      （例如記帳士以委任身分切換進客戶公司）；
     - IP 與 User-Agent：`ctx.request`（驗證路由），或 `track` 記下的請求（命令）。"""
     if company_id is _UNSET:
         workspace = getattr(ctx, "workspace", None)
@@ -264,6 +268,8 @@ def record(
     if account_id is _UNSET:
         account = getattr(ctx, "account", None)
         account_id = account.id if account is not None else None
+    if firm_id is _UNSET:
+        firm_id = getattr(ctx, "firm_id", None)
     request = getattr(ctx, "request", None)
     ip, agent = (
         _client_of(request) if request is not None else ctx.db.info.get(_CLIENT_KEY, (None, None))
@@ -272,7 +278,7 @@ def record(
         insert(AuditLogRow.__table__).values(  # type: ignore[attr-defined]
             company_id=company_id,
             account_id=account_id,
-            firm_id=getattr(ctx, "firm_id", None),
+            firm_id=firm_id,
             event=event,
             target_kind=target_kind,
             target_id=target_id,

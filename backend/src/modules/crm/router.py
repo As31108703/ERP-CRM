@@ -204,7 +204,10 @@ def list_records(
     ctx: CommandContext = Depends(company_read("crm:read")),
 ) -> dict[str, Any]:
     """正式模式的客戶、聯絡人分頁：`{items, next_cursor}`，範圍是 X-Company-Id 的公司。
-    `q` 以不分大小寫的「包含」比對名稱；`limit` 限制在 1–200。"""
+    `q` 以不分大小寫的「包含」比對名稱；`limit` 限制在 1–200。
+
+    依 (updated_at DESC, id) 排序：翻頁期間被修改的紀錄會移到最前面（第一頁），
+    繼續往後翻不會再出現它，要重新從第一頁讀取才看得到。"""
     q = q.strip()
     # NUL 字元無法傳給 PostgreSQL 的文字參數
     if len(q) > service.QUERY_MAX or "\x00" in q:

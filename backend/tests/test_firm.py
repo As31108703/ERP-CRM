@@ -643,8 +643,9 @@ def test_invite_mail_quota_separate_and_footer(
     寄件者名稱只以純文字出現。"""
     victim = User(cloud.app, prod_engine, "victim@example.com")
     boss = User(cloud.app, prod_engine, "boss@firm.example.com")
-    firms = [create_firm(boss, name=f"事務所{i}") for i in range(throttle.INVITE_MAIL_LIMIT + 2)]
-    for firm_id in firms:
+    firms = [create_firm(boss, name="事務所0")]
+    # 同一個事務所寄給同一個人：超過（事務所, 收件人）的額度就不寄
+    for firm_id in firms * (throttle.INVITE_MAIL_LIMIT + 2):
         res = boss.post(
             f"{FIRM}/{firm_id}/engagements/invite", {"email": victim.email}, company=None
         )
@@ -780,3 +781,85 @@ def test_pending_firm_actions_hidden_from_initiating_company_audit(
         ).all()
     assert sorted(r.event for r in rows) == ["firm.engagement_assign", "firm.engagement_decline"]
     assert all(r.company_id is None and r.firm_id == uuid.UUID(firm_id) for r in rows)
+
+
+# --- 最終修正波次 ----------------------------------------------------------------------
+
+
+def test_invite_mail_quota_per_sender_and_recipient(
+    cloud: TestClient, prod_engine: Engine, outbox: list
+):
+    """F2：邀請信的收件人額度以（發起的公司或事務所, 收件 email）計：A 事務所寄滿之後，
+    B 公司寄給同一個人仍寄得出。"""
+    victim = "victim@example.com"
+    boss = User(cloud.app, prod_engine, "boss@firm.example.com")
+    firm_a = create_firm(boss, name="甲事務所")
+    for _ in range(throttle.INVITE_MAIL_LIMIT + 2):
+        res = boss.post(f"{FIRM}/{firm_a}/engagements/invite", {"email": victim}, company=None)
+        assert res.status_code == 202
+    assert sum(m["to"] == victim for m in outbox) == throttle.INVITE_MAIL_LIMIT
+    # 同一個事務所的同仁邀請也計入同一個（事務所, 收件人）額度
+    boss.post(f"{FIRM}/{firm_a}/members/invite", {"email": victim}, company=None)
+    assert sum(m["to"] == victim for m in outbox) == throttle.INVITE_MAIL_LIMIT
+    # B 公司：成員邀請與委任邀請都寄得出
+    owner = User(cloud.app, prod_engine, "owner@example.com")
+    owner.create_company(TAX_IDS[0], name="乙公司")
+    res = owner.post("/api/v1/company/members/invite", {"email": victim, "roles": ["sales"]})
+    assert res.status_code == 200, res.text
+    assert outbox[-1]["to"] == victim
+    assert owner.post(f"{ENGAGEMENTS}/invite", {"email": victim}).status_code == 202
+    assert sum(m["to"] == victim for m in outbox) == throttle.INVITE_MAIL_LIMIT + 2
+
+
+def test_invite_mail_global_recipient_cap(cloud: TestClient, prod_engine: Engine):
+    """F2：每個收件 email 另有全域每小時上限；單一發起方超過自己的額度後不再消耗全域額度。"""
+    from src.core import clock
+
+    now = clock.utcnow()
+    key = "victim@example.com"
+    with Session(prod_engine) as db:
+        noisy = uuid.uuid4()
+        for _ in range(throttle.INVITE_MAIL_GLOBAL_LIMIT * 2):
+            throttle.allow_invite_mail(db, noisy, key, now)
+        scopes = [uuid.uuid4() for _ in range(throttle.INVITE_MAIL_GLOBAL_LIMIT)]
+        allowed = [
+            throttle.allow_invite_mail(db, scope, key, now)
+            for scope in scopes
+            for _ in range(throttle.INVITE_MAIL_LIMIT)
+        ]
+        total = throttle.INVITE_MAIL_LIMIT + sum(allowed)
+        assert total == throttle.INVITE_MAIL_GLOBAL_LIMIT
+        # 其他收件人不受影響
+        assert throttle.allow_invite_mail(db, uuid.uuid4(), "other@example.com", now)
+        db.rollback()
+
+
+def test_switch_into_client_company_audits_firm(
+    cloud: TestClient, prod_engine: Engine, outbox: list
+):
+    """F3：記帳士以委任身分切進客戶公司，company.switch 稽核紀錄帶事務所 id；
+    F4：公司的稽核頁回傳事務所名稱。"""
+    owner, boss, staff, firm_id = setup_parties(cloud, prod_engine, outbox)
+    eid = engage_by_company(owner, boss, firm_id)
+    assert assign(boss, firm_id, eid, staff).status_code == 200
+    res = staff.post("/api/v1/company/switch", {"company_id": owner.company_id}, company=None)
+    assert res.status_code == 200, res.text
+    with prod_engine.connect() as conn:
+        row = conn.execute(
+            text(
+                "SELECT firm_id, company_id FROM audit_log"
+                " WHERE event = 'company.switch' AND account_id = :a"
+            ),
+            {"a": staff.account_id},
+        ).one()
+    assert row.firm_id == uuid.UUID(firm_id)
+    assert row.company_id == uuid.UUID(owner.company_id)
+    # 公司自己的 owner 切換時不帶事務所
+    assert owner.post("/api/v1/company/switch", {"company_id": owner.company_id}, company=None)
+    items = owner.get("/api/v1/company/audit").json()["items"]
+    switches = [i for i in items if i["event"] == "company.switch"]
+    by_actor = {i["actor"]["id"]: i for i in switches}
+    assert by_actor[str(staff.account_id)]["firm"] == {"id": firm_id, "name": "大明記帳事務所"}
+    assert by_actor[str(owner.account_id)]["firm"] is None
+    assign_item = next(i for i in items if i["event"] == "firm.engagement_assign")
+    assert assign_item["firm"] == {"id": firm_id, "name": "大明記帳事務所"}

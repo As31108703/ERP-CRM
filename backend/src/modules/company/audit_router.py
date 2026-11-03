@@ -38,7 +38,7 @@ _COLUMNS = "a.id, a.at, a.account_id, a.firm_id, a.event, a.target_kind, a.targe
 )
 # 兩段各自依索引取前 n 筆再合併：公司的紀錄，以及成員在成員期間的驗證事件
 _QUERY = f"""
-SELECT u.*, acc.display_name
+SELECT u.*, acc.display_name, f.name AS firm_name
 FROM (
     (SELECT {_COLUMNS} FROM audit_log a
      WHERE a.company_id = :company {{filters}}
@@ -51,6 +51,7 @@ FROM (
      ORDER BY a.at DESC, a.id DESC LIMIT :n)
 ) u
 LEFT JOIN account acc ON acc.id = u.account_id
+LEFT JOIN firm f ON f.id = u.firm_id
 ORDER BY u.at DESC, u.id DESC
 LIMIT :n
 """
@@ -107,8 +108,9 @@ def _item(row: Any) -> dict[str, Any]:
             if row.account_id is not None
             else None
         ),
-        # 事務所的名稱在記帳事務所（Task 7）加入後補上
-        "firm": {"id": str(row.firm_id), "name": None} if row.firm_id is not None else None,
+        "firm": (
+            {"id": str(row.firm_id), "name": row.firm_name} if row.firm_id is not None else None
+        ),
         "event": row.event,
         "event_kind": _event_kind(row.event),
         "event_label": audit.AUTH_EVENTS.get(row.event),

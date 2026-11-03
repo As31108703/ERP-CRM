@@ -331,14 +331,15 @@ def _lock_companies(db: Session, company_ids: list[uuid.UUID]) -> None:
 def _queue(
     mails: list[tuple[str, str, str]],
     db: Session,
+    scope_id: uuid.UUID,
     email: str,
     key: str,
     now: datetime,
     mail: tuple[str, str],
 ) -> None:
-    """排入提交後寄出的邀請信，信尾加上代寄聲明。邀請信有自己的收件人額度（與驗證、重設密碼
-    信分開），超過時不寄，回應不變。"""
-    if throttle.allow_invite_mail(db, key, now):
+    """排入提交後寄出的邀請信，信尾加上代寄聲明。邀請信有自己的收件人額度，以發起的公司或
+    事務所（`scope_id`）與收件人計算（與驗證、重設密碼信分開），超過時不寄，回應不變。"""
+    if throttle.allow_invite_mail(db, scope_id, key, now):
         subject, content = mail
         mails.append((email, subject, content + auth_service.INVITE_FOOTER))
 
@@ -549,7 +550,15 @@ def invite_member(
     )
     ctx.db.add(row)
     ctx.db.flush()
-    _queue(ctx.mails, ctx.db, email, key, ctx.now, _member_invite_mail(ctx.settings, firm, token))
+    _queue(
+        ctx.mails,
+        ctx.db,
+        firm_id,
+        email,
+        key,
+        ctx.now,
+        _member_invite_mail(ctx.settings, firm, token),
+    )
     _audit_firm_event(
         ctx,
         action="firm.member_invite",
@@ -778,10 +787,10 @@ def invite_company(
             )
     if not companies:
         mail = _join_platform_mail(ctx.settings, firm.name, "公司")
-        _queue(ctx.mails, ctx.db, email, key, ctx.now, mail)
+        _queue(ctx.mails, ctx.db, firm_id, email, key, ctx.now, mail)
     elif created:
         mail = _engagement_mail(ctx.settings, firm.name, created)
-        _queue(ctx.mails, ctx.db, email, key, ctx.now, mail)
+        _queue(ctx.mails, ctx.db, firm_id, email, key, ctx.now, mail)
     return SENT
 
 
@@ -838,10 +847,10 @@ def invite_firm(ctx: CommandContext, body: dict[str, Any]) -> None:
             created.append(firm.name)
     if not firms:
         mail = _join_platform_mail(ctx.settings, company.company_name, "記帳事務所")
-        _queue(ctx.mails, ctx.db, email, key, ctx.now, mail)
+        _queue(ctx.mails, ctx.db, company.id, email, key, ctx.now, mail)
     elif created:
         mail = _engagement_mail(ctx.settings, company.company_name, created)
-        _queue(ctx.mails, ctx.db, email, key, ctx.now, mail)
+        _queue(ctx.mails, ctx.db, company.id, email, key, ctx.now, mail)
 
 
 def _invite_missing() -> Problem:

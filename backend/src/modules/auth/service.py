@@ -309,6 +309,8 @@ def session_payload(
     return {
         "account": _account_out(account),
         "csrf": session.csrf,
+        # 工作階段的 id（不是權杖）：前端以它判斷暫存的寫入是不是這個工作階段送出的
+        "session_id": str(session.id),
         "companies": companies,
         "firms": firms,
         "active_company_id": (
@@ -674,7 +676,41 @@ def logout_all(ctx: AuthContext, _body: dict[str, Any]) -> dict[str, str]:
     """作廢這個帳號的其他工作階段，目前的保留。"""
     account, session = ctx.require()
     _drop_sessions(ctx.db, account.id, keep=session.id)
+    _audit(ctx, "auth.logout_all", account)
     return {"status": "ok"}
+
+
+# --- 個人資料 ------------------------------------------------------------------------
+
+
+def update_profile(ctx: AuthContext, body: dict[str, Any]) -> dict[str, Any]:
+    """`PATCH /auth/me {display_name}`：修改自己的顯示名稱，回傳與 me 相同的內容。
+    顯示名稱是個資，稽核紀錄只記已變更；名稱沒有變時不寫稽核。"""
+    account, session = ctx.require()
+    if set(body) != {"display_name"}:
+        raise Problem(422, "payload_invalid", "請填寫顯示名稱")
+    name = parse_display_name(body["display_name"])
+    locked = _account_by_id(ctx.db, account.id, lock=True)
+    assert locked is not None
+    if locked.display_name != name:
+        changes = audit.diff(
+            {"display_name": locked.display_name},
+            {"display_name": name},
+            frozenset({"display_name"}),
+        )
+        locked.display_name = name
+        ctx.db.add(locked)
+        ctx.db.flush()
+        audit.record(
+            ctx,
+            "auth.profile_updated",
+            "account",
+            str(locked.id),
+            changes,
+            account_id=locked.id,
+            company_id=None,
+        )
+    return session_payload(ctx.db, locked, session, ctx.settings)
 
 
 # --- 密碼 ----------------------------------------------------------------------------
