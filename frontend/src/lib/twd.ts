@@ -5,21 +5,23 @@
 
 const GROUP = /\B(?=(\d{3})+(?!\d))/g;
 
+/** 金額必須是安全整數；NaN、小數或超過 2^53 直接丟出 RangeError，不默默顯示成 0（對應後端的 TypeError）。 */
 function safeInt(n: number): number {
-  return Number.isSafeInteger(n) ? n : 0;
+  if (!Number.isSafeInteger(n)) throw new RangeError(`金額必須是安全整數：${n}`);
+  return n;
 }
 
 function withSign(negative: boolean, body: string): string {
   return `${negative ? "-" : ""}NT$ ${body}`;
 }
 
-/** 元 → "NT$ 1,234"；負數為 "-NT$ 1,234"。非整數視為 0。 */
+/** 元 → "NT$ 1,234"；負數為 "-NT$ 1,234"。非安全整數丟出 RangeError。 */
 export function formatTwd(dollars: number): string {
   const value = safeInt(dollars);
   return withSign(value < 0, Math.abs(value).toString().replace(GROUP, ","));
 }
 
-/** 分 → "NT$ 12.50"；負數為 "-NT$ 12.50"。非整數視為 0。 */
+/** 分 → "NT$ 12.50"；負數為 "-NT$ 12.50"。非安全整數丟出 RangeError。 */
 export function formatCents(cents: number): string {
   const value = safeInt(cents);
   const abs = Math.abs(value);

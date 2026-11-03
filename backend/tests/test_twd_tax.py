@@ -9,6 +9,7 @@ from src.core.tax import DEFAULT_TAX_RATE, add_tax, split_inclusive
 from src.core.twd import format_twd, line_total_cents, round_dollars
 
 
+# 本模組必須維持不碰資料庫：只測純函式，若日後加入需要資料庫的測試，請移除這個覆寫或改放其他檔案
 @pytest.fixture(autouse=True)
 def _truncate_tables() -> Iterator[None]:
     # 覆寫 conftest 的同名 autouse fixture：這裡只測純函式，不需要建立測試資料庫
@@ -72,3 +73,23 @@ def test_format_twd() -> None:
     assert format_twd(1234) == "NT$ 1,234"
     assert format_twd(-1234) == "-NT$ 1,234"
     assert format_twd(0) == "NT$ 0"
+
+
+def test_negative_amounts_are_symmetric() -> None:
+    assert add_tax(-10, "taxable") == (-10, -1, -11)
+    assert split_inclusive(-1050, "taxable") == (-1000, -50, -1050)
+    assert split_inclusive(-30, "taxable") == (-29, -1, -30)
+
+
+def test_float_rate_rejected() -> None:
+    with pytest.raises(TypeError):
+        add_tax(1000, "taxable", 0.05)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        split_inclusive(1050, "taxable", 0.05)  # type: ignore[arg-type]
+    assert add_tax(1000, "taxable", "0.05") == (1000, 50, 1050)  # type: ignore[arg-type]
+
+
+def test_very_large_amounts_round_without_error() -> None:
+    big = 10**40
+    assert round_dollars(big * 100 + 50) == big + 1
+    assert add_tax(big, "taxable") == (big, big // 20, big + big // 20)
