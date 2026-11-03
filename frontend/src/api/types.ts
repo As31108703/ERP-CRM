@@ -280,3 +280,61 @@ export interface Guide {
   flow_total: number;
   flow_done: number;
 }
+
+// ── 正式模式：健康檢查、帳號與公司（後端 /api/health、/api/v1/auth、/api/v1/company） ──
+
+export type AppMode = "simulation" | "production";
+export type Deployment = "cloud" | "self_hosted";
+
+/** `/api/health`：只有正式模式才帶 `mode` 與 `deployment`；沒有這兩個欄位即為模擬模式。 */
+export interface HealthResponse {
+  name?: string;
+  version?: string;
+  simulation?: boolean;
+  currency?: string;
+  mode?: AppMode;
+  deployment?: Deployment;
+}
+
+export interface AuthAccount {
+  id: string;
+  email: string;
+  display_name: string;
+  email_verified: boolean;
+  totp_enabled: boolean;
+}
+
+export interface CompanySummary {
+  id: string;
+  name: string;
+  tax_id: string | null;
+  roles: string[];
+  [extra: string]: unknown;
+}
+
+/** 登入、`/auth/me` 與以邀請建立帳號的回應：帳號、csrf、可進入的公司與事務所。 */
+export interface SessionPayload {
+  account: AuthAccount;
+  csrf: string;
+  companies: CompanySummary[];
+  firms: Record<string, unknown>[];
+  active_company_id: string | null;
+}
+
+export interface CompanyInfo {
+  id: string;
+  name: string;
+  tax_id: string | null;
+  industry: string;
+}
+
+/** 正式模式的 `GET /api/v1/workspace/view`：沒有快照、版本號與報表。 */
+export interface ProductionView {
+  mode: "production";
+  company: CompanyInfo;
+  roles: string[];
+  permissions: string[];
+  modules: string[];
+  guide: unknown;
+  csrf: string;
+}

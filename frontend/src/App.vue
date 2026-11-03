@@ -1,9 +1,12 @@
 <script setup lang="ts">
-import { computed, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import { RouterView, useRoute, useRouter } from "vue-router";
+import { PENDING_UNVERIFIABLE } from "./api/client";
 import { pendingStorageVolatile } from "./api/pending";
+import AuthLayout from "./modules/auth/AuthLayout.vue";
 import GlobalSearch from "./modules/overview/GlobalSearch.vue";
 import QuickCreate from "./modules/overview/QuickCreate.vue";
+import { useAuthStore } from "./stores/auth";
 import { useGuideStore } from "./stores/guide";
 import { useUiStore } from "./stores/ui";
 import { NO_VIEW_BLOCKED, useWorkspaceStore } from "./stores/workspace";
@@ -14,6 +17,23 @@ const store = useWorkspaceStore();
 const ui = useUiStore();
 const route = useRoute();
 const router = useRouter();
+const auth = useAuthStore();
+/** 正式模式的登入、註冊與信件連結頁：不用工作台外殼。 */
+const bare = computed(() => auth.isProduction && (route.meta.auth === "guest" || route.meta.auth === "public"));
+/** 帳號設定、建立公司：需要登入但不需要公司資料，不等 view。 */
+const accountPage = computed(() => auth.isProduction && route.meta.auth === "account");
+
+// 登入狀態無法確認時的「重新讀取」：再確認一次，成功後以目前路由重新導覽讓守衛決定去處
+const checking = ref(false);
+async function retryCheck(): Promise<void> {
+  checking.value = true;
+  try {
+    await auth.retryCheck();
+    if (!auth.checkError) await router.replace({ path: route.path, query: route.query, hash: route.hash, force: true });
+  } finally {
+    checking.value = false;
+  }
+}
 const volatile = computed(() => store.pending !== null && pendingStorageVolatile());
 const targeted = computed(
   () =>
@@ -47,8 +67,26 @@ function clearTarget(): void {
 </script>
 
 <template>
-  <AppShell @search="ui.openSearch()" @quick-create="ui.openQuickCreate()">
+  <AuthLayout v-if="bare || auth.checkError">
+    <section v-if="auth.checkError" class="auth-check" role="alert" data-testid="auth-check-failed">
+      <p>{{ auth.checkError }}。伺服器可能暫時忙碌，或網路不穩。</p>
+      <button type="button" class="btn btn--primary" :disabled="checking" data-testid="auth-check-retry" @click="retryCheck">
+        重新讀取
+      </button>
+    </section>
+    <RouterView v-else />
+  </AuthLayout>
+  <AppShell v-else @search="ui.openSearch()" @quick-create="ui.openQuickCreate()">
     <template #notices>
+      <Toast
+        v-if="store.pendingDropped"
+        tone="warn"
+        dismissible
+        data-testid="pending-dropped"
+        @dismiss="store.dismissPendingDropped()"
+      >
+        {{ PENDING_UNVERIFIABLE }}。
+      </Toast>
       <template v-if="store.loaded">
         <Toast v-if="store.error && !store.loadFailed" tone="danger" title="操作尚未完成">
           {{ store.error }}
@@ -71,14 +109,17 @@ function clearTarget(): void {
         </Toast>
       </template>
     </template>
-    <p v-if="!store.loaded" class="app-loading">
+    <RouterView v-if="accountPage" />
+    <p v-else-if="!store.loaded" class="app-loading">
       <span class="app-loading__orbit" aria-hidden="true" />
-      準備你的測試工作區
+      {{ auth.isProduction ? "正在讀取公司資料" : "準備你的測試工作區" }}
     </p>
     <section v-else-if="store.loadFailed" class="app-failed" role="alert" data-testid="load-failed">
-      <h1 class="app-failed__title">無法取得工作區狀態</h1>
+      <h1 class="app-failed__title">{{ auth.isProduction ? "無法取得公司資料" : "無法取得工作區狀態" }}</h1>
       <p>{{ store.error || NO_VIEW_BLOCKED }}</p>
-      <p class="app-failed__note">工作區資料沒有變動，請稍候再按「重新讀取」。</p>
+      <p class="app-failed__note">
+        {{ auth.isProduction ? "資料沒有變動，請稍候再按「重新讀取」。" : "工作區資料沒有變動，請稍候再按「重新讀取」。" }}
+      </p>
       <button type="button" class="btn btn--primary" data-testid="load-retry" :disabled="store.busy" @click="store.refresh()">
         重新讀取
       </button>
@@ -92,6 +133,18 @@ function clearTarget(): void {
 </template>
 
 <style scoped>
+.auth-check {
+  display: grid;
+  gap: 12px;
+  justify-items: start;
+  max-width: 440px;
+  padding: 16px 18px;
+  border-left: 3px solid var(--danger);
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+}
+.auth-check p {
+  margin: 0;
+}
 .app-loading {
   display: flex;
   align-items: center;

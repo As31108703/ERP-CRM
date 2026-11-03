@@ -1,6 +1,7 @@
 import { createApp } from "vue";
 import { createPinia } from "pinia";
 import App from "./App.vue";
+import { captureLinkToken } from "./lib/linkToken";
 import { createAppRouter } from "./router";
 import { usePreferencesStore } from "./stores/preferences";
 import "./themes/tokens.css";
@@ -11,5 +12,7 @@ const pinia = createPinia();
 app.use(pinia);
 // 先建立偏好 store，讓 <html data-theme-id/data-theme/data-density> 在第一次繪製前就套好。
 usePreferencesStore(pinia);
+// 信件連結（/verify#token=…）：建立 hash 路由前先取出權杖並清掉網址中的權杖
+captureLinkToken();
 app.use(createAppRouter());
 app.mount("#app");

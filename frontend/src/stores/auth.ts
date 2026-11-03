@@ -1,0 +1,309 @@
+import { defineStore } from "pinia";
+import { computed, ref } from "vue";
+import { accountPost, ApiError, dropPending, get, setAccountId, setCompanyId, setCsrf, setMode } from "../api/client";
+import type { AppMode, AuthAccount, CompanySummary, Deployment, HealthResponse, SessionPayload } from "../api/types";
+import { useGuideStore } from "./guide";
+import { useWorkspaceStore } from "./workspace";
+
+/** 登入狀態暫時無法確認（後端 5xx、429 或網路錯誤）時的說明；這時不把使用者送去登入頁。 */
+export const CHECK_FAILED = "無法確認登入狀態，請重新讀取";
+
+export const AUTH_API = {
+  health: "/api/health",
+  me: "/api/v1/auth/me",
+  login: "/api/v1/auth/login",
+  logout: "/api/v1/auth/logout",
+  logoutAll: "/api/v1/auth/logout-all",
+  register: "/api/v1/auth/register",
+  verify: "/api/v1/auth/verify",
+  forgot: "/api/v1/auth/password/forgot",
+  reset: "/api/v1/auth/password/reset",
+  change: "/api/v1/auth/password/change",
+  totpSetup: "/api/v1/auth/totp/setup",
+  totpEnable: "/api/v1/auth/totp/enable",
+  totpDisable: "/api/v1/auth/totp/disable",
+  companySwitch: "/api/v1/company/switch",
+  inviteAccept: "/api/v1/company/invitations/accept",
+  inviteSignup: "/api/v1/company/invitations/signup",
+} as const;
+
+export interface LoginInput {
+  email: string;
+  password: string;
+  /** 兩步驟驗證碼或備用碼；後端回 `totp_required` 之後才需要。 */
+  totp?: string;
+}
+
+/** `POST /company/switch`、`/company`、`/invitations/accept` 的回應都帶新的 csrf。 */
+interface CsrfRotated {
+  csrf: string;
+  active_company_id?: string;
+  company?: { id: string };
+}
+
+/**
+ * 模式與帳號狀態。
+ * - 模式由 `/api/health` 決定：沒有 `mode` 欄位（或讀取失敗）視為模擬模式，所有畫面照舊。
+ * - 正式模式：帳號、可進入的公司與事務所、目前公司；csrf 與 `X-Company-Id` 交給 api client。
+ */
+export const useAuthStore = defineStore("auth", () => {
+  const mode = ref<AppMode>("simulation");
+  const deployment = ref<Deployment | null>(null);
+  const account = ref<AuthAccount | null>(null);
+  const companies = ref<CompanySummary[]>([]);
+  const firms = ref<Record<string, unknown>[]>([]);
+  const activeCompanyId = ref<string | null>(null);
+  /** 已向後端確認過登入狀態（`/auth/me`）。 */
+  const checked = ref(false);
+  /** 確認登入狀態失敗（不是 401）：App 顯示說明與「重新讀取」。 */
+  const checkError = ref("");
+  /** 因 401 `auth_required` 被登出（工作階段過期或被作廢），登入頁顯示說明。 */
+  const sessionExpired = ref(false);
+
+  const isProduction = computed(() => mode.value === "production");
+  const isAuthenticated = computed(() => account.value !== null);
+  /** 自架版不開放註冊（後端 404）；不知道部署方式時也不顯示。 */
+  const canRegister = computed(() => isProduction.value && deployment.value === "cloud");
+  const activeCompany = computed(() => companies.value.find((c) => c.id === activeCompanyId.value) ?? null);
+
+  // api client 的模式、帳號與公司是模組層級的狀態；store 建立時與預設值同步
+  setMode(mode.value);
+  setCompanyId(null);
+  setAccountId(null);
+
+  let healthLoad: Promise<void> | null = null;
+  let meLoad: Promise<SessionPayload | null> | null = null;
+
+  function setModeValue(next: AppMode): void {
+    mode.value = next;
+    setMode(next);
+  }
+
+  function setActiveCompany(id: string | null): void {
+    activeCompanyId.value = id;
+    setCompanyId(id);
+  }
+
+  /** 讀取 `/api/health` 決定模式（只讀一次）。讀取失敗時維持模擬模式，與舊版前端相同。 */
+  function loadHealth(): Promise<void> {
+    healthLoad ??= (async () => {
+      try {
+        const h = await get<HealthResponse>(AUTH_API.health);
+        if (h?.mode === "production") {
+          deployment.value = h.deployment === "self_hosted" || h.deployment === "cloud" ? h.deployment : null;
+          setModeValue("production");
+        }
+      } catch (err) {
+        // 讀不到健康檢查：這次維持模擬模式。正式後端之後的請求會回 401 auth_required，由 expire() 改為正式模式。
+        // 暫時性的失敗（網路、5xx、429）不記住結果，下次換頁時再讀一次；404 代表沒有這個端點，視為模擬模式。
+        const status = err instanceof ApiError ? err.status : 0;
+        if (status === 0 || status === 429 || status >= 500) healthLoad = null;
+      }
+    })();
+    return healthLoad;
+  }
+
+  /**
+   * 路由守衛等待這裡：先決定模式，正式模式再確認登入狀態（只確認一次）。
+   * 確認失敗但不是 401 時記在 `checkError`，不當成未登入。
+   */
+  async function ready(): Promise<void> {
+    await loadHealth();
+    if (!isProduction.value || checked.value || checkError.value) return;
+    try {
+      await me();
+    } catch {
+      checkError.value = CHECK_FAILED;
+    }
+  }
+
+  /** 「重新讀取」：清掉上次的失敗，再確認一次。 */
+  async function retryCheck(): Promise<void> {
+    checkError.value = "";
+    await ready();
+  }
+
+  /**
+   * 換帳號、登出、工作階段失效或換公司：丟掉上一份公司資料與引導狀態；未確認的寫入不再重送
+   * （收據屬於原本的工作階段與公司），有丟掉時提示使用者先檢查資料。
+   */
+  function resetData(): void {
+    const dropped = dropPending();
+    useWorkspaceStore().reset({ droppedPending: dropped });
+    useGuideStore().reset();
+  }
+
+  /** 套用登入（或 me、以邀請建立帳號）的回應：帳號、公司、csrf 與目前公司。 */
+  function applySession(payload: SessionPayload): void {
+    const prevAccount = account.value?.id ?? null;
+    const prevCompany = activeCompanyId.value;
+    account.value = payload.account;
+    setAccountId(payload.account?.id ?? null);
+    companies.value = Array.isArray(payload.companies) ? payload.companies : [];
+    firms.value = Array.isArray(payload.firms) ? payload.firms : [];
+    checked.value = true;
+    sessionExpired.value = false;
+    setCsrf(payload.csrf);
+    // 後端記住的「上次停在哪家公司」不在清單中（例如已被移除）時，改用第一家
+    const remembered = payload.active_company_id;
+    const known = companies.value.some((c) => c.id === remembered);
+    setActiveCompany(known ? remembered : (companies.value[0]?.id ?? null));
+    const accountChanged = prevAccount !== null && prevAccount !== payload.account?.id;
+    const companyChanged = prevCompany !== null && prevCompany !== activeCompanyId.value;
+    if (accountChanged || companyChanged) resetData();
+  }
+
+  function clear(): void {
+    account.value = null;
+    setAccountId(null);
+    companies.value = [];
+    firms.value = [];
+    setActiveCompany(null);
+    setCsrf("");
+    resetData();
+  }
+
+  /** 確認登入狀態；未登入（401）時清除帳號並回傳 null，其他錯誤照樣丟出。 */
+  function me(): Promise<SessionPayload | null> {
+    meLoad ??= (async () => {
+      try {
+        const payload = await get<SessionPayload>(AUTH_API.me);
+        applySession(payload);
+        return payload;
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          clear();
+          checked.value = true;
+          return null;
+        }
+        throw err;
+      } finally {
+        meLoad = null;
+      }
+    })();
+    return meLoad;
+  }
+
+  async function login(input: LoginInput): Promise<SessionPayload> {
+    const body: Record<string, string> = { email: input.email, password: input.password };
+    if (input.totp) body.totp = input.totp;
+    const payload = await accountPost<SessionPayload>(AUTH_API.login, body);
+    // 每次登入都是新的工作階段：上一個工作階段的資料與未確認的寫入一律丟掉
+    resetData();
+    applySession(payload);
+    return payload;
+  }
+
+  /** 登出這個瀏覽器；工作階段已失效（401）也視為完成。 */
+  async function logout(): Promise<void> {
+    try {
+      await accountPost(AUTH_API.logout);
+    } catch (err) {
+      if (!(err instanceof ApiError && err.status === 401)) throw err;
+    }
+    clear();
+    checked.value = true;
+  }
+
+  /** 作廢其他所有裝置的登入，再登出這個瀏覽器。 */
+  async function logoutAll(): Promise<void> {
+    await accountPost(AUTH_API.logoutAll);
+    await logout();
+  }
+
+  /** 套用輪換後的 csrf，並把回應中的公司設為目前公司。 */
+  function applyRotation(res: CsrfRotated, companyId: string | null = null): void {
+    setCsrf(res.csrf);
+    const id = res.active_company_id ?? res.company?.id ?? companyId;
+    if (id && id !== activeCompanyId.value) {
+      setActiveCompany(id);
+      resetData();
+    }
+  }
+
+  /**
+   * 切換公司：後端記住這家公司並輪換 csrf。之後的請求都帶新的 `X-Company-Id`；
+   * 畫面資料由呼叫端重新讀取（workspace store 的 refresh）。
+   */
+  async function switchCompany(id: string): Promise<void> {
+    const res = await accountPost<CsrfRotated>(AUTH_API.companySwitch, { company_id: id });
+    applyRotation(res, id);
+  }
+
+  /**
+   * 已登入時接受邀請；成功後以這家公司為目前公司，再重新讀取公司清單。
+   * 重新讀取失敗時（邀請已經接受了）先把這家公司加進清單，讓使用者仍能進入。
+   */
+  async function acceptInvitation(token: string): Promise<void> {
+    const res = await accountPost<CsrfRotated & { company: CompanySummary; roles?: string[] }>(AUTH_API.inviteAccept, { token });
+    if (res.company && !companies.value.some((c) => c.id === res.company.id)) {
+      companies.value = [...companies.value, { id: res.company.id, name: res.company.name, tax_id: res.company.tax_id ?? null, roles: res.roles ?? [] }];
+    }
+    applyRotation(res);
+    try {
+      const payload = await get<SessionPayload>(AUTH_API.me);
+      applySession({ ...payload, active_company_id: res.company?.id ?? payload.active_company_id });
+    } catch {
+      // 清單稍後（下次 me）再更新；邀請已接受，csrf 與公司已套用
+    }
+  }
+
+
+  /** 還沒有帳號：以邀請連結設定密碼與名稱，成功後直接登入。 */
+  async function signupWithInvitation(token: string, password: string, displayName: string): Promise<void> {
+    const payload = await accountPost<SessionPayload>(AUTH_API.inviteSignup, {
+      token,
+      password,
+      display_name: displayName,
+    });
+    resetData();
+    applySession(payload);
+  }
+
+  /**
+   * 收到 401 `auth_required`：清除帳號，登入頁顯示「登入已失效」。
+   * 健康檢查讀不到而暫時當成模擬模式時，這個回應代表後端其實是正式模式。
+   */
+  function expire(): void {
+    if (!isProduction.value) setModeValue("production");
+    if (account.value !== null) sessionExpired.value = true;
+    clear();
+    checked.value = true;
+  }
+
+  function updateAccount(patch: Partial<AuthAccount>): void {
+    if (account.value) account.value = { ...account.value, ...patch };
+  }
+
+  return {
+    mode,
+    deployment,
+    account,
+    companies,
+    firms,
+    activeCompanyId,
+    checked,
+    checkError,
+    sessionExpired,
+    isProduction,
+    isAuthenticated,
+    canRegister,
+    activeCompany,
+    loadHealth,
+    ready,
+    retryCheck,
+    resetData,
+    applySession,
+    me,
+    login,
+    logout,
+    logoutAll,
+    switchCompany,
+    acceptInvitation,
+    signupWithInvitation,
+    applyRotation,
+    expire,
+    clear,
+    updateAccount,
+  };
+});
