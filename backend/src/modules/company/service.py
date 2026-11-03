@@ -19,6 +19,7 @@ from typing import Any
 
 from sqlalchemy import delete, func, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlmodel import Session, col, select
 
 from src.config.settings import Settings
@@ -100,8 +101,13 @@ def _only_keys(
     )
 
 
-def companies_of(db: Session, account_id: uuid.UUID) -> list[dict[str, Any]]:
-    """帳號有效成員資格的公司（未封存），含角色；依公司名稱排序。"""
+def companies_of(
+    db: Session, account_id: uuid.UUID, deployment: str = "cloud"
+) -> list[dict[str, Any]]:
+    """帳號有效成員資格的公司（未封存），含角色；依公司名稱排序。
+
+    角色依部署過濾（`permissions.direct_roles`）：雲端版直接寫在成員角色裡的 bookkeeper
+    不算，只剩這個角色的公司不列出。"""
     rows = db.execute(
         text(
             """
@@ -112,11 +118,12 @@ def companies_of(db: Session, account_id: uuid.UUID) -> list[dict[str, Any]]:
             JOIN membership_role r ON r.company_id = m.company_id AND r.account_id = m.account_id
             WHERE m.account_id = :account AND m.status = 'active'
               AND w.archived_at IS NULL AND w.tax_id IS NOT NULL
+              AND r.role = ANY(:roles)
             GROUP BY w.id, w.company_name, w.tax_id
             ORDER BY w.company_name, w.id
             """
         ),
-        {"account": account_id},
+        {"account": account_id, "roles": list(permissions.assignable_roles(deployment))},
     )
     return [
         {"id": str(r.id), "name": r.company_name, "tax_id": r.tax_id, "roles": list(r.roles)}
@@ -124,14 +131,24 @@ def companies_of(db: Session, account_id: uuid.UUID) -> list[dict[str, Any]]:
     ]
 
 
-def _set_active_company(db: Session, session: AuthSessionRow, company_id: uuid.UUID) -> None:
-    db.execute(
+def _set_active_company(db: Session, session: AuthSessionRow, company_id: uuid.UUID) -> str:
+    """記住目前的公司並輪換 csrf（§5.6：登入與切換公司時輪換），回傳新的 csrf。
+
+    在公司列鎖之後執行（鎖的順序：公司列 → 工作階段列）；工作階段已被並行的請求作廢時
+    401 auth_required。"""
+    csrf = token_hex(32)
+    updated = db.execute(
         update(AuthSessionRow)
         .where(AuthSessionRow.id == session.id)  # type: ignore[arg-type]
-        .values(active_company_id=company_id)
+        .values(active_company_id=company_id, csrf=csrf)
+        .returning(AuthSessionRow.id)  # type: ignore[arg-type]
         .execution_options(synchronize_session=False)
-    )
-    session.active_company_id = company_id
+    ).first()
+    if updated is None:
+        raise Problem(401, "auth_required", "請先登入")
+    set_committed_value(session, "active_company_id", company_id)
+    set_committed_value(session, "csrf", csrf)
+    return csrf
 
 
 def _lock_company(db: Session, company_id: uuid.UUID) -> WorkspaceRow | None:
@@ -232,8 +249,8 @@ def create(ctx: auth_service.AuthContext, body: dict[str, Any]) -> dict[str, Any
         industry=body.get("industry"),
         now=ctx.now,
     )
-    _set_active_company(ctx.db, session, company.id)
-    return {"company": company_out(company), "roles": [permissions.OWNER]}
+    csrf = _set_active_company(ctx.db, session, company.id)
+    return {"company": company_out(company), "roles": [permissions.OWNER], "csrf": csrf}
 
 
 # --- 切換公司 ------------------------------------------------------------------------
@@ -247,15 +264,10 @@ def switch(ctx: auth_service.AuthContext, body: dict[str, Any]) -> dict[str, Any
     company_id = _parse_uuid(body["company_id"])
     if company_id is None:
         raise permissions.company_missing()
-    roles, _firm = permissions.effective_roles(ctx.db, account.id, company_id)
-    csrf = token_hex(32)
-    ctx.db.execute(
-        update(AuthSessionRow)
-        .where(AuthSessionRow.id == session.id)  # type: ignore[arg-type]
-        .values(active_company_id=company_id, csrf=csrf)
-        .execution_options(synchronize_session=False)
+    roles, _firm = permissions.effective_roles(
+        ctx.db, account.id, company_id, deployment=ctx.settings.app.deployment
     )
-    session.active_company_id, session.csrf = company_id, csrf
+    csrf = _set_active_company(ctx.db, session, company_id)
     return {"active_company_id": str(company_id), "csrf": csrf, "roles": sorted(roles)}
 
 
@@ -317,6 +329,13 @@ def members(ctx: CommandContext) -> dict[str, Any]:
         }
         for membership, account in rows
     ]
+    return {"members": member_list}
+
+
+def pending_invitations(ctx: CommandContext) -> dict[str, Any]:
+    """`GET /invitations`：尚未接受、未作廢、未過期的邀請（不含權杖）。需要
+    company:manage_members（含受邀人的 email）。"""
+    company = ctx.require_workspace()
     invitations = ctx.db.exec(
         select(InvitationRow)
         .where(
@@ -328,7 +347,6 @@ def members(ctx: CommandContext) -> dict[str, Any]:
         .order_by(col(InvitationRow.created_at))
     ).all()
     return {
-        "members": member_list,
         "invitations": [
             {
                 "id": str(inv.id),
@@ -338,8 +356,35 @@ def members(ctx: CommandContext) -> dict[str, Any]:
                 "expires_at": clock.iso(inv.expires_at),
             }
             for inv in invitations
-        ],
+        ]
     }
+
+
+def revoke_invitation(ctx: CommandContext, body: dict[str, Any], invitation_id: str) -> str:
+    """`DELETE /invitations/{id}`：作廢尚未接受的邀請（記下 revoked_at，紀錄保留）。
+    不存在、屬於其他公司、已接受或已作廢時 404 invitation_missing。"""
+    _only_keys(body, set())
+    company = ctx.require_workspace()
+    target = _parse_uuid(invitation_id)
+    row = (
+        ctx.db.exec(
+            select(InvitationRow)
+            .where(
+                InvitationRow.id == target,
+                InvitationRow.company_id == company.id,
+                col(InvitationRow.accepted_at).is_(None),
+                col(InvitationRow.revoked_at).is_(None),
+            )
+            .with_for_update()
+        ).first()
+        if target is not None
+        else None
+    )
+    if row is None:
+        raise Problem(404, "invitation_missing", "找不到這份邀請")
+    row.revoked_at = ctx.now
+    ctx.db.add(row)
+    return str(row.id)
 
 
 def _active_membership(
@@ -356,7 +401,8 @@ def _member_missing() -> Problem:
 
 
 def _ensure_other_owner(db: Session, company_id: uuid.UUID) -> None:
-    """要降級或移除一位 owner 時，公司必須還有另一位有效的 owner，否則 409 last_owner。"""
+    """要降級或移除一位 owner 時，公司必須還有另一位有效（成員資格 active、帳號未停用）的
+    owner，否則 409 last_owner。"""
     owners = db.execute(
         select(func.count())
         .select_from(MembershipRoleRow)
@@ -365,10 +411,13 @@ def _ensure_other_owner(db: Session, company_id: uuid.UUID) -> None:
             (MembershipRow.company_id == MembershipRoleRow.company_id)  # type: ignore[arg-type]
             & (MembershipRow.account_id == MembershipRoleRow.account_id),
         )
+        .join(AccountRow, AccountRow.id == MembershipRoleRow.account_id)  # type: ignore[arg-type]
         .where(
             MembershipRoleRow.company_id == company_id,
             MembershipRoleRow.role == permissions.OWNER,
             MembershipRow.status == ACTIVE,
+            # 停用的帳號不能登入，不算有效的 owner
+            col(AccountRow.disabled_at).is_(None),
         )
     ).scalar_one()
     ensure(owners > 1, 409, "last_owner", "公司至少要有一位老闆")
@@ -518,36 +567,70 @@ def _token_invalid() -> Problem:
     return Problem(410, "token_invalid", "邀請連結已失效，請對方重新寄送邀請")
 
 
-def _lock_invitation(db: Session, token: object, now: datetime) -> InvitationRow:
-    """鎖住有效的邀請（未接受、未作廢、未過期，公司未封存）；否則 410 token_invalid。"""
+_VALID_INVITATION = (
+    col(InvitationRow.accepted_at).is_(None),
+    col(InvitationRow.revoked_at).is_(None),
+)
+
+
+def _lock_invitation(
+    db: Session, token: object, now: datetime, settings: Settings
+) -> tuple[WorkspaceRow, InvitationRow]:
+    """依「公司列 → 邀請 → 帳號」的鎖順序取得有效的邀請（帳號由呼叫端之後再鎖）：
+
+    1. 不加鎖查出邀請所屬的公司；2. 鎖住公司列（與成員異動、公司命令相同的鎖）；
+    3. 以 `FOR UPDATE` 鎖住邀請並重新確認未接受、未作廢、未過期；
+    4. 邀請人（命令列建立的邀請沒有邀請人，不檢查）必須仍能管理這家公司的成員，且帳號未停用。
+    任何一項不成立時 410 token_invalid。"""
     if not isinstance(token, str) or _HEX64_RE.fullmatch(token) is None:
+        raise _token_invalid()
+    token_hash = hash_token(token)
+    company_id = db.exec(
+        select(InvitationRow.company_id).where(InvitationRow.token_hash == token_hash)
+    ).first()
+    company = _lock_company(db, company_id) if company_id is not None else None
+    if company is None:
         raise _token_invalid()
     row = db.exec(
         select(InvitationRow)
         .where(
-            InvitationRow.token_hash == hash_token(token),
-            col(InvitationRow.accepted_at).is_(None),
-            col(InvitationRow.revoked_at).is_(None),
+            InvitationRow.token_hash == token_hash,
             InvitationRow.expires_at > now,  # type: ignore[operator]
+            *_VALID_INVITATION,
         )
         .with_for_update()
         .execution_options(populate_existing=True)
     ).first()
     if row is None:
         raise _token_invalid()
-    return row
+    if row.invited_by is not None and not _can_manage_members(
+        db, row.invited_by, company.id, settings
+    ):
+        raise _token_invalid()
+    return company, row
+
+
+def _can_manage_members(
+    db: Session, account_id: uuid.UUID, company_id: uuid.UUID, settings: Settings
+) -> bool:
+    inviter = db.get(AccountRow, account_id)
+    if inviter is None or inviter.disabled_at is not None:
+        return False
+    roles = permissions.member_roles(db, account_id, company_id, deployment=settings.app.deployment)
+    return permissions.has(roles, "company:manage_members")
 
 
 def _join(
-    db: Session, invitation: InvitationRow, account_id: uuid.UUID, now: datetime
+    db: Session,
+    company: WorkspaceRow,
+    invitation: InvitationRow,
+    account_id: uuid.UUID,
+    now: datetime,
 ) -> list[str]:
-    """依邀請加入公司，回傳加入後的角色。
+    """依邀請加入公司（公司列與邀請已由 `_lock_invitation` 鎖住），回傳加入後的角色。
 
-    公司列先上鎖（與成員異動、公司命令依序執行）。已是有效成員時角色取聯集，不會因此移除
-    任何角色（最後一位 owner 的規則不受影響）；先前被移除的成員恢復為 active。"""
-    company = _lock_company(db, invitation.company_id)
-    if company is None:
-        raise _token_invalid()
+    已是有效成員時角色取聯集，不會因此移除任何角色（最後一位 owner 的規則不受影響）；
+    先前被移除的成員恢復為 active。"""
     membership = db.get(MembershipRow, (company.id, account_id))
     if membership is not None and membership.status == ACTIVE:
         roles = sorted(set(_member_roles(db, company.id, account_id)) | set(invitation.roles))
@@ -571,29 +654,23 @@ def _join(
     return roles
 
 
-def _company(db: Session, company_id: uuid.UUID) -> WorkspaceRow:
-    company = db.get(WorkspaceRow, company_id)
-    assert company is not None
-    return company
-
-
 def accept(ctx: auth_service.AuthContext, body: dict[str, Any]) -> dict[str, Any]:
     """`POST /invitations/accept {token}`：只需登入。登入帳號的 email 必須與邀請相同，
     否則 403 invitation_email_mismatch（邀請不會被用掉）。"""
     account, session = ctx.require()
     _only_keys(body, {"token"}, required={"token"})
-    invitation = _lock_invitation(ctx.db, body["token"], ctx.now)
+    company, invitation = _lock_invitation(ctx.db, body["token"], ctx.now, ctx.settings)
     if invitation.email_key != account.email_key:
         raise Problem(
             403, "invitation_email_mismatch", "這份邀請寄給另一個 email，請以受邀的 email 登入"
         )
-    roles = _join(ctx.db, invitation, account.id, ctx.now)
-    # 接受邀請的權杖證明擁有信箱
+    roles = _join(ctx.db, company, invitation, account.id, ctx.now)
+    # 接受邀請的權杖證明擁有信箱（鎖的順序：公司列 → 邀請 → 帳號）
     if account.email_verified_at is None:
         account.email_verified_at = ctx.now
         ctx.db.add(account)
-    _set_active_company(ctx.db, session, invitation.company_id)
-    return {"company": company_out(_company(ctx.db, invitation.company_id)), "roles": roles}
+    csrf = _set_active_company(ctx.db, session, company.id)
+    return {"company": company_out(company), "roles": roles, "csrf": csrf}
 
 
 def signup(ctx: auth_service.AuthContext, body: dict[str, Any]) -> dict[str, Any]:
@@ -609,7 +686,8 @@ def signup(ctx: auth_service.AuthContext, body: dict[str, Any]) -> dict[str, Any
     password = passwords.check_policy(body.get("password"))
     name = auth_service.parse_display_name(body.get("display_name"))
     password_hash = passwords.hash_password(password)
-    invitation = _lock_invitation(ctx.db, body["token"], ctx.now)
+    company, invitation = _lock_invitation(ctx.db, body["token"], ctx.now, ctx.settings)
+    # 鎖的順序：公司列 → 邀請 → 帳號
     account = auth_service.account_by_key(ctx.db, invitation.email_key, lock=True)
     if account is None:
         account_id = auth_service.insert_account(
@@ -632,7 +710,7 @@ def signup(ctx: auth_service.AuthContext, body: dict[str, Any]) -> dict[str, Any
         tokens.revoke(ctx.db, "verify_email", account.id, ctx.now)
         ctx.db.add(account)
         ctx.db.flush()
-    _join(ctx.db, invitation, account.id, ctx.now)
+    _join(ctx.db, company, invitation, account.id, ctx.now)
     session = auth_service.start_session(ctx, account)
-    _set_active_company(ctx.db, session, invitation.company_id)
-    return auth_service.session_payload(ctx.db, account, session)
+    _set_active_company(ctx.db, session, company.id)
+    return auth_service.session_payload(ctx.db, account, session, ctx.settings)

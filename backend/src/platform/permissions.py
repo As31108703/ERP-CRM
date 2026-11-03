@@ -89,10 +89,18 @@ _MEMBER_ROLES = text(
 )
 
 
-def member_roles(db: Session, account_id: uuid.UUID, company_id: uuid.UUID) -> frozenset[str]:
-    """自己的 membership 角色（成員資格有效、公司未封存）。"""
+def direct_roles(roles: frozenset[str], deployment: str) -> frozenset[str]:
+    """membership_role 中這個部署承認的角色：雲端版的 bookkeeper 只能經由事務所委任取得
+    （Task 7），直接寫在成員角色裡的 bookkeeper 一律不算。"""
+    return roles & frozenset(assignable_roles(deployment))
+
+
+def member_roles(
+    db: Session, account_id: uuid.UUID, company_id: uuid.UUID, *, deployment: str = "cloud"
+) -> frozenset[str]:
+    """自己的 membership 角色（成員資格有效、公司未封存），依部署過濾（見 `direct_roles`）。"""
     rows = db.execute(_MEMBER_ROLES, {"company": company_id, "account": account_id})
-    return frozenset(rows.scalars())
+    return direct_roles(frozenset(rows.scalars()), deployment)
 
 
 def _engagement_roles(
@@ -104,15 +112,17 @@ def _engagement_roles(
 
 
 def effective_roles(
-    db: Session, account_id: uuid.UUID, company_id: uuid.UUID
+    db: Session, account_id: uuid.UUID, company_id: uuid.UUID, *, deployment: str = "cloud"
 ) -> tuple[frozenset[str], uuid.UUID | None]:
     """帳號在公司內的有效角色與（以記帳士身分進入時的）事務所 id。
 
     來源依序為：
-    1. 自己的 membership 角色（自架版直接指派的 bookkeeper 也在這裡）；
+    1. 自己的 membership 角色（自架版直接指派的 bookkeeper 也在這裡；雲端版不承認直接指派的
+       bookkeeper，讀取時就過濾掉）；
     2. 雲端版的事務所委任（Task 7）。
-    兩者都沒有時 404 company_missing。每次請求都重新計算。"""
-    roles = member_roles(db, account_id, company_id)
+    兩者都沒有時 404 company_missing。每次請求都重新計算。
+    `deployment` 預設為較嚴格的 cloud，呼叫端傳 `settings.app.deployment`。"""
+    roles = member_roles(db, account_id, company_id, deployment=deployment)
     firm_roles, firm_id = _engagement_roles(db, account_id, company_id)
     roles |= firm_roles
     if not roles:

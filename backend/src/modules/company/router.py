@@ -65,6 +65,23 @@ def read(ctx: CommandContext = Depends(company_read("company:read"))) -> dict[st
     return service.read(ctx)
 
 
+@router.get("/invitations")
+def invitations(
+    ctx: CommandContext = Depends(company_read("company:manage_members")),
+) -> dict[str, Any]:
+    return service.pending_invitations(ctx)
+
+
+@router.delete("/invitations/{invitation_id}")
+def revoke_invitation(
+    invitation_id: str, request: Request, raw: bytes = Raw, pipeline: CommandPipeline = Pipeline
+) -> MutationResponse:
+    def handler(ctx: CommandContext, body: dict[str, Any]) -> str:
+        return service.revoke_invitation(ctx, body, invitation_id)
+
+    return _mutate(request, raw, pipeline, "company.invitation_revoke", handler)
+
+
 @router.get("/members")
 def members(ctx: CommandContext = Depends(company_read("company:read"))) -> dict[str, Any]:
     return service.members(ctx)

@@ -322,6 +322,10 @@ def test_rate_limit_per_account(make_app, prod_engine: Engine):
     res = a.get(VIEW)
     assert error(res) == (429, "rate_limit")
     assert error(a.post(CUSTOMERS, {"name": "甲"})) == (429, "rate_limit")
+    # 帳號速率在 Origin 與 CSRF 之前：來源錯誤的請求也是 429，不是 403
+    headers = a.headers() | {"Origin": "http://evil.example", "x-csrf-token": "x"}
+    res = a.client.post(CUSTOMERS, json={"name": "甲"}, headers=headers)
+    assert error(res) == (429, "rate_limit")
     # 另一個帳號不受影響
     b.create_company(TAX_IDS[1])
     assert b.get(VIEW).status_code == 200
@@ -399,3 +403,69 @@ def test_production_receipts_expire_after_24_hours(app, prod_engine: Engine):
         db.commit()
     with prod_engine.connect() as conn:
         assert conn.execute(text("SELECT count(*) FROM receipt")).scalar_one() == 0
+
+
+def _revoke_after_identity(monkeypatch, engine: Engine) -> None:
+    """第 2–3 步（帳號與速率）提交之後，另一個請求作廢了這個工作階段（登出、改密碼）。"""
+    from src.platform import pipeline
+
+    real = pipeline._production_account
+
+    def revoke(request, settings):
+        found = real(request, settings)
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM auth_session"))
+        return found
+
+    monkeypatch.setattr(pipeline, "_production_account", revoke)
+
+
+def test_session_revoked_after_identity_mutate(app, prod_engine: Engine, monkeypatch):
+    a = User(app, prod_engine, "a@example.com")
+    a.create_company(TAX_IDS[0])
+    _revoke_after_identity(monkeypatch, prod_engine)
+    assert error(a.post(CUSTOMERS, {"name": "甲"})) == (401, "auth_required")
+    with prod_engine.connect() as conn:
+        assert conn.execute(text("SELECT count(*) FROM crm_record")).scalar_one() == 0
+        assert conn.execute(text("SELECT count(*) FROM receipt")).scalar_one() == 0
+        assert conn.execute(text("SELECT seq FROM workspace")).scalar_one() == 0
+
+
+def test_session_revoked_after_identity_preference(app, prod_engine: Engine, monkeypatch):
+    a = User(app, prod_engine, "a@example.com")
+    a.create_company(TAX_IDS[0])
+    _revoke_after_identity(monkeypatch, prod_engine)
+    assert error(a.post("/api/v1/guide/skip")) == (401, "auth_required")
+    with prod_engine.connect() as conn:
+        assert conn.execute(text("SELECT mode FROM guide_state")).scalar_one() == "guided"
+
+
+def test_csrf_rechecked_under_company_lock(app, prod_engine: Engine, monkeypatch):
+    """第 3 步之後 csrf 被輪換（例如另一個分頁切換公司）：鎖內以最新的 csrf 重新比對。"""
+    from src.platform import pipeline
+
+    a = User(app, prod_engine, "a@example.com")
+    a.create_company(TAX_IDS[0])
+    real = pipeline._production_account
+
+    def rotate(request, settings):
+        found = real(request, settings)
+        with prod_engine.begin() as conn:
+            conn.execute(text("UPDATE auth_session SET csrf = repeat('0', 64)"))
+        return found
+
+    monkeypatch.setattr(pipeline, "_production_account", rotate)
+    assert error(a.post(CUSTOMERS, {"name": "甲"})) == (403, "csrf_invalid")
+    assert error(a.post("/api/v1/guide/skip")) == (403, "csrf_invalid")
+
+
+def test_removed_member_cannot_replay_receipt(app, prod_engine: Engine, outbox: list):
+    owner = User(app, prod_engine, "owner@example.com")
+    owner.create_company(TAX_IDS[0])
+    member = User(app, prod_engine, "m@example.com")
+    join(owner, member, outbox, ["sales"])
+    key = uuid.uuid4().hex
+    assert member.post(CUSTOMERS, {"name": "甲"}, key=key).status_code == 200
+    assert owner.send("DELETE", f"{COMPANY}/members/{member.account_id}").status_code == 200
+    # 同一把 key 重送：不回放收據，與其他請求一樣 404
+    assert error(member.post(CUSTOMERS, {"name": "甲"}, key=key)) == (404, "company_missing")

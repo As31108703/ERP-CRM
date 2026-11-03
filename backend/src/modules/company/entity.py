@@ -29,6 +29,8 @@ COMMANDS: tuple[Command, ...] = (
     Command("company.member_update", "company:manage_members", "update"),
     # 移除成員是成員資格的狀態轉換（status → removed），紀錄保留
     Command("company.member_remove", "company:manage_members", "transition"),
+    # 作廢邀請：記下 revoked_at，紀錄保留
+    Command("company.invitation_revoke", "company:manage_members", "transition"),
 )
 
 

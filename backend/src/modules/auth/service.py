@@ -282,17 +282,21 @@ def _account_out(account: AccountRow) -> dict[str, Any]:
     }
 
 
-def _memberships(db: Session, account: AccountRow) -> tuple[list[dict], list[dict]]:
+def _memberships(
+    db: Session, account: AccountRow, settings: Settings
+) -> tuple[list[dict], list[dict]]:
     """帳號可進入的公司（有效成員資格）與事務所（Task 7 加入，在此之前是空的）。"""
     # 公司模組依賴本模組（帳號與工作階段），在函式內匯入避免循環
     from src.modules.company import service as company_service
 
-    return company_service.companies_of(db, account.id), []
+    return company_service.companies_of(db, account.id, settings.app.deployment), []
 
 
-def session_payload(db: Session, account: AccountRow, session: AuthSessionRow) -> dict[str, Any]:
+def session_payload(
+    db: Session, account: AccountRow, session: AuthSessionRow, settings: Settings
+) -> dict[str, Any]:
     """login 與 me 共用的回應。除了 csrf 之外不含任何機密。"""
-    companies, firms = _memberships(db, account)
+    companies, firms = _memberships(db, account, settings)
     return {
         "account": _account_out(account),
         "csrf": session.csrf,
@@ -307,7 +311,7 @@ def session_payload(db: Session, account: AccountRow, session: AuthSessionRow) -
 def me(request: Request, db: Session) -> dict[str, Any]:
     limit = request.app.state.settings.app.rate_limit_per_minute
     account, session = require_account(request, db, rate_limit=limit)
-    return session_payload(db, account, session)
+    return session_payload(db, account, session, request.app.state.settings)
 
 
 # --- 已知裝置 ------------------------------------------------------------------------
@@ -611,7 +615,7 @@ def login(ctx: AuthContext, body: dict[str, Any]) -> dict[str, Any]:
     session = _create_session(ctx, account)
     _remember_device(ctx, account)
     logger.info("帳號登入成功")
-    return session_payload(ctx.db, account, session)
+    return session_payload(ctx.db, account, session, ctx.settings)
 
 
 def _clear_cookie(ctx: AuthContext) -> None:

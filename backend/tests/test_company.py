@@ -54,6 +54,7 @@ def join(owner: User, member: User, outbox: list, roles: list[str]) -> None:
     res = accept(member, invite(owner, outbox, member.email, roles))
     assert res.status_code == 200, res.text
     member.company_id = owner.company_id
+    member.csrf = res.json()["csrf"]
 
 
 # --- 統一編號 ------------------------------------------------------------------------
@@ -70,6 +71,8 @@ def join(owner: User, member: User, outbox: list, roles: list[str]) -> None:
         ("10458574", True),
         ("12345675", True),
         ("22099132", False),
+        # 總和加 1 可被 5 整除，但第 7 碼不是 7：不合法
+        ("22099130", False),
         ("12345672", False),
         ("2209913", False),
         ("220991311", False),
@@ -193,23 +196,25 @@ def test_invite_accept_roles(cloud: TestClient, prod_engine: Engine, outbox: lis
     mail = outbox[-1]
     assert mail["to"] == "Sales@Example.com"
     assert f"{SITE}/accept-invite#token=" in mail["body"]
-    # 權杖不出現在回應中
-    assert (
-        token
-        not in owner.client.get(
-            f"{COMPANY}/members", headers={"X-Company-Id": owner.company_id}
-        ).text
-    )
+    # 權杖不出現在回應中；待接受的邀請列在 GET /invitations
+    assert token not in owner.get(f"{COMPANY}/members").text
+    pending = owner.get(f"{COMPANY}/invitations")
+    assert token not in pending.text
+    assert [i["email"] for i in pending.json()["invitations"]] == ["Sales@Example.com"]
 
     stranger = User(cloud.app, prod_engine, "stranger@example.com")
     assert error(accept(stranger, token)) == (403, "invitation_email_mismatch")
 
     # email 以 casefold 比對
     member = User(cloud.app, prod_engine, "sales@example.com")
+    old_csrf = member.csrf
     res = accept(member, token)
     assert res.status_code == 200, res.text
     assert res.json()["company"]["id"] == owner.company_id
     assert res.json()["roles"] == ["sales"]
+    # 接受邀請會切換目前的公司並輪換 csrf
+    assert res.json()["csrf"] != old_csrf
+    member.csrf = res.json()["csrf"]
     member.company_id = owner.company_id
     assert member.view()["roles"] == ["sales"]
     # 權杖只能用一次
@@ -408,8 +413,18 @@ def test_switch_company(cloud: TestClient, prod_engine: Engine):
     res = a.post(f"{COMPANY}/switch", {"company_id": first}, company=None)
     assert res.status_code == 200, res.text
     # 切換公司時輪換 csrf
-    assert res.json()["csrf"] != old_csrf
-    a.csrf = res.json()["csrf"]
+    res_switch_csrf = res.json()["csrf"]
+    assert res_switch_csrf != old_csrf
+    # 舊的 csrf 立即失效
+    a.company_id = first
+    res = a.client.post(
+        CUSTOMERS,
+        json={"name": "甲"},
+        headers=a.headers() | {"x-csrf-token": old_csrf},
+    )
+    assert error(res) == (403, "csrf_invalid")
+    a.csrf = res_switch_csrf
+    assert a.post(CUSTOMERS, {"name": "甲"}).status_code == 200
     assert a.client.get("/api/v1/auth/me").json()["active_company_id"] == first
     b = User(cloud.app, prod_engine, "b@example.com")
     assert error(b.post(f"{COMPANY}/switch", {"company_id": second}, company=None)) == (
@@ -476,3 +491,109 @@ def test_production_templates_use_twd(cloud: TestClient):
         }
         assert item["modules"] == ["crm"]
         assert item["module_dependencies"] == {}
+
+
+def test_invitation_revoke_and_pending_list(cloud: TestClient, prod_engine: Engine, outbox: list):
+    owner = User(cloud.app, prod_engine, "owner@example.com")
+    owner.create_company(TAX_IDS[0])
+    sales = User(cloud.app, prod_engine, "sales@example.com")
+    join(owner, sales, outbox, ["sales"])
+    token = invite(owner, outbox, "x@example.com", ["warehouse"])
+    pending = owner.get(f"{COMPANY}/invitations").json()["invitations"]
+    assert [(i["email"], i["roles"]) for i in pending] == [("x@example.com", ["warehouse"])]
+    invitation_id = pending[0]["id"]
+    # 待接受的邀請（含 email）只給能管理成員的角色
+    assert error(sales.get(f"{COMPANY}/invitations")) == (403, "permission_denied")
+    assert error(sales.send("DELETE", f"{COMPANY}/invitations/{invitation_id}")) == (
+        403,
+        "permission_denied",
+    )
+    res = owner.send("DELETE", f"{COMPANY}/invitations/{invitation_id}")
+    assert res.status_code == 200, res.text
+    assert owner.get(f"{COMPANY}/invitations").json()["invitations"] == []
+    assert error(owner.send("DELETE", f"{COMPANY}/invitations/{invitation_id}")) == (
+        404,
+        "invitation_missing",
+    )
+    assert error(owner.send("DELETE", f"{COMPANY}/invitations/not-a-uuid")) == (
+        404,
+        "invitation_missing",
+    )
+    invitee = User(cloud.app, prod_engine, "x@example.com")
+    assert error(accept(invitee, token)) == (410, "token_invalid")
+
+
+def test_invitation_void_when_inviter_loses_permission(
+    cloud: TestClient, prod_engine: Engine, outbox: list
+):
+    """邀請人已不能管理成員（被降級、移除或停用）時，他寄出的邀請不能再使用。"""
+    owner = User(cloud.app, prod_engine, "owner@example.com")
+    owner.create_company(TAX_IDS[0])
+    second = User(cloud.app, prod_engine, "second@example.com")
+    join(owner, second, outbox, ["owner"])
+    token = invite(second, outbox, "x@example.com", ["sales"])
+    assert (
+        owner.patch(f"{COMPANY}/members/{second.account_id}", {"roles": ["sales"]}).status_code
+        == 200
+    )
+    invitee = User(cloud.app, prod_engine, "x@example.com")
+    assert error(accept(invitee, token)) == (410, "token_invalid")
+    # 以邀請連結建立帳號也一樣：邀請人的帳號被停用
+    token = invite(owner, outbox, "y@example.com", ["sales"])
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE account SET disabled_at = now() WHERE id = :id"), {"id": owner.account_id}
+        )
+    guest = TestClient(cloud.app, base_url="http://testserver")
+    res = guest.post(
+        f"{COMPANY}/invitations/signup",
+        json={"token": token, "password": PASSWORD, "display_name": "乙"},
+        headers={"Origin": ORIGIN},
+    )
+    assert error(res) == (410, "token_invalid")
+
+
+def test_disabled_owner_does_not_count(cloud: TestClient, prod_engine: Engine, outbox: list):
+    """停用帳號的 owner 不算有效的 owner：不能因此降級最後一位可用的 owner。"""
+    owner = User(cloud.app, prod_engine, "owner@example.com")
+    owner.create_company(TAX_IDS[0])
+    second = User(cloud.app, prod_engine, "second@example.com")
+    join(owner, second, outbox, ["owner"])
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE account SET disabled_at = now() WHERE id = :id"), {"id": second.account_id}
+        )
+    path = f"{COMPANY}/members/{owner.account_id}"
+    assert error(owner.patch(path, {"roles": ["sales"]})) == (409, "last_owner")
+    assert error(owner.send("DELETE", path)) == (409, "last_owner")
+
+
+def test_cloud_ignores_direct_bookkeeper_role(cloud: TestClient, prod_engine: Engine, outbox):
+    """雲端版的記帳士只能經由事務所委任取得：直接寫進 membership_role 的 bookkeeper 不算。"""
+    owner = User(cloud.app, prod_engine, "owner@example.com")
+    owner.create_company(TAX_IDS[0])
+    member = User(cloud.app, prod_engine, "m@example.com")
+    join(owner, member, outbox, ["sales"])
+    keeper = User(cloud.app, prod_engine, "k@example.com")
+    with prod_engine.begin() as conn:
+        params = {"c": owner.company_id, "m": member.account_id, "k": keeper.account_id}
+        conn.execute(
+            text(
+                "INSERT INTO membership (company_id, account_id, status, joined_at) "
+                "VALUES (:c, :k, 'active', now())"
+            ),
+            params,
+        )
+        conn.execute(
+            text(
+                "INSERT INTO membership_role (company_id, account_id, role) "
+                "VALUES (:c, :k, 'bookkeeper'), (:c, :m, 'bookkeeper')"
+            ),
+            params,
+        )
+    assert member.view()["roles"] == ["sales"]
+    keeper.company_id = owner.company_id
+    assert error(keeper.get("/api/v1/workspace/view")) == (404, "company_missing")
+    assert keeper.client.get("/api/v1/auth/me").json()["companies"] == []
+    me = member.client.get("/api/v1/auth/me").json()
+    assert me["companies"][0]["roles"] == ["sales"]

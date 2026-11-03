@@ -122,6 +122,9 @@ class User:
         )
         assert res.status_code == 200, res.text
         self.company_id = res.json()["company"]["id"]
+        # 建立公司會切換目前的公司並輪換 csrf（§5.6）
+        assert res.json()["csrf"] != self.csrf
+        self.csrf = res.json()["csrf"]
         return self.company_id
 
     def view(self) -> dict[str, Any]:

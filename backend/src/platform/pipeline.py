@@ -34,6 +34,7 @@ from typing import Any, NoReturn, TypedDict, TypeVar
 import psycopg
 from fastapi import BackgroundTasks, Request, Response
 from loguru import logger
+from sqlalchemy import text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError
 from sqlmodel import Session, select
@@ -317,10 +318,13 @@ def company_context(
 
     先確認是成員才加鎖，非成員無法藉由請求鎖住別人的公司；取得鎖之後重新計算角色，
     讓同時進行的成員異動（同樣鎖公司列）在權限檢查之前生效。"""
-    roles, firm_id = permissions.effective_roles(db, account.id, company_id)
+    deployment = settings.app.deployment
+    roles, firm_id = permissions.effective_roles(db, account.id, company_id, deployment=deployment)
     workspace = load_company(db, company_id, lock=lock)
     if lock:
-        roles, firm_id = permissions.effective_roles(db, account.id, company_id)
+        roles, firm_id = permissions.effective_roles(
+            db, account.id, company_id, deployment=deployment
+        )
     # 一致性檢查的筆數上限（見 records.record_limit）
     db.info[records.PRODUCTION_LIMIT_KEY] = settings.app.record_limit
     return CommandContext(
@@ -335,6 +339,21 @@ def company_context(
         roles=roles,
         firm_id=firm_id,
     )
+
+
+_SESSION_UNDER_LOCK = text("SELECT csrf FROM auth_session WHERE id = :id FOR SHARE")
+
+
+def recheck_session(db: Session, request: Request, auth_session: AuthSessionRow) -> None:
+    """寫入時在公司列鎖之內重新確認工作階段（鎖的順序：公司列 → 工作階段列）。
+
+    第 2–3 步在另一個交易提交，之後工作階段可能被並行的請求作廢（登出、改密碼、再次驗證
+    失敗過多）或輪換 csrf（切換公司）。以 `FOR SHARE` 讀取：不存在時 401 auth_required，
+    並以最新的 csrf 重新比對；作廢工作階段的請求會等到這個命令提交之後才刪除它。"""
+    row = db.execute(_SESSION_UNDER_LOCK, {"id": auth_session.id}).first()
+    if row is None:
+        raise Problem(401, "auth_required", "請先登入")
+    check_csrf(request, row.csrf)
 
 
 def _production_read(request: Request, permission: str) -> Iterator[CommandContext]:
@@ -534,6 +553,7 @@ class CommandPipeline:
         ):
             try:
                 ctx = company_context(db, settings, account, auth_session, company_id, lock=True)
+                recheck_session(db, request, auth_session)
                 permissions.check(ctx, commands.get(action).permission)
                 body = parse_body(raw, body_limit)
                 out = handler(ctx, body)
@@ -571,6 +591,8 @@ class CommandPipeline:
             try:
                 # 6–7：有效角色與公司列鎖
                 ctx = company_context(db, settings, account, auth_session, company_id, lock=True)
+                # 7 之後：工作階段仍有效、csrf 仍相符（並行的登出或輪換）
+                recheck_session(db, request, auth_session)
                 workspace = ctx.require_workspace()
                 # 8：權限，之後是模組閘
                 permissions.check(ctx, commands.get(action).permission)
@@ -719,6 +741,11 @@ class CommandPipeline:
                     auth_service.touch(
                         db, account, session, now, settings.app.rate_limit_per_minute
                     )
+                    if lock is None:
+                        # 沒有節流列鎖的路由：速率與最後存取時間先提交，釋放帳號列與工作階段列，
+                        # handler 才能依「公司列 → 邀請 → 帳號」的順序上鎖（例如接受邀請）。
+                        # 失敗時原本也會提交這兩項，結果相同
+                        db.commit()
                 else:
                     auth_throttle.hit_ip(db, ctx.ip, now)
                 db.flush()
