@@ -510,7 +510,7 @@ def _invite_mail(settings: Settings, company: WorkspaceRow, token: str) -> tuple
         f"{auth_service.MAIL_GREETING}\n\n"
         f"您受邀加入「{company.company_name}」（統一編號 {company.tax_id}）。"
         f"請在 {days} 天內開啟以下連結接受邀請：\n{link}\n\n"
-        "如果您不認識這家公司，請忽略這封信。\n",
+        "如果您不認識這家公司，請忽略這封信。\n" + auth_service.INVITE_FOOTER,
     )
 
 
@@ -585,8 +585,9 @@ def invite(ctx: CommandContext, body: dict[str, Any]) -> str:
         invited_by=account.id if account is not None else None,
         now=ctx.now,
     )
-    # 同一個 email 每小時的寄信上限與驗證信共用；超過時不寄，回應不變
-    if throttle.allow_mail(ctx.db, key, ctx.now):
+    # 邀請信有自己的收件人額度（與驗證、重設密碼信分開，大量邀請不會擋掉收件人自己的
+    # 驗證與重設密碼信）；超過時不寄，回應不變
+    if throttle.allow_invite_mail(ctx.db, key, ctx.now):
         ctx.mails.append((email, *_invite_mail(ctx.settings, company, token)))
     # 受邀人的 email 是個資，只記已變更；權杖不寫入
     audit.note(

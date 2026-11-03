@@ -103,28 +103,60 @@ def member_roles(
     return direct_roles(frozenset(rows.scalars()), deployment)
 
 
+# 有效的委任：委任 active、公司未封存，本人是事務所的有效成員，而且是 firm_owner 或被指派的
+# 同仁。同一個人經由兩家事務所都能進入同一家公司時，取最早生效的委任（結果固定）
+_ENGAGEMENT_FIRM = text(
+    """
+    SELECT e.firm_id
+    FROM engagement e
+    JOIN workspace w ON w.id = e.company_id
+    JOIN firm_member fm ON fm.firm_id = e.firm_id AND fm.account_id = :account
+    WHERE e.company_id = :company AND e.status = 'active'
+      AND w.archived_at IS NULL AND w.tax_id IS NOT NULL
+      AND fm.status = 'active'
+      AND (
+        fm.role = 'firm_owner'
+        OR EXISTS (
+          SELECT 1 FROM engagement_assignment a
+          WHERE a.engagement_id = e.id AND a.account_id = :account
+        )
+      )
+    ORDER BY e.activated_at, e.id
+    LIMIT 1
+    """
+)
+
+
 def _engagement_roles(
-    _db: Session, _account_id: uuid.UUID, _company_id: uuid.UUID
+    db: Session, account_id: uuid.UUID, company_id: uuid.UUID, deployment: str
 ) -> tuple[frozenset[str], uuid.UUID | None]:
-    """雲端版：有 active 委任，且本人是事務所的 firm_owner 或被指派的同仁 → bookkeeper。
-    事務所在 Task 7 加入，在此之前沒有任何委任。"""
-    return frozenset(), None
+    """雲端版：有 active 委任，且本人是事務所的 firm_owner 或被指派、仍在職的同仁 → bookkeeper，
+    並回傳事務所 id（稽核紀錄的 firm_id）。自架版沒有事務所。每次請求重新查詢，委任結束、
+    同仁被移出或取消指派，下一個請求就失效。"""
+    if deployment != "cloud":
+        return frozenset(), None
+    firm_id = db.execute(_ENGAGEMENT_FIRM, {"account": account_id, "company": company_id}).scalar()
+    if firm_id is None:
+        return frozenset(), None
+    return frozenset({BOOKKEEPER}), firm_id
 
 
 def effective_roles(
     db: Session, account_id: uuid.UUID, company_id: uuid.UUID, *, deployment: str = "cloud"
 ) -> tuple[frozenset[str], uuid.UUID | None]:
-    """帳號在公司內的有效角色與（以記帳士身分進入時的）事務所 id。
+    """帳號在公司內的有效角色與（只以記帳士身分進入時的）事務所 id。
 
     來源依序為：
     1. 自己的 membership 角色（自架版直接指派的 bookkeeper 也在這裡；雲端版不承認直接指派的
        bookkeeper，讀取時就過濾掉）；
-    2. 雲端版的事務所委任（Task 7）。
+    2. 雲端版的事務所委任（`_engagement_roles`，虛擬角色 bookkeeper，帶事務所 id）。
     兩者都沒有時 404 company_missing。每次請求都重新計算。
     `deployment` 預設為較嚴格的 cloud，呼叫端傳 `settings.app.deployment`。"""
-    roles = member_roles(db, account_id, company_id, deployment=deployment)
-    firm_roles, firm_id = _engagement_roles(db, account_id, company_id)
-    roles |= firm_roles
+    direct = member_roles(db, account_id, company_id, deployment=deployment)
+    firm_roles, firm_id = _engagement_roles(db, account_id, company_id, deployment)
+    roles = direct | firm_roles
     if not roles:
         raise company_missing()
-    return roles, firm_id if firm_roles else None
+    # 只有完全經由委任進入（沒有自己的公司角色）才算「代表事務所」操作：公司的直接成員
+    # 同時是受委任事務所的同仁時，以自己的公司角色操作，稽核紀錄不帶 firm_id
+    return roles, firm_id if firm_roles and not direct else None
