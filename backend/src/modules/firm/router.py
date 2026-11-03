@@ -111,6 +111,12 @@ def _company_invite(ctx: auth_service.AuthContext, body: dict[str, Any], firm_id
     return service.invite_company(ctx, body, firm_id)
 
 
+def _invite_revoke(
+    ctx: auth_service.AuthContext, body: dict[str, Any], firm_id: str, invite_id: str
+) -> Any:
+    return service.firm_revoke_invite(ctx, body, firm_id, invite_id)
+
+
 def _assign(
     ctx: auth_service.AuthContext, body: dict[str, Any], firm_id: str, engagement_id: str
 ) -> Any:
@@ -119,13 +125,18 @@ def _assign(
 
 _firm_write("", "firm.create", service.create)
 _firm_write("/invitations/accept", "firm.accept", service.accept_invitation)
-_firm_write("/{firm_id}/members/invite", "firm.member_invite", _member_invite)
+_firm_write("/{firm_id}/members/invite", "firm.member_invite", _member_invite, status_code=202)
 _firm_write(
     "/{firm_id}/members/{account_id}", "firm.member_remove", _member_remove, method="DELETE"
 )
 # 委任邀請一律 202 且內容相同，不透露對方有沒有帳號、公司
 _firm_write(
     "/{firm_id}/engagements/invite", "firm.engagement_invite", _company_invite, status_code=202
+)
+_firm_write(
+    "/{firm_id}/engagements/invites/{invite_id}/revoke",
+    "firm.engagement_invite_revoke",
+    _invite_revoke,
 )
 _firm_write("/{firm_id}/engagements/{engagement_id}/assign", "firm.engagement_assign", _assign)
 for _op in ("accept", "decline", "end"):
@@ -190,6 +201,18 @@ def invite_firm(
     )
     # 不回傳收據與版本：回應內容不隨對方是否存在而改變
     return service.SENT
+
+
+@router.post(f"{ENGAGEMENTS}/invites/{{invite_id}}/revoke")
+def revoke_invite(
+    invite_id: str, request: Request, raw: bytes = Raw, pipeline: CommandPipeline = Pipeline
+) -> MutationResponse:
+    def handler(ctx: CommandContext, body: dict[str, Any]) -> str:
+        if body:
+            raise Problem(422, "payload_invalid", "參數不符")
+        return service.company_revoke_invite(ctx, invite_id)
+
+    return pipeline.mutate(request, raw, action="engagement.invite_revoke", handler=handler)
 
 
 def _company_route(op: str) -> None:

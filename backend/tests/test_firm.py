@@ -2,12 +2,14 @@
 
 import re
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
 from sqlmodel import Session
 
+from src.modules.auth import throttle
 from src.platform import permissions
 from tests.prod_helpers import CLOUD_MAIL, ORIGIN, SITE, TAX_IDS, User, error
 
@@ -43,7 +45,7 @@ def create_firm(user: User, name: str = "大明記帳事務所", tax_id: str | N
 
 def add_staff(owner: User, staff: User, firm_id: str, outbox: list) -> None:
     res = owner.post(f"{FIRM}/{firm_id}/members/invite", {"email": staff.email}, company=None)
-    assert res.status_code == 200, res.text
+    assert res.status_code == 202, res.text
     m = _FIRM_TOKEN_RE.search(outbox[-1]["body"])
     assert m is not None, "邀請信沒有帶權杖的連結"
     res = staff.post(f"{FIRM}/invitations/accept", {"token": m.group(1)}, company=None)
@@ -57,10 +59,22 @@ def clients(user: User, firm_id: str) -> list[dict]:
     return res.json()["clients"]
 
 
+def firm_outgoing(user: User, firm_id: str) -> list[dict]:
+    res = user.get(f"{FIRM}/{firm_id}/clients", company=None)
+    assert res.status_code == 200, res.text
+    return res.json()["outgoing"]
+
+
 def company_engagements(owner: User) -> list[dict]:
     res = owner.get(ENGAGEMENTS)
     assert res.status_code == 200, res.text
     return res.json()["engagements"]
+
+
+def company_outgoing(owner: User) -> list[dict]:
+    res = owner.get(ENGAGEMENTS)
+    assert res.status_code == 200, res.text
+    return res.json()["outgoing"]
 
 
 def read_crm(user: User, company_id: str):
@@ -141,17 +155,23 @@ def test_firm_invites_company(cloud: TestClient, prod_engine: Engine, outbox: li
     res = boss.post(f"{FIRM}/{firm_id}/engagements/invite", {"email": owner.email}, company=None)
     assert res.status_code == 202, res.text
     assert outbox[-1]["to"] == owner.email
-    # 接受之前沒有存取權
+    # 接受之前沒有存取權，發起方也看不到對方是誰：只有自己的寄出紀錄
     assert error(read_crm(boss, owner.company_id)) == (404, "company_missing")
+    assert clients(boss, firm_id) == []
+    [sent] = firm_outgoing(boss, firm_id)
+    assert set(sent) == {"invite_id", "invitee_email", "sent_at", "status"}
+    assert (sent["invitee_email"], sent["status"]) == (owner.email, "pending")
+    # 收到邀請的一方看得到發起方（發起方自己選擇揭露）
     [eng] = company_engagements(owner)
     assert (eng["status"], eng["initiated_by"]) == ("pending", "firm")
     assert eng["firm"]["name"] == "大明記帳事務所"
-    # 發起的一方不能自己接受
+    # 發起的一方不能自己接受（對它而言這筆委任尚不存在）
     res = boss.post(f"{FIRM}/{firm_id}/engagements/{eng['id']}/accept", company=None)
-    assert error(res) == (409, "engagement_state")
+    assert error(res) == (404, "engagement_missing")
     res = owner.post(f"{ENGAGEMENTS}/{eng['id']}/accept")
     assert res.status_code == 200, res.text
     assert company_engagements(owner)[0]["status"] == "active"
+    assert firm_outgoing(boss, firm_id)[0]["status"] == "accepted"
     # firm_owner 不需要指派就能存取
     assert read_crm(boss, owner.company_id).status_code == 200
     [client] = clients(boss, firm_id)
@@ -183,10 +203,13 @@ def test_ended_engagement_revokes_next_request(
     assert error(read_crm(boss, owner.company_id)) == (404, "company_missing")
     [eng] = company_engagements(owner)
     assert eng["status"] == "ended" and eng["ended_at"] is not None
-    # 結束後可以重新邀請（同一對只限制 pending 或 active）
+    # 結束後可以重新邀請（同一對只限制 pending 或 active）；新的邀請在對方接受前只出現在
+    # 寄出紀錄
     res = owner.post(f"{ENGAGEMENTS}/invite", {"email": boss.email})
     assert res.status_code == 202
-    assert sorted(e["status"] for e in company_engagements(owner)) == ["ended", "pending"]
+    assert [e["status"] for e in company_engagements(owner)] == ["ended"]
+    assert [o["status"] for o in company_outgoing(owner)] == ["pending"]
+    assert [c["engagement_status"] for c in clients(boss, firm_id)] == ["pending"]
 
 
 def test_firm_ends_engagement(cloud: TestClient, prod_engine: Engine, outbox: list):
@@ -284,21 +307,46 @@ def test_clients_list(cloud: TestClient, prod_engine: Engine, outbox: list):
     assert error(read_crm(staff, owner.company_id)) == (404, "company_missing")
 
 
-def test_firm_absent_in_self_hosted(selfhosted: TestClient, prod_engine: Engine):
+_FAKE = "00000000-0000-4000-8000-000000000001"
+_SELF_HOSTED_ROUTES = [
+    ("POST", FIRM),
+    ("GET", f"{FIRM}/{_FAKE}"),
+    ("GET", f"{FIRM}/{_FAKE}/clients"),
+    ("POST", f"{FIRM}/invitations/accept"),
+    ("POST", f"{FIRM}/{_FAKE}/members/invite"),
+    ("DELETE", f"{FIRM}/{_FAKE}/members/{_FAKE}"),
+    ("POST", f"{FIRM}/{_FAKE}/engagements/invite"),
+    ("POST", f"{FIRM}/{_FAKE}/engagements/{_FAKE}/accept"),
+    ("POST", f"{FIRM}/{_FAKE}/engagements/{_FAKE}/decline"),
+    ("POST", f"{FIRM}/{_FAKE}/engagements/{_FAKE}/assign"),
+    ("POST", f"{FIRM}/{_FAKE}/engagements/{_FAKE}/end"),
+    ("POST", f"{FIRM}/{_FAKE}/engagements/invites/{_FAKE}/revoke"),
+    ("GET", ENGAGEMENTS),
+    ("POST", f"{ENGAGEMENTS}/invite"),
+    ("POST", f"{ENGAGEMENTS}/{_FAKE}/accept"),
+    ("POST", f"{ENGAGEMENTS}/{_FAKE}/decline"),
+    ("POST", f"{ENGAGEMENTS}/{_FAKE}/end"),
+    ("POST", f"{ENGAGEMENTS}/invites/{_FAKE}/revoke"),
+]
+
+
+@pytest.mark.parametrize(("method", "path"), _SELF_HOSTED_ROUTES)
+def test_firm_absent_in_self_hosted(
+    selfhosted: TestClient, prod_engine: Engine, method: str, path: str
+):
     user = User(selfhosted.app, prod_engine, "owner@example.com")
     user.create_company(TAX_IDS[0])
-    assert error(user.post(FIRM, {"name": "事務所"}, company=None)) == (
-        404,
-        "not_available_in_production",
-    )
-    fake = str(uuid.uuid4())
-    for path in (f"{FIRM}/{fake}", f"{FIRM}/{fake}/clients", ENGAGEMENTS):
-        assert error(user.get(path)) == (404, "not_available_in_production"), path
-    for path in (f"{ENGAGEMENTS}/invite", f"{FIRM}/invitations/accept"):
-        assert error(user.post(path, {"email": "a@example.com"})) == (
-            404,
-            "not_available_in_production",
-        ), path
+    if method == "GET":
+        res = user.get(path)
+    else:
+        res = user.send(method, path, {"email": "a@example.com"})
+    assert error(res) == (404, "not_available_in_production")
+
+
+@pytest.mark.parametrize(("method", "path"), _SELF_HOSTED_ROUTES)
+def test_firm_absent_in_simulation(client: TestClient, method: str, path: str):
+    res = client.request(method, path, json={}, headers={"Origin": ORIGIN})
+    assert error(res) == (404, "not_found")
 
 
 # --- 其他 ----------------------------------------------------------------------------
@@ -347,7 +395,7 @@ def test_firm_invitation_email_bound_and_single_use(
     res = boss.post(
         f"{FIRM}/{firm_id}/members/invite", {"email": "Staff@Firm.example.com"}, company=None
     )
-    assert res.status_code == 200, res.text
+    assert res.status_code == 202, res.text
     token = _FIRM_TOKEN_RE.search(outbox[-1]["body"]).group(1)
     # 權杖只存雜湊
     with prod_engine.connect() as conn:
@@ -461,3 +509,235 @@ def test_inactive_firm_member_loses_access_even_if_assigned(
         )
         assert conn.execute(text("SELECT count(*) FROM engagement_assignment")).scalar_one() == 1
     assert error(read_crm(staff, owner.company_id)) == (404, "company_missing")
+
+
+# --- 修正回合 1 ----------------------------------------------------------------------
+
+_FOOTER = "本信由平台代寄，若不認識寄件者請忽略"
+
+
+def _normalized(payload: dict) -> dict:
+    """把寄出紀錄中隨每次送出而不同的值（id、email、時間）換成佔位字串，只留結構。"""
+    out = dict(payload)
+    out["outgoing"] = [
+        o | {"invite_id": "*", "invitee_email": "*", "sent_at": "*"} for o in payload["outgoing"]
+    ]
+    return out
+
+
+def test_initiator_cannot_see_counterpart_before_acceptance(
+    cloud: TestClient, prod_engine: Engine, outbox: list
+):
+    """C1：對方接受之前，發起方的清單只有自己的寄出紀錄；不論 email 不存在、不是負責人，
+    或是兩家公司／事務所的負責人，清單結構與筆數完全相同。"""
+    User(cloud.app, prod_engine, "plain@example.com")
+    multi = User(cloud.app, prod_engine, "multi@example.com")
+    c1 = multi.create_company(TAX_IDS[3], name="多家甲")
+    c2 = multi.create_company(TAX_IDS[4], name="多家乙")
+    firm_multi = User(cloud.app, prod_engine, "firmmulti@example.com")
+    f_a = create_firm(firm_multi, name="事務所甲")
+    create_firm(firm_multi, name="事務所乙")
+    kinds = ("nobody@example.com", "plain@example.com")
+
+    # 事務所發起：三家事務所各寄給一種 email
+    boss = User(cloud.app, prod_engine, "boss@firm.example.com")
+    firms = [create_firm(boss, name=f"事務所{i}") for i in range(3)]
+    for firm_id, email in zip(firms, (*kinds, multi.email), strict=True):
+        res = boss.post(f"{FIRM}/{firm_id}/engagements/invite", {"email": email}, company=None)
+        assert (res.status_code, res.json()) == (202, {"status": "sent"})
+    views = [boss.get(f"{FIRM}/{f}/clients", company=None).json() for f in firms]
+    assert all(_normalized(v) == _normalized(views[0]) for v in views)
+    assert views[0]["clients"] == [] and len(views[0]["outgoing"]) == 1
+    assert [v["outgoing"][0]["invitee_email"] for v in views] == [*kinds, multi.email]
+    # 收到邀請的一方（兩家公司）都看得到發起的事務所
+    for cid in (c1, c2):
+        [eng] = multi.get(ENGAGEMENTS, company=cid).json()["engagements"]
+        assert (eng["status"], eng["firm"]["name"]) == ("pending", "事務所2")
+    # 對方接受其中一家之後，發起方才看得到那一家公司
+    res = multi.post(f"{ENGAGEMENTS}/{eng['id']}/accept", company=c2)
+    assert res.status_code == 200, res.text
+    assert [c["name"] for c in clients(boss, firms[2])] == ["多家乙"]
+    assert firm_outgoing(boss, firms[2])[0]["status"] == "accepted"
+
+    # 公司發起：同一位老闆的三家公司各寄給一種 email
+    owner = User(cloud.app, prod_engine, "owner@example.com")
+    companies = [owner.create_company(TAX_IDS[i], name=f"公司{i}") for i in range(3)]
+    for cid, email in zip(companies, (*kinds, firm_multi.email), strict=True):
+        res = owner.post(f"{ENGAGEMENTS}/invite", {"email": email}, company=cid)
+        assert (res.status_code, res.json()) == (202, {"status": "sent"})
+    views = [owner.get(ENGAGEMENTS, company=c).json() for c in companies]
+    assert all(_normalized(v) == _normalized(views[0]) for v in views)
+    assert views[0]["engagements"] == [] and len(views[0]["outgoing"]) == 1
+    # 收到邀請的事務所看得到發起的公司
+    assert [c["name"] for c in clients(firm_multi, f_a)] == ["公司2"]
+
+
+def test_member_and_bookkeeper_acts_as_member(cloud: TestClient, prod_engine: Engine, outbox: list):
+    """I1：同時是公司直接成員（業務）與被指派的事務所同仁時，角色是兩者的聯集，但不帶
+    firm_id（以自己的公司角色操作，不是代表事務所）。"""
+    owner, boss, staff, firm_id = setup_parties(cloud, prod_engine, outbox)
+    res = owner.post("/api/v1/company/members/invite", {"email": staff.email, "roles": ["sales"]})
+    assert res.status_code == 200, res.text
+    token = re.search(r"/accept-invite#token=([0-9a-f]{64})", outbox[-1]["body"]).group(1)
+    res = staff.post("/api/v1/company/invitations/accept", {"token": token}, company=None)
+    assert res.status_code == 200, res.text
+    eid = engage_by_company(owner, boss, firm_id)
+    assert assign(boss, firm_id, eid, staff).status_code == 200
+    with Session(prod_engine) as db:
+        roles, acting_firm = permissions.effective_roles(
+            db, staff.account_id, uuid.UUID(owner.company_id)
+        )
+    assert roles == frozenset({"sales", "bookkeeper"})
+    assert acting_firm is None
+
+
+def test_invite_sender_cap(cloud: TestClient, prod_engine: Engine, outbox: list):
+    """I2：每個發起帳號每小時 20 次（委任邀請與同仁邀請合計）；超過時回應相同，但不建立
+    任何紀錄、不寄信。"""
+    boss = User(cloud.app, prod_engine, "boss@firm.example.com")
+    firm_id = create_firm(boss)
+    limit = throttle.INVITE_SENDER_LIMIT
+    for i in range(limit - 1):
+        res = boss.post(
+            f"{FIRM}/{firm_id}/engagements/invite", {"email": f"c{i}@example.com"}, company=None
+        )
+        assert (res.status_code, res.json()) == (202, {"status": "sent"})
+    res = boss.post(f"{FIRM}/{firm_id}/members/invite", {"email": "s0@example.com"}, company=None)
+    assert (res.status_code, res.json()) == (202, {"status": "sent"})
+    sent = len(outbox)
+    assert sent == limit
+    # 第 21 次起：回應不變，什麼都不建立、不寄
+    res = boss.post(
+        f"{FIRM}/{firm_id}/engagements/invite", {"email": "over@example.com"}, company=None
+    )
+    assert (res.status_code, res.json()) == (202, {"status": "sent"})
+    res = boss.post(f"{FIRM}/{firm_id}/members/invite", {"email": "s1@example.com"}, company=None)
+    assert (res.status_code, res.json()) == (202, {"status": "sent"})
+    assert len(outbox) == sent
+    assert len(firm_outgoing(boss, firm_id)) == limit - 1
+    with prod_engine.connect() as conn:
+        assert conn.execute(text("SELECT count(*) FROM firm_invitation")).scalar_one() == 1
+    # 公司端的委任邀請也計入同一位帳號（另一位帳號不受影響）
+    owner = User(cloud.app, prod_engine, "owner@example.com")
+    owner.create_company(TAX_IDS[0])
+    assert owner.post(f"{ENGAGEMENTS}/invite", {"email": "x@example.com"}).status_code == 202
+    assert len(company_outgoing(owner)) == 1
+
+
+def test_invite_mail_quota_separate_and_footer(
+    cloud: TestClient, prod_engine: Engine, outbox: list
+):
+    """I2：邀請信有自己的收件人額度，不會用掉收件人的驗證與重設密碼額度；信尾有代寄聲明，
+    寄件者名稱只以純文字出現。"""
+    victim = User(cloud.app, prod_engine, "victim@example.com")
+    boss = User(cloud.app, prod_engine, "boss@firm.example.com")
+    firms = [create_firm(boss, name=f"事務所{i}") for i in range(throttle.INVITE_MAIL_LIMIT + 2)]
+    for firm_id in firms:
+        res = boss.post(
+            f"{FIRM}/{firm_id}/engagements/invite", {"email": victim.email}, company=None
+        )
+        assert res.status_code == 202
+    invites = [m for m in outbox if m["to"] == victim.email]
+    assert len(invites) == throttle.INVITE_MAIL_LIMIT
+    assert all(_FOOTER in m["body"] for m in invites)
+    assert "「事務所0」" in invites[0]["body"]
+    assert "http" not in invites[0]["body"].split("「事務所0」")[0]
+    # 收件人自己的重設密碼信不受影響
+    res = TestClient(cloud.app).post(
+        "/api/v1/auth/password/forgot", json={"email": victim.email}, headers={"Origin": ORIGIN}
+    )
+    assert res.status_code == 202
+    assert outbox[-1]["to"] == victim.email and "重設密碼" in outbox[-1]["subject"]
+    # 其他邀請信也有代寄聲明：事務所同仁邀請、公司邀請事務所、公司成員邀請
+    owner = User(cloud.app, prod_engine, "owner@example.com")
+    owner.create_company(TAX_IDS[0])
+    boss.post(f"{FIRM}/{firms[0]}/members/invite", {"email": "s@example.com"}, company=None)
+    owner.post(f"{ENGAGEMENTS}/invite", {"email": boss.email})
+    owner.post("/api/v1/company/members/invite", {"email": "m@example.com", "roles": ["sales"]})
+    assert all(_FOOTER in m["body"] for m in outbox[-3:])
+
+
+def test_invite_revoke(cloud: TestClient, prod_engine: Engine, outbox: list):
+    owner, boss, _staff, firm_id = setup_parties(cloud, prod_engine, outbox)
+    assert owner.post(f"{ENGAGEMENTS}/invite", {"email": boss.email}).status_code == 202
+    [sent] = company_outgoing(owner)
+    res = owner.post(f"{ENGAGEMENTS}/invites/{sent['invite_id']}/revoke")
+    assert res.status_code == 200, res.text
+    assert company_outgoing(owner)[0]["status"] == "revoked"
+    assert clients(boss, firm_id) == []
+    # 事務所端撤回
+    boss.post(f"{FIRM}/{firm_id}/engagements/invite", {"email": owner.email}, company=None)
+    [sent] = firm_outgoing(boss, firm_id)
+    res = boss.post(
+        f"{FIRM}/{firm_id}/engagements/invites/{sent['invite_id']}/revoke", company=None
+    )
+    assert res.status_code == 200, res.text
+    assert company_engagements(owner)[0]["status"] == "ended"
+    # 別人的寄出紀錄
+    res = owner.post(f"{ENGAGEMENTS}/invites/{sent['invite_id']}/revoke")
+    assert error(res) == (404, "invite_missing")
+
+
+def _second_session(cloud: TestClient, engine: Engine, user: User) -> User:
+    other = User(cloud.app, engine, user.email, create=False)
+    other.account_id, other.company_id = user.account_id, user.company_id
+    return other
+
+
+def test_concurrent_duplicate_invite_single_engagement(
+    cloud: TestClient, prod_engine: Engine, outbox: list
+):
+    owner, boss, _staff, _firm_id = setup_parties(cloud, prod_engine, outbox)
+    twin = _second_session(cloud, prod_engine, owner)
+    with ThreadPoolExecutor(2) as pool:
+        results = list(
+            pool.map(
+                lambda u: u.post(f"{ENGAGEMENTS}/invite", {"email": boss.email}), (owner, twin)
+            )
+        )
+    assert [r.status_code for r in results] == [202, 202]
+    with prod_engine.connect() as conn:
+        assert (
+            conn.execute(
+                text("SELECT count(*) FROM engagement WHERE status = 'pending'")
+            ).scalar_one()
+            == 1
+        )
+        assert conn.execute(text("SELECT count(*) FROM engagement_invite")).scalar_one() == 1
+
+
+def test_concurrent_accept_and_end(cloud: TestClient, prod_engine: Engine, outbox: list):
+    owner, boss, _staff, firm_id = setup_parties(cloud, prod_engine, outbox)
+    # 公司接受與事務所撤回（結束 pending）同時發生：只會有一個結果生效
+    boss.post(f"{FIRM}/{firm_id}/engagements/invite", {"email": owner.email}, company=None)
+    [sent] = firm_outgoing(boss, firm_id)
+    [eng] = company_engagements(owner)
+    with ThreadPoolExecutor(2) as pool:
+        accept = pool.submit(owner.post, f"{ENGAGEMENTS}/{eng['id']}/accept")
+        revoke = pool.submit(
+            boss.post,
+            f"{FIRM}/{firm_id}/engagements/invites/{sent['invite_id']}/revoke",
+            company=None,
+        )
+        accept_res, revoke_res = accept.result(), revoke.result()
+    assert revoke_res.status_code == 200
+    status = company_engagements(owner)[0]["status"]
+    if accept_res.status_code == 200:
+        assert status == "active"
+    else:
+        assert error(accept_res) == (409, "engagement_state") and status == "ended"
+    # 雙方同時結束 active 的委任：一個成功、一個 409
+    if status != "active":
+        res = owner.post(f"{ENGAGEMENTS}/invite", {"email": boss.email})
+        assert res.status_code == 202
+        pending = [c for c in clients(boss, firm_id) if c["engagement_status"] == "pending"]
+        res = boss.post(
+            f"{FIRM}/{firm_id}/engagements/{pending[0]['engagement_id']}/accept", company=None
+        )
+        assert res.status_code == 200
+    [active] = [e for e in company_engagements(owner) if e["status"] == "active"]
+    with ThreadPoolExecutor(2) as pool:
+        a = pool.submit(owner.post, f"{ENGAGEMENTS}/{active['id']}/end")
+        b = pool.submit(boss.post, f"{FIRM}/{firm_id}/engagements/{active['id']}/end", company=None)
+        codes = sorted([a.result().status_code, b.result().status_code])
+    assert codes == [200, 409]

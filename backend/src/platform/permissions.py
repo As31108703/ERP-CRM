@@ -144,7 +144,7 @@ def _engagement_roles(
 def effective_roles(
     db: Session, account_id: uuid.UUID, company_id: uuid.UUID, *, deployment: str = "cloud"
 ) -> tuple[frozenset[str], uuid.UUID | None]:
-    """帳號在公司內的有效角色與（以記帳士身分進入時的）事務所 id。
+    """帳號在公司內的有效角色與（只以記帳士身分進入時的）事務所 id。
 
     來源依序為：
     1. 自己的 membership 角色（自架版直接指派的 bookkeeper 也在這裡；雲端版不承認直接指派的
@@ -152,9 +152,11 @@ def effective_roles(
     2. 雲端版的事務所委任（`_engagement_roles`，虛擬角色 bookkeeper，帶事務所 id）。
     兩者都沒有時 404 company_missing。每次請求都重新計算。
     `deployment` 預設為較嚴格的 cloud，呼叫端傳 `settings.app.deployment`。"""
-    roles = member_roles(db, account_id, company_id, deployment=deployment)
+    direct = member_roles(db, account_id, company_id, deployment=deployment)
     firm_roles, firm_id = _engagement_roles(db, account_id, company_id, deployment)
-    roles |= firm_roles
+    roles = direct | firm_roles
     if not roles:
         raise company_missing()
-    return roles, firm_id if firm_roles else None
+    # 只有完全經由委任進入（沒有自己的公司角色）才算「代表事務所」操作：公司的直接成員
+    # 同時是受委任事務所的同仁時，以自己的公司角色操作，稽核紀錄不帶 firm_id
+    return roles, firm_id if firm_roles and not direct else None

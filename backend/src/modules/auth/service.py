@@ -53,6 +53,8 @@ _HEX64_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 # 信件不放使用者自填的名稱：任何人都能用別人的 email 註冊，名稱可被拿來塞釣魚內容
 MAIL_GREETING = "您好："
+# 邀請信（由其他使用者觸發）的結尾：寄件者名稱只以純文字呈現
+INVITE_FOOTER = "\n本信由平台代寄，若不認識寄件者請忽略。\n"
 # 只做最基本的形狀檢查（有 @、兩邊非空、沒有空白），能不能收信由驗證信決定
 _EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+")
 LOGIN_FAILED_MESSAGE = "帳號或密碼錯誤"

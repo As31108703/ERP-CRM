@@ -6,6 +6,11 @@
   的 email 發出邀請，由另一方接受後生效。同一對公司與事務所同時最多一筆 pending 或 active
   （部分唯一索引＋`INSERT … ON CONFLICT DO NOTHING`）。邀請一律回 202 且內容相同，不透露
   對方有沒有帳號、公司或事務所。
+- 對方接受之前，發起方只看得到自己的寄出紀錄（`engagement_invite`：email、時間、狀態），
+  不論 email 屬於誰，紀錄都一樣建立；對方的名稱、統一編號與 id 在接受之後才出現在發起方的
+  清單。收到邀請的一方看得到發起方（發起方自己選擇揭露）。
+- 邀請的節流：每個發起帳號每小時 20 次（委任邀請與同仁邀請合計），超過時回應相同但不建立
+  任何紀錄、不寄信；邀請信另有每個收件 email 的額度，與驗證、重設密碼信分開。
 - 存取權：active 委任的 firm_owner 與被指派、仍在職的同仁在公司內有虛擬角色 bookkeeper
   （`permissions.effective_roles`，每次請求重新計算）。
 
@@ -45,6 +50,7 @@ from src.modules.firm.entity import (
     PENDING,
     REMOVED,
     EngagementAssignmentRow,
+    EngagementInviteRow,
     EngagementRow,
     FirmInvitationRow,
     FirmMemberRow,
@@ -202,6 +208,7 @@ def _insert_engagement(
     company_id: uuid.UUID,
     firm_id: uuid.UUID,
     initiated_by: str,
+    invite_id: uuid.UUID,
     invited_by: uuid.UUID,
     now: datetime,
 ) -> uuid.UUID | None:
@@ -215,6 +222,7 @@ def _insert_engagement(
             firm_id=firm_id,
             status=PENDING,
             initiated_by=initiated_by,
+            invite_id=invite_id,
             invited_by=invited_by,
             created_at=now,
         )
@@ -226,6 +234,86 @@ def _insert_engagement(
     ).scalar()
 
 
+def _record_invite(
+    db: Session,
+    *,
+    initiated_by: str,
+    scope_id: uuid.UUID,
+    email: str,
+    key: str,
+    invited_by: uuid.UUID,
+    now: datetime,
+) -> uuid.UUID:
+    """寫入（或重送時更新）發起方對這個 email 的寄出紀錄，回傳其 id。不論 email 屬於誰都寫，
+    發起方的清單因此不隨對方身分而不同。"""
+    scope_col = "company_id" if initiated_by == BY_COMPANY else "firm_id"
+    stmt = pg_insert(EngagementInviteRow.__table__).values(
+        id=uuid.uuid4(),
+        initiated_by=initiated_by,
+        invitee_email=email,
+        invitee_key=key,
+        invited_by=invited_by,
+        sent_at=now,
+        **{scope_col: scope_id},
+    )
+    stmt = stmt.on_conflict_do_update(
+        index_elements=[scope_col, "invitee_key"],
+        index_where=text(f"initiated_by = '{initiated_by}'"),
+        set_={
+            "invitee_email": stmt.excluded.invitee_email,
+            "invited_by": stmt.excluded.invited_by,
+            "sent_at": stmt.excluded.sent_at,
+            "revoked_at": None,
+        },
+    ).returning(EngagementInviteRow.__table__.c.id)
+    invite_id = db.execute(stmt).scalar_one()
+    return invite_id
+
+
+_OUTGOING = """
+    SELECT i.id, i.invitee_email, i.sent_at,
+           CASE
+             WHEN EXISTS (
+               SELECT 1 FROM engagement e
+               WHERE e.invite_id = i.id AND e.activated_at >= i.sent_at
+             ) THEN 'accepted'
+             WHEN i.revoked_at IS NOT NULL THEN 'revoked'
+             ELSE 'pending'
+           END AS status
+    FROM engagement_invite i
+    WHERE i.initiated_by = :side AND i.{scope} = :scope_id
+    ORDER BY i.sent_at DESC, i.id
+"""
+
+
+def _outgoing(db: Session, side: str, scope_id: uuid.UUID) -> list[dict[str, Any]]:
+    """發起方的寄出紀錄：`{invite_id, invitee_email, sent_at, status}`。status 為 pending
+    （對方尚未接受；被拒絕也維持 pending，不透露對方的回應）、accepted（這次寄出之後對方接受了
+    至少一筆）或 revoked（發起方撤回）。"""
+    scope = "company_id" if side == BY_COMPANY else "firm_id"
+    rows = db.execute(text(_OUTGOING.format(scope=scope)), {"side": side, "scope_id": scope_id})
+    return [
+        {
+            "invite_id": str(r.id),
+            "invitee_email": r.invitee_email,
+            "sent_at": clock.iso(r.sent_at),
+            "status": r.status,
+        }
+        for r in rows
+    ]
+
+
+def _lock_companies(db: Session, company_ids: list[uuid.UUID]) -> None:
+    """依 id 排序鎖住多家公司的列（鎖的順序：公司列 → 事務所列）。"""
+    if company_ids:
+        db.execute(
+            select(WorkspaceRow.id)  # type: ignore[call-overload]
+            .where(col(WorkspaceRow.id).in_(sorted(company_ids)))
+            .order_by(col(WorkspaceRow.id))
+            .with_for_update()
+        ).all()
+
+
 def _queue(
     mails: list[tuple[str, str, str]],
     db: Session,
@@ -234,9 +322,11 @@ def _queue(
     now: datetime,
     mail: tuple[str, str],
 ) -> None:
-    """排入提交後寄出的信；同一個 email 每小時的寄信上限與驗證信共用，超過時不寄，回應不變。"""
-    if throttle.allow_mail(db, key, now):
-        mails.append((email, *mail))
+    """排入提交後寄出的邀請信，信尾加上代寄聲明。邀請信有自己的收件人額度（與驗證、重設密碼
+    信分開），超過時不寄，回應不變。"""
+    if throttle.allow_invite_mail(db, key, now):
+        subject, content = mail
+        mails.append((email, subject, content + auth_service.INVITE_FOOTER))
 
 
 def _site(settings: Settings) -> str:
@@ -337,7 +427,10 @@ _CLIENTS = text(
     JOIN workspace w ON w.id = e.company_id
     WHERE e.firm_id = :firm AND w.archived_at IS NULL AND w.tax_id IS NOT NULL
       AND (
-        (:owner AND e.status IN ('pending', 'active'))
+        (
+          :owner
+          AND (e.status = 'active' OR (e.status = 'pending' AND e.initiated_by = 'company'))
+        )
         OR (
           e.status = 'active'
           AND EXISTS (
@@ -354,8 +447,9 @@ _CLIENTS = text(
 def clients(db: Session, account: AccountRow, raw_firm_id: str) -> dict[str, Any]:
     """`GET /api/v1/firm/{firm_id}/clients`：客戶公司清單（記帳士登入後的首頁）。
 
-    firm_owner 看到全部 pending 與 active 的委任（pending 也是待處理的邀請收件匣），並看到
-    指派的同仁；firm_staff 只看到被指派且 active 的公司。"""
+    firm_owner 看到全部 active 的委任、公司發起的 pending 委任（收件匣），並看到指派的同仁，
+    另有 `outgoing`（事務所寄出的邀請紀錄；對方接受之前不透露對方是誰）；firm_staff 只看到
+    被指派且 active 的公司。"""
     firm_id, me = _require_member(db, raw_firm_id, account.id)
     owner = me.role == FIRM_OWNER
     rows = db.execute(_CLIENTS, {"firm": firm_id, "owner": owner, "account": account.id})
@@ -374,6 +468,8 @@ def clients(db: Session, account: AccountRow, raw_firm_id: str) -> dict[str, Any
         if owner:
             item["assignees"] = list(r.assignees)
         out.append(item)
+    if owner:
+        return {"clients": out, "outgoing": _outgoing(db, BY_FIRM, firm_id)}
     return {"clients": out}
 
 
@@ -393,9 +489,10 @@ def _member_invite_mail(settings: Settings, firm: FirmRow, token: str) -> tuple[
 
 def invite_member(
     ctx: auth_service.AuthContext, body: dict[str, Any], raw_firm_id: str
-) -> dict[str, Any]:
+) -> dict[str, str]:
     """`POST /{firm_id}/members/invite {email}`（firm_owner）：寄出加入事務所的邀請（提交之後
-    才寄）。同一個 email 尚未接受的舊邀請一併作廢；已是有效成員時 409 member_exists。"""
+    才寄），回 202 `{status:"sent"}`。同一個 email 尚未接受的舊邀請一併作廢；已是有效成員時
+    409 member_exists。超過發起帳號的每小時上限時回應相同，但不建立邀請、不寄信。"""
     account, _session = ctx.require()
     _only_keys(body, {"email"}, frozenset({"email"}))
     email, key = auth_service.parse_email(body["email"])
@@ -412,6 +509,9 @@ def invite_member(
     ).first()
     if existing is not None:
         raise Problem(409, "member_exists", "這個 email 已經是事務所同仁")
+    if not throttle.allow_invite(ctx.db, account.id, ctx.now):
+        # 超過每小時上限：回應相同，不建立邀請、不寄信
+        return SENT
     ctx.db.execute(
         update(FirmInvitationRow)
         .where(
@@ -443,7 +543,7 @@ def invite_member(
         actor_account_id=account.id,
         target=str(row.id),
     )
-    return {"status": "sent", "invitation_id": str(row.id)}
+    return SENT
 
 
 def _token_invalid() -> Problem:
@@ -543,6 +643,9 @@ def remove_member(
         raise Problem(404, "member_missing", "找不到這位成員")
     if target.role == FIRM_OWNER:
         raise Problem(409, "last_owner", "事務所至少要有一位負責人")
+    # TODO(SP3): 子專案 3 讓記帳士可以寫入之前，這裡要依 id 排序鎖住這位同仁所有客戶公司的
+    # 公司列（與結束委任相同），讓已在公司列鎖內、算過角色的命令先完成；SP1 的 bookkeeper
+    # 沒有寫入權限，只鎖事務所列即可
     target.status, target.removed_at = REMOVED, ctx.now
     ctx.db.add(target)
     ctx.db.execute(
@@ -586,37 +689,57 @@ def _engagement_mail(settings: Settings, inviter: str, targets: list[str]) -> tu
     )
 
 
+_OWNED_COMPANIES = text(
+    """
+    SELECT w.id, w.company_name
+    FROM membership m
+    JOIN membership_role r ON r.company_id = m.company_id AND r.account_id = m.account_id
+    JOIN workspace w ON w.id = m.company_id
+    WHERE m.account_id = :account AND m.status = 'active' AND r.role = 'owner'
+      AND w.archived_at IS NULL AND w.tax_id IS NOT NULL
+    ORDER BY w.id
+    """
+)
+
+
 def invite_company(
     ctx: auth_service.AuthContext, body: dict[str, Any], raw_firm_id: str
 ) -> dict[str, str]:
     """`POST /{firm_id}/engagements/invite {email}`（firm_owner）：寄給公司老闆。
 
-    對方帳號是公司的有效 owner 時，對他每一家公司（尚無 pending 或 active 委任者）建立一筆
-    pending 委任並寄通知；否則不建立委任，只寄「邀請你加入」的信。回應一律 202 且內容相同。"""
+    一律寫入（或更新）這個 email 的寄出紀錄。對方帳號是公司的有效 owner 時，對他每一家公司
+    （尚無 pending 或 active 委任者）建立一筆 pending 委任並寄通知；否則只寄「邀請你加入」的信。
+    回應一律 202 且內容相同。鎖的順序：目標公司列（依 id）→ 事務所列。"""
     account, _session = ctx.require()
     _only_keys(body, {"email"}, frozenset({"email"}))
     email, key = auth_service.parse_email(body["email"])
     firm_id, _me = _require_member(ctx.db, raw_firm_id, account.id, owner=True)
-    firm = _relock_member(ctx.db, firm_id, account.id, owner=True)
     target = _owner_account(ctx.db, key)
+    owned = (
+        ctx.db.execute(_OWNED_COMPANIES, {"account": target.id}).all() if target is not None else []
+    )
+    _lock_companies(ctx.db, [c.id for c in owned])
+    firm = _relock_member(ctx.db, firm_id, account.id, owner=True)
+    if not throttle.allow_invite(ctx.db, account.id, ctx.now):
+        # 超過每小時上限：回應相同，不建立任何紀錄、不寄信
+        return SENT
+    # 鎖住公司列之後重新確認對方仍是這些公司的 owner
     companies = (
-        ctx.db.execute(
-            text(
-                """
-                SELECT w.id, w.company_name
-                FROM membership m
-                JOIN membership_role r
-                  ON r.company_id = m.company_id AND r.account_id = m.account_id
-                JOIN workspace w ON w.id = m.company_id
-                WHERE m.account_id = :account AND m.status = 'active' AND r.role = 'owner'
-                  AND w.archived_at IS NULL AND w.tax_id IS NOT NULL
-                ORDER BY w.company_name, w.id
-                """
-            ),
-            {"account": target.id},
-        ).all()
+        sorted(
+            ctx.db.execute(_OWNED_COMPANIES, {"account": target.id}).all(),
+            key=lambda c: (c.company_name, c.id),
+        )
         if target is not None
         else []
+    )
+    invite_id = _record_invite(
+        ctx.db,
+        initiated_by=BY_FIRM,
+        scope_id=firm_id,
+        email=email,
+        key=key,
+        invited_by=account.id,
+        now=ctx.now,
     )
     created: list[str] = []
     for company in companies:
@@ -625,6 +748,7 @@ def invite_company(
             company_id=company.id,
             firm_id=firm_id,
             initiated_by=BY_FIRM,
+            invite_id=invite_id,
             invited_by=account.id,
             now=ctx.now,
         )
@@ -642,28 +766,25 @@ def invite_company(
         mail = _join_platform_mail(ctx.settings, firm.name, "公司")
         _queue(ctx.mails, ctx.db, email, key, ctx.now, mail)
     elif created:
-        _queue(
-            ctx.mails,
-            ctx.db,
-            email,
-            key,
-            ctx.now,
-            _engagement_mail(ctx.settings, firm.name, created),
-        )
+        mail = _engagement_mail(ctx.settings, firm.name, created)
+        _queue(ctx.mails, ctx.db, email, key, ctx.now, mail)
     return SENT
 
 
 def invite_firm(ctx: CommandContext, body: dict[str, Any]) -> None:
     """`POST /api/v1/company/engagements/invite {email}`（company:manage_engagements）：寄給事務所
-    負責人。對方帳號是 firm_owner 時，對他每一家事務所（尚無 pending 或 active 委任者）建立
-    一筆 pending 委任並寄通知；否則不建立委任，只寄「邀請你加入」的信。
+    負責人。一律寫入（或更新）這個 email 的寄出紀錄；對方帳號是 firm_owner 時，對他每一家
+    事務所（尚無 pending 或 active 委任者）建立一筆 pending 委任並寄通知；否則只寄「邀請你
+    加入」的信。超過發起帳號的每小時上限時不建立任何紀錄、不寄信。
 
-    回傳 None：收據與回應都不帶委任 id，對方是否存在無從得知（路由一律回 202）。"""
+    回傳 None：收據與回應都不帶任何 id，對方是否存在無從得知（路由一律回 202）。"""
     _only_keys(body, {"email"}, frozenset({"email"}))
     email, key = auth_service.parse_email(body["email"])
     company = ctx.require_workspace()
     actor = ctx.account
     assert actor is not None
+    if not throttle.allow_invite(ctx.db, actor.id, ctx.now):
+        return
     target = _owner_account(ctx.db, key)
     firms = (
         ctx.db.exec(
@@ -679,6 +800,15 @@ def invite_firm(ctx: CommandContext, body: dict[str, Any]) -> None:
         if target is not None
         else []
     )
+    invite_id = _record_invite(
+        ctx.db,
+        initiated_by=BY_COMPANY,
+        scope_id=company.id,
+        email=email,
+        key=key,
+        invited_by=actor.id,
+        now=ctx.now,
+    )
     created: list[str] = []
     for firm in firms:
         eid = _insert_engagement(
@@ -686,6 +816,7 @@ def invite_firm(ctx: CommandContext, body: dict[str, Any]) -> None:
             company_id=company.id,
             firm_id=firm.id,
             initiated_by=BY_COMPANY,
+            invite_id=invite_id,
             invited_by=actor.id,
             now=ctx.now,
         )
@@ -699,16 +830,118 @@ def invite_firm(ctx: CommandContext, body: dict[str, Any]) -> None:
         _queue(ctx.mails, ctx.db, email, key, ctx.now, mail)
 
 
+def _invite_missing() -> Problem:
+    return Problem(404, "invite_missing", "找不到這筆寄出的邀請")
+
+
+def _end_pending_of_invite(db: Session, invite_id: uuid.UUID, now: datetime) -> list[uuid.UUID]:
+    """撤回：寄出紀錄所建立、仍是 pending 的委任改為 ended。以單一條件式 UPDATE 執行，
+    並行的接受若先提交，這一筆就不再是 pending、不會被改動。"""
+    rows = db.execute(
+        update(EngagementRow)
+        .where(
+            EngagementRow.invite_id == invite_id,  # type: ignore[arg-type]
+            EngagementRow.status == PENDING,  # type: ignore[arg-type]
+        )
+        .values(status=ENDED, ended_at=now)
+        .returning(EngagementRow.company_id)  # type: ignore[arg-type]
+        .execution_options(synchronize_session=False)
+    )
+    return list(rows.scalars())
+
+
+def company_revoke_invite(ctx: CommandContext, raw_id: str) -> str:
+    """`POST /api/v1/company/engagements/invites/{invite_id}/revoke`：撤回公司寄出的邀請
+    （公司列已由命令管線鎖住）。不存在或不屬於這家公司時 404 invite_missing。"""
+    company = ctx.require_workspace()
+    invite_id = _parse_uuid(raw_id)
+    row = (
+        ctx.db.exec(
+            select(EngagementInviteRow)
+            .where(
+                EngagementInviteRow.id == invite_id,
+                EngagementInviteRow.initiated_by == BY_COMPANY,
+                EngagementInviteRow.company_id == company.id,
+            )
+            .with_for_update()
+        ).first()
+        if invite_id is not None
+        else None
+    )
+    if row is None:
+        raise _invite_missing()
+    row.revoked_at = row.revoked_at or ctx.now
+    ctx.db.add(row)
+    ctx.db.flush()
+    _end_pending_of_invite(ctx.db, row.id, ctx.now)
+    return str(row.id)
+
+
+def firm_revoke_invite(
+    ctx: auth_service.AuthContext, body: dict[str, Any], raw_firm_id: str, raw_invite_id: str
+) -> dict[str, str]:
+    """`POST /{firm_id}/engagements/invites/{invite_id}/revoke`（firm_owner）：撤回事務所寄出的
+    邀請。鎖的順序：相關公司列（依 id）→ 事務所列 → 寄出紀錄 → 委任。"""
+    account, _session = ctx.require()
+    _only_keys(body, set())
+    firm_id, _me = _require_member(ctx.db, raw_firm_id, account.id, owner=True)
+    invite_id = _parse_uuid(raw_invite_id)
+    scope = (
+        EngagementInviteRow.id == invite_id,
+        EngagementInviteRow.initiated_by == BY_FIRM,
+        EngagementInviteRow.firm_id == firm_id,
+    )
+    if (
+        invite_id is None
+        or ctx.db.exec(select(EngagementInviteRow.id).where(*scope)).first() is None
+    ):
+        raise _invite_missing()
+    pending = ctx.db.exec(
+        select(EngagementRow.company_id).where(
+            EngagementRow.invite_id == invite_id, EngagementRow.status == PENDING
+        )
+    ).all()
+    _lock_companies(ctx.db, list(pending))
+    _relock_member(ctx.db, firm_id, account.id, owner=True)
+    row = ctx.db.exec(
+        select(EngagementInviteRow)
+        .where(*scope)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).one()
+    row.revoked_at = row.revoked_at or ctx.now
+    ctx.db.add(row)
+    ctx.db.flush()
+    for company_id in _end_pending_of_invite(ctx.db, row.id, ctx.now):
+        _audit_firm_event(
+            ctx.db,
+            action="firm.engagement_invite_revoke",
+            firm_id=firm_id,
+            company_id=company_id,
+            actor_account_id=account.id,
+            target=str(row.id),
+        )
+    return {"status": "revoked"}
+
+
 # --- 委任：公司端 --------------------------------------------------------------------
 
 
 def engagements(ctx: CommandContext) -> dict[str, Any]:
-    """`GET /api/v1/company/engagements`：這家公司的所有委任（新的在前）。"""
+    """`GET /api/v1/company/engagements`：`{engagements, outgoing}`。
+
+    engagements：這家公司看得到的委任（新的在前）：事務所發起的（含 pending，收件匣），以及
+    公司自己發起、對方已經接受過的。公司自己發起、尚未被接受的委任不列出（含被拒絕或撤回的），
+    只出現在 outgoing（寄出紀錄），不透露對方是誰。"""
     company = ctx.require_workspace()
     rows = ctx.db.exec(
         select(EngagementRow, FirmRow)
         .join(FirmRow, FirmRow.id == EngagementRow.firm_id)  # type: ignore[arg-type]
-        .where(EngagementRow.company_id == company.id)
+        .where(
+            EngagementRow.company_id == company.id,
+            (EngagementRow.initiated_by != BY_COMPANY)
+            | col(EngagementRow.activated_at).is_not(None),
+        )
         .order_by(col(EngagementRow.created_at).desc(), col(EngagementRow.id))
     ).all()
     return {
@@ -723,21 +956,23 @@ def engagements(ctx: CommandContext) -> dict[str, Any]:
                 "ended_at": clock.iso(e.ended_at) if e.ended_at else None,
             }
             for e, f in rows
-        ]
+        ],
+        "outgoing": _outgoing(ctx.db, BY_COMPANY, company.id),
     }
 
 
 def _lock_engagement(
-    db: Session, engagement_id: uuid.UUID | None, **scope: uuid.UUID
+    db: Session, engagement_id: uuid.UUID | None, *, viewer: str, **scope: uuid.UUID
 ) -> EngagementRow:
-    """以 `FOR UPDATE` 鎖住委任；不存在或不屬於 `scope`（company_id／firm_id）時 404。"""
+    """以 `FOR UPDATE` 鎖住委任；不存在、不屬於 `scope`（company_id／firm_id），或是 `viewer`
+    （company／firm）自己發起、對方還沒接受過的委任（發起方看不到）時 404 engagement_missing。"""
     if engagement_id is None:
         raise _engagement_missing()
     stmt = select(EngagementRow).where(EngagementRow.id == engagement_id)
     for field, value in scope.items():
         stmt = stmt.where(getattr(EngagementRow, field) == value)
     row = db.exec(stmt.with_for_update().execution_options(populate_existing=True)).first()
-    if row is None:
+    if row is None or (row.initiated_by == viewer and row.activated_at is None):
         raise _engagement_missing()
     return row
 
@@ -753,18 +988,18 @@ def _respond(row: EngagementRow, *, accept: bool, now: datetime) -> None:
 
 
 def _end(row: EngagementRow, now: datetime) -> None:
-    """結束 pending（撤回）或 active 的委任。"""
-    if row.status not in OPEN_STATUSES:
+    """結束 active 的委任（尚未接受的邀請以撤回寄出紀錄處理，收到的一方以拒絕處理）。"""
+    if row.status != ACTIVE:
         raise _engagement_state()
     row.status, row.ended_at = ENDED, now
 
 
 def company_transition(ctx: CommandContext, raw_id: str, op: str) -> str:
     """公司端 `POST /api/v1/company/engagements/{id}/accept|decline|end`。
-    accept／decline 只能處理事務所發起的 pending 委任；end 可結束 pending 或 active。
+    accept／decline 只能處理事務所發起的 pending 委任；end 結束 active 的委任。
     公司列已由命令管線鎖住。"""
     company = ctx.require_workspace()
-    row = _lock_engagement(ctx.db, _parse_uuid(raw_id), company_id=company.id)
+    row = _lock_engagement(ctx.db, _parse_uuid(raw_id), viewer=BY_COMPANY, company_id=company.id)
     if op == "end":
         _end(row, ctx.now)
     else:
@@ -798,7 +1033,7 @@ def _firm_engagement(
         raise _engagement_missing()
     _lock_company(ctx.db, found)
     _relock_member(ctx.db, firm_id, account.id, owner=True)
-    row = _lock_engagement(ctx.db, engagement_id, firm_id=firm_id)
+    row = _lock_engagement(ctx.db, engagement_id, viewer=BY_FIRM, firm_id=firm_id)
     return account.id, firm_id, row
 
 
@@ -806,7 +1041,7 @@ def firm_transition(
     ctx: auth_service.AuthContext, body: dict[str, Any], raw_firm_id: str, raw_id: str, op: str
 ) -> dict[str, Any]:
     """事務所端 `POST /{firm_id}/engagements/{id}/accept|decline|end`（firm_owner）。
-    accept／decline 只能處理公司發起的 pending 委任；end 可結束 pending 或 active。"""
+    accept／decline 只能處理公司發起的 pending 委任；end 結束 active 的委任。"""
     _only_keys(body, set())
     actor, firm_id, row = _firm_engagement(ctx, raw_firm_id, raw_id)
     if op == "end":

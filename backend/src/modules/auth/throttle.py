@@ -16,6 +16,8 @@
   `AUTH_IP_LIMIT` 次，超過回 429 `rate_limit`。
 - 已登入的請求：每個帳號每分鐘 `APP__RATE_LIMIT_PER_MINUTE` 次（同一帳號的所有工作階段合計）。
 - 寄信：同一個 email 每小時最多 `MAIL_LIMIT` 封，超過時不寄，但回應不變。
+- 邀請：每個發起帳號每小時 `INVITE_SENDER_LIMIT` 次；每個收件 email 每小時最多
+  `INVITE_MAIL_LIMIT` 封邀請信（與驗證、重設密碼信分開計數）。
 """
 
 import hashlib
@@ -93,6 +95,25 @@ def hit_ip(db: Session, ip: str, now: datetime) -> None:
 def allow_mail(db: Session, email_key: str, now: datetime) -> bool:
     """這個 email 在這一小時內還能不能再寄信。"""
     return _count(db, "mail_email", email_key, now, MAIL_WINDOW).window_count <= MAIL_LIMIT
+
+
+# 邀請（細部設計 §9 第 6 點的委任邀請、事務所同仁邀請、公司成員邀請）
+INVITE_SENDER_LIMIT = 20
+INVITE_MAIL_LIMIT = 5
+
+
+def allow_invite(db: Session, account_id: uuid.UUID, now: datetime) -> bool:
+    """發起帳號這一小時還能不能送出邀請（委任邀請與事務所同仁邀請合計 20 次）。
+    超過時呼叫端照常回應，但不建立任何紀錄、不寄信。"""
+    row = _count(db, "invite_sender", str(account_id), now, MAIL_WINDOW)
+    return row.window_count <= INVITE_SENDER_LIMIT
+
+
+def allow_invite_mail(db: Session, email_key: str, now: datetime) -> bool:
+    """這個 email 這一小時還能不能收邀請信。與 `allow_mail`（驗證信、重設密碼信）分開計數，
+    別人大量邀請也不會用完收件人自己的驗證與重設密碼額度。"""
+    row = _count(db, "invite_mail", email_key, now, MAIL_WINDOW)
+    return row.window_count <= INVITE_MAIL_LIMIT
 
 
 _ACCOUNT_HIT = text(

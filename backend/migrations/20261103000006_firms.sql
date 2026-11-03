@@ -42,13 +42,39 @@ CREATE TABLE firm_invitation (
 
 CREATE INDEX firm_invitation_firm_email_idx ON firm_invitation (firm_id, email_key);
 
--- 委任：pending → active → ended，另有 declined。由一方發起（initiated_by），另一方接受後生效
+-- 送出的委任邀請（發起方看得到的「寄出紀錄」）：每個發起方對每個 email 一筆，重送時更新
+-- sent_at。對方同意之前，發起方只看得到這筆紀錄（email、時間），看不到對方是誰、有沒有帳號、
+-- 有幾家公司或事務所；不論 email 屬於誰，紀錄都一樣建立（細部設計 §9 第 6 點）
+CREATE TABLE engagement_invite (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    initiated_by TEXT NOT NULL CHECK (initiated_by IN ('company', 'firm')),
+    company_id UUID REFERENCES workspace (id) ON DELETE CASCADE,
+    firm_id UUID REFERENCES firm (id) ON DELETE CASCADE,
+    invitee_email TEXT NOT NULL,
+    invitee_key TEXT NOT NULL,
+    invited_by UUID REFERENCES account (id) ON DELETE SET NULL,
+    sent_at TIMESTAMPTZ NOT NULL,
+    revoked_at TIMESTAMPTZ,
+    CHECK (
+        (initiated_by = 'company' AND company_id IS NOT NULL AND firm_id IS NULL)
+        OR (initiated_by = 'firm' AND firm_id IS NOT NULL AND company_id IS NULL)
+    )
+);
+
+CREATE UNIQUE INDEX engagement_invite_company_idx ON engagement_invite (company_id, invitee_key)
+    WHERE initiated_by = 'company';
+CREATE UNIQUE INDEX engagement_invite_firm_idx ON engagement_invite (firm_id, invitee_key)
+    WHERE initiated_by = 'firm';
+
+-- 委任：pending → active → ended，另有 declined。由一方發起（initiated_by），另一方接受後生效。
+-- invite_id 指向建立它的寄出紀錄；發起方在對方接受（activated_at）之前看不到這一列
 CREATE TABLE engagement (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     company_id UUID NOT NULL REFERENCES workspace (id) ON DELETE CASCADE,
     firm_id UUID NOT NULL REFERENCES firm (id) ON DELETE CASCADE,
     status TEXT NOT NULL CHECK (status IN ('pending', 'active', 'ended', 'declined')),
     initiated_by TEXT NOT NULL CHECK (initiated_by IN ('company', 'firm')),
+    invite_id UUID REFERENCES engagement_invite (id) ON DELETE SET NULL,
     invited_by UUID REFERENCES account (id) ON DELETE SET NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     activated_at TIMESTAMPTZ,
@@ -56,6 +82,8 @@ CREATE TABLE engagement (
     CHECK ((status = 'active') <= (activated_at IS NOT NULL)),
     CHECK ((status IN ('ended', 'declined')) = (ended_at IS NOT NULL))
 );
+
+CREATE INDEX engagement_invite_id_idx ON engagement (invite_id);
 
 -- 同一對公司與事務所，同一時間最多一個 pending 或 active 的委任；
 -- 並行送出的邀請以 INSERT … ON CONFLICT DO NOTHING 依這個索引去重
@@ -72,12 +100,30 @@ CREATE TABLE engagement_assignment (
 );
 
 CREATE INDEX engagement_assignment_account_idx ON engagement_assignment (account_id);
+
+-- 邀請的節流計數：
+-- - invite_sender：每個發起帳號每小時送出的委任邀請與事務所同仁邀請合計；
+-- - invite_mail：每個收件 email 每小時收到的邀請信，與驗證信、重設密碼信（mail_email）分開，
+--   別人大量邀請你也不會擋掉你自己的驗證或重設密碼信
+ALTER TABLE login_attempt DROP CONSTRAINT login_attempt_scope_check;
+ALTER TABLE login_attempt ADD CONSTRAINT login_attempt_scope_check CHECK (
+    scope IN (
+        'login_pair', 'login_ip', 'login_email', 'auth_ip', 'mail_email',
+        'invite_sender', 'invite_mail'
+    )
+);
 -- +goose StatementEnd
 
 -- +goose Down
 -- +goose StatementBegin
+DELETE FROM login_attempt WHERE scope IN ('invite_sender', 'invite_mail');
+ALTER TABLE login_attempt DROP CONSTRAINT login_attempt_scope_check;
+ALTER TABLE login_attempt ADD CONSTRAINT login_attempt_scope_check CHECK (
+    scope IN ('login_pair', 'login_ip', 'login_email', 'auth_ip', 'mail_email')
+);
 DROP TABLE IF EXISTS engagement_assignment;
 DROP TABLE IF EXISTS engagement;
+DROP TABLE IF EXISTS engagement_invite;
 DROP TABLE IF EXISTS firm_invitation;
 DROP TABLE IF EXISTS firm_member;
 DROP TABLE IF EXISTS firm;
