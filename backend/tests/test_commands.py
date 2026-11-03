@@ -6,7 +6,7 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import Engine, create_engine, text
 
-from src.config.settings import Settings
+from src.config.settings import MailConfig, Settings
 from src.core import clock
 from src.core.problem import Problem
 from src.modules.administration import router as administration_router
@@ -318,7 +318,9 @@ def test_throttled_client_still_gets_404(make_prod_client, prod_engine: Engine, 
     """速率已滿的帳號呼叫關閉的路由仍回 404，不回 429，也不透露路由存在。
 
     正式模式改以 `erpcrm_auth` 帳號計算速率（不再建立模擬 session），因此改用登入的帳號。"""
-    client = make_prod_client()
+    # 自架版不開放註冊，改用雲端版建立帳號
+    mail = MailConfig(backend="smtp", host="smtp.example.test", sender="noreply@example.test")
+    client = make_prod_client(deployment="cloud", mail=mail, public_url="https://erp.example.test")
     origin = {"Origin": "http://testserver"}
     body = {"email": "a@example.com", "password": "correct horse battery", "display_name": "甲"}
     assert client.post("/api/v1/auth/register", json=body, headers=origin).status_code == 202

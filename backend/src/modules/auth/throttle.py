@@ -1,9 +1,17 @@
 """驗證路由的節流。計數存在 `login_attempt`（鍵是 sha256，不存明文 email 或 IP）與 `account`。
 
-- 登入：同一 email 或同一 IP 連續失敗 5 次後開始指數退避（30 秒起、每次加倍，上限 15 分鐘），
-  鎖定期間回 429 `login_throttled` 與 `retry_after_ms`，鎖定中的嘗試不計入也不比對密碼。
-  成功登入時清除該 email 與 IP 的計數；24 小時沒有失敗則重新計算。
-  登入時以 `SELECT … FOR UPDATE` 鎖住這兩列，並行的嘗試依序比對，無法一次送出大量猜測。
+登入（以及需要再次輸入密碼的操作）：
+- 以 **email＋IP** 為鍵、另以 **IP** 為鍵（跨所有 email）各自計算連續失敗：第 5 次失敗後開始
+  指數退避（30 秒起、每次加倍，上限 15 分鐘），鎖定期間回 429 `login_throttled` 與
+  `retry_after_ms`，不比對密碼。成功時清除這兩個計數；24 小時沒有失敗則重新計算。
+  別人從其他 IP 猜你的密碼，只會鎖住他自己的 email＋IP，不會把你鎖在外面。
+- 同一個 **email** 跨所有 IP 的失敗數另有上限：滑動一小時 `EMAIL_CAP` 次。超過時只有帶著
+  有效「已知裝置」cookie（曾在這個瀏覽器登入成功）的請求能繼續嘗試，其他一律 429
+  `login_throttled`；帳號不存在時的處理完全相同，不透露帳號是否存在。
+- 三個計數列以 `SELECT … FOR UPDATE` 依鍵排序鎖住，並行的嘗試依序比對。鎖的順序固定為
+  「節流列 → 帳號列 → 工作階段列」，所有路由都一樣，避免死結。
+
+其他：
 - 沒有工作階段的驗證路由（註冊、登入、忘記密碼、重設密碼、驗證信箱）：每個 IP 每分鐘
   `AUTH_IP_LIMIT` 次，超過回 429 `rate_limit`。
 - 已登入的請求：每個帳號每分鐘 `APP__RATE_LIMIT_PER_MINUTE` 次（同一帳號的所有工作階段合計）。
@@ -12,7 +20,9 @@
 
 import hashlib
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Any
 
 from fastapi import Request
 from sqlalchemy import text
@@ -107,6 +117,10 @@ def hit_account(db: Session, account_id: uuid.UUID, now: datetime, limit: int) -
         raise Problem(429, "rate_limit", "操作較密集，請稍候再試", retry)
 
 
+EMAIL_CAP = 50
+EMAIL_WINDOW = timedelta(hours=1)
+_BACKOFF_SCOPES = ("login_pair", "login_ip")
+
 _ENSURE = text(
     """
     INSERT INTO login_attempt (key_hash, scope, updated_at) VALUES (:key, :scope, :now)
@@ -115,33 +129,79 @@ _ENSURE = text(
 )
 _LOCK = text(
     """
-    SELECT key_hash, failures, last_failure_at, locked_until FROM login_attempt
-    WHERE key_hash = ANY(:keys) ORDER BY key_hash FOR UPDATE
+    SELECT key_hash, scope, failures, last_failure_at, locked_until,
+           window_start, window_count, prev_window_count
+    FROM login_attempt WHERE key_hash = ANY(:keys) ORDER BY key_hash FOR UPDATE
     """
 )
 
 
-def login_keys(email_key: str, ip: str) -> list[str]:
-    return sorted({key("login_email", email_key), key("login_ip", ip)})
+@dataclass(frozen=True)
+class LoginKeys:
+    """一次登入嘗試鎖住的三個計數列。"""
+
+    pair: str
+    ip: str
+    email: str
+
+    def all(self) -> list[str]:
+        return sorted({self.pair, self.ip, self.email})
 
 
-def lock_login(db: Session, email_key: str, ip: str, now: datetime) -> list[str]:
-    """鎖住這個 email 與 IP 的失敗計數列；任一列仍在鎖定期間時 429 login_throttled。
+def login_keys(email_key: str, ip: str) -> LoginKeys:
+    # email 以長度前綴，與 IP 的組合不會有歧義
+    return LoginKeys(
+        pair=key("login_pair", f"{len(email_key)}:{email_key}|{ip}"),
+        ip=key("login_ip", ip),
+        email=key("login_email", email_key),
+    )
 
-    回傳鎖住的鍵，供 `record_failure`、`clear` 使用。必須在 SAVEPOINT 之外呼叫：
-    回滾到 SAVEPOINT 會一併釋放其後取得的列鎖。"""
+
+def _roll(row: Any, now: datetime) -> tuple[datetime, int, int]:
+    """滑動視窗：回傳 (本窗起點, 本窗計數, 前一窗計數)。"""
+    start = row.window_start
+    if start is None or start > now or now - start >= 2 * EMAIL_WINDOW:
+        return now, 0, 0
+    if now - start >= EMAIL_WINDOW:
+        return start + EMAIL_WINDOW, 0, row.window_count
+    return start, row.window_count, row.prev_window_count
+
+
+def _estimate(start: datetime, current: int, previous: int, now: datetime) -> float:
+    remaining = 1 - (now - start) / EMAIL_WINDOW
+    return previous * max(0.0, remaining) + current
+
+
+def _throttled(retry: timedelta) -> Problem:
+    return Problem(429, "login_throttled", "嘗試次數過多，請稍候再試", _ms(retry))
+
+
+def lock_login(
+    db: Session, email_key: str, ip: str, now: datetime, *, known_device: bool
+) -> LoginKeys:
+    """鎖住這次嘗試的三個計數列；鎖定或超過上限時 429 login_throttled。
+
+    必須在 SAVEPOINT 之外、帳號列之前呼叫：回滾到 SAVEPOINT 會釋放其後取得的列鎖。
+    `known_device`：請求帶著屬於這個帳號的已知裝置 cookie（或已登入），可越過 email 上限。"""
     keys = login_keys(email_key, ip)
-    for k, scope in (
-        (key("login_email", email_key), "login_email"),
-        (key("login_ip", ip), "login_ip"),
-    ):
-        db.execute(_ENSURE, {"key": k, "scope": scope, "now": now})
-    rows = db.execute(_LOCK, {"keys": keys}).all()
+    scopes = {keys.pair: "login_pair", keys.ip: "login_ip", keys.email: "login_email"}
+    for k in keys.all():
+        db.execute(_ENSURE, {"key": k, "scope": scopes[k], "now": now})
+    rows = db.execute(_LOCK, {"keys": keys.all()}).all()
     waits = [
-        r.locked_until - now for r in rows if r.locked_until is not None and r.locked_until > now
+        r.locked_until - now
+        for r in rows
+        if r.scope in _BACKOFF_SCOPES and r.locked_until is not None and r.locked_until > now
     ]
     if waits:
-        raise Problem(429, "login_throttled", "嘗試次數過多，請稍候再試", _ms(max(waits)))
+        raise _throttled(max(waits))
+    if not known_device:
+        for r in rows:
+            if r.scope != "login_email":
+                continue
+            start, current, previous = _roll(r, now)
+            if _estimate(start, current, previous, now) >= EMAIL_CAP:
+                raise _throttled(start + EMAIL_WINDOW - now)
     return keys
 
 
@@ -150,28 +210,52 @@ def _backoff(failures: int) -> timedelta:
     return min(BACKOFF_MAX, BACKOFF_BASE * (2**exponent))
 
 
-_FAIL = text(
+_UPDATE_BACKOFF = text(
     """
-    UPDATE login_attempt SET
-        failures = CASE WHEN last_failure_at IS NULL OR last_failure_at + :reset <= :now
-            THEN 1 ELSE failures + 1 END,
-        last_failure_at = :now,
-        updated_at = :now
-    WHERE key_hash = ANY(:keys)
-    RETURNING key_hash, failures
+    UPDATE login_attempt SET failures = :failures, last_failure_at = :now,
+        locked_until = :until, updated_at = :now
+    WHERE key_hash = :key
     """
 )
-_SET_LOCK = text("UPDATE login_attempt SET locked_until = :until WHERE key_hash = :key")
+_UPDATE_WINDOW = text(
+    """
+    UPDATE login_attempt SET window_start = :start, window_count = :current,
+        prev_window_count = :previous, last_failure_at = :now, updated_at = :now
+    WHERE key_hash = :key
+    """
+)
 
 
-def record_failure(db: Session, keys: list[str], now: datetime) -> None:
-    for row in db.execute(_FAIL, {"keys": keys, "now": now, "reset": FAILURE_RESET}).all():
-        if row.failures >= FAILURE_THRESHOLD:
-            db.execute(_SET_LOCK, {"until": now + _backoff(row.failures), "key": row.key_hash})
+def record_failure(db: Session, keys: LoginKeys, now: datetime) -> None:
+    """記一次失敗。呼叫端已以 lock_login 鎖住這些列。"""
+    for r in db.execute(_LOCK, {"keys": keys.all()}).all():
+        if r.scope == "login_email":
+            start, current, previous = _roll(r, now)
+            db.execute(
+                _UPDATE_WINDOW,
+                {
+                    "start": start,
+                    "current": current + 1,
+                    "previous": previous,
+                    "now": now,
+                    "key": r.key_hash,
+                },
+            )
+            continue
+        stale = r.last_failure_at is None or r.last_failure_at + FAILURE_RESET <= now
+        failures = 1 if stale else r.failures + 1
+        until = now + _backoff(failures) if failures >= FAILURE_THRESHOLD else r.locked_until
+        db.execute(
+            _UPDATE_BACKOFF, {"failures": failures, "now": now, "until": until, "key": r.key_hash}
+        )
 
 
-def clear(db: Session, keys: list[str]) -> None:
-    db.execute(text("DELETE FROM login_attempt WHERE key_hash = ANY(:keys)"), {"keys": keys})
+def clear(db: Session, keys: LoginKeys) -> None:
+    """成功後清除 email＋IP 與 IP 的連續失敗；email 的跨 IP 計數只隨時間遞減。"""
+    db.execute(
+        text("DELETE FROM login_attempt WHERE key_hash = ANY(:keys)"),
+        {"keys": [keys.pair, keys.ip]},
+    )
 
 
 def purge(db: Session, now: datetime) -> None:

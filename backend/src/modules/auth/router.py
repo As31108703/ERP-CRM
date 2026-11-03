@@ -10,10 +10,17 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response
 from sqlmodel import Session
 
 from src.core.db import get_db
+from src.core.problem import Problem
 from src.modules.auth import service
 from src.platform import commands
 from src.platform.commands import Command
-from src.platform.pipeline import AuthHandler, CommandPipeline, get_pipeline, raw_body
+from src.platform.pipeline import (
+    AuthHandler,
+    CommandPipeline,
+    get_pipeline,
+    raw_body,
+    retry_on_lock_conflict,
+)
 
 MODULE = "auth"
 
@@ -47,6 +54,7 @@ def _route(
     requires_session: bool,
     lock: AuthHandler | None = None,
     status_code: int = 200,
+    cloud_only: bool = False,
 ) -> None:
     def endpoint(
         request: Request,
@@ -55,6 +63,9 @@ def _route(
         raw: bytes = Raw,
         pipeline: CommandPipeline = Pipeline,
     ) -> Any:
+        if cloud_only and request.app.state.settings.app.deployment != "cloud":
+            # 自架版不開放：在任何檢查與資料庫動作之前回 404，與其他關閉的功能相同
+            raise Problem(404, "not_available_in_production", "正式版不提供這項功能")
         return pipeline.auth_write(
             request,
             raw,
@@ -70,7 +81,15 @@ def _route(
 
 
 # 沒有工作階段：不檢查 CSRF，以 Origin 與 IP 節流保護
-_route("/register", "auth.register", service.register, requires_session=False, status_code=202)
+# 註冊只在雲端版開放；自架版的成員只能透過邀請加入
+_route(
+    "/register",
+    "auth.register",
+    service.register,
+    requires_session=False,
+    status_code=202,
+    cloud_only=True,
+)
 _route("/verify", "auth.verify", service.verify, requires_session=False)
 _route("/login", "auth.login", service.login, requires_session=False, lock=service.lock_login)
 _route(
@@ -92,8 +111,21 @@ _route(
     requires_session=True,
     lock=service.lock_reauth,
 )
-_route("/totp/setup", "auth.totp_setup", service.totp_setup, requires_session=True)
-_route("/totp/enable", "auth.totp_enable", service.totp_enable, requires_session=True)
+# 兩步驟驗證的設定、啟用與關閉都要再次輸入密碼，與登入共用失敗計數
+_route(
+    "/totp/setup",
+    "auth.totp_setup",
+    service.totp_setup,
+    requires_session=True,
+    lock=service.lock_reauth,
+)
+_route(
+    "/totp/enable",
+    "auth.totp_enable",
+    service.totp_enable,
+    requires_session=True,
+    lock=service.lock_reauth,
+)
 _route(
     "/totp/disable",
     "auth.totp_disable",
@@ -106,10 +138,11 @@ _route(
 @router.get("/me")
 def me(request: Request, db: Session = Db) -> dict[str, Any]:
     """與登入的回應相同（含 csrf，重新整理頁面後前端用它繼續寫入），不含其他機密。"""
-    try:
-        out = service.me(request, db)
-        db.commit()
-    except BaseException:
-        db.rollback()
-        raise
+    with retry_on_lock_conflict():
+        try:
+            out = service.me(request, db)
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
     return out

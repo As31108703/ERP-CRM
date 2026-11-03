@@ -14,7 +14,7 @@ from sqlalchemy import Engine, text
 
 from src.config.settings import MailConfig, Settings
 from src.core import clock
-from src.modules.auth import mailer
+from src.modules.auth import mailer, throttle
 from tests.conftest import TEST_SECRET_KEY
 
 AUTH = "/api/v1/auth"
@@ -24,7 +24,12 @@ NEW_PASSWORD = "another long passphrase"
 EMAIL = "owner@example.com"
 VIEW = "/api/v1/workspace/view"
 CUSTOMERS = "/api/v1/crm/customers"
+SITE = "https://erp.example.test"
+CLOUD_MAIL = MailConfig(backend="smtp", host="smtp.example.test", sender="noreply@example.test")
+DEVICE_COOKIE = "erpcrm_device"
 _TOKEN_RE = re.compile(r"token=([0-9a-f]{64})")
+# 測試開始時的真正 mailer.send（outbox fixture 會把它換掉）
+REAL_SEND = mailer.send
 # 沒有工作階段的五個路由：不檢查 CSRF，以 Origin 與節流保護
 PRE_SESSION = {"register", "verify", "login", "password/forgot", "password/reset"}
 
@@ -49,9 +54,30 @@ def fake_clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
     return fake
 
 
+@pytest.fixture(autouse=True)
+def test_ip(monkeypatch: pytest.MonkeyPatch) -> None:
+    """請求可用 `X-Test-IP` 標頭模擬不同的來源 IP（只在測試中）。"""
+    real = throttle.client_ip
+    monkeypatch.setattr(
+        throttle, "client_ip", lambda request: request.headers.get("x-test-ip") or real(request)
+    )
+
+
 @pytest.fixture
-def prod(make_prod_client, outbox) -> TestClient:
-    return make_prod_client()
+def new_client(make_prod_client, outbox) -> Callable[..., TestClient]:
+    """雲端正式模式的 client（自架版不開放註冊）。寄信由 outbox 攔截。"""
+
+    def factory(**overrides: object) -> TestClient:
+        return make_prod_client(
+            **({"deployment": "cloud", "mail": CLOUD_MAIL, "public_url": SITE} | overrides)
+        )
+
+    return factory
+
+
+@pytest.fixture
+def prod(new_client) -> TestClient:
+    return new_client()
 
 
 @pytest.fixture
@@ -63,10 +89,19 @@ def log_text(caplog: pytest.LogCaptureFixture) -> Iterator[Callable[[], str]]:
     logger.remove(sink)
 
 
-def post(client: TestClient, path: str, body: dict | None = None, *, csrf: str | None = None):
+def post(
+    client: TestClient,
+    path: str,
+    body: dict | None = None,
+    *,
+    csrf: str | None = None,
+    ip: str | None = None,
+):
     headers = dict(ORIGIN)
     if csrf is not None:
         headers["x-csrf-token"] = csrf
+    if ip is not None:
+        headers["x-test-ip"] = ip
     return client.post(f"{AUTH}/{path}", json=body or {}, headers=headers)
 
 
@@ -88,12 +123,16 @@ def verified_account(client: TestClient, outbox: list, email: str = EMAIL) -> No
 
 
 def login(
-    client: TestClient, email: str = EMAIL, password: str = PASSWORD, totp: str | None = None
+    client: TestClient,
+    email: str = EMAIL,
+    password: str = PASSWORD,
+    totp: str | None = None,
+    ip: str | None = None,
 ):
     body: dict[str, str] = {"email": email, "password": password}
     if totp is not None:
         body["totp"] = totp
-    return post(client, "login", body)
+    return post(client, "login", body, ip=ip)
 
 
 def logged_in(client: TestClient, outbox: list, email: str = EMAIL) -> str:
@@ -204,6 +243,113 @@ def test_unknown_email_throttled_too(prod: TestClient, outbox: list):
     assert error(login(prod, email="nobody@example.com")) == (429, "login_throttled")
 
 
+def _set_email_failures(engine: Engine, email: str, failures: int) -> None:
+    """直接把某個 email 的跨 IP 失敗計數設成 failures（模擬許多 IP 分散嘗試）。"""
+    key = throttle.key("login_email", email)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO login_attempt"
+                " (key_hash, scope, window_start, window_count, updated_at)"
+                " VALUES (:k, 'login_email', :now, :n, :now)"
+                " ON CONFLICT (key_hash) DO UPDATE SET window_start = :now, window_count = :n"
+            ),
+            {"k": key, "now": clock.utcnow(), "n": failures},
+        )
+
+
+def test_lockout_keyed_on_email_and_ip(prod: TestClient, outbox: list):
+    """IP A 不斷猜同一個 email，不會把從 IP B 登入的本人鎖在外面。"""
+    verified_account(prod, outbox)
+    for _ in range(5):
+        assert error(login(prod, password="not the password", ip="10.0.0.1")) == (
+            401,
+            "login_failed",
+        )
+    assert error(login(prod, ip="10.0.0.1")) == (429, "login_throttled")
+    assert login(prod, ip="10.0.0.2").status_code == 200
+
+
+def test_ip_limit_spans_emails(prod: TestClient, outbox: list):
+    """同一個 IP 換不同 email 猜，仍受每個 IP 的失敗計數限制。"""
+    for i in range(5):
+        res = login(prod, email=f"u{i}@example.com", password="x" * 12, ip="10.0.0.9")
+        assert error(res) == (401, "login_failed")
+    assert error(login(prod, email="u9@example.com", ip="10.0.0.9")) == (429, "login_throttled")
+
+
+def test_email_global_cap_known_device(prod: TestClient, outbox: list, new_client):
+    """跨 IP 的失敗超過每小時上限後，只有曾經登入成功的裝置（known device cookie）能登入。"""
+    verified_account(prod, outbox)
+    res = login(prod)
+    assert res.status_code == 200
+    device = res.headers.get_list("set-cookie")
+    device_cookie = next(c for c in device if c.startswith(f"{DEVICE_COOKIE}="))
+    assert "HttpOnly" in device_cookie and "SameSite=Strict" in device_cookie
+    assert f"Max-Age={90 * 24 * 3600}" in device_cookie
+    token = prod.cookies.get(DEVICE_COOKIE)
+    assert re.fullmatch(r"[0-9a-f]{64}", token)
+    with prod.app.state.engine.connect() as conn:
+        stored = conn.execute(text("SELECT token_hash FROM known_device")).scalars().all()
+    assert len(stored) == 1 and token not in stored
+
+    _set_email_failures(prod.app.state.engine, EMAIL, 50)
+    # 新裝置：即使密碼正確也不能登入
+    fresh = new_client()
+    res = login(fresh, ip="10.0.0.3")
+    assert error(res) == (429, "login_throttled")
+    assert res.json()["error"]["retry_after_ms"] > 0
+    # 曾登入成功的裝置仍可登入
+    assert login(prod, ip="10.0.0.4").status_code == 200
+    # 別的帳號的裝置 cookie 不算
+    borrowed = new_client()
+    borrowed.cookies.set(DEVICE_COOKIE, "0" * 64)
+    assert error(login(borrowed, ip="10.0.0.5")) == (429, "login_throttled")
+
+
+def test_email_global_cap_unknown_email_identical(prod: TestClient, outbox: list, new_client):
+    verified_account(prod, outbox)
+    _set_email_failures(prod.app.state.engine, EMAIL, 50)
+    _set_email_failures(prod.app.state.engine, "nobody@example.com", 50)
+    known = login(new_client(), ip="10.0.0.6")
+    unknown = login(new_client(), email="nobody@example.com", ip="10.0.0.7")
+    assert error(known) == error(unknown) == (429, "login_throttled")
+    assert set(known.json()["error"]) == set(unknown.json()["error"])
+    assert known.json()["error"]["message"] == unknown.json()["error"]["message"]
+    # 低於上限時，不存在的 email 與錯誤密碼的回應相同
+    _set_email_failures(prod.app.state.engine, EMAIL, 49)
+    _set_email_failures(prod.app.state.engine, "nobody@example.com", 49)
+    known = login(new_client(), password="not the password", ip="10.0.0.6")
+    unknown = login(new_client(), email="nobody@example.com", ip="10.0.0.7")
+    assert known.content == unknown.content
+
+
+def test_email_global_cap_decays(prod: TestClient, outbox: list, new_client, fake_clock):
+    verified_account(prod, outbox)
+    _set_email_failures(prod.app.state.engine, EMAIL, 50)
+    assert error(login(new_client(), ip="10.0.0.8")) == (429, "login_throttled")
+    fake_clock.advance(hours=2)
+    assert login(new_client(), ip="10.0.0.8").status_code == 200
+
+
+def test_deadlock_is_not_500(prod: TestClient, outbox: list, monkeypatch: pytest.MonkeyPatch):
+    """資料庫偵測到死結時回 429 稍後再試，不是 500。"""
+    import psycopg
+    from sqlalchemy.exc import OperationalError
+
+    def deadlock(*_args, **_kwargs):
+        raise OperationalError("SELECT 1", {}, psycopg.errors.DeadlockDetected())
+
+    logged_in(prod, outbox)
+    monkeypatch.setattr(throttle, "hit_ip", deadlock)
+    res = login(prod)
+    assert error(res) == (429, "rate_limit")
+    assert res.json()["error"]["retry_after_ms"] > 0
+    monkeypatch.setattr(throttle, "hit_account", deadlock)
+    assert error(prod.get(f"{AUTH}/me")) == (429, "rate_limit")
+    assert error(prod.get(VIEW)) == (429, "rate_limit")
+
+
 def test_password_policy(prod: TestClient, outbox: list):
     res = register(prod, password="a" * 11)
     assert error(res) == (422, "password_weak")
@@ -217,11 +363,11 @@ def test_password_policy(prod: TestClient, outbox: list):
     )
 
 
-def test_password_reset_invalidates_sessions(prod: TestClient, outbox: list, make_prod_client):
+def test_password_reset_invalidates_sessions(prod: TestClient, outbox: list, new_client):
     logged_in(prod, outbox)
     assert prod.get(f"{AUTH}/me").status_code == 200
 
-    other = make_prod_client()
+    other = new_client()
     res = post(other, "password/forgot", {"email": "OWNER@example.com"})
     assert (res.status_code, res.json()) == (202, {"status": "sent"})
     token = token_from(outbox[-1])
@@ -250,31 +396,65 @@ def test_forgot_unknown_email_indistinguishable(prod: TestClient, outbox: list):
     assert [m["to"] for m in outbox].count("nobody@example.com") == 0
 
 
-def test_mail_links_ignore_request_host(make_prod_client, outbox: list):
-    """信件連結的網址只取自設定，不取自請求的 Host 或 X-Forwarded-Host：
+def test_mail_links_use_public_url(new_client, outbox: list):
+    """信件連結的網址只取自 APP__PUBLIC_URL，不取自請求的 Host、X-Forwarded-Host 或 Origin：
     否則攻擊者替別人申請重設密碼時，可以讓連結指向自己的網站而拿到權杖。"""
-    site = "https://erp.example.com"
-    other = make_prod_client()
-    verified_account(other, outbox)
-    client = make_prod_client(allowed_origins=[site])
+    client = new_client()
+    verified_account(client, outbox)
+    assert outbox[-1]["body"].count(f"{SITE}/verify#token=") == 1
     res = client.post(
-        f"{AUTH}/password/forgot",
-        json={"email": EMAIL},
-        headers={"Origin": site, "Host": "evil.example", "X-Forwarded-Host": "evil.example"},
-    )
-    assert res.status_code == 202
-    assert outbox[-1]["body"].count(f"{site}/reset-password#token=") == 1
-    assert "evil.example" not in outbox[-1]["body"]
-
-    # 沒有設定網址時只給路徑；即使 Origin 與 X-Forwarded-Host 一致也不採用
-    res = other.post(
         f"{AUTH}/password/forgot",
         json={"email": EMAIL},
         headers={"Origin": "http://evil.example", "X-Forwarded-Host": "evil.example"},
     )
     assert res.status_code == 202
+    assert outbox[-1]["body"].count(f"{SITE}/reset-password#token=") == 1
     assert "evil.example" not in outbox[-1]["body"]
-    assert "\n/reset-password#token=" in outbox[-1]["body"]
+
+    allowed = new_client(allowed_origins=["https://other.example.test"])
+    res = allowed.post(
+        f"{AUTH}/password/forgot",
+        json={"email": EMAIL},
+        headers={"Origin": "https://other.example.test"},
+    )
+    assert res.status_code == 202
+    assert outbox[-1]["body"].count(f"{SITE}/reset-password#token=") == 1
+    assert "other.example.test" not in outbox[-1]["body"]
+
+
+def test_mail_greeting_does_not_echo_display_name(prod: TestClient, outbox: list):
+    """使用者自填的名稱不放進信件：任何人都能以別人的 email 註冊，名稱可被拿來塞釣魚內容。"""
+    name = "請立即匯款到 http://evil.example"
+    body = {"email": EMAIL, "password": PASSWORD, "display_name": name}
+    assert post(prod, "register", body).status_code == 202
+    post(prod, "verify", {"token": token_from(outbox[-1])})
+    post(prod, "password/forgot", {"email": EMAIL})
+    assert len(outbox) == 2
+    for mail in outbox:
+        assert name not in mail["body"] and "evil.example" not in mail["body"]
+
+
+@pytest.mark.parametrize("name", ["王\x00小明", "a\nb", "tab\there", "del\x7f"])
+def test_display_name_rejects_control_characters(prod: TestClient, outbox: list, name: str):
+    res = post(prod, "register", {"email": EMAIL, "password": PASSWORD, "display_name": name})
+    assert error(res) == (422, "payload_invalid")
+    assert outbox == []
+
+
+def test_register_absent_in_self_hosted(make_prod_client, outbox: list):
+    """自架版不開放註冊：成員只能透過邀請加入。不論 Origin 或內容，一律 404。"""
+    client = make_prod_client()
+    body = {"email": EMAIL, "password": PASSWORD, "display_name": "王"}
+    for headers in (ORIGIN, {}, {"Origin": "http://evil.example"}):
+        res = client.post(f"{AUTH}/register", json=body, headers=headers)
+        assert error(res) == (404, "not_available_in_production")
+    assert error(client.post(f"{AUTH}/register", content=b"x", headers=ORIGIN)) == (
+        404,
+        "not_available_in_production",
+    )
+    assert outbox == []
+    assert count(client.app.state.engine, "account") == 0
+    assert count(client.app.state.engine, "login_attempt") == 0
 
 
 def test_reset_token_expires_after_one_hour(prod: TestClient, outbox: list, fake_clock: FakeClock):
@@ -321,11 +501,11 @@ def test_session_idle_and_absolute_expiry(prod: TestClient, outbox: list, fake_c
     assert error(prod.get(f"{AUTH}/me")) == (401, "auth_required")
 
 
-def test_logout_and_logout_all(prod: TestClient, outbox: list, make_prod_client):
+def test_logout_and_logout_all(prod: TestClient, outbox: list, new_client):
     csrf = logged_in(prod, outbox)
-    second = make_prod_client()
+    second = new_client()
     second_csrf = login(second).json()["csrf"]
-    third = make_prod_client()
+    third = new_client()
     assert login(third).status_code == 200
 
     # 寫入需要 CSRF
@@ -344,11 +524,9 @@ def test_logout_and_logout_all(prod: TestClient, outbox: list, make_prod_client)
     assert count(prod.app.state.engine, "auth_session") == 0
 
 
-def test_password_change_invalidates_other_sessions(
-    prod: TestClient, outbox: list, make_prod_client
-):
+def test_password_change_invalidates_other_sessions(prod: TestClient, outbox: list, new_client):
     csrf = logged_in(prod, outbox)
-    other = make_prod_client()
+    other = new_client()
     assert login(other).status_code == 200
 
     wrong = post(
@@ -357,10 +535,19 @@ def test_password_change_invalidates_other_sessions(
     assert error(wrong) == (401, "login_failed")
     weak = post(prod, "password/change", {"current": PASSWORD, "password": "short"}, csrf=csrf)
     assert error(weak) == (422, "password_weak")
+    old_token = prod.cookies.get("erpcrm_auth")
     res = post(prod, "password/change", {"current": PASSWORD, "password": NEW_PASSWORD}, csrf=csrf)
     assert res.status_code == 200, res.text
+    # 目前的工作階段也輪換權杖與 csrf
+    new_csrf = res.json()["csrf"]
+    assert new_csrf != csrf
+    assert prod.cookies.get("erpcrm_auth") != old_token
 
-    assert prod.get(f"{AUTH}/me").status_code == 200
+    assert prod.get(f"{AUTH}/me").json()["csrf"] == new_csrf
+    assert error(post(prod, "logout-all", csrf=csrf)) == (403, "csrf_invalid")
+    stale = new_client()
+    stale.cookies.set("erpcrm_auth", old_token)
+    assert error(stale.get(f"{AUTH}/me")) == (401, "auth_required")
     assert error(other.get(f"{AUTH}/me")) == (401, "auth_required")
     assert login(other, password=NEW_PASSWORD).status_code == 200
 
@@ -407,32 +594,32 @@ def test_disabled_account_cannot_login_or_use_session(prod: TestClient, outbox: 
 # --- 兩步驟驗證 ----------------------------------------------------------------------
 
 
-def _enable_totp(client: TestClient, csrf: str) -> tuple[str, list[str], str]:
-    res = post(client, "totp/setup", csrf=csrf)
+def _enable_totp(
+    client: TestClient, csrf: str, password: str = PASSWORD
+) -> tuple[str, list[str], str]:
+    res = post(client, "totp/setup", {"password": password}, csrf=csrf)
     assert res.status_code == 200, res.text
     uri = res.json()["secret_uri"]
     assert uri.startswith("otpauth://totp/")
     secret = pyotp.parse_uri(uri).secret
     code = pyotp.TOTP(secret).at(clock.utcnow())
-    res = post(client, "totp/enable", {"code": code}, csrf=csrf)
+    res = post(client, "totp/enable", {"code": code, "password": password}, csrf=csrf)
     assert res.status_code == 200, res.text
     codes = res.json()["backup_codes"]
     return secret, codes, uri
 
 
 def test_totp_enable_login_and_backup_code(
-    prod: TestClient, outbox: list, fake_clock: FakeClock, make_prod_client
+    prod: TestClient, outbox: list, fake_clock: FakeClock, new_client
 ):
     csrf = logged_in(prod, outbox)
-    assert error(post(prod, "totp/enable", {"code": "123456"}, csrf=csrf)) == (
-        409,
-        "totp_not_set_up",
-    )
+    res = post(prod, "totp/enable", {"code": "123456", "password": PASSWORD}, csrf=csrf)
+    assert error(res) == (409, "totp_not_set_up")
     secret, codes, _ = _enable_totp(prod, csrf)
     assert len(codes) == 10 and len(set(codes)) == 10
     assert prod.get(f"{AUTH}/me").json()["account"]["totp_enabled"] is True
 
-    other = make_prod_client()
+    other = new_client()
     assert error(login(other)) == (401, "totp_required")
     assert error(login(other, totp="000000")) == (401, "totp_invalid")
     # 啟用時用掉了當期的碼；兩期之後，前一期的碼仍在允許的誤差內
@@ -440,17 +627,17 @@ def test_totp_enable_login_and_backup_code(
     code = pyotp.TOTP(secret).at(fake_clock.now - timedelta(seconds=30))
     assert login(other, totp=code).status_code == 200
     # 同一組碼不能再用第二次
-    assert error(login(make_prod_client(), totp=code)) == (401, "totp_invalid")
+    assert error(login(new_client(), totp=code)) == (401, "totp_invalid")
     # 誤差只容許前後一期
     fake_clock.advance(seconds=60)
     stale = pyotp.TOTP(secret).at(fake_clock.now - timedelta(seconds=60))
-    assert error(login(make_prod_client(), totp=stale)) == (401, "totp_invalid")
+    assert error(login(new_client(), totp=stale)) == (401, "totp_invalid")
 
     # 備用碼不分大小寫與連字號，每組只能用一次
     backup = codes[0]
-    assert login(make_prod_client(), totp=backup.upper()).status_code == 200
-    assert error(login(make_prod_client(), totp=backup)) == (401, "totp_invalid")
-    assert login(make_prod_client(), totp=codes[1].replace("-", "")).status_code == 200
+    assert login(new_client(), totp=backup.upper()).status_code == 200
+    assert error(login(new_client(), totp=backup)) == (401, "totp_invalid")
+    assert login(new_client(), totp=codes[1].replace("-", "")).status_code == 200
 
 
 def test_totp_secret_encrypted_at_rest(prod: TestClient, outbox: list):
@@ -463,16 +650,47 @@ def test_totp_secret_encrypted_at_rest(prod: TestClient, outbox: list):
     assert all(c not in stored and c.replace("-", "") not in stored for c in codes)
 
 
-def test_totp_disable_requires_password(prod: TestClient, outbox: list, make_prod_client):
+def test_totp_disable_requires_password(prod: TestClient, outbox: list, new_client):
     csrf = logged_in(prod, outbox)
     _enable_totp(prod, csrf)
-    assert error(post(prod, "totp/setup", csrf=csrf)) == (409, "totp_already_enabled")
+    res = post(prod, "totp/setup", {"password": PASSWORD}, csrf=csrf)
+    assert error(res) == (409, "totp_already_enabled")
     assert error(post(prod, "totp/disable", {"password": "wrong password!"}, csrf=csrf)) == (
         401,
         "login_failed",
     )
     assert post(prod, "totp/disable", {"password": PASSWORD}, csrf=csrf).status_code == 200
-    assert login(make_prod_client()).status_code == 200
+    assert login(new_client()).status_code == 200
+
+
+def test_totp_setup_and_enable_require_password(prod: TestClient, outbox: list, new_client):
+    """偷到工作階段的人不能替帳號設定兩步驟驗證把本人鎖在外面：設定與啟用都要再輸入密碼，
+    錯誤的密碼與登入共用失敗計數。"""
+    csrf = logged_in(prod, outbox)
+    assert error(post(prod, "totp/setup", csrf=csrf)) == (401, "login_failed")
+    wrong = {"password": "wrong password!"}
+    assert error(post(prod, "totp/setup", wrong, csrf=csrf)) == (401, "login_failed")
+    res = post(prod, "totp/setup", {"password": PASSWORD}, csrf=csrf)
+    secret = pyotp.parse_uri(res.json()["secret_uri"]).secret
+    code = pyotp.TOTP(secret).at(clock.utcnow())
+    res = post(prod, "totp/enable", {"code": code, "password": "wrong password!"}, csrf=csrf)
+    assert error(res) == (401, "login_failed")
+    res = post(prod, "totp/enable", {"code": code}, csrf=csrf)
+    assert error(res) == (401, "login_failed")
+    # 錯誤密碼已累積 4 次，再錯一次就進入退避
+    post(prod, "totp/setup", wrong, csrf=csrf)
+    res = post(prod, "totp/enable", {"code": code, "password": PASSWORD}, csrf=csrf)
+    assert error(res) == (429, "login_throttled")
+    assert prod.get(f"{AUTH}/me").json()["account"]["totp_enabled"] is False
+
+
+def test_totp_enable_drops_other_sessions(prod: TestClient, outbox: list, new_client):
+    csrf = logged_in(prod, outbox)
+    other = new_client()
+    assert login(other).status_code == 200
+    _enable_totp(prod, csrf)
+    assert prod.get(f"{AUTH}/me").status_code == 200
+    assert error(other.get(f"{AUTH}/me")) == (401, "auth_required")
 
 
 # --- 身分混用與模式 ------------------------------------------------------------------
@@ -582,61 +800,109 @@ def test_mailer_disabled_logs_without_content(prod_settings: Settings, log_text)
     assert "f" * 64 not in text_ and "someone@example.com" not in text_ and "內容" not in text_
 
 
-def test_mailer_smtp_uses_settings(prod_settings: Settings, monkeypatch: pytest.MonkeyPatch):
-    sent: list = []
+class FakeSMTP:
+    """記錄呼叫的 SMTP 替身。"""
 
-    class FakeSMTP:
-        def __init__(self, host, port, timeout):
-            sent.append(("connect", host, port))
+    calls: list = []
+    offers_starttls = True
 
-        def __enter__(self):
-            return self
+    def __init__(self, host, port, timeout, **kwargs):
+        FakeSMTP.calls.append(("connect", type(self).__name__, host, port, kwargs.get("context")))
 
-        def __exit__(self, *exc):
-            return False
+    def __enter__(self):
+        return self
 
-        def ehlo(self):
-            pass
+    def __exit__(self, *exc):
+        return False
 
-        def has_extn(self, name):
-            return name == "starttls"
+    def ehlo(self):
+        pass
 
-        def starttls(self):
-            sent.append(("starttls",))
+    def has_extn(self, name):
+        return name == "starttls" and FakeSMTP.offers_starttls
 
-        def login(self, user, password):
-            sent.append(("login", user, password))
+    def starttls(self, context=None):
+        FakeSMTP.calls.append(("starttls", context))
 
-        def send_message(self, msg):
-            sent.append(("send", msg["To"], msg["From"], msg["Subject"]))
+    def login(self, user, password):
+        FakeSMTP.calls.append(("login", user, password))
 
+    def send_message(self, msg):
+        FakeSMTP.calls.append(("send", msg["To"], msg["From"], msg["Subject"]))
+
+
+class FakeSMTPSSL(FakeSMTP):
+    pass
+
+
+@pytest.fixture
+def fake_smtp(monkeypatch: pytest.MonkeyPatch) -> type[FakeSMTP]:
+    FakeSMTP.calls = []
+    FakeSMTP.offers_starttls = True
     monkeypatch.setattr(mailer.smtplib, "SMTP", FakeSMTP)
-    settings = prod_settings.model_copy(
-        update={
-            "mail": MailConfig(
-                backend="smtp",
-                host="mail.example.com",
-                port=587,
-                user="u",
-                password="smtp-pass",
-                sender="noreply@example.com",
-            )
-        }
-    )
-    mailer.send(settings, "a@example.com", "主旨", "內容")
-    assert sent == [
-        ("connect", "mail.example.com", 587),
-        ("starttls",),
+    monkeypatch.setattr(mailer.smtplib, "SMTP_SSL", FakeSMTPSSL)
+    return FakeSMTP
+
+
+def _smtp_settings(prod_settings: Settings, **mail: object) -> Settings:
+    config = {
+        "backend": "smtp",
+        "host": "mail.example.com",
+        "port": 587,
+        "user": "u",
+        "password": "smtp-pass",
+        "sender": "noreply@example.com",
+    } | mail
+    return prod_settings.model_copy(update={"mail": MailConfig(**config)})
+
+
+def _assert_verified_context(context) -> None:
+    import ssl
+
+    assert isinstance(context, ssl.SSLContext)
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname is True
+
+
+def test_mailer_starttls_verifies_certificate(prod_settings: Settings, fake_smtp):
+    mailer.send(_smtp_settings(prod_settings), "a@example.com", "主旨", "內容")
+    calls = fake_smtp.calls
+    assert calls[0][:4] == ("connect", "FakeSMTP", "mail.example.com", 587)
+    assert calls[1][0] == "starttls"
+    _assert_verified_context(calls[1][1])
+    assert calls[2:] == [
         ("login", "u", "smtp-pass"),
         ("send", "a@example.com", "noreply@example.com", "主旨"),
     ]
+
+
+def test_mailer_starttls_never_falls_back(prod_settings: Settings, fake_smtp):
+    fake_smtp.offers_starttls = False
+    settings = _smtp_settings(prod_settings, user="", password="")
+    with pytest.raises(mailer.MailError):
+        mailer.send(settings, "a@example.com", "主旨", "內容")
+    assert not any(c[0] in ("send", "login") for c in fake_smtp.calls)
+
+
+def test_mailer_ssl_verifies_certificate(prod_settings: Settings, fake_smtp):
+    mailer.send(_smtp_settings(prod_settings, tls="ssl", port=465), "a@example.com", "主旨", "內容")
+    connect = fake_smtp.calls[0]
+    assert connect[1:4] == ("FakeSMTPSSL", "mail.example.com", 465)
+    _assert_verified_context(connect[4])
+    assert ("starttls",) not in [c[:1] for c in fake_smtp.calls]
+
+
+def test_mailer_plaintext_only_when_configured(prod_settings: Settings, fake_smtp):
+    settings = _smtp_settings(prod_settings, tls="none", host="mailpit", port=1025, user="")
+    mailer.send(settings, "a@example.com", "主旨", "內容")
+    assert [c[0] for c in fake_smtp.calls] == ["connect", "send"]
 
 
 # --- 敏感值 --------------------------------------------------------------------------
 
 
 def test_auth_responses_and_logs_hide_secrets(
-    prod: TestClient, outbox: list, log_text, make_prod_client
+    prod: TestClient, outbox: list, log_text, new_client, monkeypatch: pytest.MonkeyPatch
 ):
     """Review Focus 5：跑完整個流程後，回應與日誌都不含密碼、權杖、TOTP 金鑰與備用碼。
 
@@ -666,31 +932,70 @@ def test_auth_responses_and_logs_hide_secrets(
     assert session_token
     keep(prod.get(f"{AUTH}/me"))
 
-    res = post(prod, "totp/setup", csrf=csrf)
+    device_token = prod.cookies.get(DEVICE_COOKIE)
+    assert device_token
+    keep(post(prod, "totp/setup", {"password": wrong}, csrf=csrf))
+    res = post(prod, "totp/setup", {"password": PASSWORD}, csrf=csrf)
     setup_body = res.text
     secret = pyotp.parse_uri(res.json()["secret_uri"]).secret
-    keep(post(prod, "totp/enable", {"code": "000000"}, csrf=csrf))
-    res = post(prod, "totp/enable", {"code": pyotp.TOTP(secret).now()}, csrf=csrf)
+    keep(post(prod, "totp/enable", {"code": "000000", "password": PASSWORD}, csrf=csrf))
+    now_code = pyotp.TOTP(secret).at(clock.utcnow())
+    res = post(prod, "totp/enable", {"code": now_code, "password": PASSWORD}, csrf=csrf)
     enable_body = res.text
     codes = res.json()["backup_codes"]
 
-    other = make_prod_client()
+    other = new_client()
     keep(login(other))
     keep(login(other, totp="000000"))
     keep(login(other, totp=codes[0]))
-    keep(login(make_prod_client(), totp=codes[0]))
+    keep(login(new_client(), totp=codes[0]))
     keep(post(prod, "password/change", {"current": wrong, "password": NEW_PASSWORD}, csrf=csrf))
-    keep(post(prod, "password/change", {"current": PASSWORD, "password": NEW_PASSWORD}, csrf=csrf))
+    res = keep(
+        post(prod, "password/change", {"current": PASSWORD, "password": NEW_PASSWORD}, csrf=csrf)
+    )
+    csrf = res.json()["csrf"]
+    rotated_token = prod.cookies.get("erpcrm_auth")
     keep(post(prod, "password/forgot", {"email": EMAIL}))
     reset_token = token_from(outbox[-1])
     keep(post(prod, "password/reset", {"token": reset_token, "password": "short"}))
     third = "third long password"
     keep(post(prod, "password/reset", {"token": reset_token, "password": third}))
     keep(post(prod, "password/reset", {"token": reset_token, "password": third}))
-    keep(post(prod, "totp/disable", {"password": third}, csrf=csrf))
+    # 重設密碼作廢了所有工作階段：重新登入（以備用碼通過兩步驟驗證）後關閉 TOTP
+    res = keep(login(prod, password=third, totp=codes[2]))
+    assert res.status_code == 200, res.text
+    csrf = res.json()["csrf"]
+    last_token = prod.cookies.get("erpcrm_auth")
+    keep(post(prod, "totp/disable", {"password": wrong}, csrf=csrf))
+    res = keep(post(prod, "totp/disable", {"password": third}, csrf=csrf))
+    assert res.status_code == 200, res.text
+
+    # SMTP 失敗的例外訊息含收件者與信件內容（權杖）：日誌與回應都不能出現
+    failed_tokens: list[str] = []
+
+    def failing_smtp(_settings, msg) -> None:
+        content = msg.get_content()
+        failed_tokens.append(_TOKEN_RE.search(content).group(1))
+        raise RuntimeError(f"550 <{msg['To']}> rejected: {content}")
+
+    monkeypatch.setattr(mailer, "send", REAL_SEND)
+    monkeypatch.setattr(mailer, "_send_smtp", failing_smtp)
+    res = post(prod, "password/forgot", {"email": EMAIL})
+    assert res.status_code == 202
+    assert len(failed_tokens) == 1
+    assert EMAIL not in res.text and failed_tokens[0] not in res.text
+    assert EMAIL not in log_text()
 
     passwords = [PASSWORD, NEW_PASSWORD, wrong, third, "short"]
-    tokens = [verify_token, reset_token, session_token]
+    tokens = [
+        verify_token,
+        reset_token,
+        session_token,
+        rotated_token,
+        last_token,
+        device_token,
+        *failed_tokens,
+    ]
     secrets_ = [*passwords, *tokens, secret, TEST_SECRET_KEY, *codes]
     secrets_ += [c.replace("-", "") for c in codes]
     logs = log_text()

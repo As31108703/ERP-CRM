@@ -22,6 +22,9 @@ _ENV_KEYS = (
     "APP__AUTO_SETUP",
     "MAIL__BACKEND",
     "MAIL__PASSWORD",
+    "APP__PUBLIC_URL",
+    "MAIL__HOST",
+    "MAIL__TLS",
 )
 
 
@@ -79,8 +82,65 @@ def test_cloud_production_requires_mail(clean_env):
     assert "MAIL__BACKEND" in str(exc.value)
 
     smtp = MailConfig(backend="smtp", host="smtp.example.test", sender="noreply@example.test")
-    settings = Settings(_env_file=None, app=_prod_app(deployment="cloud"), mail=smtp)
+    settings = Settings(
+        _env_file=None,
+        app=_prod_app(deployment="cloud", public_url="https://erp.example.test"),
+        mail=smtp,
+    )
     assert settings.mail.backend == "smtp"
+
+
+SMTP = {"backend": "smtp", "host": "smtp.example.test", "sender": "noreply@example.test"}
+
+
+@pytest.mark.parametrize("deployment", ["cloud", "self_hosted"])
+def test_production_smtp_requires_public_url(clean_env, deployment):
+    with pytest.raises(ValidationError) as exc:
+        Settings(_env_file=None, app=_prod_app(deployment=deployment), mail=SMTP)
+    assert "APP__PUBLIC_URL" in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["ftp://evil.example.test", "erp.example.test", "https:///no-host", "https://a.test/?x=1"],
+)
+def test_public_url_must_be_http_origin(clean_env, url):
+    with pytest.raises(ValidationError) as exc:
+        Settings(_env_file=None, app=_prod_app(public_url=url), mail=SMTP)
+    assert url not in str(exc.value)
+    assert "APP__PUBLIC_URL" in str(exc.value)
+
+
+def test_public_url_trailing_slash_trimmed(clean_env):
+    settings = Settings(_env_file=None, app=_prod_app(public_url="https://erp.example.test/"))
+    assert settings.app.public_url == "https://erp.example.test"
+
+
+def test_public_url_optional_without_smtp(clean_env):
+    settings = Settings(_env_file=None, app=_prod_app())
+    assert settings.app.public_url is None
+
+
+@pytest.mark.parametrize("host", ["smtp.example.test", "10.0.0.5"])
+def test_cloud_rejects_plaintext_smtp(clean_env, host):
+    with pytest.raises(ValidationError) as exc:
+        Settings(
+            _env_file=None,
+            app=_prod_app(deployment="cloud", public_url="https://erp.example.test"),
+            mail=SMTP | {"host": host, "tls": "none"},
+        )
+    assert "MAIL__TLS" in str(exc.value)
+    assert host not in str(exc.value)
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "mailpit"])
+def test_cloud_plaintext_smtp_allowed_for_local_mailpit(clean_env, host):
+    settings = Settings(
+        _env_file=None,
+        app=_prod_app(deployment="cloud", public_url="http://localhost:18081"),
+        mail=SMTP | {"host": host, "port": 1025, "tls": "none"},
+    )
+    assert settings.mail.tls == "none"
 
 
 def test_simulation_ignores_production_rules(clean_env):
@@ -226,6 +286,7 @@ def test_health_reports_mode_only_in_production(client, make_prod_client):
 
 def test_make_prod_client_cloud_override(make_prod_client, outbox):
     smtp = MailConfig(backend="smtp", host="smtp.example.test", sender="noreply@example.test")
-    body = make_prod_client(deployment="cloud", mail=smtp).get("/api/health").json()
+    client = make_prod_client(deployment="cloud", mail=smtp, public_url="https://erp.example.test")
+    body = client.get("/api/health").json()
     assert body["deployment"] == "cloud"
     assert outbox == []

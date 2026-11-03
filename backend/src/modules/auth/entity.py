@@ -66,3 +66,14 @@ class AuthTokenRow(SQLModel, table=True):
     expires_at: datetime = Field(sa_column=_tz())
     used_at: datetime | None = Field(default=None, sa_column=_tz(nullable=True))
     created_at: datetime = Field(default_factory=_now, sa_column=_tz())
+
+
+class KnownDeviceRow(SQLModel, table=True):
+    """曾登入成功的瀏覽器（cookie `erpcrm_device` 的 sha256）。"""
+
+    __tablename__ = "known_device"
+
+    token_hash: str = Field(primary_key=True)
+    account_id: uuid.UUID
+    created_at: datetime = Field(default_factory=_now, sa_column=_tz())
+    expires_at: datetime = Field(sa_column=_tz())

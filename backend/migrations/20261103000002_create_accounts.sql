@@ -67,25 +67,45 @@ CREATE INDEX auth_token_account_idx ON auth_token (account_id, purpose);
 CREATE INDEX auth_token_expires_at_idx ON auth_token (expires_at);
 
 -- 驗證路由的節流計數。key_hash 是 sha256("<scope>:<值>")，不存明文的 email 或 IP：
--- - login_email、login_ip：登入（與需要再次輸入密碼的操作）連續失敗次數與鎖定時間；
+-- - login_pair（email＋IP）、login_ip：登入（與需要再次輸入密碼的操作）連續失敗次數與
+--   指數退避的鎖定時間；以 email＋IP 為鍵，別人從其他 IP 猜你的密碼不會把你鎖在外面；
+-- - login_email：同一個 email 跨所有 IP 的失敗數（滑動一小時：本窗與前一窗），超過上限時
+--   只有曾登入成功的裝置（known_device）能登入；
 -- - auth_ip：沒有工作階段的驗證路由每個 IP 每分鐘的請求數；
 -- - mail_email：同一個 email 在一段時間內最多寄幾封信。
 CREATE TABLE login_attempt (
     key_hash TEXT PRIMARY KEY,
-    scope TEXT NOT NULL CHECK (scope IN ('login_email', 'login_ip', 'auth_ip', 'mail_email')),
+    scope TEXT NOT NULL CHECK (
+        scope IN ('login_pair', 'login_ip', 'login_email', 'auth_ip', 'mail_email')
+    ),
     failures INT NOT NULL DEFAULT 0,
     last_failure_at TIMESTAMPTZ,
     locked_until TIMESTAMPTZ,
     window_start TIMESTAMPTZ,
     window_count INT NOT NULL DEFAULT 0,
+    -- 前一個窗的計數，用來估算滑動視窗（login_email）
+    prev_window_count INT NOT NULL DEFAULT 0,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE INDEX login_attempt_updated_at_idx ON login_attempt (updated_at);
+
+-- 曾登入成功的裝置：cookie `erpcrm_device` 的權杖只存 sha256，90 天有效。
+-- 只用來在某個 email 的跨 IP 失敗數超過上限時，仍讓本人的裝置登入（仍需要密碼與兩步驟驗證）。
+CREATE TABLE known_device (
+    token_hash CHAR(64) PRIMARY KEY,
+    account_id UUID NOT NULL REFERENCES account (id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX known_device_account_idx ON known_device (account_id);
+CREATE INDEX known_device_expires_at_idx ON known_device (expires_at);
 -- +goose StatementEnd
 
 -- +goose Down
 -- +goose StatementBegin
+DROP TABLE IF EXISTS known_device;
 DROP TABLE IF EXISTS login_attempt;
 DROP TABLE IF EXISTS auth_token;
 DROP TABLE IF EXISTS auth_session;

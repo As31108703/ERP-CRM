@@ -10,11 +10,14 @@ import json
 import re
 import uuid
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, NoReturn, TypedDict, TypeVar
 
+import psycopg
 from fastapi import BackgroundTasks, Request, Response
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import DBAPIError
 from sqlmodel import Session, select
 
 from src.config.settings import Settings
@@ -213,6 +216,22 @@ def check_csrf(request: Request, expected: str) -> None:
     )
 
 
+# 交易因鎖衝突被資料庫中止：請求本身沒有錯，稍後重試即可
+_RETRYABLE = (psycopg.errors.DeadlockDetected, psycopg.errors.LockNotAvailable)
+_RETRY_AFTER_MS = 1000
+
+
+@contextmanager
+def retry_on_lock_conflict() -> Iterator[None]:
+    """死結或鎖逾時轉成 429 rate_limit（稍後再試），不會變成 500。"""
+    try:
+        yield
+    except DBAPIError as exc:
+        if isinstance(exc.orig, _RETRYABLE):
+            raise Problem(429, "rate_limit", "操作較密集，請稍候再試", _RETRY_AFTER_MS) from None
+        raise
+
+
 def production_identity(request: Request, *, write: bool) -> NoReturn:
     """正式模式的身分：只認 `erpcrm_auth` → `auth_session` → 帳號，絕不建立模擬 session。
 
@@ -222,11 +241,11 @@ def production_identity(request: Request, *, write: bool) -> NoReturn:
     settings = _settings(request)
     if write:
         check_origin(request, settings)
-    with Session(request.app.state.engine, expire_on_commit=False) as db:
+    with retry_on_lock_conflict(), Session(request.app.state.engine, expire_on_commit=False) as db:
         try:
-            now = clock.utcnow()
-            account, auth_session = auth_service.require_account(request, db, now=now)
-            auth_throttle.hit_account(db, account.id, now, settings.app.rate_limit_per_minute)
+            _account, auth_session = auth_service.require_account(
+                request, db, rate_limit=settings.app.rate_limit_per_minute
+            )
             db.commit()
         except BaseException:
             db.rollback()
@@ -373,24 +392,59 @@ class CommandPipeline:
            沒有工作階段的五個路由（register、verify、login、password/forgot、password/reset）：
            每個 IP 的速率限制。這一步失敗時整筆回滾，超過上限的請求不計數；
         4. 有工作階段的路由檢查 CSRF（`auth_session.csrf`）；5. body；
-        6. `lock`（例如登入節流）在 SAVEPOINT 之外鎖住計數列，回滾 SAVEPOINT 不會釋放；
+        6. `lock`（例如登入節流）在 SAVEPOINT 之外鎖住計數列，回滾 SAVEPOINT 不會釋放。
+           鎖的順序固定為「節流列 → 帳號列 → 工作階段列」：有工作階段的路由先只讀取帳號，
+           取得節流列鎖之後才計入帳號速率（鎖帳號列）並更新工作階段；
         7. handler 在 SAVEPOINT 內執行；失敗時只回滾 SAVEPOINT，再執行 `ctx.after_failure`
            （例如登入失敗計數）並提交，速率與失敗計數因此保留；
         8. 提交之後才排入寄信（背景工作，在回應送出後執行），寄信耗時不影響回應時間，
-           也不會寄出交易沒有成功的連結。"""
+           也不會寄出交易沒有成功的連結。
+        死結或鎖逾時回 429 rate_limit（見 `retry_on_lock_conflict`）。"""
         settings = _settings(request)
         commands.require_available(settings, action, None, path=commands.route_path(request))
         check_origin(request, settings)
+        with retry_on_lock_conflict():
+            return self._auth_write(
+                request,
+                raw,
+                settings=settings,
+                handler=handler,
+                response=response,
+                background=background,
+                requires_session=requires_session,
+                lock=lock,
+                body_limit=body_limit,
+            )
+
+    def _auth_write(
+        self,
+        request: Request,
+        raw: bytes,
+        *,
+        settings: Settings,
+        handler: AuthHandler,
+        response: Response,
+        background: BackgroundTasks,
+        requires_session: bool,
+        lock: AuthHandler | None,
+        body_limit: int,
+    ) -> Any:
         with Session(request.app.state.engine, expire_on_commit=False) as db:
             now = clock.utcnow()
             ctx = auth_service.new_context(request, db, now, response)
+            locked = False
             try:
                 if requires_session:
-                    ctx.account, ctx.auth_session = auth_service.require_account(
-                        request, db, now=now
+                    account, session = auth_service.require_account(
+                        request, db, now=now, touch_session=False
                     )
-                    auth_throttle.hit_account(
-                        db, ctx.account.id, now, settings.app.rate_limit_per_minute
+                    ctx.account, ctx.auth_session = account, session
+                    if lock is not None:
+                        # 再次輸入密碼的操作：先鎖節流列，再鎖帳號列與工作階段列
+                        lock(ctx, {})
+                        locked = True
+                    auth_service.touch(
+                        db, account, session, now, settings.app.rate_limit_per_minute
                     )
                 else:
                     auth_throttle.hit_ip(db, ctx.ip, now)
@@ -404,7 +458,7 @@ class CommandPipeline:
                 if ctx.auth_session is not None:
                     check_csrf(request, ctx.auth_session.csrf)
                 body = parse_body(raw, body_limit)
-                if lock is not None:
+                if lock is not None and not locked:
                     lock(ctx, body)
                 savepoint = db.begin_nested()
                 out = handler(ctx, body)
