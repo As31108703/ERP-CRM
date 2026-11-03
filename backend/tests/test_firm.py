@@ -753,3 +753,30 @@ def test_concurrent_accept_and_end(cloud: TestClient, prod_engine: Engine, outbo
         b = pool.submit(boss.post, f"{FIRM}/{firm_id}/engagements/{active['id']}/end", company=None)
         codes = sorted([a.result().status_code, b.result().status_code])
     assert codes == [200, 409]
+
+
+def test_pending_firm_actions_hidden_from_initiating_company_audit(
+    cloud: TestClient, prod_engine: Engine, outbox: list
+):
+    """公司發起、事務所尚未接受時，事務所的預先指派與拒絕不出現在公司的稽核頁
+    （否則公司在對方接受之前就得知對方是誰與其回應）；事務所範圍的紀錄仍然保留。"""
+    owner, boss, staff, firm_id = setup_parties(cloud, prod_engine, outbox)
+    res = owner.post(f"{ENGAGEMENTS}/invite", {"email": boss.email})
+    assert res.status_code == 202, res.text
+    [pending] = [c for c in clients(boss, firm_id) if c["company_id"] == owner.company_id]
+    eid = pending["engagement_id"]
+    assert assign(boss, firm_id, eid, staff).status_code == 200
+    res = boss.post(f"{FIRM}/{firm_id}/engagements/{eid}/decline", company=None)
+    assert res.status_code == 200, res.text
+
+    events = [i["event"] for i in owner.get("/api/v1/company/audit").json()["items"]]
+    assert not any(e.startswith("firm.") for e in events)
+    with Session(prod_engine) as db:
+        rows = db.execute(
+            text(
+                "SELECT event, company_id, firm_id FROM audit_log"
+                " WHERE event IN ('firm.engagement_assign', 'firm.engagement_decline')"
+            )
+        ).all()
+    assert sorted(r.event for r in rows) == ["firm.engagement_assign", "firm.engagement_decline"]
+    assert all(r.company_id is None and r.firm_id == uuid.UUID(firm_id) for r in rows)

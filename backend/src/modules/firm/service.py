@@ -1070,11 +1070,17 @@ def firm_transition(
         ctx,
         action=f"firm.engagement_{op}",
         firm_id=firm_id,
-        company_id=row.company_id,
+        company_id=_visible_company(row),
         actor_account_id=actor,
         target=str(row.id),
     )
     return {"id": str(row.id), "status": row.status}
+
+
+def _visible_company(row: EngagementRow) -> uuid.UUID | None:
+    """事務所端操作的稽核紀錄要不要讓客戶公司看到：委任生效（對方接受）之後才帶公司 id。
+    尚未生效時（例如公司發起、事務所拒絕或預先指派），公司看到就等於得知對方是誰與其回應。"""
+    return row.company_id if row.activated_at is not None else None
 
 
 def assign(
@@ -1122,7 +1128,7 @@ def assign(
         ctx,
         action="firm.engagement_assign",
         firm_id=firm_id,
-        company_id=row.company_id,
+        company_id=_visible_company(row),
         actor_account_id=actor,
         target=str(row.id),
     )
