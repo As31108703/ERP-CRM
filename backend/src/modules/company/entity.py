@@ -10,6 +10,7 @@ from datetime import datetime
 from sqlalchemy import ARRAY, Column, DateTime, Text
 from sqlmodel import Field, SQLModel
 
+from src.platform import audit
 from src.platform.commands import Command
 
 MODULE = "company"
@@ -32,6 +33,9 @@ COMMANDS: tuple[Command, ...] = (
     # 作廢邀請：記下 revoked_at，紀錄保留
     Command("company.invitation_revoke", "company:manage_members", "transition"),
 )
+
+# 稽核紀錄記錄公司資料（`company.update`）的名稱與產業差異
+audit.register_table("workspace", ("company_name", "industry"))
 
 
 def _tz(nullable: bool = False) -> Column:  # type: ignore[type-arg]

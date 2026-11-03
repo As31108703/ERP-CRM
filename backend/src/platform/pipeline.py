@@ -18,7 +18,7 @@
 9. Idempotency-Key：收據範圍 `(auth_session, company, key)`，保留 24 小時、沒有張數上限；
 10. body；11. handler；12. `workspace.seq` 加 1，history 的 seq 與 version 都記這個值；
 13. 一致性檢查：略過工作區大小，集合筆數上限改用 `APP__RECORD_LIMIT`（預設不限制）；
-14. 稽核紀錄（Task 6 接上）；15. 收據。全部在同一個交易，任何一步失敗整筆回滾。
+14. 稽核紀錄（`audit.command`）；15. 收據。全部在同一個交易，任何一步失敗整筆回滾。
 提交之後才以背景工作寄出 handler 排入的信（`ctx.mails`）。
 """
 
@@ -48,7 +48,7 @@ from src.middleware.session import hash_token, request_scheme, session_token
 from src.modules.auth import service as auth_service
 from src.modules.auth import throttle as auth_throttle
 from src.modules.auth.entity import AccountRow, AuthSessionRow
-from src.platform import commands, invariants, permissions, ratelimit, receipts, records
+from src.platform import audit, commands, invariants, permissions, ratelimit, receipts, records
 from src.platform.context import CommandContext, HistoryRow, WorkspaceRow, WorkspaceSessionRow
 from src.platform.receipts import RECEIPT_CAP, ReceiptOut, ReceiptRow
 
@@ -620,8 +620,9 @@ class CommandPipeline:
                     }
                 if module is not None:
                     ensure(module in workspace.modules, 403, "module_disabled", "模組未啟用")
-                # 11：業務邏輯
+                # 11：業務邏輯；稽核紀錄從這裡開始記下資料列的變動
                 expected = workspace.seq
+                audit.track(db, request)
                 result = handler(ctx, body)
                 db.flush()
                 # 12：序號與 history
@@ -896,7 +897,8 @@ class CommandPipeline:
 
 
 def audit_hook(ctx: CommandContext, action: str, result: str | None) -> None:
-    """正式模式命令的稽核紀錄掛點（命令管線第 14 步）。稽核紀錄在 Task 6 接上。"""
+    """正式模式命令的稽核紀錄（命令管線第 14 步），與命令的效果在同一個交易。"""
+    audit.command(ctx, action, result)
 
 
 _PIPELINE = CommandPipeline()

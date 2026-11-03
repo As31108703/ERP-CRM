@@ -13,7 +13,11 @@ from src.modules.auth.router import router as auth_router
 from src.modules.backup.launch_kit import check_auto_setup_defaults
 from src.modules.backup.router import router as backup_router
 from src.modules.catalog.router import router as catalog_router
+from src.modules.company.audit_router import router as audit_router
 from src.modules.company.router import router as company_router
+
+# 匯入時登記 crm 紀錄在稽核紀錄中的個資欄位
+from src.modules.crm import personal as _crm_audit_fields  # noqa: F401
 from src.modules.crm.router import router as crm_router
 from src.modules.guide.router import router as guide_router
 from src.modules.inventory.router import router as inventory_router
@@ -123,4 +127,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     if settings.app.mode == "production":
         app.include_router(auth_router)
         app.include_router(company_router)
+        app.include_router(audit_router)
     return app
