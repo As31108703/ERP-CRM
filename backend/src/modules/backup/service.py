@@ -25,6 +25,7 @@ from src.core.ids import token_hex
 from src.core.problem import Problem, ensure
 from src.modules.backup.schema import BACKUP_FORMAT, BACKUP_FORMAT_VERSION, Backup, Collections
 from src.modules.catalog.templates import get_template, resolve_modules
+from src.modules.guide.entity import FULL, add_state
 from src.modules.wallets.entity import WALLET_KINDS
 from src.modules.workspace.service import SCHEMA_VERSION, normalize_company_name, snapshot
 from src.platform import registry
@@ -210,4 +211,6 @@ def import_backup(ctx: CommandContext, payload: dict[str, Any]) -> str | None:
     for spec in registry.all_specs():
         spec.restore(db, workspace_id, collections)
     _restore_history(db, workspace.id, backup.collections)
+    # 匯入的工作區本來就有資料，直接進入完整模式
+    add_state(ctx, FULL)
     return workspace.generation_id

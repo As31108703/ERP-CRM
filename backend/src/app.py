@@ -13,6 +13,7 @@ from src.modules.backup.launch_kit import check_auto_setup_defaults
 from src.modules.backup.router import router as backup_router
 from src.modules.catalog.router import router as catalog_router
 from src.modules.crm.router import router as crm_router
+from src.modules.guide.router import router as guide_router
 from src.modules.inventory.router import router as inventory_router
 from src.modules.learning.router import router as learning_router
 from src.modules.manufacturing.router import router as manufacturing_router
@@ -61,6 +62,7 @@ ROUTERS: list[APIRouter] = [
     workbench_router,
     backup_router,
     learning_router,
+    guide_router,
 ]
 
 

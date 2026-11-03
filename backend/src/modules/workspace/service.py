@@ -13,6 +13,7 @@ from src.core.ids import new_id, token_hex
 from src.core.problem import Problem, ensure
 from src.modules.catalog.seed import seed_workspace
 from src.modules.catalog.templates import get_template, resolve_modules
+from src.modules.guide.entity import GUIDED, add_state
 from src.modules.reports.service import build_report
 from src.modules.workspace.retention import RETENTION_HOURS
 from src.platform import registry
@@ -51,6 +52,8 @@ def create_workspace(
     ctx.db.add(workspace)
     ctx.db.flush()
     ctx.workspace = workspace
+    # 新工作區進入新手引導；種子資料不寫 history，不會讓步驟自動完成
+    add_state(ctx, GUIDED)
     seed_workspace(ctx, template)
     return workspace
 
