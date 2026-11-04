@@ -13,7 +13,7 @@
 
 import uuid
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -29,6 +29,7 @@ from src.platform.fileimport.kinds import ImportKind, action, get_kind
 from src.platform.pipeline import (
     CommandPipeline,
     MutationResponse,
+    _production_account,
     company_read,
     get_pipeline,
     parse_body,
@@ -55,18 +56,24 @@ async def raw_upload(request: Request) -> bytes:
     return b"".join(chunks)
 
 
+def _batch_missing(request: Request) -> NoReturn:
+    """查不到批次：先確認已登入（未登入一律 401），才回 404，不讓未登入的人探測批次是否存在。"""
+    _production_account(request, request.app.state.settings)
+    raise service.batch_missing()
+
+
 def _batch_kind(request: Request, batch_id: str) -> tuple[ImportKind, uuid.UUID]:
     """路徑的批次 id → (種類, id)。只查種類（不含任何內容），身分與公司由之後的步驟檢查。"""
     try:
         key = uuid.UUID(batch_id)
     except ValueError:
-        raise service.batch_missing() from None
+        _batch_missing(request)
     with Session(request.app.state.engine) as db:
         batch = db.get(ImpBatchRow, key)
         kind = batch.kind if batch is not None else None
     k = get_kind(kind) if kind is not None else None
     if k is None:
-        raise service.batch_missing()
+        _batch_missing(request)
     return k, key
 
 
