@@ -164,6 +164,8 @@ def create(
 
 def withdraw(ctx: CommandContext, original: InvoiceRequestRow) -> Literal["withdrawn", "too_late"]:
     """撤回尚未開出發票的請求（出貨單或訂單作廢時）。已撤回的請求再撤回一次直接回 withdrawn。"""
+    if original.company_id != _require_company(ctx):
+        raise Problem(404, "invoice_request_missing", "找不到這筆發票請求")
     if original.status == "withdrawn":
         return "withdrawn"
     db = ctx.db

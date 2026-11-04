@@ -13,6 +13,8 @@ TRUNCATE）。寫入只有一個入口 `emit`，必須在正式模式的命令�
 慣例：作廢寫一筆**同型別**、金額取負、`payload.reversal = true`、`reverses_event_id` 指回原事件的
 事件，不修改原事件。
 
+讀取方要寫入業務資料時一律用 `events.run_system`（公司固定是事件所屬的公司）。
+
 讀取方（consumer）以 `register_consumer(name, handler, ...)` 登記，同時宣告每 5 秒的週期工作
 `events.consume:{name}`。`consume` 逐公司、逐事件在自己的交易內呼叫 handler 並推進游標
 `evt_consumer_cursor`；handler 失敗時只回滾該事件的變更，寫一筆 `evt_consumer_failure`
@@ -176,7 +178,13 @@ def register_consumer(
     """登記讀取方，並宣告每 5 秒的週期工作 `events.consume:{name}`。
 
     handler 簽章：`(db, event)`；`with_settings=True` 時為 `(db, event, settings)`。
-    `event_types` 給定時只處理這些型別，其他事件略過（游標照樣往前）。同名重複登記時取代。"""
+    `event_types` 給定時只處理這些型別，其他事件略過（游標照樣往前）。同名重複登記時取代。
+
+    冪等規則：同一個事件可能被處理不只一次（例如 handler 已經以系統身分提交，`consume` 的交易
+    卻在推進游標前失敗）。handler 寫入的冪等鍵一律由 `event.id` 推得，例如系統身分的收據 key
+    `f"{讀取方}:{event.id}"`（系統身分的 key 允許 `.` 與 `:`）、已處理紀錄以 `event.id`
+    唯一，重送時不會重複寫入。
+    要寫入業務資料時用 `events.run_system(...)`（公司固定是事件所屬的公司）。"""
     _CONSUMERS[name] = Consumer(name, handler, event_types, with_settings)
     kind = f"{CONSUME_PREFIX}{name}"
 
@@ -185,6 +193,36 @@ def register_consumer(
 
     jobs.register_kind(kind, job)
     jobs.schedule(kind, every=CONSUME_EVERY)
+
+
+def run_system(
+    engine: Engine,
+    settings: Settings | None,
+    event: BusinessEventRow,
+    *,
+    action: str,
+    handler: Callable[..., str | None],
+    payload: dict[str, Any],
+    key: str,
+    on_behalf_of_account_id: uuid.UUID | None = None,
+) -> Any:
+    """讀取方以系統身分執行命令（`pipeline.run_system`），公司固定是 `event.company_id`。
+    子專案 3 到 6 的讀取方一律用這個函式，不直接呼叫 `pipeline.run_system`。
+    `settings` 用 handler 收到的設定（`register_consumer(..., with_settings=True)`）。"""
+    if settings is None:
+        raise RuntimeError("以系統身分寫入需要設定：請以 with_settings=True 登記讀取方")
+    from src.platform import pipeline
+
+    return pipeline.run_system(
+        engine,
+        settings,
+        company_id=event.company_id,
+        action=action,
+        handler=handler,
+        payload=payload,
+        key=key,
+        on_behalf_of_account_id=on_behalf_of_account_id,
+    )
 
 
 def unregister_consumer(name: str) -> None:

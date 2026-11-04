@@ -70,6 +70,9 @@ from src.platform.receipts import RECEIPT_CAP, ReceiptOut, ReceiptRow
 BODY_LIMIT = 32_768
 IMPORT_BODY_LIMIT = 3 * 1024 * 1024
 _KEY_RE = re.compile(r"[A-Za-z0-9_-]{8,100}", re.ASCII)
+# 系統身分的 key 由程式產生（例如 `posting:{event.id}`、`recurring:{id}:{yyyymm}`），
+# 多允許 `.` 與 `:`
+_SYSTEM_KEY_RE = re.compile(r"[A-Za-z0-9_.:-]{1,200}", re.ASCII)
 _VERSION_RE = re.compile(r"[0-9]+", re.ASCII)
 # 版本號存在 int 欄位，超過這個長度的數字不可能相符，直接視為過期，避免轉換超長字串
 _VERSION_MAX_DIGITS = 18
@@ -941,10 +944,14 @@ def run_system(
 
     `payload` 與 `action` 構成請求摘要：同一把 key 帶不同內容回 409 idempotency_conflict。
     `on_behalf_of_account_id` 是觸發這項工作的人（例如上傳檔案的人），只用於稽核與事件的顯示，
-    不影響權限。"""
+    不影響權限；必須是這家公司目前的成員（含事務所委任），否則 403 permission_denied。
+    handler 排入的信（`ctx.mails`）在提交之後才寄出，失敗時不寄。
+
+    背景工作與事件讀取方不要直接呼叫這個函式：分別用 `JobContext.run_system` 與
+    `events.run_system`，它們把公司限定在工作或事件所屬的公司。"""
     if settings.app.mode != "production":
         raise RuntimeError("系統身分只用於正式模式")
-    ensure(_KEY_RE.fullmatch(key) is not None, 422, "key_required", "請提供操作識別")
+    ensure(_SYSTEM_KEY_RE.fullmatch(key) is not None, 422, "key_required", "請提供操作識別")
     commands.require_available(settings, action, None)
     with retry_on_lock_conflict(), Session(engine, expire_on_commit=False) as db:
         try:
@@ -962,6 +969,18 @@ def run_system(
                 )
                 db.rollback()
                 return SystemResult(result=prior["result"], replayed=True)
+            if on_behalf_of_account_id is not None:
+                try:
+                    permissions.effective_roles(
+                        db,
+                        on_behalf_of_account_id,
+                        workspace.id,
+                        deployment=settings.app.deployment,
+                    )
+                except Problem:
+                    raise Problem(
+                        403, "permission_denied", "代表的帳號不是這家公司的成員"
+                    ) from None
             owner = commands.module_of(action)
             if registry.get_spec(owner, registry.PRODUCTION) is not None:
                 ensure(owner in workspace.modules, 403, "module_disabled", "模組未啟用")
@@ -1010,6 +1029,8 @@ def run_system(
         except BaseException:
             db.rollback()
             raise
+    # 提交之後才寄信（與帳號身分的命令相同）；沒有請求可掛背景工作，直接寄出
+    _deliver_mails(settings, ctx.mails, None)
     return SystemResult(result=result, replayed=False)
 
 

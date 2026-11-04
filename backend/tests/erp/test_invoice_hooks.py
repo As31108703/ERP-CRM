@@ -11,13 +11,14 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlmodel import Session
 
 from src.config.settings import Settings
+from src.core.problem import Problem
 from src.modules.erp import invoice_hooks, invoice_requests, store_invoice_hooks
 from src.modules.erp.invoice_requests import InvoiceRequestRow
 from src.platform import pipeline
 from src.platform.context import CommandContext
 from tests.erp.helpers import ErpUser, erp_ctx
 from tests.erp.system_helpers import EMIT
-from tests.prod_helpers import error
+from tests.prod_helpers import TAX_IDS, error
 
 CONTENT = {
     "buyer_tax_id": None,
@@ -263,3 +264,18 @@ def test_store_invoice_hooks():
     assert result.registered == ["AB12345678"] and result.skipped == []
     store_invoice_hooks.clear()
     assert store_invoice_hooks.current() is None
+
+
+def test_withdraw_other_company_rejected(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings
+):
+    first_company = owner.ready()
+    second_company = owner.create_company(TAX_IDS[1], name="乙公司")
+    with erp_ctx(prod_engine, prod_settings, first_company) as ctx:
+        original = _create(ctx, uuid.uuid4())
+    with erp_ctx(prod_engine, prod_settings, second_company, commit=False) as ctx:
+        with pytest.raises(Problem) as exc:
+            invoice_requests.withdraw(ctx, original)
+    assert exc.value.code == "invoice_request_missing"
+    with Session(prod_engine) as db:
+        assert invoice_requests.get(db, uuid.UUID(first_company), original.id).status == "pending"

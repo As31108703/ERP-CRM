@@ -12,7 +12,7 @@ from src.core import clock
 from src.core.problem import Problem
 from src.platform import pipeline, receipts
 from tests.erp.helpers import ErpUser
-from tests.erp.system_helpers import DENIED, emit_handler, run_emit
+from tests.erp.system_helpers import DENIED, EMIT, emit_handler, run_emit
 
 
 def _count(engine: Engine, table: str, company_id: str) -> int:
@@ -123,3 +123,37 @@ def test_receipt_scope_check(owner: ErpUser, prod_engine: Engine, prod_settings:
         conn.execute(text(ok), {"c": company_id})
     with pytest.raises(IntegrityError), prod_engine.begin() as conn:
         conn.execute(text(ok), {"c": company_id})
+
+
+def test_system_mails_delivered_after_commit(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings, monkeypatch: pytest.MonkeyPatch
+):
+    """系統身分排入的信在提交之後寄出；命令失敗時不寄。"""
+    company_id = owner.ready()
+    sent: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        pipeline.auth_service, "deliver", lambda _s, to, subject, _b: sent.append((to, subject))
+    )
+
+    def with_mail(ctx, payload):
+        ctx.mails.append(("a@example.com", "通知", "內容"))
+        if payload.get("fail"):
+            raise Problem(422, "test_fail", "失敗")
+        return emit_handler(ctx, {"n": 1})
+
+    def run(key: str, **payload) -> None:
+        pipeline.run_system(
+            prod_engine,
+            prod_settings,
+            company_id=uuid.UUID(company_id),
+            action=EMIT,
+            handler=with_mail,
+            payload=payload,
+            key=key,
+        )
+
+    with pytest.raises(Problem):
+        run("mail-key-0001", fail=True)
+    assert sent == []
+    run("mail-key-0002")
+    assert sent == [("a@example.com", "通知")]

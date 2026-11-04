@@ -227,6 +227,7 @@ def test_events_api(owner: ErpUser, prod_engine: Engine, prod_settings: Settings
         "doc_no",
         "reverses_event_id",
         "actor_kind",
+        "actor_account_id",
         "payload",
         "created_at",
     }
@@ -237,3 +238,49 @@ def test_events_api(owner: ErpUser, prod_engine: Engine, prod_settings: Settings
     assert [i["seq"] for i in only["items"]] == [4]
     assert error(owner.get("/api/v1/erp/events?cursor=abc")) == (422, "query_invalid")
     assert error(owner.get("/api/v1/erp/events?limit=x")) == (422, "query_invalid")
+
+
+def test_consumer_run_system_bound_to_event_company(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings
+):
+    """讀取方以 `events.run_system` 進入命令管線，公司固定是事件所屬的公司。"""
+    from tests.erp.system_helpers import EMIT, emit_handler
+
+    first_company = owner.ready()
+    second_company = owner.create_company(TAX_IDS[1], name="乙公司")
+    results: list[events.BusinessEventRow] = []
+
+    def handler(db: Session, event: events.BusinessEventRow, settings: Settings) -> None:
+        if event.event_type != "test.trigger":
+            return
+        events.run_system(
+            db.get_bind(),
+            settings,
+            event,
+            action=EMIT,
+            handler=emit_handler,
+            payload={"n": 1, "event_type": "test.derived"},
+            key=f"test.bound:{event.id}",
+        )
+        results.append(event)
+
+    events.register_consumer(
+        "test.bound", handler, event_types=frozenset({"test.trigger"}), with_settings=True
+    )
+    try:
+        run_emit(prod_engine, prod_settings, second_company, event_type="test.trigger")
+        assert events.consume(prod_engine, "test.bound", settings=prod_settings) == 1
+    finally:
+        events.unregister_consumer("test.bound")
+    with prod_engine.connect() as conn:
+        failures = conn.execute(text("SELECT error FROM evt_consumer_failure")).scalars().all()
+        derived = (
+            conn.execute(
+                text("SELECT company_id FROM evt_business_event WHERE event_type = 'test.derived'")
+            )
+            .scalars()
+            .all()
+        )
+    assert failures == []
+    assert [str(c) for c in derived] == [second_company]
+    assert first_company != second_company and len(results) == 1

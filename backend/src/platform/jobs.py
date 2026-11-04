@@ -3,11 +3,15 @@
 - 種類以 `register_kind(kind, handler, max_attempts=8, simulation=False)` 在模組匯入時登記；
   所有入口都經由 `src.bootstrap.load()` 匯入模組，工作程序因此認得全部種類。
 - `enqueue(ctx, kind, payload, run_after=None, dedup_key=None)` 與業務資料同一個交易寫入
-  `bg_job`；`dedup_key` 非空時唯一，重複時回 None。
+  `bg_job`；`dedup_key` 非空時在同一家公司內唯一（平台層工作之間也唯一），重複時回 None；
+  不同公司的同一個 `dedup_key` 互不影響。
 - 工作程序（`python -m src.worker`）與命令列（`python -m src.cli jobs run-once`）呼叫
   `run_once`：以 `SELECT … FOR UPDATE SKIP LOCKED` 取一筆可執行的工作、標成 `running` 並
-  提交之後才執行，可以同時開多個工作程序，同一筆工作只會被一個執行。執行時間超過租期
-  （`LEASE`）仍是 `running` 的工作視為工作程序已中止，可以再被取走。
+  提交之後才執行，可以同時開多個工作程序，同一筆工作只會被一個執行。
+- 租期（`LEASE`）：handler 執行期間，`run_once` 的續約執行緒每 `LEASE / 3` 把 `locked_until`
+  往後延，handler 結束就停止；handler 也可以自己呼叫 `JobContext.extend_lease`。租期過了
+  仍是 `running` 的工作視為工作程序已中止：次數還沒用完的可以再被取走，用完的標為 `dead`
+  （`last_error = "租期逾時"`），讓當掉工作程序的工作不會無限重試。
 - 失敗依 `backoff` 重試（1、2、4…分鐘，上限 30 分鐘），第 `max_attempts` 次失敗標為 `dead`；
   `last_error` 先遮蔽密鑰再截斷到 512 字。
 - 模擬模式只執行宣告 `simulation=True` 的種類，也只排程這些種類。
@@ -15,9 +19,13 @@
   `run_scheduler_tick` 以 advisory lock 保證同一時間只有一個實例排程，並以
   `dedup_key = f"{kind}:{排程時間}"` 讓同一個排程時間只排入一次。
 - 工作程序每 30 秒寫心跳；`worker_ok` 看最新的心跳是否在 5 分鐘內。
+- 工作要寫入業務資料時，**一律**以 `JobContext.run_system(...)` 進入命令管線（子專案 3 到 6
+  也一樣），不要直接呼叫 `pipeline.run_system`：工作屬於某家公司（`job.company_id`）時，
+  只能寫入那家公司，寫到別家公司拋 RuntimeError。
 """
 
 import json
+import threading
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -38,8 +46,9 @@ from src.platform.context import CommandContext
 TAIPEI = ZoneInfo("Asia/Taipei")
 DEFAULT_MAX_ATTEMPTS = 8
 BACKOFF_CAP = timedelta(minutes=30)
-# 執行中的工作超過這段時間仍沒有結束，視為工作程序已中止，可以再被取走
+# 執行中的工作超過這段時間沒有續約，視為工作程序已中止（執行期間每 LEASE / 3 續約一次）
 LEASE = timedelta(minutes=15)
+LEASE_EXPIRED = "租期逾時"
 SCHEDULER_LOCK_ID = 4204
 WORKER_STALE = timedelta(minutes=5)
 # 已完成的工作保留一天（週期工作每 5 秒一筆，不清會一直累積）；失敗與 dead 的不清
@@ -76,6 +85,38 @@ class JobContext:
     settings: Settings
     job: JobRow
     now: datetime
+
+    def extend_lease(self, duration: timedelta | None = None) -> None:
+        """把這筆工作的租期延到現在起 `duration`（預設 `LEASE`）之後。"""
+        _renew(self.engine, self.job, duration or LEASE)
+
+    def run_system(
+        self,
+        *,
+        company_id: uuid.UUID,
+        action: str,
+        handler: Callable[..., str | None],
+        payload: dict[str, Any],
+        key: str,
+        on_behalf_of_account_id: uuid.UUID | None = None,
+    ) -> Any:
+        """以系統身分執行命令（`pipeline.run_system`），限定在這筆工作所屬的公司：
+        `job.company_id` 有值而 `company_id` 不同時拋 RuntimeError。平台層工作
+        （`company_id` 為空，例如排程）可以指定任何公司。"""
+        if self.job.company_id is not None and company_id != self.job.company_id:
+            raise RuntimeError("背景工作只能寫入它所屬的公司")
+        from src.platform import pipeline
+
+        return pipeline.run_system(
+            self.engine,
+            self.settings,
+            company_id=company_id,
+            action=action,
+            handler=handler,
+            payload=payload,
+            key=key,
+            on_behalf_of_account_id=on_behalf_of_account_id,
+        )
 
 
 JobHandler = Callable[[JobContext], None]
@@ -153,7 +194,7 @@ _INSERT = text(
     "status, created_at) "
     "VALUES (:kind, :company_id, CAST(:payload AS jsonb), :dedup_key, :run_after, "
     ":max_attempts, 'queued', :now) "
-    "ON CONFLICT (dedup_key) DO NOTHING RETURNING id"
+    "ON CONFLICT (company_id, dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING RETURNING id"
 )
 
 
@@ -194,8 +235,9 @@ def enqueue(
     run_after: datetime | None = None,
     dedup_key: str | None = None,
 ) -> int | None:
-    """與業務資料同一個交易排入工作（正式模式記下目前的公司）；`dedup_key` 重複時回 None。"""
-    company_id = ctx.workspace.id if ctx.mode == "production" and ctx.workspace else None
+    """與業務資料同一個交易排入工作，記下目前的公司（模擬模式是工作區）；
+    `dedup_key` 在同一家公司內重複時回 None。"""
+    company_id = ctx.workspace.id if ctx.workspace is not None else None
     return insert_job(
         ctx.db,
         kind,
@@ -212,8 +254,20 @@ def enqueue(
 _CLAIM = text(
     "SELECT id FROM bg_job "
     "WHERE kind = ANY(:kinds) AND run_after <= :now AND ("
-    "  status IN ('queued', 'failed') OR (status = 'running' AND locked_until < :now)"
+    "  status IN ('queued', 'failed')"
+    "  OR (status = 'running' AND locked_until < :now AND attempts < max_attempts)"
     ") ORDER BY run_after, id LIMIT 1 FOR UPDATE SKIP LOCKED"
+)
+# 租期過了、次數也用完的工作（執行中工作程序當掉）：標為 dead，不再重試
+_EXPIRE_EXHAUSTED = text(
+    "UPDATE bg_job SET status = 'dead', last_error = :error, locked_by = NULL, "
+    "locked_until = NULL, finished_at = :now "
+    "WHERE id IN (SELECT id FROM bg_job WHERE kind = ANY(:kinds) AND status = 'running' "
+    "  AND locked_until < :now AND attempts >= max_attempts FOR UPDATE SKIP LOCKED)"
+)
+_RENEW = text(
+    "UPDATE bg_job SET locked_until = :until "
+    "WHERE id = :id AND status = 'running' AND locked_by = :worker AND attempts = :attempts"
 )
 
 
@@ -227,6 +281,12 @@ def _runnable(settings: Settings, kind: str | None) -> list[str]:
 
 def _claim(engine: Engine, kinds: list[str], worker_id: str, now: datetime) -> JobRow | None:
     with Session(engine, expire_on_commit=False) as db:
+        expired = db.execute(
+            _EXPIRE_EXHAUSTED, {"kinds": kinds, "now": now, "error": LEASE_EXPIRED}
+        )
+        if expired.rowcount:
+            logger.warning("{} 筆背景工作租期逾時且次數用完，標為 dead", expired.rowcount)
+        db.commit()
         job_id = db.execute(_CLAIM, {"kinds": kinds, "now": now}).scalar_one_or_none()
         if job_id is None:
             db.rollback()
@@ -239,6 +299,47 @@ def _claim(engine: Engine, kinds: list[str], worker_id: str, now: datetime) -> J
         job.locked_until = now + LEASE
         db.commit()
         return job
+
+
+def _renew(engine: Engine, job: JobRow, duration: timedelta) -> None:
+    """續約自己取走的那一次（被別人取走或已結束時不改）。"""
+    with engine.begin() as conn:
+        conn.execute(
+            _RENEW,
+            {
+                "until": clock.utcnow() + duration,
+                "id": job.id,
+                "worker": job.locked_by,
+                "attempts": job.attempts,
+            },
+        )
+
+
+class _LeaseKeeper:
+    """handler 執行期間每 `LEASE / 3` 續約一次；`stop()` 後停止。"""
+
+    def __init__(self, engine: Engine, job: JobRow) -> None:
+        self._engine = engine
+        self._job = job
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name=f"lease-{job.id}", daemon=True)
+
+    def _run(self) -> None:
+        lease = LEASE
+        while not self._stop.wait(lease.total_seconds() / 3):
+            try:
+                _renew(self._engine, self._job, lease)
+            except Exception as exc:
+                # 續約失敗不影響 handler；下一次再試
+                logger.warning("背景工作 {} 續約失敗：{}", self._job.id, type(exc).__name__)
+
+    def __enter__(self) -> "_LeaseKeeper":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._stop.set()
+        self._thread.join()
 
 
 def _finish(engine: Engine, job: JobRow, error: str | None, now: datetime) -> None:
@@ -277,7 +378,8 @@ def run_once(
     try:
         if spec is None:  # 取工作之後種類被移除（只在測試發生）
             raise RuntimeError(f"工作種類 {job.kind} 尚未登記")
-        spec.handler(JobContext(engine=engine, settings=settings, job=job, now=clock.utcnow()))
+        with _LeaseKeeper(engine, job):
+            spec.handler(JobContext(engine=engine, settings=settings, job=job, now=clock.utcnow()))
     except Exception as exc:
         error = redact.error_text(exc, settings)
         # 只記工作 id 與種類；錯誤內容已寫進 last_error（遮蔽過）

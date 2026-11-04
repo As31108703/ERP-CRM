@@ -2,7 +2,8 @@
 
 - `GET /api/v1/erp/events?event_type=&doc_kind=&cursor=&limit=`（`cost:read`）：依 `seq` 新到舊，
   `cursor` 是上一頁最後一筆的 `seq`；→ `{items: [{id, seq, event_type, occurred_on, doc_kind,
-  doc_id, doc_no, reverses_event_id, actor_kind, payload, created_at}], next_cursor}`
+  doc_id, doc_no, reverses_event_id, actor_kind, actor_account_id, payload, created_at}],
+  next_cursor}`
 - `GET /api/v1/erp/invoice-requests?status=`（`sales:read`，需要啟用 sales 模組）
   → `{items: [...]}`，依建立順序
 """
@@ -39,6 +40,9 @@ def _event_out(row: BusinessEventRow) -> dict[str, Any]:
         "doc_no": row.doc_no,
         "reverses_event_id": row.reverses_event_id,
         "actor_kind": row.actor_kind,
+        "actor_account_id": (
+            str(row.actor_account_id) if row.actor_account_id is not None else None
+        ),
         "payload": row.payload,
         "created_at": clock.iso(row.created_at),
     }

@@ -112,13 +112,14 @@ CREATE TRIGGER evt_invoice_request_no_truncate
     BEFORE TRUNCATE ON evt_invoice_request
     FOR EACH STATEMENT EXECUTE FUNCTION evt_invoice_request_guard();
 
--- 背景工作（§5.18 第 2 項）。dedup_key 非空時唯一；company_id 為空表示平台層工作
+-- 背景工作（§5.18 第 2 項）。dedup_key 非空時在同一家公司內唯一（平台層工作的 company_id
+-- 為空，彼此之間也唯一：NULLS NOT DISTINCT）；沒有 dedup_key 的工作不受限制
 CREATE TABLE bg_job (
     id BIGSERIAL PRIMARY KEY,
     kind TEXT NOT NULL,
     company_id UUID REFERENCES workspace (id) ON DELETE CASCADE,
     payload JSONB NOT NULL DEFAULT '{}'::jsonb,
-    dedup_key TEXT UNIQUE,
+    dedup_key TEXT,
     run_after TIMESTAMPTZ NOT NULL,
     attempts INT NOT NULL DEFAULT 0 CHECK (attempts >= 0),
     max_attempts INT NOT NULL CHECK (max_attempts >= 1),
@@ -131,6 +132,8 @@ CREATE TABLE bg_job (
     finished_at TIMESTAMPTZ
 );
 
+CREATE UNIQUE INDEX bg_job_company_dedup_idx ON bg_job (company_id, dedup_key) NULLS NOT DISTINCT
+    WHERE dedup_key IS NOT NULL;
 -- 工作程序取工作：可執行的狀態依 run_after 排序
 CREATE INDEX bg_job_due_idx ON bg_job (run_after, id) WHERE status IN ('queued', 'failed', 'running');
 CREATE INDEX bg_job_company_status_idx ON bg_job (company_id, status);

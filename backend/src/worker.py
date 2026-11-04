@@ -43,17 +43,22 @@ class Worker:
         self._last_beat: datetime | None = None
 
     def cycle(self, now: datetime) -> int:
-        """心跳（每 30 秒）→ 排程 → 執行到期的工作；回傳執行的工作數。"""
-        if self._last_beat is None or now - self._last_beat >= HEARTBEAT_EVERY:
-            jobs.heartbeat(self.engine, self.worker_id, now)
-            self._last_beat = now
+        """心跳（每 30 秒，執行工作之間也檢查）→ 排程 → 執行到期的工作；回傳執行的工作數。"""
+        self._beat(now)
         jobs.run_scheduler_tick(self.engine, now, simulation=self.simulation)
         ran = 0
         while ran < MAX_JOBS_PER_CYCLE and jobs.run_once(
             self.engine, self.settings, worker_id=self.worker_id
         ):
             ran += 1
+            # 一輪執行很多工作時，間隔到了也寫心跳
+            self._beat(clock.utcnow())
         return ran
+
+    def _beat(self, now: datetime) -> None:
+        if self._last_beat is None or now - self._last_beat >= HEARTBEAT_EVERY:
+            jobs.heartbeat(self.engine, self.worker_id, now)
+            self._last_beat = now
 
     def on_events(self) -> int:
         """收到 `evt_new` 時立即執行所有事件讀取方（正式模式）。"""

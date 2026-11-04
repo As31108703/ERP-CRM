@@ -2,6 +2,7 @@
 
 import threading
 import time
+import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from datetime import time as dtime
@@ -15,6 +16,7 @@ from src.config.settings import Settings
 from src.core import clock
 from src.platform import jobs
 from tests.erp.helpers import ErpUser, erp_ctx
+from tests.prod_helpers import TAX_IDS
 
 SECRET = "sk-live-0123456789abcdef"
 
@@ -261,3 +263,196 @@ def test_worker_cycle_runs_scheduled_and_heartbeat(
     assert ran == ["test.cycle"]
     with Session(prod_engine) as db:
         assert jobs.worker_ok(db, clock.utcnow())
+
+
+# --- 修正回合 1 ------------------------------------------------------------------------
+
+
+def _expire(engine: Engine, job_id: int) -> None:
+    with engine.begin() as conn:
+        conn.execute(
+            text("UPDATE bg_job SET locked_until = now() - interval '1 second' WHERE id = :id"),
+            {"id": job_id},
+        )
+
+
+def test_crashed_job_dead_after_max_attempts(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings, kinds: list[str]
+):
+    """工作程序執行中當掉（取走後沒有結束）：租期過後可再取，但次數用完就標為 dead。"""
+    company_id = owner.ready()
+    ran: list[int] = []
+    jobs.register_kind("test.poison", lambda ctx: ran.append(ctx.job.id), max_attempts=2)
+    kinds.append("test.poison")
+    with erp_ctx(prod_engine, prod_settings, company_id) as ctx:
+        job_id = jobs.enqueue(ctx, "test.poison", {})
+    for _ in range(2):
+        # 模擬取走後工作程序當掉：只取不結束
+        assert jobs._claim(prod_engine, ["test.poison"], "crashed", clock.utcnow()) is not None
+        _expire(prod_engine, job_id)
+    assert jobs.run_once(prod_engine, prod_settings) == 0
+    row = _job(prod_engine, job_id)
+    assert row["status"] == "dead" and row["attempts"] == 2
+    assert row["last_error"] == "租期逾時"
+    assert row["locked_by"] is None
+    assert ran == []
+
+
+def test_lease_renewed_while_running(
+    owner: ErpUser,
+    prod_engine: Engine,
+    prod_settings: Settings,
+    kinds: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """執行時間超過租期的工作會持續續約，不會被另一個工作程序重複執行。"""
+    company_id = owner.ready()
+    monkeypatch.setattr(jobs, "LEASE", timedelta(seconds=1.2))
+    ran: list[int] = []
+
+    def handler(ctx: jobs.JobContext) -> None:
+        ran.append(ctx.job.id)
+        time.sleep(2.5)
+
+    jobs.register_kind("test.long", handler)
+    kinds.append("test.long")
+    with erp_ctx(prod_engine, prod_settings, company_id) as ctx:
+        job_id = jobs.enqueue(ctx, "test.long", {})
+    first = threading.Thread(target=lambda: jobs.run_once(prod_engine, prod_settings))
+    first.start()
+    time.sleep(1.8)  # 超過原本的租期
+    assert jobs.run_once(prod_engine, prod_settings, worker_id="other") == 0
+    first.join()
+    assert ran == [job_id]
+    row = _job(prod_engine, job_id)
+    assert row["status"] == "done" and row["locked_until"] is None
+
+
+def test_extend_lease(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings, kinds: list[str]
+):
+    company_id = owner.ready()
+    seen: list[datetime] = []
+
+    def handler(ctx: jobs.JobContext) -> None:
+        ctx.extend_lease(timedelta(hours=2))
+        seen.append(_job(ctx.engine, ctx.job.id)["locked_until"])
+
+    jobs.register_kind("test.extend", handler)
+    kinds.append("test.extend")
+    with erp_ctx(prod_engine, prod_settings, company_id) as ctx:
+        jobs.enqueue(ctx, "test.extend", {})
+    assert jobs.run_once(prod_engine, prod_settings) == 1
+    assert seen[0] - clock.utcnow() > timedelta(hours=1, minutes=50)
+
+
+def test_dedup_key_scoped_per_company(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings, kinds: list[str]
+):
+    """不同公司的同一個 dedup_key 不會互相吞掉；平台層工作（沒有公司）之間仍唯一。"""
+    first_company = owner.ready()
+    second_company = owner.create_company(TAX_IDS[1], name="乙公司")
+    jobs.register_kind("test.scoped", lambda _ctx: None)
+    kinds.append("test.scoped")
+    with erp_ctx(prod_engine, prod_settings, first_company) as ctx:
+        assert jobs.enqueue(ctx, "test.scoped", {}, dedup_key="same") is not None
+        assert jobs.enqueue(ctx, "test.scoped", {}, dedup_key="same") is None
+        # 沒有 dedup_key 的工作不受限制
+        assert jobs.enqueue(ctx, "test.scoped", {}) is not None
+        assert jobs.enqueue(ctx, "test.scoped", {}) is not None
+    with erp_ctx(prod_engine, prod_settings, second_company) as ctx:
+        assert jobs.enqueue(ctx, "test.scoped", {}, dedup_key="same") is not None
+    with Session(prod_engine) as db:
+        assert jobs.insert_job(db, "test.scoped", {}, company_id=None, dedup_key="same")
+        assert jobs.insert_job(db, "test.scoped", {}, company_id=None, dedup_key="same") is None
+        db.commit()
+
+
+def test_job_context_run_system_bound_to_company(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings, kinds: list[str]
+):
+    from src.core.problem import Problem
+    from tests.erp.system_helpers import EMIT, emit_handler
+
+    first_company = owner.ready()
+    second_company = owner.create_company(TAX_IDS[1], name="乙公司")
+    outcome: list[object] = []
+
+    def handler(ctx: jobs.JobContext) -> None:
+        with pytest.raises(RuntimeError):
+            ctx.run_system(
+                company_id=uuid.UUID(second_company),
+                action=EMIT,
+                handler=emit_handler,
+                payload={"n": 1},
+                key="bound-key-0001",
+            )
+        outcome.append(
+            ctx.run_system(
+                company_id=uuid.UUID(first_company),
+                action=EMIT,
+                handler=emit_handler,
+                payload={"n": 1},
+                key="bound-key-0002",
+            )
+        )
+        # 代表的帳號必須是這家公司的成員
+        with pytest.raises(Problem) as exc:
+            ctx.run_system(
+                company_id=uuid.UUID(first_company),
+                action=EMIT,
+                handler=emit_handler,
+                payload={"n": 1},
+                key="bound-key-0003",
+                on_behalf_of_account_id=uuid.uuid4(),
+            )
+        outcome.append(exc.value.code)
+
+    jobs.register_kind("test.bound", handler)
+    kinds.append("test.bound")
+    with erp_ctx(prod_engine, prod_settings, first_company) as ctx:
+        job_id = jobs.enqueue(ctx, "test.bound", {})
+    assert jobs.run_once(prod_engine, prod_settings) == 1
+    assert _job(prod_engine, job_id)["status"] == "done"
+    assert outcome[0].replayed is False  # type: ignore[attr-defined]
+    assert outcome[1] == "permission_denied"
+
+
+def test_simulation_enqueue_records_workspace(
+    api, db_engine: Engine, test_settings: Settings, kinds: list[str]
+):
+    from tests.helpers import workspace_ctx
+
+    api.setup()
+    jobs.register_kind("test.sim_ws", lambda _ctx: None, simulation=True)
+    kinds.append("test.sim_ws")
+    with Session(db_engine) as db:
+        ctx = workspace_ctx(db, test_settings)
+        job_id = jobs.enqueue(ctx, "test.sim_ws", {})
+        db.commit()
+        workspace_id = ctx.workspace.id
+    assert _job(db_engine, job_id)["company_id"] == workspace_id
+
+
+def test_worker_heartbeat_during_long_cycle(
+    prod_engine: Engine, prod_settings: Settings, kinds: list[str], monkeypatch: pytest.MonkeyPatch
+):
+    """一輪執行很多工作時，心跳間隔到了也會寫入。"""
+    from src import worker
+
+    beats: list[datetime] = []
+    real = jobs.heartbeat
+    monkeypatch.setattr(
+        jobs, "heartbeat", lambda engine, wid, now: (beats.append(now), real(engine, wid, now))
+    )
+    monkeypatch.setattr(worker, "HEARTBEAT_EVERY", timedelta(seconds=0.2))
+
+    jobs.register_kind("test.slowish", lambda _ctx: time.sleep(0.15))
+    kinds.append("test.slowish")
+    with Session(prod_engine) as db:
+        for _ in range(4):
+            jobs.insert_job(db, "test.slowish", {}, company_id=None)
+        db.commit()
+    w = worker.Worker(prod_engine, prod_settings, worker_id="beat")
+    assert w.cycle(clock.utcnow()) == 4
+    assert len(beats) >= 2
