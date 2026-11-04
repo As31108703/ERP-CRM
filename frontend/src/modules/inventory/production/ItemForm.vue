@@ -10,20 +10,20 @@ import { dollarsToMinor, isQty, minorToDollars } from "../../shared/production/q
  * 商品表單：只放必要欄位，其餘收進「更多」。選「組合商品」才出現組成表；
  * 商品種類建立後不能改。編號不填由系統依流水號產生。
  */
-const props = defineProps<{ item: ItemOut | null }>();
+const props = defineProps<{ item: ItemOut | null; prefill?: { code?: string; barcode?: string } }>();
 const emit = defineEmits<{ saved: []; cancel: [] }>();
 
 const store = useWorkspaceStore();
 const API = "/api/v1/inventory/items";
 
 const f = reactive({
-  code: props.item?.code ?? "",
+  code: props.item?.code ?? props.prefill?.code ?? "",
   name: props.item?.name ?? "",
   stock_unit: props.item?.stock_unit ?? "",
   item_type: props.item?.item_type ?? "goods",
   tax_type: props.item?.tax_type ?? "taxable",
   replenish: props.item?.replenish ?? "",
-  barcode: props.item?.barcode ?? "",
+  barcode: props.item?.barcode ?? props.prefill?.barcode ?? "",
   lot_tracked: props.item?.lot_tracked ?? false,
   allow_fraction: props.item?.allow_fraction ?? false,
   sale_price: props.item ? minorToDollars(props.item.sale_price_minor) : "",

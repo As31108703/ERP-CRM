@@ -39,6 +39,14 @@ export const ERP_ROUTES: ErpRoute[] = [
   { path: "/erp/sales/orders/:id?", name: "erp-sal-orders", title: "訂單", permission: "sales:read", module: "sales", component: () => import("../../sales/production/SalesOrderPage.vue") },
   { path: "/erp/sales/shipments/:id?", name: "erp-sal-shipments", title: "出貨單", permission: "sales:read", module: "sales", component: () => import("../../sales/production/ShipmentPage.vue") },
   { path: "/erp/sales/returns/:id?", name: "erp-sal-returns", title: "銷貨退回", permission: "sales:read", module: "sales", component: () => import("../../sales/production/SalesReturnPage.vue") },
+  { path: "/erp/retail/members", name: "erp-rtl-members", title: "會員", permission: "retail:read", module: "retail", component: () => import("../../retail/production/MembersPage.vue") },
+  { path: "/erp/retail/price-rules", name: "erp-rtl-price-rules", title: "價格規則", permission: "retail:read", module: "retail", component: () => import("../../retail/production/PriceRulesPage.vue") },
+  { path: "/erp/retail/store-sales/import", name: "erp-rtl-store-sale-import", title: "匯入門市銷售", permission: "retail:write", module: "retail", component: () => import("../../retail/production/StoreSaleImportPage.vue") },
+  { path: "/erp/retail/store-sales/:id?", name: "erp-rtl-store-sales", title: "門市銷售單", permission: "retail:read", module: "retail", component: () => import("../../retail/production/StoreSalesPage.vue") },
+  { path: "/erp/costing/close", name: "erp-cst-close", title: "成本結算", permission: "cost:read", module: "inventory", component: () => import("../../costing/production/CostClosePage.vue") },
+  { path: "/erp/inventory/ledger/print", name: "erp-inv-ledger-print", title: "存貨明細帳列印", permission: "inventory:read", module: "inventory", component: () => import("../../costing/production/LedgerPrint.vue") },
+  { path: "/erp/inventory/ledger", name: "erp-inv-ledger", title: "存貨明細帳", permission: "inventory:read", module: "inventory", component: () => import("../../costing/production/InventoryLedgerPage.vue") },
+  { path: "/erp/events", name: "erp-events", title: "會計事件", permission: "cost:read", module: "inventory", component: () => import("../../company/EventsPage.vue") },
 ];
 
 export const ERP_NAV: ErpNavItem[] = [
@@ -60,6 +68,13 @@ export const ERP_NAV: ErpNavItem[] = [
   { key: "erp-sal-orders", label: "訂單", to: "/erp/sales/orders", permission: "sales:read", module: "sales", group: "sales" },
   { key: "erp-sal-shipments", label: "出貨單", to: "/erp/sales/shipments", permission: "sales:read", module: "sales", group: "sales" },
   { key: "erp-sal-returns", label: "銷貨退回", to: "/erp/sales/returns", permission: "sales:read", module: "sales", group: "sales" },
+  { key: "erp-rtl-members", label: "會員", to: "/erp/retail/members", permission: "retail:read", module: "retail", group: "retail" },
+  { key: "erp-rtl-price-rules", label: "價格規則", to: "/erp/retail/price-rules", permission: "retail:read", module: "retail", group: "retail" },
+  { key: "erp-rtl-store-sale-import", label: "匯入門市銷售", to: "/erp/retail/store-sales/import", permission: "retail:write", module: "retail", group: "retail" },
+  { key: "erp-rtl-store-sales", label: "門市銷售單", to: "/erp/retail/store-sales", permission: "retail:read", module: "retail", group: "retail" },
+  { key: "erp-cst-close", label: "成本結算", to: "/erp/costing/close", permission: "cost:read", module: "inventory", group: "costing" },
+  { key: "erp-inv-ledger", label: "存貨明細帳", to: "/erp/inventory/ledger", permission: "inventory:read", module: "inventory", group: "costing" },
+  { key: "erp-events", label: "會計事件", to: "/erp/events", permission: "cost:read", module: "inventory", group: "costing" },
 ];
 
 export const ERP_GROUP_LABELS: Record<ErpGroup, { title: string; code: string }> = {
@@ -87,6 +102,7 @@ export const DOC_PATHS: Record<string, string> = {
   sal_order: "/erp/sales/orders",
   sal_shipment: "/erp/sales/shipments",
   sal_return: "/erp/sales/returns",
+  rtl_store_sale: "/erp/retail/store-sales",
 };
 
 export function docPath(kind: string, id: string): string | null {

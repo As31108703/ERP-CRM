@@ -294,6 +294,8 @@ export interface HealthResponse {
   currency?: string;
   mode?: AppMode;
   deployment?: Deployment;
+  /** 正式模式：背景工作程序的心跳是否正常；false 時匯入與成本結算會停在排隊中。 */
+  worker_ok?: boolean;
 }
 
 export interface AuthAccount {
@@ -416,6 +418,10 @@ export interface FirmClient {
 export interface AuditEntry {
   at: string;
   actor: { id: string; display_name: string } | null;
+  /** `system` 為背景工作（`actor` 為 null）；舊版後端沒有這個欄位。 */
+  actor_kind?: "account" | "system";
+  /** 系統身分代表的帳號（例如上傳檔案的人）。 */
+  on_behalf_of?: { id: string; display_name: string } | null;
   firm: { id: string; name: string | null } | null;
   event: string;
   event_kind: string | null;

@@ -186,4 +186,12 @@ describe("audit page", () => {
     expect(auditSentence(entry({ event_kind: "auth", event: "auth.logout", event_label: "登出", target_kind: null }), ctx)).toBe("王小明登出");
     expect(auditSentence(entry({ actor: null, firm: { id: F1, name: null } }), ctx)).toBe("系統（代表 記帳事務所）修改了客戶");
   });
+  it("system actor on behalf of", () => {
+    const ctx = { firmName: () => null, targetName: () => null };
+    const sys = { actor: null, actor_kind: "system", event: "store_sale.import", event_kind: "transition", event_label: "匯入門市銷售", target_kind: "store_sale", target_label: "門市銷售單" };
+    expect(auditSentence(entry({ ...sys, on_behalf_of: { id: "a9", display_name: "王小明" } }), ctx)).toBe("系統（依王小明上傳的檔案）匯入門市銷售");
+    expect(auditSentence(entry({ ...sys, on_behalf_of: null }), ctx)).toBe("系統匯入門市銷售");
+    // 帳號本人的紀錄不受影響，即使帶了 on_behalf_of 以外的欄位
+    expect(auditSentence(entry({ actor_kind: "account", on_behalf_of: null }), ctx)).toBe("王小明修改了客戶");
+  });
 });

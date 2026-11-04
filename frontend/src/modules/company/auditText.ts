@@ -99,8 +99,17 @@ function predicate(entry: AuditEntry, target: string, name: string | null): stri
   }
 }
 
+/** 主詞：系統身分寫「系統」，有代表的帳號時寫「系統（依王小明上傳的檔案）」；其餘是帳號的顯示名稱。 */
+function actorText(entry: AuditEntry): string {
+  if (entry.actor_kind === "system") {
+    const who = entry.on_behalf_of?.display_name;
+    return who ? `系統（依${who}上傳的檔案）` : "系統";
+  }
+  return entry.actor ? entry.actor.display_name || "一位成員" : "系統";
+}
+
 export function auditSentence(entry: AuditEntry, ctx: AuditContext): string {
-  const actor = entry.actor ? entry.actor.display_name || "一位成員" : "系統";
+  const actor = actorText(entry);
   const firm = entry.firm ? `（代表 ${entry.firm.name || ctx.firmName(entry.firm.id) || "記帳事務所"}）` : "";
   const name = entry.target_kind && entry.target_id ? ctx.targetName(entry.target_kind, entry.target_id) : null;
   const target = `${targetNoun(entry.target_kind, entry.target_label)}${name ? `『${name}』` : ""}`;
