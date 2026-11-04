@@ -1,4 +1,4 @@
-import { get, mutate, preference } from "../../../api/client";
+import { ApiError, get, mutate, preference } from "../../../api/client";
 import type { ItemMatch } from "../../../api/types";
 
 /** 所有正式版單據一致的 HTTP 形狀（寫入一律經 `mutate`，修改與動作帶 `If-Match-Record`）。 */
@@ -30,15 +30,35 @@ export async function docVerb(base: string, id: string, verb: string, rowVersion
 
 export const MATCH_URL = "/api/v1/inventory/items/match";
 
+/** 後端一次最多比對 1000 個字串；每個輸入同時放進編號與條碼兩邊，所以每批 500 個。 */
+const MATCH_CHUNK = 500;
+const MATCH_STRING_MAX = 100;
+
 /**
- * 以編號或條碼完全相符，一次查出多個商品（不在前端正規化，原字串送出）。
- * 回應 `{matches: {<原字串>: {...} | null}}`。全數字當條碼，其餘當編號。
+ * 以編號或條碼完全相符，一次查出多個商品。前端不猜是編號還是條碼，也不正規化：
+ * 每個原字串同時放進 `codes` 與 `barcodes`，後端先比編號、再比條碼（各自做自己的正規化）。
+ * 回應 `{matches: {<原字串>: {...} | null}}`。
  */
 export async function matchItems(tokens: string[]): Promise<Record<string, ItemMatch | null>> {
-  const codes: string[] = [];
-  const barcodes: string[] = [];
-  for (const t of new Set(tokens)) (/^\d+$/.test(t) ? barcodes : codes).push(t);
-  if (codes.length === 0 && barcodes.length === 0) return {};
-  const res = await preference<{ matches: Record<string, ItemMatch | null> }>("POST", MATCH_URL, { codes, barcodes });
-  return res.matches ?? {};
+  const unique = [...new Set(tokens)];
+  if (unique.some((t) => t.length > MATCH_STRING_MAX)) {
+    throw new ApiError(422, "query_invalid", `編號或條碼最多 ${MATCH_STRING_MAX} 個字，請檢查是不是貼錯了。`);
+  }
+  const out: Record<string, ItemMatch | null> = {};
+  for (let i = 0; i < unique.length; i += MATCH_CHUNK) {
+    const part = unique.slice(i, i + MATCH_CHUNK);
+    try {
+      const res = await preference<{ matches: Record<string, ItemMatch | null> }>("POST", MATCH_URL, { codes: part, barcodes: part });
+      Object.assign(out, res.matches ?? {});
+    } catch (err) {
+      if (err instanceof ApiError && err.code === "query_invalid") {
+        throw new ApiError(422, err.code, `編號或條碼最多 ${MATCH_STRING_MAX} 個字，請檢查是不是貼錯了。`);
+      }
+      if (err instanceof ApiError && err.code === "too_many_inputs") {
+        throw new ApiError(422, err.code, "一次貼上的商品太多，請分成幾次貼上。");
+      }
+      throw err;
+    }
+  }
+  return out;
 }

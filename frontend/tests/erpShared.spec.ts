@@ -5,6 +5,7 @@ import { createMemoryHistory, createRouter } from "vue-router";
 import { setCompanyId, setMode, setSession } from "../src/api/client";
 import type { DocOut, EditableLine } from "../src/api/types";
 import DocPage from "../src/modules/shared/production/DocPage.vue";
+import ItemPicker from "../src/modules/shared/production/ItemPicker.vue";
 import LineEditor from "../src/modules/shared/production/LineEditor.vue";
 import VoidPanel from "../src/modules/shared/production/VoidPanel.vue";
 import { docVerb } from "../src/modules/shared/production/docApi";
@@ -54,7 +55,7 @@ describe("erp shared components", () => {
     });
     await settle();
     const [call] = callsTo(fetchMock, "/api/v1/inventory/items/match");
-    expect(bodyOf(call)).toEqual({ codes: ["P000001", "NOPE"], barcodes: [] });
+    expect(bodyOf(call)).toEqual({ codes: ["P000001", "NOPE"], barcodes: ["P000001", "NOPE"] });
     expect(model.value).toHaveLength(2);
     expect(model.value[0]).toMatchObject({ item_id: "i1", qty: "3", unit_price: "50", invalid: false });
     expect(typeof model.value[0].qty).toBe("string");
@@ -137,5 +138,56 @@ describe("erp shared components", () => {
       expect(wrapper.text().includes("倉庫")).toBe(shown);
       expect(wrapper.text().includes("批號")).toBe(false);
     }
+  });
+
+  it("numeric codes and hyphenated barcodes go to both lists unchanged", async () => {
+    const fetchMock = stubApi({
+      "POST /api/v1/inventory/items/match": () =>
+        new Response(
+          JSON.stringify({ matches: { "1001": { item_id: "i1", item_type: "goods", tax_type: "taxable", archived: false }, "4710-088-0001": { item_id: "i2", item_type: "goods", tax_type: "taxable", archived: false } } }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+    });
+    const { model, Host } = editorHost([blankLine()]);
+    const wrapper = mount(Host, { attachTo: document.body });
+    await wrapper.get("[data-testid=line-item-0]").trigger("paste", { clipboardData: { getData: () => "1001\t2\t5\n4710-088-0001\t1\t9" } });
+    await settle();
+    const [call] = callsTo(fetchMock, "/api/v1/inventory/items/match");
+    expect(bodyOf(call)).toEqual({ codes: ["1001", "4710-088-0001"], barcodes: ["1001", "4710-088-0001"] });
+    expect(model.value[0]).toMatchObject({ item_id: "i1", invalid: false });
+    expect(model.value[1]).toMatchObject({ item_id: "i2", invalid: false });
+    wrapper.unmount();
+  });
+
+  it("match 422 shows a plain message", async () => {
+    stubApi({
+      "POST /api/v1/inventory/items/match": () =>
+        new Response(JSON.stringify({ error: { code: "too_many_inputs", message: "一次最多比對 1000 筆" } }), { status: 422, headers: { "Content-Type": "application/json" } }),
+    });
+    const { Host } = editorHost([blankLine()]);
+    const wrapper = mount(Host, { attachTo: document.body });
+    await wrapper.get("[data-testid=line-item-0]").trigger("paste", { clipboardData: { getData: () => "A\t1\t1\nB\t1\t1" } });
+    await settle();
+    expect(wrapper.text()).toContain("一次貼上的商品太多");
+    await wrapper.get("[data-testid=line-item-0]").trigger("paste", { clipboardData: { getData: () => `${"X".repeat(101)}\t1\t1\nB\t1\t1` } });
+    await settle();
+    expect(wrapper.text()).toContain("最多 100 個字");
+    wrapper.unmount();
+  });
+
+  it("picker falls back to the search list and never auto-selects", async () => {
+    stubApi({
+      "POST /api/v1/inventory/items/match": { matches: { 筆: null } },
+      "/api/v1/inventory/items?q=%E7%AD%86&limit=10": { items: [{ id: "i1", code: "P1", name: "原子筆", archived_at: null }, { id: "i2", code: "P2", name: "鉛筆", archived_at: null }], next_cursor: null },
+    });
+    const wrapper = mount(ItemPicker, { props: { modelValue: null } });
+    const input = wrapper.get("[data-testid=picker-input]");
+    await input.setValue("筆");
+    await input.trigger("keydown", { key: "Enter" });
+    await settle();
+    expect(wrapper.findAll("[data-testid=picker-results] button")).toHaveLength(2);
+    expect(wrapper.emitted("update:modelValue")?.some((e) => e[0] === "i1")).toBeFalsy();
+    await wrapper.findAll("[data-testid=picker-results] button")[1].trigger("click");
+    expect(wrapper.emitted("update:modelValue")?.at(-1)).toEqual(["i2"]);
   });
 });

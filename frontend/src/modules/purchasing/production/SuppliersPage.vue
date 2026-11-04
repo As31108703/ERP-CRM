@@ -47,6 +47,10 @@ async function submit(): Promise<void> {
     error.value = p;
     return;
   }
+  if (editing.value && !editing.value.profile) {
+    error.value = "這家供應商缺少交易資料，目前無法修改。請聯絡系統管理員處理。";
+    return;
+  }
   const body = { name: v.name.trim(), phone: v.phone.trim() || null, email: v.email.trim() || null, notes: v.notes.trim() || null, profile: p };
   const row = editing.value;
   // 修改時的紀錄版本是供應商（客戶管理紀錄）的 row_version

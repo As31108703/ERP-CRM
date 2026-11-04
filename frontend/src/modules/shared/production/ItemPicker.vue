@@ -57,19 +57,22 @@ async function search(text: string): Promise<void> {
 async function onEnter(): Promise<void> {
   const text = q.value.trim();
   if (!text) return;
-  if (/^\d+$/.test(text)) {
-    try {
-      const hit = (await matchItems([text]))[text];
-      if (hit && !hit.archived) return choose(hit.item_id, text);
-      error.value = hit ? "這個商品已經封存，不能選用。" : "找不到這個條碼，請確認有沒有掃錯。";
-    } catch (err) {
-      error.value = authErrorMessage(err);
+  if (timer) clearTimeout(timer);
+  error.value = "";
+  // 先以編號或條碼完全相符直接選取（條碼槍輸入）；沒有相符的再顯示搜尋結果讓使用者自己挑
+  try {
+    const hit = (await matchItems([text]))[text];
+    if (hit && !hit.archived) return choose(hit.item_id, text);
+    if (hit) {
+      error.value = "這個商品已經封存，不能選用。";
+      return;
     }
+  } catch (err) {
+    error.value = authErrorMessage(err);
     return;
   }
-  if (timer) clearTimeout(timer);
   await search(text);
-  if (results.value[0]) choose(results.value[0].id, `${results.value[0].code} ${results.value[0].name}`);
+  if (!results.value.length && !error.value) error.value = "找不到符合的商品，請確認編號、條碼或名稱。";
 }
 </script>
 
