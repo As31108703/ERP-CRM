@@ -8,8 +8,10 @@
 - 工作程序（`python -m src.worker`）與命令列（`python -m src.cli jobs run-once`）呼叫
   `run_once`：以 `SELECT … FOR UPDATE SKIP LOCKED` 取一筆可執行的工作、標成 `running` 並
   提交之後才執行，可以同時開多個工作程序，同一筆工作只會被一個執行。
-- 租期（`LEASE`）：handler 執行期間，`run_once` 的續約執行緒每 `LEASE / 3` 把 `locked_until`
-  往後延，handler 結束就停止；handler 也可以自己呼叫 `JobContext.extend_lease`。租期過了
+- 租期（`LEASE`）：handler 執行期間，`run_once` 的續約執行緒每 `min(LEASE / 3, TICK_MAX)` 把
+  `locked_until` 往後延，handler 結束就停止；handler 也可以自己呼叫 `JobContext.extend_lease`。
+  續約時發現工作已被別人取走（更新 0 列）時，`JobContext.lease_lost` 變成 True，handler 應盡快
+  結束。續約執行緒每一輪也呼叫 `run_once(on_tick=...)`，工作程序以它在長工作期間持續寫心跳。租期過了
   仍是 `running` 的工作視為工作程序已中止：次數還沒用完的可以再被取走，用完的標為 `dead`
   （`last_error = "租期逾時"`），讓當掉工作程序的工作不會無限重試。
 - 失敗依 `backoff` 重試（1、2、4…分鐘，上限 30 分鐘），第 `max_attempts` 次失敗標為 `dead`；
@@ -28,7 +30,7 @@ import json
 import threading
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -49,6 +51,19 @@ BACKOFF_CAP = timedelta(minutes=30)
 # 執行中的工作超過這段時間沒有續約，視為工作程序已中止（執行期間每 LEASE / 3 續約一次）
 LEASE = timedelta(minutes=15)
 LEASE_EXPIRED = "租期逾時"
+# 續約執行緒的間隔上限：心跳也靠它在長工作期間寫入，要比心跳間隔（30 秒）短
+TICK_MAX = timedelta(seconds=30)
+# handler 結束後等續約執行緒停止的上限（秒）
+KEEPER_JOIN_TIMEOUT = 5.0
+
+
+class LeaseState:
+    """續約執行緒與 `JobContext` 共用：租期是否已被別人取走。"""
+
+    def __init__(self) -> None:
+        self.lost = False
+
+
 SCHEDULER_LOCK_ID = 4204
 WORKER_STALE = timedelta(minutes=5)
 # 已完成的工作保留一天（週期工作每 5 秒一筆，不清會一直累積）；失敗與 dead 的不清
@@ -85,10 +100,17 @@ class JobContext:
     settings: Settings
     job: JobRow
     now: datetime
+    lease: LeaseState = field(default_factory=LeaseState)
+
+    @property
+    def lease_lost(self) -> bool:
+        """續約時發現這筆工作已被別的工作程序取走（租期曾經過期）。"""
+        return self.lease.lost
 
     def extend_lease(self, duration: timedelta | None = None) -> None:
         """把這筆工作的租期延到現在起 `duration`（預設 `LEASE`）之後。"""
-        _renew(self.engine, self.job, duration or LEASE)
+        if not _renew(self.engine, self.job, duration or LEASE):
+            self.lease.lost = True
 
     def run_system(
         self,
@@ -301,10 +323,10 @@ def _claim(engine: Engine, kinds: list[str], worker_id: str, now: datetime) -> J
         return job
 
 
-def _renew(engine: Engine, job: JobRow, duration: timedelta) -> None:
-    """續約自己取走的那一次（被別人取走或已結束時不改）。"""
+def _renew(engine: Engine, job: JobRow, duration: timedelta) -> bool:
+    """續約自己取走的那一次；被別人取走或已結束時不改，回 False。"""
     with engine.begin() as conn:
-        conn.execute(
+        result = conn.execute(
             _RENEW,
             {
                 "until": clock.utcnow() + duration,
@@ -313,25 +335,44 @@ def _renew(engine: Engine, job: JobRow, duration: timedelta) -> None:
                 "attempts": job.attempts,
             },
         )
+    return result.rowcount > 0
 
 
 class _LeaseKeeper:
-    """handler 執行期間每 `LEASE / 3` 續約一次；`stop()` 後停止。"""
+    """handler 執行期間每 `min(LEASE / 3, TICK_MAX)` 續約一次並呼叫 `on_tick`；結束時停止。"""
 
-    def __init__(self, engine: Engine, job: JobRow) -> None:
+    def __init__(
+        self,
+        engine: Engine,
+        job: JobRow,
+        state: LeaseState,
+        on_tick: Callable[[datetime], None] | None,
+    ) -> None:
         self._engine = engine
         self._job = job
+        self._state = state
+        self._on_tick = on_tick
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name=f"lease-{job.id}", daemon=True)
 
     def _run(self) -> None:
         lease = LEASE
-        while not self._stop.wait(lease.total_seconds() / 3):
-            try:
-                _renew(self._engine, self._job, lease)
-            except Exception as exc:
-                # 續約失敗不影響 handler；下一次再試
-                logger.warning("背景工作 {} 續約失敗：{}", self._job.id, type(exc).__name__)
+        interval = min(lease / 3, TICK_MAX).total_seconds()
+        while not self._stop.wait(interval):
+            if not self._state.lost:
+                try:
+                    if not _renew(self._engine, self._job, lease):
+                        self._state.lost = True
+                        # 不記任何資料內容，只記工作 id
+                        logger.warning("背景工作 {} 已被其他工作程序取走，停止續約", self._job.id)
+                except Exception as exc:
+                    # 續約失敗不影響 handler；下一次再試
+                    logger.warning("背景工作 {} 續約失敗：{}", self._job.id, type(exc).__name__)
+            if self._on_tick is not None:
+                try:
+                    self._on_tick(clock.utcnow())
+                except Exception as exc:
+                    logger.warning("背景工作程序心跳失敗：{}", type(exc).__name__)
 
     def __enter__(self) -> "_LeaseKeeper":
         self._thread.start()
@@ -339,7 +380,8 @@ class _LeaseKeeper:
 
     def __exit__(self, *_exc: object) -> None:
         self._stop.set()
-        self._thread.join()
+        # 續約或心跳卡在資料庫時不無限等待（執行緒是 daemon，不會擋住行程結束）
+        self._thread.join(timeout=KEEPER_JOIN_TIMEOUT)
 
 
 def _finish(engine: Engine, job: JobRow, error: str | None, now: datetime) -> None:
@@ -364,9 +406,15 @@ def _finish(engine: Engine, job: JobRow, error: str | None, now: datetime) -> No
 
 
 def run_once(
-    engine: Engine, settings: Settings, *, kind: str | None = None, worker_id: str = "cli"
+    engine: Engine,
+    settings: Settings,
+    *,
+    kind: str | None = None,
+    worker_id: str = "cli",
+    on_tick: Callable[[datetime], None] | None = None,
 ) -> int:
-    """取一筆可執行的工作並執行，回傳執行數（0 或 1）。模擬模式只取 `simulation=True` 的種類。"""
+    """取一筆可執行的工作並執行，回傳執行數（0 或 1）。模擬模式只取 `simulation=True` 的種類。
+    `on_tick(now)` 在 handler 執行期間由續約執行緒定期呼叫（工作程序用來寫心跳）。"""
     kinds = _runnable(settings, kind)
     if not kinds:
         return 0
@@ -378,8 +426,13 @@ def run_once(
     try:
         if spec is None:  # 取工作之後種類被移除（只在測試發生）
             raise RuntimeError(f"工作種類 {job.kind} 尚未登記")
-        with _LeaseKeeper(engine, job):
-            spec.handler(JobContext(engine=engine, settings=settings, job=job, now=clock.utcnow()))
+        state = LeaseState()
+        with _LeaseKeeper(engine, job, state, on_tick):
+            spec.handler(
+                JobContext(
+                    engine=engine, settings=settings, job=job, now=clock.utcnow(), lease=state
+                )
+            )
     except Exception as exc:
         error = redact.error_text(exc, settings)
         # 只記工作 id 與種類；錯誤內容已寫進 last_error（遮蔽過）

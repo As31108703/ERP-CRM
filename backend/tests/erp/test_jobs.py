@@ -456,3 +456,82 @@ def test_worker_heartbeat_during_long_cycle(
     w = worker.Worker(prod_engine, prod_settings, worker_id="beat")
     assert w.cycle(clock.utcnow()) == 4
     assert len(beats) >= 2
+
+
+# --- 修正回合 2 ------------------------------------------------------------------------
+
+
+def test_lease_lost_flag(
+    owner: ErpUser,
+    prod_engine: Engine,
+    prod_settings: Settings,
+    kinds: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """續約時發現工作已被別人取走：記下旗標讓 handler 知道，不覆寫別人的租期。"""
+    company_id = owner.ready()
+    monkeypatch.setattr(jobs, "LEASE", timedelta(seconds=0.6))
+    seen: list[bool] = []
+
+    def handler(ctx: jobs.JobContext) -> None:
+        seen.append(ctx.lease_lost)
+        with ctx.engine.begin() as conn:
+            conn.execute(
+                text("UPDATE bg_job SET locked_by = 'thief' WHERE id = :id"), {"id": ctx.job.id}
+            )
+        time.sleep(0.6)
+        seen.append(ctx.lease_lost)
+
+    jobs.register_kind("test.stolen", handler)
+    kinds.append("test.stolen")
+    with erp_ctx(prod_engine, prod_settings, company_id) as ctx:
+        job_id = jobs.enqueue(ctx, "test.stolen", {})
+    assert jobs.run_once(prod_engine, prod_settings) == 1
+    assert seen == [False, True]
+    assert _job(prod_engine, job_id)["locked_by"] == "thief"
+
+
+def test_extend_lease_reports_lost(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings, kinds: list[str]
+):
+    company_id = owner.ready()
+    seen: list[bool] = []
+
+    def handler(ctx: jobs.JobContext) -> None:
+        with ctx.engine.begin() as conn:
+            conn.execute(
+                text("UPDATE bg_job SET locked_by = 'thief' WHERE id = :id"), {"id": ctx.job.id}
+            )
+        ctx.extend_lease()
+        seen.append(ctx.lease_lost)
+
+    jobs.register_kind("test.stolen2", handler)
+    kinds.append("test.stolen2")
+    with erp_ctx(prod_engine, prod_settings, company_id) as ctx:
+        jobs.enqueue(ctx, "test.stolen2", {})
+    jobs.run_once(prod_engine, prod_settings)
+    assert seen == [True]
+
+
+def test_worker_heartbeat_during_single_long_job(
+    prod_engine: Engine, prod_settings: Settings, kinds: list[str], monkeypatch: pytest.MonkeyPatch
+):
+    """單一工作執行很久時，工作程序仍持續寫心跳。"""
+    from src import worker
+
+    beats: list[datetime] = []
+    real = jobs.heartbeat
+    monkeypatch.setattr(
+        jobs, "heartbeat", lambda engine, wid, now: (beats.append(now), real(engine, wid, now))
+    )
+    monkeypatch.setattr(worker, "HEARTBEAT_EVERY", timedelta(seconds=0.1))
+    monkeypatch.setattr(jobs, "TICK_MAX", timedelta(seconds=0.2))
+    jobs.register_kind("test.marathon", lambda _ctx: time.sleep(1.1))
+    kinds.append("test.marathon")
+    with Session(prod_engine) as db:
+        jobs.insert_job(db, "test.marathon", {}, company_id=None)
+        db.commit()
+    w = worker.Worker(prod_engine, prod_settings, worker_id="marathon")
+    assert w.cycle(clock.utcnow()) == 1
+    # 一輪開始一次，執行期間至少再寫三次
+    assert len(beats) >= 4

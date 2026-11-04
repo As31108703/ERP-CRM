@@ -72,7 +72,8 @@ IMPORT_BODY_LIMIT = 3 * 1024 * 1024
 _KEY_RE = re.compile(r"[A-Za-z0-9_-]{8,100}", re.ASCII)
 # 系統身分的 key 由程式產生（例如 `posting:{event.id}`、`recurring:{id}:{yyyymm}`），
 # 多允許 `.` 與 `:`
-_SYSTEM_KEY_RE = re.compile(r"[A-Za-z0-9_.:-]{1,200}", re.ASCII)
+# 長度上限與收據的 `receipt.key VARCHAR(100)` 相同
+_SYSTEM_KEY_RE = re.compile(r"[A-Za-z0-9_.:-]{1,100}", re.ASCII)
 _VERSION_RE = re.compile(r"[0-9]+", re.ASCII)
 # 版本號存在 int 欄位，超過這個長度的數字不可能相符，直接視為過期，避免轉換超長字串
 _VERSION_MAX_DIGITS = 18

@@ -48,7 +48,7 @@ class Worker:
         jobs.run_scheduler_tick(self.engine, now, simulation=self.simulation)
         ran = 0
         while ran < MAX_JOBS_PER_CYCLE and jobs.run_once(
-            self.engine, self.settings, worker_id=self.worker_id
+            self.engine, self.settings, worker_id=self.worker_id, on_tick=self._beat
         ):
             ran += 1
             # 一輪執行很多工作時，間隔到了也寫心跳

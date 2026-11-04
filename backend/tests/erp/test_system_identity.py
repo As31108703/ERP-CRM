@@ -157,3 +157,40 @@ def test_system_mails_delivered_after_commit(
     assert sent == []
     run("mail-key-0002")
     assert sent == [("a@example.com", "通知")]
+
+
+def test_system_key_too_long(owner: ErpUser, prod_engine: Engine, prod_settings: Settings):
+    """收據的 key 最多 100 字；超過時在執行 handler 之前就 422，不會跑完才寫不進收據。"""
+    company_id = owner.ready()
+    called: list[bool] = []
+
+    def handler(ctx, payload):
+        called.append(True)
+        return None
+
+    for key, ok in (("k" * 101, False), ("k" * 100, True)):
+        if ok:
+            out = pipeline.run_system(
+                prod_engine,
+                prod_settings,
+                company_id=uuid.UUID(company_id),
+                action=EMIT,
+                handler=handler,
+                payload={},
+                key=key,
+            )
+            assert out.replayed is False
+            continue
+        with pytest.raises(Problem) as exc:
+            pipeline.run_system(
+                prod_engine,
+                prod_settings,
+                company_id=uuid.UUID(company_id),
+                action=EMIT,
+                handler=handler,
+                payload={},
+                key=key,
+            )
+        assert (exc.value.status, exc.value.code) == (422, "key_required")
+        assert called == []
+    assert called == [True]
