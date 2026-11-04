@@ -5,6 +5,10 @@
 - 明細折扣：折扣百分比或折扣後單價（有折扣後單價時用它）。
 - 整張折扣（元）依各明細的**未稅金額比例**分攤（R-F17）；未稅單據的未稅金額就是明細小計，
   含稅單據的應稅明細以 `小計 ÷ (1 + 稅率)` 換算（四捨五入到分），零稅率與免稅明細不換算。
+- 折扣的合法範圍只在這裡檢查（`_check_line_discount`、`_check_order_discount`），不合法時
+  422 `discount_invalid`：折扣百分比 0–100、折扣後單價不能是負數、整張折扣不能是負數或超過
+  明細合計。
+- 稅率是參數（預設 `DEFAULT_TAX_RATE`），換算未稅權重與計算稅額都用同一個稅率。
 - 分攤一律用 `allocate`：依權重比例無條件捨去，尾差全部放在權重最大的一列（同值取最前面），
   總和恰好等於要分攤的金額。
 """
@@ -12,6 +16,7 @@
 from dataclasses import dataclass
 from decimal import Decimal
 
+from src.core.problem import Problem
 from src.core.tax import DEFAULT_TAX_RATE, TaxType, add_tax, split_inclusive
 from src.core.twd import decimal_context, require_int, round_dollars, round_half_up
 
@@ -48,9 +53,42 @@ class LineAmountIn:
     discounted_unit_price_minor: int | None = None
 
 
+# --- 折扣檢查（唯一的地方） ------------------------------------------------------------
+
+
+def _discount_invalid(message: str) -> Problem:
+    return Problem(422, "discount_invalid", message)
+
+
+def _check_line_discount(line: LineAmountIn) -> None:
+    pct = line.discount_pct
+    if pct is not None:
+        # 浮點數與布林值不是合法的百分比；NaN 比較一律不成立，也會被擋下
+        valid = (
+            not isinstance(pct, bool)
+            and isinstance(pct, Decimal | int)
+            and Decimal(pct).is_finite()
+            and 0 <= pct <= 100
+        )
+        if not valid:
+            raise _discount_invalid("折扣百分比要填 0 到 100 的數字")
+    price = line.discounted_unit_price_minor
+    if price is not None and require_int(price, "折扣後單價") < 0:
+        raise _discount_invalid("折扣後單價不能是負數")
+
+
+def _check_order_discount(order_discount: int, gross_cents: int) -> None:
+    require_int(order_discount, "整張折扣")
+    if order_discount < 0:
+        raise _discount_invalid("整張折扣不能是負數")
+    if order_discount * 100 > gross_cents:
+        raise _discount_invalid("整張折扣不能超過明細合計")
+
+
 def line_cents(line: LineAmountIn) -> int:
     """明細小計（分）：`round_half_up(單價 × 數量 × (100 − 折扣%) ÷ 100)`；
-    有折扣後單價時為 `round_half_up(折扣後單價 × 數量)`。"""
+    有折扣後單價時為 `round_half_up(折扣後單價 × 數量)`。折扣不合法時 422 discount_invalid。"""
+    _check_line_discount(line)
     with decimal_context():
         if line.discounted_unit_price_minor is not None:
             price = Decimal(require_int(line.discounted_unit_price_minor, "折扣後單價"))
@@ -61,12 +99,12 @@ def line_cents(line: LineAmountIn) -> int:
         return round_half_up(amount)
 
 
-def _net_weight(cents: int, tax_type: TaxType, price_includes_tax: bool) -> int:
+def _net_weight(cents: int, tax_type: TaxType, price_includes_tax: bool, rate: Decimal) -> int:
     """分攤整張折扣用的未稅金額（分）。"""
     if not price_includes_tax or tax_type != "taxable":
         return cents
     with decimal_context():
-        return round_half_up(Decimal(cents) / (1 + DEFAULT_TAX_RATE))
+        return round_half_up(Decimal(cents) / (1 + rate))
 
 
 @dataclass(frozen=True)
@@ -81,14 +119,20 @@ class DocTotals:
 
 
 def compute_totals(
-    lines: list[LineAmountIn], *, price_includes_tax: bool, order_discount: int = 0
+    lines: list[LineAmountIn],
+    *,
+    price_includes_tax: bool,
+    order_discount: int = 0,
+    rate: Decimal = DEFAULT_TAX_RATE,
 ) -> DocTotals:
-    """單據合計。`order_discount` 是整張折扣（元），依未稅金額比例分攤到明細後扣除。"""
+    """單據合計。`order_discount` 是整張折扣（元），依未稅金額比例分攤到明細後扣除；
+    `rate` 是營業稅率。折扣不合法時 422 discount_invalid。"""
     gross = [line_cents(line) for line in lines]
+    _check_order_discount(order_discount, sum(gross))
     discount = allocate(
-        require_int(order_discount, "整張折扣") * 100,
+        order_discount * 100,
         [
-            _net_weight(c, line.tax_type, price_includes_tax)
+            _net_weight(c, line.tax_type, price_includes_tax, rate)
             for c, line in zip(gross, lines, strict=True)
         ],
     )
@@ -100,7 +144,9 @@ def compute_totals(
     for tax_type, cents in sums.items():
         dollars = round_dollars(cents)
         groups[tax_type] = (
-            split_inclusive(dollars, tax_type) if price_includes_tax else add_tax(dollars, tax_type)
+            split_inclusive(dollars, tax_type, rate)
+            if price_includes_tax
+            else add_tax(dollars, tax_type, rate)
         )
     return DocTotals(
         line_cents=after,

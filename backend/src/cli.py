@@ -21,6 +21,7 @@ from types import SimpleNamespace
 
 from sqlmodel import Session, col, select
 
+from src import bootstrap
 from src.config.settings import Settings
 from src.core import clock
 from src.core.db import make_engine
@@ -217,6 +218,8 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None, *, settings: Settings | None = None) -> int:
     args = _parser().parse_args(argv)
+    # 與 API 相同的模組登記：建立公司的掛鉤（開帳日）與正式版模組都要登記好
+    bootstrap.load()
     try:
         settings = settings or Settings()
         if settings.app.mode != "production":

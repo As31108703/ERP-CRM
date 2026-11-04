@@ -62,13 +62,21 @@ _COMMANDS: dict[str, tuple[str, Command]] = {}
 _PRODUCTION_ACTIONS: set[str] = set()
 
 
-def register(module: str, *cmds: Command) -> None:
-    """宣告模組的命令。同一個 action 不能屬於兩個模組。"""
+def _declare(module: str, cmds: tuple[Command, ...]) -> None:
     for cmd in cmds:
         prior = _COMMANDS.get(cmd.action)
         if prior is not None and prior[0] != module:
             raise ValueError(f"命令 {cmd.action} 已由 {prior[0]} 宣告，不能再由 {module} 宣告")
         _COMMANDS[cmd.action] = (module, cmd)
+
+
+def register(module: str, *cmds: Command) -> None:
+    """宣告模組的命令。同一個 action 不能屬於兩個模組，也不能與正式版命令同名
+    （否則會取代正式版的宣告）。"""
+    for cmd in cmds:
+        if cmd.action in _PRODUCTION_ACTIONS:
+            raise ValueError(f"命令 {cmd.action} 已是正式版的命令，模擬版請用另一個名稱")
+    _declare(module, cmds)
 
 
 def register_production(module: str, *cmds: Command) -> None:
@@ -77,7 +85,7 @@ def register_production(module: str, *cmds: Command) -> None:
     for cmd in cmds:
         if cmd.action in _COMMANDS and cmd.action not in _PRODUCTION_ACTIONS:
             raise ValueError(f"命令 {cmd.action} 已是模擬版的命令，正式版請用另一個名稱")
-    register(module, *cmds)
+    _declare(module, cmds)
     _PRODUCTION_ACTIONS.update(cmd.action for cmd in cmds)
 
 

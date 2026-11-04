@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, FastAPI, Request
 
+from src import bootstrap
 from src.config.settings import Settings, check_production_settings
 from src.core.db import make_engine
 from src.middleware.errors import register_error_handlers
@@ -85,6 +86,8 @@ ROUTERS: list[APIRouter] = [
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
+    # 所有模組的登記（命令表、模組登錄、掛鉤）；其他入口（命令列、背景工作程序）也呼叫它
+    bootstrap.load()
     settings = settings or Settings()
     # Settings 的 validator 已檢查過，但 model_copy(update=...) 會略過 validator，這裡再檢查一次
     check_production_settings(settings.app, settings.mail)

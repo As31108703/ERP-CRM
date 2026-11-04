@@ -15,6 +15,7 @@ from src.modules.erp.common.pricing import (
     LineAmountIn,
     allocate,
     compute_totals,
+    line_cents,
     net_cents_by_line,
 )
 from src.modules.erp.common.qty import format_qty, parse_qty
@@ -154,7 +155,10 @@ def test_date_guard_before_opening(
 
         # only：只執行指定名稱的檢查；指定了但尚未登記的名稱不執行
         date_guard.check(ctx, date(2026, 11, 1), "x", only=frozenset({date_guard.OPENING_DATE}))
-        date_guard.check(ctx, date(2026, 10, 31), "x", only=frozenset({"test_late_missing"}))
+        # 已知但尚未登記的名稱（子專案 3 未啟用時的 gl_locked）略過；不認得的名稱是程式錯誤
+        date_guard.check(ctx, date(2026, 11, 1), "x", only=frozenset({date_guard.GL_LOCKED}))
+        with pytest.raises(ValueError, match="test_late_missing"):
+            date_guard.check(ctx, date(2026, 11, 1), "x", only=frozenset({"test_late_missing"}))
         with pytest.raises(Problem) as exc:
             date_guard.check(
                 ctx, date(2026, 10, 31), "x", only=frozenset({"test_late", date_guard.GL_LOCKED})
@@ -237,3 +241,45 @@ def test_opening_date_permissions(erp_app: TestClient, prod_engine: Engine, owne
 def test_erp_routes_absent_in_simulation(client: TestClient):
     """正式版路由只在正式模式掛上；模擬模式與路由不存在相同。"""
     assert client.get(ERP_SETTINGS).status_code == 404
+
+
+def test_discount_invalid():
+    """折扣在一個地方檢查：整張折扣不能是負數或超過明細合計，折扣百分比 0–100，
+    折扣後單價不能是負數；不合法時 422 discount_invalid。"""
+    lines = [LineAmountIn(10000, Decimal(1), "taxable")]  # 100 元
+    assert compute_totals(lines, price_includes_tax=True, order_discount=100).total == 0
+    bad_cases = [
+        (lines, -1),
+        (lines, 101),
+        ([LineAmountIn(10000, Decimal(1), "taxable", discount_pct=Decimal("-1"))], 0),
+        ([LineAmountIn(10000, Decimal(1), "taxable", discount_pct=Decimal("100.01"))], 0),
+        ([LineAmountIn(10000, Decimal(1), "taxable", discounted_unit_price_minor=-1)], 0),
+    ]
+    for case_lines, order_discount in bad_cases:
+        with pytest.raises(Problem) as exc:
+            compute_totals(case_lines, price_includes_tax=False, order_discount=order_discount)
+        assert (exc.value.status, exc.value.code) == (422, "discount_invalid")
+    with pytest.raises(Problem) as exc:
+        line_cents(LineAmountIn(10000, Decimal(1), "taxable", discount_pct=Decimal("101")))
+    assert exc.value.code == "discount_invalid"
+    # 邊界值可以
+    assert line_cents(LineAmountIn(10000, Decimal(1), "taxable", discount_pct=Decimal(0))) == 10000
+    assert line_cents(LineAmountIn(10000, Decimal(1), "taxable", discount_pct=Decimal(100))) == 0
+    assert (
+        line_cents(LineAmountIn(10000, Decimal(1), "taxable", discounted_unit_price_minor=0)) == 0
+    )
+
+
+def test_totals_tax_rate_parameter():
+    lines = [LineAmountIn(100000, Decimal(1), "taxable")]
+    plain = compute_totals(lines, price_includes_tax=False, rate=Decimal("0.10"))
+    assert (plain.net, plain.tax, plain.total) == (1000, 100, 1100)
+    inclusive = compute_totals(
+        [LineAmountIn(110000, Decimal(1), "taxable"), LineAmountIn(100000, Decimal(1), "exempt")],
+        price_includes_tax=True,
+        order_discount=200,
+        rate=Decimal("0.10"),
+    )
+    # 未稅比例 1000:1000，整張折扣各分攤 100 元
+    assert inclusive.line_cents == [100000, 90000]
+    assert inclusive.groups["taxable"] == (909, 91, 1000)

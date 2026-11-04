@@ -8,8 +8,9 @@
 較晚的子專案以 `register(name, fn)` 加入，這裡不知道它們的存在。
 
 `check(..., only=frozenset({...}))` 只執行指定名稱的檢查（例如會計單據只檢查開帳日與總帳鎖定，
-不檢查成本結算，月底的成本傳票才不會被擋）；指定了但尚未登記的名稱（例如子專案 3 未啟用時的
-`gl_locked`）不執行。`only=None` 時執行全部。
+不檢查成本結算，月底的成本傳票才不會被擋）；已知但尚未登記的名稱（例如子專案 3 未啟用時的
+`gl_locked`）不執行；既不是已知名稱、也沒有登記的名稱（打錯字）拋出 ValueError，
+避免檢查被悄悄略過。`only=None` 時執行全部。
 """
 
 from collections.abc import Callable
@@ -25,6 +26,7 @@ Check = Callable[[CommandContext, date, str], Problem | None]
 OPENING_DATE = "opening_date"
 PERIOD_CLOSED = "period_closed"
 GL_LOCKED = "gl_locked"
+KNOWN = frozenset({OPENING_DATE, PERIOD_CLOSED, GL_LOCKED})
 
 # 名稱 → 檢查，依登記順序執行；同名重複登記時取代原本的設定（位置不變）
 _CHECKS: dict[str, Check] = {}
@@ -37,6 +39,10 @@ def register(name: str, fn: Check) -> None:
 def check(
     ctx: CommandContext, doc_date: date, doc_kind: str, *, only: frozenset[str] | None = None
 ) -> None:
+    if only is not None:
+        unknown = sorted(only - KNOWN - _CHECKS.keys())
+        if unknown:
+            raise ValueError(f"不認得的單據日期檢查：{'、'.join(unknown)}")
     for name, fn in _CHECKS.items():
         if only is not None and name not in only:
             continue

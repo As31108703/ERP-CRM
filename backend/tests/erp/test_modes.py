@@ -100,3 +100,15 @@ def test_production_command_cannot_reuse_simulation_action(scratch_commands: Non
         commands.register_production(
             "inventory", Command("product.create", "inventory:write", "create", label="測試")
         )
+
+
+def test_simulation_register_cannot_reuse_production_action(scratch_commands: None):
+    commands.register_production(
+        "inventory", Command("probe.w", "inventory:write", "create", label="測試")
+    )
+    # 正式版重新匯入（同一個宣告）可以
+    commands.register_production(
+        "inventory", Command("probe.w", "inventory:write", "create", label="測試")
+    )
+    with pytest.raises(ValueError, match="probe.w"):
+        commands.register("inventory", Command("probe.w", "inventory:write", "create"))
