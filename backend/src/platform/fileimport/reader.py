@@ -1,0 +1,171 @@
+"""讀檔與編碼判斷（細部設計 §5.18 第 4 項、§8）。
+
+- CSV：先以嚴格 UTF-8（可有 BOM）解碼，失敗再以 CP950（Big5）解碼，兩者都失敗 422
+  `file_encoding`，請使用者另存為「CSV UTF-8」。含 NUL 字元的內容視為二進位檔，同樣 422。
+- XLSX：openpyxl 唯讀模式（`read_only=True, data_only=True`，公式取上次計算的值）。
+  第一個不叫 `_fields` 的工作表是資料；有名為 `_fields` 的工作表（範本的隱藏頁）時，
+  它的第一列是各欄的欄位鍵。
+- 其他副檔名 422 `file_encoding`。
+
+每個儲存格一律轉成字串（空白儲存格為 `""`），每列去掉結尾的空白儲存格；檔案結尾的空白列
+去掉，中間的空白列保留（列號與原檔一致）。不記錄任何檔案內容。
+"""
+
+import csv
+import io
+from dataclasses import dataclass
+from datetime import date, datetime, time
+from decimal import Decimal
+from typing import Any, Literal
+
+from src.core.problem import Problem
+
+MAX_FILE_BYTES = 20 * 1024 * 1024
+# 每列最多讀幾欄；超過時 422（避免格式異常的檔案撐爆記憶體）
+MAX_COLUMNS = 256
+TEMPLATE_SHEET = "_fields"
+
+Encoding = Literal["utf-8", "cp950", "xlsx"]
+
+
+@dataclass(frozen=True)
+class Table:
+    rows: list[list[str]]
+    encoding: Encoding
+    # 範本隱藏頁 `_fields` 的第一列（各欄的欄位鍵）；沒有隱藏頁時為 None
+    field_keys: list[str] | None = None
+
+
+def _encoding_problem() -> Problem:
+    return Problem(
+        422,
+        "file_encoding",
+        "無法讀取這個檔案。請在 Excel 以「另存新檔」選擇「CSV UTF-8（逗號分隔）」或 XLSX 後再上傳",
+    )
+
+
+def _too_many(limit: int) -> Problem:
+    return Problem(422, "payload_invalid", f"檔案超過上限（最多 {limit} 列、{MAX_COLUMNS} 欄）")
+
+
+def _trim(cells: list[str]) -> list[str]:
+    end = len(cells)
+    while end and cells[end - 1] == "":
+        end -= 1
+    return cells[:end]
+
+
+def _finish(rows: list[list[str]]) -> list[list[str]]:
+    while rows and not rows[-1]:
+        rows.pop()
+    return rows
+
+
+def _check_row(cells: list[str], count: int, max_rows: int | None) -> None:
+    if len(cells) > MAX_COLUMNS:
+        raise _too_many(max_rows or 0)
+    if max_rows is not None and count > max_rows:
+        raise _too_many(max_rows)
+
+
+def _decode(data: bytes) -> tuple[str, Encoding]:
+    for codec, name in (("utf-8-sig", "utf-8"), ("cp950", "cp950")):
+        try:
+            text = data.decode(codec)
+        except UnicodeDecodeError:
+            continue
+        if "\x00" in text:
+            break
+        return text, name  # type: ignore[return-value]
+    raise _encoding_problem()
+
+
+def _read_csv(data: bytes, max_rows: int | None) -> Table:
+    text, encoding = _decode(data)
+    rows: list[list[str]] = []
+    count = 0
+    try:
+        for record in csv.reader(io.StringIO(text, newline="")):
+            cells = _trim([c.strip() for c in record])
+            if cells:
+                count += 1
+            _check_row(cells, count, max_rows)
+            rows.append(cells)
+    except csv.Error:
+        raise _encoding_problem() from None
+    return Table(_finish(rows), encoding)
+
+
+def cell_text(value: Any) -> str:
+    """XLSX 儲存格的值轉成字串：整數值的數字不帶小數點，日期為 `YYYY-MM-DD`
+    （有時間時加上 `HH:MM:SS`），布林值為 `TRUE`／`FALSE`。"""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "TRUE" if value else "FALSE"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if value.is_integer():
+            return str(int(value))
+        return format(Decimal(repr(value)).normalize(), "f")
+    if isinstance(value, datetime):
+        if value.time() == time(0, 0):
+            return value.date().isoformat()
+        return value.isoformat(sep=" ", timespec="seconds")
+    if isinstance(value, date | time):
+        return value.isoformat()
+    return str(value).strip()
+
+
+def _xlsx_rows(data: bytes, max_rows: int | None) -> Table:
+    from openpyxl import load_workbook
+
+    wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    try:
+        sheets = wb.worksheets
+        data_sheets = [ws for ws in sheets if ws.title != TEMPLATE_SHEET]
+        if not data_sheets:
+            raise _encoding_problem()
+        field_keys: list[str] | None = None
+        template = next((ws for ws in sheets if ws.title == TEMPLATE_SHEET), None)
+        if template is not None:
+            first = next(template.iter_rows(max_row=1, values_only=True), ())
+            field_keys = _trim([cell_text(v) for v in first[:MAX_COLUMNS]])
+        rows: list[list[str]] = []
+        count = 0
+        for values in data_sheets[0].iter_rows(values_only=True):
+            cells = _trim([cell_text(v) for v in values])
+            if cells:
+                count += 1
+            _check_row(cells, count, max_rows)
+            rows.append(cells)
+    finally:
+        wb.close()
+    return Table(_finish(rows), "xlsx", field_keys)
+
+
+def _read_xlsx(data: bytes, max_rows: int | None) -> Table:
+    try:
+        return _xlsx_rows(data, max_rows)
+    except Problem:
+        raise
+    except Exception:  # 壞掉或不是 XLSX 的檔案：openpyxl 依損壞的位置拋出各種例外
+        raise _encoding_problem() from None
+
+
+def read_table(data: bytes, file_name: str, *, max_rows: int | None = None) -> Table:
+    """讀出檔案的所有列。`max_rows` 是非空白列數的上限（含表頭前的說明列），超過時 422
+    `payload_invalid`。"""
+    if len(data) > MAX_FILE_BYTES:
+        raise Problem(413, "file_too_large", "檔案太大，單一檔案最多 20 MB")
+    suffix = file_name.rsplit(".", 1)[-1].casefold() if "." in file_name else ""
+    if suffix == "csv":
+        return _read_csv(data, max_rows)
+    if suffix == "xlsx":
+        return _read_xlsx(data, max_rows)
+    raise Problem(
+        422,
+        "file_encoding",
+        "只接受 CSV 或 XLSX 檔。請在 Excel 以「另存新檔」選擇「CSV UTF-8」或 XLSX",
+    )
