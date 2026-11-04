@@ -316,3 +316,64 @@ def test_return_carries_deposit_share(owner: ErpUser, prod_engine: Engine, prod_
         assert content["total"] == 1000
         shares.append((share["net"], share["tax"]))
     assert shares == [(500, 25), (500, 25)]
+
+
+def _refunds(engine: Engine, shipment: str) -> list[int]:
+    rows = _rows(
+        engine,
+        "SELECT e.payload FROM evt_business_event e JOIN sal_return r "
+        "ON r.workspace_id = e.company_id AND r.id = e.doc_id "
+        "WHERE e.event_type = 'sales.return_posted' AND r.shipment_id = CAST(:s AS uuid) "
+        "ORDER BY e.id",
+        s=shipment,
+    )
+    return [r["payload"]["total"] for r in rows]
+
+
+def _shipment_total(engine: Engine, shipment: str) -> int:
+    [row] = _rows(
+        engine,
+        "SELECT payload FROM evt_business_event WHERE event_type = 'sales.shipment_posted' "
+        "AND doc_id = CAST(:s AS uuid)",
+        s=shipment,
+    )
+    return row["payload"]["total"]
+
+
+def test_returns_give_back_platform_discount(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings
+):
+    """A 100＋B 900、平台 −300 全部出貨後分兩張退完：退款累計等於出貨總計 700。"""
+    from tests.erp.test_shipments import _channel_order, _channel_setup
+
+    company = _channel_setup(owner)
+    so, a, b = _channel_order(owner, prod_engine, prod_settings, company)
+    sh = owner.ship(so)
+    assert _shipment_total(prod_engine, sh) == 700
+    lines = {
+        line["item_code"]: line for line in owner.doc(SHIPMENTS, sh)["lines"] if line["item_code"]
+    }
+    first = _new_return(owner, sh, [{"shipment_line_id": lines["B-1"]["id"], "qty": "1"}])
+    doc = owner.doc(SALES_RETURNS, first)
+    assert [line["line_kind"] for line in doc["lines"]] == ["item", "adjustment"]
+    assert owner.verb(SALES_RETURNS, first, "post").status_code == 200
+    second = _new_return(owner, sh)
+    assert owner.verb(SALES_RETURNS, second, "post").status_code == 200
+    refunds = _refunds(prod_engine, sh)
+    assert sum(refunds) == 700 and min(refunds) >= 0
+    assert 600 < refunds[0] < 900
+
+
+def test_full_return_of_partial_shipment(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings
+):
+    """先只出 A（分到一部分平台折扣）再整張退回：退款恰好等於那張出貨的總計。"""
+    from tests.erp.test_shipments import _channel_order, _channel_setup
+
+    company = _channel_setup(owner)
+    so, a, _b = _channel_order(owner, prod_engine, prod_settings, company)
+    sh = owner.ship(so, {a["id"]: "1"})
+    rid = _new_return(owner, sh)
+    assert owner.verb(SALES_RETURNS, rid, "post").status_code == 200
+    assert _refunds(prod_engine, sh) == [_shipment_total(prod_engine, sh)]
+    assert owner.doc(SALES_RETURNS, rid)["total"] == str(_shipment_total(prod_engine, sh))

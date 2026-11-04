@@ -144,7 +144,8 @@ CREATE INDEX sal_return_shipment_idx ON sal_return (workspace_id, shipment_id);
 CREATE INDEX sal_return_request_idx ON sal_return (adjustment_request_id)
     WHERE adjustment_request_id IS NOT NULL;
 
--- 明細：qty = 0 是純折讓列（allowance_minor > 0，分）；金額欄位在過帳時寫入
+-- 明細：qty = 0 是純折讓列（allowance_minor > 0，分）；調整列（line_kind = adjustment）沒有商品，
+-- 按比例退回原出貨分到的平台折扣（金額為負）；金額欄位在過帳時寫入
 CREATE TABLE sal_return_line (
     workspace_id UUID NOT NULL,
     id UUID NOT NULL,
@@ -152,7 +153,8 @@ CREATE TABLE sal_return_line (
     line_no INT NOT NULL CHECK (line_no >= 1),
     source_line_id UUID,
     shipment_line_id UUID NOT NULL,
-    item_id UUID NOT NULL,
+    line_kind TEXT NOT NULL DEFAULT 'item' CHECK (line_kind IN ('item', 'adjustment')),
+    item_id UUID,
     qty NUMERIC(18, 4) NOT NULL CHECK (qty >= 0),
     allowance_minor BIGINT NOT NULL DEFAULT 0 CHECK (allowance_minor >= 0),
     tax_type TEXT NOT NULL CHECK (tax_type IN ('taxable', 'zero_rated', 'exempt')),
@@ -165,7 +167,8 @@ CREATE TABLE sal_return_line (
     allowance_net BIGINT,
     allowance_tax BIGINT,
     PRIMARY KEY (workspace_id, id),
-    CHECK (qty > 0 OR allowance_minor > 0),
+    CHECK ((line_kind = 'item') = (item_id IS NOT NULL)),
+    CHECK (line_kind = 'adjustment' OR qty > 0 OR allowance_minor > 0),
     FOREIGN KEY (workspace_id, doc_id) REFERENCES sal_return (workspace_id, id) ON DELETE CASCADE,
     FOREIGN KEY (workspace_id, shipment_line_id) REFERENCES sal_shipment_line (workspace_id, id),
     FOREIGN KEY (workspace_id, item_id) REFERENCES inv_item (workspace_id, id),

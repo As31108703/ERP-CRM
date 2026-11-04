@@ -12,7 +12,9 @@
   （否則 422 `lot_not_shipped`）。明細輸出 `shipped_qty`、`returned_qty`（不含這張）。
 - 金額：退貨部分依原出貨明細比例、退到全數的那一列取「原列 − 已退貨 − 已折讓」
   （`invoicing.proportional`，已折讓算已退，不重新分攤折扣，一般的列不超過剩下的金額）；
-  折讓部分依出貨單含稅與否拆出未稅與稅額。原出貨扣抵過訂金時按比例沖回（`_deposit_share`），
+  折讓部分依出貨單含稅與否拆出未稅與稅額。原出貨有調整列（平台折扣）時自動帶上調整列，按比例退回
+  （`_adjustment_share`），把原出貨某稅別的商品退到全數的那一張取餘額，累計退款加折讓不會超過
+  原出貨總計。原出貨扣抵過訂金時按比例沖回（`_deposit_share`），
   存在 `deposit_applied`，事件與 `adjustment` 請求帶同樣的金額。
 - 過帳（`sales_return.post`）：`restock` 寫 `sales_return` 異動（正數量；組合商品依原出貨明細的
   `bundle_snapshot` 展開到單品）；`scrap` 另寫 `adjust_out`（`reason="scrap"`）；純折讓列不寫異動；
@@ -96,7 +98,8 @@ def shipment_of(ctx: CommandContext, value: object) -> ShipmentRow:
 
 
 def _source(ctx: CommandContext, shipment: ShipmentRow) -> dict[uuid.UUID, ShipmentLineRow]:
-    return {r.id: r for r in dl.lines_of(ctx, ShipmentLineRow, shipment) if r.line_kind == "item"}
+    """原出貨單的明細（商品列與調整列）。"""
+    return {r.id: r for r in dl.lines_of(ctx, ShipmentLineRow, shipment)}
 
 
 @dataclass(frozen=True)
@@ -270,6 +273,8 @@ def _lines(
         dl.only_keys(raw, LINE_KEYS)
         line_id = parse_id(raw.get("shipment_line_id"))
         src = source.get(line_id) if line_id is not None else None
+        if src is not None and src.line_kind != "item":
+            continue  # 調整列一律由 `_sync_adjustments` 帶入
         if src is None:
             raise dl.payload_invalid("每一列都要指定這張出貨單的商品明細")
         if not sl.blank(raw.get("item_id")) and str(raw.get("item_id")) != str(src.item_id):
@@ -316,15 +321,15 @@ def _lines(
 
 
 def _check_qty(
-    ctx: CommandContext,
     source: dict[uuid.UUID, ShipmentLineRow],
     rows: list[ReturnLineRow],
-    exclude: uuid.UUID | None,
-) -> dict[uuid.UUID, Done]:
+    done: dict[uuid.UUID, Done],
+) -> None:
     wanted: dict[uuid.UUID, Decimal] = {}
     for r in rows:
+        if r.line_kind != "item":
+            continue
         wanted[r.shipment_line_id] = wanted.get(r.shipment_line_id, Decimal(0)) + Decimal(r.qty)
-    done = returned(ctx, list(wanted), exclude)
     for line_id, qty in wanted.items():
         src = source[line_id]
         shipped = Decimal(src.qty)
@@ -343,7 +348,6 @@ def _check_qty(
                     "max_qty": format_qty(left),
                 },
             )
-    return done
 
 
 # --- 金額 -------------------------------------------------------------------------------
@@ -385,22 +389,80 @@ def _combine(
     return ReturnAmounts(goods, a_net, a_tax, combined)
 
 
+def _adjustment_share(
+    source: dict[uuid.UUID, ShipmentLineRow],
+    sources: dict[uuid.UUID, invoicing.Source],
+    done: dict[uuid.UUID, Done],
+    rows: list[ReturnLineRow],
+    net_cents: list[int],
+    a_net: list[int],
+    i: int,
+) -> tuple[int, int, int, int]:
+    """調整列：原出貨分到的平台折扣 × 這張同稅別商品（退貨未稅＋折讓未稅）÷ 原出貨同稅別商品
+    未稅；把原出貨這個稅別的商品退到全數的那一張取「調整列 − 已退」。一般的張數不超過剩下的金額，
+    累計恰好等於原出貨的調整列。"""
+    row = rows[i]
+    src = sources[row.shipment_line_id]
+    prior = done.get(row.shipment_line_id, _NONE).goods
+    kind = row.tax_type
+    same = [r for r in source.values() if r.line_kind == "item" and r.tax_type == kind]
+    mine: dict[uuid.UUID, Decimal] = {}
+    back = 0
+    for j, r in enumerate(rows):
+        if r.line_kind == "item" and r.tax_type == kind:
+            mine[r.shipment_line_id] = mine.get(r.shipment_line_id, Decimal(0)) + Decimal(r.qty)
+            back += net_cents[j] + a_net[j] * 100
+    final = all(
+        done.get(r.id, _NONE).goods.qty + mine.get(r.id, Decimal(0)) >= Decimal(r.qty) for r in same
+    )
+    whole = sum(int(r.net_minor or 0) for r in same)
+    ratio = Decimal(back) / Decimal(whole) if whole else Decimal(0)
+    out = []
+    for full, used in (
+        (src.amount, prior.amount),
+        (src.net_cents, prior.net_cents),
+        (src.net, prior.net),
+        (src.tax, prior.tax),
+    ):
+        left = full - used
+        out.append(left if final else invoicing.cap(round_half_up(Decimal(full) * ratio), left))
+    return out[0], out[1], out[2], out[3]
+
+
 def compute_amounts(
     shipment: ShipmentRow,
     source: dict[uuid.UUID, ShipmentLineRow],
     rows: list[ReturnLineRow],
     done: dict[uuid.UUID, Done],
 ) -> ReturnAmounts:
-    goods = invoicing.proportional(
-        [(r.shipment_line_id, Decimal(r.qty), r.tax_type) for r in rows],
-        _shipment_sources(source),
+    """商品列依原出貨明細比例（已折讓算已退），折讓依含稅與否拆稅，調整列見 `_adjustment_share`。"""
+    n = len(rows)
+    sources = _shipment_sources(source)
+    items = [i for i, r in enumerate(rows) if r.line_kind == "item"]
+    part = invoicing.proportional(
+        [(rows[i].shipment_line_id, Decimal(rows[i].qty), rows[i].tax_type) for i in items],
+        sources,
         {k: d.consumed() for k, d in done.items()},
         shipment.price_includes_tax,
     )
+    cents, net_cents, net, tax = [0] * n, [0] * n, [0] * n, [0] * n
+    for j, i in enumerate(items):
+        cents[i], net_cents[i], net[i], tax[i] = (
+            part.cents[j],
+            part.net_cents[j],
+            part.net[j],
+            part.tax[j],
+        )
     allowance = [r.allowance_minor for r in rows]
     a_net, a_tax = invoicing.allowance_amounts(
         allowance, [r.tax_type for r in rows], shipment.price_includes_tax
     )
+    for i, r in enumerate(rows):
+        if r.line_kind != "item":
+            cents[i], net_cents[i], net[i], tax[i] = _adjustment_share(
+                source, sources, done, rows, net_cents, a_net, i
+            )
+    goods = invoicing.Amounts(cents, net_cents, net, tax, [r.tax_type for r in rows])
     return _combine(goods, allowance, a_net, a_tax)
 
 
@@ -413,6 +475,8 @@ def _check_allowance(
     """折讓不能超過原出貨列還沒退的金額（原列小計 − 已退貨 − 已折讓 − 這張的退貨）。"""
     used: dict[uuid.UUID, int] = {}
     for i, r in enumerate(rows):
+        if r.line_kind != "item":
+            continue
         key = r.shipment_line_id
         prior = done.get(key, _NONE)
         base = used.setdefault(
@@ -452,7 +516,7 @@ def doc_amounts(
             [int(r.allowance_net or 0) for r in rows],
             [int(r.allowance_tax or 0) for r in rows],
         )
-    done = returned(ctx, list({r.shipment_line_id for r in rows}), doc.id)
+    done = returned(ctx, list(source), doc.id)
     return compute_amounts(shipment, source, rows, done)
 
 
@@ -471,11 +535,47 @@ def _prefill(ctx: CommandContext, source: dict[uuid.UUID, ShipmentLineRow]) -> l
     done = returned(ctx, list(source), None)
     out = []
     for src in source.values():
+        if src.line_kind != "item":
+            continue
         left = Decimal(src.qty) - done.get(src.id, _NONE).goods.qty
         if left > 0:
             out.append({"shipment_line_id": str(src.id), "qty": format_qty(left)})
     if not out:
         raise Problem(409, "nothing_to_return", "這張出貨單已經全部退回，沒有可以退的數量")
+    return out
+
+
+def _adjustment_row(src: ShipmentLineRow) -> ReturnLineRow:
+    return ReturnLineRow(
+        workspace_id=src.workspace_id,
+        doc_id=uuid.uuid4(),
+        line_no=0,
+        source_line_id=src.id,
+        shipment_line_id=src.id,
+        line_kind="adjustment",
+        item_id=None,
+        qty=Decimal(src.qty),
+        tax_type=src.tax_type,
+    )
+
+
+def _sync_adjustments(
+    ctx: CommandContext,
+    source: dict[uuid.UUID, ShipmentLineRow],
+    rows: list[ReturnLineRow],
+    exclude: uuid.UUID | None,
+) -> list[ReturnLineRow]:
+    """商品列之後接上原出貨每一個還沒退完金額的調整列（平台折扣），使用者拿不掉。"""
+    items = [r for r in rows if r.line_kind == "item"]
+    adjustments = [r for r in source.values() if r.line_kind != "item"]
+    if not adjustments:
+        return items
+    done = returned(ctx, [r.id for r in adjustments], exclude)
+    kept = {r.shipment_line_id: r for r in rows if r.line_kind != "item"}
+    out = list(items)
+    for src in adjustments:
+        if int(src.amount_minor or 0) - done.get(src.id, _NONE).goods.amount != 0:
+            out.append(kept.get(src.id) or _adjustment_row(src))
     return out
 
 
@@ -486,7 +586,8 @@ def _validated(
     rows: list[ReturnLineRow],
     exclude: uuid.UUID | None,
 ) -> ReturnAmounts:
-    done = _check_qty(ctx, source, rows, exclude)
+    done = returned(ctx, list(source), exclude)
+    _check_qty(source, rows, done)
     amounts = compute_amounts(shipment, source, rows, done)
     _check_allowance(source, rows, done, amounts)
     return amounts
@@ -509,7 +610,7 @@ def create(ctx: CommandContext, body: dict[str, Any]) -> str:
     shipment = shipment_of(ctx, shipment_id)
     source = _source(ctx, shipment)
     raw = dl.raw_lines(body, required=False) or _prefill(ctx, source)
-    rows = _lines(ctx, raw, source, shipment)
+    rows = _sync_adjustments(ctx, source, _lines(ctx, raw, source, shipment), None)
     _validated(ctx, shipment, source, rows, None)
     doc = docs.new_doc(
         ctx,
@@ -541,6 +642,7 @@ def update(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int)
         shipment = docs.load(ctx, ShipmentRow, doc.shipment_id)
         source = _source(ctx, shipment)
         rows = _lines(ctx, dl.raw_lines(body), source, shipment)
+        rows = _sync_adjustments(ctx, source, rows, doc.id)
         _validated(ctx, shipment, source, rows, doc.id)
         docs.replace_lines(ctx, ReturnLineRow, doc, rows)
     docs.touch(ctx, doc)
@@ -560,6 +662,8 @@ def _moves(
 ) -> list[ledger.MoveIn]:
     out: list[ledger.MoveIn] = []
     for row in rows:
+        if row.item_id is None:
+            continue
         item = items[row.item_id]
         if Decimal(row.qty) == 0 or item.item_type == "service":
             continue
@@ -672,12 +776,28 @@ def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
     shipment = shipment_of(ctx, doc.shipment_id)
     source = _source(ctx, shipment)
     rows = dl.lines_of(ctx, ReturnLineRow, doc)
-    if not rows:
+    synced = _sync_adjustments(ctx, source, rows, doc.id)
+    if [r.id for r in synced] != [r.id for r in rows]:
+        # 草稿之後其他退回單過帳，調整列要補上或拿掉（逐列增刪，不重寫商品列）
+        keep, existing = {r.id for r in synced}, {r.id for r in rows}
+        for r in rows:
+            if r.id not in keep:
+                ctx.db.delete(r)
+        last = max((r.line_no for r in rows), default=0)
+        for r in synced:
+            if r.id not in existing:
+                last += 1
+                r.workspace_id, r.doc_id, r.line_no = doc.workspace_id, doc.id, last
+                ctx.db.add(r)
+        ctx.db.flush()
+        rows = dl.lines_of(ctx, ReturnLineRow, doc)
+    if not any(r.line_kind == "item" for r in rows):
         raise dl.payload_invalid("退回單沒有明細")
     amounts = _validated(ctx, shipment, source, rows, doc.id)
     items: dict[uuid.UUID, ItemRow] = {}
     for i, row in enumerate(rows):
-        items.setdefault(row.item_id, dl.any_item(ctx, row.item_id))
+        if row.item_id is not None:
+            items.setdefault(row.item_id, dl.any_item(ctx, row.item_id))
         row.amount_minor, row.net_minor = amounts.goods.cents[i], amounts.goods.net_cents[i]
         row.net_amount, row.tax_amount = amounts.goods.net[i], amounts.goods.tax[i]
         row.allowance_net, row.allowance_tax = amounts.allowance_net[i], amounts.allowance_tax[i]
@@ -711,8 +831,8 @@ def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
         "allowance_net": sum(amounts.allowance_net),
         "lines": [
             {
-                "item_id": str(r.item_id),
-                "item_type": items[r.item_id].item_type,
+                "item_id": str(r.item_id) if r.item_id else None,
+                "item_type": items[r.item_id].item_type if r.item_id else None,
                 "qty": format_qty(Decimal(r.qty)),
                 "amount": goods_amount[i],
                 "allowance": allowance_amount[i],
@@ -736,9 +856,9 @@ def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
                 includes,
                 [
                     {
-                        "item_id": str(r.item_id),
+                        "item_id": str(r.item_id) if r.item_id else None,
                         "description": source[r.shipment_line_id].description
-                        or items[r.item_id].name,
+                        or (items[r.item_id].name if r.item_id else None),
                         "qty": format_qty(Decimal(r.qty)),
                         "unit_price_minor": source[r.shipment_line_id].unit_price_minor,
                         "tax_type": r.tax_type,
@@ -817,7 +937,7 @@ def out(ctx: CommandContext, doc: ReturnRow) -> dict[str, Any]:
     done = returned(ctx, list(source), doc.id)
     amounts = doc_amounts(ctx, doc, shipment, source, rows)
     names = dl.Names(ctx).load(
-        {r.item_id for r in rows},
+        {r.item_id for r in rows if r.item_id is not None},
         {r.warehouse_id for r in rows if r.warehouse_id is not None},
         {r.lot_id for r in rows if r.lot_id is not None},
     )
@@ -829,7 +949,12 @@ def out(ctx: CommandContext, doc: ReturnRow) -> dict[str, Any]:
                 "id": str(r.id),
                 "line_no": r.line_no,
                 "shipment_line_id": str(r.shipment_line_id),
-                **names.item(r.item_id),
+                "line_kind": r.line_kind,
+                **(
+                    names.item(r.item_id)
+                    if r.item_id is not None
+                    else {"item_id": None, "item_code": None, "item_name": None, "unit": None}
+                ),
                 "description": src.description,
                 "qty": format_qty(Decimal(r.qty)),
                 "allowance": _allowance_out(r.allowance_minor) if r.allowance_minor else None,

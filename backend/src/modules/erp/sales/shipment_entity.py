@@ -102,7 +102,8 @@ class ReturnLineRow(DocLine, table=True):
     __tablename__ = "sal_return_line"
 
     shipment_line_id: uuid.UUID
-    item_id: uuid.UUID
+    line_kind: str = "item"
+    item_id: uuid.UUID | None = None
     qty: Decimal = _qty()
     allowance_minor: int = _money()
     tax_type: str = "taxable"
