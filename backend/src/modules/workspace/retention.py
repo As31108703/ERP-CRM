@@ -3,6 +3,8 @@
 - 兩種模式：從未寫入（版本 0、沒有工作區）且 24 小時沒存取的 session 刪除。
   沒帶 cookie 的 `/api/v1` 請求每次都會建立一列，不清會一直累積；
 - 公開展示模式另外把 72 小時無存取的 session 連同工作區、收據與業務資料整筆刪除。
+- 正式模式不刪任何公司資料：即使 public_demo 被設為 true（設定檢查已禁止）也不清除工作區；
+  另外清除失效的登入工作階段、過期的一次性權杖、閒置的登入節流計數與超過 24 小時的收據。
 """
 
 from datetime import datetime, timedelta
@@ -13,6 +15,8 @@ from sqlalchemy import Connection, Engine, delete, exists, text
 from sqlmodel import Session
 
 from src.core import clock
+from src.modules.auth import service as auth_service
+from src.platform import receipts
 from src.platform.context import WorkspaceRow, WorkspaceSessionRow
 
 RETENTION_HOURS = 72
@@ -22,6 +26,7 @@ PURGE_INTERVAL = timedelta(minutes=10)
 # 多個實例同時啟動排程時，只讓拿到這把鎖的實例執行
 ADVISORY_LOCK_ID = 7310
 JOB_ID = "retention_purge"
+AUTH_JOB_ID = "auth_purge"
 
 
 def purge_expired(db: Session | Connection, now: datetime) -> int:
@@ -57,13 +62,19 @@ def purge_abandoned(db: Session | Connection, now: datetime) -> int:
     return result.rowcount
 
 
-def _purge(db: Connection, now: datetime, public_demo: bool) -> tuple[int, int]:
+def _purge(db: Connection, now: datetime, public_demo: bool, production: bool) -> tuple[int, int]:
     abandoned = purge_abandoned(db, now)
-    expired = purge_expired(db, now) if public_demo else 0
+    expired = purge_expired(db, now) if public_demo and not production else 0
     return abandoned, expired
 
 
-def run_purge(engine: Engine, now: datetime | None = None, *, public_demo: bool) -> int:
+def run_purge(
+    engine: Engine,
+    now: datetime | None = None,
+    *,
+    public_demo: bool,
+    production: bool = False,
+) -> int:
     """排程工作：取得 advisory lock 後清除從未寫入的 session，公開展示模式另清除過期 session；
     回傳刪除的 session 總數。鎖被其他實例持有時跳過並回 0。"""
     with engine.connect() as conn:
@@ -73,7 +84,7 @@ def run_purge(engine: Engine, now: datetime | None = None, *, public_demo: bool)
             return 0
         conn.commit()
         try:
-            abandoned, expired = _purge(conn, now or clock.utcnow(), public_demo)
+            abandoned, expired = _purge(conn, now or clock.utcnow(), public_demo, production)
             conn.commit()
         except BaseException:
             conn.rollback()
@@ -96,17 +107,42 @@ def _job(engine: Engine, *, public_demo: bool) -> None:
         logger.exception("清除逾期 session 失敗")
 
 
-def start_scheduler(engine: Engine, *, public_demo: bool) -> BackgroundScheduler:
+def _auth_job(engine: Engine) -> None:
+    try:
+        with Session(engine) as db:
+            now = clock.utcnow()
+            auth_service.purge(db, now)
+            # 正式模式的冪等收據保留 24 小時
+            receipts.purge_production(db, now)
+            db.commit()
+    except Exception:
+        logger.exception("清除失效的登入工作階段失敗")
+
+
+def start_scheduler(
+    engine: Engine, *, public_demo: bool, production: bool = False
+) -> BackgroundScheduler:
     scheduler = BackgroundScheduler(timezone="UTC")
     scheduler.add_job(
         _job,
         "interval",
         args=[engine],
-        kwargs={"public_demo": public_demo},
+        # 正式模式不清除任何工作區：排程工作直接以「非公開展示」執行
+        kwargs={"public_demo": public_demo and not production},
         id=JOB_ID,
         minutes=int(PURGE_INTERVAL.total_seconds() // 60),
         max_instances=1,
         coalesce=True,
     )
+    if production:
+        scheduler.add_job(
+            _auth_job,
+            "interval",
+            args=[engine],
+            id=AUTH_JOB_ID,
+            minutes=int(PURGE_INTERVAL.total_seconds() // 60),
+            max_instances=1,
+            coalesce=True,
+        )
     scheduler.start()
     return scheduler

@@ -6,10 +6,15 @@ from fastapi import APIRouter, Depends
 
 from src.core.problem import ensure
 from src.modules.reports.service import build_report
+from src.platform import commands
 from src.platform.context import CommandContext
 from src.platform.pipeline import touch_session
 
-router = APIRouter(prefix="/api/v1/reports")
+# 報表以模擬幣與整份工作區快照計算，只在模擬模式提供
+router = APIRouter(
+    prefix="/api/v1/reports",
+    dependencies=[Depends(commands.available("reports", simulation_only=True))],
+)
 Touch = Depends(touch_session)
 
 

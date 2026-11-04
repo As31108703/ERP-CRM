@@ -7,7 +7,8 @@ from fastapi import APIRouter, Depends, Request
 from src.core.problem import Problem
 from src.middleware.session import session_token
 from src.modules.workspace import service
-from src.platform import invariants, receipts, registry
+from src.platform import commands, invariants, receipts, registry
+from src.platform.commands import Command
 from src.platform.context import CommandContext
 from src.platform.pipeline import (
     CommandPipeline,
@@ -22,6 +23,12 @@ from src.platform.pipeline import (
 
 # 工作區大小在所有一致性檢查的最後（B§2 validateWorld 的最後一項）
 registry.register_final("workspace_limit", service.check_workspace_limit)
+# 模擬工作區的建立與清除；正式模式改走建立公司（Task 4），不提供清除
+commands.register(
+    "workspace",
+    Command("workspace.setup", "company:manage", "system", simulation_only=True),
+    Command("workspace.clear", "company:manage", "delete", simulation_only=True),
+)
 
 router = APIRouter(prefix="/api/v1/workspace")
 Pipeline = Depends(get_pipeline)
@@ -51,6 +58,9 @@ def _auto_setup(request: Request, ctx: CommandContext) -> None:
 
 @router.get("/view")
 def view(request: Request, ctx: CommandContext = Touch) -> dict[str, Any]:
+    # 正式模式：touch_session 已確認帳號、公司與 company:read；auto_setup 由設定檢查禁止
+    if ctx.mode == "production":
+        return service.view(ctx)
     if service.should_auto_setup(ctx):
         _auto_setup(request, ctx)
     return service.view(ctx)
@@ -58,6 +68,15 @@ def view(request: Request, ctx: CommandContext = Touch) -> dict[str, Any]:
 
 @router.get("/receipts/{key}")
 def receipt(key: str, ctx: CommandContext = Touch) -> dict[str, Any]:
+    if ctx.mode == "production":
+        # 範圍 (工作階段, 公司, key)，與命令管線相同
+        assert ctx.auth_session is not None
+        found = receipts.find_production(
+            ctx.db, ctx.auth_session.id, ctx.require_workspace().id, key
+        )
+        if found is None:
+            raise Problem(404, "receipt_missing", "找不到收據")
+        return {"receipt": receipts.production_out(found)}
     row = receipts.find(ctx.db, ctx.session_row.id, key)
     if row is None:
         raise Problem(404, "receipt_missing", "找不到收據")

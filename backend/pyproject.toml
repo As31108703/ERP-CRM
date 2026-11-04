@@ -11,6 +11,9 @@ dependencies = [
     "dependency-injector>=4.44.0",
     "loguru>=0.7.3",
     "apscheduler>=3.11.0",
+    "argon2-cffi>=25.1.0",
+    "pyotp>=2.10.0",
+    "cryptography>=50.0.2",
 ]
 
 [dependency-groups]

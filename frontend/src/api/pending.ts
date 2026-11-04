@@ -4,7 +4,7 @@ import { safeSession } from "../lib/storage";
 export const PENDING_KEY = "erpcrm.pending.v1";
 export const PENDING_BODY_LIMIT = 32_768;
 
-export type MutateMethod = "POST" | "PATCH";
+export type MutateMethod = "POST" | "PATCH" | "DELETE";
 
 export interface PendingOperation {
   key: string;
@@ -12,11 +12,20 @@ export interface PendingOperation {
   path: string;
   body: unknown;
   version: number;
+  /** 正式模式：送出時的公司（重送時沿用，收據以公司為範圍）。模擬模式沒有這個欄位。 */
+  companyId?: string;
+  /** 正式模式：送出時的帳號；換了帳號就不能重送（收據屬於原本的工作階段）。 */
+  accountId?: string;
+  /** 正式模式：送出時的工作階段 id（不是權杖）；重新登入後就不能重送。 */
+  sessionId?: string;
+  /** 正式模式：被修改紀錄的 row_version（`If-Match-Record`）；建立新紀錄時沒有。 */
+  recordVersion?: number;
 }
 
 const KEY_PATTERN = /^[A-Za-z0-9_-]{8,100}$/;
 // 只允許同源的 API 路徑，避免被竄改的暫存資料把請求送到別處
 const PATH_PATTERN = /^\/api\/(v1\/)?[A-Za-z0-9_\-/.]+$/;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function byteLength(text: string): number {
   return new TextEncoder().encode(text).length;
@@ -28,12 +37,17 @@ export function isValidPending(value: unknown): value is PendingOperation {
   return (
     typeof p.key === "string" &&
     KEY_PATTERN.test(p.key) &&
-    (p.method === "POST" || p.method === "PATCH") &&
+    // DELETE 只出現在正式模式（移除成員、撤回邀請），一定帶公司
+    (p.method === "POST" || p.method === "PATCH" || (p.method === "DELETE" && p.companyId !== undefined)) &&
     typeof p.path === "string" &&
     PATH_PATTERN.test(p.path) &&
     !p.path.includes("..") &&
     Number.isSafeInteger(p.version) &&
     (p.version as number) >= 0 &&
+    (p.companyId === undefined || (typeof p.companyId === "string" && UUID_PATTERN.test(p.companyId))) &&
+    (p.accountId === undefined || (typeof p.accountId === "string" && p.accountId.length > 0 && p.accountId.length <= 64)) &&
+    (p.sessionId === undefined || (typeof p.sessionId === "string" && p.sessionId.length > 0 && p.sessionId.length <= 64)) &&
+    (p.recordVersion === undefined || (Number.isSafeInteger(p.recordVersion) && (p.recordVersion as number) >= 0)) &&
     "body" in p &&
     byteLength(JSON.stringify(p.body ?? null)) <= PENDING_BODY_LIMIT
   );

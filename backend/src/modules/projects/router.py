@@ -8,7 +8,8 @@ from fastapi import APIRouter, Depends, Request
 
 from src.modules.catalog.seed import SEED_PROJECTS, register_seeder
 from src.modules.projects import service, snapshot
-from src.platform import records, registry
+from src.platform import commands, records, registry
+from src.platform.commands import Command
 from src.platform.context import CommandContext
 from src.platform.pipeline import CommandPipeline, MutationResponse, get_pipeline, raw_body
 from src.platform.records import Handler
@@ -33,6 +34,14 @@ HANDLERS: dict[str, Handler] = {
 
 SPEC = registry.ModuleSpec(name=MODULE, snapshot=snapshot.snapshot, restore=snapshot.restore)
 registry.register(SPEC)
+commands.register(
+    MODULE,
+    *(
+        Command(f"{prefix}.{verb}", f"{MODULE}:write", verb)
+        for prefix in service.COLLECTIONS.values()
+        for verb in ("create", "update")
+    ),
+)
 register_seeder(MODULE, service.seed_projects, order=SEED_PROJECTS)
 
 router = APIRouter(prefix="/api/v1/projects")

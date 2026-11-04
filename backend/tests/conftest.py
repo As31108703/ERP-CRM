@@ -1,4 +1,8 @@
-"""測試基礎：建立獨立測試資料庫、跑 goose migration、每個測試後清空資料表。"""
+"""測試基礎：建立獨立測試資料庫、跑 goose migration、每個測試後清空資料表。
+
+模擬模式用 `TEST_DATABASE_URL`；正式模式用另一個資料庫 `TEST_PROD_DATABASE_URL`，
+因為一個資料庫只能有一種模式標記（見 `src/platform/instance.py`）。
+"""
 
 import os
 import subprocess
@@ -12,11 +16,13 @@ import pytest
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.testclient import TestClient
 from psycopg import sql
+from pydantic import SecretStr
 from sqlalchemy import Engine, create_engine, text
 
 from src.app import create_app
-from src.config.settings import AppConfig, DatabaseConfig, Settings
+from src.config.settings import AppConfig, DatabaseConfig, MailConfig, Settings
 from src.core.problem import Problem
+from src.modules.auth import mailer
 from src.platform.context import CommandContext, HistoryRow
 from src.platform.pipeline import (
     CommandPipeline,
@@ -30,55 +36,65 @@ from tests.helpers import ApiClient
 TEST_DATABASE_URL = os.environ.get(
     "TEST_DATABASE_URL", "postgresql://erpcrm:erpcrm@localhost:5436/erpcrm_test"
 )
+TEST_PROD_DATABASE_URL = os.environ.get(
+    "TEST_PROD_DATABASE_URL", "postgresql://erpcrm:erpcrm@localhost:5436/erpcrm_test_prod"
+)
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 
-_url = urlsplit(TEST_DATABASE_URL)
-TEST_DB_NAME = _url.path.lstrip("/")
-# 連到維護用的 postgres 資料庫，才能 drop / create 測試資料庫
-ADMIN_DATABASE_URL = urlunsplit(_url._replace(path="/postgres"))
+
+def _db_identity(url: str) -> tuple[str, int, str]:
+    parts = urlsplit(url)
+    return (parts.hostname or "localhost", parts.port or 5432, parts.path.lstrip("/"))
+
+
+# 兩種模式的測試資料庫都會被 DROP 重建，而且一個資料庫只能有一種模式標記，絕不能是同一個。
+# 訊息只列主機、埠號與資料庫名稱，不印出含密碼的連線字串
+if _db_identity(TEST_DATABASE_URL) == _db_identity(TEST_PROD_DATABASE_URL):
+    _host, _port, _name = _db_identity(TEST_DATABASE_URL)
+    raise RuntimeError(
+        "TEST_DATABASE_URL 與 TEST_PROD_DATABASE_URL 指向同一個資料庫"
+        f"（{_host}:{_port}/{_name}），請改用不同的資料庫名稱"
+    )
+
+# 正式模式測試的金鑰：長度剛好符合下限
+TEST_SECRET_KEY = "test-secret-key-for-production-0"
 
 
 def _sqlalchemy_url(url: str) -> str:
     return url.replace("postgresql://", "postgresql+psycopg://", 1)
 
 
-@pytest.fixture(scope="session")
-def test_settings() -> Settings:
-    return Settings(
-        app=AppConfig(allowed_origins=[]),
-        database=DatabaseConfig(
-            host=_url.hostname or "localhost",
-            port=_url.port or 5432,
-            user=unquote(_url.username or ""),
-            password=unquote(_url.password or ""),
-            name=TEST_DB_NAME,
-        ),
+def _database_config(url: str) -> DatabaseConfig:
+    parts = urlsplit(url)
+    return DatabaseConfig(
+        host=parts.hostname or "localhost",
+        port=parts.port or 5432,
+        user=unquote(parts.username or ""),
+        password=unquote(parts.password or ""),
+        name=parts.path.lstrip("/"),
     )
 
 
-@pytest.fixture(scope="session")
-def db_engine() -> Iterator[Engine]:
-    with psycopg.connect(ADMIN_DATABASE_URL, autocommit=True) as conn:
-        ident = sql.Identifier(TEST_DB_NAME)
+def _recreate_database(url: str) -> Engine:
+    """重建這個測試專用資料庫並跑 goose migration。只用於 conftest 管理的測試資料庫。"""
+    parts = urlsplit(url)
+    admin_url = urlunsplit(parts._replace(path="/postgres"))
+    with psycopg.connect(admin_url, autocommit=True) as conn:
+        ident = sql.Identifier(parts.path.lstrip("/"))
         conn.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(ident))
         conn.execute(sql.SQL("CREATE DATABASE {}").format(ident))
 
     subprocess.run(
-        ["goose", "-dir", "migrations", "postgres", TEST_DATABASE_URL, "up"],
+        ["goose", "-dir", "migrations", "postgres", url, "up"],
         cwd=BACKEND_DIR,
         check=True,
         capture_output=True,
     )
-
-    engine = create_engine(_sqlalchemy_url(TEST_DATABASE_URL))
-    yield engine
-    engine.dispose()
+    return create_engine(_sqlalchemy_url(url))
 
 
-@pytest.fixture(autouse=True)
-def _truncate_tables(db_engine: Engine) -> Iterator[None]:
-    yield
-    with db_engine.begin() as conn:
+def _truncate_all(engine: Engine) -> None:
+    with engine.begin() as conn:
         tables = conn.execute(
             text(
                 "SELECT tablename FROM pg_tables "
@@ -87,7 +103,64 @@ def _truncate_tables(db_engine: Engine) -> Iterator[None]:
         ).scalars()
         names = ", ".join(f'"public"."{t}"' for t in tables)
         if names:
+            # 稽核紀錄以 trigger 拒絕 TRUNCATE；測試清空資料時在這個交易內略過 trigger
+            # （只影響這個交易，需要 superuser，測試資料庫的帳號就是）
+            conn.execute(text("SET LOCAL session_replication_role = replica"))
             conn.execute(text(f"TRUNCATE {names} CASCADE"))
+
+
+@pytest.fixture(scope="session")
+def test_settings() -> Settings:
+    return Settings(
+        app=AppConfig(allowed_origins=[]),
+        database=_database_config(TEST_DATABASE_URL),
+    )
+
+
+@pytest.fixture(scope="session")
+def db_engine() -> Iterator[Engine]:
+    engine = _recreate_database(TEST_DATABASE_URL)
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+def _truncate_tables(db_engine: Engine) -> Iterator[None]:
+    yield
+    _truncate_all(db_engine)
+
+
+@pytest.fixture(scope="session")
+def prod_settings() -> Settings:
+    """正式模式的測試設定：自架版（不必設定寄信）、寄信關閉、測試用金鑰。
+
+    只提供設定值，不會建立正式測試資料庫，也不會在測試後清空。需要連資料庫的測試
+    必須透過 `make_prod_client` 或 `prod_engine`，資料庫才會建立並在每個測試後清空。"""
+    return Settings(
+        app=AppConfig(
+            mode="production",
+            deployment="self_hosted",
+            secret_key=SecretStr(TEST_SECRET_KEY),
+            allowed_origins=[],
+        ),
+        mail=MailConfig(backend="disabled"),
+        database=_database_config(TEST_PROD_DATABASE_URL),
+    )
+
+
+@pytest.fixture(scope="session")
+def _prod_db_engine() -> Iterator[Engine]:
+    # 只有用到正式模式的測試才會建立這個資料庫
+    engine = _recreate_database(TEST_PROD_DATABASE_URL)
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def prod_engine(_prod_db_engine: Engine) -> Iterator[Engine]:
+    """正式模式測試資料庫；每個測試結束後清空（含模式標記）。"""
+    yield _prod_db_engine
+    _truncate_all(_prod_db_engine)
 
 
 def _echo(_ctx: CommandContext, payload: dict) -> str | None:
@@ -201,3 +274,42 @@ def client(test_settings: Settings, db_engine: Engine) -> Iterator[TestClient]:
 @pytest.fixture
 def api(client: TestClient) -> ApiClient:
     return ApiClient(client)
+
+
+@pytest.fixture
+def make_prod_client(
+    prod_settings: Settings, prod_engine: Engine
+) -> Iterator[Callable[..., TestClient]]:
+    """正式模式的 TestClient，使用 `prod_engine` 的資料庫，例如 `make_prod_client()`。
+
+    app 設定可覆寫，例如 `make_prod_client(deployment="cloud", mail=MailConfig(...))`；
+    覆寫後的 app 設定會重新驗證，雲端版必須同時提供 `mail`。"""
+    opened: list[TestClient] = []
+
+    def factory(*, mail: MailConfig | None = None, **app_overrides: object) -> TestClient:
+        app_config = AppConfig.model_validate(prod_settings.app.model_dump() | app_overrides)
+        settings = prod_settings.model_copy(
+            update={"app": app_config, "mail": mail or prod_settings.mail}
+        )
+        c = TestClient(build_test_app(settings), base_url="http://testserver")
+        c.__enter__()
+        opened.append(c)
+        return c
+
+    yield factory
+    for c in opened:
+        c.__exit__(None, None, None)
+
+
+@pytest.fixture
+def outbox(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, str]]:
+    """攔截寄出的信件：每封記成 `{"to", "subject", "body"}`，不真的寄出。
+
+    取代的是 `mailer.send`，呼叫端要以 `mailer.send(...)` 取用才會被攔截。"""
+    sent: list[dict[str, str]] = []
+
+    def fake_send(_settings: Settings, to: str, subject: str, body: str) -> None:
+        sent.append({"to": to, "subject": subject, "body": body})
+
+    monkeypatch.setattr(mailer, "send", fake_send)
+    return sent

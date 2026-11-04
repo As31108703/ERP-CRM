@@ -1,8 +1,15 @@
-"""冪等收據：Idempotency-Key 綁定 `{path, body, expected}` 的摘要，重送時回傳原結果。"""
+"""冪等收據：Idempotency-Key 綁定請求摘要，重送時回傳原結果。
+
+- 模擬模式：範圍 `(session, key)`，摘要綁定 `{path, body, expected}`，每個 session 最多 500 張；
+- 正式模式：範圍 `(auth_session, company, key)`，摘要綁定 `{path, body}`，沒有張數上限，
+  保留 24 小時後由保留排程清除（`purge_production`）。`expected_version`／`version` 是命令
+  執行前後的公司序號 `workspace.seq`。正式模式的收據不經過 ORM（`session_id` 為 NULL），
+  一律以 Core 查詢讀寫。
+"""
 
 import uuid
-from datetime import datetime
-from typing import Literal, TypedDict
+from datetime import datetime, timedelta
+from typing import Any, TypedDict
 
 from sqlalchemy import BigInteger, Column, DateTime, FetchedValue, delete, func, insert, select
 from sqlmodel import Field, Session, SQLModel
@@ -13,7 +20,12 @@ RECEIPT_CAP = 500
 PRUNE_KEEP = 100
 
 
+PRODUCTION_TTL = timedelta(hours=24)
+
+
 class ReceiptRow(SQLModel, table=True):
+    """模擬模式的收據（ORM 以 `(session_id, key)` 識別；資料庫的主鍵是 seq）。"""
+
     __tablename__ = "receipt"
 
     session_id: uuid.UUID = Field(primary_key=True)
@@ -32,6 +44,9 @@ class ReceiptRow(SQLModel, table=True):
         default=None,
         sa_column=Column(BigInteger, server_default=FetchedValue(), nullable=False),
     )
+    # 正式模式的範圍（模擬模式為 None）
+    auth_session_id: uuid.UUID | None = None
+    company_id: uuid.UUID | None = None
 
 
 class ReceiptOut(TypedDict):
@@ -42,7 +57,8 @@ class ReceiptOut(TypedDict):
     action: str
     result: str | None
     created_at: str
-    simulation: Literal[True]
+    # 模擬模式為 True，正式模式為 False
+    simulation: bool
 
 
 def to_out(row: ReceiptRow) -> ReceiptOut:
@@ -83,3 +99,86 @@ def prune(db: Session, session_id: uuid.UUID, keep: int = PRUNE_KEEP) -> None:
         .where(seq.not_in(recent))
         .execution_options(synchronize_session=False)
     )
+
+
+# --- 正式模式 ------------------------------------------------------------------------
+
+_TABLE = ReceiptRow.__table__
+
+
+def find_production(
+    db: Session, auth_session_id: uuid.UUID, company_id: uuid.UUID, key: str
+) -> dict[str, Any] | None:
+    """`(工作階段, 公司, key)` 的收據；超過 24 小時尚未清除的也視為不存在。"""
+    c = _TABLE.c
+    row = (
+        db.execute(
+            select(_TABLE).where(
+                c.auth_session_id == auth_session_id,
+                c.company_id == company_id,
+                c.key == key,
+                c.created_at > clock.utcnow() - PRODUCTION_TTL,
+            )
+        )
+        .mappings()
+        .first()
+    )
+    return dict(row) if row is not None else None
+
+
+def record_production(
+    db: Session,
+    *,
+    auth_session_id: uuid.UUID,
+    company_id: uuid.UUID,
+    key: str,
+    hash: str,
+    expected_version: int,
+    version: int,
+    action: str,
+    result: str | None,
+    created_at: datetime,
+) -> dict[str, Any]:
+    values = {
+        "session_id": None,
+        "auth_session_id": auth_session_id,
+        "company_id": company_id,
+        "key": key,
+        "hash": hash,
+        "expected_version": expected_version,
+        "version": version,
+        "action": action,
+        "result": result,
+        "created_at": created_at,
+    }
+    # 過期但尚未清除的同一把 key 先刪除，再寫入新的
+    c = _TABLE.c
+    db.execute(
+        delete(_TABLE).where(
+            c.auth_session_id == auth_session_id, c.company_id == company_id, c.key == key
+        )
+    )
+    db.execute(insert(_TABLE).values(**values))
+    return values
+
+
+def production_out(row: dict[str, Any]) -> ReceiptOut:
+    return {
+        "id": row["key"],
+        "hash": row["hash"],
+        "expected_version": row["expected_version"],
+        "version": row["version"],
+        "action": row["action"],
+        "result": row["result"],
+        "created_at": clock.iso(row["created_at"]),
+        "simulation": False,
+    }
+
+
+def purge_production(db: Session, now: datetime) -> int:
+    """刪除超過 24 小時的正式模式收據，回傳筆數。呼叫端負責提交。"""
+    c = _TABLE.c
+    result = db.execute(
+        delete(_TABLE).where(c.auth_session_id.is_not(None), c.created_at <= now - PRODUCTION_TTL)
+    )
+    return result.rowcount

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, watchEffect } from "vue";
 import { useRoute } from "vue-router";
+import { useAuthStore } from "../stores/auth";
 import { usePreferencesStore } from "../stores/preferences";
 import { useWorkspaceStore } from "../stores/workspace";
 import CommandBar from "./CommandBar.vue";
@@ -17,19 +18,27 @@ const emit = defineEmits<{ search: []; "quick-create": [] }>();
 const store = useWorkspaceStore();
 const prefs = usePreferencesStore();
 const route = useRoute();
+const auth = useAuthStore();
+
+/** 正式模式登入後一律用工作台版面（公司資料由 Task 10 的頁面呈現）。 */
+const appLayout = computed(() => store.hasWorkspace || (auth.isProduction && auth.isAuthenticated));
 
 const preview = computed(() => prefs.previewThemeDef);
 
 watchEffect(() => {
-  const ws = store.view?.workspace;
   const page = typeof route.meta.title === "string" ? route.meta.title : "";
+  if (auth.isProduction) {
+    document.title = `${auth.activeCompany?.name || store.companyView?.company.name || page || "星軌 ERP-CRM"}｜正式環境`;
+    return;
+  }
+  const ws = store.view?.workspace;
   const head = ws?.company_name || page || "星軌 ERP-CRM";
   document.title = `${head}｜${store.view?.expires_at ? "公開 SIM 試用" : "SIM 自架工作台"}`;
 });
 </script>
 
 <template>
-  <div class="shell" :class="store.hasWorkspace ? 'app-layout' : 'welcome-layout'">
+  <div class="shell" :class="appLayout ? 'app-layout' : 'welcome-layout'">
     <a class="shell__skip" href="#main">跳到主要內容</a>
     <GlobalLoadingBar />
     <CommandBar class="shell__bar" @search="emit('search')" @quick-create="emit('quick-create')" />

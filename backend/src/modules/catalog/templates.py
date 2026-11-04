@@ -4,10 +4,17 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from src.core import twd
 from src.core.problem import Problem, ensure
-from src.platform.registry import MODULE_DEPENDENCIES, MODULES
+from src.platform.registry import MODULE_DEPENDENCIES, MODULES, production_ready_modules
 
 DEFAULT_CONFIG: dict[str, Any] = {"currency": "SIM", "simulation": True, "real_finance": False}
+# 正式模式的公司以新臺幣記帳，不是模擬資料；子專案 1 沒有任何真實金流（付款在子專案 3）
+PRODUCTION_CONFIG: dict[str, Any] = {
+    "currency": twd.CURRENCY,
+    "simulation": False,
+    "real_finance": False,
+}
 
 
 class Terminology(BaseModel):
@@ -38,11 +45,21 @@ class Template(BaseModel):
     sample: Sample
     version: int = 1
 
-    def public(self) -> dict[str, Any]:
-        """`GET /api/templates` 的單一範本：未設定的選填示範欄位不輸出。"""
+    def public(self, *, production: bool = False) -> dict[str, Any]:
+        """`GET /api/templates` 的單一範本：未設定的選填示範欄位不輸出。
+
+        正式模式只列出 production_ready 的模組。"""
         out = self.model_dump(exclude_none=True)
         out["module_dependencies"] = {k: list(v) for k, v in MODULE_DEPENDENCIES.items()}
         out["default_config"] = dict(DEFAULT_CONFIG)
+        if production:
+            # 正式模式：只有 production_ready 的模組與它們之間的相依，幣別是新臺幣
+            out["modules"] = _production_modules(self.modules)
+            ready = set(production_ready_modules())
+            out["module_dependencies"] = {
+                k: list(v) for k, v in MODULE_DEPENDENCIES.items() if k in ready
+            }
+            out["default_config"] = dict(PRODUCTION_CONFIG)
         return out
 
 
@@ -210,22 +227,42 @@ _ALL: list[Template] = [
 
 TEMPLATES: dict[str, Template] = {t.id: t for t in _ALL}
 
+# 正式模式提供的範本（產品決定，細部設計 §9 第 5 點）；模組再依 production_ready 篩選
+PRODUCTION_TEMPLATES = ("retail", "manufacturing")
 
-def get_template(industry: object) -> Template:
-    """找不到範本時拋出 422 industry_invalid。"""
+
+def _production_modules(modules: list[str]) -> list[str]:
+    ready = set(production_ready_modules())
+    return [m for m in modules if m in ready]
+
+
+def available_templates(*, production: bool) -> list[Template]:
+    if production:
+        return [TEMPLATES[t] for t in PRODUCTION_TEMPLATES]
+    return list(TEMPLATES.values())
+
+
+def get_template(industry: object, *, production: bool = False) -> Template:
+    """找不到範本（正式模式另限 PRODUCTION_TEMPLATES）時拋出 422 industry_invalid。"""
     template = TEMPLATES.get(industry) if isinstance(industry, str) else None
-    if template is None:
+    if template is None or (production and template.id not in PRODUCTION_TEMPLATES):
         raise Problem(422, "industry_invalid", "無效產業範本")
     return template
 
 
-def resolve_modules(industry: str, modules: list[str] | None) -> list[str]:
-    """依範本決定啟用模組：未指定時用範本預設；指定時須為不重複的已知模組且相依齊全。"""
-    template = get_template(industry)
-    selected: object = template.modules if modules is None else modules
+def resolve_modules(
+    industry: str, modules: list[str] | None, *, production: bool = False
+) -> list[str]:
+    """依範本決定啟用模組：未指定時用範本預設；指定時須為不重複的已知模組且相依齊全。
+
+    正式模式只能選 production_ready 的模組，範本預設也只保留這些模組。"""
+    template = get_template(industry, production=production)
+    allowed = production_ready_modules() if production else list(MODULES)
+    default = _production_modules(template.modules) if production else template.modules
+    selected: object = default if modules is None else modules
     if not (
         isinstance(selected, list)
-        and all(isinstance(m, str) and m in MODULES for m in selected)
+        and all(isinstance(m, str) and m in allowed for m in selected)
         and len(set(selected)) == len(selected)
     ):
         raise Problem(422, "module_invalid", "無效模組")

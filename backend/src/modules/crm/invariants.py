@@ -1,8 +1,10 @@
 """CRM 一致性檢查（B§2 validateWorld 的筆數上限與參照、validateIntegrity 的失單原因與報價）。"""
 
 import uuid
+from typing import Any
 
-from sqlalchemy import func
+from sqlalchemy import event, func
+from sqlalchemy.orm import Session as OrmSession
 from sqlmodel import Session, select
 
 from src.core.money import check_int
@@ -16,11 +18,22 @@ from src.modules.crm.service import (
     list_quotes,
     quote_digest,
 )
-from src.platform.records import LOST, RECORD_LIMIT, check_record_limit, crm_record_missing
+from src.platform.records import (
+    LOST,
+    PRODUCTION,
+    check_record_limit,
+    crm_record_missing,
+    record_limit,
+    session_mode,
+    within_limit,
+)
 
 
 def check_record_limits(db: Session, workspace_id: str) -> None:
-    """每個通用紀錄集合與報價各最多 500 筆，否則 422 record_limit。"""
+    """每個通用紀錄集合與報價各最多 500 筆（正式模式依 APP__RECORD_LIMIT，預設不限制），
+    否則 422 record_limit。"""
+    if record_limit(db) is None:
+        return
     stmt = (
         select(func.count())
         .select_from(CrmRecordRow)
@@ -28,7 +41,7 @@ def check_record_limits(db: Session, workspace_id: str) -> None:
         .group_by(CrmRecordRow.collection)  # type: ignore[arg-type]
     )
     ensure(
-        all(n <= RECORD_LIMIT for n in db.execute(stmt).scalars()),
+        all(within_limit(db, n) for n in db.execute(stmt).scalars()),
         422,
         "record_limit",
         "紀錄超出上限",
@@ -38,7 +51,15 @@ def check_record_limits(db: Session, workspace_id: str) -> None:
 
 def check_references(db: Session, workspace_id: str) -> None:
     """contacts、deals、cases、tasks、milestones 的 customer_id／case_id，以及報價的 case_id，
-    都必須指向同工作區對應集合的紀錄，否則 404 record_missing。客戶本身的參照不檢查（照 B§2）。"""
+    都必須指向同工作區對應集合的紀錄，否則 404 record_missing。客戶本身的參照不檢查（照 B§2）。
+
+    正式模式沒有筆數上限，不載入整家公司的紀錄：只檢查這個 Session 建立或修改過的紀錄
+    （flush 事件自動收集，見 `_collect_touched`），參照以主鍵 (workspace_id, id) 查詢。
+    正式模式不提供刪除，也沒有報價，既有紀錄的參照只會因這次寫入的紀錄而改變。
+    Session 沒有標記模式時視為未知，走下面的完整檢查。"""
+    if session_mode(db) == PRODUCTION:
+        _check_touched_references(db)
+        return
     rows = all_records(db, workspace_id)
     customers = {r.id for r in rows if r.collection == "customers"}
     cases = {r.id for r in rows if r.collection == "cases"}
@@ -51,6 +72,42 @@ def check_references(db: Session, workspace_id: str) -> None:
             raise crm_record_missing()
     for q in list_quotes(db, workspace_id):
         if q.case_id not in cases:
+            raise crm_record_missing()
+
+
+# 正式模式：這個 Session 寫入過的 crm 紀錄主鍵 `{(workspace_id, id)}`
+TOUCHED_KEY = "crm_touched_records"
+
+
+@event.listens_for(OrmSession, "before_flush")
+def _collect_touched(session: OrmSession, _context: Any, _instances: Any) -> None:
+    """每次 flush 前，把 Session 中新增或修改的 `CrmRecordRow` 記進 `session.info`。
+
+    由 ORM 的工作單元機械收集，不依賴寫入路徑自行登記；任何以 ORM 寫入 crm 紀錄的路徑都會
+    被涵蓋。只在正式模式收集，模擬模式不受影響。"""
+    if session_mode(session) != PRODUCTION:
+        return
+    touched: set[tuple[uuid.UUID, uuid.UUID]] = session.info.setdefault(TOUCHED_KEY, set())
+    for obj in (*session.new, *session.dirty):
+        if isinstance(obj, CrmRecordRow):
+            touched.add((obj.workspace_id, obj.id))
+
+
+def _refers_to(db: Session, workspace_id: uuid.UUID, ref: uuid.UUID, collection: str) -> bool:
+    target = db.get(CrmRecordRow, {"workspace_id": workspace_id, "id": ref})
+    return target is not None and target.collection == collection
+
+
+def _check_touched_references(db: Session) -> None:
+    for workspace_id, record_id in sorted(db.info.get(TOUCHED_KEY, ())):
+        row = db.get(CrmRecordRow, {"workspace_id": workspace_id, "id": record_id})
+        if row is None or row.collection == "customers":
+            continue
+        if row.customer_id is not None and not _refers_to(
+            db, workspace_id, row.customer_id, "customers"
+        ):
+            raise crm_record_missing()
+        if row.case_id is not None and not _refers_to(db, workspace_id, row.case_id, "cases"):
             raise crm_record_missing()
 
 

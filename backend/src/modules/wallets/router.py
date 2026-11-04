@@ -4,7 +4,8 @@ from fastapi import APIRouter, Depends, Request
 
 from src.modules.catalog.seed import SEED_WALLETS, register_seeder
 from src.modules.wallets import invariants, service, snapshot
-from src.platform import records, registry
+from src.platform import commands, records, registry
+from src.platform.commands import Command
 from src.platform.pipeline import CommandPipeline, MutationResponse, get_pipeline, raw_body
 from src.platform.records import Handler
 
@@ -23,6 +24,12 @@ SPEC = registry.ModuleSpec(
     id_paths=("wallets", "ledger"),
 )
 registry.register(SPEC)
+# 錢包是模擬幣，整個模組只在模擬模式提供（正式金流在子專案 3）
+commands.register(
+    MODULE,
+    Command("wallet.create", "wallets:write", "create", simulation_only=True),
+    Command("wallet.fund", "wallets:write", "transition", simulation_only=True),
+)
 register_seeder(MODULE, service.seed_wallets, order=SEED_WALLETS)
 
 router = APIRouter(prefix="/api/v1/wallets")

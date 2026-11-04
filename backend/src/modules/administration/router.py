@@ -43,6 +43,8 @@ from src.modules.administration.shifts import (
 )
 from src.modules.administration.staff import create_staff, update_staff
 from src.modules.administration.units import create_unit, update_unit
+from src.platform import commands
+from src.platform.commands import Command
 from src.platform.context import CommandContext
 from src.platform.pipeline import (
     CommandPipeline,
@@ -99,7 +101,50 @@ HANDLERS: dict[str, Callable[[CommandContext, dict[str, Any]], str | None]] = {
     "office.notice.restore": restore_notice,
 }
 
-router = APIRouter(prefix="/api/v1/administration")
+# 行政模組（含示範資料）只在模擬模式提供
+commands.register(
+    MODULE,
+    Command("office.enable", "administration:write", "system", simulation_only=True),
+    Command("office.unit.create", "administration:write", "create", simulation_only=True),
+    Command("office.unit.update", "administration:write", "update", simulation_only=True),
+    Command("office.staff.create", "administration:write", "create", simulation_only=True),
+    Command("office.staff.update", "administration:write", "update", simulation_only=True),
+    Command("office.shift.create", "administration:write", "create", simulation_only=True),
+    Command("office.shift.update", "administration:write", "update", simulation_only=True),
+    Command("office.shift.cancel", "administration:write", "transition", simulation_only=True),
+    Command("office.shift.complete", "administration:write", "transition", simulation_only=True),
+    Command("office.shift.copy_week", "administration:write", "create", simulation_only=True),
+    Command("office.attendance.create", "administration:write", "create", simulation_only=True),
+    Command("office.attendance.update", "administration:write", "update", simulation_only=True),
+    Command("office.attendance.void", "administration:write", "transition", simulation_only=True),
+    Command("office.reservation.create", "administration:write", "create", simulation_only=True),
+    Command("office.reservation.update", "administration:write", "update", simulation_only=True),
+    Command(
+        "office.reservation.return", "administration:write", "transition", simulation_only=True
+    ),
+    Command(
+        "office.reservation.cancel", "administration:write", "transition", simulation_only=True
+    ),
+    Command("office.request.create", "administration:write", "create", simulation_only=True),
+    Command("office.request.update", "administration:write", "update", simulation_only=True),
+    Command("office.request.submit", "administration:write", "transition", simulation_only=True),
+    Command("office.request.return", "administration:write", "transition", simulation_only=True),
+    Command("office.request.withdraw", "administration:write", "transition", simulation_only=True),
+    Command("office.request.prepare", "administration:write", "transition", simulation_only=True),
+    Command("office.demo.create", "administration:write", "system", simulation_only=True),
+    Command("office.equipment.create", "administration:write", "create", simulation_only=True),
+    Command("office.equipment.update", "administration:write", "update", simulation_only=True),
+    Command("office.notice.create", "administration:write", "create", simulation_only=True),
+    Command("office.notice.update", "administration:write", "update", simulation_only=True),
+    Command("office.notice.archive", "administration:write", "transition", simulation_only=True),
+    Command("office.notice.restore", "administration:write", "transition", simulation_only=True),
+)
+
+# 讀取路由也一併關閉；依賴在 touch_session 之前執行
+router = APIRouter(
+    prefix="/api/v1/administration",
+    dependencies=[Depends(commands.available(MODULE, simulation_only=True))],
+)
 Pipeline = Depends(get_pipeline)
 Raw = Depends(raw_body)
 Touch = Depends(touch_session)

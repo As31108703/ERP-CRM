@@ -2,6 +2,7 @@
 import { computed, nextTick, ref, watch } from "vue";
 import { RouterLink, useRoute } from "vue-router";
 import type { GuideStepView } from "../api/types";
+import { useAuthStore } from "../stores/auth";
 import { useGuideStore } from "../stores/guide";
 import { useWorkspaceStore } from "../stores/workspace";
 import { ICONS, MODULE_LABELS } from "./icons";
@@ -30,9 +31,46 @@ interface NavGroup {
 const store = useWorkspaceStore();
 const guide = useGuideStore();
 const route = useRoute();
+const auth = useAuthStore();
+
+/**
+ * 正式模式的選單：只列目前公司權限允許的項目，模擬專用的功能一律不顯示。
+ * 有記帳事務所的帳號另有事務所的項目（客戶清單是記帳士的首頁）。
+ */
+const productionGroups = computed<NavGroup[]>(() => {
+  const groups: NavGroup[] = [];
+  const view = store.companyView;
+  if (auth.activeCompanyId && view) {
+    const perms = new Set(view.permissions);
+    // 記帳士在客戶公司時，首頁是事務所的客戶清單（列在下方事務所的項目）
+    const items: NavItem[] = auth.inClientCompany ? [] : [{ key: "overview", label: "首頁", to: "/overview", icon: "overview" }];
+    if (view.modules.includes("crm") && perms.has("crm:read")) items.push({ key: "m-crm", label: "客戶管理", to: "/m/crm", icon: "crm" });
+    if (perms.has("company:read")) {
+      items.push({ key: "company", label: "公司資料", to: "/company", icon: "company" });
+      items.push({ key: "members", label: "成員與權限", to: "/company/members", icon: "members" });
+    }
+    if (auth.isCloud && perms.has("company:manage_engagements")) {
+      items.push({ key: "engagements", label: "委任記帳", to: "/company/engagements", icon: "engagements" });
+    }
+    if (perms.has("audit:read")) items.push({ key: "audit", label: "操作紀錄", to: "/company/audit", icon: "audit", testid: "audit-nav" });
+    groups.push({ title: view.company.name || "公司", code: "CO", items });
+  }
+  if (auth.isCloud) {
+    for (const firm of auth.firms) {
+      const items: NavItem[] = [{ key: `firm-${firm.id}`, label: "客戶清單", to: `/firm/${firm.id}`, icon: "clients" }];
+      if (firm.role === "firm_owner") {
+        items.push({ key: `firm-eng-${firm.id}`, label: "委任與邀請", to: `/firm/${firm.id}/engagements`, icon: "engagements" });
+      }
+      items.push({ key: `firm-mem-${firm.id}`, label: "事務所同仁", to: `/firm/${firm.id}/members`, icon: "firm" });
+      groups.push({ title: firm.name, code: "FIRM", items });
+    }
+  }
+  return groups;
+});
 
 /** 完整模式的選單；引導模式的「其他功能」也由它攤平而來，不另外維護清單。 */
 const fullGroups = computed<NavGroup[]>(() => {
+  if (auth.isProduction) return productionGroups.value;
   const ws = store.view?.workspace;
   if (!ws) {
     return [
@@ -201,7 +239,7 @@ watch(
         </li>
       </ul>
     </div>
-    <p class="rail__foot">每位訪客獨立 · 只保存模擬資料</p>
+    <p v-if="!auth.isProduction" class="rail__foot">每位訪客獨立 · 只保存模擬資料</p>
   </nav>
 </template>
 

@@ -4,7 +4,8 @@ from fastapi import APIRouter, Depends, Request
 
 from src.modules.catalog.seed import SEED_MANUFACTURING, register_seeder
 from src.modules.manufacturing import invariants, service, snapshot
-from src.platform import records, registry
+from src.platform import commands, records, registry
+from src.platform.commands import Command
 from src.platform.pipeline import CommandPipeline, MutationResponse, get_pipeline, raw_body
 from src.platform.records import Handler
 
@@ -27,6 +28,15 @@ SPEC = registry.ModuleSpec(
     id_paths=("boms", "work_orders"),
 )
 registry.register(SPEC)
+commands.register(
+    MODULE,
+    Command("bom.create", "manufacturing:write", "create"),
+    Command("workOrder.create", "manufacturing:write", "create"),
+    Command("workOrder.reserve", "manufacturing:write", "transition"),
+    Command("workOrder.start", "manufacturing:write", "transition"),
+    Command("workOrder.complete", "manufacturing:write", "transition"),
+    Command("workOrder.cancel", "manufacturing:write", "transition"),
+)
 register_seeder(MODULE, service.seed_manufacturing, order=SEED_MANUFACTURING)
 
 router = APIRouter(prefix="/api/v1/manufacturing")

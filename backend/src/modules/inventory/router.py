@@ -4,7 +4,8 @@ from fastapi import APIRouter, Depends, Request
 
 from src.modules.catalog.seed import SEED_PRODUCTS, register_seeder
 from src.modules.inventory import invariants, service, snapshot
-from src.platform import records, registry
+from src.platform import commands, records, registry
+from src.platform.commands import Command
 from src.platform.pipeline import CommandPipeline, MutationResponse, get_pipeline, raw_body
 from src.platform.records import Handler
 
@@ -24,6 +25,12 @@ SPEC = registry.ModuleSpec(
     id_paths=("products", "purchases"),
 )
 registry.register(SPEC)
+commands.register(
+    MODULE,
+    Command("product.create", "inventory:write", "create"),
+    Command("product.update", "inventory:write", "update"),
+    Command("inventory.receive", "inventory:write", "create"),
+)
 register_seeder(MODULE, service.seed_products, order=SEED_PRODUCTS)
 
 router = APIRouter(prefix="/api/v1/inventory")

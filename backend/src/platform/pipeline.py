@@ -3,6 +3,23 @@
 同一個 session 的寫入以 `SELECT … FOR UPDATE` 鎖住 session 列而依序執行；
 速率計數在鎖內先寫入，其餘步驟包在 SAVEPOINT 裡，任何一步失敗都只回滾 SAVEPOINT，
 因此失敗的請求仍會計入速率限制，但業務資料、版本號、history 與收據完全不變。
+
+正式模式（`APP__MODE=production`）走另一條分支，模擬模式的順序與行為不變：
+1. 功能可用性（命令表，`commands.require_available`）；
+2. `erpcrm_auth` → `auth_session` → 帳號（401 auth_required）；
+3. 帳號速率（`APP__RATE_LIMIT_PER_MINUTE`）；2–3 在獨立的交易提交，之後失敗也計入速率；
+4. 寫入：Origin 與 CSRF（`auth_session.csrf`）；
+5. `X-Company-Id`：缺少或不是 UUID 時 422 company_required；
+6. 有效角色（`permissions.effective_roles`），不是成員時 404 company_missing；
+7. 寫入：`SELECT … FOR UPDATE` 鎖住公司的 workspace 列（同一家公司的寫入依序執行），
+   取得鎖之後重新計算有效角色（並行的成員異動同樣鎖這一列，已經提交）；
+8. 權限（命令宣告的 permission，讀取依賴指定的 permission），403 permission_denied；
+   之後是模組閘（403 module_disabled）；
+9. Idempotency-Key：收據範圍 `(auth_session, company, key)`，保留 24 小時、沒有張數上限；
+10. body；11. handler；12. `workspace.seq` 加 1，history 的 seq 與 version 都記這個值；
+13. 一致性檢查：略過工作區大小，集合筆數上限改用 `APP__RECORD_LIMIT`（預設不限制）；
+14. 稽核紀錄（`audit.command`）；15. 收據。全部在同一個交易，任何一步失敗整筆回滾。
+提交之後才以背景工作寄出 handler 排入的信（`ctx.mails`）。
 """
 
 import hmac
@@ -10,11 +27,16 @@ import json
 import re
 import uuid
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, NoReturn, TypedDict, TypeVar
 
-from fastapi import Request
+import psycopg
+from fastapi import BackgroundTasks, Request, Response
+from loguru import logger
+from sqlalchemy import text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import DBAPIError
 from sqlmodel import Session, select
 
 from src.config.settings import Settings
@@ -23,7 +45,10 @@ from src.core.canonical import digest
 from src.core.ids import token_hex
 from src.core.problem import Problem, ensure
 from src.middleware.session import hash_token, request_scheme, session_token
-from src.platform import invariants, ratelimit, receipts
+from src.modules.auth import service as auth_service
+from src.modules.auth import throttle as auth_throttle
+from src.modules.auth.entity import AccountRow, AuthSessionRow
+from src.platform import audit, commands, invariants, permissions, ratelimit, receipts, records
 from src.platform.context import CommandContext, HistoryRow, WorkspaceRow, WorkspaceSessionRow
 from src.platform.receipts import RECEIPT_CAP, ReceiptOut, ReceiptRow
 
@@ -33,8 +58,16 @@ _KEY_RE = re.compile(r"[A-Za-z0-9_-]{8,100}", re.ASCII)
 _VERSION_RE = re.compile(r"[0-9]+", re.ASCII)
 # 版本號存在 int 欄位，超過這個長度的數字不可能相符，直接視為過期，避免轉換超長字串
 _VERSION_MAX_DIGITS = 18
+# 正式模式每個請求以 `X-Company-Id` 指定公司（標準的 8-4-4-4-12 UUID 寫法）
+COMPANY_HEADER = "x-company-id"
+_UUID_RE = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.ASCII | re.IGNORECASE
+)
+# 沒有指定權限的讀取（touch_session）在正式模式需要的權限
+READ_PERMISSION = "company:read"
 
 Handler = Callable[[CommandContext, dict[str, Any]], str | None]
+AuthHandler = Callable[[auth_service.AuthContext, dict[str, Any]], Any]
 T = TypeVar("T")
 
 
@@ -133,7 +166,13 @@ def begin_consistent_read(db: Session, row: WorkspaceSessionRow) -> None:
 
 def touch_session(request: Request) -> Iterator[CommandContext]:
     """GET 用的 FastAPI 依賴：計入速率限制、更新最後存取時間並提交，
-    再以單一 REPEATABLE READ 交易交出唯讀用的 context。"""
+    再以單一 REPEATABLE READ 交易交出唯讀用的 context。
+
+    正式模式改走 `company_read(READ_PERMISSION)`：以 `erpcrm_auth` 確認帳號與公司，
+    不建立模擬 session。"""
+    if _settings(request).app.mode == "production":
+        yield from _production_read(request, READ_PERMISSION)
+        return
     with Session(request.app.state.engine, expire_on_commit=False) as db:
         try:
             row = lock_session(db, session_token(request), clock.utcnow())
@@ -188,14 +227,174 @@ def _parse_json(raw: bytes) -> Any:
 
 def check_origin_csrf(request: Request, settings: Settings, row: WorkspaceSessionRow) -> None:
     """寫入請求的 Origin 與 CSRF 檢查（命令管線第 4–5 步，偏好寫入共用）。"""
+    check_origin(request, settings)
+    check_csrf(request, row.csrf)
+
+
+def check_origin(request: Request, settings: Settings) -> None:
     ensure(_origin_ok(request, settings), 403, "origin_invalid", "拒絕跨來源寫入")
+
+
+def check_csrf(request: Request, expected: str) -> None:
     csrf = request.headers.get("x-csrf-token", "")
     ensure(
-        hmac.compare_digest(csrf.encode("utf-8"), row.csrf.encode("utf-8")),
+        hmac.compare_digest(csrf.encode("utf-8"), expected.encode("utf-8")),
         403,
         "csrf_invalid",
         "工作區驗證失敗",
     )
+
+
+# 交易因鎖衝突被資料庫中止：請求本身沒有錯，稍後重試即可
+_RETRYABLE = (psycopg.errors.DeadlockDetected, psycopg.errors.LockNotAvailable)
+_RETRY_AFTER_MS = 1000
+
+
+@contextmanager
+def retry_on_lock_conflict() -> Iterator[None]:
+    """死結或鎖逾時轉成 429 rate_limit（稍後再試），不會變成 500。"""
+    try:
+        yield
+    except DBAPIError as exc:
+        if isinstance(exc.orig, _RETRYABLE):
+            # 只記錯誤類型，不記 SQL、參數或任何請求資料
+            logger.warning("資料庫鎖衝突（{}），回 429 請稍後再試", type(exc.orig).__name__)
+            raise Problem(429, "rate_limit", "操作較密集，請稍候再試", _RETRY_AFTER_MS) from None
+        raise
+
+
+def company_header(request: Request) -> uuid.UUID:
+    """`X-Company-Id`；缺少或不是 UUID 時 422 company_required。"""
+    raw = request.headers.get(COMPANY_HEADER, "").strip()
+    if _UUID_RE.fullmatch(raw) is None:
+        raise Problem(422, "company_required", "請先選擇公司")
+    return uuid.UUID(raw)
+
+
+def _production_account(request: Request, settings: Settings) -> tuple[AccountRow, AuthSessionRow]:
+    """正式模式第 2–3 步：帳號（401 auth_required）與帳號速率。在獨立的交易提交，
+    之後的步驟失敗也計入速率；超過上限（429）的請求不計數。"""
+    with retry_on_lock_conflict(), Session(request.app.state.engine, expire_on_commit=False) as db:
+        try:
+            account, auth_session = auth_service.require_account(
+                request, db, rate_limit=settings.app.rate_limit_per_minute
+            )
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+    return account, auth_session
+
+
+def load_company(db: Session, company_id: uuid.UUID, *, lock: bool = False) -> WorkspaceRow:
+    """正式模式的公司（未封存）；`lock` 時以 `SELECT … FOR UPDATE` 鎖住。不存在時 404。"""
+    stmt = (
+        select(WorkspaceRow)
+        .where(
+            WorkspaceRow.id == company_id,
+            WorkspaceRow.tax_id.is_not(None),  # type: ignore[union-attr]
+            WorkspaceRow.archived_at.is_(None),  # type: ignore[union-attr]
+        )
+        .execution_options(populate_existing=True)
+    )
+    if lock:
+        stmt = stmt.with_for_update()
+    workspace = db.exec(stmt).first()
+    if workspace is None:
+        raise permissions.company_missing()
+    return workspace
+
+
+def company_context(
+    db: Session,
+    settings: Settings,
+    account: AccountRow,
+    auth_session: AuthSessionRow,
+    company_id: uuid.UUID,
+    *,
+    lock: bool,
+) -> CommandContext:
+    """正式模式第 6–7 步：有效角色（不是成員時 404 company_missing），寫入時鎖住公司列。
+
+    先確認是成員才加鎖，非成員無法藉由請求鎖住別人的公司；取得鎖之後重新計算角色，
+    讓同時進行的成員異動（同樣鎖公司列）在權限檢查之前生效。"""
+    deployment = settings.app.deployment
+    roles, firm_id = permissions.effective_roles(db, account.id, company_id, deployment=deployment)
+    workspace = load_company(db, company_id, lock=lock)
+    if lock:
+        roles, firm_id = permissions.effective_roles(
+            db, account.id, company_id, deployment=deployment
+        )
+    # 一致性檢查的筆數上限（見 records.record_limit）與模式（見 records.session_mode）
+    db.info[records.PRODUCTION_LIMIT_KEY] = settings.app.record_limit
+    db.info[records.MODE_KEY] = records.PRODUCTION
+    return CommandContext(
+        db=db,
+        session_row=None,
+        workspace=workspace,
+        now=clock.utcnow(),
+        settings=settings,
+        mode="production",
+        account=account,
+        auth_session=auth_session,
+        roles=roles,
+        firm_id=firm_id,
+    )
+
+
+_SESSION_UNDER_LOCK = text("SELECT csrf FROM auth_session WHERE id = :id FOR SHARE")
+
+
+def recheck_session(db: Session, request: Request, auth_session: AuthSessionRow) -> None:
+    """寫入時在公司列鎖之內重新確認工作階段（鎖的順序：公司列 → 工作階段列）。
+
+    第 2–3 步在另一個交易提交，之後工作階段可能被並行的請求作廢（登出、改密碼、再次驗證
+    失敗過多）或輪換 csrf（切換公司）。以 `FOR SHARE` 讀取：不存在時 401 auth_required，
+    並以最新的 csrf 重新比對；作廢工作階段的請求會等到這個命令提交之後才刪除它。"""
+    row = db.execute(_SESSION_UNDER_LOCK, {"id": auth_session.id}).first()
+    if row is None:
+        raise Problem(401, "auth_required", "請先登入")
+    check_csrf(request, row.csrf)
+
+
+def _production_read(request: Request, permission: str) -> Iterator[CommandContext]:
+    """正式模式的讀取：帳號 → 帳號速率 → `X-Company-Id` → 有效角色 → 權限，
+    之後以單一 REPEATABLE READ 交易交出唯讀用的 context（不加鎖、不寫入）。"""
+    settings = _settings(request)
+    account, auth_session = _production_account(request, settings)
+    company_id = company_header(request)
+    with Session(request.app.state.engine, expire_on_commit=False) as db:
+        db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+        ctx = company_context(db, settings, account, auth_session, company_id, lock=False)
+        permissions.check(ctx, permission)
+        yield ctx
+
+
+def company_read(permission: str) -> Callable[[Request], Iterator[CommandContext]]:
+    """讀取路由的 FastAPI 依賴：正式模式依上列順序檢查並要求 `permission`；
+    模擬模式與 `touch_session` 相同。
+    用法：`ctx: CommandContext = Depends(company_read("crm:read"))`。
+
+    功能可用性由路由或 router 的 `available(...)` 依賴負責（在這個依賴之前執行）。"""
+
+    def dependency(request: Request) -> Iterator[CommandContext]:
+        if _settings(request).app.mode != "production":
+            yield from touch_session(request)
+            return
+        yield from _production_read(request, permission)
+
+    return dependency
+
+
+def _deliver_mails(
+    settings: Settings, mails: list[tuple[str, str, str]], background: BackgroundTasks | None
+) -> None:
+    """提交之後寄出 handler 排入的信；有背景工作時在回應送出後才寄。"""
+    for to, subject, content in mails:
+        if background is not None:
+            background.add_task(auth_service.deliver, settings, to, subject, content)
+        else:
+            auth_service.deliver(settings, to, subject, content)
 
 
 def parse_body(raw: bytes, body_limit: int = BODY_LIMIT) -> dict[str, Any]:
@@ -212,13 +411,28 @@ class CommandPipeline:
         request: Request,
         raw: bytes,
         *,
+        action: str,
         handler: Callable[[CommandContext, dict[str, Any]], T],
         body_limit: int = BODY_LIMIT,
     ) -> T:
         """不影響業務資料的偏好寫入（例如教學畫面設定）：同樣鎖住 session 列、計入速率限制，
         並檢查 Origin、CSRF 與 body，但不需要 Idempotency-Key 與 If-Match-Version，
-        也不增加版本號、不寫 history 與收據。handler 失敗時只回滾 SAVEPOINT。"""
+        也不增加版本號、不寫 history 與收據。handler 失敗時只回滾 SAVEPOINT。
+
+        `action` 是命令表宣告的偏好命令；正式模式下先確認可用，再鎖 session 與檢查 Origin、CSRF。"""
         settings = _settings(request)
+        # 正式模式下關閉的功能在任何資料庫動作之前回 404：不建立 session、不計入速率，
+        # 也不會被 429、Origin 或 CSRF 蓋掉；模擬模式不檢查
+        commands.require_available(settings, action, None, path=commands.route_path(request))
+        if settings.app.mode == "production":
+            return self._production_preference(
+                request,
+                raw,
+                settings=settings,
+                action=action,
+                handler=handler,
+                body_limit=body_limit,
+            )
         token = session_token(request)
         with Session(request.app.state.engine, expire_on_commit=False) as db:
             try:
@@ -261,8 +475,23 @@ class CommandPipeline:
         body_limit: int = BODY_LIMIT,
         prunes_receipts: bool = False,
         bypass_receipt_cap: bool = False,
+        background: BackgroundTasks | None = None,
     ) -> MutationResponse:
+        """業務命令。`background` 只用於正式模式寄信（handler 排入 `ctx.mails`）。"""
         settings = _settings(request)
+        # 同 preference：關閉的命令在鎖 session 與速率計數之前回 404；模擬模式不檢查
+        commands.require_available(settings, action, module, path=commands.route_path(request))
+        if settings.app.mode == "production":
+            return self._production_mutate(
+                request,
+                raw,
+                settings=settings,
+                action=action,
+                handler=handler,
+                module=module,
+                body_limit=body_limit,
+                background=background,
+            )
         token = session_token(request)
         with Session(request.app.state.engine, expire_on_commit=False) as db:
             try:
@@ -302,6 +531,252 @@ class CommandPipeline:
                 raise
             db.commit()
             return response
+
+    def _production_preference(
+        self,
+        request: Request,
+        raw: bytes,
+        *,
+        settings: Settings,
+        action: str,
+        handler: Callable[[CommandContext, dict[str, Any]], T],
+        body_limit: int,
+    ) -> T:
+        """正式模式的偏好寫入：帳號、速率、Origin＋CSRF、公司、角色、公司列鎖、權限、body、
+        handler。不需要 Idempotency-Key，不增加序號，不寫 history 與收據。"""
+        account, auth_session = _production_account(request, settings)
+        check_origin(request, settings)
+        check_csrf(request, auth_session.csrf)
+        company_id = company_header(request)
+        with (
+            retry_on_lock_conflict(),
+            Session(request.app.state.engine, expire_on_commit=False) as db,
+        ):
+            try:
+                ctx = company_context(db, settings, account, auth_session, company_id, lock=True)
+                recheck_session(db, request, auth_session)
+                permissions.check(ctx, commands.get(action).permission)
+                body = parse_body(raw, body_limit)
+                out = handler(ctx, body)
+                db.flush()
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+        return out
+
+    def _production_mutate(
+        self,
+        request: Request,
+        raw: bytes,
+        *,
+        settings: Settings,
+        action: str,
+        handler: Handler,
+        module: str | None,
+        body_limit: int,
+        background: BackgroundTasks | None,
+    ) -> MutationResponse:
+        """正式模式的業務命令（順序見模組說明）。整個命令在同一個交易，失敗時整筆回滾；
+        速率計數在第 3 步已另外提交。"""
+        account, auth_session = _production_account(request, settings)
+        # 4：Origin 與 CSRF
+        check_origin(request, settings)
+        check_csrf(request, auth_session.csrf)
+        # 5：公司
+        company_id = company_header(request)
+        with (
+            retry_on_lock_conflict(),
+            Session(request.app.state.engine, expire_on_commit=False) as db,
+        ):
+            try:
+                # 6–7：有效角色與公司列鎖
+                ctx = company_context(db, settings, account, auth_session, company_id, lock=True)
+                # 7 之後：工作階段仍有效、csrf 仍相符（並行的登出或輪換）
+                recheck_session(db, request, auth_session)
+                workspace = ctx.require_workspace()
+                # 8：權限，之後是模組閘
+                permissions.check(ctx, commands.get(action).permission)
+                # 9：Idempotency-Key
+                key = request.headers.get("idempotency-key", "")
+                ensure(_KEY_RE.fullmatch(key) is not None, 422, "key_required", "請提供操作識別")
+                # 10：body；摘要綁定路徑與 body（正式模式沒有工作區版本）
+                body = parse_body(raw, body_limit)
+                request_hash = digest({"path": request.url.path, "body": body})
+                prior = receipts.find_production(db, auth_session.id, workspace.id, key)
+                if prior is not None:
+                    ensure(
+                        prior["hash"] == request_hash,
+                        409,
+                        "idempotency_conflict",
+                        "相同識別不能使用不同參數",
+                    )
+                    db.rollback()
+                    return {
+                        "result": prior["result"],
+                        "receipt": receipts.production_out(prior),
+                        "csrf": auth_session.csrf,
+                        "version": workspace.seq,
+                        "replayed": True,
+                    }
+                if module is not None:
+                    ensure(module in workspace.modules, 403, "module_disabled", "模組未啟用")
+                # 11：業務邏輯；稽核紀錄從這裡開始記下資料列的變動
+                expected = workspace.seq
+                audit.track(db, request)
+                result = handler(ctx, body)
+                db.flush()
+                # 12：序號與 history
+                workspace.seq = expected + 1
+                db.add(
+                    HistoryRow(
+                        workspace_id=workspace.id,
+                        action=action,
+                        result=result,
+                        version=workspace.seq,
+                        seq=workspace.seq,
+                        created_at=ctx.now,
+                    )
+                )
+                # 13：一致性檢查
+                invariants.check_all(ctx)
+                # 14：稽核紀錄
+                audit_hook(ctx, action, result)
+                # 15：收據
+                receipt = receipts.record_production(
+                    db,
+                    auth_session_id=auth_session.id,
+                    company_id=workspace.id,
+                    key=key,
+                    hash=request_hash,
+                    expected_version=expected,
+                    version=workspace.seq,
+                    action=action,
+                    result=result,
+                    created_at=ctx.now,
+                )
+                db.flush()
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+        _deliver_mails(settings, ctx.mails, background)
+        return {
+            "result": result,
+            "receipt": receipts.production_out(receipt),
+            "csrf": auth_session.csrf,
+            "version": workspace.seq,
+            "replayed": False,
+        }
+
+    def auth_write(
+        self,
+        request: Request,
+        raw: bytes,
+        *,
+        action: str,
+        handler: AuthHandler,
+        response: Response,
+        background: BackgroundTasks,
+        requires_session: bool,
+        lock: AuthHandler | None = None,
+        body_limit: int = BODY_LIMIT,
+    ) -> Any:
+        """正式模式驗證路由的寫入（註冊、登入、登出、密碼、兩步驟驗證）。
+
+        1. 功能可用性（命令表）；2. Origin；
+        3. 有工作階段的路由：`erpcrm_auth` 對應的帳號（401 auth_required）、帳號速率限制；
+           沒有工作階段的五個路由（register、verify、login、password/forgot、password/reset）：
+           每個 IP 的速率限制。這一步失敗時整筆回滾，超過上限的請求不計數；
+        4. 有工作階段的路由檢查 CSRF（`auth_session.csrf`）；5. body；
+        6. `lock`（例如登入節流）在 SAVEPOINT 之外鎖住計數列，回滾 SAVEPOINT 不會釋放。
+           鎖的順序固定為「節流列 → 帳號列 → 工作階段列」：有工作階段的路由先只讀取帳號，
+           取得節流列鎖之後才計入帳號速率（鎖帳號列）並更新工作階段；
+        7. handler 在 SAVEPOINT 內執行；失敗時只回滾 SAVEPOINT，再執行 `ctx.after_failure`
+           （例如登入失敗計數）並提交，速率與失敗計數因此保留；
+        8. 提交之後才排入寄信（背景工作，在回應送出後執行），寄信耗時不影響回應時間，
+           也不會寄出交易沒有成功的連結。
+        死結或鎖逾時回 429 rate_limit（見 `retry_on_lock_conflict`）。"""
+        settings = _settings(request)
+        commands.require_available(settings, action, None, path=commands.route_path(request))
+        check_origin(request, settings)
+        with retry_on_lock_conflict():
+            return self._auth_write(
+                request,
+                raw,
+                settings=settings,
+                handler=handler,
+                response=response,
+                background=background,
+                requires_session=requires_session,
+                lock=lock,
+                body_limit=body_limit,
+            )
+
+    def _auth_write(
+        self,
+        request: Request,
+        raw: bytes,
+        *,
+        settings: Settings,
+        handler: AuthHandler,
+        response: Response,
+        background: BackgroundTasks,
+        requires_session: bool,
+        lock: AuthHandler | None,
+        body_limit: int,
+    ) -> Any:
+        with Session(request.app.state.engine, expire_on_commit=False) as db:
+            now = clock.utcnow()
+            ctx = auth_service.new_context(request, db, now, response)
+            locked = False
+            try:
+                if requires_session:
+                    account, session = auth_service.require_account(
+                        request, db, now=now, touch_session=False
+                    )
+                    ctx.account, ctx.auth_session = account, session
+                    if lock is not None:
+                        # 再次輸入密碼的操作：先鎖節流列，再鎖帳號列與工作階段列
+                        lock(ctx, {})
+                        locked = True
+                    auth_service.touch(
+                        db, account, session, now, settings.app.rate_limit_per_minute
+                    )
+                    if lock is None:
+                        # 沒有節流列鎖的路由：速率與最後存取時間先提交，釋放帳號列與工作階段列，
+                        # handler 才能依「公司列 → 邀請 → 帳號」的順序上鎖（例如接受邀請）。
+                        # 失敗時原本也會提交這兩項，結果相同
+                        db.commit()
+                else:
+                    auth_throttle.hit_ip(db, ctx.ip, now)
+                db.flush()
+            except BaseException:
+                db.rollback()
+                raise
+
+            savepoint = None
+            try:
+                if ctx.auth_session is not None:
+                    check_csrf(request, ctx.auth_session.csrf)
+                body = parse_body(raw, body_limit)
+                if lock is not None and not locked:
+                    lock(ctx, body)
+                savepoint = db.begin_nested()
+                out = handler(ctx, body)
+                db.flush()
+                savepoint.commit()
+            except BaseException:
+                if savepoint is not None and savepoint.is_active:
+                    savepoint.rollback()
+                for after in ctx.after_failure:
+                    after()
+                db.commit()
+                raise
+            db.commit()
+        for to, subject, content in ctx.mails:
+            background.add_task(auth_service.deliver, settings, to, subject, content)
+        return out
 
     def _run(
         self,
@@ -420,6 +895,11 @@ class CommandPipeline:
             "version": row.version,
             "replayed": False,
         }
+
+
+def audit_hook(ctx: CommandContext, action: str, result: str | None) -> None:
+    """正式模式命令的稽核紀錄（命令管線第 14 步），與命令的效果在同一個交易。"""
+    audit.command(ctx, action, result)
 
 
 _PIPELINE = CommandPipeline()

@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from src.modules.company import entity as company_entity
 from src.modules.crm import router as crm_router
 from src.modules.crm.service import CONFIRMED as QUOTE_CONFIRMED
 from src.modules.inventory import router as inventory_router
@@ -33,7 +34,11 @@ _ROUTERS = (
     services_router,
     manufacturing_router,
 )
-_MODULE_OF: dict[str, str] = {action: r.MODULE for r in _ROUTERS for action in r.HANDLERS}
+_MODULE_OF: dict[str, str] = {
+    **{action: r.MODULE for r in _ROUTERS for action in r.HANDLERS},
+    # 公司模組（正式模式）的命令宣告
+    **{cmd.action: company_entity.MODULE for cmd in company_entity.COMMANDS},
+}
 
 
 def module_of(action: str) -> str:
@@ -196,6 +201,38 @@ SETUP_STEPS: tuple[GuideStep, ...] = (
         "bom",
         "建立 BOM",
         "到製造頁設定成品需要哪些材料、各要幾件。",
+        _exists,
+    ),
+)
+
+
+# --- 正式模式的第一段：開店設定（依此順序呈現） ---------------------------------------------
+# 「建立公司」是第一步（已完成，見 evaluate.PRODUCTION_WORKSPACE_STEP）；正式模式目前沒有可跑的
+# 業務流程，這三步完成就解鎖（細部設計 §9 第 5 點）。判定依據是 history，正式模式的版本是 seq
+
+PRODUCTION_SETUP_STEPS: tuple[GuideStep, ...] = (
+    _step(
+        "company-profile",
+        "company.update",
+        "company",
+        "填寫公司資料",
+        "到公司設定確認公司名稱與產業，之後的單據與報表都會用到。",
+        _exists,
+    ),
+    _step(
+        "invite",
+        "company.invite",
+        "member",
+        "邀請一位同仁",
+        "輸入同仁的 email 並選好角色，寄出邀請就算完成；對方接受後就能一起使用。",
+        _exists,
+    ),
+    _step(
+        "customer",
+        "customer.create",
+        "customer",
+        "建立第一位客戶",
+        "到客戶管理新增一位客戶，之後的往來紀錄都會掛在客戶底下。",
         _exists,
     ),
 )

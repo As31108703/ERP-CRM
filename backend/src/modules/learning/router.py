@@ -10,6 +10,8 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 
 from src.modules.learning import service
+from src.platform import commands
+from src.platform.commands import Command
 from src.platform.context import CommandContext
 from src.platform.pipeline import (
     BODY_LIMIT,
@@ -20,13 +22,28 @@ from src.platform.pipeline import (
     touch_session,
 )
 
-router = APIRouter(prefix="/api/v1/learning")
-Pipeline = Depends(get_pipeline)
-Raw = Depends(raw_body)
-Touch = Depends(touch_session)
+MODULE = "learning"
 
 # 路線或步驟無法辨識時的 action；handler 會在管線的標頭檢查之後回 404／422
 UNKNOWN_ACTION = "learning.execute"
+
+# 流程教學只在模擬模式提供。執行一步時管線的 action 是該步的業務命令（例如 customer.create），
+# 單看命令本身可能是正式模式開放的，所以整個 router 另以依賴關閉，在管線之前就回 404
+commands.register(
+    MODULE,
+    Command("learning.start", "learning:write", "preference", simulation_only=True),
+    Command("learning.restart", "learning:write", "preference", simulation_only=True),
+    Command("learning.view", "learning:write", "preference", simulation_only=True),
+    Command(UNKNOWN_ACTION, "learning:write", "system", simulation_only=True),
+)
+
+router = APIRouter(
+    prefix="/api/v1/learning",
+    dependencies=[Depends(commands.available(MODULE, simulation_only=True))],
+)
+Pipeline = Depends(get_pipeline)
+Raw = Depends(raw_body)
+Touch = Depends(touch_session)
 
 
 @router.get("")
@@ -43,14 +60,21 @@ def detail(path: str, ctx: CommandContext = Touch) -> dict[str, Any]:
 def start(
     path: str, request: Request, raw: bytes = Raw, pipeline: CommandPipeline = Pipeline
 ) -> dict[str, Any]:
-    return pipeline.preference(request, raw, handler=lambda ctx, b: service.start(ctx, path, b))
+    return pipeline.preference(
+        request, raw, action="learning.start", handler=lambda ctx, b: service.start(ctx, path, b)
+    )
 
 
 @router.post("/{path}/restart")
 def restart(
     path: str, request: Request, raw: bytes = Raw, pipeline: CommandPipeline = Pipeline
 ) -> dict[str, Any]:
-    return pipeline.preference(request, raw, handler=lambda ctx, b: service.restart(ctx, path, b))
+    return pipeline.preference(
+        request,
+        raw,
+        action="learning.restart",
+        handler=lambda ctx, b: service.restart(ctx, path, b),
+    )
 
 
 @router.patch("/{path}/view")
@@ -58,7 +82,10 @@ def view(
     path: str, request: Request, raw: bytes = Raw, pipeline: CommandPipeline = Pipeline
 ) -> dict[str, Any]:
     return pipeline.preference(
-        request, raw, handler=lambda ctx, b: service.update_view(ctx, path, b)
+        request,
+        raw,
+        action="learning.view",
+        handler=lambda ctx, b: service.update_view(ctx, path, b),
     )
 
 

@@ -4,9 +4,14 @@
 本模組與 projects（Task 10）共用。其他模組以 `find_record(ctx, "cases", id)` 取得案件。
 """
 
+import base64
+import binascii
+import json
 import uuid
+from datetime import datetime
 from typing import Any
 
+from sqlalchemy import and_, or_
 from sqlmodel import Session, select
 
 from src.core import clock
@@ -55,6 +60,102 @@ def all_records(db: Session, workspace_id: str) -> list[CrmRecordRow]:
         .order_by(CrmRecordRow.seq)  # type: ignore[arg-type]
     )
     return list(db.exec(stmt))
+
+
+# --- 正式模式的分頁讀取（GET /api/v1/crm/records） ----------------------------------
+
+PAGE_DEFAULT = 50
+PAGE_MAX = 200
+QUERY_MAX = 100
+_CURSOR_MAX = 200
+# 搜尋的名稱欄位：客戶與聯絡人用 name，案件、任務等用 title
+_NAME_FIELDS = ("name", "title")
+
+
+def clamp_limit(limit: int) -> int:
+    return max(1, min(PAGE_MAX, limit))
+
+
+def _cursor_invalid() -> Problem:
+    return Problem(422, "cursor_invalid", "分頁位置無效，請重新載入清單")
+
+
+def encode_cursor(row: CrmRecordRow) -> str:
+    """不透明的游標：base64url（去掉補位）的 JSON `{"u": updated_at, "i": id}`。
+    updated_at 保留微秒，與資料庫的值完全相同，才能精確接續。"""
+    raw = json.dumps(
+        {"u": row.updated_at.isoformat(), "i": str(row.id)}, separators=(",", ":")
+    ).encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def decode_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
+    """解析游標；格式、型別或時區不符時 422 cursor_invalid。"""
+    if len(cursor) > _CURSOR_MAX:
+        raise _cursor_invalid()
+    try:
+        raw = base64.b64decode(cursor + "=" * (-len(cursor) % 4), altchars=b"-_", validate=True)
+        data = json.loads(raw)
+        if not isinstance(data, dict) or set(data) != {"u", "i"}:
+            raise ValueError
+        u, i = data["u"], data["i"]
+        if not isinstance(u, str) or not isinstance(i, str):
+            raise ValueError
+        updated_at = datetime.fromisoformat(u)
+        if updated_at.tzinfo is None:
+            raise ValueError
+        return updated_at, uuid.UUID(i)
+    except (ValueError, binascii.Error, UnicodeDecodeError):
+        raise _cursor_invalid() from None
+
+
+def _like_pattern(q: str) -> str:
+    """ILIKE 的「包含」樣式；使用者輸入的 \\、%、_ 一律當成字面字元。"""
+    escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def page_records(
+    db: Session,
+    workspace_id: uuid.UUID,
+    collection: str,
+    *,
+    q: str = "",
+    include_archived: bool = False,
+    cursor: str | None = None,
+    limit: int = PAGE_DEFAULT,
+) -> tuple[list[CrmRecordRow], str | None]:
+    """依 (updated_at DESC, id ASC) 分頁；同一 updated_at 以 id 接續，不重複也不遺漏。
+    回傳這一頁與下一頁的游標（沒有下一頁時 None）。"""
+    limit = clamp_limit(limit)
+    stmt = select(CrmRecordRow).where(
+        CrmRecordRow.workspace_id == workspace_id,
+        CrmRecordRow.collection == collection,
+    )
+    if not include_archived:
+        stmt = stmt.where(CrmRecordRow.archived_at.is_(None))  # type: ignore[union-attr]
+    if q:
+        pattern = _like_pattern(q)
+        stmt = stmt.where(
+            or_(*(getattr(CrmRecordRow, f).ilike(pattern, escape="\\") for f in _NAME_FIELDS))
+        )
+    if cursor:
+        after_at, after_id = decode_cursor(cursor)
+        stmt = stmt.where(
+            or_(
+                CrmRecordRow.updated_at < after_at,
+                and_(CrmRecordRow.updated_at == after_at, CrmRecordRow.id > after_id),
+            )
+        )
+    stmt = stmt.order_by(
+        CrmRecordRow.updated_at.desc(),  # type: ignore[attr-defined]
+        CrmRecordRow.id,  # type: ignore[arg-type]
+    ).limit(limit + 1)
+    rows = list(db.exec(stmt))
+    if len(rows) <= limit:
+        return rows, None
+    rows = rows[:limit]
+    return rows, encode_cursor(rows[-1])
 
 
 def followups_of(

@@ -1,14 +1,26 @@
 """crm 模組的 HTTP 路由、命令表與模組登錄。"""
 
+from collections.abc import Callable
+from typing import Any
+
 from fastapi import APIRouter, Depends, Request
 
+from src.core.problem import Problem
 from src.modules.catalog.seed import SEED_CRM, register_seeder
 from src.modules.crm import invariants, service, snapshot
 from src.modules.crm import records as crm_records
-from src.platform import records, registry
+from src.modules.crm.entity import CrmRecordRow
+from src.platform import commands, records, registry
+from src.platform.commands import Command
 from src.platform.context import CommandContext
-from src.platform.pipeline import CommandPipeline, MutationResponse, get_pipeline, raw_body
-from src.platform.records import RECORD_COLLECTIONS, Handler
+from src.platform.pipeline import (
+    CommandPipeline,
+    MutationResponse,
+    company_read,
+    get_pipeline,
+    raw_body,
+)
+from src.platform.records import RECORD_COLLECTIONS, RECORD_VERSION_HEADER, Handler
 
 MODULE = "crm"
 
@@ -19,6 +31,8 @@ COLLECTIONS: dict[str, str] = {
     "deals": "deal",
     "cases": "case",
 }
+# 正式模式開放的集合（與 SPEC.production_collections 相同），有封存與還原
+PRODUCTION_COLLECTIONS = ("customers", "contacts")
 
 
 def _generic(action: str, collection: str) -> Handler:
@@ -54,8 +68,29 @@ SPEC = registry.ModuleSpec(
     ),
     # 通用紀錄（含 projects 的 tasks、milestones）由 crm 的快照輸出
     id_paths=(*RECORD_COLLECTIONS, "deals.followups", "quotes"),
+    # 正式模式只開放客戶與聯絡人；商機、案件、追蹤、報價是模擬幣流程，留到子專案 2 改寫
+    production_ready=True,
+    production_collections=PRODUCTION_COLLECTIONS,
 )
 registry.register(SPEC)
+commands.register(
+    MODULE,
+    *(
+        Command(f"{prefix}.{verb}", "crm:write", verb)
+        for prefix in COLLECTIONS.values()
+        for verb in ("create", "update")
+    ),
+    Command("followup.create", "crm:write", "create"),
+    Command("quote.create", "crm:write", "create"),
+    Command("quote.issue", "crm:write", "transition"),
+    Command("quote.confirm", "crm:write", "transition"),
+    # 正式模式的封存與還原（不提供刪除）；模擬模式沒有這兩個路由
+    *(
+        Command(f"{COLLECTIONS[collection]}.{verb}", "crm:write", "transition")
+        for collection in PRODUCTION_COLLECTIONS
+        for verb in ("archive", "restore")
+    ),
+)
 register_seeder(MODULE, service.seed_crm, order=SEED_CRM)
 
 router = APIRouter(prefix="/api/v1/crm")
@@ -79,7 +114,15 @@ def _add_record_routes(collection: str, prefix: str) -> None:
     def update(
         record_id: str, request: Request, raw: bytes = Raw, pipeline: CommandPipeline = Pipeline
     ) -> MutationResponse:
-        return _mutate(f"{prefix}.update", request, raw, pipeline, id=record_id)
+        # 正式模式的 If-Match-Record 在 handler 內解析（身分、權限等檢查之後）
+        action = f"{prefix}.update"
+        version = request.headers.get(RECORD_VERSION_HEADER)
+
+        def handler(ctx: CommandContext, p: dict) -> str:
+            return crm_records.generic_update(ctx, collection, p, record_version=version)
+
+        checked = records.command(action, handler, id=record_id)
+        return pipeline.mutate(request, raw, action=action, handler=checked, module=MODULE)
 
     router.add_api_route(f"/{collection}", create, methods=["POST"], name=f"create_{prefix}")
     router.add_api_route(
@@ -89,6 +132,96 @@ def _add_record_routes(collection: str, prefix: str) -> None:
 
 for _collection, _prefix in COLLECTIONS.items():
     _add_record_routes(_collection, _prefix)
+
+
+ProductionOnly = Depends(commands.production_only)
+
+
+def _add_archive_routes(collection: str, prefix: str) -> None:
+    """`POST /{collection}/{id}/archive`、`/restore`：只在正式模式提供，需要 If-Match-Record。"""
+
+    def route(verb: str) -> Callable[..., MutationResponse]:
+        archived = verb == "archive"
+        action = f"{prefix}.{verb}"
+
+        def endpoint(
+            record_id: str,
+            request: Request,
+            raw: bytes = Raw,
+            pipeline: CommandPipeline = Pipeline,
+        ) -> MutationResponse:
+            version = request.headers.get(RECORD_VERSION_HEADER)
+
+            def handler(ctx: CommandContext, p: dict) -> str:
+                return crm_records.set_archived(
+                    ctx, collection, p, archived=archived, record_version=version
+                )
+
+            checked = records.command(action, handler, id=record_id)
+            return pipeline.mutate(request, raw, action=action, handler=checked, module=MODULE)
+
+        return endpoint
+
+    for verb in ("archive", "restore"):
+        router.add_api_route(
+            f"/{collection}/{{record_id}}/{verb}",
+            route(verb),
+            methods=["POST"],
+            name=f"{verb}_{prefix}",
+            dependencies=[ProductionOnly],
+        )
+
+
+for _collection in PRODUCTION_COLLECTIONS:
+    _add_archive_routes(_collection, COLLECTIONS[_collection])
+
+
+def _records_available(request: Request) -> None:
+    """`GET /records`：模擬模式 404 not_found（模擬模式沿用 view）；正式模式只開放
+    `PRODUCTION_COLLECTIONS`，其他集合 404 not_available_in_production。在身分檢查之前執行。"""
+    commands.production_only(request)
+    if request.query_params.get("collection") not in PRODUCTION_COLLECTIONS:
+        raise commands.not_available()
+
+
+def record_item(row: CrmRecordRow) -> dict[str, Any]:
+    """讀取 API 的一筆：快照欄位，加上 collection、row_version、archived_at。"""
+    return {
+        **snapshot.record_out(row),
+        "collection": row.collection,
+        "row_version": row.row_version,
+        "archived_at": snapshot.iso_or_none(row.archived_at),
+    }
+
+
+@router.get("/records", dependencies=[Depends(_records_available)])
+def list_records(
+    collection: str,
+    q: str = "",
+    include_archived: bool = False,
+    cursor: str | None = None,
+    limit: int = service.PAGE_DEFAULT,
+    ctx: CommandContext = Depends(company_read("crm:read")),
+) -> dict[str, Any]:
+    """正式模式的客戶、聯絡人分頁：`{items, next_cursor}`，範圍是 X-Company-Id 的公司。
+    `q` 以不分大小寫的「包含」比對名稱；`limit` 限制在 1–200。
+
+    依 (updated_at DESC, id) 排序：翻頁期間被修改的紀錄會移到最前面（第一頁），
+    繼續往後翻不會再出現它，要重新從第一頁讀取才看得到。"""
+    q = q.strip()
+    # NUL 字元無法傳給 PostgreSQL 的文字參數
+    if len(q) > service.QUERY_MAX or "\x00" in q:
+        raise Problem(422, "query_invalid", "搜尋文字過長")
+    rows, next_cursor = service.page_records(
+        ctx.db,
+        ctx.require_workspace().id,
+        collection,
+        q=q,
+        include_archived=include_archived,
+        cursor=cursor or None,
+        limit=limit,
+    )
+    return {"items": [record_item(r) for r in rows], "next_cursor": next_cursor}
 
 
 @router.post("/deals/{deal_id}/followups")

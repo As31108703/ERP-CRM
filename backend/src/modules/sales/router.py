@@ -3,7 +3,8 @@
 from fastapi import APIRouter, Depends, Request
 
 from src.modules.sales import invariants, service, snapshot
-from src.platform import records, registry
+from src.platform import commands, records, registry
+from src.platform.commands import Command
 from src.platform.pipeline import CommandPipeline, MutationResponse, get_pipeline, raw_body
 from src.platform.records import Handler
 
@@ -28,6 +29,14 @@ SPEC = registry.ModuleSpec(
     id_paths=("orders", "orders.lines"),
 )
 registry.register(SPEC)
+commands.register(
+    MODULE,
+    Command("order.create", "sales:write", "create"),
+    Command("order.pay", "sales:write", "transition"),
+    Command("order.ship", "sales:write", "transition"),
+    Command("order.return", "sales:write", "transition"),
+    Command("order.cancel", "sales:write", "transition"),
+)
 # 預留量加總訂單與工單的需求，等所有模組（含製造的工單 BOM 複本）檢查過才執行
 registry.register_final("reservations", invariants.check_reservations)
 

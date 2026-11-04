@@ -1,18 +1,25 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import APIRouter, FastAPI
+from fastapi import APIRouter, FastAPI, Request
 
-from src.config.settings import Settings
+from src.config.settings import Settings, check_production_settings
 from src.core.db import make_engine
 from src.middleware.errors import register_error_handlers
 from src.middleware.headers import SecurityHeadersMiddleware
 from src.middleware.session import SessionCookieMiddleware
 from src.modules.administration.router import router as administration_router
+from src.modules.auth.router import router as auth_router
 from src.modules.backup.launch_kit import check_auto_setup_defaults
 from src.modules.backup.router import router as backup_router
 from src.modules.catalog.router import router as catalog_router
+from src.modules.company.audit_router import router as audit_router
+from src.modules.company.router import router as company_router
+
+# 匯入時登記 crm 紀錄在稽核紀錄中的個資欄位
+from src.modules.crm import personal as _crm_audit_fields  # noqa: F401
 from src.modules.crm.router import router as crm_router
+from src.modules.firm.router import router as firm_router
 from src.modules.guide.router import router as guide_router
 from src.modules.inventory.router import router as inventory_router
 from src.modules.learning.router import router as learning_router
@@ -25,6 +32,8 @@ from src.modules.wallets.router import router as wallets_router
 from src.modules.workbench.router import router as workbench_router
 from src.modules.workspace.retention import start_scheduler
 from src.modules.workspace.router import router as workspace_router
+from src.platform import commands
+from src.platform.instance import check_instance
 
 APP_NAME = "erpcrm"
 APP_VERSION = "0.1.0"
@@ -33,14 +42,22 @@ health_router = APIRouter()
 
 
 @health_router.get("/api/health")
-def health() -> dict[str, object]:
-    return {
+def health(request: Request) -> dict[str, object]:
+    body: dict[str, object] = {
         "name": APP_NAME,
         "version": APP_VERSION,
         "simulation": True,
         "real_finance": False,
         "currency": "SIM",
     }
+    # 只有正式模式才改成新臺幣並加上 mode／deployment；前端把沒有這兩個欄位的回應視為模擬模式
+    app_config = request.app.state.settings.app
+    if app_config.mode == "production":
+        body["simulation"] = False
+        body["currency"] = "TWD"
+        body["mode"] = app_config.mode
+        body["deployment"] = app_config.deployment
+    return body
 
 
 # 新模組的 router 加在這個清單即可，create_app 會依序掛上
@@ -68,15 +85,29 @@ ROUTERS: list[APIRouter] = [
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
+    # Settings 的 validator 已檢查過，但 model_copy(update=...) 會略過 validator，這裡再檢查一次
+    check_production_settings(settings.app, settings.mail)
     # 自動建立工作區的預設值不合法時直接啟動失敗，不要等到每個新 session 才出錯
     check_auto_setup_defaults(settings.app)
+    # 命令表（各 router 匯入時宣告）：缺少權限、正式模式有刪除命令時拒絕啟動
+    commands.validate_all(settings)
     # 引擎採延遲連線，建立 app 時不會連資料庫
     engine = make_engine(settings)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        # 資料庫的模式標記與 APP__MODE 不符時拒絕啟動
+        try:
+            check_instance(engine, settings)
+        except Exception:
+            engine.dispose()
+            raise
         # 兩種模式都清除從未寫入的 session；72 小時保留只在公開展示模式
-        app.state.scheduler = start_scheduler(engine, public_demo=settings.app.public_demo)
+        app.state.scheduler = start_scheduler(
+            engine,
+            public_demo=settings.app.public_demo,
+            production=settings.app.mode == "production",
+        )
         try:
             yield
         finally:
@@ -93,4 +124,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     register_error_handlers(app)
     for router in ROUTERS:
         app.include_router(router)
+    # 帳號、登入與公司只存在於正式模式；模擬模式沒有這些路由（404）
+    if settings.app.mode == "production":
+        app.include_router(auth_router)
+        app.include_router(company_router)
+        app.include_router(audit_router)
+        # 記帳事務所只在雲端版提供；自架版的路由一律 404 not_available_in_production
+        app.include_router(firm_router)
     return app

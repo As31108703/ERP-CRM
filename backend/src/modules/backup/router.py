@@ -4,6 +4,8 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
 
 from src.modules.backup import launch_kit, service
+from src.platform import commands
+from src.platform.commands import Command
 from src.platform.context import CommandContext
 from src.platform.pipeline import (
     IMPORT_BODY_LIMIT,
@@ -14,17 +16,25 @@ from src.platform.pipeline import (
     touch_session,
 )
 
+MODULE = "backup"
+
+# 備份匯入匯出與本機啟動包只在模擬模式提供
+commands.register(
+    MODULE, Command("workspace.import", "company:manage", "system", simulation_only=True)
+)
+
 router = APIRouter(prefix="/api/v1/backup")
 Pipeline = Depends(get_pipeline)
 Raw = Depends(raw_body)
 Touch = Depends(touch_session)
+SimulationOnly = Depends(commands.available(MODULE, simulation_only=True))
 
 
 def _attachment(filename: str) -> dict[str, str]:
     return {"Content-Disposition": f'attachment; filename="{filename}"'}
 
 
-@router.get("/export")
+@router.get("/export", dependencies=[SimulationOnly])
 def export(ctx: CommandContext = Touch) -> JSONResponse:
     return JSONResponse(service.export(ctx), headers=_attachment(service.BACKUP_FILENAME))
 
@@ -45,7 +55,7 @@ def import_backup(
     )
 
 
-@router.get("/launch-kit")
+@router.get("/launch-kit", dependencies=[SimulationOnly])
 def download_launch_kit(
     industry: str | None = None,
     company_name: str | None = None,

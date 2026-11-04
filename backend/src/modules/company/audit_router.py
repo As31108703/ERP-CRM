@@ -1,0 +1,168 @@
+"""公司的稽核紀錄（`GET /api/v1/company/audit`），需要 `audit:read`（細部設計 §5.8）。
+
+列出這家公司的紀錄，以及成員在成為成員期間的驗證事件（登入、登入失敗、改密碼…，這些事件
+屬於帳號，`company_id` 為 null）。依時間新到舊，以不透明的游標分頁。
+
+每筆只回傳結構化資料，白話說明由前端產生：
+`{at, actor:{id,display_name}, firm:{id,name}|null, event, event_kind, event_label,
+target_kind, target_id, changes, ip, user_agent}`
+- `event_kind`：命令事件取自命令表的類型；驗證事件固定為 "auth"；
+- `event_label`：只有驗證事件才有固定的中文說明，命令事件為 null。
+"""
+
+import base64
+import binascii
+import json
+import uuid
+from datetime import UTC, datetime
+from typing import Any
+
+from fastapi import APIRouter, Depends, Query
+from sqlalchemy import text
+
+from src.core import clock
+from src.core.problem import Problem
+from src.platform import audit, commands
+from src.platform.context import CommandContext
+from src.platform.pipeline import company_read
+from src.platform.records import parse_loose_instant
+
+router = APIRouter(prefix="/api/v1/company")
+
+DEFAULT_LIMIT = 50
+MAX_LIMIT = 200
+EVENT_MAX = 100
+
+_COLUMNS = "a.id, a.at, a.account_id, a.firm_id, a.event, a.target_kind, a.target_id, " + (
+    "a.changes, a.ip, a.user_agent"
+)
+# 兩段各自依索引取前 n 筆再合併：公司的紀錄，以及成員在成員期間的驗證事件
+_QUERY = f"""
+SELECT u.*, acc.display_name, f.name AS firm_name
+FROM (
+    (SELECT {_COLUMNS} FROM audit_log a
+     WHERE a.company_id = :company {{filters}}
+     ORDER BY a.at DESC, a.id DESC LIMIT :n)
+    UNION ALL
+    (SELECT {_COLUMNS} FROM audit_log a
+     JOIN membership m ON m.company_id = :company AND m.account_id = a.account_id
+     WHERE a.company_id IS NULL AND a.event LIKE 'auth.%'
+       AND a.at >= m.joined_at AND (m.removed_at IS NULL OR a.at <= m.removed_at) {{filters}}
+     ORDER BY a.at DESC, a.id DESC LIMIT :n)
+) u
+LEFT JOIN account acc ON acc.id = u.account_id
+LEFT JOIN firm f ON f.id = u.firm_id
+ORDER BY u.at DESC, u.id DESC
+LIMIT :n
+"""
+
+
+def _filter_invalid() -> Problem:
+    return Problem(422, "filter_invalid", "篩選條件不符")
+
+
+def _cursor_invalid() -> Problem:
+    return Problem(422, "cursor_invalid", "分頁位置不符，請重新整理")
+
+
+def encode_cursor(at: datetime, row_id: int) -> str:
+    raw = json.dumps([at.astimezone(UTC).isoformat(), row_id], separators=(",", ":"))
+    return base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
+
+
+def decode_cursor(cursor: str) -> tuple[datetime, int]:
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+        at_raw, row_id = json.loads(base64.urlsafe_b64decode(padded.encode()))
+        at = datetime.fromisoformat(at_raw)
+    except (ValueError, TypeError, binascii.Error, UnicodeDecodeError):
+        raise _cursor_invalid() from None
+    if at.tzinfo is None or not isinstance(row_id, int) or isinstance(row_id, bool):
+        raise _cursor_invalid()
+    return at, row_id
+
+
+def _instant(value: str | None) -> datetime | None:
+    if value is None or value == "":
+        return None
+    parsed = parse_loose_instant(value)
+    if parsed is None:
+        raise _filter_invalid()
+    return parsed
+
+
+def _event_kind(event: str) -> str | None:
+    if event in audit.AUTH_EVENTS:
+        return audit.AUTH_KIND
+    try:
+        return commands.get(event).kind
+    except KeyError:
+        return None
+
+
+def _item(row: Any) -> dict[str, Any]:
+    return {
+        "at": clock.iso(row.at),
+        "actor": (
+            {"id": str(row.account_id), "display_name": row.display_name}
+            if row.account_id is not None
+            else None
+        ),
+        "firm": (
+            {"id": str(row.firm_id), "name": row.firm_name} if row.firm_id is not None else None
+        ),
+        "event": row.event,
+        "event_kind": _event_kind(row.event),
+        "event_label": audit.AUTH_EVENTS.get(row.event),
+        "target_kind": row.target_kind,
+        "target_id": row.target_id,
+        "changes": row.changes,
+        "ip": row.ip,
+        "user_agent": row.user_agent,
+    }
+
+
+@router.get("/audit")
+def list_audit(
+    ctx: CommandContext = Depends(company_read("audit:read")),
+    account: str | None = None,
+    event: str | None = None,
+    from_: str | None = Query(None, alias="from"),
+    to: str | None = None,
+    cursor: str | None = None,
+    limit: int = DEFAULT_LIMIT,
+) -> dict[str, Any]:
+    """依人員（account）、動作（event）、時間（from 含、to 不含）篩選；`limit` 夾在 1–200。"""
+    company = ctx.require_workspace()
+    n = min(max(limit, 1), MAX_LIMIT)
+    params: dict[str, Any] = {"company": company.id, "n": n + 1}
+    filters: list[str] = []
+    if account:
+        try:
+            params["account"] = uuid.UUID(account)
+        except ValueError:
+            raise _filter_invalid() from None
+        filters.append("a.account_id = :account")
+    if event:
+        if len(event) > EVENT_MAX:
+            raise _filter_invalid()
+        params["event"] = event
+        filters.append("a.event = :event")
+    start, end = _instant(from_), _instant(to)
+    if start is not None:
+        params["start"] = start
+        filters.append("a.at >= :start")
+    if end is not None:
+        params["end"] = end
+        filters.append("a.at < :end")
+    if cursor:
+        params["cursor_at"], params["cursor_id"] = decode_cursor(cursor)
+        filters.append("(a.at, a.id) < (:cursor_at, :cursor_id)")
+    sql = _QUERY.format(filters="".join(f" AND {f}" for f in filters))
+    rows = list(ctx.db.execute(text(sql), params))
+    more = len(rows) > n
+    rows = rows[:n]
+    return {
+        "items": [_item(r) for r in rows],
+        "next_cursor": encode_cursor(rows[-1].at, rows[-1].id) if more else None,
+    }

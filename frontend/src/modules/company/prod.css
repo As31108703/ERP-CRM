@@ -1,0 +1,137 @@
+/* 正式模式公司、事務所與客戶管理頁的共用版面（以 scoped src 引入各頁）。簡單、留白、一眼看懂。 */
+.ppage {
+  display: grid;
+  gap: calc(var(--gap) * 1.25);
+  max-width: 960px;
+}
+.ppage__section {
+  display: grid;
+  gap: 12px;
+  padding: var(--pad);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+}
+.ppage__section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ppage__section-title {
+  margin: 0;
+  font-size: 1.05rem;
+}
+.ppage__lead {
+  margin: 0;
+  color: var(--ink-dim);
+  font-size: 0.9rem;
+}
+.ppage__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+}
+.ppage__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding: 10px 2px;
+  border-bottom: 1px solid var(--line);
+}
+.ppage__row:last-child {
+  border-bottom: 0;
+}
+.ppage__main {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+.ppage__name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.ppage__meta {
+  font-size: 0.82rem;
+  color: var(--ink-dim);
+  overflow-wrap: anywhere;
+}
+.ppage__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.ppage__form {
+  display: grid;
+  gap: 12px;
+  max-width: 520px;
+}
+.ppage__inline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: flex-end;
+}
+.ppage__inline .field {
+  flex: 1 1 220px;
+}
+.ppage__checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.ppage__checks legend {
+  padding: 0;
+  margin-bottom: 4px;
+  font-size: 0.75rem;
+  letter-spacing: 0.08em;
+  color: var(--ink-dim);
+}
+.ppage__check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  font-size: 0.9rem;
+}
+.ppage__check input {
+  min-height: auto;
+  width: 16px;
+  height: 16px;
+}
+.ppage__error {
+  margin: 0;
+  padding: 8px 12px;
+  border-left: 3px solid var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
+.ppage__ok {
+  margin: 0;
+  padding: 8px 12px;
+  border-left: 3px solid var(--ok, var(--accent));
+  background: color-mix(in srgb, var(--ok, var(--accent)) 10%, transparent);
+}
+.ppage__empty {
+  margin: 0;
+  padding: 12px 2px;
+  color: var(--ink-dim);
+}
+.ppage__more {
+  justify-self: center;
+}
+.badge--ok {
+  border-color: var(--ok, var(--accent));
+  color: var(--ok, var(--accent));
+}
+.badge--muted {
+  color: var(--ink-faint);
+}

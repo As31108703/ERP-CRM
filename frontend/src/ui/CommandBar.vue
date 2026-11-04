@@ -1,21 +1,31 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from "vue";
 import { RouterLink, useRouter } from "vue-router";
+import { useAuthStore } from "../stores/auth";
 import { useGuideStore } from "../stores/guide";
 import { usePreferencesStore, type Density, type FontScale, type SchemePref } from "../stores/preferences";
 import { useWorkspaceStore } from "../stores/workspace";
+import CompanySwitcher from "../modules/company/CompanySwitcher.vue";
 import { ICONS } from "./icons";
+import ProductionBadge from "./ProductionBadge.vue";
+import ProductionBand from "./ProductionBand.vue";
 import StatusSignal from "./StatusSignal.vue";
 
-/** 頂部指令列：品牌、搜尋、快速新增、外觀設定、SIM 標示與連線訊號。 */
+/**
+ * 頂部指令列：品牌、搜尋、快速新增、外觀設定、環境標示與連線訊號。
+ * 模擬模式顯示 SIM 標籤；正式模式改為「正式環境」標籤與頂端色帶，並提供帳號設定入口。
+ */
 const emit = defineEmits<{ search: []; "quick-create": [] }>();
 
 const store = useWorkspaceStore();
 const guide = useGuideStore();
 const prefs = usePreferencesStore();
 const router = useRouter();
+const auth = useAuthStore();
 
-const company = computed(() => store.view?.workspace?.company_name ?? "");
+const company = computed(() =>
+  auth.isProduction ? (auth.activeCompany?.name ?? "") : (store.view?.workspace?.company_name ?? ""),
+);
 const revision = computed(() => String(store.view?.version ?? 0).padStart(4, "0"));
 const quickBlocked = computed(() => store.busy || Boolean(store.pending) || prefs.previewing);
 const signal = computed(() =>
@@ -77,8 +87,9 @@ function browseThemes(): void {
 </script>
 
 <template>
-  <header class="cbar">
-    <RouterLink :to="store.hasWorkspace ? '/overview' : '/build'" class="cbar__brand" aria-label="星軌 ERP-CRM 首頁">
+  <header class="cbar" :class="{ 'cbar--production': auth.isProduction }">
+    <ProductionBand v-if="auth.isProduction" />
+    <RouterLink :to="auth.isProduction ? '/' : store.hasWorkspace ? '/overview' : '/build'" class="cbar__brand" aria-label="星軌 ERP-CRM 首頁">
       <svg class="cbar__logo" viewBox="0 0 32 32" aria-hidden="true">
         <ellipse cx="16" cy="16" rx="14" ry="6" transform="rotate(-24 16 16)" />
         <circle cx="16" cy="16" r="4.5" class="cbar__core" />
@@ -89,8 +100,9 @@ function browseThemes(): void {
     </RouterLink>
 
     <div class="cbar__context">
-      <span v-if="company" class="cbar__company">{{ company }}</span>
-      <span class="cbar__rev num" title="工作區版本">REV {{ revision }}</span>
+      <CompanySwitcher v-if="auth.isProduction && auth.account" />
+      <span v-else-if="company" class="cbar__company">{{ company }}</span>
+      <span v-if="!auth.isProduction" class="cbar__rev num" title="工作區版本">REV {{ revision }}</span>
       <StatusSignal class="cbar__signal" :title="signal.label" :tone="signal.tone" :label="signal.label" :pulse="store.busy" />
     </div>
 
@@ -191,7 +203,17 @@ function browseThemes(): void {
           <p v-if="!prefs.persisted" class="cbar__volatile">瀏覽器儲存無法使用，外觀目前只保留在本分頁。</p>
         </div>
       </div>
-      <span class="badge badge--accent cbar__sim num" title="所有金額皆為模擬測試幣">SIM<span class="cbar__hide-sm"> 測試幣</span></span>
+      <RouterLink
+        v-if="auth.isProduction && auth.account"
+        to="/account"
+        class="btn btn--ghost cbar__account"
+        data-testid="account-link"
+        :title="`帳號設定（${auth.account.email}）`"
+      >
+        <span class="cbar__account-name">{{ auth.account.display_name || auth.account.email }}</span>
+      </RouterLink>
+      <ProductionBadge v-if="auth.isProduction" />
+      <span v-else class="badge badge--accent cbar__sim num" title="所有金額皆為模擬測試幣">SIM<span class="cbar__hide-sm"> 測試幣</span></span>
     </div>
   </header>
 </template>
@@ -218,6 +240,17 @@ function browseThemes(): void {
   height: 1px;
   background: linear-gradient(90deg, transparent, var(--accent), transparent);
   opacity: 0.6;
+}
+.cbar--production {
+  padding-top: 4px;
+}
+.cbar__account {
+  max-width: 180px;
+  text-decoration: none;
+}
+.cbar__account-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .cbar__brand {
   display: flex;
@@ -357,6 +390,9 @@ function browseThemes(): void {
   }
 }
 @media (max-width: 759.98px) {
+  .cbar__account {
+    max-width: 96px;
+  }
   .cbar__hide-sm,
   .cbar__suffix,
   .cbar__company {

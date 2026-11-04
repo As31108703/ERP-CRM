@@ -4,7 +4,8 @@ from fastapi import APIRouter, Depends, Request
 
 from src.modules.catalog.seed import SEED_SERVICES, register_seeder
 from src.modules.services import invariants, service, snapshot
-from src.platform import records, registry
+from src.platform import commands, records, registry
+from src.platform.commands import Command
 from src.platform.pipeline import CommandPipeline, MutationResponse, get_pipeline, raw_body
 from src.platform.records import Handler
 
@@ -27,6 +28,15 @@ SPEC = registry.ModuleSpec(
     id_paths=("services", "services.deliveries"),
 )
 registry.register(SPEC)
+commands.register(
+    MODULE,
+    Command("service.create", "services:write", "create"),
+    Command("service.confirm", "services:write", "transition"),
+    Command("service.deliver", "services:write", "transition"),
+    Command("service.accept", "services:write", "transition"),
+    Command("service.request_changes", "services:write", "transition"),
+    Command("service.pay", "services:write", "transition"),
+)
 register_seeder(MODULE, service.seed_services, order=SEED_SERVICES)
 
 router = APIRouter(prefix="/api/v1/services")

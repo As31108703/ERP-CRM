@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import func, select
+from sqlalchemy.orm import Session as OrmSession
 from sqlmodel import Session, SQLModel
 
 from src.core.money import check_int
@@ -149,26 +150,93 @@ def scoped_get[T: SQLModel](
     record_id: object,
     *,
     lock: bool = False,
+    expect_version: int | None = None,
 ) -> T | None:
     """以工作區範圍的主鍵 (workspace_id, id) 取得資料列；id 格式不符或不存在時回 None。
 
     業務資料的 id 只在工作區內唯一（同一份備份可匯入多個工作區），所以一律帶著工作區查詢，
-    其他工作區的同 id 資料視為不存在，不會跨工作區讀到或洩漏。"""
+    其他工作區的同 id 資料視為不存在，不會跨工作區讀到或洩漏。
+
+    `expect_version`（正式模式的 If-Match-Record）：重新讀取資料列（搭配 `lock` 時加列鎖），
+    `row_version` 不同時 409 record_stale，`detail` 帶 `{current_version}`。
+    資料列不存在時仍回 None。"""
     parsed = parse_id(record_id)
     if parsed is None:
         return None
     ws = workspace_id if isinstance(workspace_id, uuid.UUID) else uuid.UUID(workspace_id)
-    return db.get(model, {"workspace_id": ws, "id": parsed}, with_for_update=lock or None)
+    # 比對版本時一律重新讀取資料庫的值（identity map 中的物件可能是加鎖前載入的舊值）
+    row = db.get(
+        model,
+        {"workspace_id": ws, "id": parsed},
+        with_for_update=lock or None,
+        populate_existing=expect_version is not None,
+    )
+    if row is not None and expect_version is not None:
+        current = row.row_version  # type: ignore[attr-defined]
+        if current != expect_version:
+            raise Problem(
+                409,
+                "record_stale",
+                "這筆資料剛被別人修改，請重新整理後再改",
+                detail={"current_version": current},
+            )
+    return row
+
+
+# 正式模式的紀錄版本標頭：十進位正整數（不接受前導 0、正負號、小數或空白）
+RECORD_VERSION_HEADER = "If-Match-Record"
+_RECORD_VERSION_RE = re.compile(r"[1-9][0-9]{0,9}", re.ASCII)
+_RECORD_VERSION_MAX = 2**31 - 1  # row_version 是 INT
+
+
+def parse_record_version(value: str | None) -> int:
+    """`If-Match-Record` 的值；缺少或格式不對時 428 record_version_required。"""
+    if value is not None and _RECORD_VERSION_RE.fullmatch(value) is not None:
+        version = int(value)
+        if version <= _RECORD_VERSION_MAX:
+            return version
+    raise Problem(428, "record_version_required", "請重新整理後再修改這筆資料")
 
 
 def record_missing(code: str = "simulation_record_missing") -> Problem:
     return Problem(404, code, "找不到這個模擬世界的紀錄。")
 
 
+# 正式模式的命令管線把筆數上限放在 `Session.info`（一致性檢查的簽名只有 db 與工作區 id）
+PRODUCTION_LIMIT_KEY = "production_record_limit"
+
+
+# 命令或讀取所屬的模式（"production"），由正式模式的管線（`company_context`）寫進 `Session.info`。
+# 一致性檢查的簽名只有 db 與工作區 id，以此分辨模式；沒有標記時視為未知，檢查走完整路徑。
+MODE_KEY = "mode"
+PRODUCTION = "production"
+
+
+def session_mode(db: OrmSession) -> str | None:
+    """這個資料庫 Session 標記的模式；沒有標記時為 None（呼叫端應採用最完整的檢查）。"""
+    mode = db.info.get(MODE_KEY)
+    return mode if isinstance(mode, str) else None
+
+
+def record_limit(db: Session) -> int | None:
+    """目前命令適用的每個集合筆數上限：模擬模式固定 500；正式模式是 `APP__RECORD_LIMIT`
+    （None 表示不限制），由命令管線寫進 `db.info[PRODUCTION_LIMIT_KEY]`。"""
+    if PRODUCTION_LIMIT_KEY in db.info:
+        return db.info[PRODUCTION_LIMIT_KEY]
+    return RECORD_LIMIT
+
+
+def within_limit(db: Session, count: int) -> bool:
+    limit = record_limit(db)
+    return limit is None or count <= limit
+
+
 def check_record_limit(db: Session, model: Any, workspace_id: str) -> None:
-    """集合（資料表）在該工作區的筆數不得超過 500，否則 422 record_limit。"""
+    """集合（資料表）在該工作區的筆數不得超過上限（見 `record_limit`），否則 422 record_limit。"""
+    if record_limit(db) is None:
+        return
     stmt = select(func.count()).select_from(model).where(model.workspace_id == workspace_id)
-    ensure(db.execute(stmt).scalar_one() <= RECORD_LIMIT, 422, "record_limit", "紀錄超出上限")
+    ensure(within_limit(db, db.execute(stmt).scalar_one()), 422, "record_limit", "紀錄超出上限")
 
 
 def check_safe(n: int) -> int:
