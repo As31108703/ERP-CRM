@@ -13,7 +13,7 @@ const { items, loading, loadError, error, q, showArchived } = list;
 const editing = ref<ItemOut | null>(null);
 const creating = ref(false);
 const writable = () => can("inventory:write");
-const TYPE: Record<string, string> = { stock: "一般商品", bundle: "組合商品", service: "服務或費用" };
+const TYPE: Record<string, string> = { goods: "一般商品", material: "原料", semi: "半成品", finished: "成品", bundle: "組合商品", service: "服務或費用" };
 
 function done(): void {
   editing.value = null;
@@ -44,7 +44,7 @@ function done(): void {
         <li v-for="r in items" :key="r.id" class="ppage__row" data-testid="item-row">
           <div class="ppage__main">
             <span class="ppage__name">{{ r.code }} {{ r.name }} <span v-if="r.archived_at" class="badge badge--muted">已封存</span></span>
-            <span class="ppage__meta">{{ TYPE[r.item_type] ?? r.item_type }} · 單位 {{ r.unit }}<template v-if="r.sale_price_minor !== null"> · 售價 {{ formatCents(r.sale_price_minor) }}</template></span>
+            <span class="ppage__meta">{{ TYPE[r.item_type] ?? r.item_type }} · 單位 {{ r.stock_unit }} · 售價 {{ formatCents(r.sale_price_minor) }}<template v-if="r.purchase_price_minor != null"> · 最近進價 {{ formatCents(r.purchase_price_minor) }}</template></span>
           </div>
           <div v-if="writable()" class="ppage__actions">
             <template v-if="r.archived_at">

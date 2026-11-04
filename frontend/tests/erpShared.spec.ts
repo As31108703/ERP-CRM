@@ -115,7 +115,7 @@ describe("erp shared components", () => {
   });
 
   it("single warehouse hides warehouse column", async () => {
-    const wh = (id: string) => ({ id, code: id, name: id, notes: null, row_version: 1, archived_at: null });
+    const wh = (id: string) => ({ id, code: id, name: id, kind: "warehouse", nettable: true, row_version: 1, archived_at: null });
     for (const [rows, shown] of [[[wh("w1")], false], [[wh("w1"), wh("w2")], true]] as const) {
       stubApi({
         "/api/v1/inventory/warehouses": { items: rows, next_cursor: null },

@@ -41,9 +41,16 @@ export const ERP_GROUP_LABELS: Record<ErpGroup, { title: string; code: string }>
   costing: { title: "成本", code: "CST" },
 };
 
-/** 單據頁的網址（流程列連結用）。 */
-export function docPath(kind: string, id: string): string {
-  return `/erp/${kind.replaceAll("_", "-")}/${encodeURIComponent(id)}`;
+/**
+ * 單據種類（後端的資料表名稱，例如 `pur_return`）→ 單據頁網址的基底。後端沒有提供網址，
+ * 由各單據頁的任務在這裡登記（例如 `DOC_PATHS.pur_return = "/erp/purchasing/returns"`）；
+ * 沒登記的種類在流程列只顯示文字、不連結。
+ */
+export const DOC_PATHS: Record<string, string> = {};
+
+export function docPath(kind: string, id: string): string | null {
+  const base = DOC_PATHS[kind];
+  return base ? `${base}/${encodeURIComponent(id)}` : null;
 }
 
 /** 依公司啟用的模組與角色權限，把選單項目分組；沒有任何可看項目的群組不出現。 */

@@ -37,7 +37,8 @@ onMounted(() => void load());
     <p v-else-if="!loading && items.length === 0" class="ppage__empty">還沒有單據。</p>
     <ul class="ppage__list">
       <li v-for="d in items" :key="d.id" class="ppage__row" data-testid="doc-row">
-        <RouterLink :to="docPath(kind, d.id)" class="ppage__name">{{ d.doc_no }}</RouterLink>
+        <RouterLink v-if="docPath(kind, d.id)" :to="docPath(kind, d.id)!" class="ppage__name">{{ d.doc_no }}</RouterLink>
+        <span v-else class="ppage__name">{{ d.doc_no }}</span>
         <span class="ppage__meta">{{ d.doc_date }}<template v-if="d.party_name"> · {{ d.party_name }}</template> · {{ d.status }}</span>
       </li>
     </ul>

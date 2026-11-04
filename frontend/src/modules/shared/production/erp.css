@@ -4,7 +4,9 @@
 .erp-doc__foot { display: flex; justify-content: flex-end; }
 .erp-flow { display: flex; flex-wrap: wrap; gap: 6px; list-style: none; margin: 0; padding: 0; }
 .erp-flow__step a, .erp-flow__step span { display: inline-block; padding: 4px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm); font-size: 0.85rem; text-decoration: none; color: var(--ink-dim); }
-.erp-flow__step--current a, .erp-flow__step--current span { color: var(--ink); border-color: var(--accent); }
+.erp-flow__step--done a, .erp-flow__step--done > span:first-child { color: var(--ink); }
+.erp-flow__step--partial a, .erp-flow__step--partial > span:first-child { color: var(--ink); border-color: var(--accent); }
+.erp-flow__state { border: 0 !important; padding: 0 !important; font-size: 0.75rem; }
 .erp-lines { width: 100%; border-collapse: collapse; }
 .erp-lines th { text-align: left; font-size: 0.75rem; color: var(--ink-dim); padding: 4px; }
 .erp-lines td { padding: 2px; }

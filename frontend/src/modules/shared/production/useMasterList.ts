@@ -7,7 +7,7 @@ import { erpErrorMessage } from "./errors";
 interface Row { id: string; row_version: number; archived_at: string | null }
 
 /** 主檔清單的共同行為：搜尋、顯示已封存、載入更多、封存與還原（帶 `If-Match-Record`）。 */
-export function useMasterList<T extends Row>(api: string, opts: { searchable?: boolean } = {}) {
+export function useMasterList<T extends Row>(api: string, opts: { paged?: boolean } = {}) {
   const store = useWorkspaceStore();
   const items = shallowRef<T[]>([]);
   const cursor = ref<string | null>(null);
@@ -27,11 +27,12 @@ export function useMasterList<T extends Row>(api: string, opts: { searchable?: b
     if (searched.value) params.set("q", searched.value);
     if (showArchived.value) params.set("include_archived", "true");
     if (more && cursor.value) params.set("cursor", cursor.value);
-    params.set("limit", "50");
+    if (opts.paged !== false) params.set("limit", "50");
     try {
-      const res = await get<Page<T> | T[]>(`${api}?${params.toString()}`);
+      const qs = params.toString();
+      const res = await get<Page<T> | { items: T[] }>(qs ? `${api}?${qs}` : api);
       if (mine !== seq) return;
-      const page = Array.isArray(res) ? { items: res, next_cursor: null } : res;
+      const page = { next_cursor: null, ...res } as Page<T>;
       const seen = new Set(more ? items.value.map((r) => r.id) : []);
       items.value = more ? [...items.value, ...page.items.filter((r) => !seen.has(r.id))] : page.items;
       cursor.value = page.next_cursor;
@@ -60,6 +61,5 @@ export function useMasterList<T extends Row>(api: string, opts: { searchable?: b
 
   onMounted(() => void load());
   watch(showArchived, () => void load());
-  void opts;
   return { items, cursor, loading, loadError, error, q, showArchived, load, search, setArchived };
 }

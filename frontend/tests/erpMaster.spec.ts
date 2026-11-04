@@ -28,16 +28,14 @@ describe("erp master data pages", () => {
     const fetchMock = stubApi(
       base("owner", {
         "/api/v1/inventory/items?limit=50": { items: [], next_cursor: null },
-        "POST /api/v1/inventory/items/match": { matches: { "4710001": { item_id: "i9", item_type: "stock", tax_type: "taxable", archived: false } } },
-        "POST /api/v1/inventory/items": err(422, "bundle_mixed_tax", "組合商品的組成商品稅別要一致，請拆成兩個組合。"),
+        "POST /api/v1/inventory/items/match": { matches: { "4710001": { item_id: "i9", item_type: "goods", tax_type: "taxable", archived: false } } },
+        "POST /api/v1/inventory/items": err(422, "bundle_mixed_tax", "組合商品的組成必須是同一種稅別，請拆成兩個組合。"),
       }),
     );
     const { wrapper } = await mountApp("/erp/items");
     await wrapper.get("[data-testid=item-create]").trigger("click");
     expect(wrapper.find("[data-testid=bundle-lines]").exists()).toBe(false);
-    await wrapper.get("[data-testid=item-field-code]").setValue("B001");
     await wrapper.get("[data-testid=item-field-name]").setValue("禮盒");
-    await wrapper.get("[data-testid=item-field-unit]").setValue("盒");
     await wrapper.get("[data-testid=item-field-item_type]").setValue("bundle");
     expect(wrapper.find("[data-testid=bundle-lines]").exists()).toBe(true);
     const pick = wrapper.get("[data-testid=bundle-lines] [data-testid=picker-input]");
@@ -49,12 +47,12 @@ describe("erp master data pages", () => {
     await settle();
     const [post] = callsTo(fetchMock, "/api/v1/inventory/items");
     expect(bodyOf(post)).toMatchObject({ item_type: "bundle", bundle_lines: [{ component_item_id: "i9", qty: "2" }] });
-    expect(wrapper.get("[data-testid=item-error]").text()).toContain("組成商品稅別要一致");
+    expect(wrapper.get("[data-testid=item-error]").text()).toContain("組成必須是同一種稅別");
   });
 
   it("supplier form validates tax id and bank account", async () => {
     let code = "tax_id_invalid";
-    stubApi(
+    const fetchMock = stubApi(
       base("owner", {
         "/api/v1/purchasing/suppliers?limit=50": { items: [], next_cursor: null },
         "POST /api/v1/purchasing/suppliers": () => json(422, { error: { code, message: "後端訊息" } }),
@@ -64,13 +62,18 @@ describe("erp master data pages", () => {
     await wrapper.get("[data-testid=supplier-create]").trigger("click");
     await wrapper.get("[data-testid=supplier-field-name]").setValue("大大貿易");
     await wrapper.get("[data-testid=supplier-field-tax_id]").setValue("12345678");
+    await wrapper.get("[data-testid=supplier-add-bank]").trigger("click");
+    await wrapper.get("[data-testid=supplier-bank_code-0]").setValue("822");
+    await wrapper.get("[data-testid=supplier-account_no-0]").setValue("123456789012");
     await wrapper.get("[data-testid=supplier-form]").trigger("submit");
     await settle();
+    const [first] = callsTo(fetchMock, "/api/v1/purchasing/suppliers");
+    expect(bodyOf(first)).toMatchObject({ name: "大大貿易", profile: { tax_id: "12345678", payment_terms: "cash", terms_days: 0, bank_accounts: [{ bank_code: "822", account_no: "123456789012" }] } });
     expect(wrapper.get("[data-testid=supplier-error]").text()).toContain("統一編號要是 8 位數字");
     code = "bank_account_taken";
     await wrapper.get("[data-testid=supplier-form]").trigger("submit");
     await settle();
-    expect(wrapper.get("[data-testid=supplier-error]").text()).toContain("銀行帳號已經登記在另一家供應商");
+    expect(wrapper.get("[data-testid=supplier-error]").text()).toContain("銀行帳號已經登記在另一個客戶或供應商");
   });
 
   it("customer profile section and duplicate hint", async () => {
@@ -122,7 +125,7 @@ describe("erp master data pages", () => {
     stubApi(
       base("sales", {
         "/api/v1/inventory/items?limit=50": { items: [], next_cursor: null },
-        "/api/v1/inventory/warehouses?limit=50": { items: [], next_cursor: null },
+        "/api/v1/inventory/warehouses": { items: [], next_cursor: null },
       }),
     );
     const { wrapper, router } = await mountApp("/erp/items");

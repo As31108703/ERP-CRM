@@ -323,7 +323,7 @@ async function refresh(): Promise<void> {
             <button type="button" class="btn btn--sm btn--ghost" :data-testid="`crm-profile-${r.id}`" @click="profileOpen = profileOpen === r.id ? null : r.id">交易資料</button>
           </div>
           <div v-if="profileOpen === r.id" class="crm__profile">
-            <CustomerProfileSection :key="`${r.id}-${r.row_version}`" :customer-id="r.id" :customer-version="r.row_version" :writable="writable" />
+            <CustomerProfileSection :key="r.id" :customer-id="r.id" :writable="writable" />
           </div>
         </li>
       </ul>
