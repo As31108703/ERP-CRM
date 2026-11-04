@@ -449,3 +449,137 @@ export interface Page<T> {
   items: T[];
   next_cursor: string | null;
 }
+
+// ── 正式版進銷存（子專案 2） ──
+
+export interface FlowStep {
+  kind: string;
+  id: string | null;
+  label: string;
+  doc_no?: string | null;
+  status?: string | null;
+  current?: boolean;
+}
+
+export interface DocVoid {
+  allowed: boolean;
+  reason: string | null;
+  alternative: { kind: string | null; verb: string | null; label: string } | null;
+}
+
+/** 單據明細的共同鍵（`docs.header_out`）；各單據另有自己的欄位。 */
+export interface DocOut {
+  id: string;
+  kind: string;
+  doc_no: string;
+  doc_date: string;
+  status: string;
+  row_version: number;
+  notes: string | null;
+  lines: Record<string, unknown>[];
+  flow: FlowStep[];
+  void: DocVoid;
+  next_action: { verb: string; label: string } | null;
+  [field: string]: unknown;
+}
+
+export type ItemType = "stock" | "bundle" | "service";
+export type TaxType = "taxable" | "zero" | "exempt";
+
+export interface ItemOut {
+  id: string;
+  code: string;
+  name: string;
+  barcode: string | null;
+  unit: string;
+  item_type: ItemType;
+  tax_type: TaxType;
+  lot_tracked: boolean;
+  allow_fraction: boolean;
+  sale_price_minor: number | null;
+  /** 只有 cost:read 的角色才有。 */
+  purchase_price_minor?: number | null;
+  bundle_lines?: { component_item_id: string; qty: string }[];
+  row_version: number;
+  archived_at: string | null;
+}
+
+export interface ItemMatch {
+  item_id: string;
+  item_type: string;
+  tax_type: string;
+  archived: boolean;
+}
+
+export interface WarehouseOut {
+  id: string;
+  code: string;
+  name: string;
+  notes: string | null;
+  row_version: number;
+  archived_at: string | null;
+}
+
+export interface SupplierProfile {
+  tax_id: string | null;
+  bank_account: string | null;
+  payment_terms_days: number | null;
+  address: string | null;
+}
+
+export interface SupplierOut {
+  id: string;
+  name: string;
+  phone: string | null;
+  email: string | null;
+  notes: string | null;
+  profile: SupplierProfile;
+  row_version: number;
+  archived_at: string | null;
+}
+
+export interface CustomerProfile {
+  tax_id: string | null;
+  invoice_title: string | null;
+  shipping_address: string | null;
+  payment_terms_days: number | null;
+  credit_limit_minor: number | null;
+  row_version?: number;
+}
+
+export interface ChannelAccountOut {
+  id: string;
+  name: string;
+  platform: string | null;
+  notes: string | null;
+  row_version: number;
+  archived_at: string | null;
+}
+
+export interface ErpSettings {
+  opening_date: string;
+  row_version: number;
+  opening_date_locked: boolean;
+}
+
+export interface EditableLine {
+  key: string;
+  item_id: string | null;
+  item_type?: string | null;
+  tax_type?: string | null;
+  /** 商品欄顯示與貼上的原文字。 */
+  text: string;
+  qty: string;
+  unit_price: string;
+  warehouse_id: string;
+  lot_no: string;
+  note: string;
+  invalid: boolean;
+  hint?: string;
+}
+
+export interface LineColumn {
+  key: "qty" | "unit_price" | "note";
+  label: string;
+  kind?: "qty" | "money" | "text";
+}

@@ -8,6 +8,7 @@ import { useWorkspaceStore } from "../../stores/workspace";
 import type { FormField } from "../../ui/FormDialog.vue";
 import { COMPANY_API, usePermissions } from "../company/production";
 import PageHead from "../shared/PageHead.vue";
+import CustomerProfileSection from "./CustomerProfileSection.vue";
 import { CRM_COLLECTIONS, type CrmCollection } from "./fields";
 
 /**
@@ -108,6 +109,7 @@ function search(): void {
 }
 
 function openForm(row: CrmRecord | null): void {
+  duplicates.value = 0;
   error.value = "";
   stale.value = "";
   editing.value = row;
@@ -142,6 +144,26 @@ function buildBody(): Record<string, string | null> | string {
     }
   }
   return body;
+}
+
+/** 新增客戶時，email 或電話可能與既有客戶重複：只提示，仍可建立。 */
+const duplicates = ref(0);
+const profileOpen = ref<string | null>(null);
+async function checkDuplicates(): Promise<void> {
+  duplicates.value = 0;
+  if (collection.value !== "customers" || editing.value) return;
+  const params = new URLSearchParams();
+  const email = (values.email ?? "").trim();
+  const phone = (values.phone ?? "").trim();
+  if (email) params.set("email", email);
+  if (phone) params.set("phone", phone);
+  if (!params.size) return;
+  try {
+    const res = await get<{ ids: string[] }>(`${API}/customers/duplicates?${params.toString()}`);
+    duplicates.value = res.ids.length;
+  } catch {
+    duplicates.value = 0;
+  }
 }
 
 async function submit(): Promise<void> {
@@ -255,8 +277,11 @@ async function refresh(): Promise<void> {
             <option value="">（不指定）</option>
             <option v-for="o in f.options ?? []" :key="o.value" :value="o.value">{{ o.label }}</option>
           </select>
-          <input v-else v-model="values[f.name]" :type="f.type ?? 'text'" :maxlength="f.maxlength" :data-testid="`crm-field-${f.name}`" />
+          <input v-else v-model="values[f.name]" :type="f.type ?? 'text'" :maxlength="f.maxlength" :data-testid="`crm-field-${f.name}`" @change="f.name === 'email' || f.name === 'phone' ? checkDuplicates() : undefined" />
         </label>
+        <p v-if="duplicates > 0" class="ppage__lead" role="status" data-testid="crm-duplicate-hint">
+          可能已經有這位客戶了（找到 {{ duplicates }} 筆 email 或電話相同的客戶）。如果確定是不同的客戶，照常儲存即可。
+        </p>
         <p v-if="error" class="ppage__error" role="alert" data-testid="crm-error">{{ error }}</p>
         <div class="ppage__actions">
           <button type="submit" class="btn btn--primary" :disabled="store.busy" data-testid="crm-save">儲存</button>
@@ -294,6 +319,12 @@ async function refresh(): Promise<void> {
               <button type="button" class="btn btn--sm btn--ghost" :disabled="store.busy" :data-testid="`crm-archive-${r.id}`" @click="setArchived(r, true)">封存</button>
             </template>
           </div>
+          <div v-if="collection === 'customers' && !r.archived_at" class="ppage__actions">
+            <button type="button" class="btn btn--sm btn--ghost" :data-testid="`crm-profile-${r.id}`" @click="profileOpen = profileOpen === r.id ? null : r.id">交易資料</button>
+          </div>
+          <div v-if="profileOpen === r.id" class="crm__profile">
+            <CustomerProfileSection :key="`${r.id}-${r.row_version}`" :customer-id="r.id" :customer-version="r.row_version" :writable="writable" />
+          </div>
         </li>
       </ul>
       <button v-if="cursor" type="button" class="btn ppage__more" :disabled="loading" data-testid="crm-load-more" @click="load(true)">
@@ -326,6 +357,9 @@ async function refresh(): Promise<void> {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+.crm__profile {
+  flex: 1 1 100%;
 }
 .crm__archived .ppage__name {
   color: var(--ink-dim);
