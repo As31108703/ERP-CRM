@@ -70,7 +70,7 @@ audit.register_target("customer_profile", "客戶交易資料")
 
 
 def profile_missing() -> Problem:
-    return Problem(404, "profile_missing", "找不到這個往來對象的交易資料")
+    return Problem(404, "profile_missing", "找不到這位往來對象的交易資料")
 
 
 def _bank_invalid() -> Problem:
@@ -86,6 +86,8 @@ def _warehouse_ok(ctx: CommandContext, warehouse_id: uuid.UUID | None) -> None:
     row = ctx.db.get(WarehouseRow, {"workspace_id": ctx.require_workspace().id, "id": warehouse_id})
     if row is None:
         raise Problem(422, "warehouse_invalid", "找不到預設倉庫")
+    if row.archived_at is not None:
+        raise Problem(422, "warehouse_archived", "這個倉庫已封存，不能設為預設倉庫")
 
 
 def _taken(
@@ -335,21 +337,18 @@ def _note(
 def update_customer_profile(
     ctx: CommandContext, body: dict[str, Any], rid: str | None, version: int | None
 ) -> str:
-    """`customer_profile.update`：紀錄版本是交易資料的 `row_version`。還沒有交易資料的客戶
-    （建立於功能上線之前）在第一次修改時補建。"""
+    """`customer_profile.update`：紀錄版本是交易資料的 `row_version`；沒有交易資料 404。"""
     customer = crm_records.find_record(ctx, "customers", rid)
     ensure(customer.archived_at is None, 409, "record_archived", "這筆資料已封存")
-    profile = find_profile(ctx.db, customer.workspace_id, customer.id)
+    # 每個客戶都有交易資料（建立時與 migration 補建）；沒有就是資料不一致，不在這裡補建
+    profile = ctx.db.get(
+        ProfileRow,
+        {"company_id": customer.workspace_id, "party_id": customer.id},
+        with_for_update=True,
+        populate_existing=True,
+    )
     if profile is None:
-        profile = ensure_profile(ctx, customer)
-    else:
-        profile = ctx.db.get(
-            ProfileRow,
-            {"company_id": customer.workspace_id, "party_id": customer.id},
-            with_for_update=True,
-            populate_existing=True,
-        )
-        assert profile is not None
+        raise profile_missing()
     if profile.row_version != version:
         raise master.stale(profile.row_version)
     fields = parse_profile(ctx, "customers", body, customer.id)

@@ -240,3 +240,19 @@ def test_suppliers_not_in_simulation(api: ApiClient):
     from src.modules.crm import records
 
     assert "suppliers" not in records.RECORD_COLLECTIONS
+
+
+def test_archived_warehouse_rejected_as_default(owner: ErpUser):
+    owner.ready()
+    warehouses = "/api/v1/inventory/warehouses"
+    house = owner.create_doc(warehouses, {"name": "舊倉"})
+    assert owner.post(f"{warehouses}/{house}/archive", record_version=1).status_code == 200
+    customer = owner.create_customer()
+    res = owner.patch(
+        f"{CUSTOMERS}/{customer}/profile", {"default_warehouse_id": house}, record_version=1
+    )
+    assert error(res) == (422, "warehouse_archived")
+    assert error(_supplier(owner, profile={"default_warehouse_id": house})) == (
+        422,
+        "warehouse_archived",
+    )

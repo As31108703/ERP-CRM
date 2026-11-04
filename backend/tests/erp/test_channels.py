@@ -94,3 +94,14 @@ def test_channel_update_archive_and_permissions(
     )
     assert owner.ok(owner.get(CHANNELS))["items"] == []
     assert len(owner.ok(owner.get(CHANNELS + "?include_archived=true"))["items"]) == 1
+
+
+def test_archived_warehouse_rejected(owner: ErpUser):
+    owner.ready()
+    base = "/api/v1/inventory/warehouses"
+    house = owner.create_doc(base, {"name": "舊倉"})
+    assert owner.post(f"{base}/{house}/archive", record_version=1).status_code == 200
+    res = owner.post(
+        CHANNELS, {"kind": "website", "display_name": "官網", "default_warehouse_id": house}
+    )
+    assert error(res) == (422, "warehouse_archived")

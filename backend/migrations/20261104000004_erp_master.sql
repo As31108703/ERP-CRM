@@ -70,28 +70,32 @@ CREATE UNIQUE INDEX inv_item_barcode_key ON inv_item (workspace_id, barcode)
 CREATE INDEX inv_item_seq_idx ON inv_item (workspace_id, seq);
 
 CREATE TABLE inv_bundle_line (
-    workspace_id UUID NOT NULL,
+    workspace_id UUID NOT NULL REFERENCES workspace (id) ON DELETE CASCADE,
     bundle_item_id UUID NOT NULL,
     component_item_id UUID NOT NULL,
     qty NUMERIC(18, 4) NOT NULL CHECK (qty > 0),
     seq INT NOT NULL CHECK (seq >= 1),
     PRIMARY KEY (workspace_id, bundle_item_id, component_item_id),
-    FOREIGN KEY (workspace_id, bundle_item_id) REFERENCES inv_item (workspace_id, id),
+    FOREIGN KEY (workspace_id, bundle_item_id) REFERENCES inv_item (workspace_id, id)
+        ON DELETE CASCADE,
     FOREIGN KEY (workspace_id, component_item_id) REFERENCES inv_item (workspace_id, id)
+        ON DELETE CASCADE
 );
 CREATE INDEX inv_bundle_line_component_idx ON inv_bundle_line (workspace_id, component_item_id);
 
 -- 庫存餘額：本 migration 只建表，由庫存異動（Task 7）寫入；lot_key 為批號 id 或空字串
 CREATE TABLE inv_balance (
-    workspace_id UUID NOT NULL,
+    workspace_id UUID NOT NULL REFERENCES workspace (id) ON DELETE CASCADE,
     item_id UUID NOT NULL,
     warehouse_id UUID NOT NULL,
     lot_key TEXT NOT NULL DEFAULT '',
     qty NUMERIC(18, 4) NOT NULL DEFAULT 0,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (workspace_id, item_id, warehouse_id, lot_key),
-    FOREIGN KEY (workspace_id, item_id) REFERENCES inv_item (workspace_id, id),
+    FOREIGN KEY (workspace_id, item_id) REFERENCES inv_item (workspace_id, id)
+        ON DELETE CASCADE,
     FOREIGN KEY (workspace_id, warehouse_id) REFERENCES inv_warehouse (workspace_id, id)
+        ON DELETE CASCADE
 );
 CREATE INDEX inv_balance_warehouse_idx ON inv_balance (workspace_id, warehouse_id);
 
@@ -127,6 +131,7 @@ CREATE TABLE party_bank_account (
     account_no TEXT NOT NULL,
     PRIMARY KEY (company_id, bank_code, account_no),
     FOREIGN KEY (company_id, party_id) REFERENCES party_trade_profile (company_id, party_id)
+        ON DELETE CASCADE
 );
 CREATE INDEX party_bank_account_party_idx ON party_bank_account (company_id, party_id);
 
@@ -151,6 +156,60 @@ CREATE UNIQUE INDEX sal_channel_account_company_shop_key
     ON sal_channel_account (company_id, kind, external_shop_id) WHERE external_shop_id IS NOT NULL;
 CREATE UNIQUE INDEX sal_channel_account_shop_key
     ON sal_channel_account (kind, external_shop_id) WHERE external_shop_id IS NOT NULL;
+
+-- backfill:begin
+-- 這個 migration 之前建立的公司補上主檔（與 erp_company_setting 的補建相同，只處理 tax_id 不為
+-- NULL 的公司）；程式端對應 inventory/bootstrap 與 parties.service.ensure_profile。
+-- 每個 INSERT 都是 ON CONFLICT DO NOTHING，重跑不會改變結果。
+INSERT INTO doc_sequence (company_id, doc_code, yyyymm, last_no)
+SELECT id, 'WH', '000000', 1 FROM workspace WHERE tax_id IS NOT NULL
+ON CONFLICT (company_id, doc_code, yyyymm)
+DO UPDATE SET last_no = GREATEST(doc_sequence.last_no, 1);
+
+INSERT INTO inv_warehouse (workspace_id, id, code, code_key, name, kind, nettable)
+SELECT w.id, gen_random_uuid(), 'WH01', 'wh01', '總倉', 'warehouse', TRUE
+FROM workspace w
+WHERE w.tax_id IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM inv_warehouse h WHERE h.workspace_id = w.id)
+ON CONFLICT (workspace_id, code_key) DO NOTHING;
+
+INSERT INTO inv_item (workspace_id, id, code, code_key, name, item_type, stock_unit,
+                      purchase_unit, tax_type, sale_price_minor)
+SELECT w.id, gen_random_uuid(), 'SHIPPING', 'shipping', '運費', 'service', '式', '式',
+       'taxable', 0
+FROM workspace w
+WHERE w.tax_id IS NOT NULL
+ON CONFLICT (workspace_id, code_key) DO NOTHING;
+
+-- 既有客戶的交易資料：編號 C000001… 依建立順序（seq）；已有交易資料的客戶不動，
+-- 新編號接在該公司目前最大的客戶編號之後
+INSERT INTO party_trade_profile (company_id, party_id, collection, code, code_key)
+SELECT r.workspace_id, r.id, 'customers',
+       'C' || lpad((COALESCE(base.n, 0) + r.rn)::text, 6, '0'),
+       'c' || lpad((COALESCE(base.n, 0) + r.rn)::text, 6, '0')
+FROM (
+    SELECT c.workspace_id, c.id,
+           row_number() OVER (PARTITION BY c.workspace_id ORDER BY c.seq) AS rn
+    FROM crm_record c
+    JOIN workspace w ON w.id = c.workspace_id AND w.tax_id IS NOT NULL
+    WHERE c.collection = 'customers'
+      AND NOT EXISTS (
+          SELECT 1 FROM party_trade_profile p
+          WHERE p.company_id = c.workspace_id AND p.party_id = c.id
+      )
+) r
+LEFT JOIN (
+    SELECT company_id, count(*) AS n
+    FROM party_trade_profile WHERE collection = 'customers' GROUP BY company_id
+) base ON base.company_id = r.workspace_id
+ON CONFLICT DO NOTHING;
+
+INSERT INTO doc_sequence (company_id, doc_code, yyyymm, last_no)
+SELECT company_id, 'C', '000000', count(*)
+FROM party_trade_profile WHERE collection = 'customers' GROUP BY company_id
+ON CONFLICT (company_id, doc_code, yyyymm)
+DO UPDATE SET last_no = GREATEST(doc_sequence.last_no, EXCLUDED.last_no);
+-- backfill:end
 -- +goose StatementEnd
 
 -- +goose Down

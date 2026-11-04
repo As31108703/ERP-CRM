@@ -66,6 +66,8 @@ def _warehouse(ctx: CommandContext, value: object) -> uuid.UUID | None:
         )
         if row is None:
             raise Problem(422, "warehouse_invalid", "找不到預設倉庫")
+        if row.archived_at is not None:
+            raise Problem(422, "warehouse_archived", "這個倉庫已封存，不能設為預設倉庫")
     return warehouse_id
 
 

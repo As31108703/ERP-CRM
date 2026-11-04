@@ -326,3 +326,11 @@ def test_api_list_items(prod_engine: Engine, prod_settings: Settings, owner: Erp
             "A1",
             "B1",
         ]
+
+
+def test_archived_supplier_rejected_as_default(owner: ErpUser):
+    owner.ready()
+    supplier = owner.create_doc("/api/v1/purchasing/suppliers", {"name": "舊供應商"})
+    assert owner.verb("/api/v1/purchasing/suppliers", supplier, "archive").status_code == 200
+    res = owner.post(ITEMS, {"name": "x", "default_supplier_id": supplier})
+    assert error(res) == (422, "supplier_archived")

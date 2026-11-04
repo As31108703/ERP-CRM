@@ -127,6 +127,8 @@ def _supplier_ok(ctx: CommandContext, supplier_id: uuid.UUID | None) -> None:
     row = ctx.db.get(CrmRecordRow, {"workspace_id": ctx.require_workspace().id, "id": supplier_id})
     if row is None or row.collection != "suppliers":
         raise Problem(422, "supplier_invalid", "找不到預設供應商")
+    if row.archived_at is not None:
+        raise Problem(422, "supplier_archived", "這個供應商已封存，不能設為預設供應商")
 
 
 def _parse_fields(ctx: CommandContext, body: dict[str, Any]) -> dict[str, Any]:
