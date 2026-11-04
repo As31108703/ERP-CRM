@@ -185,6 +185,11 @@ CREATE TABLE pur_return_line (
     lot_id UUID,
     lot_no TEXT,
     expiry_date DATE,
+    -- 過帳時寫入：退出的未稅金額（分，等於 -inflow_value_minor）與這一列分到的未稅、稅額（元）；
+    -- 退到全數時以「原列 − 已退」求得，累計退出恰好等於原進貨
+    net_minor BIGINT,
+    net_amount BIGINT,
+    tax_amount BIGINT,
     PRIMARY KEY (workspace_id, id),
     FOREIGN KEY (workspace_id, doc_id) REFERENCES pur_return (workspace_id, id) ON DELETE CASCADE,
     FOREIGN KEY (workspace_id, receipt_line_id) REFERENCES pur_receipt_line (workspace_id, id),

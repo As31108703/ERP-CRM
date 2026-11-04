@@ -3,13 +3,15 @@
 - 狀態 `draft → posted`，另有 `voided`；表頭與明細的共同欄位見 `purchasing.lines`；
 - 轉進貨：`{source_kind: "pur_order", source_id}`，採購單必須已確認（含部分進貨、已進貨）；
   沒有給明細時帶入「採購 − 已進」的數量（整箱時沿用採購單位，否則換成庫存單位），
-  單價、稅別、折扣、倉庫沿用採購單明細；全部進完時 409 `nothing_to_receive`。
+  單價、稅別、折扣、倉庫沿用採購單明細（採購單明細沒有倉庫時依進貨單表頭 → 公司唯一的倉庫，
+  都沒有 422 `warehouse_required`）；全部進完時 409 `nothing_to_receive`。
   明細的 `source_line_id` 必須是來源採購單的明細；超過採購量時單據輸出帶
   `warnings: ["over_receipt"]`，仍可過帳；
 - 批號商品：草稿可以先不填批號，過帳時必須有（422 `lot_required`），新批號以 `resolve_lot` 建立；
 - 過帳：每個庫存商品明細寫一筆 `receipt` 異動，`inflow_value_minor` 是該列未稅金額
   （`net_cents_by_line`，總和 = 未稅元 × 100）；勞務明細（例如運費）不寫異動、不分攤進存貨成本；
-  更新商品的最近進價 `purchase_price_minor = round_half_up(該列未稅分 ÷ 庫存數量)`、採購單的
+  更新商品的最近進價 `purchase_price_minor = round_half_up(該列未稅分 ÷ 庫存數量)`（單價 0 的列
+  不更新）、採購單的
   已進數量與狀態，並寫一筆 `purchasing.receipt_posted`；
 - 作廢：草稿只改狀態；已過帳的寫反向異動（庫存會變負數時 409 `stock_insufficient`）、扣回採購單
   已進數量、寫反向事件；有已過帳的進貨退出單時 409 `doc_has_downstream`，替代做法
@@ -281,8 +283,10 @@ def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
     for row, cents in zip(rows, net, strict=True):
         item = items.setdefault(row.item_id, dl.any_item(ctx, row.item_id))
         row.net_minor = cents
-        item.purchase_price_minor = lines.unit_cost(cents, row.stock_qty)
-        ctx.db.add(item)
+        # 單價 0（贈品）不覆蓋最近進價
+        if row.unit_price_minor > 0:
+            item.purchase_price_minor = lines.unit_cost(cents, row.stock_qty)
+            ctx.db.add(item)
         if row.source_line_id is not None:
             received[row.source_line_id] = (
                 received.get(row.source_line_id, Decimal(0)) + row.stock_qty
@@ -373,8 +377,10 @@ def void(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
             if back:
                 orders.add_received(ctx, order, back)
         lines.emit_reversal(ctx, doc, EVENT_TYPE)
-    docs.mark_voided(ctx, doc, reason)
-    availability.emit_changed(ctx, dl.doc_ref(doc), occurred_on=doc.doc_date)
+        docs.mark_voided(ctx, doc, reason)
+        availability.emit_changed(ctx, dl.doc_ref(doc), occurred_on=doc.doc_date)
+    else:
+        docs.mark_voided(ctx, doc, reason)
     return str(doc.id)
 
 

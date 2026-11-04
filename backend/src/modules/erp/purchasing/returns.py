@@ -8,12 +8,15 @@
 - 退出數量（庫存單位）≤ 已進 − 已退（已過帳的其他退出單），否則 422 `return_qty_exceeds`；
   明細輸出 `received_qty`、`returned_qty`（庫存單位，`returned_qty` 不含這張）；
 - 過帳：庫存商品寫 `purchase_return` 異動（負數量），
-  `inflow_value_minor = −round_half_up(原列未稅分 × 退出庫存數量 ÷ 原列庫存數量)`，
+  `inflow_value_minor = −round_half_up(原列未稅分 × 退出庫存數量 ÷ 原列庫存數量)`；把原明細退到
+  全數的那一列改用「原列未稅 − 已退未稅」「原列稅額 − 已退稅額」（分與元都是），累計退出恰好
+  等於原進貨（見 `_amounts`）；各列金額過帳時存在明細上；
   並寫一筆 `purchasing.return_posted`（金額為正數，另帶 `receipt_id`；發票欄位是原進貨單的）；
 - 作廢：草稿只改狀態；已過帳的寫反向異動與反向事件。
 """
 
 import uuid
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
@@ -240,14 +243,132 @@ def update(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int)
     return str(doc.id)
 
 
-def _amounts(rows: list[ReturnLineRow], source: dict[uuid.UUID, ReceiptLineRow]) -> list[int]:
-    """各列未稅分（正數）：原列未稅分 × 退出庫存數量 ÷ 原列庫存數量。"""
-    out = []
-    for r in rows:
-        src = source[r.receipt_line_id]
-        net = Decimal(src.net_minor or 0)
-        out.append(round_half_up(net * Decimal(r.stock_qty) / Decimal(src.stock_qty)))
-    return out
+@dataclass
+class Amounts:
+    """退出單各列的未稅分、未稅元、稅額元，以及各稅別的 (未稅, 稅額, 含稅) 元。"""
+
+    cents: list[int]
+    net: list[int]
+    tax: list[int]
+    groups: dict[str, tuple[int, int, int]]
+
+
+def _original(
+    ctx: CommandContext, receipt: ReceiptRow, source: dict[uuid.UUID, ReceiptLineRow]
+) -> dict[uuid.UUID, tuple[int, int, int]]:
+    """原進貨明細的 (未稅分, 未稅元, 稅額元)：與過帳事件相同的分攤，過帳後明細不再改變。"""
+    rows = list(source.values())
+    result, cents = lines.totals(receipt, rows)
+    kinds = [r.tax_type for r in rows]
+    groups: dict[str, tuple[int, int, int]] = dict(result.groups)
+    net = lines.line_dollars(groups, cents, kinds, 0)
+    tax = lines.line_dollars(groups, cents, kinds, 1)
+    return {r.id: (cents[i], net[i], tax[i]) for i, r in enumerate(rows)}
+
+
+def _returned(
+    ctx: CommandContext, line_ids: list[uuid.UUID], exclude: uuid.UUID | None
+) -> dict[uuid.UUID, tuple[Decimal, int, int, int]]:
+    """原進貨明細已退出的 (庫存數量, 未稅分, 未稅元, 稅額元)：已過帳的其他退出單。"""
+    if not line_ids:
+        return {}
+    company = ctx.require_workspace()
+    stmt = (
+        select(
+            ReturnLineRow.receipt_line_id,
+            func.sum(ReturnLineRow.stock_qty),
+            func.coalesce(func.sum(ReturnLineRow.net_minor), 0),
+            func.coalesce(func.sum(ReturnLineRow.net_amount), 0),
+            func.coalesce(func.sum(ReturnLineRow.tax_amount), 0),
+        )
+        .join(
+            ReturnRow,
+            (ReturnRow.workspace_id == ReturnLineRow.workspace_id)
+            & (ReturnRow.id == ReturnLineRow.doc_id),
+        )
+        .where(ReturnLineRow.workspace_id == company.id)
+        .where(ReturnLineRow.receipt_line_id.in_(line_ids))  # type: ignore[attr-defined]
+        .where(ReturnRow.status == docs.POSTED)
+        .group_by(ReturnLineRow.receipt_line_id)
+    )
+    if exclude is not None:
+        stmt = stmt.where(ReturnRow.id != exclude)
+    return {i: (Decimal(q), int(c), int(n), int(t)) for i, q, c, n, t in ctx.db.execute(stmt).all()}
+
+
+def _amounts(
+    ctx: CommandContext,
+    receipt: ReceiptRow,
+    source: dict[uuid.UUID, ReceiptLineRow],
+    rows: list[ReturnLineRow],
+    exclude: uuid.UUID | None,
+) -> Amounts:
+    """一般的列：未稅分 = `round_half_up(原列未稅分 × 退出庫存數量 ÷ 原列庫存數量)`，各稅別的
+    未稅元取整、稅額以 `add_tax` 計算後依未稅分分攤到列。
+
+    把原進貨明細退到全數的那一列（同一原明細在這張有多列時是最後一列）：未稅分、未稅元、稅額元
+    都是「原列 − 已退（其他已過帳的退出單與這張的其他列）」，累計退出恰好等於原進貨。"""
+    done = _returned(ctx, list({r.receipt_line_id for r in rows}), exclude)
+    wanted: dict[uuid.UUID, Decimal] = {}
+    last: dict[uuid.UUID, int] = {}
+    for i, r in enumerate(rows):
+        wanted[r.receipt_line_id] = wanted.get(r.receipt_line_id, Decimal(0)) + r.stock_qty
+        last[r.receipt_line_id] = i
+    final = {
+        last[line_id]
+        for line_id, qty in wanted.items()
+        if done.get(line_id, (Decimal(0), 0, 0, 0))[0] + qty >= Decimal(source[line_id].stock_qty)
+    }
+    cents = [0] * len(rows)
+    net = [0] * len(rows)
+    tax = [0] * len(rows)
+    plain = [i for i in range(len(rows)) if i not in final]
+    for i in plain:
+        src = source[rows[i].receipt_line_id]
+        share = Decimal(src.net_minor or 0) * Decimal(rows[i].stock_qty) / Decimal(src.stock_qty)
+        cents[i] = round_half_up(share)
+    plain_kinds = [rows[i].tax_type for i in plain]
+    plain_cents = [cents[i] for i in plain]
+    plain_groups = lines.groups_from_net_cents(plain_cents, plain_kinds)
+    for part, target in ((0, net), (1, tax)):
+        for i, amount in zip(
+            plain, lines.line_dollars(plain_groups, plain_cents, plain_kinds, part), strict=True
+        ):
+            target[i] = amount
+    if final:
+        original = _original(ctx, receipt, source)
+        for i in sorted(final):
+            line_id = rows[i].receipt_line_id
+            _qty, done_cents, done_net, done_tax = done.get(line_id, (Decimal(0), 0, 0, 0))
+            siblings = [j for j, r in enumerate(rows) if r.receipt_line_id == line_id and j != i]
+            orig_cents, orig_net, orig_tax = original[line_id]
+            cents[i] = orig_cents - done_cents - sum(cents[j] for j in siblings)
+            net[i] = orig_net - done_net - sum(net[j] for j in siblings)
+            tax[i] = orig_tax - done_tax - sum(tax[j] for j in siblings)
+    groups: dict[str, tuple[int, int, int]] = {}
+    for i, r in enumerate(rows):
+        n, t, _ = groups.get(r.tax_type, (0, 0, 0))
+        groups[r.tax_type] = (n + net[i], t + tax[i], n + net[i] + t + tax[i])
+    return Amounts(cents, net, tax, groups)
+
+
+def _doc_amounts(
+    ctx: CommandContext,
+    doc: ReturnRow,
+    receipt: ReceiptRow,
+    source: dict[uuid.UUID, ReceiptLineRow],
+    rows: list[ReturnLineRow],
+) -> Amounts:
+    """過帳過的退出單用過帳時存下的金額（之後的退出單不影響它）；草稿即時計算。"""
+    if doc.status == docs.DRAFT or any(r.net_minor is None for r in rows):
+        return _amounts(ctx, receipt, source, rows, doc.id)
+    net = [int(r.net_amount or 0) for r in rows]
+    tax = [int(r.tax_amount or 0) for r in rows]
+    groups: dict[str, tuple[int, int, int]] = {}
+    for i, r in enumerate(rows):
+        n, t, _ = groups.get(r.tax_type, (0, 0, 0))
+        groups[r.tax_type] = (n + net[i], t + tax[i], n + net[i] + t + tax[i])
+    return Amounts([int(r.net_minor or 0) for r in rows], net, tax, groups)
 
 
 def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -> str:
@@ -259,10 +380,13 @@ def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
     source = _source(ctx, receipt)
     rows = dl.lines_of(ctx, ReturnLineRow, doc)
     _check_limits(ctx, source, rows, doc.id)
-    cents = _amounts(rows, source)
+    amounts = _amounts(ctx, receipt, source, rows, doc.id)
     moves: list[ledger.MoveIn] = []
     items: dict[uuid.UUID, ItemRow] = {}
-    for row, amount in zip(rows, cents, strict=True):
+    for i, row in enumerate(rows):
+        amount = amounts.cents[i]
+        row.net_minor, row.net_amount, row.tax_amount = amount, amounts.net[i], amounts.tax[i]
+        ctx.db.add(row)
         item = items.setdefault(row.item_id, dl.any_item(ctx, row.item_id))
         if not lines.stocked(item):
             continue
@@ -282,16 +406,13 @@ def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
             )
         )
     ledger.post_moves(ctx, moves)
-    tax_types = [r.tax_type for r in rows]
-    groups = lines.groups_from_net_cents(cents, tax_types)
-    dollars = lines.line_net_dollars(groups, cents, tax_types)
     payload = lines.event_payload(
         ctx,
         doc,
-        groups,
+        amounts.groups,
         [
             lines.EventLine(r.item_id, items[r.item_id].item_type, Decimal(r.stock_qty), d)
-            for r, d in zip(rows, dollars, strict=True)
+            for r, d in zip(rows, amounts.net, strict=True)
         ],
         invoice_no=receipt.supplier_invoice_no,
         invoice_date=receipt.supplier_invoice_date,
@@ -311,8 +432,10 @@ def void(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
         date_guard.check(ctx, doc.doc_date, KIND)
         ledger.reverse_moves(ctx, KIND, doc.id)
         lines.emit_reversal(ctx, doc, EVENT_TYPE)
-    docs.mark_voided(ctx, doc, reason)
-    availability.emit_changed(ctx, dl.doc_ref(doc), occurred_on=doc.doc_date)
+        docs.mark_voided(ctx, doc, reason)
+        availability.emit_changed(ctx, dl.doc_ref(doc), occurred_on=doc.doc_date)
+    else:
+        docs.mark_voided(ctx, doc, reason)
     return str(doc.id)
 
 
@@ -325,9 +448,9 @@ def out(ctx: CommandContext, doc: ReturnRow) -> dict[str, Any]:
     source = _source(ctx, receipt)
     done = returned_qty(ctx, list(source), doc.id)
     look = lines.Lookup(ctx, rows)
-    cents = _amounts(rows, source)
+    amounts = _doc_amounts(ctx, doc, receipt, source, rows)
     out_lines = []
-    for r, amount in zip(rows, cents, strict=True):
+    for r, amount in zip(rows, amounts.cents, strict=True):
         line = lines.line_out(look, r)
         src = source[r.receipt_line_id]
         line["receipt_line_id"] = str(r.receipt_line_id)
@@ -362,15 +485,12 @@ def out(ctx: CommandContext, doc: ReturnRow) -> dict[str, Any]:
     data.update(lines.header_fields(ctx, doc, lines.party_names(ctx, {doc.supplier_id})))
     data["receipt_id"] = str(receipt.id)
     data["receipt_no"] = receipt.doc_no
-    groups = lines.groups_from_net_cents(cents, [r.tax_type for r in rows])
-    data.update(lines.totals_out(groups))
+    data.update(lines.totals_out(amounts.groups))
     return data
 
 
 def summary(ctx: CommandContext, doc: ReturnRow) -> dict[str, Any]:
     rows = dl.lines_of(ctx, ReturnLineRow, doc)
     receipt = docs.load(ctx, ReceiptRow, doc.receipt_id)
-    groups = lines.groups_from_net_cents(
-        _amounts(rows, _source(ctx, receipt)), [r.tax_type for r in rows]
-    )
-    return lines.summary(ctx, doc, lines.totals_out(groups)["total"])
+    amounts = _doc_amounts(ctx, doc, receipt, _source(ctx, receipt), rows)
+    return lines.summary(ctx, doc, lines.totals_out(amounts.groups)["total"])

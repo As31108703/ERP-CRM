@@ -393,3 +393,65 @@ def test_bundle_and_service_lines(owner: ErpUser, prod_engine: Engine):
     )
     missing = {"supplier_id": str(uuid.uuid4()), "lines": [{"item_id": item, "qty": "1"}]}
     assert error(owner.post(ORDERS, missing)) == (404, "record_missing")
+
+
+# --- 修正回合 1：最後一次退出補足尾差、單價 0 不覆蓋最近進價、草稿作廢不寫可售量事件 ----------
+
+
+def _return_all(owner: ErpUser, receipt: str, qtys: list[str]) -> list[dict[str, Any]]:
+    """依序開並過帳退出單，回傳每張的 return_posted payload。"""
+    line_id = owner.doc(RECEIPTS, receipt)["lines"][0]["id"]
+    out = []
+    for qty in qtys:
+        ret = owner.post_doc(
+            RETURNS, {"receipt_id": receipt, "lines": [{"receipt_line_id": line_id, "qty": qty}]}
+        )
+        out.append(owner.doc(RETURNS, ret))
+    return out
+
+
+def test_final_return_matches_receipt(owner: ErpUser, prod_engine: Engine):
+    owner.ready()
+    supplier = owner.supplier(price_includes_tax=True)
+    small = owner.item("小包裝")
+    big = owner.item("大包裝")
+    # 含稅合計 10 元（3 × 3.33 元）：未稅 10、稅 0；每次退 1，比例計算每次只有 3 元
+    first = _receipt(owner, supplier, [{"item_id": small, "qty": "3", "unit_price_minor": 333}])
+    got = owner.doc(RECEIPTS, first)
+    assert (got["net"], got["tax"], got["total"]) == ("10", "0", "10")
+    docs3 = _return_all(owner, first, ["1", "1", "1"])
+    assert [d["total"] for d in docs3] == ["3", "3", "4"]
+    assert sum(int(d["net"]) for d in docs3) == 10 and sum(int(d["tax"]) for d in docs3) == 0
+    # 含稅 105 元：未稅 100、稅 5；退到全數時未稅與稅額都是「原進貨 − 已退」
+    second = _receipt(owner, supplier, [{"item_id": big, "qty": "3", "unit_price_minor": 3500}])
+    got = owner.doc(RECEIPTS, second)
+    assert (got["net"], got["tax"]) == ("100", "5")
+    docs3 = _return_all(owner, second, ["1", "1", "1"])
+    assert sum(int(d["net"]) for d in docs3) == 100
+    assert sum(int(d["tax"]) for d in docs3) == 5
+    events = _events(prod_engine, "purchasing.return_posted")
+    assert sum(e["payload"]["total"] for e in events) == 10 + 105
+    inflow = _scalar(
+        prod_engine,
+        "SELECT sum(inflow_value_minor) FROM inv_move WHERE move_kind = 'purchase_return'",
+    )
+    assert inflow == -(1000 + 10000)
+    # 已過帳退出單的金額固定（之後的退出單不改變它）
+    assert owner.doc(RETURNS, docs3[0]["id"])["total"] == docs3[0]["total"]
+
+
+def test_zero_price_keeps_last_price_and_draft_void_quiet(owner: ErpUser, prod_engine: Engine):
+    owner.ready()
+    supplier = owner.supplier()
+    item = owner.item("試用品")
+    untaxed = {"price_includes_tax": False}
+    _receipt(owner, supplier, [{"item_id": item, "qty": "2", "unit_price_minor": 700}], **untaxed)
+    _receipt(owner, supplier, [{"item_id": item, "qty": "1", "unit_price_minor": 0}], **untaxed)
+    got = owner.ok(owner.get(f"/api/v1/inventory/items/{item}"))
+    assert got["purchase_price_minor"] == 700
+    before = len(_events(prod_engine, "inventory.available_changed"))
+    draft = owner.create_doc(
+        RECEIPTS, {"supplier_id": supplier, "lines": [{"item_id": item, "qty": "1"}]}
+    )
+    assert owner.verb(RECEIPTS, draft, "void", {"reason": "不用了"}).status_code == 200
+    assert len(_events(prod_engine, "inventory.available_changed")) == before

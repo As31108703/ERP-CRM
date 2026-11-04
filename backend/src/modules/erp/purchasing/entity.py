@@ -92,3 +92,6 @@ class ReturnLineRow(DocLine, PurLine, table=True):
 
     receipt_line_id: uuid.UUID
     lot_id: uuid.UUID | None = None
+    net_minor: int | None = _money(None)  # type: ignore[assignment]
+    net_amount: int | None = _money(None)  # type: ignore[assignment]
+    tax_amount: int | None = _money(None)  # type: ignore[assignment]

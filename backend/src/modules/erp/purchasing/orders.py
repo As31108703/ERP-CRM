@@ -1,7 +1,8 @@
 """採購單（`PO`／`pur_order`，子專案 2 §5.5）。
 
 - 狀態 `draft → confirmed → partially_received → received → closed`，另有 `voided`；
-- 表頭與明細的共同欄位見 `purchasing.lines`；明細另有 `expected_date`（預計到貨日）與
+- 表頭與明細的共同欄位見 `purchasing.lines`；明細的倉庫可以留空（公司有多個倉庫、明細與表頭
+  都沒填時），到進貨時再決定；明細另有 `expected_date`（預計到貨日）與
   `received_qty`（已進貨的**庫存數量**，由進貨單過帳與作廢維護）；
 - 確認（`po.confirm`）後不能修改；結案（`po.close`）把未進貨的數量關掉；
 - 作廢：沒有進貨時只改狀態（採購單不寫庫存異動）；已有進貨 409 `doc_has_downstream`，
@@ -80,7 +81,14 @@ def _lines(ctx: CommandContext, body: dict[str, Any], header: Any) -> list[Order
     out: list[OrderLineRow] = []
     for raw in dl.raw_lines(body):
         dl.only_keys(raw, LINE_KEYS)
-        parsed = lines.parse_line(ctx, raw, header, default_price=lines.last_price, lot_mode="none")
+        parsed = lines.parse_line(
+            ctx,
+            raw,
+            header,
+            default_price=lines.last_price,
+            lot_mode="none",
+            warehouse_required=False,
+        )
         out.append(
             OrderLineRow(
                 workspace_id=parsed.item.workspace_id,

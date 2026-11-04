@@ -10,7 +10,8 @@
 - `GET /api/v1/purchasing/replenishment` → `{items: [{item_id, item_code, item_name, unit,
   supplier_id, supplier_name, qty, available, on_order, reorder_point, reason, estimated_minor}]}`
   （`estimated_minor` 只有 `cost:read` 看得到）
-- `POST /api/v1/purchasing/replenishment/create_orders`（`replenish.create_orders`）
+- `POST /api/v1/purchasing/replenishment/create_orders`（`replenish.create_orders`，
+  `{warehouse_id?, lines: [{item_id, supplier_id, qty}]}`）
 """
 
 import uuid
@@ -135,7 +136,7 @@ def read_replenishment(ctx: CommandContext = Read) -> dict[str, Any]:
             "supplier_name": names.get(supplier) if supplier else None,
             "qty": format_qty(s.qty),
             "available": format_qty(avail.get(s.item_id, Decimal(0))),
-            "on_order": format_qty(coming.get(s.item_id, Decimal(0))),
+            "on_order": format_qty(coming.get(s.item_id, (Decimal(0), Decimal(0)))[0]),
             "reorder_point": format_qty(Decimal(item.reorder_point)),
             "reason": s.reason,
             "estimated_minor": s.estimated_minor,

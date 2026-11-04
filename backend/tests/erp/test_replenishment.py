@@ -88,3 +88,54 @@ def test_suggestion_math(owner: ErpUser, erp_app: TestClient, prod_engine: Engin
 
     # 轉成草稿後算進未到貨，建議消失（不會重複建單）
     assert owner.ok(owner.get(REPLENISHMENT))["items"] == []
+
+
+# --- 修正回合 1：多倉公司轉單、未到貨只算 nettable 倉、理由分出草稿 ---------------------------
+
+
+def test_create_orders_multi_warehouse(owner: ErpUser, prod_engine: Engine):
+    owner.ready()
+    main = owner.main_warehouse()
+    store = owner.warehouse("門市", kind="store")
+    supplier = owner.supplier("沒有預設倉庫的供應商")
+    oil = owner.item("沙拉油", reorder_point="3", default_supplier_id=supplier)
+    line = {"item_id": oil, "supplier_id": supplier, "qty": "3"}
+    # 沒給倉庫：採購單明細的倉庫留空，確認仍可以
+    po = owner.ok(owner.post(f"{REPLENISHMENT}/create_orders", {"lines": [line]}))["result"]
+    doc = owner.doc(ORDERS, po)
+    assert (doc["warehouse_id"], doc["lines"][0]["warehouse_id"]) == (None, None)
+    assert owner.verb(ORDERS, po, "confirm").status_code == 200
+    # 進貨時決定倉庫：沒有表頭倉庫 422，有表頭倉庫就用它
+    res = owner.post(RECEIPTS, {"source_kind": "pur_order", "source_id": po})
+    assert error(res) == (422, "warehouse_required")
+    receipt = owner.create_doc(
+        RECEIPTS, {"source_kind": "pur_order", "source_id": po, "warehouse_id": store}
+    )
+    assert owner.doc(RECEIPTS, receipt)["lines"][0]["warehouse_id"] == store
+    # 給倉庫：成為採購單的表頭倉庫，明細跟著用
+    body = {"warehouse_id": main, "lines": [line]}
+    po2 = owner.ok(owner.post(f"{REPLENISHMENT}/create_orders", body))["result"]
+    doc = owner.doc(ORDERS, po2)
+    assert (doc["warehouse_id"], doc["lines"][0]["warehouse_id"]) == (main, main)
+
+
+def test_on_order_nettable_and_draft_reason(owner: ErpUser, prod_engine: Engine):
+    company = owner.ready()
+    owner.main_warehouse()
+    hold = owner.warehouse("待驗倉", nettable=False)
+    supplier = owner.supplier()
+    soy = owner.item("豆漿", reorder_point="5", default_supplier_id=supplier)
+    # 不可售倉的採購不算在途；可售倉的草稿算在途，理由寫出其中草稿
+    owner.create_doc(
+        ORDERS,
+        {"supplier_id": supplier, "lines": [{"item_id": soy, "qty": "4", "warehouse_id": hold}]},
+    )
+    main = owner.main_warehouse()
+    owner.create_doc(
+        ORDERS,
+        {"supplier_id": supplier, "lines": [{"item_id": soy, "qty": "2", "warehouse_id": main}]},
+    )
+    with Session(prod_engine) as db:
+        [s] = replenishment.suggestions(db, uuid.UUID(company))
+    assert s.qty == Decimal(3)
+    assert "在途 2（其中草稿 2）" in s.reason

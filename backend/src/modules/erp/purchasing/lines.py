@@ -185,6 +185,18 @@ def description(value: object) -> str | None:
     return master.text_value(value, field="description", max_len=DESCRIPTION_MAX)
 
 
+def optional_warehouse(
+    ctx: CommandContext, value: object, header: WarehouseRow | None
+) -> uuid.UUID | None:
+    """明細 → 表頭 → 公司唯一的倉庫；有多個倉庫而且都沒填時 None。"""
+    try:
+        return dl.line_warehouse(ctx, value, header).id
+    except Problem as exc:
+        if exc.code == "warehouse_required":
+            return None
+        raise
+
+
 @dataclass
 class ParsedLine:
     item: ItemRow
@@ -198,9 +210,12 @@ def parse_line(
     *,
     default_price: Callable[[ItemRow, str], int],
     lot_mode: str,
+    warehouse_required: bool = True,
 ) -> ParsedLine:
     """明細的共同欄位。`default_price(item, unit)` 是沒填單價時的預設值；`lot_mode`：
-    `inbound`（進貨：既有批號或新批號文字，草稿可以先不填）、`none`（採購單：不記批號）。"""
+    `inbound`（進貨：既有批號或新批號文字，草稿可以先不填）、`none`（採購單：不記批號）。
+    `warehouse_required=False`（採購單）：明細 → 表頭 → 公司唯一的倉庫，都沒有時留空，
+    到進貨時再決定。"""
     item = purchasable_item(ctx, raw.get("item_id"))
     unit = unit_of(raw.get("unit"))
     q, stock_q = quantities(item, raw.get("qty"), unit)
@@ -218,7 +233,10 @@ def parse_line(
         "expiry_date": None,
     }
     if stocked(item):
-        fields["warehouse_id"] = dl.line_warehouse(ctx, raw.get("warehouse_id"), header).id
+        if warehouse_required:
+            fields["warehouse_id"] = dl.line_warehouse(ctx, raw.get("warehouse_id"), header).id
+        else:
+            fields["warehouse_id"] = optional_warehouse(ctx, raw.get("warehouse_id"), header)
         if lot_mode == "inbound" and item.lot_tracked:
             if _given(raw.get("lot_id")):
                 lot = lots.get_lot(ctx, item, raw.get("lot_id"))
@@ -279,10 +297,18 @@ def line_net_dollars(
     groups: dict[str, tuple[int, int, int]], net_cents: list[int], tax_types: list[str]
 ) -> list[int]:
     """各列未稅元：各稅別的未稅元依列的未稅分以 `allocate` 分攤，總和等於單據未稅。"""
+    return line_dollars(groups, net_cents, tax_types, 0)
+
+
+def line_dollars(
+    groups: dict[str, tuple[int, int, int]], net_cents: list[int], tax_types: list[str], part: int
+) -> list[int]:
+    """各稅別的未稅（`part=0`）或稅額（`part=1`）元，依列的未稅分以 `allocate` 分攤到各列。"""
     out = [0] * len(net_cents)
-    for kind, (net, _tax, _total) in groups.items():
+    for kind, amounts in groups.items():
         idx = [i for i, t in enumerate(tax_types) if t == kind]
-        for i, share in zip(idx, pricing.allocate(net, [net_cents[i] for i in idx]), strict=True):
+        shares = pricing.allocate(amounts[part], [net_cents[i] for i in idx])
+        for i, share in zip(idx, shares, strict=True):
             out[i] = share
     return out
 
