@@ -1,21 +1,23 @@
 <script setup lang="ts">
 import { computed, reactive, ref } from "vue";
 import { ApiError, get } from "../../../api/client";
+import { downloadFile } from "../../../lib/download";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import ItemForm from "../../inventory/production/ItemForm.vue";
 import { erpErrorMessage } from "./errors";
-import { IMPORT_KINDS, problemText, type ImportField } from "./importProblems";
+import { problemText } from "./importProblems";
 import WorkerBanner from "./WorkerBanner.vue";
 import "./erp.css";
 
 /**
  * 檔案匯入精靈：選檔 → （第一次）指定每一欄是什麼 → 預檢結果與逐列處理 → 確認匯入。
- * 後端的批次輸出見 platform/fileimport/service.batch_out；欄位定義批次沒有帶時用 IMPORT_KINDS。
+ * 後端的批次輸出見 platform/fileimport/service.batch_out；欄位定義與選項名稱全部來自批次輸出的 `fields`。
  */
 const props = defineProps<{ kind: string; params: Record<string, unknown> }>();
 const emit = defineEmits<{ done: [batch: Batch] }>();
 
-interface Row { row_no: number; level: string | null; code: string | null; params: Record<string, unknown>; skipped: boolean }
+interface Row { row_no: number; level: string | null; code: string | null; params: Record<string, unknown>; skipped: boolean; message?: string | null }
+export interface ImportField { key: string; label: string; required: boolean; type: string; options: { value: string; label: string }[] | null }
 export interface Batch {
   id: string;
   kind: string;
@@ -31,7 +33,7 @@ export interface Batch {
   summary: { ok: number; warning: number; error: number; existing: number };
   counts: { total: number; skipped: number };
   rows: Row[];
-  fields?: ImportField[];
+  fields: ImportField[];
   notices?: string[];
   previous_upload: { at: string; by_name: string | null } | null;
   result?: Record<string, unknown> | null;
@@ -51,8 +53,7 @@ const dragging = ref(false);
 const draft = reactive<{ columns: Record<string, number>; enums: Record<string, Record<string, string>> }>({ columns: {}, enums: {} });
 const itemForm = ref<{ row: number; prefill: { code?: string; barcode?: string } } | null>(null);
 
-const spec = computed(() => IMPORT_KINDS[props.kind]);
-const fields = computed<ImportField[]>(() => batch.value?.fields ?? spec.value?.fields ?? []);
+const fields = computed<ImportField[]>(() => batch.value?.fields ?? []);
 const fieldOf = (key: string): ImportField | undefined => fields.value.find((f) => f.key === key);
 const fieldLabel = (key: string): string => fieldOf(key)?.label ?? "欄位";
 const mapping = computed(() => batch.value?.status === "needs_mapping" || remap.value);
@@ -75,7 +76,7 @@ function columnOf(r: Row): string | null {
   const idx = typeof r.params.column === "number" ? r.params.column : b.mapping[String(r.params.field ?? "item_key")];
   return idx !== undefined && b.headers[idx] ? b.headers[idx] : null;
 }
-const textOf = (r: Row): string => problemText(r.code ?? "", r.params, r.row_no, columnOf(r));
+const textOf = (r: Row): string => problemText(r.code ?? "", r.params, r.row_no, columnOf(r), r.message);
 const isMissingItem = (r: Row): boolean => r.code === "item_not_found";
 
 function adopt(b: Batch): void {
@@ -163,6 +164,11 @@ function enumValuesSeen(key: string): string[] {
   return [...seen];
 }
 const enumFields = computed(() => fields.value.filter((f) => f.type === "enum" && draft.columns[f.key] !== undefined));
+/** 與後端相同的正規化（NFKC、小寫、空白折疊、去掉星號），用來比對後端已存的對應。 */
+const norm = (t: string): string => t.normalize("NFKC").toLowerCase().replace(/[＊*]/g, "").replace(/\s+/g, " ").trim();
+function enumChoice(key: string, v: string): string {
+  return draft.enums[key]?.[v] ?? batch.value?.enum_values?.[key]?.[norm(v)] ?? "";
+}
 function setEnum(key: string, value: string, to: string): void {
   const cur = { ...(draft.enums[key] ?? {}) };
   if (to) cur[value] = to;
@@ -248,6 +254,15 @@ async function confirm(): Promise<void> {
   if (batch.value) emit("done", batch.value);
 }
 
+async function downloadProblems(): Promise<void> {
+  const b = batch.value;
+  if (!b) return;
+  const stem = b.file_name.replace(/\.[^.]+$/, "");
+  const ext = /\.xlsx$/i.test(b.file_name) ? "xlsx" : "csv";
+  const msg = await downloadFile(`${API}/batches/${encodeURIComponent(b.id)}/problems`, `${stem}_問題清單.${ext}`);
+  if (msg) error.value = msg;
+}
+
 const committed = computed(() => batch.value?.status === "committed");
 </script>
 
@@ -302,9 +317,9 @@ const committed = computed(() => batch.value?.status === "committed");
           <h3>「{{ f.label }}」欄的每種寫法，各算哪一種？</h3>
           <label v-for="v in enumValuesSeen(f.key)" :key="v" class="field">
             <span class="field__label">{{ v }}</span>
-            <select :value="draft.enums[f.key]?.[v] ?? ''" :data-testid="`enum-${f.key}-${v}`" @change="setEnum(f.key, v, ($event.target as HTMLSelectElement).value)">
+            <select :value="enumChoice(f.key, v)" :data-testid="`enum-${f.key}-${v}`" @change="setEnum(f.key, v, ($event.target as HTMLSelectElement).value)">
               <option value="">還沒選</option>
-              <option v-for="(label, val) in f.options ?? {}" :key="val" :value="val">{{ label }}</option>
+              <option v-for="o in f.options ?? []" :key="o.value" :value="o.value">{{ o.label }}</option>
             </select>
           </label>
         </div>
@@ -326,9 +341,9 @@ const committed = computed(() => batch.value?.status === "committed");
           <h3>「{{ fieldLabel(key) }}」有 {{ values.length }} 種寫法還沒設定，請選好各算哪一種</h3>
           <label v-for="v in values" :key="v" class="field">
             <span class="field__label">{{ v }}</span>
-            <select :value="draft.enums[key]?.[v] ?? ''" :data-testid="`enum-${key}-${v}`" @change="setEnum(key, v, ($event.target as HTMLSelectElement).value)">
+            <select :value="enumChoice(key, v)" :data-testid="`enum-${key}-${v}`" @change="setEnum(key, v, ($event.target as HTMLSelectElement).value)">
               <option value="">還沒選</option>
-              <option v-for="(label, val) in fieldOf(key)?.options ?? {}" :key="val" :value="val">{{ label }}</option>
+              <option v-for="o in fieldOf(key)?.options ?? []" :key="o.value" :value="o.value">{{ o.label }}</option>
             </select>
           </label>
           <button type="button" class="btn" :disabled="store.busy" data-testid="import-enum-apply" @click="applyEnums">套用並重新檢查</button>
@@ -348,7 +363,7 @@ const committed = computed(() => batch.value?.status === "committed");
           <p v-if="problems.length > LIST_CAP" class="ppage__meta">還有 {{ problems.length - LIST_CAP }} 列有問題沒有列出，可以下載完整的問題清單。</p>
           <div class="ppage__actions">
             <button type="button" class="btn" :disabled="store.busy" data-testid="import-skip-all" @click="skipAll">略過全部有問題的列</button>
-            <a class="btn btn--ghost" :href="`${API}/batches/${encodeURIComponent(batch.id)}/problems`" download data-testid="import-problems-download">下載問題清單</a>
+            <button type="button" class="btn btn--ghost" data-testid="import-problems-download" @click="downloadProblems">下載問題清單</button>
           </div>
         </template>
 

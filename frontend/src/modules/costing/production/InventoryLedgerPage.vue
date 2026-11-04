@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref, watch } from "vue";
 import { RouterLink, useRoute } from "vue-router";
 import { get } from "../../../api/client";
 import type { ItemOut } from "../../../api/types";
+import { downloadFile } from "../../../lib/download";
 import { formatCents } from "../../../lib/twd";
 import PageHead from "../../shared/PageHead.vue";
 import { erpErrorMessage } from "../../shared/production/errors";
@@ -31,7 +32,10 @@ let seq = 0;
 const showAmount = computed(() => (data.value?.rows ?? []).some((r) => r.amount_minor !== undefined && r.amount_minor !== null));
 const queryString = computed(() => ledgerQuery(q));
 const printTo = computed(() => `/erp/inventory/ledger/print?${queryString.value}`);
-const excelHref = computed(() => `/api/v1/inventory/ledger?${ledgerQuery(q, "xlsx")}`);
+async function exportXlsx(): Promise<void> {
+  const msg = await downloadFile(`/api/v1/inventory/ledger?${ledgerQuery(q, "xlsx")}`, `存貨明細帳${itemText.value ? `_${itemText.value}` : ""}.xlsx`);
+  if (msg) error.value = msg;
+}
 
 async function load(): Promise<void> {
   const mine = ++seq;
@@ -56,15 +60,31 @@ function onItem(item: { id: string; text: string } | null): void {
   itemText.value = item?.text ?? "";
 }
 
-onMounted(async () => {
-  if (q.item_id) {
-    try {
-      const it = await get<ItemOut>(`/api/v1/inventory/items/${encodeURIComponent(q.item_id)}`);
-      itemText.value = [it.code, it.name].filter(Boolean).join(" ");
-    } catch {
-      /* 查不到名稱不影響明細帳 */
-    }
+watch(
+  () => route.query,
+  (now) => {
+    q.item_id = String(now.item_id ?? "");
+    q.warehouse_id = String(now.warehouse_id ?? "");
+    q.item_type = String(now.item_type ?? "");
+    q.from = String(now.from ?? "");
+    q.to = String(now.to ?? "");
+    void loadItemText().then(load);
+  },
+);
+
+async function loadItemText(): Promise<void> {
+  itemText.value = "";
+  if (!q.item_id) return;
+  try {
+    const it = await get<ItemOut>(`/api/v1/inventory/items/${encodeURIComponent(q.item_id)}`);
+    itemText.value = [it.code, it.name].filter(Boolean).join(" ");
+  } catch {
+    /* 查不到名稱不影響明細帳 */
   }
+}
+
+onMounted(async () => {
+  await loadItemText();
   await load();
 });
 </script>
@@ -97,7 +117,7 @@ onMounted(async () => {
       <template v-if="data">
         <div class="ppage__actions">
           <RouterLink :to="printTo" class="btn" data-testid="ledger-print">列印版面</RouterLink>
-          <a :href="excelHref" class="btn" download data-testid="ledger-xlsx">匯出 Excel</a>
+          <button type="button" class="btn" data-testid="ledger-xlsx" @click="exportXlsx">匯出 Excel</button>
         </div>
         <p v-if="!data.rows.length" class="ppage__empty">這段期間沒有進出紀錄。</p>
         <table v-else class="erp-lines" data-testid="ledger-table">

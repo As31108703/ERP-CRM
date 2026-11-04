@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { RouterLink } from "vue-router";
+import { downloadFile } from "../../../lib/download";
 import PageHead from "../../shared/PageHead.vue";
+import WorkerBanner from "../../shared/production/WorkerBanner.vue";
 import ImportWizard, { type Batch } from "../../shared/production/ImportWizard.vue";
 import { fmtQty } from "../../shared/production/qty";
 import { useErpFlags } from "../../shared/production/useErpFlags";
@@ -29,6 +31,11 @@ const saleIds = computed<string[]>(() => {
 });
 const params = computed(() => ({ warehouse_id: warehouseId.value, key_type: keyType.value }));
 
+const sampleError = ref("");
+async function sample(): Promise<void> {
+  sampleError.value = (await downloadFile("/api/v1/retail/store-sales/sample.csv", "門市銷售範例.csv")) ?? "";
+}
+
 function again(): void {
   result.value = null;
   wizardKey.value += 1;
@@ -40,6 +47,7 @@ function again(): void {
     <PageHead code="POS" title="匯入門市銷售" lead="把收銀機匯出的銷售檔丟進來，系統檢查沒問題後一次記成門市銷售單，並扣掉門市庫存。">
       <RouterLink to="/erp/retail/store-sales" class="btn">看門市銷售單</RouterLink>
     </PageHead>
+    <WorkerBanner />
     <section v-if="!result" class="ppage__section">
       <p v-if="!stores.length" class="ppage__empty" data-testid="no-store">還沒有「門市」類型的倉庫。請先到<RouterLink to="/erp/warehouses">倉庫</RouterLink>新增門市，才能匯入門市銷售。</p>
       <template v-else>
@@ -57,7 +65,8 @@ function again(): void {
             <option value="code">商品編號</option>
           </select>
         </label>
-        <p class="ppage__meta"><a href="/api/v1/retail/store-sales/sample.csv" download data-testid="import-sample">下載範例檔</a>，照這個格式整理，就不用再指定欄位。</p>
+        <p class="ppage__meta"><button type="button" class="btn btn--sm btn--ghost" data-testid="import-sample" @click="sample">下載範例檔</button>，照這個格式整理，就不用再指定欄位。</p>
+        <p v-if="sampleError" class="ppage__error" role="alert">{{ sampleError }}</p>
         <ImportWizard v-if="warehouseId" :key="wizardKey" kind="store_sale" :params="params" @done="result = $event" />
         <p v-else class="ppage__meta">請先選門市。</p>
       </template>

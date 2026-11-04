@@ -177,16 +177,51 @@ describe("problemText", () => {
     }
   });
 
-  it("unknown code falls back to a generic sentence", () => {
-    const t = problemText("brand_new_code", {}, 5, null);
-    expect(t).toContain("第 5 列");
-    expect(t).not.toContain("brand_new_code");
+  it("unknown code uses the backend message, else a generic sentence, never the code", () => {
+    const withMessage = problemText("brand_new_code", {}, 5, null, "這個商品已停售");
+    expect(withMessage).toBe("第 5 列：這個商品已停售");
+    const generic = problemText("brand_new_code", {}, 5, null);
+    expect(generic).toContain("第 5 列");
+    expect(generic).not.toContain("brand_new_code");
+  });
+});
+
+describe("import wizard fallbacks", () => {
+  it("unknown code row shows the backend message", async () => {
+    stubApi(retailBase({ "/api/v1/imports/batches/b1": batchOut({ summary: { ok: 1, warning: 0, error: 1, existing: 0 }, rows: [{ row_no: 2, level: "error", code: "brand_new_code", params: {}, message: "這一列的門市不在名單內", skipped: false }] }) }));
+    const { wrapper } = await mountApp(PAGE);
+    await uploadFile(wrapper, "b1");
+    await settle();
+    expect(wrapper.get("[data-testid=import-problem-2]").text()).toContain("這一列的門市不在名單內");
+    expect(wrapper.text()).not.toContain("brand_new_code");
   });
 
-  it("covers every code the backend emits", async () => {
-    // 後端目前登記的代碼（框架 + 盤點檔 + 門市銷售）；少一個就代表畫面會落到通用說明
-    const emitted = ["required_missing", "number_invalid", "date_invalid", "enum_unmapped", "item_not_found", "item_not_in_count", "lot_ambiguous", "qty_invalid", "qty_fraction", "amount_invalid", "period_closed", "before_opening", "duplicate_invoice", "duplicate_txn", "duplicate_file", "negative_stock"];
-    const generic = problemText("zzz", {}, 1, null);
-    for (const code of emitted) expect(problemText(code, {}, 1, null)).not.toBe(generic);
+  it("enum value the backend already mapped is not shown as unset", async () => {
+    stubApi(retailBase({ "/api/v1/imports/batches/b1": batchOut({ status: "needs_mapping", mapping: { payment: 4 }, enum_values: { payment: { 現金: "cash" } }, preview: [["2026/11/04", "1", "1", "1", " 現金 "], ["2026/11/04", "1", "1", "1", "信用卡"]] }) }));
+    const { wrapper } = await mountApp(PAGE);
+    await uploadFile(wrapper, "b1");
+    await settle();
+    expect((wrapper.get("[data-testid=enum-payment-現金]").element as HTMLSelectElement).value).toBe("cash");
+    expect((wrapper.get("[data-testid=enum-payment-信用卡]").element as HTMLSelectElement).value).toBe("");
+  });
+
+  it("problems download goes through fetch with the company header", async () => {
+    const fetchMock = stubApi(
+      retailBase({
+        "/api/v1/imports/batches/b1": batchOut({ summary: { ok: 1, warning: 0, error: 1, existing: 0 }, rows: [{ row_no: 2, level: "error", code: "item_not_found", params: { key: "x" }, skipped: false }] }),
+        "/api/v1/imports/batches/b1/problems": () => new Response("a,b", { status: 200, headers: { "Content-Type": "text/csv" } }),
+      }),
+    );
+    vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: () => "blob:x", revokeObjectURL: () => undefined }));
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+    const { wrapper } = await mountApp(PAGE);
+    await uploadFile(wrapper, "b1");
+    await settle();
+    expect(wrapper.find("a[download]").exists()).toBe(false);
+    await wrapper.get("[data-testid=import-problems-download]").trigger("click");
+    await settle();
+    const call = fetchMock.mock.calls.find((c) => c[0] === "/api/v1/imports/batches/b1/problems");
+    expect(call).toBeTruthy();
+    expect(new Headers((call![1] as RequestInit).headers).get("X-Company-Id")).toBeTruthy();
   });
 });

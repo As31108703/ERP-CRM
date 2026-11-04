@@ -12,7 +12,7 @@ import { useMasterList } from "../../shared/production/useMasterList";
 
 /** 零售會員：手機號碼只留數字比對，同一支手機只能登記一位會員。 */
 interface Member { id: string; member_no: string; name: string; phone: string | null; email: string | null; birthday: string | null; joined_on: string | null; notes: string | null; archived_at: string | null; row_version: number }
-interface Hit { kind: string; doc_id: string; doc_no: string; doc_date?: string; item_name?: string | null; qty?: string | null; amount?: string | number | null }
+interface Hit { kind: string; kind_label?: string; doc_id: string; doc_no: string; doc_date?: string; item_name?: string | null; qty?: string | null; amount?: string | number | null }
 
 const store = useWorkspaceStore();
 const { can } = usePermissions();
@@ -84,7 +84,6 @@ async function toggleHistory(m: Member): Promise<void> {
     historyError.value = erpErrorMessage(err);
   }
 }
-const DOC_TEXT: Record<string, string> = { rtl_store_sale: "門市銷售", sal_order: "通路訂單" };
 </script>
 
 <template>
@@ -126,7 +125,7 @@ const DOC_TEXT: Record<string, string> = { rtl_store_sale: "門市銷售", sal_o
               <li v-if="historyError" class="ppage__error" role="alert">{{ historyError }}</li>
               <li v-else-if="!history.length" class="ppage__empty">還沒有購買紀錄。</li>
               <li v-for="h in history" :key="`${h.kind}-${h.doc_id}-${h.item_name}`" class="ppage__meta">
-                {{ h.doc_date }} {{ DOC_TEXT[h.kind] ?? "單據" }}
+                {{ h.doc_date }} {{ h.kind_label ?? "" }}
                 <RouterLink v-if="docPath(h.kind, h.doc_id)" :to="docPath(h.kind, h.doc_id)!">{{ h.doc_no }}</RouterLink><template v-else>{{ h.doc_no }}</template>
                 <template v-if="h.item_name"> · {{ h.item_name }}</template><template v-if="h.qty"> × {{ fmtQty(h.qty) }}</template>
               </li>

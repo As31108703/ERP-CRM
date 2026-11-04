@@ -14,7 +14,7 @@ const OPEN = [
   { yyyymm: "202611", status: "open", closed_at: null, closed_by: null },
 ];
 const P = "/api/v1/costing/periods";
-const CLEAN = { drafts: {}, negative: [], preconditions: [] };
+const CLEAN = { drafts: [], negative: [], preconditions: [] };
 
 function page(over: Record<string, unknown> = {}, modules?: string[]) {
   return retailBase({ [P]: OPEN, ...over }, modules);
@@ -22,7 +22,7 @@ function page(over: Record<string, unknown> = {}, modules?: string[]) {
 
 describe("cost close wizard", () => {
   it("wizard blocks on negative stock and links to fix", async () => {
-    stubApi(page({ [`${P}/202611/checks`]: { drafts: {}, negative: [{ item_id: "i2", item_name: "紅茶", warehouse_name: "中山店", on_hand: "-2" }], preconditions: [] } }));
+    stubApi(page({ [`${P}/202611/checks`]: { drafts: [], negative: [{ item_id: "i2", item_name: "紅茶", warehouse_name: "中山店", on_hand: "-2" }], preconditions: [] } }));
     const { wrapper } = await mountApp("/erp/costing/close");
     await wrapper.get("[data-testid=start-202611]").trigger("click");
     await settle();
@@ -33,18 +33,19 @@ describe("cost close wizard", () => {
   });
 
   it("preconditions are listed and block", async () => {
-    stubApi(page({ [`${P}/202611/checks`]: { drafts: {}, negative: [], preconditions: ["上個月份尚未結算"] } }));
+    stubApi(page({ [`${P}/202611/checks`]: { drafts: [], negative: [], preconditions: [{ code: "prior_month_open", message: "上個月份尚未結算" }] } }));
     const { wrapper } = await mountApp("/erp/costing/close");
     await wrapper.get("[data-testid=start-202611]").trigger("click");
     await settle();
     expect(wrapper.get("[data-testid=check-preconditions]").text()).toContain("上個月份尚未結算");
+    expect(wrapper.find("[data-testid=precondition-link]").exists()).toBe(true);
     expect((wrapper.get("[data-testid=cost-next]").element as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("drafts require acknowledgement", async () => {
     const fetchMock = stubApi(
       page({
-        [`${P}/202611/checks`]: { drafts: { inv_transfer: 2, sal_order: 1 }, negative: [], preconditions: [] },
+        [`${P}/202611/checks`]: { drafts: [{ doc_kind: "inv_transfer", label: "調撥", count: 2 }, { doc_kind: "sal_order", label: "訂單", count: 1 }], negative: [], preconditions: [] },
         [`${P}/202611/preview`]: { items: [] },
         [`POST ${P}/202611/close`]: { result: "202611" },
       }),
@@ -132,14 +133,14 @@ describe("cost close wizard", () => {
   });
 
   it("reopen locked explains", async () => {
-    stubApi(page({ [`POST ${P}/202610/reopen`]: err(409, "period_locked", "已被鎖定") }));
+    stubApi(page({ [`POST ${P}/202610/reopen`]: err(409, "period_locked", "10 月的營業稅已申報") }));
     const { wrapper } = await mountApp("/erp/costing/close");
     await wrapper.get("[data-testid=reopen-202610]").trigger("click");
     await wrapper.get("[data-testid=reopen-confirm]").trigger("click");
     await settle();
     const t = wrapper.get("[data-testid=reopen-error]").text();
     expect(t).toContain("不能重新開啟2026 年 10 月");
-    expect(t).toContain("鎖定");
+    expect(t).toContain("10 月的營業稅已申報");
     expect(t).not.toContain("period_locked");
   });
 
@@ -189,7 +190,6 @@ describe("inventory ledger", () => {
     expect(rows[1].get("[data-testid=ledger-balance]").text()).toBe("6");
     expect(rows[0].get("a").attributes("href")).toBe("/erp/purchasing/receipts/r1");
     expect(rows[0].text()).toContain("NT$ 100.00");
-    expect(wrapper.get("[data-testid=ledger-xlsx]").attributes("href")).toBe(`/api/v1/inventory/ledger?${Q}&format=xlsx`);
     expect(wrapper.get("[data-testid=ledger-print]").attributes("href")).toBe(`/erp/inventory/ledger/print?${Q}`);
     expect(callsTo(fetchMock, `/api/v1/inventory/ledger?${Q}&format=json`, "GET")).toHaveLength(1);
   });
@@ -199,6 +199,27 @@ describe("inventory ledger", () => {
     stubApi(retailBase({ [`/api/v1/inventory/ledger?${Q}&format=json`]: noAmount }, undefined, "warehouse"));
     const { wrapper } = await mountApp(`/erp/inventory/ledger?${Q}`);
     expect(wrapper.findAll("[data-testid=ledger-table] th").map((t) => t.text())).not.toContain("金額");
+  });
+
+  it("xlsx export goes through fetch with the company header", async () => {
+    const fetchMock = stubApi(retailBase({ [`/api/v1/inventory/ledger?${Q}&format=json`]: ROWS, [`/api/v1/inventory/ledger?${Q}&format=xlsx`]: () => new Response("x", { status: 200 }) }));
+    vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: () => "blob:x", revokeObjectURL: () => undefined }));
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+    const { wrapper } = await mountApp(`/erp/inventory/ledger?${Q}`);
+    expect(wrapper.find("a[download]").exists()).toBe(false);
+    await wrapper.get("[data-testid=ledger-xlsx]").trigger("click");
+    await settle();
+    const call = fetchMock.mock.calls.find((c) => c[0] === `/api/v1/inventory/ledger?${Q}&format=xlsx`);
+    expect(new Headers((call![1] as RequestInit).headers).get("X-Company-Id")).toBeTruthy();
+  });
+
+  it("reloads when the query changes", async () => {
+    const fetchMock = stubApi(retailBase({ [`/api/v1/inventory/ledger?${Q}&format=json`]: ROWS, "/api/v1/inventory/ledger?item_id=i2&format=json": { ...ROWS, rows: [] } }));
+    const { wrapper, router } = await mountApp(`/erp/inventory/ledger?${Q}`);
+    await router.push("/erp/inventory/ledger?item_id=i2");
+    await settle();
+    expect(callsTo(fetchMock, "/api/v1/inventory/ledger?item_id=i2&format=json", "GET")).toHaveLength(1);
+    expect(wrapper.text()).toContain("沒有進出紀錄");
   });
 
   it("print view calls window.print", async () => {

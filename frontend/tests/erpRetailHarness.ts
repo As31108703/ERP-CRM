@@ -71,10 +71,19 @@ export async function uploadFile(wrapper: { get: (s: string) => { element: Eleme
   return xhr;
 }
 
+export const STORE_FIELDS = [
+  { key: "date", label: "日期", required: true, type: "date", options: null },
+  { key: "item_key", label: "商品（條碼或編號）", required: true, type: "text", options: null },
+  { key: "qty", label: "數量", required: true, type: "number", options: null },
+  { key: "amount", label: "含稅金額", required: true, type: "number", options: null },
+  { key: "payment", label: "付款方式", required: false, type: "enum", options: [{ value: "cash", label: "現金" }, { value: "card", label: "信用卡" }, { value: "other", label: "其他" }] },
+];
+
 export function batchOut(over: Record<string, unknown> = {}) {
   return {
     id: "b1",
     kind: "store_sale",
+    fields: STORE_FIELDS,
     status: "checked",
     file_name: "sales.csv",
     encoding: "utf-8",

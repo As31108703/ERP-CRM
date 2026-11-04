@@ -21,7 +21,7 @@ function pick(params: ProblemParams, ...keys: string[]): string {
   return "";
 }
 
-export function problemText(code: string, params: ProblemParams, row: number, column: string | null): string {
+export function problemText(code: string, params: ProblemParams, row: number, column: string | null, message?: string | null): string {
   const at = `第 ${row} 列`;
   const col = column ?? "";
   const field = pick(params, "field_label") || column || "這個欄位";
@@ -71,11 +71,13 @@ export function problemText(code: string, params: ProblemParams, row: number, co
       return `${at}${item ? `的「${item}」` : ""}匯入後${wh ? `「${wh}」` : "該倉"}${after ? `的庫存會變成 ${after}` : "的庫存會變成負數"}。門市銷售允許先賣後補，可以照常匯入，但請記得補進貨或盤點。`;
     }
     default:
+      // 不認得的代碼：先用後端附的白話說明，沒有才用通用說明（絕不顯示代碼）
+      if (message && message.trim()) return `${at}：${message.trim()}`;
       return `${at}有一個問題，系統看不出該怎麼處理。請對照原始檔案檢查這一列，修正後重新上傳，或略過這一列。`;
   }
 }
 
-/** 全部有範本的代碼（測試與審查用，確保後端新增代碼時能一眼看出少了哪個）。 */
+/** 前端有範本的代碼（測試用）。 */
 export const KNOWN_PROBLEM_CODES = [
   "required_missing",
   "number_invalid",
@@ -94,41 +96,3 @@ export const KNOWN_PROBLEM_CODES = [
   "duplicate_file",
   "negative_stock",
 ] as const;
-
-/** 匯入種類在畫面上的欄位定義（與後端 FieldDef 相同；批次輸出若帶 `fields` 以後端為準）。 */
-export interface ImportField {
-  key: string;
-  label: string;
-  required: boolean;
-  type: "text" | "number" | "date" | "enum";
-  /** 列舉值 → 白話。 */
-  options?: Record<string, string>;
-}
-
-export const IMPORT_KINDS: Record<string, { label: string; fields: ImportField[] }> = {
-  store_sale: {
-    label: "門市銷售",
-    fields: [
-      { key: "date", label: "日期", required: true, type: "date" },
-      { key: "item_key", label: "商品（條碼或編號）", required: true, type: "text" },
-      { key: "qty", label: "數量", required: true, type: "number" },
-      { key: "amount", label: "含稅金額", required: true, type: "number" },
-      { key: "invoice_no", label: "發票號碼", required: false, type: "text" },
-      { key: "invoice_date", label: "發票日期", required: false, type: "date" },
-      { key: "txn_no", label: "交易序號", required: false, type: "text" },
-      { key: "member", label: "會員（編號或手機）", required: false, type: "text" },
-      { key: "payment", label: "付款方式", required: false, type: "enum", options: { cash: "現金", card: "信用卡", other: "其他" } },
-      { key: "unit_price", label: "單價", required: false, type: "number" },
-      { key: "discount", label: "折扣", required: false, type: "number" },
-      { key: "buyer_tax_id", label: "買方統一編號", required: false, type: "text" },
-      { key: "invoice_status", label: "發票狀態", required: false, type: "enum", options: { valid: "有效", voided: "已作廢" } },
-    ],
-  },
-  inventory_count: {
-    label: "盤點檔",
-    fields: [
-      { key: "item_key", label: "商品編號或條碼", required: true, type: "text" },
-      { key: "qty", label: "數量", required: true, type: "number" },
-    ],
-  },
-};

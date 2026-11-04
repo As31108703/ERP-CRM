@@ -17,7 +17,7 @@ import WorkerBanner from "../../shared/production/WorkerBanner.vue";
  * 每一步都先說明為什麼要做；已結算的最近一個月份可以重新開啟。
  */
 interface Period { yyyymm: string; status: "open" | "closed" | "not_applicable" | string; closed_at?: string | null; closed_by?: string | null }
-interface Checks { drafts: Record<string, number>; negative: { item_id?: string; item_name?: string; name?: string; warehouse_name?: string; on_hand?: string }[]; preconditions: string[] }
+interface Checks { drafts: { doc_kind: string; label: string; count: number }[]; negative: { item_id?: string; item_name?: string; name?: string; warehouse_name?: string; on_hand?: string }[]; preconditions: { code: string; message: string }[] }
 interface PreviewItem {
   item_id: string; code?: string | null; name?: string | null;
   open_qty?: string; open_value?: number; in_valued_qty?: string; in_valued_value?: number; in_avg_qty?: string; in_avg_value?: number;
@@ -56,16 +56,11 @@ const current = computed(() => stepKeys.value.indexOf(stepKey.value));
 const lastClosed = computed(() => [...periods.value].reverse().find((p) => p.status === "closed")?.yyyymm ?? null);
 const firstOpen = computed(() => periods.value.find((p) => p.status === "open")?.yyyymm ?? null);
 const blockers = computed(() => (checks.value ? checks.value.negative.length + checks.value.preconditions.length : 0));
-const draftTotal = computed(() => Object.values(checks.value?.drafts ?? {}).reduce((n, v) => n + v, 0));
+const draftTotal = computed(() => (checks.value?.drafts ?? []).reduce((n, d) => n + d.count, 0));
 const canNext = computed(() => !!checks.value && blockers.value === 0 && (draftTotal.value === 0 || ack.value));
 
 const monthText = (m: string): string => `${m.slice(0, 4)} 年 ${Number(m.slice(4))} 月`;
 const STATUS_TEXT: Record<string, string> = { open: "還沒結算", closed: "已結算", not_applicable: "開帳前，不需結算" };
-const DRAFT_NAME: Record<string, string> = {
-  inv_opening: "期初開帳", inv_transfer: "調撥", inv_adjust: "庫存調整", inv_count: "盤點", pur_order: "採購單", pur_receipt: "進貨單",
-  pur_return: "進貨退出", sal_quote: "報價單", sal_order: "訂單", sal_shipment: "出貨單", sal_return: "銷貨退回", rtl_store_sale: "門市銷售單",
-};
-const draftName = (k: string): string => DRAFT_NAME[k] ?? "其他單據";
 const cents = (n: unknown): string => (typeof n === "number" ? formatCents(n) : "");
 function avg(v: string | number | null | undefined): string {
   if (v === null || v === undefined || v === "") return "";
@@ -162,7 +157,7 @@ async function reopen(m: string): Promise<void> {
   if (res === null) {
     const err = store.lastError;
     if (err instanceof ApiError && err.code === "period_locked") {
-      reopenError.value = `不能重新開啟${monthText(m)}：這個月份的成本已經被後續作業鎖定（例如已經用來申報或結帳）。${err.message ? `系統說明：${err.message}` : ""}`;
+      reopenError.value = `不能重新開啟${monthText(m)}：這個月份已被鎖定。${err.message ? `原因：${err.message}` : ""}`;
     } else if (err instanceof ApiError && err.code === "period_not_ready") {
       reopenError.value = reasonsOf(err).join("；") || "只能重新開啟最近一個已結算的月份。";
     } else {
@@ -230,18 +225,18 @@ onMounted(() => void loadPeriods());
           <div v-if="checks.preconditions.length" data-testid="check-preconditions">
             <h3>還不能結算的原因</h3>
             <ul class="ppage__list">
-              <li v-for="r in checks.preconditions" :key="r" class="ppage__row">
-                <span>{{ r }}</span>
-                <button v-if="r.includes('上個月份')" type="button" class="btn btn--sm" data-testid="precondition-link" @click="start(prevMonth(month!))">去結算上個月</button>
+              <li v-for="r in checks.preconditions" :key="r.code + r.message" class="ppage__row">
+                <span>{{ r.message }}</span>
+                <button v-if="r.code === 'prior_month_open'" type="button" class="btn btn--sm" data-testid="precondition-link" @click="start(prevMonth(month!))">去結算上個月</button>
               </li>
             </ul>
           </div>
           <div v-if="draftTotal" data-testid="check-drafts">
             <h3>還有 {{ draftTotal }} 張草稿沒有過帳</h3>
             <ul class="ppage__list">
-              <li v-for="(n, kind) in checks.drafts" :key="kind" class="ppage__row">
-                <span>{{ draftName(String(kind)) }} {{ n }} 張</span>
-                <RouterLink v-if="DOC_PATHS[String(kind)]" :to="DOC_PATHS[String(kind)]" data-testid="draft-fix-link">去處理</RouterLink>
+              <li v-for="d in checks.drafts" :key="d.doc_kind" class="ppage__row">
+                <span>{{ d.label }} {{ d.count }} 張</span>
+                <RouterLink v-if="DOC_PATHS[d.doc_kind]" :to="DOC_PATHS[d.doc_kind]" data-testid="draft-fix-link">去處理</RouterLink>
               </li>
             </ul>
             <label class="ppage__check"><input v-model="ack" type="checkbox" data-testid="ack-drafts" /> 這些草稿日後再處理（草稿不會算進這個月的成本）</label>

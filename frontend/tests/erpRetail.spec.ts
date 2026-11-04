@@ -40,6 +40,24 @@ describe("erp retail pages", () => {
     expect(wrapper.get("[data-testid=result-notice]").text()).toContain("外部發票登錄");
   });
 
+  it("sample csv downloads through fetch with the company header", async () => {
+    const fetchMock = stubApi(retailBase({ "/api/v1/retail/store-sales/sample.csv": () => new Response("日期", { status: 200 }) }));
+    vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: () => "blob:x", revokeObjectURL: () => undefined }));
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+    const { wrapper } = await mountApp("/erp/retail/store-sales/import");
+    expect(wrapper.find("a[download]").exists()).toBe(false);
+    await wrapper.get("[data-testid=import-sample]").trigger("click");
+    await settle();
+    const call = fetchMock.mock.calls.find((c) => c[0] === "/api/v1/retail/store-sales/sample.csv");
+    expect(new Headers((call![1] as RequestInit).headers).get("X-Company-Id")).toBeTruthy();
+  });
+
+  it("worker banner shows before a store is picked", async () => {
+    stubApi(retailBase({ "/api/health": { name: "erpcrm", simulation: false, mode: "production", deployment: "cloud", worker_ok: false }, "/api/v1/inventory/warehouses": { items: [] } }));
+    const { wrapper } = await mountApp("/erp/retail/store-sales/import");
+    expect(wrapper.find("[data-testid=worker-paused]").exists()).toBe(true);
+  });
+
   it("store import asks for a store warehouse first", async () => {
     stubApi(retailBase({ "/api/v1/inventory/warehouses": { items: [{ id: "w9", code: "W9", name: "總倉", kind: "warehouse", nettable: true, archived_at: null }] } }));
     const { wrapper } = await mountApp("/erp/retail/store-sales/import");
@@ -71,7 +89,7 @@ describe("erp retail pages", () => {
       retailBase({
         "/api/v1/retail/members?limit=50": { items: [{ id: "m1", member_no: "M000001", name: "王小明", phone: "0912345678", email: null, birthday: null, joined_on: "2026-11-01", notes: null, archived_at: null, row_version: 4 }], next_cursor: null },
         "PATCH /api/v1/retail/members/m1": { result: "m1" },
-        "/api/v1/retail/members/m1/history": { items: [{ kind: "rtl_store_sale", doc_id: "s1", doc_no: "RS-202611-0001", doc_date: "2026-11-04", item_name: "茉莉綠茶", qty: "2" }] },
+        "/api/v1/retail/members/m1/history": { items: [{ kind: "rtl_store_sale", doc_id: "s1", doc_no: "RS-202611-0001", kind_label: "門市銷售", doc_date: "2026-11-04", item_name: "茉莉綠茶", qty: "2" }] },
       }),
     );
     const { wrapper } = await mountApp("/erp/retail/members");
@@ -79,6 +97,7 @@ describe("erp retail pages", () => {
     await settle();
     const h = wrapper.get("[data-testid=member-history]");
     expect(h.text()).toContain("茉莉綠茶");
+    expect(h.text()).toContain("門市銷售");
     expect(h.get("a").attributes("href")).toBe("/erp/retail/store-sales/s1");
     await wrapper.findAll("button").find((b) => b.text() === "修改")!.trigger("click");
     await wrapper.get("[data-testid=member-field-name]").setValue("王大明");
@@ -145,7 +164,7 @@ describe("erp retail pages", () => {
             business_date: "2026-11-04",
             invoices_registered: false,
             payments: { cash: "100", card: "50", other: "0" },
-            lines: [{ item_name: "茉莉綠茶", qty: "2", amount: "100", invoice_no: "AB12345678", payment: "cash" }],
+            lines: [{ item_name: "茉莉綠茶", qty: "2", amount: "100", invoice_no: "AB12345678", payment: "cash", payment_label: "現金" }],
           })),
         "POST /api/v1/retail/store-sales/s1/void": () => {
           status = "voided";

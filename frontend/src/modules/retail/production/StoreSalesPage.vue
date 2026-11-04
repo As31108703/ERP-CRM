@@ -17,10 +17,16 @@ const cfg: DocConfig = {
 };
 
 type Line = Record<string, unknown>;
-const PAY: Record<string, string> = { cash: "現金", card: "信用卡", other: "其他" };
 const str = (v: unknown): string => (v === null || v === undefined ? "" : String(v));
 const list = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : []);
-const payments = (d: Record<string, unknown>): [string, string][] => Object.entries((d.payments ?? {}) as Record<string, unknown>).filter(([, n]) => Number(n) !== 0).map(([k, n]) => [PAY[k] ?? "其他", str(n)]);
+const PAY_ORDER = ["cash", "card", "other"];
+/** 付款方式小計：名稱取自明細的 `payment_label`（同一種付款方式的第一列），沒有對應明細的小計只顯示金額。 */
+function payments(d: Record<string, unknown>): [string, string][] {
+  const labels: Record<string, string> = {};
+  for (const l of (d.lines ?? []) as Line[]) if (l.payment && l.payment_label) labels[str(l.payment)] = str(l.payment_label);
+  const sums = (d.payments ?? {}) as Record<string, unknown>;
+  return PAY_ORDER.filter((k) => Number(sums[k]) !== 0 && sums[k] !== undefined).map((k) => [labels[k] ?? "付款", str(sums[k])]);
+}
 </script>
 
 <template>
@@ -36,7 +42,7 @@ const payments = (d: Record<string, unknown>): [string, string][] => Object.entr
               <td>{{ fmtQty(str(l.qty)) }}</td>
               <td>{{ str(l.amount) }}</td>
               <td>{{ l.invoice_no ?? "" }}</td>
-              <td>{{ PAY[str(l.payment)] ?? "" }}</td>
+              <td>{{ l.payment_label ?? "" }}</td>
             </tr>
           </tbody>
         </table>
