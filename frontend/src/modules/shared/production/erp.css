@@ -1,0 +1,19 @@
+.erp-doc { display: grid; gap: var(--gap); }
+.erp-doc__head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 16px; }
+.erp-doc__no { font-size: 1.2rem; font-weight: 600; }
+.erp-doc__foot { display: flex; justify-content: flex-end; }
+.erp-flow { display: flex; flex-wrap: wrap; gap: 6px; list-style: none; margin: 0; padding: 0; }
+.erp-flow__step a, .erp-flow__step span { display: inline-block; padding: 4px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm); font-size: 0.85rem; text-decoration: none; color: var(--ink-dim); }
+.erp-flow__step--done a, .erp-flow__step--done > span:first-child { color: var(--ink); }
+.erp-flow__step--partial a, .erp-flow__step--partial > span:first-child { color: var(--ink); border-color: var(--accent); }
+.erp-flow__state { border: 0 !important; padding: 0 !important; font-size: 0.75rem; }
+.erp-lines { width: 100%; border-collapse: collapse; }
+.erp-lines th { text-align: left; font-size: 0.75rem; color: var(--ink-dim); padding: 4px; }
+.erp-lines td { padding: 2px; }
+.erp-lines input, .erp-lines select { width: 100%; min-width: 0; }
+.erp-line--bad input[data-field="item"] { border-color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.erp-line__hint { color: var(--danger); font-size: 0.8rem; }
+.erp-picker { position: relative; display: grid; gap: 2px; }
+.erp-picker__list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); background: var(--surface); }
+.erp-picker__list button { width: 100%; text-align: left; background: none; border: 0; padding: 6px 8px; color: inherit; cursor: pointer; }
+.erp-void { padding: 10px 12px; border-left: 3px solid var(--warn, var(--danger)); display: grid; gap: 8px; }

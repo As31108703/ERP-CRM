@@ -449,3 +449,156 @@ export interface Page<T> {
   items: T[];
   next_cursor: string | null;
 }
+
+// ── 正式版進銷存（子專案 2） ──
+
+export interface FlowStep {
+  kind: string;
+  id: string | null;
+  doc_no: string | null;
+  label: string;
+  state: "done" | "partial" | "pending";
+  progress: string | null;
+}
+
+export interface DocVoid {
+  allowed: boolean;
+  reason: string | null;
+  alternative: { kind: string | null; verb?: string | null; label: string } | null;
+}
+
+/** 單據明細的共同鍵（`docs.header_out`）；各單據另有自己的欄位。 */
+export interface DocOut {
+  id: string;
+  kind: string;
+  doc_no: string;
+  doc_date: string;
+  status: string;
+  row_version: number;
+  notes: string | null;
+  lines: Record<string, unknown>[];
+  flow: FlowStep[];
+  void: DocVoid;
+  next_action: { verb: string; label: string } | null;
+  [field: string]: unknown;
+}
+
+export type ItemType = "goods" | "material" | "semi" | "finished" | "service" | "bundle";
+export type TaxType = "taxable" | "zero_rated" | "exempt";
+export type Replenish = "buy" | "make" | "subcontract";
+
+export interface ItemOut {
+  id: string;
+  code: string;
+  barcode: string | null;
+  name: string;
+  spec: string | null;
+  category: string | null;
+  item_type: ItemType;
+  replenish: Replenish | null;
+  stock_unit: string;
+  purchase_unit: string;
+  purchase_factor: number;
+  allow_fraction: boolean;
+  tax_type: TaxType;
+  sale_price_minor: number;
+  wholesale_price_minor: number | null;
+  /** 最近進價，系統更新、不能寫入；只有 cost:read 的角色才有。 */
+  purchase_price_minor?: number | null;
+  lot_tracked: boolean;
+  shelf_life_days: number | null;
+  /** 只有單筆讀取（`GET items/{id}`）才有。 */
+  bundle_lines?: { component_item_id: string; code: string | null; name: string | null; qty: string }[];
+  row_version: number;
+  archived_at: string | null;
+}
+
+export interface ItemMatch {
+  item_id: string;
+  item_type: string;
+  tax_type: string;
+  archived: boolean;
+}
+
+export interface WarehouseOut {
+  id: string;
+  code: string;
+  name: string;
+  kind: "warehouse" | "store" | "subcontractor";
+  nettable: boolean;
+  row_version: number;
+  archived_at: string | null;
+}
+
+export interface BankAccount {
+  bank_code: string;
+  account_no: string;
+}
+
+/** 客戶與供應商共用的交易資料（`profile_out`）。 */
+export interface TradeProfile {
+  party_id: string;
+  collection: string;
+  code: string;
+  tax_id: string | null;
+  invoice_title: string | null;
+  billing_address: string | null;
+  shipping_address: string | null;
+  payment_terms: "cash" | "monthly";
+  terms_days: number;
+  price_includes_tax: boolean;
+  default_warehouse_id: string | null;
+  bank_accounts: BankAccount[];
+  row_version: number;
+}
+
+export interface SupplierOut {
+  id: string;
+  name: string;
+  phone: string | null;
+  email: string | null;
+  notes: string | null;
+  profile: TradeProfile | null;
+  row_version: number;
+  archived_at: string | null;
+}
+
+export type ChannelKind = "shopee" | "momo_supplier" | "momo_store" | "pchome_24h" | "website";
+
+export interface ChannelAccountOut {
+  id: string;
+  kind: ChannelKind;
+  display_name: string;
+  external_shop_id: string | null;
+  default_warehouse_id: string | null;
+  row_version: number;
+  archived_at: string | null;
+}
+
+export interface ErpSettings {
+  opening_date: string;
+  row_version: number;
+  opening_date_locked: boolean;
+}
+
+export interface EditableLine {
+  key: string;
+  item_id: string | null;
+  item_type?: string | null;
+  tax_type?: string | null;
+  /** 商品欄顯示與貼上的原文字。 */
+  text: string;
+  qty: string;
+  unit_price: string;
+  warehouse_id: string;
+  lot_no: string;
+  note: string;
+  invalid: boolean;
+  hint?: string;
+}
+
+export interface LineColumn {
+  key: "qty" | "unit_price" | "note";
+  label: string;
+  kind?: "qty" | "money" | "text";
+}

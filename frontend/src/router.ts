@@ -15,6 +15,7 @@ import { homePath } from "./modules/company/production";
 import { useAuthStore } from "./stores/auth";
 import { usePreferencesStore } from "./stores/preferences";
 import { MODULE_ROUTES } from "./lib/records";
+import { ERP_ROUTES } from "./modules/shared/production/routes";
 import { useWorkspaceStore } from "./stores/workspace";
 
 export { MODULE_ROUTES };
@@ -125,6 +126,12 @@ export const routes: RouteRecordRaw[] = [
     name,
     component,
     meta: { title, production: true, permission },
+  })),
+  ...ERP_ROUTES.map(({ path, name, title, permission, module, component }) => ({
+    path,
+    name,
+    component,
+    meta: { title, production: true, permission, module },
   })),
   ...named.map(({ name, title }) => ({
     path: `/${name}`,
@@ -253,6 +260,8 @@ export function createAppRouter(history: RouterHistory = createWebHashHistory())
     if (store.loadFailed) return true;
     if (SIMULATION_ONLY.has(name)) return { path: "/overview" };
     if (name === "module" && !productionModuleOpen(String(to.params.module ?? ""))) return { path: "/overview" };
+    const needModule = to.meta.module;
+    if (typeof needModule === "string" && !(store.companyView?.modules ?? []).includes(needModule)) return { path: "/overview" };
     const permission = to.meta.permission;
     if (typeof permission === "string" && !(store.companyView?.permissions ?? []).includes(permission)) return { path: "/overview" };
     return true;

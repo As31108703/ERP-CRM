@@ -5,6 +5,7 @@ import type { GuideStepView } from "../api/types";
 import { useAuthStore } from "../stores/auth";
 import { useGuideStore } from "../stores/guide";
 import { useWorkspaceStore } from "../stores/workspace";
+import { ERP_NAV, erpNavGroups } from "../modules/shared/production/routes";
 import { ICONS, MODULE_LABELS } from "./icons";
 
 /**
@@ -54,6 +55,16 @@ const productionGroups = computed<NavGroup[]>(() => {
     }
     if (perms.has("audit:read")) items.push({ key: "audit", label: "操作紀錄", to: "/company/audit", icon: "audit", testid: "audit-nav" });
     groups.push({ title: view.company.name || "公司", code: "CO", items });
+  }
+  if (auth.activeCompanyId && view) {
+    // 進銷存：依公司啟用的模組與角色權限分組，沒有可看項目的群組不顯示
+    for (const g of erpNavGroups(ERP_NAV, view)) {
+      groups.push({
+        title: g.title,
+        code: g.code,
+        items: g.items.map((i) => ({ key: i.key, label: i.label, to: i.to, icon: i.module })),
+      });
+    }
   }
   if (auth.isCloud) {
     for (const firm of auth.firms) {

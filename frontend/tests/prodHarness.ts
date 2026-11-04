@@ -12,27 +12,32 @@ import "../src/modules/firm/ClientsHomePage.vue";
 import "../src/modules/firm/FirmEngagementsPage.vue";
 import "../src/modules/firm/AcceptFirmInvitePage.vue";
 import "../src/modules/crm/CrmProductionPage.vue";
+import "../src/modules/inventory/production/ItemsPage.vue";
+import "../src/modules/inventory/production/WarehousesPage.vue";
+import "../src/modules/purchasing/production/SuppliersPage.vue";
+import "../src/modules/sales/production/ChannelAccountsPage.vue";
 
 export { C1, C2 };
 export const F1 = "33333333-3333-4333-8333-333333333333";
 export const ME = "a1";
 
 /** 各角色的權限（與後端 §5.5 的表相同，只供測試組出 view）。 */
+const ERP_ALL = ["inventory:read", "purchasing:read", "sales:read", "retail:read"];
 const PERMS: Record<string, string[]> = {
-  owner: ["audit:read", "company:manage", "company:manage_engagements", "company:manage_members", "company:read", "crm:read", "crm:write", "guide:write"],
-  accountant: ["audit:read", "company:manage_engagements", "company:read", "crm:read", "crm:write", "guide:write"],
-  sales: ["company:read", "crm:read", "crm:write", "guide:write"],
-  warehouse: ["company:read", "crm:read", "guide:write"],
-  bookkeeper: ["audit:read", "company:read", "crm:read"],
+  owner: ["audit:read", "company:manage", "company:manage_engagements", "company:manage_members", "company:read", "crm:read", "crm:write", "guide:write", ...ERP_ALL, "inventory:write", "inventory:manage", "purchasing:write", "sales:write", "sales:ship", "retail:write", "manufacturing:read", "manufacturing:write", "cost:read", "cost:close"],
+  accountant: ["audit:read", "company:manage_engagements", "company:read", "crm:read", "crm:write", "guide:write", ...ERP_ALL, "inventory:manage", "purchasing:write", "sales:write", "retail:write", "cost:read", "cost:close"],
+  sales: ["company:read", "crm:read", "crm:write", "guide:write", ...ERP_ALL.filter((p) => p !== "purchasing:read"), "sales:write", "sales:ship", "retail:write"],
+  warehouse: ["company:read", "crm:read", "guide:write", ...ERP_ALL, "inventory:write", "purchasing:write", "sales:ship"],
+  bookkeeper: ["audit:read", "company:read", "crm:read", ...ERP_ALL, "cost:read", "cost:close"],
 };
 
-export function roleView(role: keyof typeof PERMS, companyId = C1, csrf = "csrf-view") {
+export function roleView(role: keyof typeof PERMS, companyId = C1, csrf = "csrf-view", modules: string[] = ["crm"]) {
   return {
     mode: "production",
     company: { id: companyId, name: companyId === C1 ? "好客商行" : companyId === C2 ? "第二間公司" : "客戶公司", tax_id: "04595257", industry: "retail" },
     roles: [role],
     permissions: PERMS[role],
-    modules: ["crm"],
+    modules,
     guide: null,
     csrf,
   };
