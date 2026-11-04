@@ -112,7 +112,7 @@ def test_create_company_and_owner(cloud: TestClient, prod_engine: Engine):
         "industry": "retail",
     }
     # 只開放 production_ready 的模組，不含任何模擬專用模組
-    assert view["modules"] == ["crm"]
+    assert view["modules"] == ["inventory", "purchasing", "sales", "retail", "crm"]
     assert "company:manage_members" in view["permissions"]
     assert view["csrf"] == owner.csrf
     guide = view["guide"]
@@ -489,8 +489,12 @@ def test_production_templates_use_twd(cloud: TestClient):
             "simulation": False,
             "real_finance": False,
         }
-        assert item["modules"] == ["crm"]
-        assert item["module_dependencies"] == {}
+        assert "wallets" not in item["modules"]
+        assert item["module_dependencies"] == {
+            "purchasing": ["inventory", "crm"],
+            "sales": ["inventory", "crm"],
+            "retail": ["inventory", "sales"],
+        }
 
 
 def test_invitation_revoke_and_pending_list(cloud: TestClient, prod_engine: Engine, outbox: list):

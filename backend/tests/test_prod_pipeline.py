@@ -179,8 +179,14 @@ def test_permission_matrix(app, prod_engine: Engine, outbox: list):
 
 
 def test_role_permissions_table():
-    """細部設計 §5.5 的表格。"""
-    table = permissions.ROLE_PERMISSIONS
+    """細部設計 §5.5 的表格（子專案 2 §5.14 的列另由 tests/erp/test_modes.py 檢查）。"""
+    sp2 = frozenset(
+        p
+        for p in permissions.known_permissions()
+        if p.split(":", 1)[0]
+        in {"inventory", "purchasing", "sales", "retail", "manufacturing", "cost"}
+    )
+    table = {r: perms - sp2 for r, perms in permissions.ROLE_PERMISSIONS.items()}
     assert set(table) == {"owner", "accountant", "sales", "warehouse", "bookkeeper"}
     assert table["owner"] == {
         "crm:read",

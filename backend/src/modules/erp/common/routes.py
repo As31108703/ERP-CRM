@@ -1,0 +1,242 @@
+"""所有正式版單據一致的 HTTP 形狀（子專案 2 §5.2）。
+
+`mount(router, DocResource(...))` 產生：
+- `GET {base}?status=&q=&from=&to=&cursor=&limit=` → `{items: [summary], next_cursor}`
+  （`limit` 1–200，預設 50，依 `doc_date DESC, seq DESC`；`q` 比對單號與備註）
+- `GET {base}/{id}` → `out`
+- `POST {base}`（action `{prefix}.create`）
+- `PATCH {base}/{id}`（action `{prefix}.update`，需要 `If-Match-Record`）
+- `POST {base}/{id}/{verb}`（action 為 `verbs[verb][0]`，需要 `If-Match-Record`）
+
+寫入走 `CommandPipeline.mutate`（模組閘 `module`、body 上限約 1 MiB，R-F18）；
+`If-Match-Record` 在 handler 內解析，排在身分與權限檢查之後。
+正式版 handler 不使用 `records.command`／`precheck`（它拒絕 `bank` 欄位、只接受整數數量）。
+"""
+
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import date
+from typing import Any
+
+from fastapi import APIRouter, Depends, Query, Request
+from sqlalchemy import or_, select, tuple_
+
+from src.core.problem import Problem, ensure
+from src.modules.erp.common import docs
+from src.platform import commands
+from src.platform.context import CommandContext
+from src.platform.pipeline import (
+    CommandPipeline,
+    MutationResponse,
+    company_read,
+    get_pipeline,
+    raw_body,
+)
+from src.platform.records import RECORD_VERSION_HEADER, parse_record_version
+
+DOC_BODY_LIMIT = 1024 * 1024
+DEFAULT_LIMIT = 50
+MAX_LIMIT = 200
+Q_MAX = 100
+
+CreateFn = Callable[[CommandContext, dict[str, Any]], str]
+# (ctx, payload, 單據 id, 紀錄版本) → 單據 id
+VerbFn = Callable[[CommandContext, dict[str, Any], str, int], str]
+
+_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", re.ASCII)
+_CURSOR_RE = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2})\.([0-9]{1,18})", re.ASCII)
+_LIMIT_RE = re.compile(r"[0-9]{1,3}", re.ASCII)
+
+
+@dataclass(frozen=True)
+class DocResource:
+    base: str
+    action_prefix: str
+    module: str
+    read_permission: str
+    model: type[Any]
+    create: CreateFn
+    update: VerbFn
+    # 動作（網址最後一段）→ (action, handler)，例如 `{"post": ("po.post", post)}`
+    verbs: dict[str, tuple[str, VerbFn]]
+    # 單據明細（共同鍵見 `docs.header_out`）與清單摘要
+    # `{id, doc_no, doc_date, status, party_name, total, row_version}`
+    out: Callable[[CommandContext, Any], dict[str, Any]]
+    summary: Callable[[CommandContext, Any], dict[str, Any]]
+    body_limit: int = DOC_BODY_LIMIT
+
+
+def _query_invalid() -> Problem:
+    return Problem(422, "query_invalid", "查詢條件不正確")
+
+
+def parse_date(value: object, code: str = "date_invalid", message: str = "日期格式不正確") -> date:
+    """`YYYY-MM-DD`（只接受 ASCII 數字）；不合法時 422 `code`。"""
+    if not isinstance(value, str) or _DATE_RE.fullmatch(value) is None:
+        raise Problem(422, code, message)
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        raise Problem(422, code, message) from None
+
+
+def _query_date(value: str | None) -> date | None:
+    if value is None or value == "":
+        return None
+    return parse_date(value, "query_invalid", "查詢條件不正確")
+
+
+def _limit(value: str | None) -> int:
+    if value is None or value == "":
+        return DEFAULT_LIMIT
+    if _LIMIT_RE.fullmatch(value) is None or not 1 <= int(value) <= MAX_LIMIT:
+        raise _query_invalid()
+    return int(value)
+
+
+def encode_cursor(doc: Any) -> str:
+    return f"{doc.doc_date.isoformat()}.{doc.seq}"
+
+
+def decode_cursor(value: str) -> tuple[date, int]:
+    m = _CURSOR_RE.fullmatch(value)
+    if m is None:
+        raise _query_invalid()
+    try:
+        return date.fromisoformat(m.group(1)), int(m.group(2))
+    except ValueError:
+        raise _query_invalid() from None
+
+
+def _escape_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def list_docs(
+    ctx: CommandContext,
+    res: DocResource,
+    *,
+    status: str | None,
+    q: str | None,
+    start: str | None,
+    end: str | None,
+    cursor: str | None,
+    limit: str | None,
+) -> dict[str, Any]:
+    company = ctx.require_workspace()
+    ensure(res.module in company.modules, 403, "module_disabled", "模組未啟用")
+    model = res.model
+    n = _limit(limit)
+    stmt = select(model).where(model.workspace_id == company.id)
+    if status:
+        stmt = stmt.where(model.status == status)
+    if q:
+        ensure(len(q) <= Q_MAX, 422, "query_invalid", "查詢條件不正確")
+        pattern = f"%{_escape_like(q.strip())}%"
+        stmt = stmt.where(
+            or_(model.doc_no.ilike(pattern, escape="\\"), model.notes.ilike(pattern, escape="\\"))
+        )
+    if (since := _query_date(start)) is not None:
+        stmt = stmt.where(model.doc_date >= since)
+    if (until := _query_date(end)) is not None:
+        stmt = stmt.where(model.doc_date <= until)
+    if cursor:
+        cursor_date, cursor_seq = decode_cursor(cursor)
+        stmt = stmt.where(tuple_(model.doc_date, model.seq) < tuple_(cursor_date, cursor_seq))
+    stmt = stmt.order_by(model.doc_date.desc(), model.seq.desc()).limit(n + 1)
+    rows = list(ctx.db.execute(stmt).scalars())
+    more = len(rows) > n
+    rows = rows[:n]
+    return {
+        "items": [res.summary(ctx, row) for row in rows],
+        "next_cursor": encode_cursor(rows[-1]) if more else None,
+    }
+
+
+def read_doc(ctx: CommandContext, res: DocResource, doc_id: str) -> dict[str, Any]:
+    company = ctx.require_workspace()
+    ensure(res.module in company.modules, 403, "module_disabled", "模組未啟用")
+    return res.out(ctx, docs.load(ctx, res.model, doc_id))
+
+
+def mount(router: APIRouter, res: DocResource) -> None:
+    """在 `router` 掛上單據的清單、明細、建立、修改與狀態轉換路由。"""
+    Read = Depends(company_read(res.read_permission))
+    Pipeline = Depends(get_pipeline)
+    Raw = Depends(raw_body)
+    gate = [Depends(commands.available(res.module))]
+    name = res.action_prefix
+
+    def list_endpoint(
+        ctx: CommandContext = Read,
+        status: str | None = None,
+        q: str | None = None,
+        from_: str | None = Query(None, alias="from"),
+        to: str | None = None,
+        cursor: str | None = None,
+        limit: str | None = None,
+    ) -> dict[str, Any]:
+        return list_docs(
+            ctx, res, status=status, q=q, start=from_, end=to, cursor=cursor, limit=limit
+        )
+
+    def read_endpoint(doc_id: str, ctx: CommandContext = Read) -> dict[str, Any]:
+        return read_doc(ctx, res, doc_id)
+
+    def create_endpoint(
+        request: Request, raw: bytes = Raw, pipeline: CommandPipeline = Pipeline
+    ) -> MutationResponse:
+        return pipeline.mutate(
+            request,
+            raw,
+            action=f"{res.action_prefix}.create",
+            handler=res.create,
+            module=res.module,
+            body_limit=res.body_limit,
+        )
+
+    def versioned(action: str, fn: VerbFn) -> Callable[..., MutationResponse]:
+        def endpoint(
+            doc_id: str, request: Request, raw: bytes = Raw, pipeline: CommandPipeline = Pipeline
+        ) -> MutationResponse:
+            header = request.headers.get(RECORD_VERSION_HEADER)
+
+            def handler(ctx: CommandContext, body: dict[str, Any]) -> str:
+                return fn(ctx, body, doc_id, parse_record_version(header))
+
+            return pipeline.mutate(
+                request,
+                raw,
+                action=action,
+                handler=handler,
+                module=res.module,
+                body_limit=res.body_limit,
+            )
+
+        return endpoint
+
+    router.add_api_route(
+        res.base, list_endpoint, methods=["GET"], name=f"list_{name}", dependencies=gate
+    )
+    router.add_api_route(
+        f"{res.base}/{{doc_id}}",
+        read_endpoint,
+        methods=["GET"],
+        name=f"read_{name}",
+        dependencies=gate,
+    )
+    router.add_api_route(res.base, create_endpoint, methods=["POST"], name=f"create_{name}")
+    router.add_api_route(
+        f"{res.base}/{{doc_id}}",
+        versioned(f"{res.action_prefix}.update", res.update),
+        methods=["PATCH"],
+        name=f"update_{name}",
+    )
+    for verb, (action, fn) in res.verbs.items():
+        router.add_api_route(
+            f"{res.base}/{{doc_id}}/{verb}",
+            versioned(action, fn),
+            methods=["POST"],
+            name=f"{verb}_{name}",
+        )

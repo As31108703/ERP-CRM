@@ -19,6 +19,7 @@ from src.modules.company.router import router as company_router
 # 匯入時登記 crm 紀錄在稽核紀錄中的個資欄位
 from src.modules.crm import personal as _crm_audit_fields  # noqa: F401
 from src.modules.crm.router import router as crm_router
+from src.modules.erp.routers import ROUTERS as ERP_ROUTERS
 from src.modules.firm.router import router as firm_router
 from src.modules.guide.router import router as guide_router
 from src.modules.inventory.router import router as inventory_router
@@ -131,4 +132,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.include_router(audit_router)
         # 記帳事務所只在雲端版提供；自架版的路由一律 404 not_available_in_production
         app.include_router(firm_router)
+        # 正式版進銷存（子專案 2）；模組登錄與命令宣告在匯入時完成，兩種模式都相同
+        for router in ERP_ROUTERS:
+            app.include_router(router)
     return app

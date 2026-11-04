@@ -10,7 +10,7 @@ from sqlalchemy import Engine, text
 from sqlalchemy.exc import DBAPIError
 
 from src.core.problem import Problem
-from src.platform import audit, commands
+from src.platform import audit, commands, registry
 from tests.prod_helpers import (
     CLOUD_MAIL,
     COMPANY,
@@ -113,8 +113,11 @@ def test_command_writes_audit_with_diff(cloud: TestClient, prod_engine: Engine):
     assert update["at"].endswith("Z")
 
 
-def _available_in_production(owner: str, settings) -> bool:
+def _available_in_production(owner: str, action: str, settings) -> bool:
     """以讀取路由的 `commands.available` 依賴判定（只看模組是否開放，不看集合）。"""
+    if registry.has_production_impl(owner) and not commands.is_production_command(action):
+        # 模組有正式版實作時，模擬版的命令在正式模式一律 404（`require_available`）
+        return False
     state = SimpleNamespace(settings=settings)
     request = SimpleNamespace(app=SimpleNamespace(state=state), scope={})
     try:
@@ -141,7 +144,7 @@ def test_transition_events_have_distinct_labels(cloud: TestClient, prod_engine: 
         for module, cmd in commands.all_commands()
         if cmd.kind == "transition"
         and not cmd.simulation_only
-        and _available_in_production(module, settings)
+        and _available_in_production(module, cmd.action, settings)
     ]
     assert declared
     missing = [cmd.action for cmd in declared if not cmd.label]

@@ -1,4 +1,8 @@
-"""模組登錄：各業務模組在自己的 Task 註冊快照、還原與一致性檢查。"""
+"""模組登錄：各業務模組在自己的 Task 註冊快照、還原與一致性檢查。
+
+同一個模組鍵（例如 inventory、sales）在兩種模式有不同的實作（細部設計 §5.1）：
+模擬版以 `register` 登錄，正式版以 `register_production` 登錄。正式模式查詢時先找正式版，
+沒有再找共用的登錄（例如 crm 兩種模式共用同一個 ModuleSpec）；模擬模式只看 `register`。"""
 
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
@@ -23,6 +27,15 @@ MODULE_DEPENDENCIES: dict[str, list[str]] = {
     "sales": ["inventory", "wallets"],
     "services": ["crm", "wallets"],
     "manufacturing": ["inventory", "wallets"],
+}
+
+# 正式模式的模組與順序（細部設計 §5.1）；purchasing、retail 只在正式模式提供
+PRODUCTION_MODULES = ("inventory", "purchasing", "sales", "retail", "manufacturing", "crm")
+PRODUCTION_MODULE_DEPENDENCIES: dict[str, list[str]] = {
+    "purchasing": ["inventory", "crm"],
+    "sales": ["inventory", "crm"],
+    "retail": ["inventory", "sales"],
+    "manufacturing": ["inventory"],
 }
 
 
@@ -60,26 +73,50 @@ SPEC_ORDER = (
 
 # 同名模組重複註冊時取代原本的設定（模組被重新匯入也不會重複）
 _SPECS: dict[str, ModuleSpec] = {}
+# 正式版實作（`erp` 套件）；同一個模組鍵在正式模式以這裡的登錄為準
+_PRODUCTION_SPECS: dict[str, ModuleSpec] = {}
+
+PRODUCTION = "production"
 
 
 def register(spec: ModuleSpec) -> None:
     _SPECS[spec.name] = spec
 
 
-def get_spec(name: str) -> ModuleSpec | None:
+def register_production(spec: ModuleSpec) -> None:
+    """登錄模組的正式版實作。同名重複登錄時取代原本的設定。"""
+    _PRODUCTION_SPECS[spec.name] = spec
+
+
+def has_production_impl(name: str) -> bool:
+    return name in _PRODUCTION_SPECS
+
+
+def get_spec(name: str, mode: str = "simulation") -> ModuleSpec | None:
+    """模組的登錄。正式模式先找正式版實作，沒有再找共用登錄（例如 crm）。"""
+    if mode == PRODUCTION and name in _PRODUCTION_SPECS:
+        return _PRODUCTION_SPECS[name]
     return _SPECS.get(name)
 
 
 def production_ready_modules() -> list[str]:
-    """正式模式開放的模組，依 MODULES 的順序。"""
-    return [m for m in MODULES if (spec := _SPECS.get(m)) is not None and spec.production_ready]
+    """正式模式開放的模組，依 PRODUCTION_MODULES 的順序。"""
+    return [
+        m
+        for m in PRODUCTION_MODULES
+        if (spec := get_spec(m, PRODUCTION)) is not None and spec.production_ready
+    ]
 
 
-def all_specs() -> list[ModuleSpec]:
-    """依 SPEC_ORDER 排序；不在清單中的模組排在最後，彼此維持登錄順序。"""
+def all_specs(mode: str = "simulation") -> list[ModuleSpec]:
+    """依 SPEC_ORDER 排序；不在清單中的模組排在最後，彼此維持登錄順序。
+
+    正式模式以正式版實作取代同名的模擬版登錄。"""
+    specs = dict(_SPECS)
+    if mode == PRODUCTION:
+        specs.update(_PRODUCTION_SPECS)
     rank = {name: i for i, name in enumerate(SPEC_ORDER)}
-    specs = list(_SPECS.values())
-    return sorted(specs, key=lambda s: rank.get(s.name, len(SPEC_ORDER)))
+    return sorted(specs.values(), key=lambda s: rank.get(s.name, len(SPEC_ORDER)))
 
 
 # 所有模組的 invariants 都通過之後才執行的整體檢查，依 FINAL_ORDER 執行（與登錄先後無關）：

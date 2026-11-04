@@ -1,0 +1,123 @@
+"""單據金額（子專案 2 §5.2，使用地基 §5.10 的 `core/twd`、`core/tax`）。
+
+- 單價與明細小計以整數「分」計；單據的未稅、稅額、含稅以整數「元」計，依稅別分組，
+  各組以 `round_dollars` 取整後，含稅單據用 `split_inclusive`、未稅單據用 `add_tax`。
+- 明細折扣：折扣百分比或折扣後單價（有折扣後單價時用它）。
+- 整張折扣（元）依各明細的**未稅金額比例**分攤（R-F17）；未稅單據的未稅金額就是明細小計，
+  含稅單據的應稅明細以 `小計 ÷ (1 + 稅率)` 換算（四捨五入到分），零稅率與免稅明細不換算。
+- 分攤一律用 `allocate`：依權重比例無條件捨去，尾差全部放在權重最大的一列（同值取最前面），
+  總和恰好等於要分攤的金額。
+"""
+
+from dataclasses import dataclass
+from decimal import Decimal
+
+from src.core.tax import DEFAULT_TAX_RATE, TaxType, add_tax, split_inclusive
+from src.core.twd import decimal_context, require_int, round_dollars, round_half_up
+
+_HUNDRED = Decimal(100)
+
+
+def allocate(total: int, weights: list[int]) -> list[int]:
+    """把 `total` 依 `weights` 的比例分成整數，總和恰好等於 `total`。
+
+    每列先取 `total × 權重 ÷ 權重合計` 的無條件捨去（向負無限大），尾差全部放在權重最大的
+    一列（同值取最前面）。權重合計為 0 時整筆放在那一列；沒有明細時回空清單。"""
+    require_int(total)
+    if not weights:
+        return []
+    for w in weights:
+        require_int(w, "權重")
+    biggest = max(range(len(weights)), key=lambda i: (weights[i], -i))
+    whole = sum(weights)
+    if whole == 0:
+        out = [0] * len(weights)
+        out[biggest] = total
+        return out
+    out = [total * w // whole for w in weights]
+    out[biggest] += total - sum(out)
+    return out
+
+
+@dataclass(frozen=True)
+class LineAmountIn:
+    unit_price_minor: int
+    qty: Decimal
+    tax_type: TaxType
+    discount_pct: Decimal | None = None
+    discounted_unit_price_minor: int | None = None
+
+
+def line_cents(line: LineAmountIn) -> int:
+    """明細小計（分）：`round_half_up(單價 × 數量 × (100 − 折扣%) ÷ 100)`；
+    有折扣後單價時為 `round_half_up(折扣後單價 × 數量)`。"""
+    with decimal_context():
+        if line.discounted_unit_price_minor is not None:
+            price = Decimal(require_int(line.discounted_unit_price_minor, "折扣後單價"))
+            return round_half_up(price * line.qty)
+        amount = Decimal(require_int(line.unit_price_minor, "單價")) * line.qty
+        if line.discount_pct is not None:
+            amount = amount * (_HUNDRED - line.discount_pct) / _HUNDRED
+        return round_half_up(amount)
+
+
+def _net_weight(cents: int, tax_type: TaxType, price_includes_tax: bool) -> int:
+    """分攤整張折扣用的未稅金額（分）。"""
+    if not price_includes_tax or tax_type != "taxable":
+        return cents
+    with decimal_context():
+        return round_half_up(Decimal(cents) / (1 + DEFAULT_TAX_RATE))
+
+
+@dataclass(frozen=True)
+class DocTotals:
+    # 扣除整張折扣分攤後的明細小計（分）；未扣折扣的小計以 `line_cents(line)` 取得
+    line_cents: list[int]
+    # 稅別 → (未稅, 稅額, 含稅)，單位為元；只列出單據上有的稅別
+    groups: dict[TaxType, tuple[int, int, int]]
+    net: int
+    tax: int
+    total: int
+
+
+def compute_totals(
+    lines: list[LineAmountIn], *, price_includes_tax: bool, order_discount: int = 0
+) -> DocTotals:
+    """單據合計。`order_discount` 是整張折扣（元），依未稅金額比例分攤到明細後扣除。"""
+    gross = [line_cents(line) for line in lines]
+    discount = allocate(
+        require_int(order_discount, "整張折扣") * 100,
+        [
+            _net_weight(c, line.tax_type, price_includes_tax)
+            for c, line in zip(gross, lines, strict=True)
+        ],
+    )
+    after = [c - d for c, d in zip(gross, discount, strict=True)]
+    sums: dict[TaxType, int] = {}
+    for cents, line in zip(after, lines, strict=True):
+        sums[line.tax_type] = sums.get(line.tax_type, 0) + cents
+    groups: dict[TaxType, tuple[int, int, int]] = {}
+    for tax_type, cents in sums.items():
+        dollars = round_dollars(cents)
+        groups[tax_type] = (
+            split_inclusive(dollars, tax_type) if price_includes_tax else add_tax(dollars, tax_type)
+        )
+    return DocTotals(
+        line_cents=after,
+        groups=groups,
+        net=sum(g[0] for g in groups.values()),
+        tax=sum(g[1] for g in groups.values()),
+        total=sum(g[2] for g in groups.values()),
+    )
+
+
+def net_cents_by_line(totals: DocTotals, lines: list[LineAmountIn]) -> list[int]:
+    """各明細的未稅金額（分）：各稅別組的未稅元 × 100，依組內明細小計以 `allocate` 分攤。
+    總和恰好等於 `totals.net × 100`（存貨入帳金額與應付未稅一致）。"""
+    out = [0] * len(lines)
+    for tax_type, (net, _tax, _total) in totals.groups.items():
+        idx = [i for i, line in enumerate(lines) if line.tax_type == tax_type]
+        shares = allocate(net * 100, [totals.line_cents[i] for i in idx])
+        for i, share in zip(idx, shares, strict=True):
+            out[i] = share
+    return out

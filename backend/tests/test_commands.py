@@ -268,8 +268,11 @@ def test_production_templates_limited(make_prod_client):
     client = make_prod_client()
     body = client.get("/api/templates").json()
     assert [t["id"] for t in body["items"]] == ["retail", "manufacturing"]
-    for item in body["items"]:
-        assert item["modules"] == ["crm"]
+    modules = {t["id"]: t["modules"] for t in body["items"]}
+    assert modules == {
+        "retail": ["inventory", "purchasing", "sales", "retail", "crm"],
+        "manufacturing": ["inventory", "purchasing", "sales", "crm"],
+    }
 
 
 def test_simulation_templates_unchanged(client):
@@ -280,10 +283,19 @@ def test_simulation_templates_unchanged(client):
 
 
 def test_resolve_modules_production():
-    assert resolve_modules("retail", None, production=True) == ["crm"]
+    assert resolve_modules("retail", None, production=True) == [
+        "inventory",
+        "purchasing",
+        "sales",
+        "retail",
+        "crm",
+    ]
     assert resolve_modules("manufacturing", ["crm"], production=True) == ["crm"]
     with pytest.raises(Problem) as exc:
-        resolve_modules("retail", ["inventory"], production=True)
+        resolve_modules("retail", ["sales"], production=True)
+    assert exc.value.code == "module_dependency"
+    with pytest.raises(Problem) as exc:
+        resolve_modules("retail", ["wallets"], production=True)
     assert exc.value.code == "module_invalid"
     with pytest.raises(Problem) as exc:
         resolve_modules("service", None, production=True)
