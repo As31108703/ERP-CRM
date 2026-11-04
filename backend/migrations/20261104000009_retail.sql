@@ -139,7 +139,7 @@ CREATE TABLE rtl_store_sale_invoice (
         ON DELETE CASCADE
 );
 
--- 防重複匯入的鍵：invoice（發票號碼）、txn（門市:日期:交易序號）、file（檔案 sha256）。
+-- 防重複匯入的鍵：invoice（發票號碼）、txn（門市:日期:交易序號）、file（檔案 sha256:營業日）。
 -- 作廢門市銷售單時刪除它的鍵，同一批資料可以重新匯入
 CREATE TABLE rtl_store_sale_key (
     company_id UUID NOT NULL REFERENCES workspace (id) ON DELETE CASCADE,
@@ -152,7 +152,8 @@ CREATE TABLE rtl_store_sale_key (
 );
 CREATE INDEX rtl_store_sale_key_sale_idx ON rtl_store_sale_key (company_id, store_sale_id);
 
--- 匯入框架：確認後種類的結構化結果（例如門市銷售的單據 id 與負庫存商品）
+-- 匯入框架（platform/fileimport）的欄位，借這支 migration 加上（不是零售的資料表）：
+-- 確認後種類的結構化結果（CommitResult.data，例如門市銷售的單據 id 與負庫存商品）
 ALTER TABLE imp_batch ADD COLUMN result JSONB;
 -- +goose StatementEnd
 

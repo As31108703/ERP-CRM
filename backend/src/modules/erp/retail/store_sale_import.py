@@ -6,16 +6,18 @@
 - 商品只用 `inventory.api.match_items` 比對（正規化後完全相符，不做模糊比對、不建別名表）；
   付款方式的寫法由使用者在匯入畫面設定對應（框架的列舉值設定），沒有內建對照表；
 - 門市的促銷由收銀機計算，匯入以檔案的含稅金額為準（非整數時四捨五入到元），不套用價格規則；
-- 預檢的問題代碼：`item_not_found`（`{key}`）、`qty_invalid`、`amount_invalid`、`lot_unavailable`、
+- 預檢的問題代碼：`item_not_found`（`{key}`）、`qty_invalid`、`amount_invalid`、
+  `invoice_no_invalid`（正規化後不是 2 個英文字母＋8 位數字）、`lot_unavailable`、
   單據日期檢查的代碼（`before_opening`、`period_closed` 等）為 error；`duplicate_invoice`、
-  `duplicate_txn`、`duplicate_file` 為 existing（確認時略過）；`negative_stock`
+  `duplicate_txn`、`duplicate_file`（`field: null`）為 existing（確認時略過）；`negative_stock`
   （`{item, warehouse, after}`）為 warning；
 - 重複判斷：有 `invoice_no` → `(公司, 發票號碼)`（NFKC、大寫、只留英數字）；否則有 `txn_no` →
-  `(公司, 門市, 日期, 交易序號)`；兩者皆無 → 檔案的 sha256，並在批次加提示；鍵寫入
-  `rtl_store_sale_key`；
-- 確認：依日期拆成多張門市銷售單（`store_sales.post_sale`）；命令結果是第一張的 id，批次的
-  `result` 是 `{store_sale_ids, negative_items: [{item_name, warehouse_name, after}]}`；
-  不產生發票請求。
+  `(公司, 門市, 日期, 交易序號)`；兩者皆無 → `(公司, 檔案 sha256:營業日)`，並在批次加提示；
+  鍵寫入 `rtl_store_sale_key`，由該營業日的門市銷售單擁有（作廢時一併刪除）；
+- 發票狀態為作廢的列不寫庫存、不計入金額（見 `store_sales`），但照樣寫鍵與發票紀錄；
+- 確認：依日期拆成多張門市銷售單（`store_sales.post_sale`）；命令結果是第一張的 id，全部都是
+  已匯入過的列時不建立單據、命令結果是空字串；批次的 `result` 是
+  `{store_sale_ids, negative_items: [{item_name, warehouse_name, after}]}`；不產生發票請求。
 
 `sample_csv`：以公司前 3 項有條碼的商品產生今天的範例檔（不建立任何資料）。
 """
@@ -65,6 +67,8 @@ NO_INVOICE_NOTICE = "這份檔案沒有逐張發票資料，請另外用『外�
 SAMPLE_HEADER = ("日期", "條碼", "數量", "含稅金額", "發票號碼", "付款方式")
 SAMPLE_ROWS = 3
 _INVOICE_CHARS = re.compile(r"[^0-9A-Z]", re.ASCII)
+# 統一發票號碼：2 個英文字母＋8 位數字（正規化之後）
+INVOICE_RE = re.compile(r"[A-Z]{2}[0-9]{8}", re.ASCII)
 
 
 def _invalid(message: str) -> Problem:
@@ -110,7 +114,9 @@ class _Good:
     """沒有 error、也不是已匯入過的列。"""
 
     row_no: int
+    date: date
     line: store_sales.SaleLine
+    # 要寫庫存的 (單品, 數量)；作廢發票的列沒有
     parts: list[tuple[uuid.UUID, Decimal]]
     key: tuple[str, str]
 
@@ -122,7 +128,9 @@ def _row_key(
         return ("invoice", invoice_no)
     if txn_no:
         return ("txn", f"{batch.params['warehouse_id']}:{d.isoformat()}:{normalize_code(txn_no)}")
-    return ("file", batch.file_sha256)
+    # 沒有發票號碼與交易序號：以檔案 sha256 加營業日為鍵，每張門市銷售單只擁有自己那一天的鍵，
+    # 作廢某一天後重新匯入同一份檔案只會重建那一天
+    return ("file", f"{batch.file_sha256}:{d.isoformat()}")
 
 
 DUPLICATE_CODES = {"invoice": "duplicate_invoice", "txn": "duplicate_txn", "file": "duplicate_file"}
@@ -240,12 +248,17 @@ def _check(
             params = {"field": "amount", "value": format(v["amount"], "f")}
             results.append(RowResult(row_no, "error", "amount_invalid", params))
             continue
+        raw_invoice = _text(v.get("invoice_no"))
+        invoice_no = invoice_key(raw_invoice)
+        if raw_invoice is not None and (invoice_no is None or not INVOICE_RE.fullmatch(invoice_no)):
+            params = {"field": "invoice_no", "value": raw_invoice}
+            results.append(RowResult(row_no, "error", "invoice_no_invalid", params))
+            continue
         snapshot = None
         if item.item_type == "bundle":
             if item.id not in snapshots:
                 snapshots[item.id] = bundles.snapshot(ctx.db, company.id, item.id)
             snapshot = snapshots[item.id]
-        invoice_no = invoice_key(_text(v.get("invoice_no")))
         txn_no = _text(v.get("txn_no"))
         member = str(v["member"]).strip() if v.get("member") else None
         line = store_sales.SaleLine(
@@ -264,8 +277,9 @@ def _check(
             invoice_voided=v.get("invoice_status") == "voided",
             bundle_snapshot=snapshot,
         )
-        parts = store_sales.stock_parts(ctx, item, snapshot, qty)
-        candidates.append(_Good(row_no, line, parts, _row_key(batch, invoice_no, txn_no, d)))
+        # 作廢發票的列不是銷售，不寫庫存
+        parts = [] if line.invoice_voided else store_sales.stock_parts(ctx, item, snapshot, qty)
+        candidates.append(_Good(row_no, d, line, parts, _row_key(batch, invoice_no, txn_no, d)))
 
     # 批號商品要至少有一個批號（先賣後補與退貨記在最近的批號）
     part_ids = {pid for g in candidates for pid, _ in g.parts}
@@ -285,7 +299,8 @@ def _check(
             results.append(RowResult(g.row_no, "error", "lot_unavailable", params))
         elif g.key in existing:
             kind, value = g.key
-            dup: dict[str, Any] = {"field": "invoice_no" if kind == "invoice" else "txn_no"}
+            fields = {"invoice": "invoice_no", "txn": "txn_no", "file": None}
+            dup: dict[str, Any] = {"field": fields[kind]}
             if kind == "invoice":
                 dup["invoice_no"] = value
             elif kind == "txn":
@@ -342,7 +357,7 @@ def _commit(ctx: CommandContext, batch: ImpBatchRow, rows: list[ImpRowRow]) -> C
     house = dl.warehouse(ctx, batch.params["warehouse_id"], active=False)
     by_date: dict[date, list[_Good]] = {}
     for g in good:
-        by_date.setdefault(typed_date(typed, g.row_no), []).append(g)
+        by_date.setdefault(g.date, []).append(g)
     ids: list[str] = []
     written: set[tuple[str, str]] = set()
     touched: set[uuid.UUID] = set()
@@ -371,11 +386,8 @@ def _commit(ctx: CommandContext, batch: ImpBatchRow, rows: list[ImpRowRow]) -> C
             )
         ctx.db.flush()
     data = {"store_sale_ids": ids, "negative_items": _negative_items(ctx, house, touched)}
-    return CommitResult(ids[0] if ids else str(batch.id), data)
-
-
-def typed_date(typed: list[tuple[int, dict[str, Any]]], row_no: int) -> date:
-    return next(v["date"] for n, v in typed if n == row_no)
+    # 全部都是已匯入過的列時不建立單據，命令結果是空字串（批次的 result 仍有空的 store_sale_ids）
+    return CommitResult(ids[0] if ids else "", data)
 
 
 def _notices(ctx: CommandContext, batch: ImpBatchRow, rows: list[ImpRowRow]) -> list[str]:
@@ -436,6 +448,8 @@ STORE_SALE_KIND = ImportKind(
         "before_opening": "{message}",
         "period_closed": "{message}",
         "period_locked": "{message}",
+        "invoice_no_invalid": "發票號碼「{value}」格式不正確：要是 2 個英文字母加 8 位數字，"
+        "例如 AB-12345678",
         "duplicate_invoice": "發票 {invoice_no} 已經匯入過了，這次會略過",
         "duplicate_txn": "交易序號 {txn_no} 在同一家門市、同一天已經匯入過了，這次會略過",
         "duplicate_file": "這份檔案已經匯入過了，這次會略過",

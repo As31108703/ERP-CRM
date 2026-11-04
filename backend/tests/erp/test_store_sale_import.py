@@ -255,7 +255,12 @@ def test_no_keys_file_hash_only(owner: ErpUser):
     _confirm(owner, first_id)
     second = owner.import_batch(_upload(owner, store, data))
     assert _problems(second) == {2: ("existing", "duplicate_file")}
+    assert second["rows"][0]["params"]["field"] is None
     assert hint in second["notices"]
+    # 全部都是已匯入過的列：確認時不建立單據，命令結果是空字串
+    res = owner.import_verb(second["id"], "confirm")
+    assert res.status_code == 200 and res.json()["result"] == ""
+    assert owner.import_batch(second["id"])["result"]["store_sale_ids"] == []
     assert owner.balances(store)[(tea, store)] == "9"
 
 
@@ -498,3 +503,115 @@ def test_field_options_and_label_validation(monkeypatch: pytest.MonkeyPatch):
         kinds.register_kind(dataclasses.replace(STORE_SALE_KIND, kind="bad_kind", fields=(bad,)))
     labels = STORE_SALE_KIND.labels({"key_type": "code"})
     assert labels["item_key"] == "商品編號" and labels["date"] == "日期"
+
+
+def test_fefo_within_one_document(owner: ErpUser, prod_engine: Engine):
+    """同一張單據內兩列都賣批號商品：後一列不會重複挑前一列已挑走的批號。"""
+    store, _tea, _main = _setup(owner)
+    milk = owner.item("鮮奶", barcode="4710000000031", lot_tracked=True)
+    owner.stock(milk, store, "1", lot_no="A", expiry_date="2030-01-01")
+    owner.stock(milk, store, "1", lot_no="B", expiry_date="2030-06-01")
+    header = ["日期", "條碼", "數量", "含稅金額", "交易序號"]
+    rows = [
+        [_today(), "4710000000031", "1", "30", "T1"],
+        [_today(), "4710000000031", "1", "30", "T2"],
+    ]
+    batch_id = _upload(owner, store, _csv(rows, header=header))
+    assert owner.import_batch(batch_id)["summary"]["ok"] == 2
+    _confirm(owner, batch_id)
+    lots = _rows(
+        prod_engine,
+        "SELECT l.lot_no, b.qty FROM inv_balance b JOIN inv_lot l ON l.id::text = b.lot_key "
+        "WHERE b.item_id = :i ORDER BY l.lot_no",
+        i=milk,
+    )
+    assert [(r["lot_no"], str(r["qty"])) for r in lots] == [("A", "0.0000"), ("B", "0.0000")]
+
+
+def test_hash_only_file_keys_per_day(owner: ErpUser):
+    """沒有發票號碼與序號的 7 天檔案：作廢某一天後重新匯入，只重建那一天。"""
+    store, tea, _main = _setup(owner, tea_stock="100")
+    first = date.fromisoformat(owner.opening_date())
+    days = [(first + timedelta(days=n)).isoformat() for n in range(7)]
+    data = _csv([[d, TEA, "1", "50"] for d in days], header=["日期", "條碼", "數量", "含稅金額"])
+    done = _confirm(owner, _upload(owner, store, data))
+    ids = done["result"]["store_sale_ids"]
+    assert len(ids) == 7
+
+    def live() -> dict[str, int]:
+        out: dict[str, int] = {}
+        for d in owner.ok(owner.get(f"{STORE_SALES}?limit=200"))["items"]:
+            if d["status"] == "posted":
+                out[d["doc_date"]] = out.get(d["doc_date"], 0) + 1
+        return out
+
+    for void_index in (0, 2):
+        res = owner.verb(STORE_SALES, ids[void_index], "void", {"reason": "重新匯入"})
+        assert res.status_code == 200, res.text
+        batch_id = _upload(owner, store, data)
+        batch = owner.import_batch(batch_id)
+        existing = {r["row_no"] for r in batch["rows"] if r["code"] == "duplicate_file"}
+        assert existing == {n + 2 for n in range(7) if n != void_index}
+        again = _confirm(owner, batch_id)
+        [new_id] = again["result"]["store_sale_ids"]
+        assert owner.doc(STORE_SALES, new_id)["business_date"] == days[void_index]
+        assert live() == dict.fromkeys(days, 1)
+    assert owner.balances(store)[(tea, store)] == "93"
+
+
+def test_voided_invoice_rows_are_not_sales(owner: ErpUser, prod_engine: Engine, hook: _Hook):
+    store, tea, _main = _setup(owner)
+    header = ["日期", "條碼", "數量", "含稅金額", "發票號碼", "付款方式", "invoice_status"]
+    rows = [
+        [_today(), TEA, "1", "50", "PQ-00000001", "cash", "valid"],
+        [_today(), TEA, "2", "100", "PQ-00000002", "card", "voided"],
+    ]
+    done = _confirm(owner, _upload(owner, store, _csv(rows, header=header)))
+    [sale_id] = done["result"]["store_sale_ids"]
+    assert owner.balances(store)[(tea, store)] == "9"
+    doc = owner.doc(STORE_SALES, sale_id)
+    assert [line["invoice_no"] for line in doc["lines"]] == ["PQ00000001"]
+    assert doc["payments"] == {"cash": 50, "card": 0, "other": 0} and doc["total"] == "50"
+    assert [(i["invoice_no"], i["total"], i["voided"]) for i in doc["invoices"]] == [
+        ("PQ00000001", 50, False),
+        ("PQ00000002", 100, True),
+    ]
+    [(_id, invoices)] = hook.registered
+    assert [(i.invoice_no, i.voided) for i in invoices] == [
+        ("PQ00000001", False),
+        ("PQ00000002", True),
+    ]
+    [event] = _events(prod_engine)
+    payload = event["payload"]
+    assert payload["invoice_nos"] == ["PQ00000001", "PQ00000002"]
+    assert payload["gross_by_tax"]["taxable"] == 50
+    assert payload["payments"] == {"cash": 50, "card": 0, "other": 0}
+    # 作廢發票的號碼照樣防重複
+    again = owner.import_batch(
+        _upload(owner, store, _csv(rows[1:], header=header, encoding="utf-8"), "again.csv")
+    )
+    assert _problems(again) == {2: ("existing", "duplicate_invoice")}
+    # 只有作廢發票的檔案：沒有明細，但保留發票紀錄
+    only = [[_today(), TEA, "1", "50", "PQ-00000003", "cash", "voided"]]
+    done = _confirm(owner, _upload(owner, store, _csv(only, header=header), "only.csv"))
+    [only_id] = done["result"]["store_sale_ids"]
+    doc = owner.doc(STORE_SALES, only_id)
+    assert doc["lines"] == [] and doc["total"] == "0"
+    assert [(i["invoice_no"], i["voided"]) for i in doc["invoices"]] == [("PQ00000003", True)]
+    assert owner.balances(store)[(tea, store)] == "9"
+
+
+def test_invoice_no_format(owner: ErpUser):
+    store, _tea, _main = _setup(owner)
+    rows = [
+        [_today(), TEA, "1", "50", "AB-1234", "cash"],
+        [_today(), TEA, "1", "50", "ab 1234 5678", "cash"],
+    ]
+    batch = owner.import_batch(_upload(owner, store, _csv(rows)))
+    [problem] = batch["rows"]
+    assert (problem["row_no"], problem["level"], problem["code"]) == (
+        2,
+        "error",
+        "invoice_no_invalid",
+    )
+    assert problem["params"]["value"] == "AB-1234" and problem["message"]

@@ -174,11 +174,7 @@ def create_member(ctx: CommandContext, body: dict[str, Any], *_: Any) -> str:
 def update_member(
     ctx: CommandContext, body: dict[str, Any], rid: object, version: int | None
 ) -> str:
-    """修改會員（`If-Match-Record` 的紀錄版本為 `version`），回傳會員 id。
-
-    為了相容兩種呼叫順序，`(ctx, member_id, body, version)` 也接受。"""
-    if isinstance(rid, dict) and not isinstance(body, dict):
-        body, rid = rid, body
+    """修改會員：`rid` 是會員 id，`version` 是紀錄版本（`If-Match-Record`），回傳會員 id。"""
     master.only_keys(body, ALLOWED)
     row = get_member(ctx, rid, expect_version=version)
     ensure(row.archived_at is None, 409, "record_archived", "這筆資料已封存")

@@ -11,6 +11,9 @@
   同一張發票的多列合併為一筆 `rtl_store_sale_invoice`；有發票且有門市發票登錄處理器時呼叫
   `store_invoice_hooks.current().register(...)` 並寫回結果，否則 `invoices_registered = false`；
   寫一筆 `retail.store_sale_posted`（`occurred_on` 為營業日）；
+- 發票狀態為作廢（`invoice_status = voided`）的列不是銷售：不成為明細、不寫庫存，也不計入
+  `gross_by_tax`、`tax_by_tax`、`payments`、`returns_total`；但照原金額寫入
+  `rtl_store_sale_invoice(voided = true)` 交給處理器登錄為作廢，號碼列在事件的 `invoice_nos`；
 - 作廢（`store_sale.void`）：草稿只改狀態；已過帳的先通過單據日期檢查（成本已結算的月份 409
   `period_closed`），寫反向異動與反向事件，同交易呼叫處理器的 `withdraw`，並刪除
   `rtl_store_sale_key`，同一批發票號碼或交易序號可以重新匯入。
@@ -109,41 +112,70 @@ _FEFO = text(
 )
 
 
-def _lot_picks(
-    ctx: CommandContext, item: ItemRow, warehouse_id: uuid.UUID, qty: Decimal
-) -> list[tuple[uuid.UUID | None, Decimal]]:
-    """(批號, 銷售數量)；`qty` 正數為賣出、負數為退貨。非批號商品不帶批號。"""
-    if not item.lot_tracked:
-        return [(None, qty)]
-    fallback = latest_lot(ctx, item.id)
-    if qty < 0:
-        if fallback is None:
+class _LotPool:
+    """同一張單據內批號商品的剩餘量：先到期先出時扣掉前面明細（含組合商品展開的同一單品）
+    已經挑走的數量，後面的明細不會重複挑同一批。"""
+
+    def __init__(self, ctx: CommandContext, warehouse_id: uuid.UUID) -> None:
+        self.ctx = ctx
+        self.warehouse_id = warehouse_id
+        # 商品 → [[批號, 剩餘量]]（先到期先出的順序）
+        self._left: dict[uuid.UUID, list[list[Any]]] = {}
+        self._fallback: dict[uuid.UUID, uuid.UUID | None] = {}
+
+    def _lots(self, item_id: uuid.UUID) -> list[list[Any]]:
+        if item_id not in self._left:
+            company = self.ctx.require_workspace()
+            rows = self.ctx.db.execute(
+                _FEFO, {"c": company.id, "i": item_id, "w": self.warehouse_id}
+            ).all()
+            self._left[item_id] = [[lot_id, Decimal(have)] for lot_id, have in rows]
+        return self._left[item_id]
+
+    def _fallback_lot(self, item_id: uuid.UUID) -> uuid.UUID:
+        if item_id not in self._fallback:
+            self._fallback[item_id] = latest_lot(self.ctx, item_id)
+        lot = self._fallback[item_id]
+        if lot is None:
             raise RuntimeError("批號商品沒有任何批號（預檢應已擋下）")
-        return [(fallback, qty)]
-    company = ctx.require_workspace()
-    picks: list[tuple[uuid.UUID | None, Decimal]] = []
-    left = qty
-    for lot_id, have in ctx.db.execute(
-        _FEFO, {"c": company.id, "i": item.id, "w": warehouse_id}
-    ).all():
-        if left <= 0:
-            break
-        take = min(Decimal(have), left)
-        picks.append((lot_id, take))
-        left -= take
-    if left > 0:
-        if fallback is None:
-            raise RuntimeError("批號商品沒有任何批號（預檢應已擋下）")
-        same = next((i for i, (lot, _) in enumerate(picks) if lot == fallback), None)
-        if same is None:
-            picks.append((fallback, left))
-        else:
-            picks[same] = (fallback, picks[same][1] + left)
-    return picks
+        return lot
+
+    def picks(self, item: ItemRow, qty: Decimal) -> list[tuple[uuid.UUID | None, Decimal]]:
+        """(批號, 銷售數量)；`qty` 正數為賣出、負數為退貨。非批號商品不帶批號。
+        退貨記在最近的批號（並加回這批的剩餘量）；賣出先到期先出，不夠的部分記在最近的批號。"""
+        if not item.lot_tracked:
+            return [(None, qty)]
+        lots = self._lots(item.id)
+        if qty < 0:
+            fallback = self._fallback_lot(item.id)
+            for entry in lots:
+                if entry[0] == fallback:
+                    entry[1] -= qty
+            return [(fallback, qty)]
+        picks: list[tuple[uuid.UUID | None, Decimal]] = []
+        left = qty
+        for entry in lots:
+            if left <= 0:
+                break
+            take = min(entry[1], left)
+            if take <= 0:
+                continue
+            entry[1] -= take
+            picks.append((entry[0], take))
+            left -= take
+        if left > 0:
+            fallback = self._fallback_lot(item.id)
+            same = next((i for i, (lot, _) in enumerate(picks) if lot == fallback), None)
+            if same is None:
+                picks.append((fallback, left))
+            else:
+                picks[same] = (fallback, picks[same][1] + left)
+        return picks
 
 
 def _post_moves(ctx: CommandContext, doc: StoreSaleRow, rows: list[StoreSaleLineRow]) -> None:
     items = _items(ctx, {r.item_id for r in rows})
+    pool = _LotPool(ctx, doc.warehouse_id)
     moves: list[ledger.MoveIn] = []
     for line in rows:
         item = items.get(line.item_id) or dl.any_item(ctx, line.item_id)
@@ -151,7 +183,7 @@ def _post_moves(ctx: CommandContext, doc: StoreSaleRow, rows: list[StoreSaleLine
         for part_id, part_qty in stock_parts(ctx, item, line.bundle_snapshot, line.qty):
             part = items.get(part_id) or dl.any_item(ctx, part_id)
             items[part_id] = part
-            for lot_id, q in _lot_picks(ctx, part, doc.warehouse_id, part_qty):
+            for lot_id, q in pool.picks(part, part_qty):
                 moves.append(
                     ledger.MoveIn(
                         item_id=part.id,
@@ -178,7 +210,11 @@ def _items(ctx: CommandContext, ids: set[uuid.UUID]) -> dict[uuid.UUID, ItemRow]
 
 
 def _invoices(doc: StoreSaleRow, lines: list[SaleLine]) -> list[StoreSaleInvoice]:
-    """同一張發票的多列合併為一筆（依第一次出現的順序）。稅別取第一列的稅別。"""
+    """同一張發票的多列合併為一筆（依第一次出現的順序），`total` 是檔案上各列含稅金額的合計
+    （作廢發票的列也照原金額計入，`voided = true`）。
+
+    已知限制：一筆發票只記一個稅別（第一列的稅別）。同一張發票混合應稅與免稅商品時，
+    稅別拆分由子專案 4 的處理器處理（`rtl_store_sale_invoice` 以發票號碼為主鍵，不分稅別）。"""
     grouped: dict[str, StoreSaleInvoice] = {}
     for line in lines:
         if not line.invoice_no:
@@ -243,6 +279,8 @@ def post_sale(
     )
     ctx.db.add(doc)
     ctx.db.flush()
+    # 作廢發票的列不是銷售：不成為明細、不寫庫存、不計入金額；發票紀錄照樣保留（voided）
+    sales = [line for line in lines if not line.invoice_voided]
     rows = [
         StoreSaleLineRow(
             workspace_id=doc.workspace_id,
@@ -259,7 +297,7 @@ def post_sale(
             payment=line.payment,
             bundle_snapshot=line.bundle_snapshot,
         )
-        for line in lines
+        for line in sales
     ]
     docs.replace_lines(ctx, StoreSaleLineRow, doc, rows)
     _post_moves(ctx, doc, rows)
@@ -283,7 +321,7 @@ def post_sale(
     if invoices and handler is not None:
         _write_registration(doc, handler.register(ctx, doc.id, invoices))
     docs.mark_posted(ctx, doc)
-    _emit_posted(ctx, doc, rows)
+    _emit_posted(ctx, doc, rows, [inv.invoice_no for inv in invoices])
     availability.emit_changed(ctx, dl.doc_ref(doc), occurred_on=doc.doc_date)
     return doc
 
@@ -294,9 +332,12 @@ def _write_registration(doc: StoreSaleRow, result: RegisterResult) -> None:
     doc.skipped_invoice_nos = list(result.skipped)
 
 
-def _emit_posted(ctx: CommandContext, doc: StoreSaleRow, rows: list[StoreSaleLineRow]) -> int:
+def _emit_posted(
+    ctx: CommandContext, doc: StoreSaleRow, rows: list[StoreSaleLineRow], invoice_nos: list[str]
+) -> int:
+    """`invoice_nos` 含作廢的發票號碼；金額只計明細（作廢發票的列不在明細中）。"""
     gross = gross_by_tax(rows)
-    numbers = sorted({r.invoice_no for r in rows if r.invoice_no})
+    numbers = sorted(set(invoice_nos))
     payload = {
         "schema": 1,
         "warehouse_id": str(doc.warehouse_id),
