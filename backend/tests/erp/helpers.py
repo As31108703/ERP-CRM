@@ -25,6 +25,10 @@ OPENINGS = "/api/v1/inventory/openings"
 TRANSFERS = "/api/v1/inventory/transfers"
 ADJUSTMENTS = "/api/v1/inventory/adjustments"
 COUNTS = "/api/v1/inventory/counts"
+QUOTES = "/api/v1/sales/quotes"
+SALES_ORDERS = "/api/v1/sales/sales-orders"
+CHANNELS = "/api/v1/sales/channel-accounts"
+DEALS = "/api/v1/crm/deals"
 
 
 class ErpUser(User):
@@ -110,6 +114,24 @@ class ErpUser(User):
             path += f"&warehouse_id={warehouse}"
         rows = self.ok(self.get(path))["items"]
         return {(r["item_id"], r["warehouse_id"]): r["on_hand"] for r in rows}
+
+    # --- 銷售（Task 10） ----------------------------------------------------------------
+
+    def available(self, item: str) -> str | None:
+        """商品的可售量（勞務與找不到的商品為 None）。"""
+        rows = self.ok(self.get(f"/api/v1/inventory/available?item_ids={item}"))["items"]
+        return rows[0]["available"] if rows else None
+
+    def deal(self, customer: str, name: str = "年度合約", **fields: Any) -> str:
+        body = {"name": name, "customer_id": customer, "status": "new", **fields}
+        return self.create_doc(DEALS, body)
+
+    def deal_item(self, deal: str) -> dict[str, Any]:
+        rows = self.ok(self.get("/api/v1/crm/records?collection=deals&include_archived=true"))
+        return next(r for r in rows["items"] if r["id"] == deal)
+
+    def channel(self, name: str = "官網") -> str:
+        return self.create_doc(CHANNELS, {"kind": "website", "display_name": name})
 
 
 @contextmanager

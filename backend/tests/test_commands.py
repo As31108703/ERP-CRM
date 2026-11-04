@@ -110,10 +110,11 @@ def test_require_available_in_production(prod_settings: Settings):
         prod_settings, "contact.update", "crm", path="/api/v1/crm/contacts/{record_id}"
     )
     commands.require_available(prod_settings, "guide.skip", None)
+    commands.require_available(prod_settings, "deal.create", "crm", path="/api/v1/crm/deals")
     blocked = [
         ("wallet.fund", "wallets", None),
         ("order.create", "sales", None),
-        ("deal.create", "crm", "/api/v1/crm/deals"),
+        ("case.create", "crm", "/api/v1/crm/cases"),
         # 路徑不屬於模組時視為集合不明，一律關閉
         ("customer.create", "crm", "/api/v1/learning/x/execute"),
         ("customer.create", "crm", None),
@@ -132,7 +133,7 @@ def test_module_specs_production_flags():
     ready = {s.name for s in registry.all_specs() if s.production_ready}
     assert ready == {"crm"}
     crm = next(s for s in registry.all_specs() if s.name == "crm")
-    assert crm.production_collections == ("customers", "contacts")
+    assert crm.production_collections == ("customers", "contacts", "deals")
 
 
 HIDDEN_ROUTES = [
@@ -157,9 +158,6 @@ HIDDEN_ROUTES = [
     ("GET", "/api/v1/workbench"),
     ("GET", "/api/v1/workbench/search"),
     ("GET", "/api/v1/workbench/first-run"),
-    ("POST", "/api/v1/crm/deals"),
-    ("PATCH", "/api/v1/crm/deals/x"),
-    ("POST", "/api/v1/crm/deals/x/followups"),
     ("POST", "/api/v1/crm/cases"),
     ("PATCH", "/api/v1/crm/cases/x"),
     ("POST", "/api/v1/crm/quotes"),
@@ -170,6 +168,12 @@ HIDDEN_ROUTES = [
     ("POST", "/api/v1/services"),
     ("POST", "/api/v1/manufacturing/boms"),
     ("POST", "/api/v1/projects/tasks"),
+]
+# 子專案 2 起正式模式開放商機（§5.8）：不再屬於正式模式隱藏的路由，模擬模式的行為照舊
+DEAL_ROUTES = [
+    ("POST", "/api/v1/crm/deals"),
+    ("PATCH", "/api/v1/crm/deals/x"),
+    ("POST", "/api/v1/crm/deals/x/followups"),
 ]
 
 
@@ -190,6 +194,7 @@ def test_simulation_only_routes_hidden_in_production(make_prod_client, method: s
         ("POST", "/api/v1/crm/contacts"),
         ("PATCH", "/api/v1/crm/contacts/x"),
         ("POST", "/api/v1/guide/skip"),
+        *DEAL_ROUTES,
     ],
 )
 def test_production_routes_reach_pipeline(
@@ -219,7 +224,7 @@ def test_production_routes_reach_pipeline(
 @pytest.mark.parametrize(
     ("method", "path", "status", "code"),
     [
-        *((m, p, 403, "origin_invalid") for m, p in HIDDEN_ROUTES if m != "GET"),
+        *((m, p, 403, "origin_invalid") for m, p in (*HIDDEN_ROUTES, *DEAL_ROUTES) if m != "GET"),
         ("GET", "/api/v1/backup/export", 409, "workspace_missing"),
         ("GET", "/api/v1/reports", 409, "workspace_missing"),
         ("GET", "/api/v1/workbench", 409, "workspace_missing"),

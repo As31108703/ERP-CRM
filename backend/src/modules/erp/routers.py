@@ -16,6 +16,7 @@ from src.modules.erp.inventory.docs_router import router as inventory_docs_route
 from src.modules.erp.inventory.master_router import router as inventory_master_router
 from src.modules.erp.parties.router import router as parties_router
 from src.modules.erp.sales.channel_router import router as channel_router
+from src.modules.erp.sales.router import router as sales_router
 from src.platform.fileimport.router import router as fileimport_router
 
 ROUTERS: list[APIRouter] = [
@@ -27,6 +28,8 @@ ROUTERS: list[APIRouter] = [
     channel_router,
     # 庫存帳與庫存單據（§5.4）：期初開帳、調撥、調整、盤點，以及庫存查詢
     inventory_docs_router,
+    # 銷售（§5.8）：報價單、訂單與訂金
+    sales_router,
     # 檔案匯入框架（§5.18 第 4 項）；各匯入種類由自己的模組以 register_kind 登記
     fileimport_router,
 ]

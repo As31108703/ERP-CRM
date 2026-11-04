@@ -539,12 +539,12 @@ def test_records_scoped_to_company_and_permission(app, prod_engine: Engine, outb
 def test_crm_production_collections_only(app, prod_engine: Engine):
     a = _owner(app, prod_engine)
     headers = {"X-Company-Id": a.company_id}
-    for collection in ("deals", "cases", "tasks", "quotes", "unknown", ""):
+    for collection in ("cases", "tasks", "quotes", "unknown", ""):
         res = a.client.get(RECORDS, params={"collection": collection}, headers=headers)
         assert error(res) == (404, "not_available_in_production"), collection
     assert error(a.client.get(RECORDS, headers=headers)) == (404, "not_available_in_production")
-    assert error(a.post(f"{CRM}/deals", {"name": "商機"})) == (404, "not_available_in_production")
-    assert error(a.patch(f"{CRM}/deals/{uuid.uuid4()}", {"name": "商機"})) == (
+    assert error(a.post(f"{CRM}/cases", {"title": "案件"})) == (404, "not_available_in_production")
+    assert error(a.patch(f"{CRM}/cases/{uuid.uuid4()}", {"title": "案件"})) == (
         404,
         "not_available_in_production",
     )

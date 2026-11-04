@@ -111,20 +111,33 @@ def _check_touched_references(db: Session) -> None:
             raise crm_record_missing()
 
 
+def _lost_reason_ok(deal: CrmRecordRow) -> None:
+    ensure(
+        deal.lost_reason is not None and deal.lost_reason.strip() != "",
+        422,
+        "lost_reason_required",
+        "請填失單原因",
+    )
+
+
 def check_deals(db: Session, workspace_id: str) -> None:
-    """失單（status = lost）的商機必須有非空白的失單原因，否則 422 lost_reason_required。"""
+    """失單（status = lost）的商機必須有非空白的失單原因，否則 422 lost_reason_required。
+
+    正式模式比照 `check_references`：只檢查這個 Session 建立或修改過的商機（以主鍵查詢），
+    不載入整家公司的商機。"""
+    if session_mode(db) == PRODUCTION:
+        for key in sorted(db.info.get(TOUCHED_KEY, ())):
+            row = db.get(CrmRecordRow, {"workspace_id": key[0], "id": key[1]})
+            if row is not None and row.collection == "deals" and row.status == LOST:
+                _lost_reason_ok(row)
+        return
     stmt = select(CrmRecordRow).where(
         CrmRecordRow.workspace_id == uuid.UUID(workspace_id),
         CrmRecordRow.collection == "deals",
         CrmRecordRow.status == LOST,
     )
     for d in db.exec(stmt):
-        ensure(
-            d.lost_reason is not None and d.lost_reason.strip() != "",
-            422,
-            "lost_reason_required",
-            "請填失單原因",
-        )
+        _lost_reason_ok(d)
 
 
 def _quote_invalid(message: str) -> Problem:
