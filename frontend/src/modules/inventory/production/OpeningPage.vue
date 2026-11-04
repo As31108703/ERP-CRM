@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { DocConfig } from "../../shared/production/docConfig";
 import DocWorkbench from "../../shared/production/DocWorkbench.vue";
+import LineItemExtras from "../../shared/production/LineItemExtras.vue";
 import { NOTES_FIELD, PRICE_COLUMN, QTY_COLUMN } from "../../shared/production/docColumns";
 
 const cfg: DocConfig = {
@@ -18,5 +19,9 @@ const cfg: DocConfig = {
 </script>
 
 <template>
-  <DocWorkbench :cfg="cfg" lead="把開帳日當天的庫存數量與單位成本一次建進系統。單據日期一律是開帳日；開帳前的交易請留在舊系統。" />
+  <DocWorkbench :cfg="cfg" lead="把開帳日當天的庫存數量與單位成本一次建進系統。單據日期一律是開帳日；開帳前的交易請留在舊系統。">
+    <template #after-lines="{ lines, setLine, editable }">
+      <LineItemExtras :lines="(lines as Record<string, unknown>[])" :set-line="setLine" :editable="editable" expiry />
+    </template>
+  </DocWorkbench>
 </template>

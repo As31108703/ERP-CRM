@@ -64,7 +64,7 @@ describe("erp purchasing pages", () => {
     await settle();
     const [patch] = callsTo(fetchMock, "/api/v1/purchasing/receipts/r1", "PATCH");
     const lines = bodyOf(patch).lines as Record<string, unknown>[];
-    expect(lines[0]).toMatchObject({ item_id: "i1", qty: "2", unit: "stock", unit_price_minor: 60000 });
+    expect(lines[0]).toMatchObject({ item_id: "i1", qty: "2", unit: "stock", unit_price_minor: 5000 });
     expect(lines[0]).not.toHaveProperty("source_line_id");
   });
 
@@ -78,7 +78,7 @@ describe("erp purchasing pages", () => {
             { item_id: "i3", item_code: "P000003", item_name: "烏龍茶", supplier_id: "s1", supplier_name: "大大貿易", qty: "6", reason: "可售量低於再訂購點", estimated_minor: 9000 },
           ],
         },
-        "POST /api/v1/purchasing/replenishment/create-orders": { result: "po1" },
+        "POST /api/v1/purchasing/replenishment/create_orders": { result: "po1" },
       }),
     );
     const { wrapper } = await mountApp("/erp/purchasing/replenishment");
@@ -87,7 +87,7 @@ describe("erp purchasing pages", () => {
     await wrapper.get("[data-testid=replenish-pick-2]").setValue(false);
     await wrapper.get("[data-testid=replenish-create]").trigger("click");
     await settle();
-    const [post] = callsTo(fetchMock, "/api/v1/purchasing/replenishment/create-orders");
+    const [post] = callsTo(fetchMock, "/api/v1/purchasing/replenishment/create_orders");
     expect(bodyOf(post)).toEqual({
       lines: [
         { item_id: "i1", supplier_id: "s1", qty: "24" },

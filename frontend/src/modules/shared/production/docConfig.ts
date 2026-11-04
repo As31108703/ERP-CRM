@@ -11,6 +11,8 @@ export interface HeaderField {
   /** 只有一個倉庫時預設不顯示；`always` 表示一定顯示（例如調撥的兩個倉庫）。 */
   always?: boolean;
   hint?: string;
+  /** 使用者沒有改過就不送（讓後端依客戶或供應商資料帶預設值）。 */
+  sendIfChanged?: boolean;
   default?: string | boolean;
 }
 
@@ -40,6 +42,10 @@ export interface DocConfig {
   /** `editor`：LineEditor；`custom`：頁面自己以 slot 處理；`none`：沒有明細編輯。 */
   lines?: "editor" | "custom" | "none";
   allowFraction?: boolean;
+  /** 數量可以填 0（銷貨退回的純折讓列，須搭配折讓金額）。 */
+  allowZeroQty?: boolean;
+  /** 除了後端 `next_action` 以外，依狀態額外提供的動作按鈕。 */
+  secondary?: (doc: DocOut) => { verb: string; label: string }[];
   /** 可編輯的狀態，預設只有 `draft`。 */
   draftStatuses?: string[];
   /** 動作（verb）成功後，結果是另一張單據時要前往的頁面基底，例如 `{ to_order: "/erp/sales/orders" }`。 */

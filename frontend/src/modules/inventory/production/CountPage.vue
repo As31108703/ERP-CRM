@@ -49,7 +49,7 @@ function diff(l: Line): string | null {
   const d = Math.round((Number(l.counted_qty) - Number(l.snapshot_qty ?? 0)) * 10000) / 10000;
   return d === 0 ? "沒有差異" : `${d > 0 ? "多" : "少"} ${fmtQty(String(Math.abs(d)))}`;
 }
-const label = (l: Line): string => [l.item_code, l.item_name].filter(Boolean).join(" ") || String(l.item_id ?? "");
+const label = (l: Line): string => [l.item_code, l.item_name].filter(Boolean).join(" ") || "商品";
 </script>
 
 <template>
@@ -63,6 +63,7 @@ const label = (l: Line): string => [l.item_code, l.item_name].filter(Boolean).jo
       <ul v-if="doc" class="count-cards" data-testid="count-cards">
         <li v-for="(l, i) in (doc as DocOut).lines as Line[]" :key="String(l.id)" class="count-card" :data-testid="`count-card-${i}`">
           <strong class="count-card__name">{{ label(l) }}</strong>
+          <span v-if="l.lot_no" class="count-card__book" data-testid="count-lot">批號 {{ l.lot_no }}</span>
           <span class="count-card__book">帳面 {{ fmtQty(String(l.snapshot_qty ?? "0")) }} {{ l.unit ?? "" }}</span>
           <input
             v-if="editable"

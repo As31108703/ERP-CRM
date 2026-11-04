@@ -3,7 +3,7 @@ import { ref } from "vue";
 import type { DocConfig } from "../../shared/production/docConfig";
 import DocWorkbench from "../../shared/production/DocWorkbench.vue";
 import { DATE_FIELD, NOTES_FIELD, PRICE_COLUMN, QTY_COLUMN } from "../../shared/production/docColumns";
-import { fmtQty } from "../../shared/production/qty";
+import LineItemExtras from "../../shared/production/LineItemExtras.vue";
 
 const returnSpec = {
   key: "return",
@@ -22,7 +22,7 @@ const cfg: DocConfig = {
   headerFields: [
     { key: "supplier_id", label: "供應商", type: "supplier", required: true },
     DATE_FIELD,
-    { key: "price_includes_tax", label: "單價已含稅", type: "checkbox" },
+    { key: "price_includes_tax", label: "單價已含稅", type: "checkbox", sendIfChanged: true, hint: "不改的話，依對方的交易資料決定。" },
     { key: "order_discount", label: "整張折扣（元）", type: "number" },
     NOTES_FIELD,
   ],
@@ -35,17 +35,6 @@ const cfg: DocConfig = {
 };
 
 type Line = Record<string, unknown>;
-const factor = (l: Line): number => Number((l.raw as Line | undefined)?.purchase_factor ?? 1);
-const raw = (l: Line, k: string): string => String((l.raw as Line | undefined)?.[k] ?? "");
-
-/** 換算成庫存單位的數量；輸入單位是庫存單位時就是原數量。 */
-function stockQty(l: Line): string {
-  const q = Number(l.qty);
-  if (!Number.isFinite(q)) return "";
-  const n = l.unit === "purchase" ? q * factor(l) : q;
-  return fmtQty((Math.round(n * 10000) / 10000).toString());
-}
-
 const invoiceNo = ref("");
 const invoiceDate = ref("");
 const invoiceError = ref("");
@@ -65,19 +54,8 @@ async function saveInvoice(run: (verb: string, body?: Record<string, unknown>) =
 
 <template>
   <DocWorkbench :cfg="cfg" lead="貨到了登記進貨。過帳後庫存才會增加；供應商發票可以事後補填。">
-    <template #after-lines="{ lines, setLine, editable }">
-      <ul class="ppage__list" data-testid="receipt-units">
-        <template v-for="(l, i) in (lines as Line[])" :key="String(l.key)">
-          <li v-if="factor(l) > 1" class="ppage__row">
-            <span class="ppage__name">{{ l.text }}</span>
-            <select v-if="editable" :value="(l.unit as string) ?? 'stock'" :data-testid="`line-unit-${i}`" aria-label="進貨單位" @change="setLine(i, { unit: ($event.target as HTMLSelectElement).value })">
-              <option value="purchase">{{ raw(l, "purchase_unit") }}（採購單位）</option>
-              <option value="stock">{{ raw(l, "stock_unit") }}（庫存單位）</option>
-            </select>
-            <span class="ppage__meta" :data-testid="`unit-note-${i}`">入庫 {{ stockQty(l) }} {{ raw(l, "stock_unit") }}</span>
-          </li>
-        </template>
-      </ul>
+    <template #after-lines="{ lines, setLine, editable, form }">
+      <LineItemExtras :lines="(lines as Line[])" :set-line="setLine" :editable="editable" units expiry :base-date="(form.doc_date as string) || ''" />
     </template>
     <template #actions="{ doc, run, busy }">
       <form v-if="doc && doc.status === 'posted'" class="ppage__form" novalidate data-testid="supplier-invoice" @submit.prevent="saveInvoice(run)">

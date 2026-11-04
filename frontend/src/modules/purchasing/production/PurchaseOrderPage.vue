@@ -12,7 +12,7 @@ const cfg: DocConfig = {
   headerFields: [
     { key: "supplier_id", label: "供應商", type: "supplier", required: true },
     DATE_FIELD,
-    { key: "price_includes_tax", label: "單價已含稅", type: "checkbox" },
+    { key: "price_includes_tax", label: "單價已含稅", type: "checkbox", sendIfChanged: true, hint: "不改的話，依對方的交易資料決定。" },
     { key: "order_discount", label: "整張折扣（元）", type: "number" },
     NOTES_FIELD,
   ],
@@ -20,6 +20,7 @@ const cfg: DocConfig = {
   priceField: "unit_price_minor",
   keepKeys: ["unit", "tax_type", "discount_pct", "expected_date", "description"],
   allowFraction: true,
+  secondary: (doc) => (doc.status === "confirmed" || doc.status === "partially_received" ? [{ verb: "close", label: "結案" }] : []),
   converts: (doc) =>
     doc.status === "confirmed" || doc.status === "partially_received"
       ? [{ key: "receipt", label: "轉進貨", base: "/api/v1/purchasing/receipts", path: "/erp/purchasing/receipts", body: (d) => ({ source_kind: "pur_order", source_id: d.id }) }]

@@ -593,12 +593,14 @@ export interface EditableLine {
   warehouse_id: string;
   lot_no: string;
   note: string;
+  /** 銷貨退回的折讓金額（元），只用在退回單。 */
+  allowance?: string;
   invalid: boolean;
   hint?: string;
 }
 
 export interface LineColumn {
-  key: "qty" | "unit_price" | "note";
+  key: "qty" | "unit_price" | "note" | "allowance";
   label: string;
   kind?: "qty" | "money" | "text";
 }

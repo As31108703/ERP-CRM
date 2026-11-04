@@ -25,8 +25,9 @@ const cfg: DocConfig = {
     },
     NOTES_FIELD,
   ],
-  columns: [QTY_COLUMN],
-  keepKeys: ["shipment_line_id", "allowance"],
+  columns: [QTY_COLUMN, { key: "allowance", label: "折讓金額（元）", kind: "money" }],
+  keepKeys: ["shipment_line_id"],
+  allowZeroQty: true,
   allowFraction: true,
   noCreate: true,
   checkLine: (row, i, source) => {

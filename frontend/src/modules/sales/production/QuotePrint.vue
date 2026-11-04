@@ -27,7 +27,8 @@ type Line = Record<string, unknown>;
 const lineText = (l: Line): string => [l.item_code, l.item_name].filter(Boolean).join(" ") || String(l.description ?? "");
 const amount = (l: Line): string => {
   const price = Number(l.unit_price_minor ?? 0);
-  return formatCents(Math.round(price * Number(l.qty ?? 0)));
+  const discount = Number(l.discount_pct ?? 0);
+  return formatCents(Math.round((price * Number(l.qty ?? 0) * (100 - discount)) / 100));
 };
 function money(n: unknown): string {
   const v = Number(n);
@@ -53,12 +54,13 @@ function print(): void {
         <p v-if="doc.customer_name">客戶 {{ doc.customer_name }}</p>
       </header>
       <table>
-        <thead><tr><th>商品</th><th>數量</th><th>單價</th><th>金額</th></tr></thead>
+        <thead><tr><th>商品</th><th>數量</th><th>單價</th><th>折扣</th><th>金額</th></tr></thead>
         <tbody>
           <tr v-for="(l, i) in (doc.lines as Line[])" :key="i">
             <td>{{ lineText(l) }}</td>
             <td>{{ fmtQty(String(l.qty ?? "")) }}</td>
             <td>{{ formatCents(Number(l.unit_price_minor ?? 0)) }}</td>
+            <td>{{ l.discount_pct ? `${l.discount_pct}%` : "" }}</td>
             <td>{{ amount(l) }}</td>
           </tr>
         </tbody>

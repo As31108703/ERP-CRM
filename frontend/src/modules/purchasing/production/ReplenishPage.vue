@@ -61,7 +61,7 @@ async function create(): Promise<void> {
     }
   }
   const orders = groups.value;
-  const res = await store.run<{ result: string | null }>("POST", "/api/v1/purchasing/replenishment/create-orders", { lines: chosen.map((r) => ({ item_id: r.item_id, supplier_id: r.supplier, qty: r.qty })) }, { localError: true });
+  const res = await store.run<{ result: string | null }>("POST", "/api/v1/purchasing/replenishment/create_orders", { lines: chosen.map((r) => ({ item_id: r.item_id, supplier_id: r.supplier, qty: r.qty })) }, { localError: true });
   if (res === null) {
     error.value = store.lastError ? erpErrorMessage(store.lastError) : store.error;
     return;

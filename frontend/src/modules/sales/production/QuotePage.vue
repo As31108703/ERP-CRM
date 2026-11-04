@@ -19,13 +19,14 @@ const cfg: DocConfig = {
     DATE_FIELD,
     { key: "valid_until", label: "有效期限", type: "date" },
     { key: "payment_terms", label: "付款方式", type: "select", options: [{ value: "cash", label: "現金／當場付清" }, { value: "monthly", label: "月結" }] },
-    { key: "price_includes_tax", label: "單價已含稅", type: "checkbox" },
+    { key: "price_includes_tax", label: "單價已含稅", type: "checkbox", sendIfChanged: true, hint: "不改的話，依對方的交易資料決定。" },
     NOTES_FIELD,
   ],
   columns: [QTY_COLUMN, PRICE_COLUMN],
   priceField: "unit_price_minor",
   keepKeys: ["description", "tax_type", "discount_pct", "remove_rule"],
   allowFraction: true,
+  secondary: (doc) => (doc.status === "draft" ? [{ verb: "send", label: "送出" }] : doc.status === "sent" ? [{ verb: "decline", label: "客戶拒絕" }] : []),
   verbNavigate: { to_order: "/erp/sales/orders", revise: "/erp/sales/quotes" },
 };
 
@@ -37,11 +38,16 @@ const dealDismissed = ref(false);
 /** 商機改為「未成交」：只在使用者確認後才送出，失單一定要有原因。 */
 async function markLost(doc: DocOut, reload: () => Promise<void>): Promise<void> {
   dealError.value = "";
+  const version = Number(doc.deal_row_version);
+  if (doc.deal_row_version === undefined || doc.deal_row_version === null || !Number.isInteger(version)) {
+    dealError.value = "讀不到這個商機的最新版本，請重新整理頁面後再試。";
+    return;
+  }
   if (!lostReason.value.trim()) {
     dealError.value = "請寫下未成交的原因。";
     return;
   }
-  const res = await store.run("PATCH", `/api/v1/crm/deals/${encodeURIComponent(String(doc.deal_id))}`, { status: "lost", lost_reason: lostReason.value.trim() }, { localError: true, recordVersion: Number(doc.deal_row_version) });
+  const res = await store.run("PATCH", `/api/v1/crm/deals/${encodeURIComponent(String(doc.deal_id))}`, { status: "lost", lost_reason: lostReason.value.trim() }, { localError: true, recordVersion: version });
   if (res === null) {
     dealError.value = store.lastError ? erpErrorMessage(store.lastError) : store.error;
     return;

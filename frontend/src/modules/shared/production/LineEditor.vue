@@ -20,8 +20,9 @@ const props = withDefaults(
     showLot: boolean;
     warehouses?: WarehouseOut[];
     allowFraction?: boolean;
+    allowZero?: boolean;
   }>(),
-  { warehouses: () => [], allowFraction: false },
+  { warehouses: () => [], allowFraction: false, allowZero: false },
 );
 const emit = defineEmits<{ "update:modelValue": [lines: EditableLine[]] }>();
 
@@ -95,7 +96,9 @@ function remove(i: number): void {
 }
 
 function cellBad(l: EditableLine, c: LineColumn): boolean {
-  return c.kind === "qty" && l[c.key] !== "" && !isQty(l[c.key], props.allowFraction);
+  if (c.kind !== "qty" || l[c.key] === "") return false;
+  if (props.allowZero && /^0+(\.0{1,4})?$/.test(l[c.key])) return false;
+  return !isQty(l[c.key], props.allowFraction);
 }
 </script>
 
