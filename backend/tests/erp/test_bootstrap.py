@@ -88,3 +88,81 @@ def test_bootstrap_registers_everything():
         "retail",
         "crm",
     ]
+
+
+_SNAPSHOT = """
+import json, sys
+from src.platform import audit, commands, events, jobs, registry
+from src.modules.company import hooks
+from src.modules.erp import date_guard
+{setup}
+print(json.dumps({{
+    "commands": [[m, repr(c)] for m, c in commands.all_commands()],
+    "simulation": [s.name for s in registry.all_specs("simulation")],
+    "production": [s.name for s in registry.all_specs(registry.PRODUCTION)],
+    "finals": sorted(registry._FINALS),
+    "hooks": sorted(hooks._HOOKS),
+    "targets": sorted(audit._TARGETS.items()),
+    "tables": sorted(audit._TABLES),
+    "date_guard": list(date_guard._CHECKS),
+    "job_kinds": sorted(jobs.registered_kinds()),
+    "schedules": sorted(jobs.scheduled_kinds()),
+    "consumers": sorted(events.consumers()),
+}}, ensure_ascii=False))
+"""
+
+
+def _snapshot(setup: str, settings: Settings) -> str:
+    done = subprocess.run(
+        [sys.executable, "-c", _SNAPSHOT.format(setup=setup)],
+        cwd=BACKEND_DIR,
+        env=_env(settings),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+def test_load_alone_equals_create_app(prod_settings: Settings):
+    """只呼叫 `bootstrap.load()` 的入口（命令列、背景工作程序）與 API 登記的內容完全相同：
+    `app.py` 自己匯入的模組沒有任何一個是 `load()` 漏掉的。"""
+    alone = _snapshot("from src import bootstrap; bootstrap.load()", prod_settings)
+    via_app = _snapshot("from src.app import create_app; create_app()", prod_settings)
+    assert alone == via_app
+    assert '"erp.settings"' in alone
+
+
+def test_bootstrap_discovers_every_module():
+    """`load()` 以套件結構自動找出所有模組，不靠手寫清單。"""
+    import pkgutil
+    import sys as _sys
+
+    import src.modules
+    from src import bootstrap
+
+    bootstrap.load()
+    names = [m.name for m in pkgutil.walk_packages(src.modules.__path__, "src.modules.")]
+    assert names and all(name in _sys.modules for name in names)
+    assert not hasattr(bootstrap, "MODULES")
+
+
+def test_worker_calls_load(monkeypatch):
+    from src import bootstrap, worker
+
+    called: list[bool] = []
+    monkeypatch.setattr(bootstrap, "load", lambda: called.append(True))
+
+    class Stop(Exception):
+        pass
+
+    def stop(*_a, **_k):
+        raise Stop
+
+    monkeypatch.setattr(worker, "Settings", stop)
+    try:
+        worker.main()
+    except Stop:
+        pass
+    assert called == [True]

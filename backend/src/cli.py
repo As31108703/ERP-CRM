@@ -6,7 +6,9 @@
   避免出現在行程列表與 shell 歷史；
 - `reset-password EMAIL`：沒有寄信設定時，印出一次性重設密碼連結（1 小時內有效）；
 - `invite-link EMAIL --role R [--role R ...]`：沒有寄信設定時，印出加入公司的邀請連結
-  （7 天內有效）；自架版只有一家公司，邀請一律加入這家公司。
+  （7 天內有效）；自架版只有一家公司，邀請一律加入這家公司；
+- `jobs run-once [--kind K]`：執行一筆到期的背景工作（自架版與除錯用，子專案 2 §5.18），
+  印出執行數；兩種模式都可以用，模擬模式只執行宣告 `simulation=True` 的種類。
 
 連結的網址開頭是 `APP__PUBLIC_URL`；沒有設定時只印出路徑。
 連結只印到標準輸出給執行的人，不寫進日誌。
@@ -29,7 +31,7 @@ from src.core.problem import Problem
 from src.modules.auth import passwords, service, tokens
 from src.modules.auth.entity import AccountRow
 from src.modules.company import service as company_service
-from src.platform import audit
+from src.platform import audit, jobs
 from src.platform.context import WorkspaceRow
 from src.platform.instance import check_instance
 
@@ -184,6 +186,16 @@ def _invite_link(args: argparse.Namespace, settings: Settings) -> None:
     _print_link(settings, "invite", token, "邀請連結（7 天內有效，只能使用一次）：")
 
 
+def _jobs_run_once(args: argparse.Namespace, settings: Settings) -> None:
+    engine = make_engine(settings)
+    try:
+        check_instance(engine, settings)
+        count = jobs.run_once(engine, settings, kind=args.kind, worker_id="cli")
+    finally:
+        engine.dispose()
+    print(f"執行了 {count} 筆背景工作")
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m src.cli", description="星軌 ERP-CRM 正式模式工具"
@@ -213,6 +225,12 @@ def _parser() -> argparse.ArgumentParser:
         help="角色，可重複：owner、accountant、sales、warehouse、bookkeeper",
     )
     invite.set_defaults(run=_invite_link)
+
+    jobs_parser = sub.add_parser("jobs", help="背景工作")
+    jobs_sub = jobs_parser.add_subparsers(dest="jobs_command", required=True)
+    run_once = jobs_sub.add_parser("run-once", help="執行一筆到期的背景工作")
+    run_once.add_argument("--kind", default=None, help="只執行這個種類")
+    run_once.set_defaults(run=_jobs_run_once, any_mode=True)
     return parser
 
 
@@ -222,7 +240,7 @@ def main(argv: list[str] | None = None, *, settings: Settings | None = None) -> 
     bootstrap.load()
     try:
         settings = settings or Settings()
-        if settings.app.mode != "production":
+        if settings.app.mode != "production" and not getattr(args, "any_mode", False):
             raise CliError("not_available", "命令列工具只用於正式模式（APP__MODE=production）")
         args.run(args, settings)
     except (CliError, Problem) as exc:

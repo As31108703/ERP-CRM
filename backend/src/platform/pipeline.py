@@ -20,6 +20,11 @@
 13. 一致性檢查：略過工作區大小，集合筆數上限改用 `APP__RECORD_LIMIT`（預設不限制）；
 14. 稽核紀錄（`audit.command`）；15. 收據。全部在同一個交易，任何一步失敗整筆回滾。
 提交之後才以背景工作寄出 handler 排入的信（`ctx.mails`）。
+
+系統身分（`run_system`，子專案 2 §5.18 第 3 項）：背景工作寫入業務資料時以 `actor_kind="system"`
+進入同一套步驟，差別只在身分：沒有帳號、工作階段、Origin 與 CSRF；權限改為命令是否宣告
+`allow_system=True`；收據範圍 `(system, company, key)`；稽核紀錄 `actor_kind="system"`、
+`account_id` 為空並記下代表的帳號。帳號身分的分支與模擬模式行為不變。
 """
 
 import hmac
@@ -28,13 +33,14 @@ import re
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, NoReturn, TypedDict, TypeVar
 
 import psycopg
 from fastapi import BackgroundTasks, Request, Response
 from loguru import logger
-from sqlalchemy import text
+from sqlalchemy import Engine, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError
 from sqlmodel import Session, select
@@ -48,7 +54,16 @@ from src.middleware.session import hash_token, request_scheme, session_token
 from src.modules.auth import service as auth_service
 from src.modules.auth import throttle as auth_throttle
 from src.modules.auth.entity import AccountRow, AuthSessionRow
-from src.platform import audit, commands, invariants, permissions, ratelimit, receipts, records
+from src.platform import (
+    audit,
+    commands,
+    invariants,
+    permissions,
+    ratelimit,
+    receipts,
+    records,
+    registry,
+)
 from src.platform.context import CommandContext, HistoryRow, WorkspaceRow, WorkspaceSessionRow
 from src.platform.receipts import RECEIPT_CAP, ReceiptOut, ReceiptRow
 
@@ -900,6 +915,102 @@ class CommandPipeline:
 def audit_hook(ctx: CommandContext, action: str, result: str | None) -> None:
     """正式模式命令的稽核紀錄（命令管線第 14 步），與命令的效果在同一個交易。"""
     audit.command(ctx, action, result)
+
+
+@dataclass(frozen=True)
+class SystemResult:
+    result: str | None
+    replayed: bool
+
+
+def run_system(
+    engine: Engine,
+    settings: Settings,
+    *,
+    company_id: uuid.UUID,
+    action: str,
+    handler: Handler,
+    payload: dict[str, Any],
+    key: str,
+    on_behalf_of_account_id: uuid.UUID | None = None,
+) -> SystemResult:
+    """以系統身分執行命令（背景工作用）：可用性 → 鎖公司列 → `allow_system`（403
+    permission_denied）→ 收據 `(system, company, key)`、24 小時 → 模組閘 → handler →
+    `workspace.seq` 與 history → 一致性檢查 → 稽核（`actor_kind="system"`）→ 收據。
+    全部在同一個交易，任何一步失敗整筆回滾；死結或鎖逾時回 429 rate_limit。
+
+    `payload` 與 `action` 構成請求摘要：同一把 key 帶不同內容回 409 idempotency_conflict。
+    `on_behalf_of_account_id` 是觸發這項工作的人（例如上傳檔案的人），只用於稽核與事件的顯示，
+    不影響權限。"""
+    if settings.app.mode != "production":
+        raise RuntimeError("系統身分只用於正式模式")
+    ensure(_KEY_RE.fullmatch(key) is not None, 422, "key_required", "請提供操作識別")
+    commands.require_available(settings, action, None)
+    with retry_on_lock_conflict(), Session(engine, expire_on_commit=False) as db:
+        try:
+            workspace = load_company(db, company_id, lock=True)
+            command = commands.get(action)
+            ensure(command.allow_system, 403, "permission_denied", "沒有權限執行這項操作")
+            request_hash = digest({"action": action, "payload": payload})
+            prior = receipts.find_system(db, workspace.id, key)
+            if prior is not None:
+                ensure(
+                    prior["hash"] == request_hash,
+                    409,
+                    "idempotency_conflict",
+                    "相同識別不能使用不同參數",
+                )
+                db.rollback()
+                return SystemResult(result=prior["result"], replayed=True)
+            owner = commands.module_of(action)
+            if registry.get_spec(owner, registry.PRODUCTION) is not None:
+                ensure(owner in workspace.modules, 403, "module_disabled", "模組未啟用")
+            db.info[records.PRODUCTION_LIMIT_KEY] = settings.app.record_limit
+            db.info[records.MODE_KEY] = records.PRODUCTION
+            ctx = CommandContext(
+                db=db,
+                session_row=None,
+                workspace=workspace,
+                now=clock.utcnow(),
+                settings=settings,
+                mode="production",
+                actor_kind="system",
+                on_behalf_of_account_id=on_behalf_of_account_id,
+            )
+            expected = workspace.seq
+            audit.track(db, None)
+            result = handler(ctx, dict(payload))
+            db.flush()
+            workspace.seq = expected + 1
+            db.add(
+                HistoryRow(
+                    workspace_id=workspace.id,
+                    action=action,
+                    result=result,
+                    version=workspace.seq,
+                    seq=workspace.seq,
+                    created_at=ctx.now,
+                )
+            )
+            invariants.check_all(ctx)
+            audit_hook(ctx, action, result)
+            receipts.record_system(
+                db,
+                company_id=workspace.id,
+                key=key,
+                hash=request_hash,
+                expected_version=expected,
+                version=workspace.seq,
+                action=action,
+                result=result,
+                created_at=ctx.now,
+            )
+            db.flush()
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+    return SystemResult(result=result, replayed=False)
 
 
 _PIPELINE = CommandPipeline()

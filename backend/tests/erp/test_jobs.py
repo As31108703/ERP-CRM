@@ -1,0 +1,263 @@
+"""背景工作（子專案 2 §5.18 第 2 項）：取工作、重試與退避、去重、排程鎖、心跳與工作程序。"""
+
+import threading
+import time
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from datetime import time as dtime
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import Engine, text
+from sqlmodel import Session
+
+from src.config.settings import Settings
+from src.core import clock
+from src.platform import jobs
+from tests.erp.helpers import ErpUser, erp_ctx
+
+SECRET = "sk-live-0123456789abcdef"
+
+
+@pytest.fixture
+def kinds() -> Iterator[list[str]]:
+    """測試登記的工作種類，結束時移除。"""
+    added: list[str] = []
+    yield added
+    for kind in added:
+        jobs.unregister_kind(kind)
+
+
+def _job(engine: Engine, job_id: int) -> dict:
+    with engine.connect() as conn:
+        return dict(
+            conn.execute(text("SELECT * FROM bg_job WHERE id = :id"), {"id": job_id})
+            .mappings()
+            .one()
+        )
+
+
+def _make_due(engine: Engine, job_id: int) -> None:
+    with engine.begin() as conn:
+        conn.execute(
+            text("UPDATE bg_job SET run_after = now() - interval '1 second' WHERE id = :id"),
+            {"id": job_id},
+        )
+
+
+def test_backoff_values():
+    assert [jobs.backoff(n) for n in (1, 2, 3, 4, 5, 6, 10)] == [
+        timedelta(minutes=m) for m in (1, 2, 4, 8, 16, 30, 30)
+    ]
+
+
+def test_two_workers_never_run_same_job(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings, kinds: list[str]
+):
+    company_id = owner.ready()
+    ran: list[int] = []
+
+    def handler(ctx: jobs.JobContext) -> None:
+        ran.append(ctx.job.id)
+        time.sleep(0.3)
+
+    jobs.register_kind("test.once", handler)
+    kinds.append("test.once")
+    with erp_ctx(prod_engine, prod_settings, company_id) as ctx:
+        job_id = jobs.enqueue(ctx, "test.once", {"a": 1})
+    counts: list[int] = []
+    threads = [
+        threading.Thread(
+            target=lambda i=i: counts.append(
+                jobs.run_once(prod_engine, prod_settings, worker_id=f"w{i}")
+            )
+        )
+        for i in range(2)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert ran == [job_id]
+    assert sorted(counts) == [0, 1]
+    row = _job(prod_engine, job_id)
+    assert row["status"] == "done" and row["attempts"] == 1
+    assert str(row["company_id"]) == company_id
+
+
+def test_enqueue_same_transaction(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings, kinds: list[str]
+):
+    """工作與業務資料同一個交易：交易回滾時工作也不存在。"""
+    company_id = owner.ready()
+    jobs.register_kind("test.tx", lambda _ctx: None)
+    kinds.append("test.tx")
+    with erp_ctx(prod_engine, prod_settings, company_id, commit=False) as ctx:
+        assert jobs.enqueue(ctx, "test.tx", {}) is not None
+        ctx.db.rollback()
+    with prod_engine.connect() as conn:
+        assert conn.execute(text("SELECT count(*) FROM bg_job")).scalar_one() == 0
+
+
+def test_backoff_then_dead(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings, kinds: list[str]
+):
+    company_id = owner.ready()
+
+    def handler(_ctx: jobs.JobContext) -> None:
+        raise RuntimeError(f"連線失敗 api_key={SECRET} " + "很長的說明" * 300)
+
+    jobs.register_kind("test.fail", handler, max_attempts=3)
+    kinds.append("test.fail")
+    with erp_ctx(prod_engine, prod_settings, company_id) as ctx:
+        job_id = jobs.enqueue(ctx, "test.fail", {})
+    for attempt, delay in ((1, 1), (2, 2)):
+        before = clock.utcnow()
+        assert jobs.run_once(prod_engine, prod_settings) == 1
+        row = _job(prod_engine, job_id)
+        assert row["status"] == "failed" and row["attempts"] == attempt
+        assert row["run_after"] - before >= timedelta(minutes=delay)
+        assert row["run_after"] - before < timedelta(minutes=delay, seconds=30)
+        # 還沒到時間不會再取
+        assert jobs.run_once(prod_engine, prod_settings) == 0
+        _make_due(prod_engine, job_id)
+    assert jobs.run_once(prod_engine, prod_settings) == 1
+    row = _job(prod_engine, job_id)
+    assert row["status"] == "dead" and row["attempts"] == 3
+    assert SECRET not in row["last_error"]
+    assert len(row["last_error"]) <= 512
+    assert jobs.run_once(prod_engine, prod_settings) == 0
+
+
+def test_settings_secret_redacted(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings, kinds: list[str]
+):
+    """設定中的密鑰值即使不是 key=value 的寫法也會遮蔽。"""
+    company_id = owner.ready()
+    secret = prod_settings.app.secret_key.get_secret_value()
+
+    def handler(_ctx: jobs.JobContext) -> None:
+        raise RuntimeError(f"無法解密：{secret}")
+
+    jobs.register_kind("test.leak", handler, max_attempts=1)
+    kinds.append("test.leak")
+    with erp_ctx(prod_engine, prod_settings, company_id) as ctx:
+        job_id = jobs.enqueue(ctx, "test.leak", {})
+    jobs.run_once(prod_engine, prod_settings)
+    row = _job(prod_engine, job_id)
+    assert row["status"] == "dead"
+    assert secret not in row["last_error"]
+
+
+def test_dedup_key_and_scheduler_lock(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings, kinds: list[str]
+):
+    company_id = owner.ready()
+    jobs.register_kind("test.dedup", lambda _ctx: None)
+    kinds.append("test.dedup")
+    with erp_ctx(prod_engine, prod_settings, company_id) as ctx:
+        first = jobs.enqueue(ctx, "test.dedup", {}, dedup_key="k1")
+        second = jobs.enqueue(ctx, "test.dedup", {}, dedup_key="k1")
+    assert first is not None and second is None
+
+    jobs.register_kind("test.tick", lambda _ctx: None)
+    kinds.append("test.tick")
+    jobs.schedule("test.tick", every=timedelta(minutes=10))
+    jobs.register_kind("test.daily", lambda _ctx: None)
+    kinds.append("test.daily")
+    jobs.schedule("test.daily", daily_at=dtime(3, 0))
+    now = datetime(2026, 11, 4, 1, 5, tzinfo=UTC)  # 台北 09:05
+    counts: list[int] = []
+    threads = [
+        threading.Thread(target=lambda: counts.append(jobs.run_scheduler_tick(prod_engine, now)))
+        for _ in range(2)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    with prod_engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT kind, dedup_key, run_after FROM bg_job "
+                "WHERE kind IN ('test.tick', 'test.daily') ORDER BY kind"
+            )
+        ).all()
+        total = conn.execute(text("SELECT count(*) FROM bg_job WHERE dedup_key <> 'k1'")).scalar()
+    # 兩個實例同時排程，每個排程時間只排入一次（其他模組登記的週期工作也一樣）
+    assert sum(counts) == total
+    assert [(r.kind, r.run_after) for r in rows] == [
+        # 台北 03:00 = UTC 前一天 19:00
+        ("test.daily", datetime(2026, 11, 3, 19, 0, tzinfo=UTC)),
+        ("test.tick", datetime(2026, 11, 4, 1, 0, tzinfo=UTC)),
+    ]
+    # 同一個排程時間再跑一次不會重複排入
+    assert jobs.run_scheduler_tick(prod_engine, now + timedelta(minutes=1)) == 0
+
+
+def test_simulation_worker_runs_only_simulation_kinds(
+    db_engine: Engine, test_settings: Settings, kinds: list[str]
+):
+    ran: list[str] = []
+    jobs.register_kind("test.prod_only", lambda ctx: ran.append(ctx.job.kind))
+    jobs.register_kind("test.sandbox", lambda ctx: ran.append(ctx.job.kind), simulation=True)
+    kinds.extend(["test.prod_only", "test.sandbox"])
+    with Session(db_engine) as db:
+        jobs.insert_job(db, "test.prod_only", {}, company_id=None)
+        jobs.insert_job(db, "test.sandbox", {}, company_id=None)
+        db.commit()
+    assert jobs.run_once(db_engine, test_settings) == 1
+    assert jobs.run_once(db_engine, test_settings) == 0
+    assert ran == ["test.sandbox"]
+    # 指定種類也一樣
+    assert jobs.run_once(db_engine, test_settings, kind="test.prod_only") == 0
+
+
+def test_health_worker_ok(erp_app: TestClient, prod_engine: Engine):
+    assert erp_app.get("/api/health").json()["worker_ok"] is False
+    now = clock.utcnow()
+    jobs.heartbeat(prod_engine, "w1", now)
+    assert erp_app.get("/api/health").json()["worker_ok"] is True
+    with prod_engine.begin() as conn:
+        conn.execute(text("DELETE FROM bg_worker_heartbeat"))
+    jobs.heartbeat(prod_engine, "w1", now - timedelta(minutes=6))
+    assert erp_app.get("/api/health").json()["worker_ok"] is False
+    with Session(prod_engine) as db:
+        assert jobs.worker_ok(db, now) is False
+        assert jobs.worker_ok(db, now - timedelta(minutes=2)) is True
+
+
+def test_health_simulation_unchanged(client: TestClient):
+    assert "worker_ok" not in client.get("/api/health").json()
+
+
+def test_cli_jobs_run_once(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings, kinds: list[str], capsys
+):
+    from src import cli
+
+    company_id = owner.ready()
+    ran: list[int] = []
+    jobs.register_kind("test.cli", lambda ctx: ran.append(ctx.job.id))
+    kinds.append("test.cli")
+    with erp_ctx(prod_engine, prod_settings, company_id) as ctx:
+        job_id = jobs.enqueue(ctx, "test.cli", {})
+    assert cli.main(["jobs", "run-once", "--kind", "test.cli"], settings=prod_settings) == 0
+    assert ran == [job_id]
+    assert "1" in capsys.readouterr().out
+
+
+def test_worker_cycle_runs_scheduled_and_heartbeat(
+    prod_engine: Engine, prod_settings: Settings, kinds: list[str]
+):
+    from src import worker
+
+    ran: list[str] = []
+    jobs.register_kind("test.cycle", lambda ctx: ran.append(ctx.job.kind))
+    kinds.append("test.cycle")
+    jobs.schedule("test.cycle", every=timedelta(seconds=5))
+    w = worker.Worker(prod_engine, prod_settings, worker_id="cycle")
+    w.cycle(clock.utcnow())
+    assert ran == ["test.cycle"]
+    with Session(prod_engine) as db:
+        assert jobs.worker_ok(db, clock.utcnow())

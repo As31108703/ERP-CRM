@@ -82,7 +82,8 @@ class CommandContext:
     模擬模式：`session_row` 是瀏覽器的 workspace_session，`workspace` 是它的工作區。
     正式模式：`session_row` 為 None；身分是 `account`／`auth_session`，`workspace` 是請求
     `X-Company-Id` 指定、且帳號有權存取的公司，`roles` 是每次請求重新計算的有效角色，
-    以記帳士身分進入時 `firm_id` 是事務所。"""
+    以記帳士身分進入時 `firm_id` 是事務所。
+    系統身分（`actor_kind="system"`）：沒有帳號與工作階段，`workspace` 是工作所屬的公司。"""
 
     db: Session
     session_row: WorkspaceSessionRow | None
@@ -96,6 +97,10 @@ class CommandContext:
     firm_id: uuid.UUID | None = None
     # 正式模式：提交之後才寄出的信（收件者, 主旨, 內容），以背景工作送出
     mails: list[tuple[str, str, str]] = field(default_factory=list)
+    # 身分種類：account（帳號）；背景工作以 system 進入命令管線（`pipeline.run_system`），
+    # 這時 `account` 為 None，`on_behalf_of_account_id` 是觸發工作的人（排程觸發時為 None）
+    actor_kind: str = "account"
+    on_behalf_of_account_id: uuid.UUID | None = None
 
     @property
     def workspace_id(self) -> str:

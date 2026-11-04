@@ -72,6 +72,9 @@ class AuditLogRow(SQLModel, table=True):
     ip: str | None = None
     user_agent: str | None = None
     at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
+    # 身分種類（account／system…）與系統身分代表的帳號（子專案 2 §5.18 第 3 項）
+    actor_kind: str = "account"
+    on_behalf_of_account_id: uuid.UUID | None = None
 
 
 # --- 欄位差異 --------------------------------------------------------------------------
@@ -277,7 +280,9 @@ def record(
     - 帳號：預設取 `ctx.account`；以 `account_id=` 指定（例如登入失敗、以邀請建立帳號）；
     - 事務所：`ctx.firm_id`（以記帳士身分操作時）；帳號層級的操作以 `firm_id=` 指定
       （例如記帳士以委任身分切換進客戶公司）；
-    - IP 與 User-Agent：`ctx.request`（驗證路由），或 `track` 記下的請求（命令）。"""
+    - IP 與 User-Agent：`ctx.request`（驗證路由），或 `track` 記下的請求（命令）；
+    - 身分種類：`ctx.actor_kind`（沒有這個屬性時為 account）；系統身分另記
+      `ctx.on_behalf_of_account_id`（觸發工作的人）。"""
     if company_id is _UNSET:
         workspace = getattr(ctx, "workspace", None)
         company_id = workspace.id if workspace is not None else None
@@ -302,6 +307,8 @@ def record(
             ip=ip,
             user_agent=agent,
             at=ctx.now,
+            actor_kind=getattr(ctx, "actor_kind", "account"),
+            on_behalf_of_account_id=getattr(ctx, "on_behalf_of_account_id", None),
         )
     )
 

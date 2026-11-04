@@ -281,6 +281,7 @@ def test_health_reports_mode_only_in_production(client, make_prod_client):
         "currency": "TWD",
         "mode": "production",
         "deployment": "self_hosted",
+        "worker_ok": False,
     }
 
 

@@ -9,7 +9,9 @@ from fastapi import APIRouter
 from src.modules.erp import date_guard as _date_guard  # noqa: F401
 from src.modules.erp import modules as _modules  # noqa: F401
 from src.modules.erp.common.settings_router import router as settings_router
+from src.modules.erp.events_router import router as events_router
 
 ROUTERS: list[APIRouter] = [
     settings_router,
+    events_router,
 ]

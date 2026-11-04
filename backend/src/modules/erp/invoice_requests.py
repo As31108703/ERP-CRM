@@ -1,0 +1,234 @@
+"""發票請求（子專案 2 §5.12，藍圖 #31–#33、#41）。
+
+`evt_invoice_request` 只能新增，只有 `status`、`invoice_no`、`invoice_date` 可以更新（trigger）。
+與觸發它的單據同一個交易寫入；`(company_id, source_kind, source_id, kind, seq)` 唯一，`seq` 是
+同一張來源單據、同一種請求的第幾張（例如一張訂單的第二筆訂金），在公司列鎖內取號。
+
+- `create`：寫入後若有處理器（`invoice_hooks`），在同一個交易立即呼叫 `accept`，成功時
+  `status = accepted`；沒有處理器停在 `pending`（畫面提示「電子發票功能尚未開通」）。
+  也是給子專案 3 的 `erp.invoice_requests.create`（`kind="platform_periodic"`、
+  `source_kind="channel_settlement"`）。
+- `withdraw`：寫一筆 `kind=withdraw` 的請求；沒有處理器一律 `withdrawn`。處理器回 `too_late`
+  時撤回請求不留下（SAVEPOINT 回滾）、原請求不變，呼叫端回 409 `invoice_in_progress`。
+
+`content` 的鍵固定（細部設計 §5.12 `InvoiceRequest`，`schema: 1`）：沒有給的鍵補 null
+（`lines`、`deposit_applied` 補空陣列），處理器拿到的形狀一致；不認得的鍵視為程式錯誤。
+"""
+
+import uuid
+from datetime import date, datetime
+from typing import Any, Literal
+
+from sqlalchemy import BigInteger, Column, Date, DateTime, func, text
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlmodel import Field, Session, SQLModel, select
+
+from src.core import clock
+from src.core.problem import Problem
+from src.modules.erp import invoice_hooks
+from src.platform.context import CommandContext
+
+KINDS = ("sale", "deposit", "adjustment", "withdraw", "platform_periodic")
+SOURCE_KINDS = ("shipment", "sales_order", "sales_return", "channel_settlement")
+STATUSES = ("pending", "accepted", "done", "withdrawn")
+SCHEMA = 1
+# §5.12 InvoiceRequest 的內容鍵；`lines`、`deposit_applied` 是陣列，其他沒有給時為 null
+CONTENT_KEYS = (
+    "channel_account_id",
+    "channel_order_no",
+    "occurred_at",
+    "buyer_tax_id",
+    "buyer_name",
+    "buyer_email",
+    "buyer_address",
+    "carrier_type",
+    "carrier_id_enc",
+    "npoban",
+    "want_paper",
+    "lines",
+    "price_includes_tax",
+    "net",
+    "tax",
+    "total",
+    "deposit_applied",
+    "original_invoice_no",
+)
+_LIST_KEYS = frozenset({"lines", "deposit_applied"})
+
+
+class InvoiceRequestRow(SQLModel, table=True):
+    __tablename__ = "evt_invoice_request"
+
+    id: int = Field(sa_column=Column(BigInteger, primary_key=True))
+    company_id: uuid.UUID
+    kind: str
+    source_kind: str
+    source_id: uuid.UUID
+    source_doc_no: str
+    seq: int
+    original_request_id: int | None = Field(default=None, sa_column=Column(BigInteger))
+    content: dict[str, Any] = Field(sa_column=Column(JSONB, nullable=False))
+    status: str
+    invoice_no: str | None = None
+    invoice_date: date | None = Field(default=None, sa_column=Column(Date))
+    created_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
+
+
+def _content(content: dict[str, Any]) -> dict[str, Any]:
+    unknown = sorted(set(content) - set(CONTENT_KEYS) - {"schema"})
+    if unknown:
+        raise ValueError(f"發票請求內容有不認得的鍵：{', '.join(unknown)}")
+    out: dict[str, Any] = {"schema": content.get("schema", SCHEMA)}
+    for key in CONTENT_KEYS:
+        out[key] = content.get(key, [] if key in _LIST_KEYS else None)
+    return out
+
+
+def _require_company(ctx: CommandContext) -> uuid.UUID:
+    workspace = ctx.workspace
+    if ctx.mode != "production" or workspace is None or workspace.tax_id is None:
+        raise RuntimeError("發票請求只能在正式模式的命令交易內寫入")
+    return workspace.id
+
+
+def _insert(
+    ctx: CommandContext,
+    *,
+    kind: str,
+    source_kind: str,
+    source_id: uuid.UUID,
+    source_doc_no: str,
+    content: dict[str, Any],
+    original_request_id: int | None,
+    status: str,
+) -> InvoiceRequestRow:
+    if kind not in KINDS:
+        raise ValueError(f"不認得的發票請求種類：{kind}")
+    if source_kind not in SOURCE_KINDS:
+        raise ValueError(f"不認得的發票請求來源：{source_kind}")
+    company_id = _require_company(ctx)
+    db = ctx.db
+    # 公司列鎖內取 seq（命令管線已持有；直接呼叫元件時也成立）
+    db.execute(text("SELECT 1 FROM workspace WHERE id = :c FOR UPDATE"), {"c": company_id})
+    last = db.execute(
+        select(func.max(InvoiceRequestRow.seq)).where(
+            InvoiceRequestRow.company_id == company_id,
+            InvoiceRequestRow.source_kind == source_kind,
+            InvoiceRequestRow.source_id == source_id,
+            InvoiceRequestRow.kind == kind,
+        )
+    ).scalar()
+    row = InvoiceRequestRow(
+        company_id=company_id,
+        kind=kind,
+        source_kind=source_kind,
+        source_id=source_id,
+        source_doc_no=source_doc_no,
+        seq=(last or 0) + 1,
+        original_request_id=original_request_id,
+        content=_content(content),
+        status=status,
+        created_at=ctx.now,
+    )
+    db.add(row)
+    db.flush()
+    return row
+
+
+def create(
+    ctx: CommandContext,
+    *,
+    kind: str,
+    source_kind: str,
+    source_id: uuid.UUID,
+    source_doc_no: str,
+    content: dict[str, Any],
+    original_request_id: int | None = None,
+) -> InvoiceRequestRow:
+    row = _insert(
+        ctx,
+        kind=kind,
+        source_kind=source_kind,
+        source_id=source_id,
+        source_doc_no=source_doc_no,
+        content=content,
+        original_request_id=original_request_id,
+        status="pending",
+    )
+    handler = invoice_hooks.current()
+    if handler is not None and handler.accept(ctx, row).accepted:
+        row.status = "accepted"
+        ctx.db.flush()
+    return row
+
+
+def withdraw(ctx: CommandContext, original: InvoiceRequestRow) -> Literal["withdrawn", "too_late"]:
+    """撤回尚未開出發票的請求（出貨單或訂單作廢時）。已撤回的請求再撤回一次直接回 withdrawn。"""
+    if original.status == "withdrawn":
+        return "withdrawn"
+    db = ctx.db
+    savepoint = db.begin_nested()
+    try:
+        request = _insert(
+            ctx,
+            kind="withdraw",
+            source_kind=original.source_kind,
+            source_id=original.source_id,
+            source_doc_no=original.source_doc_no,
+            content={"original_invoice_no": original.invoice_no},
+            original_request_id=original.id,
+            status="pending",
+        )
+        handler = invoice_hooks.current()
+        outcome = handler.withdraw(ctx, request) if handler is not None else "withdrawn"
+        if outcome == "too_late":
+            savepoint.rollback()
+            return "too_late"
+        request.status = "done"
+        original.status = "withdrawn"
+        db.add(original)
+        db.flush()
+        savepoint.commit()
+    except BaseException:
+        if savepoint.is_active:
+            savepoint.rollback()
+        raise
+    return "withdrawn"
+
+
+def pending(db: Session, company_id: uuid.UUID) -> list[InvoiceRequestRow]:
+    """等待處理器的請求（子專案 4 啟用時補交），依建立順序。"""
+    return list_requests(db, company_id, status="pending")
+
+
+def list_requests(
+    db: Session, company_id: uuid.UUID, *, status: str | None = None
+) -> list[InvoiceRequestRow]:
+    stmt = select(InvoiceRequestRow).where(InvoiceRequestRow.company_id == company_id)
+    if status is not None:
+        stmt = stmt.where(InvoiceRequestRow.status == status)
+    return list(db.exec(stmt.order_by(InvoiceRequestRow.id)).all())  # type: ignore[arg-type]
+
+
+def get(db: Session, company_id: uuid.UUID, request_id: int) -> InvoiceRequestRow:
+    row = db.get(InvoiceRequestRow, request_id)
+    if row is None or row.company_id != company_id:
+        raise Problem(404, "invoice_request_missing", "找不到這筆發票請求")
+    return row
+
+
+def out(row: InvoiceRequestRow) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "kind": row.kind,
+        "source_kind": row.source_kind,
+        "source_id": str(row.source_id),
+        "source_doc_no": row.source_doc_no,
+        "seq": row.seq,
+        "original_request_id": row.original_request_id,
+        "content": row.content,
+        "status": row.status,
+        "invoice_no": row.invoice_no,
+        "invoice_date": row.invoice_date.isoformat() if row.invoice_date else None,
+        "created_at": clock.iso(row.created_at),
+    }

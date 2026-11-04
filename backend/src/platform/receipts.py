@@ -5,13 +5,25 @@
   保留 24 小時後由保留排程清除（`purge_production`）。`expected_version`／`version` 是命令
   執行前後的公司序號 `workspace.seq`。正式模式的收據不經過 ORM（`session_id` 為 NULL），
   一律以 Core 查詢讀寫。
+- 系統身分（`pipeline.run_system`）：範圍 `(system, company, key)`（`system_scope = true`），
+  摘要綁定 `{action, payload}`，同樣保留 24 小時；不屬於任何工作階段，帳號登出不影響。
 """
 
 import uuid
 from datetime import datetime, timedelta
 from typing import Any, TypedDict
 
-from sqlalchemy import BigInteger, Column, DateTime, FetchedValue, delete, func, insert, select
+from sqlalchemy import (
+    BigInteger,
+    Column,
+    DateTime,
+    FetchedValue,
+    delete,
+    func,
+    insert,
+    or_,
+    select,
+)
 from sqlmodel import Field, Session, SQLModel
 
 from src.core import clock
@@ -47,6 +59,8 @@ class ReceiptRow(SQLModel, table=True):
     # 正式模式的範圍（模擬模式為 None）
     auth_session_id: uuid.UUID | None = None
     company_id: uuid.UUID | None = None
+    # 系統身分的收據（正式模式）
+    system_scope: bool = False
 
 
 class ReceiptOut(TypedDict):
@@ -175,10 +189,64 @@ def production_out(row: dict[str, Any]) -> ReceiptOut:
     }
 
 
+def find_system(db: Session, company_id: uuid.UUID, key: str) -> dict[str, Any] | None:
+    """系統身分 `(system, 公司, key)` 的收據；超過 24 小時尚未清除的也視為不存在。"""
+    c = _TABLE.c
+    row = (
+        db.execute(
+            select(_TABLE).where(
+                c.system_scope.is_(True),
+                c.company_id == company_id,
+                c.key == key,
+                c.created_at > clock.utcnow() - PRODUCTION_TTL,
+            )
+        )
+        .mappings()
+        .first()
+    )
+    return dict(row) if row is not None else None
+
+
+def record_system(
+    db: Session,
+    *,
+    company_id: uuid.UUID,
+    key: str,
+    hash: str,
+    expected_version: int,
+    version: int,
+    action: str,
+    result: str | None,
+    created_at: datetime,
+) -> dict[str, Any]:
+    values = {
+        "session_id": None,
+        "auth_session_id": None,
+        "system_scope": True,
+        "company_id": company_id,
+        "key": key,
+        "hash": hash,
+        "expected_version": expected_version,
+        "version": version,
+        "action": action,
+        "result": result,
+        "created_at": created_at,
+    }
+    c = _TABLE.c
+    db.execute(
+        delete(_TABLE).where(c.system_scope.is_(True), c.company_id == company_id, c.key == key)
+    )
+    db.execute(insert(_TABLE).values(**values))
+    return values
+
+
 def purge_production(db: Session, now: datetime) -> int:
-    """刪除超過 24 小時的正式模式收據，回傳筆數。呼叫端負責提交。"""
+    """刪除超過 24 小時的正式模式收據（帳號與系統身分），回傳筆數。呼叫端負責提交。"""
     c = _TABLE.c
     result = db.execute(
-        delete(_TABLE).where(c.auth_session_id.is_not(None), c.created_at <= now - PRODUCTION_TTL)
+        delete(_TABLE).where(
+            or_(c.auth_session_id.is_not(None), c.system_scope.is_(True)),
+            c.created_at <= now - PRODUCTION_TTL,
+        )
     )
     return result.rowcount

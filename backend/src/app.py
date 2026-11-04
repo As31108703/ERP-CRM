@@ -2,9 +2,13 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, FastAPI, Request
+from sqlalchemy import Engine
+from sqlalchemy.exc import SQLAlchemyError
+from sqlmodel import Session
 
 from src import bootstrap
 from src.config.settings import Settings, check_production_settings
+from src.core import clock
 from src.core.db import make_engine
 from src.middleware.errors import register_error_handlers
 from src.middleware.headers import SecurityHeadersMiddleware
@@ -34,7 +38,7 @@ from src.modules.wallets.router import router as wallets_router
 from src.modules.workbench.router import router as workbench_router
 from src.modules.workspace.retention import start_scheduler
 from src.modules.workspace.router import router as workspace_router
-from src.platform import commands
+from src.platform import commands, jobs
 from src.platform.instance import check_instance
 
 APP_NAME = "erpcrm"
@@ -59,7 +63,17 @@ def health(request: Request) -> dict[str, object]:
         body["currency"] = "TWD"
         body["mode"] = app_config.mode
         body["deployment"] = app_config.deployment
+        # 背景工作程序最近 5 分鐘內有心跳（子專案 2 §5.18）；資料庫連不上時視為 False
+        body["worker_ok"] = _worker_ok(request.app.state.engine)
     return body
+
+
+def _worker_ok(engine: Engine) -> bool:
+    try:
+        with Session(engine) as db:
+            return jobs.worker_ok(db, clock.utcnow())
+    except SQLAlchemyError:
+        return False
 
 
 # 新模組的 router 加在這個清單即可，create_app 會依序掛上

@@ -54,6 +54,8 @@ class Command:
     # 命令的白話動作名稱（例如「封存客戶」），給稽核紀錄的「動作」篩選與句子使用；
     # 由命令自己宣告，不另外維護對照表
     label: str | None = None
+    # 背景工作能否以系統身分執行（`pipeline.run_system`）；未宣告的命令系統一律 403
+    allow_system: bool = False
 
 
 # action → (宣告的模組, 命令)；同一模組重新載入時取代原本的宣告
