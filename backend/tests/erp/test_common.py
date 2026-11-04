@@ -283,3 +283,16 @@ def test_totals_tax_rate_parameter():
     # 未稅比例 1000:1000，整張折扣各分攤 100 元
     assert inclusive.line_cents == [100000, 90000]
     assert inclusive.groups["taxable"] == (909, 91, 1000)
+
+
+def test_adjustment_lines_skip_order_discount_and_line_discount():
+    """調整列不分攤整張折扣；明細折扣金額只從那一列扣除。"""
+    lines = [
+        LineAmountIn(60000, Decimal(1), "taxable", discount_minor=10000),
+        LineAmountIn(40000, Decimal(1), "taxable"),
+        LineAmountIn(-10000, Decimal(1), "taxable", adjustment=True),
+    ]
+    totals = compute_totals(lines, price_includes_tax=True, order_discount=90)
+    assert totals.line_cents[2] == -10000
+    assert (50000 - totals.line_cents[0]) + (40000 - totals.line_cents[1]) == 9000
+    assert totals.total == 1000 - 100 - 90 - 100

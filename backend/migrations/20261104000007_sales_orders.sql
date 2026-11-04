@@ -56,6 +56,8 @@ CREATE TABLE sal_quote_line (
     qty NUMERIC(18, 4) NOT NULL CHECK (qty > 0),
     unit_price_minor BIGINT NOT NULL,
     discount_pct NUMERIC(7, 4) CHECK (discount_pct >= 0 AND discount_pct <= 100),
+    -- 明細的折扣金額（分，例如通路訂單賣家負擔的商品折扣），只從這一列扣除
+    discount_minor BIGINT NOT NULL DEFAULT 0 CHECK (discount_minor >= 0),
     tax_type TEXT NOT NULL CHECK (tax_type IN ('taxable', 'zero_rated', 'exempt')),
     bundle_snapshot JSONB,
     warehouse_id UUID,
@@ -147,6 +149,8 @@ CREATE TABLE sal_order_line (
     qty NUMERIC(18, 4) NOT NULL CHECK (qty > 0),
     unit_price_minor BIGINT NOT NULL,
     discount_pct NUMERIC(7, 4) CHECK (discount_pct >= 0 AND discount_pct <= 100),
+    -- 明細的折扣金額（分，例如通路訂單賣家負擔的商品折扣），只從這一列扣除
+    discount_minor BIGINT NOT NULL DEFAULT 0 CHECK (discount_minor >= 0),
     tax_type TEXT NOT NULL CHECK (tax_type IN ('taxable', 'zero_rated', 'exempt')),
     bundle_snapshot JSONB,
     warehouse_id UUID,

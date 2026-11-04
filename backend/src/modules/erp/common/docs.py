@@ -93,6 +93,8 @@ class DocTable:
     draft_statuses: tuple[str, ...]
     void_status: str
     status_labels: dict[str, str] = field(default_factory=dict)
+    # 會寫入庫存或會計的單據；False（例如報價單）時不鎖開帳日、不計入月底草稿張數
+    posting: bool = True
 
 
 _TABLES: dict[str, DocTable] = {}
@@ -108,10 +110,12 @@ def register_doc_table(
     draft_statuses: tuple[str, ...] = (DRAFT,),
     void_status: str = VOIDED,
     status_labels: dict[str, str] | None = None,
+    posting: bool = True,
 ) -> None:
     """登記單據表。`kind` 是資料表名稱（也是轉單時的 `source_kind`）；稽核紀錄的
     `target_kind` 是命令前綴（例如 `po`），一併以 `audit.register_target` 登記單據名稱。
-    同名重複登記時取代原本的設定。"""
+    `posting=False` 的單據（不寫庫存也不寫會計，例如報價單）不計入 `has_posted_docs`（不鎖開帳日）
+    與 `draft_counts`。同名重複登記時取代原本的設定。"""
     if getattr(model, "__tablename__", None) != kind:
         raise ValueError(f"單據種類 {kind} 必須是資料表名稱")
     _TABLES[kind] = DocTable(
@@ -123,6 +127,7 @@ def register_doc_table(
         draft_statuses=draft_statuses,
         void_status=void_status,
         status_labels={**COMMON_STATUS_LABELS, **(status_labels or {})},
+        posting=posting,
     )
     audit.register_target(action_prefix, label)
 
@@ -355,8 +360,10 @@ def header_out(
 
 
 def has_posted_docs(db: Session, company_id: uuid.UUID | str) -> bool:
-    """公司是否有過帳單據（草稿與作廢的不算）。"""
+    """公司是否有過帳單據（草稿與作廢的不算；`posting=False` 的單據不算）。"""
     for table in _TABLES.values():
+        if not table.posting:
+            continue
         model: Any = table.model
         stmt = (
             select(model.id)
@@ -388,6 +395,8 @@ def draft_counts(db: Session, company_id: uuid.UUID | str, yyyymm: str) -> dict[
     start, end = month_range(yyyymm)
     out: dict[str, int] = {}
     for table in _TABLES.values():
+        if not table.posting:
+            continue
         model: Any = table.model
         stmt = (
             select(func.count())

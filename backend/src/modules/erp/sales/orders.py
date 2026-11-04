@@ -12,8 +12,9 @@
   `secretbox` 加密存在 `carrier_id_enc`，輸出只給遮罩 `carrier_id_masked`；`buyer` 與載具在稽核
   只記「已變更」；
 - 狀態 `draft → confirmed → partially_shipped → shipped → closed`，另有 `voided`：
-  - `confirm`：可售量不足時照樣確認，`shortages: [{item_id, shortfall}]` 存在訂單上（輸出另加
-    `item_name`）；勞務與找不到的商品不檢查；寫 `inventory.available_changed`；
+  - `confirm`：可售量不足時照樣確認，`shortages: [{item_id, warehouse_id, shortfall}]`（依商品與
+    出貨倉各自計算）存在訂單上（輸出另加 `item_name`、`warehouse_name`）；勞務與找不到的商品
+    不檢查；寫 `inventory.available_changed`；
   - `close`：已確認、部分出貨、已出貨的訂單結案，剩下的數量不再計入已承諾量；
   - `void`：草稿只改狀態；已有出貨 409 `doc_has_downstream`（替代做法「結案」）；有已開立的訂金
     發票 409 `doc_has_downstream`；未開立的訂金請求逐一撤回，任何一筆來不及 409
@@ -413,24 +414,27 @@ def _availability_changed(ctx: CommandContext, doc: SalesOrderRow) -> None:
 def shortages(
     ctx: CommandContext, doc: SalesOrderRow, rows: list[SalesOrderLineRow]
 ) -> list[dict[str, str]]:
-    """確認後（已計入本訂單）可售量為負的商品：差額取「負的可售量」與本訂單數量的較小者。
-    勞務與找不到的商品不在可售量結果中，不檢查。"""
-    need: dict[uuid.UUID, Decimal] = {}
-    houses: set[uuid.UUID] = set()
+    """確認後（已計入本訂單）可售量為負的 (商品, 出貨倉)：每個倉庫各自計算，差額取「負的可售量」
+    與本訂單在該倉數量的較小者；同一商品在多個倉庫不足時列多筆。勞務與找不到的商品不在可售量
+    結果中，不檢查。"""
+    need: dict[tuple[uuid.UUID, uuid.UUID], Decimal] = {}
     for r in rows:
         if r.line_kind != "item" or r.item_id is None:
             continue
-        need[r.item_id] = need.get(r.item_id, Decimal(0)) + r.qty - r.shipped_qty
-        houses.add(r.warehouse_id or doc.warehouse_id)
-    if not need:
-        return []
+        key = (r.item_id, r.warehouse_id or doc.warehouse_id)
+        need[key] = need.get(key, Decimal(0)) + r.qty - r.shipped_qty
     company = ctx.require_workspace()
-    got = availability.available(ctx.db, company.id, list(need), sorted(houses))
     out: list[dict[str, str]] = []
-    for item, qty in need.items():
-        if item not in got or got[item] >= 0:
-            continue
-        out.append({"item_id": str(item), "shortfall": format_qty(min(-got[item], qty))})
+    for house in sorted({h for _, h in need}):
+        items = [i for i, h in need if h == house]
+        got = availability.available(ctx.db, company.id, items, [house])
+        for item in items:
+            if item not in got or got[item] >= 0:
+                continue
+            short = min(-got[item], need[(item, house)])
+            out.append(
+                {"item_id": str(item), "warehouse_id": str(house), "shortfall": format_qty(short)}
+            )
     return out
 
 
@@ -459,6 +463,11 @@ def confirm(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int
 
 
 def close(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -> str:
+    """結案：把還沒出的數量關掉（不再計入已承諾量）。
+
+    不執行 `date_guard.check`：結案不寫庫存異動、會計事件或發票請求，也不改單據日期，只改訂單
+    狀態；已結算或已鎖定月份的訂單仍要能把剩下的數量關掉（這正是「不能作廢時改用結案」的做法），
+    擋下反而讓舊訂單永遠占著可售量。"""
     dl.only_keys(body, set())
     doc = docs.load(ctx, SalesOrderRow, doc_id, expect_version=version)
     docs.require_status(doc, CONFIRMED, PARTIAL, SHIPPED, verb="結案")
@@ -633,15 +642,23 @@ def _flow(ctx: CommandContext, doc: SalesOrderRow, rows: list[SalesOrderLineRow]
 def _shortages_out(ctx: CommandContext, doc: SalesOrderRow) -> list[dict[str, Any]]:
     if not doc.shortages:
         return []
-    names = dl.Names(ctx).load({uuid.UUID(s["item_id"]) for s in doc.shortages})
-    return [
-        {
-            "item_id": s["item_id"],
-            "item_name": names.item(uuid.UUID(s["item_id"]))["item_name"],
-            "shortfall": s["shortfall"],
-        }
-        for s in doc.shortages
-    ]
+    names = dl.Names(ctx).load(
+        {uuid.UUID(s["item_id"]) for s in doc.shortages},
+        {uuid.UUID(s["warehouse_id"]) for s in doc.shortages if s.get("warehouse_id")},
+    )
+    out: list[dict[str, Any]] = []
+    for s in doc.shortages:
+        house = s.get("warehouse_id")
+        out.append(
+            {
+                "item_id": s["item_id"],
+                "item_name": names.item(uuid.UUID(s["item_id"]))["item_name"],
+                "warehouse_id": house,
+                "warehouse_name": names.warehouse_name(uuid.UUID(house)) if house else None,
+                "shortfall": s["shortfall"],
+            }
+        )
+    return out
 
 
 def party_name(ctx: CommandContext, doc: SalesOrderRow) -> str | None:

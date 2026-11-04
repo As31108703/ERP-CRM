@@ -59,7 +59,14 @@ BODY_KEYS = {
 }
 
 docs.register_doc_table(
-    KIND, QuoteRow, code="QT", label="報價單", action_prefix=PREFIX, status_labels=STATUS_LABELS
+    KIND,
+    QuoteRow,
+    code="QT",
+    label="報價單",
+    action_prefix=PREFIX,
+    status_labels=STATUS_LABELS,
+    # 報價不寫庫存與會計：不鎖開帳日、不計入月底草稿
+    posting=False,
 )
 audit.register_table(
     KIND,
@@ -149,14 +156,21 @@ def _deal_row(ctx: CommandContext, deal_id: uuid.UUID | None) -> CrmRecordRow | 
 
 
 def _mark_won(ctx: CommandContext, deal_id: uuid.UUID | None) -> None:
+    """報價被接受：商機改為成交（版本 +1）。原本是失敗的商機一併清掉失單原因（成交的商機沒有
+    失單原因）。另寫一筆以商機為目標的稽核紀錄（事件同本命令），商機的歷程看得到這次變更。"""
     deal = _deal_row(ctx, deal_id)
     if deal is None or deal.status == WON:
         return
+    changes: dict[str, Any] = {"status": {"from": deal.status, "to": WON}}
+    if deal.lost_reason is not None:
+        changes["lost_reason"] = {"from": deal.lost_reason, "to": None}
+        deal.lost_reason = None
     deal.status = WON
     deal.row_version += 1
     deal.updated_at = ctx.now
     ctx.db.add(deal)
     ctx.db.flush()
+    audit.record(ctx, f"{PREFIX}.accept", "deal", str(deal.id), changes)
 
 
 # --- 命令 -------------------------------------------------------------------------------

@@ -9,8 +9,10 @@ from sqlalchemy import Engine, text
 
 from src.config.settings import Settings
 from src.core.problem import Problem
+from src.modules.erp.common import docs
 from src.modules.erp.sales import api as sales_api
 from src.modules.erp.sales.api import ChannelOrder, ChannelOrderLine
+from src.modules.erp.sales.entity import SalesOrderRow
 from src.platform.events import TAIPEI
 from tests.erp.helpers import SALES_ORDERS, ErpUser, erp_ctx
 
@@ -60,7 +62,8 @@ def test_idempotent_and_missing(owner: ErpUser, prod_engine: Engine, prod_settin
     with erp_ctx(prod_engine, prod_settings, company) as ctx:
         first = sales_api.create_channel_order(ctx, good)
     assert first.created is True and first.order_id is not None
-    assert first.shortages == [{"item_id": first.shortages[0]["item_id"], "shortfall": "2"}]
+    [short] = first.shortages
+    assert (short["shortfall"], short["warehouse_id"]) == ("2", owner.main_warehouse())
     with erp_ctx(prod_engine, prod_settings, company) as ctx:
         again = sales_api.create_channel_order(ctx, good)
     assert (again.order_id, again.created) == (first.order_id, False)
@@ -101,6 +104,11 @@ def test_amount_rules(owner: ErpUser, prod_engine: Engine, prod_settings: Settin
         )
     doc = owner.doc(SALES_ORDERS, str(result.order_id))
     assert doc["total"] == "910" and doc["order_discount"] == 50
+    # 賣家折扣只分攤到商品與運費列，合計恰好 50 元；平台折扣列不參與分攤
+    items = [ln for ln in doc["lines"] if ln["line_kind"] == "item"]
+    gross = {"TEA-1": 60000, "TEA-2": 40000, "SHIPPING": 6000}
+    assert sum(gross[ln["item_code"]] - ln["amount_minor"] for ln in items) == 5000
+    assert all(ln["amount_minor"] < gross[ln["item_code"]] for ln in items)
     shipping = [ln for ln in doc["lines"] if ln["item_code"] == "SHIPPING"]
     assert [(s["qty"], s["unit_price_minor"]) for s in shipping] == [("1", 6000)]
     [platform] = [ln for ln in doc["lines"] if ln["line_kind"] == "adjustment"]
@@ -109,6 +117,55 @@ def test_amount_rules(owner: ErpUser, prod_engine: Engine, prod_settings: Settin
         "平台折扣（平台負擔）",
         -10000,
     )
+    assert platform["amount_minor"] == -10000
+
+
+def test_line_discount_stays_on_its_line(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings
+):
+    """賣家負擔的商品折扣只從那一列扣除，不併入整張折扣。"""
+    company = owner.ready()
+    owner.item("甲商品", code="A")
+    owner.item("乙商品", code="B")
+    channel = owner.channel()
+    lines = [
+        ChannelOrderLine(qty=Decimal(1), unit_price_minor=100000, item_code="A", line_discount=200),
+        ChannelOrderLine(qty=Decimal(1), unit_price_minor=100000, item_code="B"),
+    ]
+    with erp_ctx(prod_engine, prod_settings, company) as ctx:
+        result = sales_api.create_channel_order(ctx, _order(channel, "W-010", lines, 1800))
+    doc = owner.doc(SALES_ORDERS, str(result.order_id))
+    assert (doc["order_discount"], doc["total"]) == (0, "1800")
+    got = {ln["item_code"]: (ln["discount_minor"], ln["amount_minor"]) for ln in doc["lines"]}
+    assert got == {"A": (20000, 80000), "B": (0, 100000)}
+
+
+def test_platform_discount_split_by_tax_type(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings
+):
+    """免稅商品 1000 元＋應稅運費 60 元、平台折扣 100 元：依各稅別未稅比例拆成兩列，
+    沒有任何稅別被扣成負數。"""
+    company = owner.ready()
+    owner.item("免稅書", code="BOOK", tax_type="exempt")
+    channel = owner.channel()
+    lines = [ChannelOrderLine(qty=Decimal(1), unit_price_minor=100000, item_code="BOOK")]
+    order = _order(channel, "W-011", lines, 960, shipping_fee=60, platform_discount=100)
+    with erp_ctx(prod_engine, prod_settings, company) as ctx:
+        result = sales_api.create_channel_order(ctx, order)
+    doc = owner.doc(SALES_ORDERS, str(result.order_id))
+    adjustments = {
+        ln["tax_type"]: ln["amount_minor"] for ln in doc["lines"] if ln["line_kind"] == "adjustment"
+    }
+    assert adjustments == {"exempt": -9460, "taxable": -540}
+    assert sum(adjustments.values()) == -10000
+    assert doc["total"] == "960" and int(doc["tax"]) >= 0
+    with erp_ctx(prod_engine, prod_settings, company, commit=False) as ctx:
+        from src.modules.erp.sales import lines as sl
+        from src.modules.erp.sales import orders
+
+        row = docs.load(ctx, SalesOrderRow, str(result.order_id))
+        totals = sl.totals(row, orders.order_lines(ctx, row))
+    assert all(net >= 0 and tax >= 0 for net, tax, _ in totals.groups.values())
 
 
 def test_bundle_line_and_cancel(owner: ErpUser, prod_engine: Engine, prod_settings: Settings):

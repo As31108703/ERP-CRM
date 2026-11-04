@@ -5,8 +5,10 @@
 - 商品以 `inventory.match_items`（商品編號或條碼，正規化後完全相符）比對；任何一列找不到時不建立
   訂單，`missing = [{line_no, key}]`；組合商品照常成為訂單的一列；
 - 單價為含稅分（`price_includes_tax=True`），不套用價格規則（金額以平台為準）；運費是內建勞務商品
-  `SHIPPING` 一列；平台負擔的折扣是「平台折扣（平台負擔）」負數調整列；賣家負擔的折扣（各列
-  `line_discount` 與 `order_discount`）合計為訂單的整張折扣，依未稅金額比例分攤；
+  `SHIPPING` 一列；平台負擔的折扣是「平台折扣（平台負擔）」負數調整列（每個稅別一列，依各稅別
+  的未稅金額比例分攤，不參與整張折扣的分攤）；賣家負擔的各列 `line_discount` 存在該列的
+  `discount_minor`、只從該列扣除，`order_discount` 是訂單的整張折扣，依商品與運費列的未稅金額
+  比例分攤；
 - 驗算「明細合計＋運費−各折扣＝`order_total`」（以 `compute_totals` 算出的訂單含稅合計），
   不符 422 `amount_mismatch`，`detail = {computed, order_total}`；
 - `confirm=True` 時直接確認（計入已承諾量），缺貨不阻擋，回傳 `shortages`。
@@ -23,7 +25,7 @@ from typing import Any
 from sqlalchemy import select
 
 from src.core.problem import Problem
-from src.modules.erp.common import docs
+from src.modules.erp.common import docs, pricing
 from src.modules.erp.common.qty import parse_qty
 from src.modules.erp.inventory import api as inventory_api
 from src.modules.erp.inventory import doc_lines as dl
@@ -148,7 +150,16 @@ def _rows(
         item = dl.any_item(ctx, item_id)
         qty = parse_qty(ln.qty, allow_fraction=item.allow_fraction)
         price = _amount(ln.unit_price_minor, "單價")
-        rows.append(sl.item_line(ctx, SalesOrderLineRow, item, qty, unit_price_minor=price))
+        rows.append(
+            sl.item_line(
+                ctx,
+                SalesOrderLineRow,
+                item,
+                qty,
+                unit_price_minor=price,
+                discount_minor=ln.line_discount * 100,
+            )
+        )
     if order.shipping_fee:
         shipping = _shipping_item(ctx)
         rows.append(
@@ -161,21 +172,38 @@ def _rows(
             )
         )
     if order.platform_discount:
-        company = ctx.require_workspace()
-        rows.append(
-            SalesOrderLineRow(
-                workspace_id=company.id,
-                doc_id=uuid.uuid4(),
-                line_no=0,
-                line_kind="adjustment",
-                item_id=None,
-                description=PLATFORM_DISCOUNT_LABEL,
-                qty=Decimal(1),
-                unit_price_minor=-order.platform_discount * 100,
-                tax_type=sl.common_tax_type(rows),  # type: ignore[arg-type]
-            )
-        )
+        rows.extend(_platform_lines(ctx, rows, order.platform_discount * 100))
     return rows
+
+
+def _platform_lines(
+    ctx: CommandContext, rows: list[SalesOrderLineRow], cents: int
+) -> list[SalesOrderLineRow]:
+    """平台負擔的折扣：每個稅別一列負數調整列，依各稅別（扣明細折扣後）的未稅金額比例以
+    `allocate` 分攤，任何稅別都不會被扣成負數；只有一種稅別時就是一列。"""
+    company = ctx.require_workspace()
+    groups: dict[str, int] = {}
+    for line in sl.amount_inputs(rows):  # type: ignore[arg-type]
+        amount = pricing.line_cents(line) - line.discount_minor
+        weight = pricing.net_weight(amount, line.tax_type, True)
+        groups[line.tax_type] = groups.get(line.tax_type, 0) + weight
+    kinds = sorted(groups)
+    shares = pricing.allocate(cents, [groups[k] for k in kinds])
+    return [
+        SalesOrderLineRow(
+            workspace_id=company.id,
+            doc_id=uuid.uuid4(),
+            line_no=0,
+            line_kind="adjustment",
+            item_id=None,
+            description=PLATFORM_DISCOUNT_LABEL,
+            qty=Decimal(1),
+            unit_price_minor=-share,
+            tax_type=kind,
+        )
+        for kind, share in zip(kinds, shares, strict=True)
+        if share
+    ]
 
 
 def create(ctx: CommandContext, order: ChannelOrder, confirm: bool = True) -> ChannelOrderResult:
@@ -207,7 +235,7 @@ def create(ctx: CommandContext, order: ChannelOrder, confirm: bool = True) -> Ch
         else orders.default_warehouse(ctx, None, channel.default_warehouse_id)
     )
     rows = _rows(ctx, order, item_ids)
-    seller_discount = order.order_discount + sum(ln.line_discount for ln in order.lines)
+    seller_discount = order.order_discount
     fields: dict[str, Any] = {
         "notes": None,
         "customer_id": None,

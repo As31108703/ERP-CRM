@@ -53,7 +53,15 @@ def test_confirm_shortage_does_not_block(owner: ErpUser, prod_engine: Engine):
     assert res.json()["result"] == so
     doc = owner.doc(SALES_ORDERS, so)
     assert (doc["status"], doc["status_label"]) == ("confirmed", "已確認")
-    assert doc["shortages"] == [{"item_id": item, "item_name": "茉莉綠茶", "shortfall": "3"}]
+    assert doc["shortages"] == [
+        {
+            "item_id": item,
+            "item_name": "茉莉綠茶",
+            "warehouse_id": main,
+            "warehouse_name": "總倉",
+            "shortfall": "3",
+        }
+    ]
     assert owner.available(item) == "-3"
     events = _rows(
         prod_engine,
@@ -65,6 +73,30 @@ def test_confirm_shortage_does_not_block(owner: ErpUser, prod_engine: Engine):
     assert owner.verb(SALES_ORDERS, so, "close").status_code == 200
     assert owner.available(item) == "2"
     assert owner.doc(SALES_ORDERS, so)["status_label"] == "已結案"
+
+
+def test_shortage_per_warehouse(owner: ErpUser):
+    """缺貨依（商品, 出貨倉）各自計算：總倉夠、中山店不夠時只列中山店。"""
+    main, item, customer = _setup(owner)
+    store = owner.warehouse("中山店", kind="store")
+    owner.stock(item, main, "5")
+    so = owner.create_doc(
+        SALES_ORDERS,
+        {
+            "customer_id": customer,
+            "lines": [
+                {"item_id": item, "qty": "3", "warehouse_id": main},
+                {"item_id": item, "qty": "2", "warehouse_id": store},
+            ],
+        },
+    )
+    assert owner.verb(SALES_ORDERS, so, "confirm").status_code == 200
+    [short] = owner.doc(SALES_ORDERS, so)["shortages"]
+    assert (short["warehouse_id"], short["warehouse_name"], short["shortfall"]) == (
+        store,
+        "中山店",
+        "2",
+    )
 
 
 def test_service_lines_skip_shortage(owner: ErpUser):

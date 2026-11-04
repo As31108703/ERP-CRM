@@ -3,12 +3,15 @@
 - 客戶：crm `customers` 紀錄，公司範圍內查詢（找不到或屬於別家公司 404 `record_missing`，
   已封存 409 `record_archived`）；交易資料（`party_trade_profile`）提供含稅與否、付款方式與
   預設倉庫的預設值；
-- 明細 `{item_id, qty, unit_price_minor?, description?, tax_type?, discount_pct?, remove_rule?,
+- 明細 `{item_id, qty, unit_price_minor?, description?, tax_type?, discount_pct?, discount_minor?,
+  remove_rule?,
   warehouse_id?, lot_no?, lot_id?}`：商品在公司範圍內查詢（404 `item_missing`），封存的商品
   409 `item_archived`；組合商品存下組成快照；沒填單價時帶入商品售價、沒填稅別時帶入商品稅別；
   空字串一律視為沒填。報價與訂單不指定批號（出貨時才挑批號），`lot_no`／`lot_id` 只接受不保存；
 - 價格規則：建立或整份取代明細時以 `pricing.apply` 套用（`remove_rule: true` 的列不套用）；
-- 金額一律經 `common.pricing.compute_totals`（單據層級四捨五入，依稅別分組）。
+- 金額一律經 `common.pricing.compute_totals`（單據層級四捨五入，依稅別分組）。明細輸出的
+  `amount_minor` 是扣掉明細折扣（`discount_minor`）與整張折扣分攤後的小計（依單據含稅與否），
+  `net_minor` 是該列的未稅金額（`net_cents_by_line`）；出貨、退回帶入金額時以它們為準。
 """
 
 import uuid
@@ -22,7 +25,12 @@ from src.core.tax import TAX_TYPES
 from src.modules.crm.entity import CrmRecordRow
 from src.modules.crm.records import find_record
 from src.modules.erp.common import master
-from src.modules.erp.common.pricing import DocTotals, LineAmountIn, compute_totals
+from src.modules.erp.common.pricing import (
+    DocTotals,
+    LineAmountIn,
+    compute_totals,
+    net_cents_by_line,
+)
 from src.modules.erp.common.qty import format_qty
 from src.modules.erp.inventory import bundles
 from src.modules.erp.inventory import doc_lines as dl
@@ -40,6 +48,7 @@ LINE_KEYS = {
     "description",
     "tax_type",
     "discount_pct",
+    "discount_minor",
     "remove_rule",
     "warehouse_id",
     "lot_no",
@@ -138,6 +147,14 @@ def _discount_pct(value: object) -> Decimal | None:
     return pct.quantize(_PCT_PLACES)
 
 
+def _discount_minor(value: object) -> int:
+    if blank(value):
+        return 0
+    return master.int_value(
+        value, "discount_minor", min_=0, max_=PRICE_MAX, code="discount_invalid"
+    )
+
+
 def _unit_price(value: object, item: ItemRow) -> int:
     if blank(value):
         return item.sale_price_minor
@@ -169,6 +186,7 @@ def item_line[T: SalesLine](
     unit_price_minor: int,
     tax_type: str | None = None,
     discount_pct: Decimal | None = None,
+    discount_minor: int = 0,
     description: str | None = None,
     warehouse_id: uuid.UUID | None = None,
     rule_removed: bool = False,
@@ -186,6 +204,7 @@ def item_line[T: SalesLine](
         qty=qty,
         unit_price_minor=unit_price_minor,
         discount_pct=discount_pct,
+        discount_minor=discount_minor,
         tax_type=tax_type or item.tax_type,
         bundle_snapshot=snapshot,
         warehouse_id=warehouse_id,
@@ -216,6 +235,7 @@ def parse_lines[T: SalesLine](ctx: CommandContext, body: dict[str, Any], model: 
                 unit_price_minor=_unit_price(raw.get("unit_price_minor"), item),
                 tax_type=_tax_type(raw.get("tax_type"), item),
                 discount_pct=_discount_pct(raw.get("discount_pct")),
+                discount_minor=_discount_minor(raw.get("discount_minor")),
                 description=master.text_value(
                     raw.get("description"), field="description", max_len=DESCRIPTION_MAX
                 ),
@@ -259,6 +279,7 @@ def copy_lines[T: SalesLine](rows: list[SalesLine], model: type[T]) -> list[T]:
         "qty",
         "unit_price_minor",
         "discount_pct",
+        "discount_minor",
         "tax_type",
         "bundle_snapshot",
         "warehouse_id",
@@ -288,6 +309,8 @@ def amount_inputs(rows: list[SalesLine]) -> list[LineAmountIn]:
             qty=r.qty,
             tax_type=r.tax_type,  # type: ignore[arg-type]
             discount_pct=r.discount_pct,
+            discount_minor=r.discount_minor,
+            adjustment=r.line_kind == "adjustment",
         )
         for r in rows
     ]
@@ -324,7 +347,8 @@ def lines_out(ctx: CommandContext, rows: list[SalesLine], t: DocTotals) -> list[
         {r.warehouse_id for r in rows if r.warehouse_id is not None},
     )
     out: list[dict[str, Any]] = []
-    for r, cents in zip(rows, t.line_cents, strict=True):
+    nets = net_cents_by_line(t, amount_inputs(rows))
+    for r, cents, net in zip(rows, t.line_cents, nets, strict=True):
         item = (
             names.item(r.item_id)
             if r.item_id is not None
@@ -339,8 +363,10 @@ def lines_out(ctx: CommandContext, rows: list[SalesLine], t: DocTotals) -> list[
             "qty": dl.fmt(r.qty),
             "unit_price_minor": r.unit_price_minor,
             "discount_pct": _pct(r.discount_pct),
+            "discount_minor": r.discount_minor,
             "tax_type": r.tax_type,
             "amount_minor": cents,
+            "net_minor": net,
             "bundle_snapshot": r.bundle_snapshot,
             "warehouse_id": str(r.warehouse_id) if r.warehouse_id else None,
             "warehouse_name": names.warehouse_name(r.warehouse_id) if r.warehouse_id else None,

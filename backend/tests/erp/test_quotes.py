@@ -1,11 +1,14 @@
 """報價單（子專案 2 §5.8）：送出、另存新版、接受與商機成交、拒絕提示、過期、轉訂單與權限。"""
 
+import uuid
 from datetime import timedelta
 
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine
+from sqlmodel import Session
 
 from src.core import clock
+from src.modules.erp import api as erp_api
 from src.platform.events import TAIPEI
 from tests.erp.helpers import QUOTES, SALES_ORDERS, ErpUser, add_member
 from tests.prod_helpers import error
@@ -88,7 +91,53 @@ def test_quote_lifecycle_and_revision(owner: ErpUser):
     voided = owner.doc(QUOTES, rid)["void"]
     assert voided["allowed"] is False
     items = owner.ok(owner.get("/api/v1/company/audit?event=sales_quote.accept"))["items"]
-    assert (items[0]["event_label"], items[0]["target_label"]) == ("客戶接受報價", "報價單")
+    by_kind = {i["target_kind"]: i for i in items}
+    assert (by_kind["sales_quote"]["event_label"], by_kind["sales_quote"]["target_label"]) == (
+        "客戶接受報價",
+        "報價單",
+    )
+    # 商機的歷程也看得到改為成交
+    assert (by_kind["deal"]["target_id"], by_kind["deal"]["target_label"]) == (deal, "商機")
+    assert by_kind["deal"]["changes"] == {"status": {"from": "new", "to": "won"}}
+
+
+def test_accept_clears_lost_deal(owner: ErpUser):
+    """失敗的商機因報價被接受改為成交時，一併清掉失單原因並記在商機的稽核紀錄。"""
+    item, customer = _setup(owner)
+    deal = owner.deal(customer)
+    qid = _quote(owner, customer, item, deal_id=deal)
+    assert owner.verb(QUOTES, qid, "send").status_code == 200
+    res = owner.patch(
+        f"/api/v1/crm/deals/{deal}", {"status": "lost", "lost_reason": "太貴"}, record_version=1
+    )
+    assert res.status_code == 200, res.text
+    assert owner.verb(QUOTES, qid, "accept").status_code == 200
+    got = owner.deal_item(deal)
+    assert (got["status"], got["lost_reason"]) == ("won", None)
+    items = owner.ok(owner.get("/api/v1/company/audit?event=sales_quote.accept"))["items"]
+    [entry] = [i for i in items if i["target_kind"] == "deal"]
+    assert entry["changes"] == {
+        "status": {"from": "lost", "to": "won"},
+        "lost_reason": {"from": "太貴", "to": None},
+    }
+
+
+def test_quotes_do_not_lock_opening_date(owner: ErpUser, prod_engine: Engine):
+    """報價不寫庫存與會計：送出報價不鎖開帳日、草稿不計入月底草稿；確認訂單照樣鎖開帳日。"""
+    item, customer = _setup(owner)
+    qid = _quote(owner, customer, item)
+    draft = _quote(owner, customer, item)
+    assert owner.verb(QUOTES, qid, "send").status_code == 200
+    assert owner.settings()["opening_date_locked"] is False
+    so = owner.create_doc(
+        SALES_ORDERS, {"customer_id": customer, "lines": [{"item_id": item, "qty": "1"}]}
+    )
+    yyyymm = owner.doc(QUOTES, draft)["doc_date"][:7].replace("-", "")
+    with Session(prod_engine) as db:
+        counts = erp_api.draft_counts(db, uuid.UUID(owner.company_id or ""), yyyymm)
+    assert counts == {"sal_order": 1}
+    assert owner.verb(SALES_ORDERS, so, "confirm").status_code == 200
+    assert owner.settings()["opening_date_locked"] is True
 
 
 def test_suggest_deal_lost(owner: ErpUser):

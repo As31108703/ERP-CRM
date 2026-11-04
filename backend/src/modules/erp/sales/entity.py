@@ -1,7 +1,8 @@
 """銷售單據的資料列（子專案 2 §5.8）：報價單、訂單（含明細）與訂金。
 
 明細共同欄位見 `SalesLine`：`line_kind`（`item|adjustment`）、`item_id`（調整列為 NULL）、
-`description`、`qty`、`unit_price_minor`、`discount_pct`、`tax_type`、`bundle_snapshot`
+`description`、`qty`、`unit_price_minor`、`discount_pct`、`discount_minor`（明細折扣金額，分）、
+`tax_type`、`bundle_snapshot`
 （組合商品才有）、`warehouse_id`、`applied_rule_id`、`applied_rule_label`、`rule_removed`
 （使用者以 `remove_rule: true` 移除價格規則）與 `source_line_id`。
 """
@@ -38,6 +39,7 @@ class SalesLine(DocLine):
     qty: Decimal = _qty()
     unit_price_minor: int = _money()
     discount_pct: Decimal | None = Field(default=None, sa_type=Numeric(7, 4))  # type: ignore[call-overload]
+    discount_minor: int = _money()
     tax_type: str = "taxable"
     bundle_snapshot: list[dict[str, Any]] | None = _json()
     warehouse_id: uuid.UUID | None = None
