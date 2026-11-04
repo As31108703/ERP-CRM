@@ -72,3 +72,22 @@ def erp_ctx(
         yield ctx
         if commit:
             db.commit()
+
+
+def add_member(engine: Engine, user: "ErpUser", company: str, role: str) -> None:
+    """直接把 `user` 加為公司成員（略過邀請）；之後 `user` 的請求都帶這家公司。"""
+    from sqlalchemy import text
+
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO membership (company_id, account_id, status, joined_at) "
+                "VALUES (:c, :a, 'active', now())"
+            ),
+            {"c": company, "a": user.account_id},
+        )
+        conn.execute(
+            text("INSERT INTO membership_role (company_id, account_id, role) VALUES (:c, :a, :r)"),
+            {"c": company, "a": user.account_id, "r": role},
+        )
+    user.company_id = company

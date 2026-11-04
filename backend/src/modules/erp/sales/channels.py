@@ -1,0 +1,184 @@
+"""通路帳號主檔的命令與查詢（子專案 2 §5.3，藍圖 #29）。
+
+`(kind, external_shop_id)` 全域唯一（同一個平台賣場不能同時掛在兩家公司），公司內也唯一；
+官網（`website`）沒有店鋪編號。建立後通路種類不能改。
+"""
+
+import unicodedata
+import uuid
+from typing import Any
+
+from sqlalchemy import select, text
+
+from src.core import clock
+from src.core.problem import Problem, ensure
+from src.modules.erp.common import master
+from src.modules.erp.inventory.entity import WarehouseRow
+from src.modules.erp.sales.channel_entity import ChannelAccountRow
+from src.platform import audit
+from src.platform.context import CommandContext
+
+KINDS = ("shopee", "momo_supplier", "momo_store", "pchome_24h", "website")
+NAME_MAX = 100
+SHOP_ID_MAX = 100
+ALLOWED_CREATE = frozenset({"kind", "display_name", "external_shop_id", "default_warehouse_id"})
+ALLOWED_UPDATE = frozenset({"display_name", "external_shop_id", "default_warehouse_id"})
+
+audit.register_table(
+    ChannelAccountRow.__tablename__,
+    ("kind", "display_name", "external_shop_id", "default_warehouse_id", "archived_at"),
+)
+audit.register_target("channel_account", "通路帳號")
+
+
+def _missing() -> Problem:
+    return Problem(404, "channel_account_missing", "找不到這個通路帳號")
+
+
+def _taken() -> Problem:
+    return Problem(409, "channel_account_taken", "這個通路的店鋪編號已經建立過通路帳號")
+
+
+def get_channel(
+    ctx: CommandContext, rid: object, *, expect_version: int | None = None
+) -> ChannelAccountRow:
+    return master.load_row(
+        ctx,
+        ChannelAccountRow,
+        {"company_id": ctx.require_workspace().id},
+        rid,
+        _missing(),
+        expect_version=expect_version,
+    )
+
+
+def _shop_id(value: object) -> str | None:
+    text_value = master.text_value(value, field="external_shop_id", max_len=SHOP_ID_MAX)
+    # 通用機械正規化：NFKC 與前後空白；不改大小寫（店鋪編號可能區分大小寫）
+    return unicodedata.normalize("NFKC", text_value).strip() if text_value else None
+
+
+def _warehouse(ctx: CommandContext, value: object) -> uuid.UUID | None:
+    warehouse_id = master.id_value(value, "default_warehouse_id")
+    if warehouse_id is not None:
+        row = ctx.db.get(
+            WarehouseRow, {"workspace_id": ctx.require_workspace().id, "id": warehouse_id}
+        )
+        if row is None:
+            raise Problem(422, "warehouse_invalid", "找不到預設倉庫")
+        if row.archived_at is not None:
+            raise Problem(422, "warehouse_archived", "這個倉庫已封存，不能設為預設倉庫")
+    return warehouse_id
+
+
+def _check_unique(
+    ctx: CommandContext, kind: str, shop_id: str | None, exclude: uuid.UUID | None
+) -> None:
+    """全域（跨公司）檢查；先用 advisory lock 序列化同一個店鋪編號的並行建立，因為公司列鎖
+    只能序列化同一家公司。資料庫的唯一索引是最後防線。"""
+    if shop_id is None:
+        return
+    ctx.db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"),
+        {"k": f"channel:{kind}:{shop_id}"},
+    )
+    stmt = select(ChannelAccountRow.id).where(
+        ChannelAccountRow.kind == kind, ChannelAccountRow.external_shop_id == shop_id
+    )
+    if any(i != exclude for i in ctx.db.execute(stmt).scalars()):
+        raise _taken()
+
+
+def create_channel(ctx: CommandContext, body: dict[str, Any], *_: Any) -> str:
+    master.only_keys(body, ALLOWED_CREATE)
+    kind = body.get("kind")
+    ensure(kind in KINDS, 422, "channel_kind_invalid", "通路種類不正確")
+    name = master.text_value(
+        body.get("display_name"), field="display_name", max_len=NAME_MAX, required=True
+    )
+    shop_id = _shop_id(body.get("external_shop_id"))
+    ensure(
+        kind == "website" or shop_id is not None,
+        422,
+        "external_shop_id_required",
+        "請填這個通路的店鋪編號",
+    )
+    warehouse_id = _warehouse(ctx, body.get("default_warehouse_id"))
+    _check_unique(ctx, kind, shop_id, None)  # type: ignore[arg-type]
+    row = ChannelAccountRow(
+        company_id=ctx.require_workspace().id,
+        kind=kind,
+        display_name=name,
+        external_shop_id=shop_id,
+        default_warehouse_id=warehouse_id,
+        created_at=ctx.now,
+        updated_at=ctx.now,
+    )
+    ctx.db.add(row)
+    ctx.db.flush()
+    return str(row.id)
+
+
+def update_channel(
+    ctx: CommandContext, body: dict[str, Any], rid: str | None, version: int | None
+) -> str:
+    row = get_channel(ctx, rid, expect_version=version)
+    ensure(row.archived_at is None, 409, "record_archived", "這筆資料已封存")
+    master.only_keys(body, ALLOWED_UPDATE)
+    if "display_name" in body:
+        row.display_name = master.text_value(  # type: ignore[assignment]
+            body["display_name"], field="display_name", max_len=NAME_MAX, required=True
+        )
+    if "external_shop_id" in body:
+        shop_id = _shop_id(body["external_shop_id"])
+        ensure(
+            row.kind == "website" or shop_id is not None,
+            422,
+            "external_shop_id_required",
+            "請填這個通路的店鋪編號",
+        )
+        _check_unique(ctx, row.kind, shop_id, row.id)
+        row.external_shop_id = shop_id
+    if "default_warehouse_id" in body:
+        row.default_warehouse_id = _warehouse(ctx, body["default_warehouse_id"])
+    row.row_version += 1
+    row.updated_at = ctx.now
+    ctx.db.add(row)
+    return str(row.id)
+
+
+def archive_channel(
+    ctx: CommandContext, body: dict[str, Any], rid: str | None, version: int | None
+) -> str:
+    master.only_keys(body, frozenset())
+    row = get_channel(ctx, rid, expect_version=version)
+    ensure(row.archived_at is None, 409, "record_archived", "這筆資料已封存")
+    row.archived_at = ctx.now
+    row.row_version += 1
+    row.updated_at = ctx.now
+    ctx.db.add(row)
+    return str(row.id)
+
+
+def channel_out(row: ChannelAccountRow) -> dict[str, Any]:
+    return {
+        "id": str(row.id),
+        "kind": row.kind,
+        "display_name": row.display_name,
+        "external_shop_id": row.external_shop_id,
+        "default_warehouse_id": (
+            str(row.default_warehouse_id) if row.default_warehouse_id is not None else None
+        ),
+        "archived_at": clock.iso(row.archived_at) if row.archived_at is not None else None,
+        "row_version": row.row_version,
+    }
+
+
+def list_channels(ctx: CommandContext, *, include_archived: bool) -> dict[str, Any]:
+    stmt = select(ChannelAccountRow).where(
+        ChannelAccountRow.company_id == ctx.require_workspace().id
+    )
+    if not include_archived:
+        stmt = stmt.where(ChannelAccountRow.archived_at.is_(None))
+    rows = ctx.db.execute(stmt.order_by(ChannelAccountRow.seq)).scalars()
+    return {"items": [channel_out(r) for r in rows]}

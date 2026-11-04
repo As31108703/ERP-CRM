@@ -66,7 +66,8 @@ def snapshot(db: Session, workspace_id: str) -> dict[str, Any]:
                 {"id": str(f.id), "note": f.note, "created_at": clock.iso(f.created_at)}
                 for f in followups[r.id]
             ]
-        out[r.collection].append(item)
+        if r.collection in out:
+            out[r.collection].append(item)
     out["quotes"] = [quote_out(q) for q in list_quotes(db, workspace_id)]
     return out
 
