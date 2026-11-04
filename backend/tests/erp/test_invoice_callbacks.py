@@ -9,6 +9,7 @@ from sqlalchemy import Engine, text
 from src.config.settings import Settings
 from src.modules.erp.sales import callbacks
 from src.platform import pipeline
+from src.platform.events import TAIPEI
 from tests.erp.helpers import SALES_ORDERS, SALES_RETURNS, SHIPMENTS, ErpUser
 from tests.prod_helpers import error
 
@@ -95,6 +96,10 @@ def test_callbacks_via_system_identity(
         409,
         "doc_has_downstream",
     )
+    # 不是目前號碼的作廢（註銷重開前的舊號碼）：不做任何事
+    stale = {"request_id": sale["id"], "invoice_no": "AB12345678"}
+    _run(prod_engine, prod_settings, company, "sales.invoice_voided", stale)
+    assert owner.doc(SHIPMENTS, sh)["invoice_voided_at"] is None
     # 原發票作廢（由 adjustment 觸發）：出貨單只記作廢時間，不寫事件
     before = _rows(prod_engine, "SELECT count(*) AS n FROM evt_business_event")[0]["n"]
     voided = {"request_id": sale["id"], "invoice_no": "AB12345679"}
@@ -131,6 +136,9 @@ def test_deposit_invoice_events(owner: ErpUser, prod_engine: Engine, prod_settin
     assert event["doc_kind"] == "sal_order" and str(event["doc_id"]) == so
     [deposit] = owner.doc(SALES_ORDERS, so)["deposits"]
     assert (deposit["status"], deposit["invoice_no"]) == ("issued", "AB12345678")
+    other = {"request_id": rid, "invoice_no": "ZZ99999999"}
+    _run(prod_engine, prod_settings, company, "sales.invoice_voided", other)
+    assert owner.doc(SALES_ORDERS, so)["deposits"][0]["invoice_no"] == "AB12345678"
     voided = {"request_id": rid, "invoice_no": "AB12345678"}
     _run(prod_engine, prod_settings, company, "sales.invoice_voided", voided)
     [reversal] = _rows(
@@ -138,6 +146,8 @@ def test_deposit_invoice_events(owner: ErpUser, prod_engine: Engine, prod_settin
         "SELECT * FROM evt_business_event WHERE event_type = 'sales.deposit_invoice_voided'",
     )
     assert reversal["reverses_event_id"] == event["id"]
+    # 作廢事件的日期是作廢當天（不是原發票日期）
+    assert reversal["occurred_on"] == event["created_at"].astimezone(TAIPEI).date()
     assert reversal["payload"]["invoice_no"] == "AB12345678"
     [deposit] = owner.doc(SALES_ORDERS, so)["deposits"]
     assert deposit["invoice_no"] is None and deposit["status"] == "requested"

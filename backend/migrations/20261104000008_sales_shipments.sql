@@ -133,6 +133,8 @@ CREATE TABLE sal_return (
     adjustment_result TEXT CHECK (adjustment_result IN ('voided', 'allowance')),
     adjustment_no TEXT,
     adjustment_date DATE,
+    -- 退回按比例沖回的訂金扣抵 [{request_id, net, tax}]（元，正數；過帳時寫入）
+    deposit_applied JSONB NOT NULL DEFAULT '[]'::jsonb,
     PRIMARY KEY (workspace_id, id),
     UNIQUE (workspace_id, doc_no),
     FOREIGN KEY (workspace_id, shipment_id) REFERENCES sal_shipment (workspace_id, id)

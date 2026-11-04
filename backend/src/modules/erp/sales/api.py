@@ -22,7 +22,9 @@
   子專案 4 以系統身分執行同名命令（`sales.invoice_*`，handler 為 `callbacks` 的同名函式）；
 - 唯讀查詢（不需要命令 context，找不到或屬於別家公司時回 None／空清單）：
   `order_view(db, company_id, order_id) -> OrderView | None`（訂單表頭、明細與出貨／物流摘要，
-  子專案 5 用）、`shipment_invoice_nos(db, company_id, shipment_id) -> list[str]`（子專案 3 用）。
+  子專案 5 用）、`shipment_invoice_nos(db, company_id, shipment_ids) -> {id: 發票號碼 | None}`
+  （子專案 3 用）、`deposit_applied_total(db, company_id, request_id) -> int`（訂金已被扣抵的
+  含稅分，子專案 4 用）。
 """
 
 import uuid
@@ -30,7 +32,7 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Any, Literal
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlmodel import Session
 
 from src.modules.erp.common import docs
@@ -38,7 +40,7 @@ from src.modules.erp.common.qty import format_qty
 from src.modules.erp.sales import callbacks, channel_orders, orders, shipments
 from src.modules.erp.sales.channel_orders import ChannelOrder, ChannelOrderLine, ChannelOrderResult
 from src.modules.erp.sales.entity import SalesOrderLineRow, SalesOrderRow
-from src.modules.erp.sales.shipment_entity import ShipmentRow
+from src.modules.erp.sales.shipment_entity import ShipmentDepositRow, ShipmentRow
 from src.platform.context import CommandContext
 
 __all__ = [
@@ -51,6 +53,7 @@ __all__ = [
     "cancel_channel_order",
     "create_channel_order",
     "create_order",
+    "deposit_applied_total",
     "invoice_adjusted",
     "invoice_issued",
     "invoice_voided",
@@ -246,7 +249,29 @@ def order_view(db: Session, company_id: uuid.UUID, order_id: uuid.UUID) -> Order
     )
 
 
-def shipment_invoice_nos(db: Session, company_id: uuid.UUID, shipment_id: uuid.UUID) -> list[str]:
-    """出貨單目前的發票號碼（還沒開立時為空清單）。"""
-    row = db.get(ShipmentRow, {"workspace_id": company_id, "id": shipment_id})
-    return [row.invoice_no] if row is not None and row.invoice_no else []
+def shipment_invoice_nos(
+    db: Session, company_id: uuid.UUID, shipment_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, str | None]:
+    """出貨單目前的發票號碼（還沒開立為 None）；找不到或屬於別家公司的 id 不在結果中。"""
+    if not shipment_ids:
+        return {}
+    rows = db.execute(
+        select(ShipmentRow.id, ShipmentRow.invoice_no).where(
+            ShipmentRow.workspace_id == company_id,
+            ShipmentRow.id.in_(shipment_ids),  # type: ignore[attr-defined]
+        )
+    ).all()
+    return {sid: number for sid, number in rows}
+
+
+def deposit_applied_total(db: Session, company_id: uuid.UUID, request_id: int) -> int:
+    """訂金請求目前被出貨扣抵的含稅金額（分）：未沖回的扣抵紀錄（出貨單作廢時沖回）合計；
+    銷貨退回按比例沖回的部分不扣除（子專案 4 以它擋下「已扣抵的訂金發票」作廢）。"""
+    total = db.execute(
+        select(func.coalesce(func.sum(ShipmentDepositRow.net + ShipmentDepositRow.tax), 0)).where(
+            ShipmentDepositRow.workspace_id == company_id,
+            ShipmentDepositRow.request_id == request_id,
+            ShipmentDepositRow.reversed.is_(False),  # type: ignore[attr-defined]
+        )
+    ).scalar_one()
+    return int(total) * 100

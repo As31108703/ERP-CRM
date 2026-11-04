@@ -1,12 +1,15 @@
 """銷貨退回單（子專案 2 §5.8、§5.11、§5.12）：退回入庫、報廢、純折讓、數量上限、
 原出貨有發票時的 `adjustment` 請求、金額依原出貨明細比例（最後一張取餘額）。"""
 
+import uuid
+
 from sqlalchemy import Engine, text
+from sqlmodel import Session
 
 from src.config.settings import Settings
 from src.modules.erp.sales import api as sales_api
 from src.platform.events import TAIPEI
-from tests.erp.helpers import SALES_RETURNS, SHIPMENTS, ErpUser, erp_ctx
+from tests.erp.helpers import SALES_ORDERS, SALES_RETURNS, SHIPMENTS, ErpUser, erp_ctx
 from tests.prod_helpers import error
 
 
@@ -89,8 +92,9 @@ def test_return_restock_scrap_allowance(
         {"item_id": item, "item_type": "goods", "qty": "2", "amount": 200, "allowance": 0}
     ]
     assert payload["order_id"] == so and payload["reversal"] is False
-    # 原出貨沒有發票：沒有 adjustment 請求
-    assert _rows(prod_engine, "SELECT * FROM evt_invoice_request WHERE kind = 'adjustment'") == []
+    # 原出貨的 sale 請求還沒開出發票：仍寫 adjustment 請求，原發票號碼為 null（子專案 4 之後處理）
+    [early] = _rows(prod_engine, "SELECT * FROM evt_invoice_request WHERE kind = 'adjustment'")
+    assert str(early["source_id"]) == restock and early["content"]["original_invoice_no"] is None
     # 報廢：退回與報廢兩筆異動
     scrap = _new_return(
         owner, sh, [{"shipment_line_id": ship_line["id"], "qty": "1"}], disposition="scrap"
@@ -141,7 +145,12 @@ def test_return_restock_scrap_allowance(
         50,
     )
     assert payload["lines"][0]["qty"] == "0" and payload["lines"][0]["allowance"] == 50
-    [adjustment] = _rows(prod_engine, "SELECT * FROM evt_invoice_request WHERE kind = 'adjustment'")
+    [adjustment] = _rows(
+        prod_engine,
+        "SELECT * FROM evt_invoice_request WHERE kind = 'adjustment' "
+        "AND source_id = CAST(:s AS uuid)",
+        s=allowance,
+    )
     assert adjustment["original_request_id"] == sale["id"]
     assert adjustment["source_kind"] == "sales_return"
     assert str(adjustment["source_id"]) == allowance
@@ -189,3 +198,121 @@ def test_final_return_takes_remainder(owner: ErpUser, prod_engine: Engine):
     expected = shipped["payload"]
     assert totals == [sum(expected["net_by_tax"].values()), expected["tax"], expected["total"]]
     assert error(owner.post(SALES_RETURNS, {"shipment_id": sh})) == (409, "nothing_to_return")
+
+
+def _shipped(owner: ErpUser, qty: str = "10", **item: object) -> tuple[str, str, str, str]:
+    """建立商品並出貨（含稅 100 元一件），回傳 (公司, 總倉, 商品, 出貨單)。"""
+    company = owner.ready()
+    main = owner.main_warehouse()
+    goods = owner.item("茉莉綠茶", sale_price_minor=10000, **item)
+    customer = owner.create_customer("客戶甲")
+    if not item.get("lot_tracked"):
+        owner.stock(goods, main, "20")
+    return company, main, goods, customer
+
+
+def test_allowance_then_full_return_refunds_rest(owner: ErpUser, prod_engine: Engine):
+    """先折讓 100 元、再把 10 件全數退回：退貨只退 900 元（已折讓的部分算已退）。"""
+    _company, _main, item, customer = _shipped(owner)
+    so = owner.confirmed_order(customer, [{"item_id": item, "qty": "10"}])
+    sh = owner.ship(so)
+    [line] = owner.doc(SHIPMENTS, sh)["lines"]
+    allowance = _new_return(
+        owner, sh, [{"shipment_line_id": line["id"], "qty": "0", "allowance": "100"}]
+    )
+    assert owner.verb(SALES_RETURNS, allowance, "post").status_code == 200
+    full = _new_return(owner, sh)
+    assert owner.doc(SALES_RETURNS, full)["lines"][0]["qty"] == "10"
+    assert owner.doc(SALES_RETURNS, full)["total"] == "900"
+    assert owner.verb(SALES_RETURNS, full, "post").status_code == 200
+    payload = _event(prod_engine, full)
+    assert payload["total"] == 900 and payload["allowance_net"] == 0
+    first = _event(prod_engine, allowance)
+    shipped = _rows(
+        prod_engine,
+        "SELECT payload FROM evt_business_event WHERE event_type = 'sales.shipment_posted'",
+    )[0]["payload"]
+    assert first["total"] + payload["total"] == shipped["total"] == 1000
+    assert first["goods_net"] + first["allowance_net"] + payload["goods_net"] + payload[
+        "allowance_net"
+    ] == sum(shipped["net_by_tax"].values())
+    assert first["tax"] + payload["tax"] == shipped["tax"]
+
+
+def test_return_lots_follow_shipment(owner: ErpUser, prod_engine: Engine):
+    """先到期先出拆成 L1 3、L2 7；全數退回時回到 L1 3、L2 7；指定沒出過的批號 422。"""
+    _company, main, item, customer = _shipped(owner, lot_tracked=True)
+    owner.stock(item, main, "3", lot_no="L1", expiry_date="2027-01-01")
+    owner.stock(item, main, "7", lot_no="L2", expiry_date="2027-06-01")
+    owner.stock(item, main, "1", lot_no="L3", expiry_date="2028-01-01")
+    so = owner.confirmed_order(customer, [{"item_id": item, "qty": "10"}])
+    sh = owner.ship(so)
+    [line] = owner.doc(SHIPMENTS, sh)["lines"]
+    assert line["lot_no"] == "L1、L2"
+    bad = owner.post(
+        SALES_RETURNS,
+        {
+            "shipment_id": sh,
+            "lines": [{"shipment_line_id": line["id"], "qty": "1", "lot_no": "L3"}],
+        },
+    )
+    assert error(bad) == (422, "lot_not_shipped")
+    # 先指定退 L1 1 件，再全數退回剩下的 9 件：依出貨反向順序 L2 7、L1 2
+    one = _new_return(owner, sh, [{"shipment_line_id": line["id"], "qty": "1", "lot_no": "L1"}])
+    assert owner.verb(SALES_RETURNS, one, "post").status_code == 200
+    rest = _new_return(owner, sh)
+    assert owner.verb(SALES_RETURNS, rest, "post").status_code == 200
+    rows = _rows(
+        prod_engine,
+        "SELECT l.lot_no, sum(m.qty) AS qty FROM inv_move m JOIN inv_lot l "
+        "ON l.workspace_id = m.workspace_id AND l.id = m.lot_id "
+        "WHERE m.doc_kind = 'sal_return' GROUP BY l.lot_no ORDER BY l.lot_no",
+    )
+    assert [(r["lot_no"], str(r["qty"])) for r in rows] == [("L1", "3.0000"), ("L2", "7.0000")]
+    rest_moves = _rows(
+        prod_engine,
+        "SELECT l.lot_no, m.qty FROM inv_move m JOIN inv_lot l "
+        "ON l.workspace_id = m.workspace_id AND l.id = m.lot_id "
+        "WHERE m.doc_id = CAST(:d AS uuid) ORDER BY m.id",
+        d=rest,
+    )
+    assert [(r["lot_no"], str(r["qty"])) for r in rest_moves] == [
+        ("L2", "7.0000"),
+        ("L1", "2.0000"),
+    ]
+
+
+def test_return_carries_deposit_share(owner: ErpUser, prod_engine: Engine, prod_settings: Settings):
+    """出貨扣抵訂金 1,050 元：退一半帶 525 元的扣抵，全數退完累計等於原扣抵。"""
+    company, _main, item, customer = _shipped(owner)
+    so = owner.confirmed_order(customer, [{"item_id": item, "qty": "20"}])
+    assert owner.verb(SALES_ORDERS, so, "set_deposit", {"total": 1050}).status_code == 200
+    [deposit] = owner.doc(SALES_ORDERS, so)["deposits"]
+    with erp_ctx(prod_engine, prod_settings, company) as ctx:
+        today = ctx.now.astimezone(TAIPEI).date()
+        sales_api.invoice_issued(ctx, deposit["request_id"], "AB12345678", today)
+    sh = owner.ship(so)
+    with Session(prod_engine) as db:
+        cid = uuid.UUID(company)
+        assert sales_api.deposit_applied_total(db, cid, deposit["request_id"]) == 105000
+    [line] = owner.doc(SHIPMENTS, sh)["lines"]
+    shares = []
+    for qty in ("10", "10"):
+        rid = _new_return(owner, sh, [{"shipment_line_id": line["id"], "qty": qty}])
+        assert owner.verb(SALES_RETURNS, rid, "post").status_code == 200
+        [request] = _rows(
+            prod_engine,
+            "SELECT * FROM evt_invoice_request WHERE kind = 'adjustment' "
+            "AND source_id = CAST(:s AS uuid)",
+            s=rid,
+        )
+        content = request["content"]
+        [share] = content["deposit_applied"]
+        assert share["request_id"] == deposit["request_id"]
+        assert _event(prod_engine, rid)["deposit_applied"] == {
+            "net": share["net"],
+            "tax": share["tax"],
+        }
+        assert content["total"] == 1000
+        shares.append((share["net"], share["tax"]))
+    assert shares == [(500, 25), (500, 25)]

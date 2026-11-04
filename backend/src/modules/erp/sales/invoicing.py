@@ -108,7 +108,7 @@ def split_dollars(
     return net, tax
 
 
-def _cap(value: int, remaining: int) -> int:
+def cap(value: int, remaining: int) -> int:
     """不超過來源列剩下的金額，也不變號（調整列的金額是負數）。"""
     if remaining >= 0:
         return max(0, min(value, remaining))
@@ -163,7 +163,7 @@ def proportional(
         )
         values = [cents, net_cents, net, tax]
         for slot, target in enumerate(values):
-            target[i] = rem[slot] if i in final else _cap(target[i], rem[slot])
+            target[i] = rem[slot] if i in final else cap(target[i], rem[slot])
             rem[slot] -= target[i]
     return Amounts(cents, net_cents, net, tax, [r[2] for r in rows])
 

@@ -8,6 +8,10 @@
   欄位不採用）；數量不能超過「訂單 − 已出」（422 `ship_qty_exceeds`）。倉庫：明細 → 訂單明細
   → 表頭；批號商品可以指定既有的批號（`lot_no` 找不到 404 `lot_missing`），沒指定時過帳依先到
   期先出（`pick_fefo`）；勞務沒有倉庫與批號。金額見 `invoicing.proportional`。
+- 調整列（通路訂單的平台折扣，每個稅別一列）一律自動帶上（使用者與 `ship_order(lines=…)` 拿不掉）：
+  金額 = 調整列 × 這張同稅別商品未稅 ÷ 訂單同稅別商品未稅（一般的張數不超過剩下的金額），出完
+  這個稅別最後一件商品的那一張取「調整列 − 已出」；已出以已過帳出貨單的金額計算，不寫
+  `shipped_qty`，訂單狀態只看商品列。
 - 表頭 `carrier`、`tracking_no`（`set_tracking`）、`invoice_no`、`invoice_date`（只由子專案 4 的
   回呼寫入）、`deposit_net_applied`、`deposit_tax_applied`。
 - 過帳（`shipment.post`，`sales:ship`）：每列寫 `shipment` 異動（負數量；組合商品依明細的
@@ -118,9 +122,11 @@ def _order_lines(ctx: CommandContext, order: SalesOrderRow | None) -> dict[uuid.
 
 
 def prefill(ctx: CommandContext, order: SalesOrderRow) -> list[dict[str, Any]]:
-    """每一列「訂單 − 已出」；調整列（平台折扣）跟著第一張出貨單整列帶入。"""
+    """每一個商品列「訂單 − 已出」；調整列（平台折扣）由 `_sync_adjustments` 自動加上。"""
     out: list[dict[str, Any]] = []
     for src in orders.order_lines(ctx, order):
+        if src.line_kind != "item":
+            continue
         left = Decimal(src.qty) - Decimal(src.shipped_qty)
         if left <= 0:
             continue
@@ -131,7 +137,7 @@ def prefill(ctx: CommandContext, order: SalesOrderRow) -> list[dict[str, Any]]:
                 "qty": format_qty(left),
             }
         )
-    if not any(line["item_id"] for line in out):
+    if not out:
         raise Problem(409, "nothing_to_ship", "這張訂單已經全部出貨，沒有可以帶入的數量")
     return out
 
@@ -164,13 +170,9 @@ def _from_source(
 ) -> ShipmentLineRow:
     if not sl.blank(raw.get("item_id")) and str(raw.get("item_id")) != str(src.item_id or ""):
         raise dl.payload_invalid("來源明細不是這張訂單同一項商品的明細")
-    item = dl.any_item(ctx, src.item_id) if src.item_id is not None else None
-    if item is None:
-        qty = Decimal(src.qty)  # 調整列整列出貨
-        lot_id, lot_no = None, None
-    else:
-        qty = dl.qty(raw.get("qty"), item)
-        lot_id, lot_no = _lot(ctx, item, raw)
+    item = dl.any_item(ctx, src.item_id)
+    qty = dl.qty(raw.get("qty"), item)
+    lot_id, lot_no = _lot(ctx, item, raw)
     return ShipmentLineRow(
         workspace_id=src.workspace_id,
         doc_id=uuid.uuid4(),
@@ -235,7 +237,51 @@ def _lines(
         src = source.get(line_id) if line_id is not None else None
         if src is None:
             raise dl.payload_invalid("來源明細不是這張訂單的明細")
+        if src.line_kind != "item":
+            continue  # 調整列一律由 `_sync_adjustments` 帶入，不能拿掉也不能改
         out.append(_from_source(ctx, raw, src, header))
+    return out
+
+
+def _adjustment_row(src: SalesOrderLineRow) -> ShipmentLineRow:
+    return ShipmentLineRow(
+        workspace_id=src.workspace_id,
+        doc_id=uuid.uuid4(),
+        line_no=0,
+        source_line_id=src.id,
+        line_kind=src.line_kind,
+        item_id=None,
+        description=src.description,
+        qty=Decimal(src.qty),
+        unit_price_minor=src.unit_price_minor,
+        discount_pct=src.discount_pct,
+        discount_minor=src.discount_minor,
+        tax_type=src.tax_type,
+    )
+
+
+def _sync_adjustments(
+    ctx: CommandContext,
+    order: SalesOrderRow | None,
+    rows: list[ShipmentLineRow],
+    exclude: uuid.UUID | None,
+) -> list[ShipmentLineRow]:
+    """商品列之後接上訂單每一個還沒出完金額的調整列（平台折扣），使用者與 `ship_order(lines=…)`
+    都拿不掉；已出的調整金額以已過帳出貨單的金額計算（不看 `shipped_qty`）。"""
+    items = [r for r in rows if r.line_kind == "item"]
+    if order is None:
+        return items
+    adjustments = [r for r in orders.order_lines(ctx, order) if r.line_kind != "item"]
+    if not adjustments:
+        return items
+    sources = _order_sources(ctx, order)
+    done = _shipped(ctx, [r.id for r in adjustments], exclude)
+    kept = {r.source_line_id: r for r in rows if r.line_kind != "item"}
+    out = list(items)
+    for src in adjustments:
+        left = sources[src.id].amount - done.get(src.id, invoicing.ZERO).amount
+        if left != 0:
+            out.append(kept.get(src.id) or _adjustment_row(src))
     return out
 
 
@@ -246,7 +292,7 @@ def _check_limits(
     wanted: dict[uuid.UUID, Decimal] = {}
     first: dict[uuid.UUID, ShipmentLineRow] = {}
     for r in rows:
-        if r.source_line_id is None:
+        if r.source_line_id is None or r.line_kind != "item":
             continue
         wanted[r.source_line_id] = wanted.get(r.source_line_id, Decimal(0)) + Decimal(r.qty)
         first.setdefault(r.source_line_id, r)
@@ -319,24 +365,69 @@ def _shipped(
     }
 
 
+def _adjustment_amounts(
+    order_lines: dict[uuid.UUID, Any],
+    sources: dict[uuid.UUID, invoicing.Source],
+    done: dict[uuid.UUID, invoicing.Source],
+    rows: list[ShipmentLineRow],
+    net_cents: list[int],
+    i: int,
+) -> tuple[int, int, int, int]:
+    """調整列：依「這張同稅別商品未稅 ÷ 訂單同稅別商品未稅」比例；出完這個稅別最後一件商品的
+    那一張取「調整列 − 已出」。一般的列不超過剩下的金額。"""
+    row = rows[i]
+    src, prior = sources[row.source_line_id], done.get(row.source_line_id, invoicing.ZERO)  # type: ignore[index]
+    kind = row.tax_type
+    same = [r for r in order_lines.values() if r.line_kind == "item" and r.tax_type == kind]
+    mine: dict[uuid.UUID, Decimal] = {}
+    ship_net = 0
+    for j, r in enumerate(rows):
+        if r.line_kind == "item" and r.source_line_id is not None and r.tax_type == kind:
+            mine[r.source_line_id] = mine.get(r.source_line_id, Decimal(0)) + Decimal(r.qty)
+            ship_net += net_cents[j]
+    final = all(Decimal(r.shipped_qty) + mine.get(r.id, Decimal(0)) >= Decimal(r.qty) for r in same)
+    whole = sum(sources[r.id].net_cents for r in same)
+    ratio = Decimal(ship_net) / Decimal(whole) if whole else Decimal(0)
+    out = []
+    for full, used in (
+        (src.amount, prior.amount),
+        (src.net_cents, prior.net_cents),
+        (src.net, prior.net),
+        (src.tax, prior.tax),
+    ):
+        left = full - used
+        out.append(left if final else invoicing.cap(round_half_up(Decimal(full) * ratio), left))
+    return out[0], out[1], out[2], out[3]
+
+
 def compute_amounts(
     ctx: CommandContext, doc: ShipmentRow, rows: list[ShipmentLineRow], order: SalesOrderRow | None
 ) -> invoicing.Amounts:
-    """有來源的列依訂單明細比例（`invoicing.proportional`），直接開的列以 `compute_totals`。"""
+    """有來源的商品列依訂單明細比例（`invoicing.proportional`），調整列見
+    `_adjustment_amounts`，直接開的列以 `compute_totals`。"""
     n = len(rows)
     cents, net_cents, net, tax = [0] * n, [0] * n, [0] * n, [0] * n
     sourced = [i for i, r in enumerate(rows) if r.source_line_id is not None]
     if sourced:
         assert order is not None
+        sources = _order_sources(ctx, order)
+        done = _shipped(ctx, [rows[i].source_line_id for i in sourced], doc.id)  # type: ignore[misc]
+        items = [i for i in sourced if rows[i].line_kind == "item"]
         part = invoicing.proportional(
-            [(rows[i].source_line_id, Decimal(rows[i].qty), rows[i].tax_type) for i in sourced],  # type: ignore[misc]
-            _order_sources(ctx, order),
-            _shipped(ctx, [rows[i].source_line_id for i in sourced], doc.id),  # type: ignore[misc]
+            [(rows[i].source_line_id, Decimal(rows[i].qty), rows[i].tax_type) for i in items],  # type: ignore[misc]
+            sources,
+            done,
             doc.price_includes_tax,
         )
-        for j, i in enumerate(sourced):
+        for j, i in enumerate(items):
             cents[i], net_cents[i] = part.cents[j], part.net_cents[j]
             net[i], tax[i] = part.net[j], part.tax[j]
+        order_lines = _order_lines(ctx, order)
+        for i in sourced:
+            if rows[i].line_kind != "item":
+                cents[i], net_cents[i], net[i], tax[i] = _adjustment_amounts(
+                    order_lines, sources, done, rows, net_cents, i
+                )
     direct = [i for i in range(n) if rows[i].source_line_id is None]
     if direct:
         subset = [rows[i] for i in direct]
@@ -403,7 +494,7 @@ def create(ctx: CommandContext, body: dict[str, Any]) -> str:
         prefill(ctx, order) if order is not None else []
     )
     source = _order_lines(ctx, order) if order is not None else None
-    rows = _lines(ctx, raw, source, house)
+    rows = _sync_adjustments(ctx, order, _lines(ctx, raw, source, house), None)
     if source is not None:
         _check_limits(rows, source)
     doc = docs.new_doc(
@@ -468,6 +559,7 @@ def update(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int)
     if "lines" in body:
         source = _order_lines(ctx, order) if order is not None else None
         rows = _lines(ctx, dl.raw_lines(body), source, doc.warehouse_id)
+        rows = _sync_adjustments(ctx, order, rows, doc.id)
         if source is not None:
             _check_limits(rows, source)
         docs.replace_lines(ctx, ShipmentLineRow, doc, rows)
@@ -566,7 +658,7 @@ def _apply_to_order(
     """訂單明細的已出數量加上（`sign=-1` 時扣回）這張的數量，並更新訂單狀態。"""
     delta: dict[uuid.UUID, Decimal] = {}
     for r in rows:
-        if r.source_line_id is not None:
+        if r.source_line_id is not None and r.line_kind == "item":
             delta[r.source_line_id] = delta.get(r.source_line_id, Decimal(0)) + Decimal(r.qty)
     lines = orders.order_lines(ctx, order)
     for line in lines:
@@ -660,7 +752,23 @@ def post_doc(ctx: CommandContext, doc: ShipmentRow) -> None:
     elif doc.customer_id is None:
         raise Problem(422, "customer_required", "請先選擇客戶再確認出貨")
     rows = dl.lines_of(ctx, ShipmentLineRow, doc)
-    if not rows:
+    synced = _sync_adjustments(ctx, order, rows, doc.id)
+    if [r.id for r in synced] != [r.id for r in rows]:
+        # 草稿之後其他出貨單過帳，調整列要補上或拿掉（逐列增刪，不重寫商品列）
+        keep = {r.id for r in synced}
+        for r in rows:
+            if r.id not in keep:
+                ctx.db.delete(r)
+        last = max((r.line_no for r in rows), default=0)
+        existing = {r.id for r in rows}
+        for r in synced:
+            if r.id not in existing:
+                last += 1
+                r.workspace_id, r.doc_id, r.line_no = doc.workspace_id, doc.id, last
+                ctx.db.add(r)
+        ctx.db.flush()
+        rows = dl.lines_of(ctx, ShipmentLineRow, doc)
+    if not any(r.line_kind == "item" for r in rows):
         raise dl.payload_invalid("出貨單沒有明細")
     if order is not None:
         _check_limits(rows, _order_lines(ctx, order))

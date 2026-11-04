@@ -14,7 +14,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import BigInteger, Numeric
+from sqlalchemy import BigInteger, Column, Numeric
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlmodel import Field, SQLModel
 
@@ -92,6 +92,10 @@ class ReturnRow(DocHeader, table=True):
     adjustment_result: str | None = None
     adjustment_no: str | None = None
     adjustment_date: date | None = None
+    deposit_applied: list[dict[str, Any]] = Field(
+        default_factory=list,
+        sa_column=Column(JSONB, nullable=False, server_default="[]"),
+    )
 
 
 class ReturnLineRow(DocLine, table=True):

@@ -10,7 +10,9 @@
   `sales.deposit_invoice_voided` 沖掉前一張再寫新的；請求 `status = done` 並記下號碼。
 - `voided`：`deposit` 寫 `sales.deposit_invoice_voided`（`reverses_event_id` 指回尚未沖回的
   `sales.deposit_invoiced`，payload 同開立、`invoice_no` 是被作廢的號碼）並清除訂金的發票號碼、
-  狀態回到 `requested`；`sale` 只在出貨單記 `invoice_voided_at`，不寫事件。
+  狀態回到 `requested`；`sale` 只在出貨單記 `invoice_voided_at`，不寫事件。作廢的號碼不是目前的
+  號碼（例如註銷重開後才收到舊號碼的作廢）時不做任何事。作廢事件的 `occurred_on` 是作廢當天
+  （台北日期）。
 - `adjusted`：寫回退回單的 `adjustment_result`（`voided|allowance`）、號碼與日期；請求
   `status = done`。
 發票號碼一律經 `purchasing.receipts.invoice_no` 正規化（NFKC、去空白、轉大寫，`[A-Z]{2}\\d{8}`）。
@@ -122,7 +124,7 @@ def _void_deposit_invoice(
         dl.doc_ref(order),
         _deposit_payload(order, dep, number, dep.invoice_date),
         reverses_event_id=original.id if original is not None else None,
-        occurred_on=dep.invoice_date or dl.today(ctx),
+        occurred_on=dl.today(ctx),
     )
 
 
@@ -172,12 +174,13 @@ def voided(ctx: CommandContext, request_id: int, invoice_no: str) -> str:
     request = _request(ctx, request_id)
     if request.kind == "sale":
         shipment = _shipment(ctx, request)
-        shipment.invoice_voided_at = ctx.now
-        docs.touch(ctx, shipment)
+        if shipment.invoice_no == number:
+            shipment.invoice_voided_at = ctx.now
+            docs.touch(ctx, shipment)
         target = ("shipment", shipment.id)
     elif request.kind == "deposit":
         dep, order = _deposit(ctx, request)
-        if dep.invoice_no is not None:
+        if dep.invoice_no == number:
             _void_deposit_invoice(ctx, dep, order, number)
             dep.invoice_no, dep.invoice_date = None, None
             dep.status = deposits.REQUESTED

@@ -379,7 +379,9 @@ def test_ship_order_and_tracking(
     [ship_view] = view.shipments
     assert (ship_view.id, ship_view.carrier, ship_view.tracking_no) == (sid, "新竹物流", "A1")
     with Session(prod_engine) as db:
-        assert sales_api.shipment_invoice_nos(db, uuid.UUID(company), sid) == []
+        assert sales_api.shipment_invoice_nos(db, uuid.UUID(company), [sid, uuid.uuid4()]) == {
+            sid: None
+        }
     # 倉管可以確認出貨，不能開出貨單
     keeper = ErpUser(erp_app.app, prod_engine, "keeper@example.com")
     add_member(prod_engine, keeper, company, "warehouse")
@@ -414,3 +416,74 @@ def test_due_date_and_remainder_rules():
     done = {key: invoicing.Source(Decimal(1), 100, 100, 3, 0)}
     got = invoicing.proportional([(key, Decimal(1), "zero_rated")], source, done, True)
     assert (got.net, got.tax) == ([0], [0])
+
+
+def _channel_order(owner: ErpUser, prod_engine: Engine, prod_settings: Settings, company: str):
+    """A 100 元＋B 900 元、平台負擔折扣 300 元（含稅）的官網訂單，回傳 (訂單 id, A 列, B 列)。"""
+    from datetime import datetime
+    from decimal import Decimal
+
+    from src.modules.erp.sales.api import ChannelOrder, ChannelOrderLine
+
+    channel = owner.channel()
+    order = ChannelOrder(
+        channel_account_id=uuid.UUID(channel),
+        channel_order_no=f"W-{uuid.uuid4().hex[:6]}",
+        placed_at=datetime.now(TAIPEI),
+        lines=[
+            ChannelOrderLine(qty=Decimal(1), unit_price_minor=10000, item_code="A-1"),
+            ChannelOrderLine(qty=Decimal(1), unit_price_minor=90000, item_code="B-1"),
+        ],
+        order_total=700,
+        buyer={"name": "王小明", "phone": None, "email": None, "address": None},
+        platform_discount=300,
+    )
+    with erp_ctx(prod_engine, prod_settings, company) as ctx:
+        result = sales_api.create_channel_order(ctx, order)
+    so = str(result.order_id)
+    lines = owner.doc(SALES_ORDERS, so)["lines"]
+    a, b = (next(line for line in lines if line["item_code"] == code) for code in ("A-1", "B-1"))
+    assert any(line["line_kind"] == "adjustment" for line in lines)
+    return so, a, b
+
+
+def _channel_setup(owner: ErpUser) -> str:
+    company = owner.ready()
+    main = owner.main_warehouse()
+    for code, price in (("A-1", 10000), ("B-1", 90000)):
+        owner.stock(owner.item(code, code=code, sale_price_minor=price), main, "5")
+    return company
+
+
+def test_platform_discount_split_across_shipments(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings
+):
+    """平台折扣依同稅別商品未稅比例分到每一張出貨單，出完最後一件的那一張取餘額；沒有負數。"""
+    company = _channel_setup(owner)
+    so, a, b = _channel_order(owner, prod_engine, prod_settings, company)
+    first = owner.ship(so, {a["id"]: "1"})
+    doc = owner.doc(SHIPMENTS, first)
+    assert [line["line_kind"] for line in doc["lines"]] == ["item", "adjustment"]
+    assert owner.doc(SALES_ORDERS, so)["status"] == "partially_shipped"
+    second = owner.ship(so, {b["id"]: "1"})
+    totals = []
+    for sh in (first, second):
+        [event] = _events(prod_engine, "sales.shipment_posted", sh)
+        totals.append(event["payload"]["total"])
+    # 第一張約分到 10% 的折扣（各欄依未稅比例四捨五入），第二張取餘額；合計等於訂單
+    assert sum(totals) == 700 and min(totals) >= 0 and 60 < totals[0] < 100
+    assert owner.doc(SALES_ORDERS, so)["status"] == "shipped"
+
+
+def test_platform_discount_cannot_be_dropped(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings
+):
+    """`ship_order(lines=[只有商品列])` 仍整筆帶上平台折扣。"""
+    company = _channel_setup(owner)
+    so, a, b = _channel_order(owner, prod_engine, prod_settings, company)
+    lines = [{"source_line_id": x["id"], "item_id": x["item_id"], "qty": "1"} for x in (a, b)]
+    with erp_ctx(prod_engine, prod_settings, company) as ctx:
+        sid = sales_api.ship_order(ctx, uuid.UUID(so), _today(ctx), lines=lines)
+    [event] = _events(prod_engine, "sales.shipment_posted", str(sid))
+    assert event["payload"]["total"] == 700
+    assert owner.doc(SALES_ORDERS, so)["status"] == "shipped"
