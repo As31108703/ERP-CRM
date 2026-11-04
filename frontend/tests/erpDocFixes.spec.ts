@@ -119,7 +119,7 @@ describe("erp document review fixes", () => {
     expect(text).not.toContain("zz-uuid");
     expect(wrapper.get("[data-testid=doc-warnings]").text()).not.toContain("something_new");
     expect(wrapper.get("[data-testid=hdr-customer_id]").element.closest("label")!.textContent).not.toContain("*");
-    expect(wrapper.get("[data-testid=doc-void]").exists()).toBe(true);
+    expect(wrapper.find("[data-testid=doc-void]").exists()).toBe(true);
   });
 
   it("deal lost without version shows message and count card shows lot", async () => {
