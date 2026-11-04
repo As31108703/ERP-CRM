@@ -46,6 +46,9 @@ class Command:
     simulation_only: bool = False
     # 只在雲端部署提供（例如記帳事務所）；自架版一律 404 not_available_in_production
     cloud_only: bool = False
+    # 命令的白話動作名稱（例如「封存客戶」），給稽核紀錄的「動作」篩選與句子使用；
+    # 由命令自己宣告，不另外維護對照表
+    label: str | None = None
 
 
 # action → (宣告的模組, 命令)；同一模組重新載入時取代原本的宣告

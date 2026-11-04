@@ -419,8 +419,11 @@ export interface AuditEntry {
   firm: { id: string; name: string | null } | null;
   event: string;
   event_kind: string | null;
+  /** 驗證事件的固定說明，或命令宣告的白話動作名稱（例如「封存客戶」）；沒有時為 null。 */
   event_label: string | null;
   target_kind: string | null;
+  /** 後端登記的目標名詞（`audit.register_target`）；未登記時為 null。 */
+  target_label: string | null;
   target_id: string | null;
   changes: Record<string, unknown> | null;
   ip: string | null;

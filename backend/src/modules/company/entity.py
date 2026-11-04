@@ -29,9 +29,11 @@ COMMANDS: tuple[Command, ...] = (
     Command("company.invite", "company:manage_members", "create"),
     Command("company.member_update", "company:manage_members", "update"),
     # 移除成員是成員資格的狀態轉換（status → removed），紀錄保留
-    Command("company.member_remove", "company:manage_members", "transition"),
+    Command("company.member_remove", "company:manage_members", "transition", label="移除成員"),
     # 作廢邀請：記下 revoked_at，紀錄保留
-    Command("company.invitation_revoke", "company:manage_members", "transition"),
+    Command(
+        "company.invitation_revoke", "company:manage_members", "transition", label="作廢成員邀請"
+    ),
 )
 
 # 稽核紀錄記錄公司資料（`company.update`）的名稱與產業差異

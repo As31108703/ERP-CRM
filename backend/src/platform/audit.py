@@ -219,6 +219,22 @@ def _tracked_changes(db: Session, target_id: str | None) -> dict | None:
     return None
 
 
+# --- 目標名詞 --------------------------------------------------------------------------
+
+# target_kind → 白話名詞（例如 "item" → "商品"）；由各模組在載入時登記
+_TARGETS: dict[str, str] = {}
+
+
+def register_target(kind: str, noun: str) -> None:
+    """登記稽核目標種類的白話名詞。同名重複登記時取代原本的設定。"""
+    _TARGETS[kind] = noun
+
+
+def target_noun(kind: str | None) -> str | None:
+    """目標種類的白話名詞；未登記或沒有目標時為 None。"""
+    return _TARGETS.get(kind) if kind is not None else None
+
+
 # --- 寫入 ------------------------------------------------------------------------------
 
 

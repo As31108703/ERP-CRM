@@ -5,9 +5,10 @@
 
 每筆只回傳結構化資料，白話說明由前端產生：
 `{at, actor:{id,display_name}, firm:{id,name}|null, event, event_kind, event_label,
-target_kind, target_id, changes, ip, user_agent}`
+target_kind, target_label, target_id, changes, ip, user_agent}`
 - `event_kind`：命令事件取自命令表的類型；驗證事件固定為 "auth"；
-- `event_label`：只有驗證事件才有固定的中文說明，命令事件為 null。
+- `event_label`：驗證事件為固定的中文說明；命令事件為命令宣告的 `label`（沒有宣告為 null）；
+- `target_label`：目標種類登記的白話名詞（`audit.register_target`），未登記為 null。
 """
 
 import base64
@@ -100,6 +101,15 @@ def _event_kind(event: str) -> str | None:
         return None
 
 
+def _event_label(event: str) -> str | None:
+    if event in audit.AUTH_EVENTS:
+        return audit.AUTH_EVENTS[event]
+    try:
+        return commands.get(event).label
+    except KeyError:
+        return None
+
+
 def _item(row: Any) -> dict[str, Any]:
     return {
         "at": clock.iso(row.at),
@@ -113,8 +123,9 @@ def _item(row: Any) -> dict[str, Any]:
         ),
         "event": row.event,
         "event_kind": _event_kind(row.event),
-        "event_label": audit.AUTH_EVENTS.get(row.event),
+        "event_label": _event_label(row.event),
         "target_kind": row.target_kind,
+        "target_label": audit.target_noun(row.target_kind),
         "target_id": row.target_id,
         "changes": row.changes,
         "ip": row.ip,

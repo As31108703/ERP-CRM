@@ -82,14 +82,14 @@ commands.register(
     ),
     Command("followup.create", "crm:write", "create"),
     Command("quote.create", "crm:write", "create"),
-    Command("quote.issue", "crm:write", "transition"),
-    Command("quote.confirm", "crm:write", "transition"),
-    # 正式模式的封存與還原（不提供刪除）；模擬模式沒有這兩個路由
-    *(
-        Command(f"{COLLECTIONS[collection]}.{verb}", "crm:write", "transition")
-        for collection in PRODUCTION_COLLECTIONS
-        for verb in ("archive", "restore")
-    ),
+    Command("quote.issue", "crm:write", "transition", label="開立報價"),
+    Command("quote.confirm", "crm:write", "transition", label="確認報價"),
+    # 正式模式的封存與還原（不提供刪除）；模擬模式沒有這兩個路由。
+    # PRODUCTION_COLLECTIONS 新增集合時一併宣告（未宣告的命令在正式模式一律 404）
+    Command("customer.archive", "crm:write", "transition", label="封存客戶"),
+    Command("customer.restore", "crm:write", "transition", label="還原客戶"),
+    Command("contact.archive", "crm:write", "transition", label="封存聯絡人"),
+    Command("contact.restore", "crm:write", "transition", label="還原聯絡人"),
 )
 register_seeder(MODULE, service.seed_crm, order=SEED_CRM)
 

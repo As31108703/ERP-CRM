@@ -36,20 +36,64 @@ COMMANDS: tuple[Command, ...] = (
     Command("firm.accept", "auth:write", "system", cloud_only=True),
     Command("firm.member_invite", "auth:write", "create", cloud_only=True),
     # 移出事務所：status → removed，紀錄保留
-    Command("firm.member_remove", "auth:write", "transition", cloud_only=True),
+    Command(
+        "firm.member_remove", "auth:write", "transition", cloud_only=True, label="移除事務所同仁"
+    ),
     Command("firm.engagement_invite", "auth:write", "create", cloud_only=True),
-    Command("firm.engagement_invite_revoke", "auth:write", "transition", cloud_only=True),
-    Command("firm.engagement_accept", "auth:write", "transition", cloud_only=True),
-    Command("firm.engagement_decline", "auth:write", "transition", cloud_only=True),
+    Command(
+        "firm.engagement_invite_revoke",
+        "auth:write",
+        "transition",
+        cloud_only=True,
+        label="撤回委任邀請",
+    ),
+    Command(
+        "firm.engagement_accept",
+        "auth:write",
+        "transition",
+        cloud_only=True,
+        label="事務所接受委任",
+    ),
+    Command(
+        "firm.engagement_decline",
+        "auth:write",
+        "transition",
+        cloud_only=True,
+        label="事務所拒絕委任",
+    ),
     Command("firm.engagement_assign", "auth:write", "update", cloud_only=True),
-    Command("firm.engagement_end", "auth:write", "transition", cloud_only=True),
+    Command(
+        "firm.engagement_end", "auth:write", "transition", cloud_only=True, label="事務所結束委任"
+    ),
     Command("engagement.invite", "company:manage_engagements", "create", cloud_only=True),
     Command(
-        "engagement.invite_revoke", "company:manage_engagements", "transition", cloud_only=True
+        "engagement.invite_revoke",
+        "company:manage_engagements",
+        "transition",
+        cloud_only=True,
+        label="收回委任邀請",
     ),
-    Command("engagement.accept", "company:manage_engagements", "transition", cloud_only=True),
-    Command("engagement.decline", "company:manage_engagements", "transition", cloud_only=True),
-    Command("engagement.end", "company:manage_engagements", "transition", cloud_only=True),
+    Command(
+        "engagement.accept",
+        "company:manage_engagements",
+        "transition",
+        cloud_only=True,
+        label="接受記帳委任",
+    ),
+    Command(
+        "engagement.decline",
+        "company:manage_engagements",
+        "transition",
+        cloud_only=True,
+        label="拒絕記帳委任",
+    ),
+    Command(
+        "engagement.end",
+        "company:manage_engagements",
+        "transition",
+        cloud_only=True,
+        label="結束記帳委任",
+    ),
 )
 
 

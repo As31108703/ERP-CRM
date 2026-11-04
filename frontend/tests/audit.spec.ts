@@ -18,6 +18,7 @@ function entry(over: Record<string, unknown> = {}) {
     event_kind: "update",
     event_label: null,
     target_kind: "customer",
+    target_label: null,
     target_id: "c1",
     changes: null,
     ip: "203.0.113.5",
@@ -144,6 +145,39 @@ describe("audit page", () => {
     const ctx = { firmName: () => null, targetName: () => null };
     expect(auditSentence(entry({ event: "company.switch", event_kind: "system", target_kind: "company", target_id: "x" }), ctx)).toBe("王小明進入了這家公司");
     expect(auditSentence(entry({ event: "company.accept", event_kind: "system", target_kind: "member", target_id: "a9" }), ctx)).toBe("王小明加入了這家公司");
+  });
+
+  it("action filter uses event_label", async () => {
+    stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": session(),
+      "/api/v1/workspace/view": roleView("owner"),
+      "/api/v1/company/audit?limit=50": {
+        items: [
+          entry({ event: "customer.archive", event_kind: "transition", event_label: "封存客戶", target_label: "客戶" }),
+          entry({ event: "customer.restore", event_kind: "transition", event_label: "還原客戶", target_label: "客戶" }),
+        ],
+        next_cursor: null,
+      },
+      "/api/v1/company/members": { members: [] },
+      "/api/v1/company/engagements": { engagements: [], outgoing: [] },
+      "/api/v1/crm/records?collection=customers&include_archived=true&limit=200": {
+        items: [customer("c1", { name: "好客商行" })],
+        next_cursor: null,
+      },
+    });
+    const { wrapper } = await mountApp("/company/audit");
+    const options = wrapper.get("[data-testid=audit-filter-event]").findAll("option");
+    expect(options.map((o) => o.attributes("value"))).toEqual(["", "customer.archive", "customer.restore"]);
+    expect(options.slice(1).map((o) => o.text())).toEqual(["封存客戶", "還原客戶"]);
+    const ctx = { firmName: () => null, targetName: () => "好客商行" };
+    expect(auditSentence(entry({ event: "customer.archive", event_kind: "transition", event_label: "封存客戶" }), ctx)).toBe("王小明封存客戶『好客商行』");
+    expect(wrapper.text()).toContain("王小明封存客戶『好客商行』");
+  });
+
+  it("target noun comes from target_label", () => {
+    const ctx = { firmName: () => null, targetName: () => null };
+    expect(auditSentence(entry({ event: "widget.create", event_kind: "create", target_kind: "widget", target_label: "小工具" }), ctx)).toBe("王小明新增了小工具");
   });
 
   it("sentence verbs follow event_kind", () => {

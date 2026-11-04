@@ -3,7 +3,7 @@ import { createPinia, setActivePinia } from "pinia";
 import { vi, type Mock } from "vitest";
 import { createMemoryHistory } from "vue-router";
 import App from "../src/App.vue";
-import { setCompanyId, setMode, setSession } from "../src/api/client";
+import { setCompanyId, setMode, setSession, setSessionId } from "../src/api/client";
 import { createAppRouter } from "../src/router";
 import { json } from "./overviewHarness";
 // 先載入延遲載入的帳號頁，路由切換時不必等模組轉譯
@@ -104,6 +104,7 @@ export function resetClient(): void {
   setActivePinia(createPinia());
   setMode("simulation");
   setCompanyId(null);
+  setSessionId(null);
   setSession({ csrf: "", version: 0 });
   window.sessionStorage.clear();
 }
