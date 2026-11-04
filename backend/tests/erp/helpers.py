@@ -34,6 +34,10 @@ QUOTES = "/api/v1/sales/quotes"
 SALES_ORDERS = "/api/v1/sales/sales-orders"
 CHANNELS = "/api/v1/sales/channel-accounts"
 DEALS = "/api/v1/crm/deals"
+MEMBERS = "/api/v1/retail/members"
+PRICE_RULES = "/api/v1/retail/price-rules"
+STORE_SALES = "/api/v1/retail/store-sales"
+IMPORTS = "/api/v1/imports"
 
 
 class ErpUser(User):
@@ -148,6 +152,30 @@ class ErpUser(User):
 
     def channel(self, name: str = "官網") -> str:
         return self.create_doc(CHANNELS, {"kind": "website", "display_name": name})
+
+    # --- 零售（Task 12） ----------------------------------------------------------------
+
+    def upload_import(
+        self, kind: str, data: bytes, params: dict[str, Any], file_name: str = "sales.csv"
+    ) -> str:
+        """上傳匯入檔，回傳批次 id。"""
+        import base64
+
+        body = {
+            "file_name": file_name,
+            "content_base64": base64.b64encode(data).decode(),
+            "params": params,
+        }
+        return self.create_doc(f"{IMPORTS}/{kind}/upload", body)
+
+    def import_batch(self, batch_id: str) -> dict[str, Any]:
+        return self.ok(self.get(f"{IMPORTS}/batches/{batch_id}"))
+
+    def import_verb(
+        self, batch_id: str, verb: str, body: dict[str, Any] | None = None
+    ) -> httpx.Response:
+        """`POST /imports/batches/{id}/{verb}`（mapping、skip、recheck、confirm）。"""
+        return self.post(f"{IMPORTS}/batches/{batch_id}/{verb}", body or {})
 
 
 @contextmanager
