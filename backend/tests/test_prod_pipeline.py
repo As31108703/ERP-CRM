@@ -99,7 +99,7 @@ def test_identity_check_order(app, prod_engine: Engine):
         "auth_required",
     )
     # 關閉的命令在任何身分檢查之前就是 404
-    assert error(anon.post("/api/v1/crm/deals", json={})) == (404, "not_available_in_production")
+    assert error(anon.post("/api/v1/crm/cases", json={})) == (404, "not_available_in_production")
     a = User(app, prod_engine, "a@example.com")
     a.create_company(TAX_IDS[0])
     # 已登入：Origin 與 CSRF 在公司之前檢查

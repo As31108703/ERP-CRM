@@ -1,5 +1,6 @@
 """crm 模組的 HTTP 路由、命令表與模組登錄。"""
 
+import uuid
 from collections.abc import Callable
 from typing import Any
 
@@ -10,7 +11,7 @@ from src.modules.catalog.seed import SEED_CRM, register_seeder
 from src.modules.crm import invariants, service, snapshot
 from src.modules.crm import records as crm_records
 from src.modules.crm.entity import CrmRecordRow
-from src.platform import commands, records, registry
+from src.platform import audit, commands, records, registry
 from src.platform.commands import Command
 from src.platform.context import CommandContext
 from src.platform.pipeline import (
@@ -31,8 +32,19 @@ COLLECTIONS: dict[str, str] = {
     "deals": "deal",
     "cases": "case",
 }
-# 正式模式開放的集合（與 SPEC.production_collections 相同），有封存與還原
-PRODUCTION_COLLECTIONS = ("customers", "contacts")
+# 正式模式開放的集合（與 SPEC.production_collections 相同），有封存與還原；
+# 商機自子專案 2 起開放（§5.8）
+PRODUCTION_COLLECTIONS = ("customers", "contacts", "deals")
+
+# 集合 → 讀取 API 每一筆額外的欄位（例如銷售模組在商機加上 suggest_deal_lost），由其他模組
+# 以 `register_record_extra` 登記，crm 不知道它們的存在
+RecordExtra = Callable[[CommandContext, list[CrmRecordRow]], dict[uuid.UUID, dict[str, Any]]]
+_RECORD_EXTRAS: dict[str, RecordExtra] = {}
+
+
+def register_record_extra(collection: str, fn: RecordExtra) -> None:
+    """登記 `GET /records?collection=…` 每一筆的額外欄位；同一集合重複登記時取代。"""
+    _RECORD_EXTRAS[collection] = fn
 
 
 def _generic(action: str, collection: str) -> Handler:
@@ -68,7 +80,7 @@ SPEC = registry.ModuleSpec(
     ),
     # 通用紀錄（含 projects 的 tasks、milestones）由 crm 的快照輸出
     id_paths=(*RECORD_COLLECTIONS, "deals.followups", "quotes"),
-    # 正式模式只開放客戶與聯絡人；商機、案件、追蹤、報價是模擬幣流程，留到子專案 2 改寫
+    # 正式模式開放客戶、聯絡人與商機（含跟進）；案件與模擬報價是模擬幣流程，正式模式不提供
     production_ready=True,
     production_collections=PRODUCTION_COLLECTIONS,
 )
@@ -90,7 +102,10 @@ commands.register(
     Command("customer.restore", "crm:write", "transition", label="還原客戶"),
     Command("contact.archive", "crm:write", "transition", label="封存聯絡人"),
     Command("contact.restore", "crm:write", "transition", label="還原聯絡人"),
+    Command("deal.archive", "crm:write", "transition", label="封存商機"),
+    Command("deal.restore", "crm:write", "transition", label="還原商機"),
 )
+audit.register_target("deal", "商機")
 register_seeder(MODULE, service.seed_crm, order=SEED_CRM)
 
 router = APIRouter(prefix="/api/v1/crm")
@@ -221,7 +236,10 @@ def list_records(
         cursor=cursor or None,
         limit=limit,
     )
-    return {"items": [record_item(r) for r in rows], "next_cursor": next_cursor}
+    extra = _RECORD_EXTRAS.get(collection)
+    extras = extra(ctx, rows) if extra is not None else {}
+    items = [{**record_item(r), **extras.get(r.id, {})} for r in rows]
+    return {"items": items, "next_cursor": next_cursor}
 
 
 @router.post("/deals/{deal_id}/followups")

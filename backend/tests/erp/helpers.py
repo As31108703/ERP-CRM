@@ -30,6 +30,10 @@ ORDERS = "/api/v1/purchasing/orders"
 RECEIPTS = "/api/v1/purchasing/receipts"
 RETURNS = "/api/v1/purchasing/returns"
 REPLENISHMENT = "/api/v1/purchasing/replenishment"
+QUOTES = "/api/v1/sales/quotes"
+SALES_ORDERS = "/api/v1/sales/sales-orders"
+CHANNELS = "/api/v1/sales/channel-accounts"
+DEALS = "/api/v1/crm/deals"
 
 
 class ErpUser(User):
@@ -126,6 +130,24 @@ class ErpUser(User):
         """`PATCH {base}/{id}`，自動帶單據目前的 row_version。"""
         version = self.doc(base, doc_id)["row_version"]
         return self.patch(f"{base}/{doc_id}", body, record_version=version)
+
+    # --- 銷售（Task 10） ----------------------------------------------------------------
+
+    def available(self, item: str) -> str | None:
+        """商品的可售量（勞務與找不到的商品為 None）。"""
+        rows = self.ok(self.get(f"/api/v1/inventory/available?item_ids={item}"))["items"]
+        return rows[0]["available"] if rows else None
+
+    def deal(self, customer: str, name: str = "年度合約", **fields: Any) -> str:
+        body = {"name": name, "customer_id": customer, "status": "new", **fields}
+        return self.create_doc(DEALS, body)
+
+    def deal_item(self, deal: str) -> dict[str, Any]:
+        rows = self.ok(self.get("/api/v1/crm/records?collection=deals&include_archived=true"))
+        return next(r for r in rows["items"] if r["id"] == deal)
+
+    def channel(self, name: str = "官網") -> str:
+        return self.create_doc(CHANNELS, {"kind": "website", "display_name": name})
 
 
 @contextmanager

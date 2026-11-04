@@ -3,7 +3,9 @@
 - 單價與明細小計以整數「分」計；單據的未稅、稅額、含稅以整數「元」計，依稅別分組，
   各組以 `round_dollars` 取整後，含稅單據用 `split_inclusive`、未稅單據用 `add_tax`。
 - 明細折扣：折扣百分比或折扣後單價（有折扣後單價時用它）。
-- 整張折扣（元）依各明細的**未稅金額比例**分攤（R-F17）；未稅單據的未稅金額就是明細小計，
+- 明細另可有折扣金額（`discount_minor`，分），只從那一列扣除，在整張折扣之前；
+- 整張折扣（元）依各明細的**未稅金額比例**分攤（R-F17），調整列（`adjustment`，例如平台負擔的
+  折扣）與金額不為正的列不參與分攤；未稅單據的未稅金額就是明細小計，
   含稅單據的應稅明細以 `小計 ÷ (1 + 稅率)` 換算（四捨五入到分），零稅率與免稅明細不換算。
 - 折扣的合法範圍只在這裡檢查（`_check_line_discount`、`_check_order_discount`），不合法時
   422 `discount_invalid`：折扣百分比 0–100、折扣後單價不能是負數、整張折扣不能是負數或超過
@@ -51,6 +53,10 @@ class LineAmountIn:
     tax_type: TaxType
     discount_pct: Decimal | None = None
     discounted_unit_price_minor: int | None = None
+    # 明細的折扣金額（分），只從這一列扣除，在整張折扣分攤之前
+    discount_minor: int = 0
+    # 調整列（例如平台負擔的折扣，金額為負）：不分攤整張折扣（權重為 0）
+    adjustment: bool = False
 
 
 # --- 折扣檢查（唯一的地方） ------------------------------------------------------------
@@ -75,6 +81,8 @@ def _check_line_discount(line: LineAmountIn) -> None:
     price = line.discounted_unit_price_minor
     if price is not None and require_int(price, "折扣後單價") < 0:
         raise _discount_invalid("折扣後單價不能是負數")
+    if require_int(line.discount_minor, "明細折扣") < 0:
+        raise _discount_invalid("明細折扣不能是負數")
 
 
 def _check_order_discount(order_discount: int, gross_cents: int) -> None:
@@ -99,12 +107,24 @@ def line_cents(line: LineAmountIn) -> int:
         return round_half_up(amount)
 
 
-def _net_weight(cents: int, tax_type: TaxType, price_includes_tax: bool, rate: Decimal) -> int:
-    """分攤整張折扣用的未稅金額（分）。"""
+def net_weight(
+    cents: int, tax_type: TaxType, price_includes_tax: bool, rate: Decimal = DEFAULT_TAX_RATE
+) -> int:
+    """分攤用的未稅金額（分）：含稅單據的應稅金額以 `÷ (1 + 稅率)` 換算，其他原樣。"""
     if not price_includes_tax or tax_type != "taxable":
         return cents
     with decimal_context():
         return round_half_up(Decimal(cents) / (1 + rate))
+
+
+def _after_line_discount(line: LineAmountIn) -> int:
+    """明細小計扣掉明細折扣金額（分）；折扣不能超過小計（調整列不能有明細折扣）。"""
+    cents = line_cents(line)
+    if line.discount_minor:
+        if line.adjustment or line.discount_minor > cents:
+            raise _discount_invalid("明細折扣不能超過這一列的金額")
+        cents -= line.discount_minor
+    return cents
 
 
 @dataclass(frozen=True)
@@ -127,13 +147,14 @@ def compute_totals(
 ) -> DocTotals:
     """單據合計。`order_discount` 是整張折扣（元），依未稅金額比例分攤到明細後扣除；
     `rate` 是營業稅率。折扣不合法時 422 discount_invalid。"""
-    gross = [line_cents(line) for line in lines]
-    _check_order_discount(order_discount, sum(gross))
+    gross = [_after_line_discount(line) for line in lines]
+    shared = [not line.adjustment and c > 0 for c, line in zip(gross, lines, strict=True)]
+    _check_order_discount(order_discount, sum(c for c, ok in zip(gross, shared, strict=True) if ok))
     discount = allocate(
         order_discount * 100,
         [
-            _net_weight(c, line.tax_type, price_includes_tax, rate)
-            for c, line in zip(gross, lines, strict=True)
+            net_weight(c, line.tax_type, price_includes_tax, rate) if ok else 0
+            for c, line, ok in zip(gross, lines, shared, strict=True)
         ],
     )
     after = [c - d for c, d in zip(gross, discount, strict=True)]
