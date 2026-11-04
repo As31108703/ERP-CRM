@@ -11,6 +11,8 @@ from src.modules.erp import modules as _modules  # noqa: F401
 from src.modules.erp.common.settings_router import router as settings_router
 from src.modules.erp.events_router import router as events_router
 from src.modules.erp.inventory import bootstrap as _inventory_bootstrap  # noqa: F401
+from src.modules.erp.inventory import count_import as _count_import  # noqa: F401
+from src.modules.erp.inventory.docs_router import router as inventory_docs_router
 from src.modules.erp.inventory.master_router import router as inventory_master_router
 from src.modules.erp.parties.router import router as parties_router
 from src.modules.erp.sales.channel_router import router as channel_router
@@ -23,6 +25,8 @@ ROUTERS: list[APIRouter] = [
     inventory_master_router,
     parties_router,
     channel_router,
+    # 庫存帳與庫存單據（§5.4）：期初開帳、調撥、調整、盤點，以及庫存查詢
+    inventory_docs_router,
     # 檔案匯入框架（§5.18 第 4 項）；各匯入種類由自己的模組以 register_kind 登記
     fileimport_router,
 ]
