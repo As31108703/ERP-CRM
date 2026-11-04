@@ -34,6 +34,8 @@ QUOTES = "/api/v1/sales/quotes"
 SALES_ORDERS = "/api/v1/sales/sales-orders"
 CHANNELS = "/api/v1/sales/channel-accounts"
 DEALS = "/api/v1/crm/deals"
+SHIPMENTS = "/api/v1/sales/shipments"
+SALES_RETURNS = "/api/v1/sales/returns"
 
 
 class ErpUser(User):
@@ -148,6 +150,30 @@ class ErpUser(User):
 
     def channel(self, name: str = "官網") -> str:
         return self.create_doc(CHANNELS, {"kind": "website", "display_name": name})
+
+    # --- 出貨與銷貨退回（Task 11） ------------------------------------------------------
+
+    def confirmed_order(self, customer: str, lines: list[dict[str, Any]], **fields: Any) -> str:
+        """建立並確認一張訂單，回傳訂單 id。"""
+        so = self.create_doc(SALES_ORDERS, {"customer_id": customer, "lines": lines, **fields})
+        res = self.verb(SALES_ORDERS, so, "confirm")
+        assert res.status_code == 200, res.text
+        return so
+
+    def ship(self, order: str, qty: dict[str, str] | None = None) -> str:
+        """由訂單轉出貨並過帳；`qty` 是「訂單明細 id → 這次出貨數量」，沒給時出完剩下的數量。"""
+        sh = self.create_doc(SHIPMENTS, {"source_kind": "sal_order", "source_id": order})
+        if qty is not None:
+            lines = [
+                {"source_line_id": line["source_line_id"], "item_id": line["item_id"], "qty": q}
+                for line in self.doc(SHIPMENTS, sh)["lines"]
+                if (q := qty.get(line["source_line_id"])) is not None
+            ]
+            res = self.update_doc(SHIPMENTS, sh, {"lines": lines})
+            assert res.status_code == 200, res.text
+        res = self.verb(SHIPMENTS, sh, "post")
+        assert res.status_code == 200, res.text
+        return sh
 
 
 @contextmanager

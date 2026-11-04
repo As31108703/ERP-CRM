@@ -1,0 +1,762 @@
+"""銷貨退回單（`SR`／`sal_return`，子專案 2 §5.8、§5.11、§5.12）。
+
+- 一張退回單對應一張已過帳的出貨單：`{shipment_id}` 或 `{source_kind: "sal_shipment", source_id}`
+  （兩者都給時必須相同）；沒有給明細時帶入出貨單每一列「已出 − 已退」的數量（全部退完時 409
+  `nothing_to_return`）。表頭 `disposition`：`restock`（退回入庫，預設）或 `scrap`（報廢）。
+- 明細 `{shipment_line_id, qty, allowance?, item_id?, warehouse_id?, lot_no? | lot_id?}`：必須指定
+  原出貨明細（調整列不能退）；`qty ≤ 已出 − 已退`（已過帳的其他退回單），否則 422
+  `return_qty_exceeds`。`qty = 0` 是純折讓列，必須填 `allowance`（元，最多兩位小數，422
+  `allowance_required`），折讓只能填在數量 0 的列；折讓不能超過原出貨列還沒退的金額（422
+  `allowance_exceeds`）。倉庫預設原出貨明細的倉庫；批號預設原出貨異動的批號（多個批號時用第一個），
+  也可以指定這項商品既有的批號。明細輸出 `shipped_qty`、`returned_qty`（不含這張）。
+- 金額：退貨部分依原出貨明細比例、退到全數的那一列取餘額（`invoicing.proportional`，不重新分攤
+  折扣）；折讓部分依出貨單含稅與否拆出未稅與稅額。
+- 過帳（`sales_return.post`）：`restock` 寫 `sales_return` 異動（正數量；組合商品依原出貨明細的
+  `bundle_snapshot` 展開到單品）；`scrap` 另寫 `adjust_out`（`reason="scrap"`）；純折讓列不寫異動；
+  寫 `sales.return_posted`（出貨事件的共同鍵，另帶 `shipment_id`、`disposition`、`goods_net`、
+  `allowance_net`，明細 `{item_id, item_type, qty, amount, allowance}`）；原出貨已有發票號碼時寫
+  `kind="adjustment"` 的發票請求（`original_request_id` 是原 `sale` 請求、帶原發票號碼）。
+- 作廢：草稿只改狀態；已有折讓或作廢結果（子專案 4 回填）時 409 `doc_has_downstream`；
+  `adjustment` 請求未完成時先撤回（來不及 409 `invoice_in_progress`）；反向異動與反向事件。
+- `invoice_adjusted` 回填結果後，輸出 `adjustment_label`「已開折讓單 …」或「原發票已作廢」。
+"""
+
+import re
+import uuid
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+from sqlalchemy import func, select
+
+from src.core.problem import Problem
+from src.modules.erp import date_guard, invoice_requests
+from src.modules.erp.common import docs
+from src.modules.erp.common.qty import format_qty
+from src.modules.erp.inventory import availability, bundles, ledger, lots
+from src.modules.erp.inventory import doc_lines as dl
+from src.modules.erp.inventory.entity import ItemRow
+from src.modules.erp.inventory.ledger_entity import MoveRow
+from src.modules.erp.sales import invoicing, shipments
+from src.modules.erp.sales import lines as sl
+from src.modules.erp.sales.shipment_entity import (
+    ReturnLineRow,
+    ReturnRow,
+    ShipmentLineRow,
+    ShipmentRow,
+)
+from src.platform import audit, events
+from src.platform.context import CommandContext
+from src.platform.records import parse_id
+
+KIND = "sal_return"
+PREFIX = "sales_return"
+EVENT_TYPE = "sales.return_posted"
+DISPOSITIONS = {"restock": "退回入庫", "scrap": "報廢"}
+HEADER_KEYS = {"doc_date", "notes", "disposition", "lines"}
+CREATE_KEYS = HEADER_KEYS | {"shipment_id", "source_kind", "source_id"}
+LINE_KEYS = {"shipment_line_id", "item_id", "qty", "allowance", "warehouse_id", "lot_no", "lot_id"}
+ALLOWANCE_MAX = 10**10
+ADJUSTMENT_LABELS = {"allowance": "已開折讓單 {no}", "voided": "原發票已作廢"}
+_ALLOWANCE_RE = re.compile(r"[0-9]+(\.[0-9]{1,2})?", re.ASCII)
+
+docs.register_doc_table(KIND, ReturnRow, code="SR", label="銷貨退回單", action_prefix=PREFIX)
+audit.register_table(
+    KIND,
+    (
+        "doc_date",
+        "status",
+        "notes",
+        "shipment_id",
+        "disposition",
+        "adjustment_result",
+        "adjustment_no",
+        "adjustment_date",
+        "void_reason",
+    ),
+)
+audit.register_table(
+    "sal_return_line", ("shipment_line_id", "item_id", "qty", "allowance_minor", "warehouse_id")
+)
+
+
+# --- 原出貨單 -----------------------------------------------------------------------------
+
+
+def shipment_of(ctx: CommandContext, value: object) -> ShipmentRow:
+    shipment = docs.load(ctx, ShipmentRow, value)
+    docs.require_status(shipment, docs.POSTED, verb="開銷貨退回單")
+    return shipment
+
+
+def _source(ctx: CommandContext, shipment: ShipmentRow) -> dict[uuid.UUID, ShipmentLineRow]:
+    return {r.id: r for r in dl.lines_of(ctx, ShipmentLineRow, shipment) if r.line_kind == "item"}
+
+
+@dataclass(frozen=True)
+class Done:
+    goods: invoicing.Source
+    allowance: int  # 分
+
+
+_NONE = Done(invoicing.ZERO, 0)
+
+
+def returned(
+    ctx: CommandContext, line_ids: list[uuid.UUID], exclude: uuid.UUID | None
+) -> dict[uuid.UUID, Done]:
+    """原出貨明細已退的數量、退貨金額與折讓（已過帳的其他退回單）。"""
+    if not line_ids:
+        return {}
+    company = ctx.require_workspace()
+    stmt = (
+        select(
+            ReturnLineRow.shipment_line_id,
+            func.sum(ReturnLineRow.qty),
+            func.coalesce(func.sum(ReturnLineRow.amount_minor), 0),
+            func.coalesce(func.sum(ReturnLineRow.net_minor), 0),
+            func.coalesce(func.sum(ReturnLineRow.net_amount), 0),
+            func.coalesce(func.sum(ReturnLineRow.tax_amount), 0),
+            func.coalesce(func.sum(ReturnLineRow.allowance_minor), 0),
+        )
+        .join(
+            ReturnRow,
+            (ReturnRow.workspace_id == ReturnLineRow.workspace_id)
+            & (ReturnRow.id == ReturnLineRow.doc_id),
+        )
+        .where(ReturnLineRow.workspace_id == company.id)
+        .where(ReturnLineRow.shipment_line_id.in_(line_ids))  # type: ignore[attr-defined]
+        .where(ReturnRow.status == docs.POSTED)
+        .group_by(ReturnLineRow.shipment_line_id)
+    )
+    if exclude is not None:
+        stmt = stmt.where(ReturnRow.id != exclude)
+    return {
+        k: Done(invoicing.Source(Decimal(q), int(a), int(c), int(n), int(t)), int(w))
+        for k, q, a, c, n, t, w in ctx.db.execute(stmt).all()
+    }
+
+
+# --- 明細 -------------------------------------------------------------------------------
+
+
+def _allowance(value: object) -> int:
+    """折讓金額（元，最多兩位小數）→ 分；空白為 0。"""
+    if value is None or value == "":
+        return 0
+    invalid = Problem(422, "allowance_invalid", "折讓金額請輸入元（最多兩位小數）")
+    if isinstance(value, bool) or not isinstance(value, str | int | Decimal):
+        raise invalid
+    text = str(value).strip()
+    if _ALLOWANCE_RE.fullmatch(text) is None:
+        raise invalid
+    try:
+        amount = Decimal(text)
+    except InvalidOperation:
+        raise invalid from None
+    if amount > ALLOWANCE_MAX:
+        raise invalid
+    return int(amount * 100)
+
+
+def _lines(
+    ctx: CommandContext,
+    raw_lines: list[dict[str, Any]],
+    source: dict[uuid.UUID, ShipmentLineRow],
+    shipment: ShipmentRow,
+) -> list[ReturnLineRow]:
+    out: list[ReturnLineRow] = []
+    for n, raw in enumerate(raw_lines, start=1):
+        dl.only_keys(raw, LINE_KEYS)
+        line_id = parse_id(raw.get("shipment_line_id"))
+        src = source.get(line_id) if line_id is not None else None
+        if src is None:
+            raise dl.payload_invalid("每一列都要指定這張出貨單的商品明細")
+        if not sl.blank(raw.get("item_id")) and str(raw.get("item_id")) != str(src.item_id):
+            raise dl.payload_invalid("退回的商品必須與出貨明細相同")
+        item = dl.any_item(ctx, src.item_id)
+        qty = dl.qty(raw.get("qty"), item, allow_zero=True)
+        allowance = _allowance(raw.get("allowance"))
+        if qty == 0 and allowance == 0:
+            raise Problem(
+                422,
+                "allowance_required",
+                f"第 {n} 列的數量是 0（只退差額），請填寫折讓金額",
+            )
+        if qty > 0 and allowance > 0:
+            raise dl.payload_invalid(f"第 {n} 列：折讓金額只能填在數量 0 的列（只退差額）")
+        house: uuid.UUID | None = None
+        lot_id: uuid.UUID | None = None
+        if item.item_type != "service" and qty > 0:
+            house = (
+                dl.warehouse(ctx, raw.get("warehouse_id")).id
+                if not sl.blank(raw.get("warehouse_id"))
+                else src.warehouse_id or shipment.warehouse_id
+            )
+            if item.item_type != "bundle":
+                lot_id = lots.outbound_lot(ctx, item, raw)
+        out.append(
+            ReturnLineRow(
+                workspace_id=item.workspace_id,
+                doc_id=uuid.uuid4(),
+                line_no=0,
+                source_line_id=src.id,
+                shipment_line_id=src.id,
+                item_id=item.id,
+                qty=qty,
+                allowance_minor=allowance,
+                tax_type=src.tax_type,
+                warehouse_id=house,
+                lot_id=lot_id,
+            )
+        )
+    return out
+
+
+def _check_qty(
+    ctx: CommandContext,
+    source: dict[uuid.UUID, ShipmentLineRow],
+    rows: list[ReturnLineRow],
+    exclude: uuid.UUID | None,
+) -> dict[uuid.UUID, Done]:
+    wanted: dict[uuid.UUID, Decimal] = {}
+    for r in rows:
+        wanted[r.shipment_line_id] = wanted.get(r.shipment_line_id, Decimal(0)) + Decimal(r.qty)
+    done = returned(ctx, list(wanted), exclude)
+    for line_id, qty in wanted.items():
+        src = source[line_id]
+        shipped = Decimal(src.qty)
+        back = done.get(line_id, _NONE).goods.qty
+        if qty > shipped - back:
+            left = shipped - back
+            raise Problem(
+                422,
+                "return_qty_exceeds",
+                f"第 {src.line_no} 列最多可退 {format_qty(left)}（已出貨 {format_qty(shipped)}，"
+                f"已退回 {format_qty(back)}）",
+                detail={
+                    "shipment_line_id": str(line_id),
+                    "shipped_qty": format_qty(shipped),
+                    "returned_qty": format_qty(back),
+                    "max_qty": format_qty(left),
+                },
+            )
+    return done
+
+
+# --- 金額 -------------------------------------------------------------------------------
+
+
+@dataclass
+class ReturnAmounts:
+    goods: invoicing.Amounts
+    allowance_net: list[int]
+    allowance_tax: list[int]
+    combined: invoicing.Amounts
+
+
+def _shipment_sources(
+    source: dict[uuid.UUID, ShipmentLineRow],
+) -> dict[uuid.UUID, invoicing.Source]:
+    return {
+        k: invoicing.Source(
+            Decimal(r.qty),
+            int(r.amount_minor or 0),
+            int(r.net_minor or 0),
+            int(r.net_amount or 0),
+            int(r.tax_amount or 0),
+        )
+        for k, r in source.items()
+    }
+
+
+def _combine(
+    goods: invoicing.Amounts, allowance: list[int], a_net: list[int], a_tax: list[int]
+) -> ReturnAmounts:
+    combined = invoicing.Amounts(
+        [c + a for c, a in zip(goods.cents, allowance, strict=True)],
+        list(goods.net_cents),
+        [n + a for n, a in zip(goods.net, a_net, strict=True)],
+        [t + a for t, a in zip(goods.tax, a_tax, strict=True)],
+        list(goods.tax_types),
+    )
+    return ReturnAmounts(goods, a_net, a_tax, combined)
+
+
+def compute_amounts(
+    shipment: ShipmentRow,
+    source: dict[uuid.UUID, ShipmentLineRow],
+    rows: list[ReturnLineRow],
+    done: dict[uuid.UUID, Done],
+) -> ReturnAmounts:
+    goods = invoicing.proportional(
+        [(r.shipment_line_id, Decimal(r.qty), r.tax_type) for r in rows],
+        _shipment_sources(source),
+        {k: d.goods for k, d in done.items()},
+        shipment.price_includes_tax,
+    )
+    allowance = [r.allowance_minor for r in rows]
+    a_net, a_tax = invoicing.allowance_amounts(
+        allowance, [r.tax_type for r in rows], shipment.price_includes_tax
+    )
+    return _combine(goods, allowance, a_net, a_tax)
+
+
+def _check_allowance(
+    source: dict[uuid.UUID, ShipmentLineRow],
+    rows: list[ReturnLineRow],
+    done: dict[uuid.UUID, Done],
+    amounts: ReturnAmounts,
+) -> None:
+    """折讓不能超過原出貨列還沒退的金額（原列小計 − 已退貨 − 已折讓 − 這張的退貨）。"""
+    used: dict[uuid.UUID, int] = {}
+    for i, r in enumerate(rows):
+        key = r.shipment_line_id
+        prior = done.get(key, _NONE)
+        base = used.setdefault(
+            key, int(source[key].amount_minor or 0) - prior.goods.amount - prior.allowance
+        )
+        left = base - amounts.goods.cents[i]
+        if r.allowance_minor > left:
+            most = format_qty(Decimal(max(left, 0)) / 100)
+            raise Problem(
+                422,
+                "allowance_exceeds",
+                f"第 {source[key].line_no} 列最多還能折讓 {most} 元",
+                detail={"shipment_line_id": str(key)},
+            )
+        used[key] = left - r.allowance_minor
+
+
+def doc_amounts(
+    ctx: CommandContext,
+    doc: ReturnRow,
+    shipment: ShipmentRow,
+    source: dict[uuid.UUID, ShipmentLineRow],
+    rows: list[ReturnLineRow],
+) -> ReturnAmounts:
+    """過帳過的退回單用過帳時存下的金額；草稿即時計算。"""
+    if rows and all(r.net_amount is not None for r in rows):
+        goods = invoicing.Amounts(
+            [int(r.amount_minor or 0) for r in rows],
+            [int(r.net_minor or 0) for r in rows],
+            [int(r.net_amount or 0) for r in rows],
+            [int(r.tax_amount or 0) for r in rows],
+            [r.tax_type for r in rows],
+        )
+        return _combine(
+            goods,
+            [r.allowance_minor for r in rows],
+            [int(r.allowance_net or 0) for r in rows],
+            [int(r.allowance_tax or 0) for r in rows],
+        )
+    done = returned(ctx, list({r.shipment_line_id for r in rows}), doc.id)
+    return compute_amounts(shipment, source, rows, done)
+
+
+# --- 建立與修改 -------------------------------------------------------------------------
+
+
+def _disposition(value: object) -> str:
+    if value is None or value == "":
+        return "restock"
+    if value not in DISPOSITIONS:
+        raise Problem(422, "disposition_invalid", "退回的商品請選擇「放回庫存」或「報廢」")
+    return str(value)
+
+
+def _prefill(ctx: CommandContext, source: dict[uuid.UUID, ShipmentLineRow]) -> list[dict]:
+    done = returned(ctx, list(source), None)
+    out = []
+    for src in source.values():
+        left = Decimal(src.qty) - done.get(src.id, _NONE).goods.qty
+        if left > 0:
+            out.append({"shipment_line_id": str(src.id), "qty": format_qty(left)})
+    if not out:
+        raise Problem(409, "nothing_to_return", "這張出貨單已經全部退回，沒有可以退的數量")
+    return out
+
+
+def _validated(
+    ctx: CommandContext,
+    shipment: ShipmentRow,
+    source: dict[uuid.UUID, ShipmentLineRow],
+    rows: list[ReturnLineRow],
+    exclude: uuid.UUID | None,
+) -> ReturnAmounts:
+    done = _check_qty(ctx, source, rows, exclude)
+    amounts = compute_amounts(shipment, source, rows, done)
+    _check_allowance(source, rows, done, amounts)
+    return amounts
+
+
+def create(ctx: CommandContext, body: dict[str, Any]) -> str:
+    dl.only_keys(body, CREATE_KEYS)
+    doc_date = dl.doc_date(ctx, body.get("doc_date"), KIND)
+    kind = body.get("source_kind")
+    if not sl.blank(kind) and kind != shipments.KIND:
+        raise dl.payload_invalid("銷貨退回單只能由出貨單轉入")
+    shipment_id = body.get("shipment_id")
+    source_id = body.get("source_id") if not sl.blank(kind) else None
+    if sl.blank(shipment_id):
+        shipment_id = source_id
+    elif not sl.blank(source_id) and str(source_id) != str(shipment_id):
+        raise dl.payload_invalid("來源單據與出貨單不一致")
+    if sl.blank(shipment_id):
+        raise dl.payload_invalid("請指定原出貨單")
+    shipment = shipment_of(ctx, shipment_id)
+    source = _source(ctx, shipment)
+    raw = dl.raw_lines(body, required=False) or _prefill(ctx, source)
+    rows = _lines(ctx, raw, source, shipment)
+    _validated(ctx, shipment, source, rows, None)
+    doc = docs.new_doc(
+        ctx,
+        ReturnRow,
+        doc_date=doc_date,
+        notes=dl.notes(body),
+        shipment_id=shipment.id,
+        disposition=_disposition(body.get("disposition")),
+        source_kind=shipments.KIND,
+        source_id=shipment.id,
+    )
+    ctx.db.add(doc)
+    ctx.db.flush()
+    docs.replace_lines(ctx, ReturnLineRow, doc, rows)
+    return str(doc.id)
+
+
+def update(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -> str:
+    dl.only_keys(body, HEADER_KEYS)
+    doc = docs.load(ctx, ReturnRow, doc_id, expect_version=version)
+    docs.require_status(doc, docs.DRAFT, verb="修改")
+    if "doc_date" in body:
+        doc.doc_date = dl.doc_date(ctx, body.get("doc_date"), KIND)
+    if "notes" in body:
+        doc.notes = dl.notes(body)
+    if "disposition" in body:
+        doc.disposition = _disposition(body.get("disposition"))
+    if "lines" in body:
+        shipment = docs.load(ctx, ShipmentRow, doc.shipment_id)
+        source = _source(ctx, shipment)
+        rows = _lines(ctx, dl.raw_lines(body), source, shipment)
+        _validated(ctx, shipment, source, rows, doc.id)
+        docs.replace_lines(ctx, ReturnLineRow, doc, rows)
+    docs.touch(ctx, doc)
+    return str(doc.id)
+
+
+# --- 過帳 -------------------------------------------------------------------------------
+
+
+def _original_lots(
+    ctx: CommandContext, shipment: ShipmentRow
+) -> dict[tuple[uuid.UUID, uuid.UUID], uuid.UUID]:
+    """原出貨異動的批號：(出貨明細, 單品) → 第一個批號。"""
+    stmt = (
+        select(MoveRow.doc_line_id, MoveRow.item_id, MoveRow.lot_id)
+        .where(MoveRow.workspace_id == shipment.workspace_id)
+        .where(MoveRow.doc_kind == shipments.KIND, MoveRow.doc_id == shipment.id)
+        .where(MoveRow.reverses_move_id.is_(None))  # type: ignore[union-attr]
+        .where(MoveRow.lot_id.is_not(None))  # type: ignore[union-attr]
+        .order_by(MoveRow.id)  # type: ignore[arg-type]
+    )
+    out: dict[tuple[uuid.UUID, uuid.UUID], uuid.UUID] = {}
+    for line_id, item_id, lot_id in ctx.db.execute(stmt).all():
+        out.setdefault((line_id, item_id), lot_id)
+    return out
+
+
+def _moves(
+    ctx: CommandContext,
+    doc: ReturnRow,
+    shipment: ShipmentRow,
+    source: dict[uuid.UUID, ShipmentLineRow],
+    rows: list[ReturnLineRow],
+    items: dict[uuid.UUID, ItemRow],
+) -> list[ledger.MoveIn]:
+    original = _original_lots(ctx, shipment)
+    out: list[ledger.MoveIn] = []
+    for row in rows:
+        item = items[row.item_id]
+        if Decimal(row.qty) == 0 or item.item_type == "service":
+            continue
+        src = source[row.shipment_line_id]
+        house = row.warehouse_id or src.warehouse_id or shipment.warehouse_id
+        if item.item_type == "bundle":
+            snapshot = src.bundle_snapshot or bundles.snapshot(ctx.db, item.workspace_id, item.id)
+            parts = bundles.expand(snapshot, Decimal(row.qty))
+            bundle_id: uuid.UUID | None = item.id
+        else:
+            parts = [(item.id, Decimal(row.qty))]
+            bundle_id = None
+        for part_id, qty in parts:
+            part = items.setdefault(part_id, dl.any_item(ctx, part_id))
+            lot_id = None
+            if part.lot_tracked:
+                lot_id = (row.lot_id if bundle_id is None else None) or original.get(
+                    (src.id, part.id)
+                )
+                if lot_id is None:
+                    raise lots.lot_required(part)
+            base = {
+                "item_id": part.id,
+                "warehouse_id": house,
+                "doc_kind": KIND,
+                "doc_id": doc.id,
+                "doc_line_id": row.id,
+                "doc_date": doc.doc_date,
+                "lot_id": lot_id,
+                "bundle_item_id": bundle_id,
+            }
+            out.append(ledger.MoveIn(qty=qty, move_kind="sales_return", **base))  # type: ignore[arg-type]
+            if doc.disposition == "scrap":
+                out.append(
+                    ledger.MoveIn(qty=-qty, move_kind="adjust_out", reason="scrap", **base)  # type: ignore[arg-type]
+                )
+    return out
+
+
+def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -> str:
+    dl.only_keys(body, set())
+    doc = docs.load(ctx, ReturnRow, doc_id, expect_version=version)
+    docs.require_status(doc, docs.DRAFT, verb="過帳")
+    date_guard.check(ctx, doc.doc_date, KIND)
+    shipment = shipment_of(ctx, doc.shipment_id)
+    source = _source(ctx, shipment)
+    rows = dl.lines_of(ctx, ReturnLineRow, doc)
+    if not rows:
+        raise dl.payload_invalid("退回單沒有明細")
+    amounts = _validated(ctx, shipment, source, rows, doc.id)
+    items: dict[uuid.UUID, ItemRow] = {}
+    for i, row in enumerate(rows):
+        items.setdefault(row.item_id, dl.any_item(ctx, row.item_id))
+        row.amount_minor, row.net_minor = amounts.goods.cents[i], amounts.goods.net_cents[i]
+        row.net_amount, row.tax_amount = amounts.goods.net[i], amounts.goods.tax[i]
+        row.allowance_net, row.allowance_tax = amounts.allowance_net[i], amounts.allowance_tax[i]
+        ctx.db.add(row)
+    ctx.db.flush()
+    ledger.post_moves(ctx, _moves(ctx, doc, shipment, source, rows, items))
+    order = shipments.order_of(ctx, shipment)
+    who = invoicing.party(ctx, shipment.customer_id, order)
+    includes = shipment.price_includes_tax
+    combined = amounts.combined
+    payload = invoicing.common_payload(
+        doc.doc_date, shipment.payment_terms, includes, shipment.invoice_by, who, combined
+    )
+    goods_amount = [amounts.goods.amount(i, includes) for i in range(len(rows))]
+    allowance_amount = [
+        amounts.allowance_net[i] + (amounts.allowance_tax[i] if includes else 0)
+        for i in range(len(rows))
+    ]
+    payload |= {
+        "deposit_applied": {"net": 0, "tax": 0},
+        "shipment_id": str(shipment.id),
+        "disposition": doc.disposition,
+        "goods_net": sum(amounts.goods.net),
+        "allowance_net": sum(amounts.allowance_net),
+        "lines": [
+            {
+                "item_id": str(r.item_id),
+                "item_type": items[r.item_id].item_type,
+                "qty": format_qty(Decimal(r.qty)),
+                "amount": goods_amount[i],
+                "allowance": allowance_amount[i],
+            }
+            for i, r in enumerate(rows)
+        ],
+        "reversal": False,
+    }
+    events.emit(ctx, EVENT_TYPE, dl.doc_ref(doc), payload, occurred_on=doc.doc_date)
+    if shipment.invoice_no:
+        request = invoice_requests.create(
+            ctx,
+            kind="adjustment",
+            source_kind="sales_return",
+            source_id=doc.id,
+            source_doc_no=doc.doc_no,
+            original_request_id=shipment.sale_request_id,
+            content=invoicing.request_content(
+                ctx,
+                who,
+                includes,
+                [
+                    {
+                        "item_id": str(r.item_id),
+                        "description": source[r.shipment_line_id].description
+                        or items[r.item_id].name,
+                        "qty": format_qty(Decimal(r.qty)),
+                        "unit_price_minor": source[r.shipment_line_id].unit_price_minor,
+                        "tax_type": r.tax_type,
+                        "amount": goods_amount[i] + allowance_amount[i],
+                    }
+                    for i, r in enumerate(rows)
+                ],
+                combined,
+                original_invoice_no=shipment.invoice_no,
+            ),
+        )
+        doc.adjustment_request_id = request.id
+    docs.mark_posted(ctx, doc)
+    ctx.db.flush()
+    availability.emit_changed(ctx, dl.doc_ref(doc), occurred_on=doc.doc_date)
+    return str(doc.id)
+
+
+# --- 作廢 -------------------------------------------------------------------------------
+
+
+def adjustment_label(doc: ReturnRow) -> str | None:
+    if doc.adjustment_result is None:
+        return None
+    return ADJUSTMENT_LABELS[doc.adjustment_result].format(no=doc.adjustment_no or "")
+
+
+def _blockers(ctx: CommandContext, doc: ReturnRow) -> list[docs.VoidBlocker]:
+    if doc.status != docs.POSTED or doc.adjustment_result is None:
+        return []
+    return [
+        docs.VoidBlocker(
+            f"這張退回單{adjustment_label(doc)}，不能作廢。",
+        )
+    ]
+
+
+def void(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -> str:
+    reason = dl.void_reason(body)
+    doc = docs.load(ctx, ReturnRow, doc_id, expect_version=version)
+    docs.require_status(doc, docs.DRAFT, docs.POSTED, verb="作廢")
+    if doc.status == docs.DRAFT:
+        docs.mark_voided(ctx, doc, reason)
+        return str(doc.id)
+    docs.ensure_voidable(_blockers(ctx, doc))
+    date_guard.check(ctx, doc.doc_date, KIND)
+    if doc.adjustment_request_id is not None:
+        company = ctx.require_workspace()
+        request = invoice_requests.get(ctx.db, company.id, doc.adjustment_request_id)
+        if invoice_requests.withdraw(ctx, request) == "too_late":
+            raise Problem(
+                409,
+                "invoice_in_progress",
+                "這張退回單的折讓或作廢正在處理中，暫時不能作廢",
+            )
+    ledger.reverse_moves(ctx, KIND, doc.id)
+    shipments.emit_reversal(ctx, doc, EVENT_TYPE)
+    docs.mark_voided(ctx, doc, reason)
+    ctx.db.flush()
+    availability.emit_changed(ctx, dl.doc_ref(doc), occurred_on=doc.doc_date)
+    return str(doc.id)
+
+
+# --- 輸出 -------------------------------------------------------------------------------
+
+
+def _allowance_out(cents: int) -> str:
+    return format_qty(Decimal(cents) / 100)
+
+
+def out(ctx: CommandContext, doc: ReturnRow) -> dict[str, Any]:
+    rows = dl.lines_of(ctx, ReturnLineRow, doc)
+    shipment = docs.load(ctx, ShipmentRow, doc.shipment_id)
+    source = _source(ctx, shipment)
+    done = returned(ctx, list(source), doc.id)
+    amounts = doc_amounts(ctx, doc, shipment, source, rows)
+    names = dl.Names(ctx).load(
+        {r.item_id for r in rows},
+        {r.warehouse_id for r in rows if r.warehouse_id is not None},
+        {r.lot_id for r in rows if r.lot_id is not None},
+    )
+    out_lines = []
+    for i, r in enumerate(rows):
+        src = source[r.shipment_line_id]
+        out_lines.append(
+            {
+                "id": str(r.id),
+                "line_no": r.line_no,
+                "shipment_line_id": str(r.shipment_line_id),
+                **names.item(r.item_id),
+                "description": src.description,
+                "qty": format_qty(Decimal(r.qty)),
+                "allowance": _allowance_out(r.allowance_minor) if r.allowance_minor else None,
+                "allowance_minor": r.allowance_minor,
+                "shipped_qty": format_qty(Decimal(src.qty)),
+                "returned_qty": format_qty(done.get(src.id, _NONE).goods.qty),
+                "unit_price_minor": src.unit_price_minor,
+                "tax_type": r.tax_type,
+                "amount_minor": amounts.combined.cents[i],
+                "net_minor": amounts.goods.net_cents[i],
+                "warehouse_id": str(r.warehouse_id) if r.warehouse_id else None,
+                "warehouse_name": names.warehouse_name(r.warehouse_id) if r.warehouse_id else None,
+                "lot_no": names.lot_no(r.lot_id),
+                "source_line_id": str(r.source_line_id) if r.source_line_id else None,
+            }
+        )
+    flow = [f for f in shipments.flow(ctx, shipment) if f["kind"] != KIND or f["id"] == str(doc.id)]
+    if not any(f["id"] == str(doc.id) for f in flow):
+        flow.append(
+            {
+                "kind": KIND,
+                "id": str(doc.id),
+                "doc_no": doc.doc_no,
+                "label": "銷貨退回單",
+                "state": "done" if doc.status == docs.POSTED else "pending",
+                "progress": None,
+            }
+        )
+    data = docs.header_out(
+        doc,
+        lines=out_lines,
+        flow=flow,
+        void=docs.void_out(
+            _blockers(ctx, doc), allowed_status=doc.status in (docs.DRAFT, docs.POSTED)
+        ),
+        next_action=dl.next_post(doc, "過帳"),
+    )
+    order = shipments.order_of(ctx, shipment)
+    customer = (
+        sl.customer_names(ctx, {shipment.customer_id}).get(shipment.customer_id)
+        if shipment.customer_id
+        else None
+    )
+    combined = amounts.combined
+    data |= {
+        "shipment_id": str(shipment.id),
+        "shipment_no": shipment.doc_no,
+        "order_id": str(order.id) if order else None,
+        "order_no": order.doc_no if order else None,
+        "customer_id": str(shipment.customer_id) if shipment.customer_id else None,
+        "customer_name": customer,
+        "disposition": doc.disposition,
+        "disposition_label": DISPOSITIONS[doc.disposition],
+        "price_includes_tax": shipment.price_includes_tax,
+        "invoice_no": shipment.invoice_no,
+        "adjustment_result": doc.adjustment_result,
+        "adjustment_no": doc.adjustment_no,
+        "adjustment_date": doc.adjustment_date.isoformat() if doc.adjustment_date else None,
+        "adjustment_label": adjustment_label(doc),
+        "goods_net": str(sum(amounts.goods.net)),
+        "allowance_net": str(sum(amounts.allowance_net)),
+        "net": str(combined.total_net),
+        "tax": str(combined.total_tax),
+        "total": str(combined.total),
+    }
+    return data
+
+
+def summary(ctx: CommandContext, doc: ReturnRow) -> dict[str, Any]:
+    rows = dl.lines_of(ctx, ReturnLineRow, doc)
+    shipment = docs.load(ctx, ShipmentRow, doc.shipment_id)
+    amounts = doc_amounts(ctx, doc, shipment, _source(ctx, shipment), rows)
+    name = (
+        sl.customer_names(ctx, {shipment.customer_id}).get(shipment.customer_id)
+        if shipment.customer_id
+        else None
+    )
+    return {
+        "id": str(doc.id),
+        "doc_no": doc.doc_no,
+        "doc_date": doc.doc_date.isoformat(),
+        "status": doc.status,
+        "party_name": name,
+        "total": str(amounts.combined.total),
+        "row_version": doc.row_version,
+    }

@@ -9,25 +9,55 @@
 - `create_channel_order(ctx, order, confirm=True) -> ChannelOrderResult`、
   `cancel_channel_order(ctx, channel_account_id, channel_order_no, reason) -> uuid.UUID`：
   見 `channel_orders`。
+
+出貨與發票（藍圖 #52、#53、#34；Task 11）：
+- `ship_order(ctx, order_id, doc_date, warehouse_id=None, lines=None, carrier=None,
+  tracking_no=None) -> uuid.UUID`：由訂單建立並過帳出貨單（與 HTTP 同一套邏輯）；`lines=None`
+  表示剩下的數量全部出貨（給了 `warehouse_id` 時每一列都從這個倉庫出）；`lines` 的形狀同 HTTP
+  出貨明細（`{source_line_id, item_id, qty, warehouse_id?, lot_no?}`）；批號依先到期先出；
+  庫存不足 409 `stock_insufficient`（通路訂單不例外）；
+- `set_tracking(ctx, shipment_id, carrier, tracking_no)`：同命令 `shipment.set_tracking`，
+  已過帳的出貨單寫 `sales.tracking_set`；
+- `invoice_issued`／`invoice_voided`／`invoice_adjusted`：發票請求的回呼（見 `callbacks`）；
+  子專案 4 以系統身分執行同名命令（`sales.invoice_*`，handler 為 `callbacks` 的同名函式）；
+- 唯讀查詢（不需要命令 context，找不到或屬於別家公司時回 None／空清單）：
+  `order_view(db, company_id, order_id) -> OrderView | None`（訂單表頭、明細與出貨／物流摘要，
+  子專案 5 用）、`shipment_invoice_nos(db, company_id, shipment_id) -> list[str]`（子專案 3 用）。
 """
 
 import uuid
+from dataclasses import dataclass
 from datetime import date
-from typing import Any
+from typing import Any, Literal
+
+from sqlalchemy import select
+from sqlmodel import Session
 
 from src.modules.erp.common import docs
-from src.modules.erp.sales import channel_orders, orders
+from src.modules.erp.common.qty import format_qty
+from src.modules.erp.sales import callbacks, channel_orders, orders, shipments
 from src.modules.erp.sales.channel_orders import ChannelOrder, ChannelOrderLine, ChannelOrderResult
-from src.modules.erp.sales.entity import SalesOrderRow
+from src.modules.erp.sales.entity import SalesOrderLineRow, SalesOrderRow
+from src.modules.erp.sales.shipment_entity import ShipmentRow
 from src.platform.context import CommandContext
 
 __all__ = [
     "ChannelOrder",
     "ChannelOrderLine",
     "ChannelOrderResult",
+    "OrderLineView",
+    "OrderView",
+    "ShipmentView",
     "cancel_channel_order",
     "create_channel_order",
     "create_order",
+    "invoice_adjusted",
+    "invoice_issued",
+    "invoice_voided",
+    "order_view",
+    "set_tracking",
+    "ship_order",
+    "shipment_invoice_nos",
 ]
 
 
@@ -66,3 +96,157 @@ def cancel_channel_order(
     ctx: CommandContext, channel_account_id: uuid.UUID, channel_order_no: str, reason: str
 ) -> uuid.UUID:
     return channel_orders.cancel(ctx, channel_account_id, channel_order_no, reason)
+
+
+# --- 出貨與發票（Task 11）------------------------------------------------------------------
+
+
+def ship_order(
+    ctx: CommandContext,
+    order_id: uuid.UUID,
+    doc_date: date,
+    warehouse_id: uuid.UUID | None = None,
+    lines: list[dict[str, Any]] | None = None,
+    carrier: str | None = None,
+    tracking_no: str | None = None,
+) -> uuid.UUID:
+    body: dict[str, Any] = {
+        "source_kind": orders.KIND,
+        "source_id": str(order_id),
+        "doc_date": doc_date.isoformat(),
+    }
+    if warehouse_id is not None:
+        body["warehouse_id"] = str(warehouse_id)
+    if lines is None and warehouse_id is not None:
+        order = docs.load(ctx, SalesOrderRow, order_id)
+        lines = [
+            {**line, "warehouse_id": str(warehouse_id)} for line in shipments.prefill(ctx, order)
+        ]
+    if lines is not None:
+        body["lines"] = [{k: _plain(v) for k, v in line.items()} for line in lines]
+    if carrier is not None:
+        body["carrier"] = carrier
+    if tracking_no is not None:
+        body["tracking_no"] = tracking_no
+    shipment_id = shipments.create(ctx, body)
+    shipments.post_doc(ctx, docs.load(ctx, ShipmentRow, shipment_id))
+    return uuid.UUID(shipment_id)
+
+
+def set_tracking(
+    ctx: CommandContext, shipment_id: uuid.UUID, carrier: str, tracking_no: str
+) -> None:
+    shipments.apply_tracking(ctx, docs.load(ctx, ShipmentRow, shipment_id), carrier, tracking_no)
+
+
+def invoice_issued(
+    ctx: CommandContext, request_id: int, invoice_no: str, invoice_date: date
+) -> None:
+    callbacks.issued(ctx, request_id, invoice_no, invoice_date)
+
+
+def invoice_voided(ctx: CommandContext, request_id: int, invoice_no: str) -> None:
+    callbacks.voided(ctx, request_id, invoice_no)
+
+
+def invoice_adjusted(
+    ctx: CommandContext,
+    request_id: int,
+    result: Literal["voided", "allowance"],
+    number: str,
+    date: date,
+) -> None:
+    callbacks.adjusted(ctx, request_id, result, number, date)
+
+
+@dataclass(frozen=True)
+class OrderLineView:
+    id: uuid.UUID
+    line_kind: str
+    item_id: uuid.UUID | None
+    description: str | None
+    qty: str
+    shipped_qty: str
+
+
+@dataclass(frozen=True)
+class ShipmentView:
+    id: uuid.UUID
+    doc_no: str
+    doc_date: date
+    status: str
+    carrier: str | None
+    tracking_no: str | None
+    invoice_no: str | None
+    invoice_date: date | None
+
+
+@dataclass(frozen=True)
+class OrderView:
+    id: uuid.UUID
+    doc_no: str
+    doc_date: date
+    status: str
+    status_label: str
+    customer_id: uuid.UUID | None
+    channel_account_id: uuid.UUID | None
+    channel_order_no: str | None
+    lines: list[OrderLineView]
+    shipments: list[ShipmentView]
+
+
+def order_view(db: Session, company_id: uuid.UUID, order_id: uuid.UUID) -> OrderView | None:
+    """訂單表頭、明細與出貨（含物流單號、發票號碼）摘要；出貨依建立順序，含已作廢的。"""
+    order = db.get(SalesOrderRow, {"workspace_id": company_id, "id": order_id})
+    if order is None:
+        return None
+    lines = db.execute(
+        select(SalesOrderLineRow)
+        .where(SalesOrderLineRow.workspace_id == company_id, SalesOrderLineRow.doc_id == order_id)
+        .order_by(SalesOrderLineRow.line_no)  # type: ignore[arg-type]
+    ).scalars()
+    ships = db.execute(
+        select(ShipmentRow)
+        .where(ShipmentRow.workspace_id == company_id, ShipmentRow.order_id == order_id)
+        .order_by(ShipmentRow.seq)  # type: ignore[arg-type]
+    ).scalars()
+    return OrderView(
+        id=order.id,
+        doc_no=order.doc_no,
+        doc_date=order.doc_date,
+        status=order.status,
+        status_label=docs.status_label(order),
+        customer_id=order.customer_id,
+        channel_account_id=order.channel_account_id,
+        channel_order_no=order.channel_order_no,
+        lines=[
+            OrderLineView(
+                id=r.id,
+                line_kind=r.line_kind,
+                item_id=r.item_id,
+                description=r.description,
+                qty=format_qty(r.qty),
+                shipped_qty=format_qty(r.shipped_qty),
+            )
+            for r in lines
+        ],
+        shipments=[
+            ShipmentView(
+                id=s.id,
+                doc_no=s.doc_no,
+                doc_date=s.doc_date,
+                status=s.status,
+                carrier=s.carrier,
+                tracking_no=s.tracking_no,
+                invoice_no=s.invoice_no,
+                invoice_date=s.invoice_date,
+            )
+            for s in ships
+        ],
+    )
+
+
+def shipment_invoice_nos(db: Session, company_id: uuid.UUID, shipment_id: uuid.UUID) -> list[str]:
+    """出貨單目前的發票號碼（還沒開立時為空清單）。"""
+    row = db.get(ShipmentRow, {"workspace_id": company_id, "id": shipment_id})
+    return [row.invoice_no] if row is not None and row.invoice_no else []

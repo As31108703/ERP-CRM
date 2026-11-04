@@ -633,7 +633,7 @@ def _flow(ctx: CommandContext, doc: SalesOrderRow, rows: list[SalesOrderLineRow]
             "doc_no": None,
             "label": "出貨",
             "state": state,
-            "progress": f"{format_qty(shipped)} / {format_qty(ordered)}" if shipped else None,
+            "progress": f"{format_qty(shipped)}/{format_qty(ordered)}" if shipped else None,
         }
     )
     return out
