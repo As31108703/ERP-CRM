@@ -2,14 +2,14 @@
 import { computed } from "vue";
 import type { DocOut } from "../../../api/types";
 import DocFlowBar from "./DocFlowBar.vue";
+import { statusText } from "./docStatus";
 import "./erp.css";
 
 /** 單據頁骨架：單號、狀態、流程列；右下唯一的主要按鈕取自後端的 `next_action`。 */
 const props = defineProps<{ doc: DocOut; title: string; busy?: boolean }>();
 const emit = defineEmits<{ action: [verb: string] }>();
 
-const STATUS: Record<string, string> = { draft: "草稿", posted: "已過帳", voided: "已作廢" };
-const status = computed(() => STATUS[props.doc.status] ?? props.doc.status);
+const status = computed(() => statusText(props.doc));
 </script>
 
 <template>

@@ -24,6 +24,21 @@ export const ERP_ROUTES: ErpRoute[] = [
   { path: "/erp/warehouses", name: "erp-warehouses", title: "倉庫", permission: "inventory:read", module: "inventory", component: () => import("../../inventory/production/WarehousesPage.vue") },
   { path: "/erp/suppliers", name: "erp-suppliers", title: "供應商", permission: "purchasing:read", module: "purchasing", component: () => import("../../purchasing/production/SuppliersPage.vue") },
   { path: "/erp/channel-accounts", name: "erp-channel-accounts", title: "通路帳號", permission: "sales:read", module: "sales", component: () => import("../../sales/production/ChannelAccountsPage.vue") },
+  { path: "/erp/inventory/stock", name: "erp-inv-stock", title: "庫存", permission: "inventory:read", module: "inventory", component: () => import("../../inventory/production/StockPage.vue") },
+  { path: "/erp/inventory/openings/:id?", name: "erp-inv-openings", title: "期初開帳", permission: "inventory:read", module: "inventory", component: () => import("../../inventory/production/OpeningPage.vue") },
+  { path: "/erp/inventory/transfers/:id?", name: "erp-inv-transfers", title: "調撥", permission: "inventory:read", module: "inventory", component: () => import("../../inventory/production/TransferPage.vue") },
+  { path: "/erp/inventory/adjustments/:id?", name: "erp-inv-adjustments", title: "庫存調整", permission: "inventory:read", module: "inventory", component: () => import("../../inventory/production/AdjustPage.vue") },
+  { path: "/erp/inventory/counts/:id?", name: "erp-inv-counts", title: "盤點", permission: "inventory:read", module: "inventory", component: () => import("../../inventory/production/CountPage.vue") },
+  { path: "/erp/inventory/lots", name: "erp-inv-lots", title: "批號追溯", permission: "inventory:read", module: "inventory", component: () => import("../../inventory/production/LotTracePage.vue") },
+  { path: "/erp/purchasing/orders/:id?", name: "erp-pur-orders", title: "採購單", permission: "purchasing:read", module: "purchasing", component: () => import("../../purchasing/production/PurchaseOrderPage.vue") },
+  { path: "/erp/purchasing/receipts/:id?", name: "erp-pur-receipts", title: "進貨單", permission: "purchasing:read", module: "purchasing", component: () => import("../../purchasing/production/ReceiptPage.vue") },
+  { path: "/erp/purchasing/returns/:id?", name: "erp-pur-returns", title: "進貨退出", permission: "purchasing:read", module: "purchasing", component: () => import("../../purchasing/production/PurchaseReturnPage.vue") },
+  { path: "/erp/purchasing/replenishment", name: "erp-pur-replenishment", title: "補貨建議", permission: "purchasing:read", module: "purchasing", component: () => import("../../purchasing/production/ReplenishPage.vue") },
+  { path: "/erp/sales/quotes/:id/print", name: "erp-sal-quote-print", title: "報價單列印", permission: "sales:read", module: "sales", component: () => import("../../sales/production/QuotePrint.vue") },
+  { path: "/erp/sales/quotes/:id?", name: "erp-sal-quotes", title: "報價單", permission: "sales:read", module: "sales", component: () => import("../../sales/production/QuotePage.vue") },
+  { path: "/erp/sales/orders/:id?", name: "erp-sal-orders", title: "訂單", permission: "sales:read", module: "sales", component: () => import("../../sales/production/SalesOrderPage.vue") },
+  { path: "/erp/sales/shipments/:id?", name: "erp-sal-shipments", title: "出貨單", permission: "sales:read", module: "sales", component: () => import("../../sales/production/ShipmentPage.vue") },
+  { path: "/erp/sales/returns/:id?", name: "erp-sal-returns", title: "銷貨退回", permission: "sales:read", module: "sales", component: () => import("../../sales/production/SalesReturnPage.vue") },
 ];
 
 export const ERP_NAV: ErpNavItem[] = [
@@ -31,6 +46,20 @@ export const ERP_NAV: ErpNavItem[] = [
   { key: "erp-warehouses", label: "倉庫", to: "/erp/warehouses", permission: "inventory:read", module: "inventory", group: "inventory" },
   { key: "erp-suppliers", label: "供應商", to: "/erp/suppliers", permission: "purchasing:read", module: "purchasing", group: "purchasing" },
   { key: "erp-channel-accounts", label: "通路帳號", to: "/erp/channel-accounts", permission: "sales:read", module: "sales", group: "sales" },
+  { key: "erp-inv-stock", label: "庫存現況", to: "/erp/inventory/stock", permission: "inventory:read", module: "inventory", group: "inventory" },
+  { key: "erp-inv-openings", label: "期初開帳", to: "/erp/inventory/openings", permission: "inventory:read", module: "inventory", group: "inventory" },
+  { key: "erp-inv-transfers", label: "調撥", to: "/erp/inventory/transfers", permission: "inventory:read", module: "inventory", group: "inventory" },
+  { key: "erp-inv-adjustments", label: "庫存調整", to: "/erp/inventory/adjustments", permission: "inventory:read", module: "inventory", group: "inventory" },
+  { key: "erp-inv-counts", label: "盤點", to: "/erp/inventory/counts", permission: "inventory:read", module: "inventory", group: "inventory" },
+  { key: "erp-inv-lots", label: "批號追溯", to: "/erp/inventory/lots", permission: "inventory:read", module: "inventory", group: "inventory" },
+  { key: "erp-pur-orders", label: "採購單", to: "/erp/purchasing/orders", permission: "purchasing:read", module: "purchasing", group: "purchasing" },
+  { key: "erp-pur-receipts", label: "進貨單", to: "/erp/purchasing/receipts", permission: "purchasing:read", module: "purchasing", group: "purchasing" },
+  { key: "erp-pur-returns", label: "進貨退出", to: "/erp/purchasing/returns", permission: "purchasing:read", module: "purchasing", group: "purchasing" },
+  { key: "erp-pur-replenishment", label: "補貨建議", to: "/erp/purchasing/replenishment", permission: "purchasing:read", module: "purchasing", group: "purchasing" },
+  { key: "erp-sal-quotes", label: "報價單", to: "/erp/sales/quotes", permission: "sales:read", module: "sales", group: "sales" },
+  { key: "erp-sal-orders", label: "訂單", to: "/erp/sales/orders", permission: "sales:read", module: "sales", group: "sales" },
+  { key: "erp-sal-shipments", label: "出貨單", to: "/erp/sales/shipments", permission: "sales:read", module: "sales", group: "sales" },
+  { key: "erp-sal-returns", label: "銷貨退回", to: "/erp/sales/returns", permission: "sales:read", module: "sales", group: "sales" },
 ];
 
 export const ERP_GROUP_LABELS: Record<ErpGroup, { title: string; code: string }> = {
@@ -46,7 +75,19 @@ export const ERP_GROUP_LABELS: Record<ErpGroup, { title: string; code: string }>
  * 由各單據頁的任務在這裡登記（例如 `DOC_PATHS.pur_return = "/erp/purchasing/returns"`）；
  * 沒登記的種類在流程列只顯示文字、不連結。
  */
-export const DOC_PATHS: Record<string, string> = {};
+export const DOC_PATHS: Record<string, string> = {
+  inv_opening: "/erp/inventory/openings",
+  inv_transfer: "/erp/inventory/transfers",
+  inv_adjust: "/erp/inventory/adjustments",
+  inv_count: "/erp/inventory/counts",
+  pur_order: "/erp/purchasing/orders",
+  pur_receipt: "/erp/purchasing/receipts",
+  pur_return: "/erp/purchasing/returns",
+  sal_quote: "/erp/sales/quotes",
+  sal_order: "/erp/sales/orders",
+  sal_shipment: "/erp/sales/shipments",
+  sal_return: "/erp/sales/returns",
+};
 
 export function docPath(kind: string, id: string): string | null {
   const base = DOC_PATHS[kind];
