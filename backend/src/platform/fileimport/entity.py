@@ -72,6 +72,8 @@ class ImpRowRow(SQLModel, table=True):
     # 檔案中的列號（從 1 起算，與試算表的列號相同）
     row_no: int = Field(primary_key=True)
     raw: list[str] = _json()
+    # XLSX 數字儲存格的欄序（Excel 日期序號只認這些欄）
+    numeric_cols: list[int] = _json()
     # 欄位鍵 → 正規化後的值（JSON：數字為字串、日期為 YYYY-MM-DD）；見 `kinds.typed_values`
     values: dict[str, Any] = Field(sa_column=Column("values", JSONB, nullable=False))
     level: str | None = None

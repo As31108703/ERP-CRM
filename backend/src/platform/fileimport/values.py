@@ -4,7 +4,7 @@
   不接受指數、NaN 或其他文字。
 - 日期：西元（`2026-11-04`、`2026/11/4`、`2026.11.4`、`20261104`、`2026年11月4日`）、
   民國（`115/11/04`、`1151104`、`民國115年11月4日`）與 Excel 日期序號（1–5 位數字，
-  可有小數）。後面接時間（`2026-11-04 08:00:00`）時只取日期。
+  可有小數；只限 XLSX 的數字儲存格，`serial=True`）。後面接時間（`2026-11-04 08:00:00`）時只取日期。
 """
 
 import re
@@ -53,7 +53,9 @@ def _make(year: int, month: int, day: int) -> date | None:
         return None
 
 
-def parse_date(s: str) -> date | None:
+def parse_date(s: str, *, serial: bool = False) -> date | None:
+    """`serial=True` 只給 XLSX 的數字儲存格：1–5 位數字視為 Excel 日期序號。文字的數字
+    （例如 CSV 或 XLSX 文字格式的 "3"）不是日期。"""
     text = unicodedata.normalize("NFKC", s).strip()
     if not text:
         return None
@@ -70,7 +72,7 @@ def parse_date(s: str) -> date | None:
         return _make(int(text[:4]), int(text[4:6]), int(text[6:]))
     if text.isascii() and text.isdigit() and len(text) == 7:
         return _make(int(text[:3]) + _ROC_OFFSET, int(text[3:5]), int(text[5:]))
-    if _SERIAL.fullmatch(text):
+    if serial and _SERIAL.fullmatch(text):
         serial = int(Decimal(text))
         if 1 <= serial <= _SERIAL_MAX:
             return _EXCEL_EPOCH + timedelta(days=serial)

@@ -23,7 +23,7 @@ from src.config.settings import Settings
 from src.core.problem import Problem
 from src.platform import commands, permissions
 from src.platform.context import CommandContext
-from src.platform.fileimport import service
+from src.platform.fileimport import reader, service
 from src.platform.fileimport.entity import ImpBatchRow
 from src.platform.fileimport.kinds import ImportKind, action, get_kind
 from src.platform.pipeline import (
@@ -31,6 +31,7 @@ from src.platform.pipeline import (
     MutationResponse,
     company_read,
     get_pipeline,
+    parse_body,
     raw_body,
 )
 
@@ -93,11 +94,18 @@ def upload(
     pipeline: CommandPipeline = Depends(get_pipeline),
 ) -> MutationResponse:
     k = get_kind(kind)
+    prepared: list[service.PreparedUpload] = []
 
-    def handler(ctx: CommandContext, body: dict[str, Any]) -> str:
+    def prepare() -> None:
+        # 鎖外：解碼、讀檔、找表頭、列數與 sha256（身分與公司標頭已檢查過）
         if k is None:  # 未登記的種類已由 require_available 回 404
             raise commands.not_available()
-        return service.upload(ctx, k, body)
+        prepared.append(service.prepare_upload(k, parse_body(raw, UPLOAD_BODY_LIMIT)))
+
+    def handler(ctx: CommandContext, _body: dict[str, Any]) -> str:
+        if k is None or not prepared:
+            raise commands.not_available()
+        return service.upload(ctx, k, prepared[0])
 
     return pipeline.mutate(
         request,
@@ -106,6 +114,7 @@ def upload(
         handler=handler,
         module=k.module if k is not None else None,
         body_limit=UPLOAD_BODY_LIMIT,
+        before_lock=prepare,
     )
 
 
@@ -127,7 +136,8 @@ def download_problems(
 ) -> Response:
     k, batch = _read_ctx(request, found, ctx)
     content, media_type, name = service.problems_file(ctx, k, batch)
-    disposition = f"attachment; filename=\"problems\"; filename*=UTF-8''{quote(name)}"
+    ext = "xlsx" if media_type == service.XLSX_MEDIA_TYPE else "csv"
+    disposition = f"attachment; filename=\"problems.{ext}\"; filename*=UTF-8''{quote(name)}"
     return Response(content, media_type=media_type, headers={"Content-Disposition": disposition})
 
 
@@ -141,6 +151,7 @@ def _batch_command(
     found: tuple[ImportKind, uuid.UUID],
     verb: str,
     run: BatchHandler,
+    before_lock: Callable[[], None] | None = None,
 ) -> MutationResponse:
     k, key = found
 
@@ -154,6 +165,7 @@ def _batch_command(
         handler=handler,
         module=k.module,
         body_limit=BATCH_BODY_LIMIT,
+        before_lock=before_lock,
     )
 
 
@@ -164,7 +176,24 @@ def set_mapping(
     raw: bytes = Depends(raw_body),
     pipeline: CommandPipeline = Depends(get_pipeline),
 ) -> MutationResponse:
-    return _batch_command(request, raw, pipeline, found, "map", service.apply_mapping)
+    k, key = found
+    tables: list[reader.Table | None] = []
+
+    def prepare() -> None:
+        # 鎖外：重新讀取原檔（批次是否屬於目前公司由鎖內的 owned_batch 檢查）
+        with Session(request.app.state.engine) as db:
+            batch = db.get(ImpBatchRow, key)
+            source = (
+                (batch.file_data, batch.file_name)
+                if batch is not None and batch.file_data is not None
+                else None
+            )
+        tables.append(service.prepare_table(k, source))
+
+    def run(ctx: CommandContext, kind: ImportKind, batch: ImpBatchRow, body: dict[str, Any]) -> str:
+        return service.apply_mapping(ctx, kind, batch, body, tables[0] if tables else None)
+
+    return _batch_command(request, raw, pipeline, found, "map", run, prepare)
 
 
 @router.post("/batches/{batch_id}/skip")

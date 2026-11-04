@@ -6,10 +6,14 @@
 
 欄位辨識只有四步，沒有任何相似度猜測：
 1. 範本的隱藏頁：XLSX 有 `_fields` 工作表時，它的第一列就是各欄的欄位鍵；
-2. 公司已存的匯入格式 `imp_format(company_id, kind, header_hash)`（使用者上次在畫面上的設定，
-   整份採用；同時帶回表頭列號與列舉欄位的值設定）；
-3. 正規化後的表頭**完全等於**欄位鍵或欄位名稱；
-4. 使用者在畫面上點選（`apply_mapping`，存成匯入格式）。
+2. 公司已存的匯入格式 `imp_format(company_id, kind, header_hash)`（使用者上次在畫面上的設定；
+   同時帶回表頭列號與列舉欄位的值設定），補上前一步沒有的欄位；
+3. 前兩步都沒有涵蓋的欄位：正規化後的表頭**完全等於**欄位鍵或欄位名稱就補上
+   （所以部分設定的格式不會卡住、種類之後新增的欄位也辨識得到）；
+4. 使用者在畫面上點選（`apply_mapping`，存成匯入格式；這一步以使用者送出的設定為準）。
+
+讀檔、解碼、找表頭、列數檢查與 sha256 在取得公司列鎖之前完成（`prepare_upload`、
+`prepare_table`，由 router 以管線的 `before_lock` 呼叫）；鎖內只套用匯入格式、預檢並寫入。
 
 列舉欄位的值：正規化後完全等於列舉值本身就採用，否則查這批（與匯入格式）的值設定，
 都沒有時這一列 error `enum_unmapped`。
@@ -139,19 +143,28 @@ def _width(rows: list[list[str]]) -> int:
     return max((len(r) for r in rows), default=0)
 
 
+def _layer(k: ImportKind, mapping: dict[str, int], extra: dict[str, int], width: int) -> None:
+    """把 `extra` 中還沒對應、欄也還沒被用掉的欄位補進 `mapping`。"""
+    for key, index in _clean_mapping(k, extra, width).items():
+        if key not in mapping and index not in mapping.values():
+            mapping[key] = index
+
+
 def _detect(db: Session, company_id: uuid.UUID, k: ImportKind, table: reader.Table) -> _Detected:
     rows = table.rows
     fmt = _saved_format(db, company_id, k, rows)
     header_row = fmt.header_row if fmt is not None else find_header_row(rows)
     width = _width(rows)
+    mapping: dict[str, int] = {}
     if table.field_keys is not None:
         # 同一個欄位鍵出現兩次時取第一欄
-        keys = {key: i for i, key in reversed(list(enumerate(table.field_keys)))}
-        mapping = _clean_mapping(k, keys, width)
-    elif fmt is not None:
-        mapping = _clean_mapping(k, fmt.mapping, width)
-    else:
-        mapping = _exact_mapping(k, rows[header_row] if header_row < len(rows) else [])
+        _layer(
+            k, mapping, {key: i for i, key in reversed(list(enumerate(table.field_keys)))}, width
+        )
+    if fmt is not None:
+        _layer(k, mapping, fmt.mapping, width)
+    _layer(k, mapping, _exact_mapping(k, rows[header_row] if header_row < len(rows) else []), width)
+    mapping = {f.key: mapping[f.key] for f in k.fields if f.key in mapping}
     enum_values = _clean_enum_values(k, fmt.enum_values) if fmt is not None else {}
     return _Detected(header_row, mapping, enum_values)
 
@@ -179,10 +192,19 @@ def unmapped_required(k: ImportKind, mapping: dict[str, int]) -> list[str]:
 # --- 預檢 ------------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class DataRow:
+    # 檔案中的列號（從 1 起算）、儲存格、XLSX 數字儲存格的欄序
+    row_no: int
+    raw: list[str]
+    numeric: tuple[int, ...] = ()
+
+
 @dataclass
 class _Evaluated:
     row_no: int
     raw: list[str]
+    numeric: tuple[int, ...]
     values: dict[str, Any]
     level: str | None
     code: str | None
@@ -192,9 +214,13 @@ class _Evaluated:
         return (self.row_no, self.level, self.code, self.params)
 
 
-def _data_rows(rows: list[list[str]], header_row: int) -> list[tuple[int, list[str]]]:
-    """表頭列之後的非空白列：(檔案中的列號（從 1 起算）, 儲存格)。"""
-    return [(i + 1, r) for i, r in enumerate(rows) if i > header_row and any(c for c in r)]
+def _data_rows(table: reader.Table, header_row: int) -> list[DataRow]:
+    """表頭列之後的非空白列。"""
+    return [
+        DataRow(i + 1, r, table.numeric_cols(i))
+        for i, r in enumerate(table.rows)
+        if i > header_row and any(c for c in r)
+    ]
 
 
 def _normalize_row(
@@ -202,6 +228,7 @@ def _normalize_row(
     mapping: dict[str, int],
     enum_values: dict[str, dict[str, str]],
     raw: list[str],
+    numeric: tuple[int, ...] = (),
 ) -> tuple[dict[str, Any], tuple[str, dict[str, Any]] | None]:
     """一列的型別化值與框架找到的第一個問題（代碼, 參數）。"""
     values: dict[str, Any] = {}
@@ -218,7 +245,8 @@ def _normalize_row(
             value = parse_number(text)
             code = "number_invalid" if value is None else None
         elif f.type == "date":
-            value = parse_date(text)
+            # Excel 日期序號只認 XLSX 的數字儲存格
+            value = parse_date(text, serial=index in numeric)
             code = "date_invalid" if value is None else None
         elif f.type == "enum":
             norm = normalize_header(text)
@@ -234,17 +262,19 @@ def _normalize_row(
 
 
 def _evaluate(
-    ctx: CommandContext, k: ImportKind, batch: ImpBatchRow, data: list[tuple[int, list[str]]]
+    ctx: CommandContext, k: ImportKind, batch: ImpBatchRow, data: list[DataRow]
 ) -> list[_Evaluated]:
     out: list[_Evaluated] = []
     clean: list[NormalizedRow] = []
-    for row_no, raw in data:
-        values, problem = _normalize_row(k, batch.mapping, batch.enum_values, raw)
+    for d in data:
+        values, problem = _normalize_row(k, batch.mapping, batch.enum_values, d.raw, d.numeric)
         if problem is None:
-            clean.append(NormalizedRow(row_no, values, raw))
-            out.append(_Evaluated(row_no, raw, values, "ok", None, {}))
+            clean.append(NormalizedRow(d.row_no, values, d.raw))
+            out.append(_Evaluated(d.row_no, d.raw, d.numeric, values, "ok", None, {}))
         else:
-            out.append(_Evaluated(row_no, raw, values, "error", problem[0], problem[1]))
+            out.append(
+                _Evaluated(d.row_no, d.raw, d.numeric, values, "error", problem[0], problem[1])
+            )
     by_row = {e.row_no: e for e in out}
     clean_rows = {r.row_no for r in clean}
     for result in k.precheck(ctx, batch, clean) if clean else []:
@@ -277,6 +307,7 @@ def _write_rows(
             "batch_id": batch.id,
             "row_no": e.row_no,
             "raw": e.raw,
+            "numeric_cols": list(e.numeric),
             "values": e.values,
             "level": e.level,
             "code": e.code,
@@ -293,13 +324,13 @@ def _run(
     ctx: CommandContext,
     k: ImportKind,
     batch: ImpBatchRow,
-    data: list[tuple[int, list[str]]],
+    data: list[DataRow],
     skipped: set[int],
 ) -> None:
     """依目前的對應重跑預檢並存下結果；還有必填欄位沒有對應時不跑預檢（等級為空）。"""
     if unmapped_required(k, batch.mapping):
         batch.status = NEEDS_MAPPING
-        evaluated = [_Evaluated(n, raw, {}, None, None, {}) for n, raw in data]
+        evaluated = _unchecked(data)
     else:
         batch.status = CHECKED
         evaluated = _evaluate(ctx, k, batch, data)
@@ -307,6 +338,14 @@ def _run(
     ctx.db.add(batch)
     ctx.db.flush()
     _write_rows(ctx.db, batch, evaluated, skipped)
+
+
+def _unchecked(data: list[DataRow]) -> list[_Evaluated]:
+    return [_Evaluated(d.row_no, d.raw, d.numeric, {}, None, None, {}) for d in data]
+
+
+def _stored_data(rows: list[ImpRowRow]) -> list[DataRow]:
+    return [DataRow(r.row_no, list(r.raw), tuple(r.numeric_cols)) for r in rows]
 
 
 def _summary(levels: Iterable[tuple[str | None, bool]]) -> dict[str, int]:
@@ -370,13 +409,25 @@ def _read(k: ImportKind, data: bytes, file_name: str) -> reader.Table:
     return table
 
 
-def _check_rows(k: ImportKind, data: list[tuple[int, list[str]]]) -> None:
+def _check_rows(k: ImportKind, data: list[DataRow]) -> None:
     if len(data) > k.max_rows:
         raise _payload_invalid(f"資料列超過上限（最多 {k.max_rows} 列）")
 
 
-def upload(ctx: CommandContext, k: ImportKind, body: dict[str, Any]) -> str:
-    """`{file_name, content_base64, params}` → 批次 id。"""
+@dataclass(frozen=True)
+class PreparedUpload:
+    """在公司列鎖之外解析好的上傳檔。"""
+
+    file_name: str
+    data: bytes
+    sha256: str
+    table: reader.Table
+    params: dict[str, Any]
+
+
+def prepare_upload(k: ImportKind, body: dict[str, Any]) -> PreparedUpload:
+    """鎖外：檢查 `{file_name, content_base64, params}`、解碼、讀檔、以自動找到的表頭列
+    先檢查列數、算 sha256。不碰資料庫。"""
     ensure(
         {"file_name", "content_base64"} <= set(body) <= {"file_name", "content_base64", "params"},
         422,
@@ -388,19 +439,33 @@ def upload(ctx: CommandContext, k: ImportKind, body: dict[str, Any]) -> str:
     raw_params = body.get("params", {})
     if not isinstance(raw_params, dict):
         raise _payload_invalid()
-    params = _jsonable(k.params(ctx, raw_params))
     table = _read(k, data, file_name)
+    _check_rows(k, _data_rows(table, find_header_row(table.rows)))
+    return PreparedUpload(file_name, data, hashlib.sha256(data).hexdigest(), table, raw_params)
+
+
+def prepare_table(k: ImportKind, batch_file: tuple[bytes, str] | None) -> reader.Table | None:
+    """鎖外：重新讀取批次的原檔（設定欄位時用）；已確認的批次沒有原檔，回傳 None。"""
+    if batch_file is None:
+        return None
+    return _read(k, batch_file[0], batch_file[1])
+
+
+def upload(ctx: CommandContext, k: ImportKind, prepared: PreparedUpload) -> str:
+    """鎖內：檢查上傳參數、套用匯入格式、預檢並寫入批次 → 批次 id。"""
+    params = _jsonable(k.params(ctx, prepared.params))
+    table = prepared.table
     company = ctx.require_workspace()
     detected = _detect(ctx.db, company.id, k, table)
-    data_rows = _data_rows(table.rows, detected.header_row)
+    data_rows = _data_rows(table, detected.header_row)
     _check_rows(k, data_rows)
     batch = ImpBatchRow(
         company_id=company.id,
         kind=k.kind,
         status=NEEDS_MAPPING,
-        file_name=file_name,
-        file_sha256=hashlib.sha256(data).hexdigest(),
-        file_data=data,
+        file_name=prepared.file_name,
+        file_sha256=prepared.sha256,
+        file_data=prepared.data,
         encoding=table.encoding,
         header_row=detected.header_row,
         headers=list(table.rows[detected.header_row]),
@@ -438,7 +503,11 @@ def _int(value: Any) -> int:
 
 
 def apply_mapping(
-    ctx: CommandContext, k: ImportKind, batch: ImpBatchRow, body: dict[str, Any]
+    ctx: CommandContext,
+    k: ImportKind,
+    batch: ImpBatchRow,
+    body: dict[str, Any],
+    table: reader.Table | None,
 ) -> str:
     """`{header_row, columns: {欄位鍵: 欄序}, enum_values: {欄位鍵: {原值: 列舉值}}}`：
     存成公司的匯入格式（以這一列表頭的 hash 為鍵）並重跑預檢。"""
@@ -447,9 +516,8 @@ def apply_mapping(
         set(body) <= {"header_row", "columns", "enum_values"}, 422, "payload_invalid", "參數不符"
     )
     ensure({"header_row", "columns"} <= set(body), 422, "payload_invalid", "參數不符")
-    if batch.file_data is None:
-        raise RuntimeError("未確認的匯入批次沒有原檔")
-    table = _read(k, batch.file_data, batch.file_name)
+    if table is None:
+        raise RuntimeError("未確認的匯入批次沒有原檔（應在鎖外以 prepare_table 讀好）")
     header_row = _int(body["header_row"])
     ensure(0 <= header_row < len(table.rows), 422, "payload_invalid", "表頭列不在檔案範圍內")
     width = _width(table.rows)
@@ -466,7 +534,7 @@ def apply_mapping(
     for key, values in enum_values.items():
         merged.setdefault(key, {}).update(values)
 
-    data_rows = _data_rows(table.rows, header_row)
+    data_rows = _data_rows(table, header_row)
     _check_rows(k, data_rows)
     company = ctx.require_workspace()
     digest = header_hash(table.rows[header_row])
@@ -523,9 +591,9 @@ def _rerun(
     ctx: CommandContext, k: ImportKind, batch: ImpBatchRow
 ) -> tuple[list[ImpRowRow], list[_Evaluated]]:
     stored = _stored_rows(ctx.db, batch.id)
-    data = [(r.row_no, list(r.raw)) for r in stored]
+    data = _stored_data(stored)
     if unmapped_required(k, batch.mapping):
-        return stored, [_Evaluated(n, raw, {}, None, None, {}) for n, raw in data]
+        return stored, _unchecked(data)
     return stored, _evaluate(ctx, k, batch, data)
 
 
@@ -533,8 +601,7 @@ def recheck(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> str:
     """依目前的資料重跑預檢並存下結果。"""
     _require_open(batch)
     stored = _stored_rows(ctx.db, batch.id)
-    data = [(r.row_no, list(r.raw)) for r in stored]
-    _run(ctx, k, batch, data, {r.row_no for r in stored if r.skipped})
+    _run(ctx, k, batch, _stored_data(stored), {r.row_no for r in stored if r.skipped})
     audit.note(ctx, target_kind=TARGET_KIND, target_id=str(batch.id))
     return str(batch.id)
 
@@ -621,6 +688,8 @@ def batch_out(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> dict[st
         "enum_values": batch.enum_values,
         "enum_unmapped": enum_unmapped,
         "summary": _summary((r.level, r.skipped) for r in rows),
+        "counts": {"total": len(rows), "skipped": sum(1 for r in rows if r.skipped)},
+        # 只列出有狀況或略過的列；ok 的列只算在 summary 與 counts
         "rows": [
             {
                 "row_no": r.row_no,
@@ -630,7 +699,7 @@ def batch_out(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> dict[st
                 "skipped": r.skipped,
             }
             for r in rows
-            if r.level is not None
+            if r.skipped or r.level not in (None, "ok")
         ],
         "params": batch.params,
         "previous_upload": _previous_upload(ctx.db, batch),
@@ -647,8 +716,12 @@ def _download_name(file_name: str) -> str:
     return f"{stem}_問題清單.{ext}" if dot else f"{file_name}_問題清單"
 
 
+XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
 def problems_file(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> tuple[bytes, str, str]:
-    """原檔副本多一欄「問題說明」：XLSX 另把問題格子標紅，CSV 只加欄（輸出為 UTF-8 BOM）。
+    """原檔的值多一欄「問題說明」：XLSX 另把問題格子標紅，CSV 只加欄（輸出為 UTF-8 BOM）。
+    XLSX 以 write_only 活頁簿重新寫出（不以完整模式載入原檔）。
     回傳 (內容, media type, 下載檔名)。"""
     _require_open(batch)
     if batch.file_data is None:
@@ -661,10 +734,10 @@ def problems_file(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> tup
         column = batch.mapping.get(field) if isinstance(field, str) else None
         notes[r.row_no] = (message(k, r.code, r.params) or r.level or "", column)
     table = reader.read_table(batch.file_data, batch.file_name)
-    width = _width(table.rows)
     header_no = batch.header_row + 1
     name = _download_name(batch.file_name)
     if table.encoding != "xlsx":
+        width = _width(table.rows)
         buf = io.StringIO()
         writer = csv.writer(buf, lineterminator="\r\n")
         for index, cells in enumerate(table.rows):
@@ -672,27 +745,44 @@ def problems_file(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> tup
             note = PROBLEM_COLUMN if row_no == header_no else notes.get(row_no, ("", None))[0]
             writer.writerow([*cells, *[""] * (width - len(cells)), note])
         return buf.getvalue().encode("utf-8-sig"), "text/csv; charset=utf-8", name
-    return (
-        _problems_xlsx(batch.file_data, width, header_no, notes),
-        ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
-        name,
-    )
+    return _problems_xlsx(table, header_no, notes), XLSX_MEDIA_TYPE, name
+
+
+def _cell_value(text: str, numeric: bool) -> Any:
+    if text == "":
+        return None
+    if numeric:
+        number = parse_number(text)
+        if number is not None:
+            return int(number) if number == number.to_integral_value() else number
+    return text
 
 
 def _problems_xlsx(
-    data: bytes, width: int, header_no: int, notes: dict[int, tuple[str, int | None]]
+    table: reader.Table, header_no: int, notes: dict[int, tuple[str, int | None]]
 ) -> bytes:
-    from openpyxl import load_workbook
+    from openpyxl import Workbook
+    from openpyxl.cell import WriteOnlyCell
     from openpyxl.styles import PatternFill
 
     fill = PatternFill(fill_type="solid", fgColor=PROBLEM_FILL)
-    wb = load_workbook(io.BytesIO(data))
-    ws = next(s for s in wb.worksheets if s.title != reader.TEMPLATE_SHEET)
-    note_col = width + 1
-    ws.cell(header_no, note_col, PROBLEM_COLUMN)
-    for row_no, (text, column) in notes.items():
-        ws.cell(row_no, note_col, text)
-        ws.cell(row_no, column + 1 if column is not None else note_col).fill = fill
+    wb = Workbook(write_only=True)
+    ws = wb.create_sheet("問題清單")
+    width = _width(table.rows)
+    for index, cells in enumerate(table.rows):
+        row_no = index + 1
+        numeric = table.numeric_cols(index)
+        note, column = notes.get(row_no, ("", None))
+        if row_no == header_no:
+            note = PROBLEM_COLUMN
+        mark = column if column is not None else width if row_no in notes else None
+        out = []
+        for i, text in enumerate([*cells, *[""] * (width - len(cells)), note]):
+            cell = WriteOnlyCell(ws, value=_cell_value(text, i in numeric))
+            if i == mark:
+                cell.fill = fill
+            out.append(cell)
+        ws.append(out)
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
@@ -702,7 +792,13 @@ def _problems_xlsx(
 
 
 def purge_expired(db: Session, now: datetime) -> int:
-    """刪除未確認、而且上傳超過 7 天的批次（列一併刪除），回傳刪除的批次數。"""
+    """刪除未確認、而且上傳超過 7 天的批次（列一併刪除），回傳刪除的批次數。
+    確認超過 7 天的批次只刪除它的列（原始儲存格可能含個資），批次保留給同檔提示用。"""
+    committed = select(ImpBatchRow.id).where(
+        col(ImpBatchRow.status) == COMMITTED,
+        col(ImpBatchRow.committed_at) < now - RETENTION,
+    )
+    db.execute(delete(ImpRowRow).where(col(ImpRowRow.batch_id).in_(committed)))
     result = db.execute(
         delete(ImpBatchRow).where(
             col(ImpBatchRow.status) != COMMITTED,

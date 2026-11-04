@@ -4,7 +4,9 @@
   `file_encoding`，請使用者另存為「CSV UTF-8」。含 NUL 字元的內容視為二進位檔，同樣 422。
 - XLSX：openpyxl 唯讀模式（`read_only=True, data_only=True`，公式取上次計算的值）。
   第一個不叫 `_fields` 的工作表是資料；有名為 `_fields` 的工作表（範本的隱藏頁）時，
-  它的第一列是各欄的欄位鍵。
+  它的第一列是各欄的欄位鍵。除了這兩個以外不能有其他工作表（422 `file_structure`），
+  解壓後的總大小超過 `MAX_UNCOMPRESSED_BYTES` 也是 422 `file_structure`（壓縮炸彈），
+  都在 openpyxl 解析之前檢查。數字儲存格的欄序記在 `Table.numeric`（Excel 日期序號只認這些）。
 - 其他副檔名 422 `file_encoding`。
 
 每個儲存格一律轉成字串（空白儲存格為 `""`），每列去掉結尾的空白儲存格；檔案結尾的空白列
@@ -13,7 +15,8 @@
 
 import csv
 import io
-from dataclasses import dataclass
+import zipfile
+from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any, Literal
@@ -23,6 +26,8 @@ from src.core.problem import Problem
 MAX_FILE_BYTES = 20 * 1024 * 1024
 # 每列最多讀幾欄；超過時 422（避免格式異常的檔案撐爆記憶體）
 MAX_COLUMNS = 256
+# XLSX（zip）解壓後的總大小上限
+MAX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024
 TEMPLATE_SHEET = "_fields"
 
 Encoding = Literal["utf-8", "cp950", "xlsx"]
@@ -34,6 +39,11 @@ class Table:
     encoding: Encoding
     # 範本隱藏頁 `_fields` 的第一列（各欄的欄位鍵）；沒有隱藏頁時為 None
     field_keys: list[str] | None = None
+    # 與 rows 對齊：每列中 XLSX 數字儲存格的欄序；CSV 沒有（空串列）
+    numeric: list[tuple[int, ...]] = field(default_factory=list)
+
+    def numeric_cols(self, index: int) -> tuple[int, ...]:
+        return self.numeric[index] if index < len(self.numeric) else ()
 
 
 def _encoding_problem() -> Problem:
@@ -42,6 +52,21 @@ def _encoding_problem() -> Problem:
         "file_encoding",
         "無法讀取這個檔案。請在 Excel 以「另存新檔」選擇「CSV UTF-8（逗號分隔）」或 XLSX 後再上傳",
     )
+
+
+def _structure_problem(message: str) -> Problem:
+    return Problem(422, "file_structure", message)
+
+
+def _check_zip(data: bytes) -> None:
+    """解析前先看 zip 目錄：解壓後的總大小。"""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            total = sum(info.file_size for info in archive.infolist())
+    except (zipfile.BadZipFile, OSError, ValueError):
+        raise _encoding_problem() from None
+    if total > MAX_UNCOMPRESSED_BYTES:
+        raise _structure_problem("這個 XLSX 解壓後太大，請只保留要匯入的資料後另存新檔再上傳")
 
 
 def _too_many(limit: int) -> Problem:
@@ -121,18 +146,24 @@ def cell_text(value: Any) -> str:
 def _xlsx_rows(data: bytes, max_rows: int | None) -> Table:
     from openpyxl import load_workbook
 
+    _check_zip(data)
     wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
     try:
         sheets = wb.worksheets
         data_sheets = [ws for ws in sheets if ws.title != TEMPLATE_SHEET]
         if not data_sheets:
             raise _encoding_problem()
+        if len(data_sheets) > 1:
+            raise _structure_problem(
+                "檔案只能有一個工作表（範本的隱藏頁除外），請刪除其他工作表後再上傳"
+            )
         field_keys: list[str] | None = None
         template = next((ws for ws in sheets if ws.title == TEMPLATE_SHEET), None)
         if template is not None:
             first = next(template.iter_rows(max_row=1, values_only=True), ())
             field_keys = _trim([cell_text(v) for v in first[:MAX_COLUMNS]])
         rows: list[list[str]] = []
+        numeric: list[tuple[int, ...]] = []
         count = 0
         for values in data_sheets[0].iter_rows(values_only=True):
             cells = _trim([cell_text(v) for v in values])
@@ -140,9 +171,17 @@ def _xlsx_rows(data: bytes, max_rows: int | None) -> Table:
                 count += 1
             _check_row(cells, count, max_rows)
             rows.append(cells)
+            numeric.append(
+                tuple(
+                    i
+                    for i, v in enumerate(values[: len(cells)])
+                    if isinstance(v, int | float) and not isinstance(v, bool)
+                )
+            )
     finally:
         wb.close()
-    return Table(_finish(rows), "xlsx", field_keys)
+    rows = _finish(rows)
+    return Table(rows, "xlsx", field_keys, numeric[: len(rows)])
 
 
 def _read_xlsx(data: bytes, max_rows: int | None) -> Table:

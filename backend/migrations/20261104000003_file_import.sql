@@ -17,7 +17,8 @@ CREATE TABLE imp_format (
 );
 
 -- 一次上傳的預檢暫存：needs_mapping → checked → committed。
--- 未確認的批次保留 7 天（由 imports.purge 清除）；確認後清掉原檔（file_data）
+-- 未確認的批次保留 7 天（由 imports.purge 清除）；確認後清掉原檔（file_data），
+-- 確認超過 7 天後再清掉它的列（批次保留給同檔提示）
 CREATE TABLE imp_batch (
     id UUID PRIMARY KEY,
     company_id UUID NOT NULL REFERENCES workspace (id) ON DELETE CASCADE,
@@ -48,6 +49,8 @@ CREATE TABLE imp_row (
     batch_id UUID NOT NULL REFERENCES imp_batch (id) ON DELETE CASCADE,
     row_no INT NOT NULL CHECK (row_no >= 1),
     raw JSONB NOT NULL,
+    -- XLSX 數字儲存格的欄序（Excel 日期序號只認這些欄）
+    numeric_cols JSONB NOT NULL DEFAULT '[]',
     "values" JSONB NOT NULL,
     level TEXT CHECK (level IN ('ok', 'warning', 'error', 'existing')),
     code TEXT,

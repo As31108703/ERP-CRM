@@ -6,6 +6,7 @@
 
 import base64
 import csv
+import dataclasses
 import io
 import uuid
 from collections.abc import Iterator
@@ -17,6 +18,7 @@ import pytest
 from fastapi.testclient import TestClient
 from openpyxl import Workbook, load_workbook
 from sqlalchemy import Engine, text
+from sqlalchemy.exc import OperationalError
 from sqlmodel import Session
 
 from src.core import clock
@@ -216,7 +218,10 @@ def test_values():
     assert parse_date("2026/11/4") == date(2026, 11, 4)
     assert parse_date("115/11/04") == date(2026, 11, 4)
     assert parse_date("1151104") == date(2026, 11, 4)
-    assert parse_date("46000") == date(2025, 12, 9)
+    # Excel 日期序號只接受 XLSX 的數字儲存格（serial=True）；文字的數字不是日期
+    assert parse_date("46000", serial=True) == date(2025, 12, 9)
+    assert parse_date("46000") is None
+    assert parse_date("3") is None
     assert parse_date("2026-11-04 00:00:00") == date(2026, 11, 4)
     assert parse_date("115/02/30") is None
     assert parse_date("abc") is None
@@ -276,13 +281,141 @@ def test_exact_header_match_and_field_errors(owner: ErpUser, test_kind: None):
     batch = _batch(owner, _upload(owner, _csv(rows)))
     assert batch["status"] == "checked"
     assert batch["mapping"] == {"code": 0, "qty": 1, "pay": 2}
+    # rows 只列出有狀況（或略過）的列，ok 的列只算在 summary 與 counts
     got = {r["row_no"]: (r["level"], r["code"]) for r in batch["rows"]}
-    assert got == {
-        2: ("error", "number_invalid"),
-        3: ("error", "required_missing"),
-        4: ("ok", None),
-    }
+    assert got == {2: ("error", "number_invalid"), 3: ("error", "required_missing")}
+    assert batch["summary"] == {"ok": 1, "warning": 0, "error": 2, "existing": 0}
+    assert batch["counts"] == {"total": 3, "skipped": 0}
     assert batch["preview"][0] == ["A1", "abc", "cash"]
+
+
+def test_mapping_order_saved_format_then_exact(owner: ErpUser, test_kind: None):
+    """順序：範本 → 公司已存的匯入格式 → 格式沒涵蓋的欄位以表頭完全相等補上 → 使用者點選。"""
+    owner.ready()
+    header = ["品號", "數量", "付款", "備註"]
+    first = _upload(owner, _csv([header, ["A1", "3", "cash", "x"]]))
+    assert _batch(owner, first)["unmapped_required"] == ["code"]
+    # 使用者只設定了 code（部分設定）
+    res = owner.post(
+        f"{BATCHES}/{first}/mapping", {"header_row": 0, "columns": {"code": 0}, "enum_values": {}}
+    )
+    assert res.status_code == 200, res.text
+    assert _batch(owner, first)["status"] == "needs_mapping"
+
+    # 再上傳同一個表頭：格式給 code，表頭完全相等補上 qty，不會卡在 needs_mapping
+    again = _batch(owner, _upload(owner, _csv([header, ["A2", "1", "cash", "y"]])))
+    assert again["status"] == "checked"
+    assert again["mapping"] == {"code": 0, "qty": 1}
+
+    # 種類之後新增的欄位：舊格式沒有它，仍以表頭完全相等辨識
+    kinds.register_kind(
+        dataclasses.replace(
+            TEST_KIND, fields=(*TEST_KIND.fields, FieldDef("note", "備註", False, "text"))
+        )
+    )
+    later = _batch(owner, _upload(owner, _csv([header, ["A3", "1", "cash", "z"]])))
+    assert later["mapping"] == {"code": 0, "qty": 1, "note": 3}
+
+
+def test_xlsx_extra_sheets_and_uncompressed_size(
+    owner: ErpUser, test_kind: None, monkeypatch: pytest.MonkeyPatch
+):
+    """XLSX 只能有資料頁與 `_fields`；解壓後總大小超過上限 422（防止壓縮炸彈）。"""
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.append(["商品編號", "數量"])
+    ws.append(["A1", 1])
+    wb.create_sheet("其他").append(["x"] * 10)
+    buf = io.BytesIO()
+    wb.save(buf)
+    with pytest.raises(Problem) as exc:
+        reader.read_table(buf.getvalue(), "a.xlsx")
+    assert (exc.value.status, exc.value.code) == (422, "file_structure")
+    assert "工作表" in exc.value.message
+
+    owner.ready()
+    res = owner.post(
+        UPLOAD,
+        {
+            "file_name": "a.xlsx",
+            "content_base64": base64.b64encode(buf.getvalue()).decode(),
+            "params": {},
+        },
+    )
+    assert error(res) == (422, "file_structure")
+
+    assert reader.MAX_UNCOMPRESSED_BYTES == 200 * 1024 * 1024
+    monkeypatch.setattr(reader, "MAX_UNCOMPRESSED_BYTES", 1000)
+    with pytest.raises(Problem) as exc:
+        reader.read_table(_xlsx([["商品編號", "數量"], ["A1", 1]]), "a.xlsx")
+    assert (exc.value.status, exc.value.code) == (422, "file_structure")
+
+
+def test_xlsx_serial_dates_only_from_numeric_cells(owner: ErpUser, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(commands, "_COMMANDS", dict(commands._COMMANDS))
+    monkeypatch.setattr(commands, "_PRODUCTION_ACTIONS", set(commands._PRODUCTION_ACTIONS))
+    monkeypatch.setattr(kinds, "_KINDS", dict(kinds._KINDS))
+    kinds.register_kind(
+        dataclasses.replace(
+            TEST_KIND,
+            fields=(
+                FieldDef("code", "商品編號", True, "text"),
+                FieldDef("day", "日期", True, "date"),
+            ),
+            precheck=lambda _c, _b, _r: [],
+        )
+    )
+    owner.ready()
+    rows: list[list[Any]] = [["商品編號", "日期"], ["A1", 46000], ["A2", "46000"]]
+    batch = _batch(owner, _upload(owner, _xlsx(rows), "a.xlsx"))
+    assert [(r["row_no"], r["code"]) for r in batch["rows"]] == [(3, "date_invalid")]
+    csv_batch = _batch(owner, _upload(owner, _csv([["商品編號", "日期"], ["A1", "46000"]])))
+    assert [r["code"] for r in csv_batch["rows"]] == ["date_invalid"]
+
+
+def _company_locked(engine: Engine, company_id: str) -> bool:
+    """另開連線以 NOWAIT 試鎖公司列：鎖不到就是命令正持有公司列鎖。"""
+    with engine.connect() as conn:
+        try:
+            conn.execute(
+                text("SELECT id FROM workspace WHERE id = :c FOR UPDATE NOWAIT"), {"c": company_id}
+            )
+            return False
+        except OperationalError:
+            return True
+        finally:
+            conn.rollback()
+
+
+def test_parsing_outside_company_lock(
+    owner: ErpUser, test_kind: None, prod_engine: Engine, monkeypatch: pytest.MonkeyPatch
+):
+    """解碼、讀檔、找表頭與 sha256 在取得公司列鎖之前完成；handler 只套用格式並寫入。"""
+    owner.ready()
+    company = owner.company_id or ""
+    seen: dict[str, list[bool]] = {"read": [], "params": []}
+    real_read = reader.read_table
+
+    def spy_read(*args: Any, **kw: Any) -> reader.Table:
+        seen["read"].append(_company_locked(prod_engine, company))
+        return real_read(*args, **kw)
+
+    def spy_params(ctx: CommandContext, body: dict[str, Any]) -> dict[str, Any]:
+        seen["params"].append(_company_locked(prod_engine, company))
+        return _params(ctx, body)
+
+    monkeypatch.setattr(reader, "read_table", spy_read)
+    kinds.register_kind(dataclasses.replace(TEST_KIND, params=spy_params))
+    batch_id = _upload(owner, _csv([["品號", "數量"], ["A1", "1"]]))
+    # 上傳參數的檢查需要讀業務資料，在鎖內（同時證明這個探測真的看得到鎖）
+    assert seen == {"read": [False], "params": [True]}
+    res = owner.post(
+        f"{BATCHES}/{batch_id}/mapping",
+        {"header_row": 0, "columns": {"code": 0, "qty": 1}, "enum_values": {}},
+    )
+    assert res.status_code == 200, res.text
+    assert seen["read"] == [False, False]
 
 
 # --- 兩段式確認 ------------------------------------------------------------------------
@@ -315,7 +448,9 @@ def test_confirm_rechecks(owner: ErpUser, test_kind: None):
 
     res = owner.post(f"{BATCHES}/{batch_id}/skip", {"rows": [4], "skip": True})
     assert res.status_code == 200, res.text
-    assert [r["skipped"] for r in _batch(owner, batch_id)["rows"]] == [False, False, True]
+    batch = _batch(owner, batch_id)
+    assert [(r["row_no"], r["skipped"]) for r in batch["rows"]] == [(2, False), (4, True)]
+    assert batch["counts"] == {"total": 3, "skipped": 1}
     res = owner.post(f"{BATCHES}/{batch_id}/confirm")
     assert res.status_code == 200, res.text
     assert res.json()["result"] == batch_id
@@ -374,7 +509,8 @@ def test_purge_expired_after_7_days(owner: ErpUser, test_kind: None, prod_engine
     with prod_engine.begin() as conn:
         conn.execute(
             text(
-                "UPDATE imp_batch SET created_at = now() - interval '8 days' WHERE id = ANY(:ids)"
+                "UPDATE imp_batch SET created_at = now() - interval '8 days', "
+                "committed_at = committed_at - interval '8 days' WHERE id = ANY(:ids)"
             ),
             {"ids": [uuid.UUID(old), uuid.UUID(committed)]},
         )
@@ -385,11 +521,14 @@ def test_purge_expired_after_7_days(owner: ErpUser, test_kind: None, prod_engine
         db.commit()
     with prod_engine.connect() as conn:
         left = conn.execute(text("SELECT id FROM imp_batch")).scalars().all()
-        rows_left = conn.execute(
-            text("SELECT count(*) FROM imp_row WHERE batch_id = :id"), {"id": uuid.UUID(old)}
-        ).scalar()
+        rows_left = dict(
+            conn.execute(text("SELECT batch_id, count(*) FROM imp_row GROUP BY batch_id")).all()
+        )
+    # 確認超過 7 天的批次：列刪除、批次保留（同檔再上傳仍提示上次匯入）
     assert {str(i) for i in left} == {fresh, committed}
-    assert rows_left == 0
+    assert {str(k): v for k, v in rows_left.items()} == {fresh: 3}
+    again = _upload(owner, _csv([*LABELED, ["A5", "1", "cash"]]))
+    assert _batch(owner, again)["previous_upload"] is not None
     assert service.RETENTION == timedelta(days=7)
 
 
@@ -399,7 +538,7 @@ def test_problems_download_has_explanation_column(owner: ErpUser, test_kind: Non
     batch_id = _upload(owner, _csv(rows, "cp950"))
     res = owner.get(f"{BATCHES}/{batch_id}/problems")
     assert res.status_code == 200, res.text
-    assert "attachment" in res.headers["content-disposition"]
+    assert 'filename="problems.csv"' in res.headers["content-disposition"]
     got = list(csv.reader(io.StringIO(res.content.decode("utf-8-sig"))))
     assert got[0] == ["商品編號", "數量", "付款方式", "問題說明"]
     assert got[1][3] == ""
@@ -414,7 +553,10 @@ def test_problems_download_has_explanation_column(owner: ErpUser, test_kind: Non
     batch_id = _upload(owner, _xlsx(xlsx_rows), "sales.xlsx")
     res = owner.get(f"{BATCHES}/{batch_id}/problems")
     assert res.status_code == 200, res.text
-    ws = load_workbook(io.BytesIO(res.content)).worksheets[0]
+    assert 'filename="problems.xlsx"' in res.headers["content-disposition"]
+    wb = load_workbook(io.BytesIO(res.content))
+    assert len(wb.worksheets) == 1
+    ws = wb.worksheets[0]
     assert ws.cell(1, 4).value == "問題說明"
     assert ws.cell(3, 4).value == "數量不能是負數"
     assert ws.cell(3, 2).fill.fgColor.rgb.endswith("FFC7CE")
