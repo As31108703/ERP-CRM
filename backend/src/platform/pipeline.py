@@ -405,6 +405,29 @@ def parse_body(raw: bytes, body_limit: int = BODY_LIMIT) -> dict[str, Any]:
     return body
 
 
+def _precheck_access(
+    request: Request,
+    settings: Settings,
+    account: AccountRow,
+    auth_session: AuthSessionRow,
+    company_id: uuid.UUID,
+    action: str,
+    module: str | None,
+) -> None:
+    """`before_lock` 之前的唯讀檢查（不加鎖）：成員資格（不是成員 404 company_missing）、
+    命令權限（403 permission_denied）與模組閘（403 module_disabled）。鎖內照常重新檢查。"""
+    with Session(request.app.state.engine, expire_on_commit=False) as db:
+        try:
+            ctx = company_context(db, settings, account, auth_session, company_id, lock=False)
+            permissions.check(ctx, commands.get(action).permission)
+            if module is not None:
+                ensure(
+                    module in ctx.require_workspace().modules, 403, "module_disabled", "模組未啟用"
+                )
+        finally:
+            db.rollback()
+
+
 class CommandPipeline:
     def preference(
         self,
@@ -476,13 +499,14 @@ class CommandPipeline:
         prunes_receipts: bool = False,
         bypass_receipt_cap: bool = False,
         background: BackgroundTasks | None = None,
-        before_lock: Callable[[], None] | None = None,
+        before_lock: Callable[[uuid.UUID], None] | None = None,
     ) -> MutationResponse:
         """業務命令。`background` 只用於正式模式寄信（handler 排入 `ctx.mails`）。
 
-        `before_lock`：在取得鎖之前執行的準備工作（例如解析上傳檔），正式模式在身分、
-        Origin／CSRF 與 `X-Company-Id` 檢查之後、公司列鎖之前；不碰業務資料，拋出的 Problem
-        照常回給客戶端。結果由呼叫端自己帶進 handler。"""
+        `before_lock(company_id)`：在取得公司列鎖之前執行的準備工作（例如解析上傳檔），
+        只在正式模式提供。先以不加鎖的唯讀交易確認成員資格（有效角色）、命令權限與模組閘，
+        都通過才呼叫，參數是已驗證的公司 id；鎖內照常重新檢查。不碰業務資料，拋出的 Problem
+        照常回給客戶端；結果由呼叫端自己帶進 handler。"""
         settings = _settings(request)
         # 同 preference：關閉的命令在鎖 session 與速率計數之前回 404；模擬模式不檢查
         commands.require_available(settings, action, module, path=commands.route_path(request))
@@ -499,7 +523,7 @@ class CommandPipeline:
                 before_lock=before_lock,
             )
         if before_lock is not None:
-            before_lock()
+            raise RuntimeError("before_lock 只用於正式模式的命令")
         token = session_token(request)
         with Session(request.app.state.engine, expire_on_commit=False) as db:
             try:
@@ -584,7 +608,7 @@ class CommandPipeline:
         module: str | None,
         body_limit: int,
         background: BackgroundTasks | None,
-        before_lock: Callable[[], None] | None = None,
+        before_lock: Callable[[uuid.UUID], None] | None = None,
     ) -> MutationResponse:
         """正式模式的業務命令（順序見模組說明）。整個命令在同一個交易，失敗時整筆回滾；
         速率計數在第 3 步已另外提交。"""
@@ -594,9 +618,10 @@ class CommandPipeline:
         check_csrf(request, auth_session.csrf)
         # 5：公司
         company_id = company_header(request)
-        # 鎖外的準備工作（例如解析上傳檔），不佔公司列鎖
+        # 鎖外的準備工作（例如解析上傳檔），不佔公司列鎖；先確認成員、權限與模組閘
         if before_lock is not None:
-            before_lock()
+            _precheck_access(request, settings, account, auth_session, company_id, action, module)
+            before_lock(company_id)
         with (
             retry_on_lock_conflict(),
             Session(request.app.state.engine, expire_on_commit=False) as db,

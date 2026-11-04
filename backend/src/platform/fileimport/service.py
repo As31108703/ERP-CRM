@@ -783,6 +783,11 @@ def _problems_xlsx(
                 cell.fill = fill
             out.append(cell)
         ws.append(out)
+    if table.field_keys is not None:
+        # 範本的隱藏頁照寫回去，修正後重新上傳仍以範本辨識欄位
+        hidden = wb.create_sheet(reader.TEMPLATE_SHEET)
+        hidden.sheet_state = "hidden"
+        hidden.append(table.field_keys)
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()

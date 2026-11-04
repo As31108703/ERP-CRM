@@ -418,6 +418,89 @@ def test_parsing_outside_company_lock(
     assert seen["read"] == [False, False]
 
 
+def test_prepare_only_after_membership_and_permission(
+    erp_app: TestClient,
+    prod_engine: Engine,
+    owner: ErpUser,
+    test_kind: None,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """鎖外的解析只在成員資格、命令權限與模組閘都通過之後才執行：非成員 404
+    company_missing、沒有權限 403 permission_denied，兩者都不會讀檔。"""
+    owner.ready()
+    company = owner.company_id or ""
+    calls: list[str] = []
+    real_read = reader.read_table
+
+    def spy_read(data: bytes, file_name: str, **kw: Any) -> reader.Table:
+        calls.append(file_name)
+        return real_read(data, file_name, **kw)
+
+    monkeypatch.setattr(reader, "read_table", spy_read)
+    corrupt = {
+        "file_name": "bad.xlsx",
+        "content_base64": base64.b64encode(b"not a zip").decode(),
+        "params": {},
+    }
+    stranger = ErpUser(erp_app.app, prod_engine, "stranger@example.com")
+    stranger.ready(tax_id="53100003")
+    assert error(stranger.post(UPLOAD, corrupt, company=company)) == (404, "company_missing")
+    sales = ErpUser(erp_app.app, prod_engine, "sales@example.com")
+    _add_member(prod_engine, sales, company, "sales")
+    assert error(sales.post(UPLOAD, corrupt)) == (403, "permission_denied")
+    assert calls == []
+    # 通過檢查後才解析
+    assert error(owner.post(UPLOAD, corrupt)) == (422, "file_encoding")
+    assert calls == ["bad.xlsx"]
+
+
+def test_mapping_prepare_scoped_to_company(
+    erp_app: TestClient,
+    prod_engine: Engine,
+    owner: ErpUser,
+    test_kind: None,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """設定欄位時鎖外重讀原檔，只讀目前（已驗證）公司的批次。"""
+    owner.ready()
+    batch_id = _upload(owner, _csv([["品號", "數量"], ["A1", "1"]]))
+    sources: list[Any] = []
+    real_prepare = service.prepare_table
+
+    def spy_prepare(k: ImportKind, source: Any) -> Any:
+        sources.append(source)
+        return real_prepare(k, source)
+
+    monkeypatch.setattr(service, "prepare_table", spy_prepare)
+    other = ErpUser(erp_app.app, prod_engine, "other2@example.com")
+    other.ready(tax_id="53100003")
+    body = {"header_row": 0, "columns": {"code": 0, "qty": 1}, "enum_values": {}}
+    assert error(other.post(f"{BATCHES}/{batch_id}/mapping", body)) == (
+        404,
+        "import_batch_missing",
+    )
+    assert sources == [None]
+    assert owner.post(f"{BATCHES}/{batch_id}/mapping", body).status_code == 200
+    assert sources[1] is not None
+
+
+def test_problems_xlsx_keeps_template_sheet(owner: ErpUser, test_kind: None):
+    """範本檔的問題清單保留隱藏的 `_fields` 頁，修正後重新上傳仍以範本辨識欄位。"""
+    owner.ready()
+    data = _xlsx(
+        [["品號", "件數", "付款"], ["A1", 3, "cash"], ["A2", -1, "cash"]], ["code", "qty", "pay"]
+    )
+    batch_id = _upload(owner, data, "sales.xlsx")
+    res = owner.get(f"{BATCHES}/{batch_id}/problems")
+    assert res.status_code == 200, res.text
+    wb = load_workbook(io.BytesIO(res.content))
+    assert wb.sheetnames[1] == "_fields"
+    assert wb["_fields"].sheet_state == "hidden"
+    assert [c.value for c in wb["_fields"][1]] == ["code", "qty", "pay"]
+    again = _batch(owner, _upload(owner, res.content, "sales_fixed.xlsx"))
+    assert again["mapping"] == {"code": 0, "qty": 1, "pay": 2}
+
+
 # --- 兩段式確認 ------------------------------------------------------------------------
 
 

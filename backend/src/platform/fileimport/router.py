@@ -17,7 +17,7 @@ from typing import Any
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Request, Response
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from src.config.settings import Settings
 from src.core.problem import Problem
@@ -96,7 +96,7 @@ def upload(
     k = get_kind(kind)
     prepared: list[service.PreparedUpload] = []
 
-    def prepare() -> None:
+    def prepare(_company_id: uuid.UUID) -> None:
         # 鎖外：解碼、讀檔、找表頭、列數與 sha256（身分與公司標頭已檢查過）
         if k is None:  # 未登記的種類已由 require_available 回 404
             raise commands.not_available()
@@ -151,7 +151,7 @@ def _batch_command(
     found: tuple[ImportKind, uuid.UUID],
     verb: str,
     run: BatchHandler,
-    before_lock: Callable[[], None] | None = None,
+    before_lock: Callable[[uuid.UUID], None] | None = None,
 ) -> MutationResponse:
     k, key = found
 
@@ -179,15 +179,19 @@ def set_mapping(
     k, key = found
     tables: list[reader.Table | None] = []
 
-    def prepare() -> None:
-        # 鎖外：重新讀取原檔（批次是否屬於目前公司由鎖內的 owned_batch 檢查）
+    def prepare(company_id: uuid.UUID) -> None:
+        # 鎖外：重新讀取原檔，只讀已驗證公司的批次（別家公司的批次由鎖內的 owned_batch 回 404）
         with Session(request.app.state.engine) as db:
-            batch = db.get(ImpBatchRow, key)
-            source = (
-                (batch.file_data, batch.file_name)
-                if batch is not None and batch.file_data is not None
-                else None
-            )
+            found_file = db.exec(
+                select(ImpBatchRow.file_data, ImpBatchRow.file_name).where(
+                    ImpBatchRow.id == key, ImpBatchRow.company_id == company_id
+                )
+            ).first()
+        source = (
+            (found_file[0], found_file[1])
+            if found_file is not None and found_file[0] is not None
+            else None
+        )
         tables.append(service.prepare_table(k, source))
 
     def run(ctx: CommandContext, kind: ImportKind, batch: ImpBatchRow, body: dict[str, Any]) -> str:
