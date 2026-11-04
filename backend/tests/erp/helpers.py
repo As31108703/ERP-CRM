@@ -19,6 +19,12 @@ from src.platform.context import CommandContext, WorkspaceRow
 from tests.prod_helpers import TAX_IDS, User
 
 ERP_SETTINGS = "/api/v1/erp/settings"
+ITEMS = "/api/v1/inventory/items"
+WAREHOUSES = "/api/v1/inventory/warehouses"
+OPENINGS = "/api/v1/inventory/openings"
+TRANSFERS = "/api/v1/inventory/transfers"
+ADJUSTMENTS = "/api/v1/inventory/adjustments"
+COUNTS = "/api/v1/inventory/counts"
 
 
 class ErpUser(User):
@@ -51,6 +57,59 @@ class ErpUser(User):
 
     def settings(self) -> dict[str, Any]:
         return self.ok(self.get(ERP_SETTINGS))
+
+    # --- 庫存（Task 7） -----------------------------------------------------------------
+
+    def opening_date(self) -> str:
+        return self.settings()["opening_date"]
+
+    def item(self, name: str = "測試商品", **fields: Any) -> str:
+        return self.create_doc(ITEMS, {"name": name, **fields})
+
+    def main_warehouse(self) -> str:
+        houses = self.ok(self.get(WAREHOUSES))["items"]
+        return next(h["id"] for h in houses if h["name"] == "總倉")
+
+    def warehouse(self, name: str, **fields: Any) -> str:
+        return self.create_doc(WAREHOUSES, {"name": name, **fields})
+
+    def post_doc(self, base: str, body: dict[str, Any]) -> str:
+        """建立並過帳一張單據，回傳單據 id。"""
+        doc_id = self.create_doc(base, body)
+        res = self.verb(base, doc_id, "post")
+        assert res.status_code == 200, res.text
+        return doc_id
+
+    def stock(
+        self,
+        item: str,
+        warehouse: str,
+        qty: str,
+        *,
+        unit_cost_minor: int = 0,
+        lot_no: str | None = None,
+        expiry_date: str | None = None,
+    ) -> str:
+        """以過帳的期初開帳單放入庫存，回傳開帳單 id。"""
+        line: dict[str, Any] = {
+            "item_id": item,
+            "warehouse_id": warehouse,
+            "qty": qty,
+            "unit_cost_minor": unit_cost_minor,
+        }
+        if lot_no is not None:
+            line["lot_no"] = lot_no
+        if expiry_date is not None:
+            line["expiry_date"] = expiry_date
+        return self.post_doc(OPENINGS, {"lines": [line]})
+
+    def balances(self, warehouse: str | None = None) -> dict[tuple[str, str], str]:
+        """(商品 id, 倉庫 id) → 在庫數量。"""
+        path = "/api/v1/inventory/balances?limit=200"
+        if warehouse is not None:
+            path += f"&warehouse_id={warehouse}"
+        rows = self.ok(self.get(path))["items"]
+        return {(r["item_id"], r["warehouse_id"]): r["on_hand"] for r in rows}
 
 
 @contextmanager

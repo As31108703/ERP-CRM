@@ -350,6 +350,17 @@ def update_item(
     if "item_type" in fields and fields["item_type"] != row.item_type:
         raise Problem(409, "item_type_locked", "商品種類建立後不能更改")
     fields.pop("item_type", None)
+    locked = [
+        k for k in ("lot_tracked", "allow_fraction") if k in fields and fields[k] != getattr(row, k)
+    ]
+    if locked and has_moves(ctx.db, row.workspace_id, row.id):
+        raise Problem(
+            409,
+            "item_has_moves",
+            "這項商品已經有庫存或異動紀錄，不能再改「批號管理」或「允許小數」。"
+            "需要不同的設定時，請新增一項商品",
+            detail={"fields": locked},
+        )
     if "code" in body:
         row.code, row.code_key = _parse_code(ctx, body["code"], exclude=row.id)
     if "barcode" in body:
@@ -381,6 +392,21 @@ def has_stock(db: Session, company_id: uuid.UUID, item_id: uuid.UUID) -> bool:
             text(
                 "SELECT 1 FROM inv_balance WHERE workspace_id = :c AND item_id = :i "
                 "AND qty <> 0 LIMIT 1"
+            ),
+            {"c": company_id, "i": item_id},
+        ).first()
+        is not None
+    )
+
+
+def has_moves(db: Session, company_id: uuid.UUID, item_id: uuid.UUID) -> bool:
+    """商品有任何庫存餘額列或庫存異動（作廢沖回的也算）。"""
+    return (
+        db.execute(
+            text(
+                "SELECT 1 FROM inv_balance WHERE workspace_id = :c AND item_id = :i "
+                "UNION ALL SELECT 1 FROM inv_move WHERE workspace_id = :c AND item_id = :i "
+                "LIMIT 1"
             ),
             {"c": company_id, "i": item_id},
         ).first()

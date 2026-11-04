@@ -194,7 +194,10 @@ def touch(ctx: CommandContext, doc: Any) -> None:
 
 
 def _account_id(ctx: CommandContext) -> uuid.UUID | None:
-    return ctx.account.id if ctx.account is not None else None
+    """建立、過帳、作廢的人：帳號身分是操作的帳號；系統身分（背景工作、搬遷）是代表的帳號。"""
+    if ctx.account is not None:
+        return ctx.account.id
+    return ctx.on_behalf_of_account_id
 
 
 def new_doc[T: SQLModel](

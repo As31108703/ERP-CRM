@@ -25,6 +25,7 @@ import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import Decimal
 from typing import Any
 
 from fastapi import Request
@@ -81,9 +82,12 @@ class AuditLogRow(SQLModel, table=True):
 
 
 def _json_value(value: Any) -> Any:
-    """轉成可以存進 JSONB 的值：UUID 與時間轉字串，序列逐項轉換。"""
+    """轉成可以存進 JSONB 的值：UUID、時間與 Decimal（數量）轉字串，序列逐項轉換。"""
     if isinstance(value, uuid.UUID):
         return str(value)
+    if isinstance(value, Decimal):
+        text = format(value.normalize(), "f")
+        return "0" if text in ("-0", "0") else text
     if isinstance(value, datetime | date):
         return value.isoformat()
     if isinstance(value, list | tuple):

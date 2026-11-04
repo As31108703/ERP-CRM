@@ -446,6 +446,8 @@ def test_worker_heartbeat_during_long_cycle(
         jobs, "heartbeat", lambda engine, wid, now: (beats.append(now), real(engine, wid, now))
     )
     monkeypatch.setattr(worker, "HEARTBEAT_EVERY", timedelta(seconds=0.2))
+    # 只計這個測試排入的工作：正式版的每日排程（例如一致性檢查）不在這一輪排入
+    monkeypatch.setattr(jobs, "_SCHEDULES", {})
 
     jobs.register_kind("test.slowish", lambda _ctx: time.sleep(0.15))
     kinds.append("test.slowish")
@@ -525,6 +527,8 @@ def test_worker_heartbeat_during_single_long_job(
         jobs, "heartbeat", lambda engine, wid, now: (beats.append(now), real(engine, wid, now))
     )
     monkeypatch.setattr(worker, "HEARTBEAT_EVERY", timedelta(seconds=0.1))
+    # 只計這個測試排入的工作：正式版的每日排程（例如一致性檢查）不在這一輪排入
+    monkeypatch.setattr(jobs, "_SCHEDULES", {})
     monkeypatch.setattr(jobs, "TICK_MAX", timedelta(seconds=0.2))
     jobs.register_kind("test.marathon", lambda _ctx: time.sleep(1.1))
     kinds.append("test.marathon")
