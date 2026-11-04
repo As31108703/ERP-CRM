@@ -36,6 +36,7 @@ def test_move_table_append_only(owner: ErpUser, prod_engine: Engine):
         "UPDATE inv_move SET qty = 5",
         "UPDATE inv_move SET cost_minor = 300",
         "DELETE FROM inv_move",
+        "TRUNCATE inv_move",
     ]
     for sql in statements:
         with pytest.raises(DBAPIError, match="只能新增"), prod_engine.begin() as conn:
@@ -249,3 +250,68 @@ def test_consistency_job(owner: ErpUser, prod_engine: Engine, prod_settings: Set
     with prod_engine.begin() as conn:
         conn.execute(text("UPDATE inv_balance SET qty = qty - 1"))
     assert jobs.run_once(prod_engine, prod_settings, kind=erp_jobs.PURGE_KIND) == 0
+
+
+def test_post_moves_lot_invariants(owner: ErpUser, prod_engine: Engine, prod_settings: Settings):
+    company = owner.ready()
+    main = uuid.UUID(owner.main_warehouse())
+    milk = owner.item("鮮乳", lot_tracked=True)
+    juice = owner.item("果汁", lot_tracked=True)
+    plain = owner.item("餅乾")
+    owner.stock(milk, str(main), "1", lot_no="M1")
+    day = date.fromisoformat(owner.opening_date())
+    with erp_ctx(prod_engine, prod_settings, company, commit=False) as ctx:
+        lot = lots.find_lot(ctx.db, uuid.UUID(company), uuid.UUID(milk), "M1")
+        assert lot is not None
+        cases = [
+            (milk, None, "要管批號"),
+            (plain, lot.id, "不管批號"),
+            (juice, lot.id, "不是『果汁』的批號"),
+        ]
+        for item, lot_id, text_part in cases:
+            move = ledger.MoveIn(
+                uuid.UUID(item),
+                main,
+                Decimal(1),
+                "adjust_in",
+                "test",
+                uuid.uuid4(),
+                None,
+                day,
+                lot_id=lot_id,
+                reason="other",
+            )
+            with pytest.raises(Problem) as caught:
+                ledger.post_moves(ctx, [move])
+            assert (caught.value.status, caught.value.code) == (422, "lot_mismatch")
+            assert text_part in caught.value.message
+
+
+def test_item_settings_locked_after_moves(owner: ErpUser):
+    owner.ready()
+    main = owner.main_warehouse()
+    used = owner.item("有異動")
+    fresh = owner.item("沒異動")
+    doc = owner.stock(used, main, "1")
+    path = "/api/v1/inventory/items"
+    for field in ("lot_tracked", "allow_fraction"):
+        version = owner.doc(path, used)["row_version"]
+        res = owner.patch(f"{path}/{used}", {field: True}, record_version=version)
+        assert error(res) == (409, "item_has_moves"), field
+        assert res.json()["error"]["detail"] == {"fields": [field]}
+    # 同樣的值、其他欄位照常可以改
+    version = owner.doc(path, used)["row_version"]
+    res = owner.patch(
+        f"{path}/{used}", {"lot_tracked": False, "name": "改名"}, record_version=version
+    )
+    assert res.status_code == 200, res.text
+    # 作廢沖回之後仍有異動紀錄，一樣不能改
+    from tests.erp.helpers import OPENINGS
+
+    assert owner.verb(OPENINGS, doc, "void", {"reason": "打錯"}).status_code == 200
+    version = owner.doc(path, used)["row_version"]
+    res = owner.patch(f"{path}/{used}", {"allow_fraction": True}, record_version=version)
+    assert error(res) == (409, "item_has_moves")
+    version = owner.doc(path, fresh)["row_version"]
+    res = owner.patch(f"{path}/{fresh}", {"lot_tracked": True}, record_version=version)
+    assert res.status_code == 200, res.text

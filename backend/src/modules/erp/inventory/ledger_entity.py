@@ -101,7 +101,7 @@ class TransferLineRow(DocLine, table=True):
 class AdjustRow(DocHeader, table=True):
     __tablename__ = "inv_adjust"
 
-    warehouse_id: uuid.UUID
+    warehouse_id: uuid.UUID | None = None
     reason: str
 
 
@@ -109,6 +109,7 @@ class AdjustLineRow(DocLine, table=True):
     __tablename__ = "inv_adjust_line"
 
     item_id: uuid.UUID
+    warehouse_id: uuid.UUID
     direction: str
     qty: Decimal = _qty()  # type: ignore[assignment]
     lot_id: uuid.UUID | None = None

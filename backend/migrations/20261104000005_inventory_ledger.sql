@@ -173,7 +173,7 @@ CREATE TABLE inv_transfer_line (
 );
 CREATE INDEX inv_transfer_line_doc_idx ON inv_transfer_line (workspace_id, doc_id, line_no);
 
--- 調整（AJ）：原因必填；報廢、樣品只能出庫
+-- 調整（AJ）：原因必填；報廢、樣品只能出庫；倉庫在明細（表頭倉庫是明細的預設值）
 CREATE TABLE inv_adjust (
     workspace_id UUID NOT NULL REFERENCES workspace (id) ON DELETE CASCADE,
     id UUID NOT NULL,
@@ -193,7 +193,8 @@ CREATE TABLE inv_adjust (
     voided_at TIMESTAMPTZ,
     void_reason TEXT,
     seq BIGSERIAL NOT NULL,
-    warehouse_id UUID NOT NULL,
+    -- 表頭倉庫可空：明細各自帶倉庫時不需要
+    warehouse_id UUID,
     reason TEXT NOT NULL CHECK (reason IN ('scrap', 'sample', 'other')),
     PRIMARY KEY (workspace_id, id),
     UNIQUE (workspace_id, doc_no),
@@ -208,6 +209,7 @@ CREATE TABLE inv_adjust_line (
     line_no INT NOT NULL CHECK (line_no >= 1),
     source_line_id UUID,
     item_id UUID NOT NULL,
+    warehouse_id UUID NOT NULL,
     direction TEXT NOT NULL CHECK (direction IN ('in', 'out')),
     qty NUMERIC(18, 4) NOT NULL CHECK (qty > 0),
     -- 出庫：指定的批號（未指定時先到期先出）；入庫：既有批號或新批號（lot_no、expiry_date）
@@ -217,6 +219,7 @@ CREATE TABLE inv_adjust_line (
     PRIMARY KEY (workspace_id, id),
     FOREIGN KEY (workspace_id, doc_id) REFERENCES inv_adjust (workspace_id, id) ON DELETE CASCADE,
     FOREIGN KEY (workspace_id, item_id) REFERENCES inv_item (workspace_id, id),
+    FOREIGN KEY (workspace_id, warehouse_id) REFERENCES inv_warehouse (workspace_id, id),
     FOREIGN KEY (workspace_id, lot_id) REFERENCES inv_lot (workspace_id, id)
 );
 CREATE INDEX inv_adjust_line_doc_idx ON inv_adjust_line (workspace_id, doc_id, line_no);

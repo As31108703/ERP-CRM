@@ -1,11 +1,12 @@
 """期初開帳單（`OB`／`inv_opening`，子專案 2 §5.3、§5.4）。
 
 - 單據日期一律等於開帳日（payload 的日期被忽略；過帳時以當下的開帳日為準）；
-- 明細 `{item_id, warehouse_id, qty, unit_cost_minor, lot_no, expiry_date}`；批號商品必須填批號；
+- 明細 `{item_id, warehouse_id?, qty, unit_cost_minor, lot_id? | lot_no, expiry_date}`；倉庫沒填時用
+  公司唯一的倉庫（多個倉庫 422 `warehouse_required`）；批號商品必須填批號；
 - 過帳寫 `opening` 異動，`inflow_value_minor = round_half_up(qty × unit_cost_minor)`，
   不產生會計事件（期初存貨金額由子專案 3 以 `inventory.api.opening_value` 讀取），
   只寫一筆 `inventory.available_changed`；
-- 作廢只限已過帳，以開帳日寫入反向異動。
+- 作廢：草稿直接作廢；已過帳的以開帳日寫入反向異動。
 
 服務函式（HTTP handler 與子專案 6 的搬遷都呼叫它們，系統身分也可以用）：
 `create_opening(ctx, body, source_kind=, source_id=)`、`update_opening`、`post_opening`、
@@ -32,7 +33,7 @@ KIND = "inv_opening"
 PREFIX = "opening"
 SOURCE_KINDS = frozenset({"migration_batch"})
 BODY_KEYS = {"doc_date", "notes", "lines"}
-LINE_KEYS = {"item_id", "warehouse_id", "qty", "unit_cost_minor", "lot_no", "expiry_date"}
+LINE_KEYS = {"item_id", "warehouse_id", "qty", "unit_cost_minor", "lot_id", "lot_no", "expiry_date"}
 
 docs.register_doc_table(KIND, OpeningRow, code="OB", label="期初開帳單", action_prefix=PREFIX)
 audit.register_table(KIND, ("doc_date", "status", "notes", "void_reason"))
@@ -43,7 +44,7 @@ def _lines(ctx: CommandContext, body: dict[str, Any]) -> list[OpeningLineRow]:
     for raw in dl.raw_lines(body):
         dl.only_keys(raw, LINE_KEYS)
         item = dl.stocked_item(ctx, raw.get("item_id"))
-        house = dl.warehouse(ctx, raw.get("warehouse_id"))
+        house = dl.line_warehouse(ctx, raw.get("warehouse_id"))
         q = dl.qty(raw.get("qty"), item)
         cost = master.int_value(
             raw.get("unit_cost_minor"),
@@ -52,9 +53,9 @@ def _lines(ctx: CommandContext, body: dict[str, Any]) -> list[OpeningLineRow]:
             max_=INT_MAX,
             code="price_invalid",
         )
-        lot_no = lots.clean_lot_no(raw.get("lot_no")) if item.lot_tracked else None
-        if item.lot_tracked and lot_no is None:
-            raise lots.lot_required(item)
+        lot_id, lot_no = lots.inbound_lot(ctx, item, raw)
+        if lot_id is not None:
+            lot_no = lots.get_lot(ctx, item, lot_id).lot_no
         expiry = dl.optional_date(raw.get("expiry_date"), "有效期限") if item.lot_tracked else None
         out.append(
             OpeningLineRow(
@@ -152,12 +153,14 @@ def post_opening(ctx: CommandContext, doc_id: object, expect_version: int) -> uu
 def void_opening(
     ctx: CommandContext, doc_id: object, expect_version: int, *, reason: str
 ) -> uuid.UUID:
-    """作廢（只限已過帳）：以開帳日寫入反向異動；庫存已被用掉而會變成負數時 409。"""
+    """作廢：草稿直接改為已作廢（沒有異動）；已過帳的以開帳日寫入反向異動，庫存已被用掉
+    而會變成負數時 409。"""
     doc = docs.load(ctx, OpeningRow, doc_id, expect_version=expect_version)
-    docs.require_status(doc, docs.POSTED, verb="作廢")
-    date_guard.check(ctx, doc.doc_date, KIND)
+    docs.require_status(doc, docs.DRAFT, docs.POSTED, verb="作廢")
     clean = docs.void_reason(reason)
-    ledger.reverse_moves(ctx, KIND, doc.id)
+    if doc.status == docs.POSTED:
+        date_guard.check(ctx, doc.doc_date, KIND)
+        ledger.reverse_moves(ctx, KIND, doc.id)
     docs.mark_voided(ctx, doc, clean)
     availability.emit_changed(ctx, dl.doc_ref(doc), occurred_on=doc.doc_date)
     return doc.id

@@ -12,7 +12,7 @@ from src.config.settings import Settings
 from src.modules.erp.inventory import ledger, opening
 from src.modules.erp.inventory.api import opening_value
 from src.modules.erp.inventory.ledger_entity import OpeningRow
-from tests.erp.helpers import ADJUSTMENTS, OPENINGS, TRANSFERS, ErpUser, add_member, erp_ctx
+from tests.erp.helpers import ADJUSTMENTS, COUNTS, OPENINGS, TRANSFERS, ErpUser, add_member, erp_ctx
 from tests.prod_helpers import TAX_IDS, error
 
 
@@ -164,7 +164,15 @@ def test_adjust_reason_rules(owner: ErpUser, prod_engine: Engine):
         "schema": 1,
         "warehouse_id": main,
         "reason": "scrap",
-        "lines": [{"item_id": item, "item_type": "goods", "qty": "-2", "reason": "scrap"}],
+        "lines": [
+            {
+                "item_id": item,
+                "item_type": "goods",
+                "warehouse_id": main,
+                "qty": "-2",
+                "reason": "scrap",
+            }
+        ],
         "reversal": False,
     }
     with prod_engine.connect() as conn:
@@ -384,3 +392,177 @@ def test_opening_cost_hidden_without_cost_read(
     # 期初開帳需要 inventory:manage
     res = keeper.post(OPENINGS, {"lines": []})
     assert error(res) == (403, "permission_denied")
+
+
+# --- 修正回合 1：前端送出的明細形狀、草稿作廢 --------------------------------------------
+
+
+def _lot_moves(engine: Engine, doc_id: str) -> list[tuple[str, Decimal]]:
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT l.lot_no, m.qty FROM inv_move m JOIN inv_lot l ON l.id = m.lot_id "
+                "WHERE m.doc_id = :d AND m.qty < 0 ORDER BY m.id"
+            ),
+            {"d": doc_id},
+        ).all()
+    return [(lot_no, qty) for lot_no, qty in rows]
+
+
+def test_opening_single_warehouse_without_line_warehouse(owner: ErpUser):
+    owner.ready()
+    main = owner.main_warehouse()
+    item = owner.item("茉莉綠茶")
+    line = {"item_id": item, "qty": "3", "unit_cost_minor": 100}
+    doc_id = owner.post_doc(OPENINGS, {"lines": [line]})
+    assert owner.doc(OPENINGS, doc_id)["lines"][0]["warehouse_id"] == main
+    assert owner.balances() == {(item, main): "3"}
+    owner.warehouse("中山店")
+    res = owner.post(OPENINGS, {"lines": [line]})
+    assert error(res) == (422, "warehouse_required")
+    res = owner.post(OPENINGS, {"lines": [{**line, "warehouse_id": ""}]})
+    assert error(res) == (422, "warehouse_required")
+
+
+def test_adjust_with_only_line_warehouses(owner: ErpUser, prod_engine: Engine):
+    owner.ready()
+    main = owner.main_warehouse()
+    store = owner.warehouse("中山店", kind="store")
+    item = owner.item("茉莉綠茶")
+    owner.stock(item, main, "5")
+    body = {
+        "doc_date": owner.opening_date(),
+        "reason": "other",
+        "lines": [
+            {"item_id": item, "warehouse_id": main, "direction": "out", "qty": "2"},
+            {"item_id": item, "warehouse_id": store, "direction": "in", "qty": "4"},
+        ],
+    }
+    doc_id = owner.post_doc(ADJUSTMENTS, body)
+    doc = owner.doc(ADJUSTMENTS, doc_id)
+    assert doc["warehouse_id"] is None
+    assert [line["warehouse_name"] for line in doc["lines"]] == ["總倉", "中山店"]
+    assert owner.balances() == {(item, main): "3", (item, store): "4"}
+    [event] = _events(prod_engine, "inventory.adjustment_posted")
+    assert event["payload"]["warehouse_id"] is None
+    assert [line["warehouse_id"] for line in event["payload"]["lines"]] == [main, store]
+    # 多個倉庫而明細與表頭都沒有倉庫
+    missing = {**body, "lines": [{"item_id": item, "direction": "in", "qty": "1"}]}
+    assert error(owner.post(ADJUSTMENTS, missing)) == (422, "warehouse_required")
+    # 表頭倉庫是明細的預設值
+    headed = {**missing, "warehouse_id": store}
+    doc_id = owner.post_doc(ADJUSTMENTS, headed)
+    assert owner.doc(ADJUSTMENTS, doc_id)["lines"][0]["warehouse_id"] == store
+
+
+def test_transfer_and_adjust_out_with_lot_no(owner: ErpUser, prod_engine: Engine):
+    owner.ready()
+    main = owner.main_warehouse()
+    store = owner.warehouse("中山店", kind="store")
+    milk = owner.item("鮮乳", lot_tracked=True)
+    year = owner.opening_date()[:4]
+    owner.stock(milk, main, "5", lot_no="EARLY", expiry_date=f"{year}-11-20")
+    owner.stock(milk, main, "5", lot_no="LATE", expiry_date=f"{year}-12-31")
+    day = owner.opening_date()
+    transfer = owner.post_doc(
+        TRANSFERS,
+        {
+            "doc_date": day,
+            "from_warehouse_id": main,
+            "to_warehouse_id": store,
+            "lines": [{"item_id": milk, "qty": "2", "lot_no": " late ", "warehouse_id": main}],
+        },
+    )
+    assert _lot_moves(prod_engine, transfer) == [("LATE", Decimal(-2))]
+    adjust = owner.post_doc(
+        ADJUSTMENTS,
+        {
+            "doc_date": day,
+            "reason": "scrap",
+            "lines": [
+                {
+                    "item_id": milk,
+                    "warehouse_id": main,
+                    "direction": "out",
+                    "qty": "1",
+                    "lot_no": "LATE",
+                }
+            ],
+        },
+    )
+    assert _lot_moves(prod_engine, adjust) == [("LATE", Decimal(-1))]
+    assert owner.doc(ADJUSTMENTS, adjust)["lines"][0]["lot_no"] == "LATE"
+    unknown = {
+        "doc_date": day,
+        "from_warehouse_id": main,
+        "to_warehouse_id": store,
+        "lines": [{"item_id": milk, "qty": "1", "lot_no": "NOPE"}],
+    }
+    assert error(owner.post(TRANSFERS, unknown)) == (404, "lot_missing")
+    # 入庫的新批號文字照常建立
+    owner.post_doc(
+        ADJUSTMENTS,
+        {
+            "doc_date": day,
+            "reason": "other",
+            "lines": [
+                {
+                    "item_id": milk,
+                    "warehouse_id": store,
+                    "direction": "in",
+                    "qty": "1",
+                    "lot_no": "NEW",
+                }
+            ],
+        },
+    )
+    with prod_engine.connect() as conn:
+        lots_now = set(conn.execute(text("SELECT lot_no FROM inv_lot")).scalars())
+    assert lots_now == {"EARLY", "LATE", "NEW"}
+
+
+def test_void_draft_documents(owner: ErpUser, prod_engine: Engine):
+    owner.ready()
+    main = owner.main_warehouse()
+    store = owner.warehouse("中山店")
+    item = owner.item("茉莉綠茶")
+    day = owner.opening_date()
+    drafts = [
+        (
+            OPENINGS,
+            {"lines": [{"item_id": item, "warehouse_id": main, "qty": "1", "unit_cost_minor": 1}]},
+        ),
+        (
+            TRANSFERS,
+            {
+                "doc_date": day,
+                "from_warehouse_id": main,
+                "to_warehouse_id": store,
+                "lines": [{"item_id": item, "qty": "1"}],
+            },
+        ),
+        (
+            ADJUSTMENTS,
+            {
+                "doc_date": day,
+                "warehouse_id": main,
+                "reason": "other",
+                "lines": [{"item_id": item, "direction": "in", "qty": "1"}],
+            },
+        ),
+        (COUNTS, {"doc_date": day, "warehouse_id": main}),
+    ]
+    for base, body in drafts:
+        doc_id = owner.create_doc(base, body)
+        assert owner.doc(base, doc_id)["void"] == {
+            "allowed": True,
+            "reason": None,
+            "alternative": None,
+        }
+        assert owner.verb(base, doc_id, "void", {"reason": "不要了"}).status_code == 200, base
+        doc = owner.doc(base, doc_id)
+        assert (doc["status"], doc["void_reason"]) == ("voided", "不要了")
+        assert doc["void"]["allowed"] is False
+        assert error(owner.verb(base, doc_id, "post")) == (409, "doc_status")
+    assert _count(prod_engine, "SELECT count(*) FROM inv_move") == 0
+    assert _events(prod_engine) == []

@@ -99,7 +99,10 @@ def _commit(ctx: CommandContext, batch: ImpBatchRow, rows: list[ImpRowRow]) -> s
         if code is not None or line is None:
             raise RuntimeError("確認時的資料與預檢不同")
         totals[line.id] = totals.get(line.id, Decimal(0)) + Decimal(v["qty"])
+    by_id = {line.id: line for rows in lines.values() for line in rows}
+    before = {line_id: by_id[line_id].counted_qty for line_id in totals}
     counts.set_counted(ctx, doc, totals)
+    counts.note_counted(ctx, by_id, before, totals)
     docs.touch(ctx, doc)
     return str(doc.id)
 

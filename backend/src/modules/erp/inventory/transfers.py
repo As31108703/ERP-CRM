@@ -1,10 +1,11 @@
 """調撥單（`TR`／`inv_transfer`，子專案 2 §5.4）：一次完成出庫與入庫。
 
 - 表頭 `from_warehouse_id`、`to_warehouse_id`（相同 422 `payload_invalid`）；
-- 明細 `{item_id, qty, lot_id?}`：批號商品可指定批號，沒有指定時過帳依先到期先出自動選
-  （出庫與入庫的批號相同）；
+- 明細 `{item_id, qty, lot_id? | lot_no?, warehouse_id?}`：批號商品可指定批號（`lot_no` 必須是既有
+  批號，否則 404 `lot_missing`），沒有指定時過帳依先到期先出自動選（出庫與入庫的批號相同）；
+  明細的 `warehouse_id` 不使用（調出、調入倉一律以表頭為準）；
 - 過帳寫 `transfer_out`（出庫倉，負數）與 `transfer_in`（入庫倉，正數），出庫倉不足 409
-  `stock_insufficient`；作廢寫反向異動（入庫倉已不足時同樣 409）。
+  `stock_insufficient`；作廢：草稿直接作廢，已過帳的寫反向異動（入庫倉已不足時同樣 409）。
 """
 
 import uuid
@@ -21,7 +22,7 @@ from src.platform.context import CommandContext
 KIND = "inv_transfer"
 PREFIX = "transfer"
 BODY_KEYS = {"doc_date", "notes", "from_warehouse_id", "to_warehouse_id", "lines"}
-LINE_KEYS = {"item_id", "qty", "lot_id"}
+LINE_KEYS = {"item_id", "qty", "lot_id", "lot_no", "warehouse_id"}
 
 docs.register_doc_table(KIND, TransferRow, code="TR", label="調撥單", action_prefix=PREFIX)
 audit.register_table(
@@ -43,9 +44,7 @@ def _lines(ctx: CommandContext, body: dict[str, Any]) -> list[TransferLineRow]:
         dl.only_keys(raw, LINE_KEYS)
         item = dl.stocked_item(ctx, raw.get("item_id"))
         q = dl.qty(raw.get("qty"), item)
-        lot_id = None
-        if raw.get("lot_id") not in (None, ""):
-            lot_id = lots.get_lot(ctx, item, raw.get("lot_id")).id
+        lot_id = lots.outbound_lot(ctx, item, raw)
         out.append(
             TransferLineRow(
                 workspace_id=item.workspace_id,
@@ -140,9 +139,10 @@ def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
 def void(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -> str:
     reason = dl.void_reason(body)
     doc = docs.load(ctx, TransferRow, doc_id, expect_version=version)
-    docs.require_status(doc, docs.POSTED, verb="作廢")
-    date_guard.check(ctx, doc.doc_date, KIND)
-    ledger.reverse_moves(ctx, KIND, doc.id)
+    docs.require_status(doc, docs.DRAFT, docs.POSTED, verb="作廢")
+    if doc.status == docs.POSTED:
+        date_guard.check(ctx, doc.doc_date, KIND)
+        ledger.reverse_moves(ctx, KIND, doc.id)
     docs.mark_voided(ctx, doc, reason)
     availability.emit_changed(ctx, dl.doc_ref(doc), occurred_on=doc.doc_date)
     return str(doc.id)

@@ -4,7 +4,8 @@
   `INSERT … ON CONFLICT DO UPDATE` 更新 `inv_balance(item, warehouse, lot_key)`；更新後任何一列
   小於 0（而且這次是扣減）且 `allow_negative=False` 時 409 `stock_insufficient`，整個命令回滾。
   公司列鎖讓同一家公司的寫入依序執行，所以以更新後的值判斷即可，不會互相穿插。
-  組合商品與勞務不能直接寫入（409 `bundle_not_stocked`、`item_not_stocked`）。
+  組合商品與勞務不能直接寫入（409 `bundle_not_stocked`、`item_not_stocked`）；批號商品必須帶
+  `lot_id`、非批號商品不能帶、批號必須屬於該商品，否則 422 `lot_mismatch`（程式錯誤的訊號）。
 - `reverse_moves(ctx, doc_kind, doc_id)`：作廢用，以原單據日期寫入反向異動，`reverses_move_id`
   指回原異動（每筆異動只能被沖回一次，資料庫唯一索引保證）。
 - `on_hand(db, company_id, item_id, warehouse_id, lot_id=None)`：`lot_id` 為 None 時是該倉所有批號
@@ -24,7 +25,7 @@ from src.core.problem import Problem
 from src.modules.erp.common.qty import QTY_PLACES, format_qty
 from src.modules.erp.inventory import availability
 from src.modules.erp.inventory.entity import ItemRow, WarehouseRow
-from src.modules.erp.inventory.ledger_entity import MoveRow
+from src.modules.erp.inventory.ledger_entity import LotRow, MoveRow
 from src.platform.context import CommandContext
 
 MOVE_KINDS = frozenset(
@@ -123,20 +124,45 @@ _UPSERT = text(
 )
 
 
-def _check_items(ctx: CommandContext, company_id: uuid.UUID, item_ids: set[uuid.UUID]) -> None:
+def lot_mismatch(message: str) -> Problem:
+    """批號與商品的不變式不成立（呼叫端的程式錯誤，或商品設定在草稿建立後改變）。"""
+    return Problem(422, "lot_mismatch", message)
+
+
+def _check_items(ctx: CommandContext, company_id: uuid.UUID, moves: list[MoveIn]) -> None:
+    """商品屬於這家公司且有庫存；批號商品必須帶批號、非批號商品不能帶，批號必須是這項商品的。"""
+    item_ids = {m.item_id for m in moves}
     rows = ctx.db.execute(
-        select(ItemRow.id, ItemRow.item_type, ItemRow.name).where(
+        select(ItemRow.id, ItemRow.item_type, ItemRow.name, ItemRow.lot_tracked).where(
             ItemRow.workspace_id == company_id, ItemRow.id.in_(item_ids)
         )
     ).all()
-    found = {r[0] for r in rows}
-    if found != item_ids:
+    if {r[0] for r in rows} != item_ids:
         raise RuntimeError("庫存異動的商品不屬於這家公司")
-    for _id, kind, name in rows:
+    info = {r[0]: r for r in rows}
+    for _id, kind, name, _lot in rows:
         if kind == "bundle":
             raise bundle_not_stocked()
         if kind == "service":
             raise item_not_stocked(name)
+    lot_ids = {m.lot_id for m in moves if m.lot_id is not None}
+    owners: dict[uuid.UUID, uuid.UUID] = {}
+    if lot_ids:
+        owners = dict(
+            ctx.db.execute(
+                select(LotRow.id, LotRow.item_id).where(
+                    LotRow.workspace_id == company_id, LotRow.id.in_(lot_ids)
+                )
+            ).all()
+        )
+    for m in moves:
+        _, _, name, tracked = info[m.item_id]
+        if tracked and m.lot_id is None:
+            raise lot_mismatch(f"『{name}』要管批號，庫存異動必須指定批號")
+        if not tracked and m.lot_id is not None:
+            raise lot_mismatch(f"『{name}』不管批號，庫存異動不能指定批號")
+        if m.lot_id is not None and owners.get(m.lot_id) != m.item_id:
+            raise lot_mismatch(f"指定的批號不是『{name}』的批號")
 
 
 def post_moves(
@@ -151,7 +177,7 @@ def post_moves(
             raise ValueError(f"不認得的異動種類 {m.move_kind}")
         if m.qty == 0:
             raise ValueError("異動數量不能是 0")
-    _check_items(ctx, company.id, {m.item_id for m in moves})
+    _check_items(ctx, company.id, moves)
     ctx.db.flush()
     table = MoveRow.__table__  # type: ignore[attr-defined]
     rows = [

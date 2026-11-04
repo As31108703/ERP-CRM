@@ -82,7 +82,13 @@ def test_count_snapshot_and_diff(owner: ErpUser, prod_engine: Engine):
     assert [(str(i), k, q) for i, k, q in moves] == [(tea, "count_loss", Decimal(-2))]
     assert event["reason"] == "count"
     assert event["lines"] == [
-        {"item_id": tea, "item_type": "goods", "qty": "-2", "reason": "count_loss"}
+        {
+            "item_id": tea,
+            "item_type": "goods",
+            "warehouse_id": main,
+            "qty": "-2",
+            "reason": "count_loss",
+        }
     ]
     assert owner.balances(main) == {(tea, main): "7", (coffee, main): "4"}
     doc = owner.doc(COUNTS, count_id)
@@ -209,3 +215,38 @@ def test_pending_lists_negative_and_expiring(
     assert [(r["item_id"], r["available"], r["reorder_point"]) for r in got["below_reorder"]] == [
         (low, "3", "5")
     ]
+
+
+def test_count_update_audited_and_loss_message(owner: ErpUser):
+    owner.ready()
+    main = owner.main_warehouse()
+    store = owner.warehouse("中山店", kind="store")
+    tea = owner.item("茉莉綠茶", stock_unit="瓶")
+    owner.stock(tea, main, "3")
+    day = owner.opening_date()
+    count_id = owner.create_doc(COUNTS, {"doc_date": day, "warehouse_id": main})
+    doc = owner.doc(COUNTS, count_id)
+    line = _line(doc, tea)
+    res = owner.patch(
+        f"{COUNTS}/{count_id}",
+        {"lines": [{"id": line["id"], "counted_qty": "0"}]},
+        record_version=doc["row_version"],
+    )
+    assert res.status_code == 200, res.text
+    items = owner.ok(owner.get("/api/v1/company/audit?event=count.update"))["items"]
+    assert items[0]["changes"] == {"counted_qty": {"from": {"1": None}, "to": {"1": "0"}}}
+    # 快照之後調走 2 瓶：盤虧 3 瓶會變負數，訊息說明盤點的情況
+    owner.post_doc(
+        TRANSFERS,
+        {
+            "doc_date": day,
+            "from_warehouse_id": main,
+            "to_warehouse_id": store,
+            "lines": [{"item_id": tea, "qty": "2"}],
+        },
+    )
+    res = owner.verb(COUNTS, count_id, "post")
+    assert error(res) == (409, "stock_insufficient")
+    message = res.json()["error"]["message"]
+    assert "帳上現在只剩 1 瓶" in message and "盤虧要扣 3 瓶" in message
+    assert "重新建立" in message

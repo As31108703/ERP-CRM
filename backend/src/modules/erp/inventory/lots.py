@@ -3,6 +3,7 @@
 - `resolve_lot`：入庫類單據（期初開帳、進貨、完工入庫、盤盈、調整入庫）取得或建立批號；
   批號商品沒填批號 422 `lot_required`；新批號的有效期限未填時依 `shelf_life_days` 帶入。
   同一商品的批號以 `normalize_code`（NFKC、去頭尾空白、casefold）後的值比對，不維護別名。
+- `inbound_lot`／`outbound_lot`：單據明細的批號（`lot_id` 或批號文字 `lot_no`）；
 - `pick_fefo`：出庫時沒有指定批號，先到期先出（有效期限最早優先，沒有期限的排在後面、依入庫日）；
   該倉的批號合計不足時 409 `stock_insufficient`。
 - `trace`：批號追溯，列出它從哪些單據進來、出到哪些單據（已作廢沖回的不列）。
@@ -24,10 +25,13 @@ from src.modules.erp.inventory import ledger
 from src.modules.erp.inventory.codes import normalize_code
 from src.modules.erp.inventory.entity import ItemRow
 from src.modules.erp.inventory.ledger_entity import LotRow, MoveRow
+from src.platform import audit
 from src.platform.context import CommandContext
 from src.platform.records import parse_id
 
 LOT_NO_MAX = 60
+
+audit.register_table(LotRow.__tablename__, ("item_id", "lot_no", "expiry_date", "received_on"))
 
 
 def lot_missing() -> Problem:
@@ -77,6 +81,42 @@ def get_lot(ctx: CommandContext, item: ItemRow, lot_id: object) -> LotRow:
     if row is None or row.item_id != item.id:
         raise lot_missing()
     return row
+
+
+def _given(value: object) -> bool:
+    return value not in (None, "")
+
+
+def inbound_lot(
+    ctx: CommandContext, item: ItemRow, raw: dict[str, Any]
+) -> tuple[uuid.UUID | None, str | None]:
+    """入庫明細的批號（草稿）：`lot_id`（既有批號）或 `lot_no`（過帳時以 `resolve_lot` 取得
+    或建立）。回傳 (既有批號 id, 新批號文字)；批號商品兩者都沒有 422 `lot_required`；
+    非批號商品一律 (None, None)。"""
+    if not item.lot_tracked:
+        return None, None
+    if _given(raw.get("lot_id")):
+        return get_lot(ctx, item, raw.get("lot_id")).id, None
+    lot_no = clean_lot_no(raw.get("lot_no"))
+    if lot_no is None:
+        raise lot_required(item)
+    return None, lot_no
+
+
+def outbound_lot(ctx: CommandContext, item: ItemRow, raw: dict[str, Any]) -> uuid.UUID | None:
+    """出庫明細指定的批號：`lot_id` 或 `lot_no`（必須是這項商品既有的批號，否則 404
+    `lot_missing`）；都沒有時回 None（過帳時先到期先出）。非批號商品一律 None。"""
+    if not item.lot_tracked:
+        return None
+    if _given(raw.get("lot_id")):
+        return get_lot(ctx, item, raw.get("lot_id")).id
+    lot_no = clean_lot_no(raw.get("lot_no"))
+    if lot_no is None:
+        return None
+    found = find_lot(ctx.db, item.workspace_id, item.id, lot_no)
+    if found is None:
+        raise lot_missing()
+    return found.id
 
 
 def resolve_lot(

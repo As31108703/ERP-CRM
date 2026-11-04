@@ -3,7 +3,8 @@
 - 明細的商品、倉庫、批號一律在公司範圍內查詢：不存在或屬於別家公司時 404（`item_missing`、
   `warehouse_missing`、`lot_missing`），訊息不帶任何名稱；
 - 組合商品 409 `bundle_not_stocked`、勞務 409 `item_not_stocked`、封存的商品 409 `item_archived`；
-- 單據日期：沒填時是今天（台北），並通過 `date_guard.check`。
+- 單據日期：沒填時是今天（台北），並通過 `date_guard.check`；
+- 明細的倉庫（`line_warehouse`）：明細 → 表頭 → 公司唯一的倉庫，都沒有 422 `warehouse_required`。
 """
 
 import uuid
@@ -101,6 +102,36 @@ def warehouse(ctx: CommandContext, value: object, *, active: bool = True) -> War
     return row
 
 
+def warehouse_required() -> Problem:
+    return Problem(
+        422,
+        "warehouse_required",
+        "有不只一個倉庫，請在每一列（或表頭）選擇倉庫",
+    )
+
+
+def line_warehouse(
+    ctx: CommandContext, value: object, header: WarehouseRow | None = None
+) -> WarehouseRow:
+    """明細的倉庫：明細有填用明細的；沒填時用表頭的；表頭也沒有時，公司只有一個未封存的倉庫
+    就用它，否則 422 `warehouse_required`。"""
+    if value not in (None, ""):
+        return warehouse(ctx, value)
+    if header is not None:
+        return header
+    company = ctx.require_workspace()
+    active = list(
+        ctx.db.execute(
+            select(WarehouseRow)
+            .where(WarehouseRow.workspace_id == company.id, WarehouseRow.archived_at.is_(None))
+            .limit(2)
+        ).scalars()
+    )
+    if len(active) != 1:
+        raise warehouse_required()
+    return active[0]
+
+
 def qty(value: object, item: ItemRow, *, allow_zero: bool = False) -> Any:
     return parse_qty(value, allow_fraction=item.allow_fraction, allow_zero=allow_zero)
 
@@ -172,7 +203,8 @@ def fmt(q: Any) -> str | None:
 
 
 def void_state(doc: Any) -> dict[str, Any]:
-    return docs.void_out([], allowed_status=doc.status == docs.POSTED)
+    """草稿與已過帳都可以作廢（草稿作廢不寫異動）；已作廢的不行。"""
+    return docs.void_out([], allowed_status=doc.status in (docs.DRAFT, docs.POSTED))
 
 
 def next_post(doc: Any, label: str) -> dict[str, str] | None:

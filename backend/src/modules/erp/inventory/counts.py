@@ -2,6 +2,7 @@
 
 - `count.create {warehouse_id, category?, doc_date?, notes?}`：快照該倉（與分類）每項有庫存商品、
   每個批號的帳面數量（非批號商品一列，沒有餘額時快照 0；批號商品每個有餘額的批號一列）；
+- 盤點不能新增帳上沒有的批號（快照只列有餘額的批號）；帳外的批號請用調整單入庫；
 - `count.update {lines: [{id, counted_qty}]}` 只改實盤數量（`id` 是明細 id），
   `null` 表示未盤（不產生差異）；
   也可以用盤點檔匯入（`count_import`）；
@@ -38,6 +39,7 @@ docs.register_doc_table(KIND, CountRow, code="CT", label="盤點單", action_pre
 audit.register_table(
     KIND, ("doc_date", "status", "notes", "warehouse_id", "category", "void_reason")
 )
+audit.register_table(CountLineRow.__tablename__, ("counted_qty",))
 
 
 def _snapshot_lines(
@@ -133,7 +135,9 @@ def update(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int)
                 continue
             item = dl.any_item(ctx, line.item_id)
             counted[line.id] = dl.qty(value, item, allow_zero=True)
+        before = {line.id: line.counted_qty for line in by_id.values()}
         set_counted(ctx, doc, counted)
+        note_counted(ctx, by_id, before, counted)
     docs.touch(ctx, doc)
     return str(doc.id)
 
@@ -145,7 +149,7 @@ def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
     date_guard.check(ctx, doc.doc_date, KIND)
     dl.warehouse(ctx, doc.warehouse_id)
     moves: list[ledger.MoveIn] = []
-    event_lines: list[tuple[uuid.UUID, Decimal, str]] = []
+    event_lines: list[adjustments.EventLine] = []
     for line in dl.lines_of(ctx, CountLineRow, doc):
         if line.counted_qty is None:
             continue
@@ -166,8 +170,13 @@ def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
                 lot_id=line.lot_id,
             )
         )
-        event_lines.append((line.item_id, diff, kind))
-    ledger.post_moves(ctx, moves)
+        event_lines.append((line.item_id, doc.warehouse_id, diff, kind))
+    try:
+        ledger.post_moves(ctx, moves)
+    except Problem as exc:
+        if exc.code != "stock_insufficient" or not isinstance(exc.detail, dict):
+            raise
+        raise _count_loss_blocked(exc.detail) from None
     if event_lines:
         adjustments.emit_posted(
             ctx, doc, warehouse_id=doc.warehouse_id, reason="count", lines=event_lines
@@ -180,13 +189,46 @@ def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
 def void(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -> str:
     reason = dl.void_reason(body)
     doc = docs.load(ctx, CountRow, doc_id, expect_version=version)
-    docs.require_status(doc, docs.POSTED, verb="作廢")
-    date_guard.check(ctx, doc.doc_date, KIND)
-    ledger.reverse_moves(ctx, KIND, doc.id)
-    adjustments.emit_reversal(ctx, doc)
+    docs.require_status(doc, docs.DRAFT, docs.POSTED, verb="作廢")
+    if doc.status == docs.POSTED:
+        date_guard.check(ctx, doc.doc_date, KIND)
+        ledger.reverse_moves(ctx, KIND, doc.id)
+        adjustments.emit_reversal(ctx, doc)
     docs.mark_voided(ctx, doc, reason)
     availability.emit_changed(ctx, dl.doc_ref(doc), occurred_on=doc.doc_date)
     return str(doc.id)
+
+
+def _count_loss_blocked(detail: dict[str, Any]) -> Problem:
+    """盤虧會讓帳上變成負數（快照之後這個倉庫有出貨或調撥）：給盤點適用的說明。"""
+    unit = detail.get("unit", "")
+    return Problem(
+        409,
+        "stock_insufficient",
+        f"{detail.get('warehouse_name', '')}的『{detail.get('item_name', '')}』帳上現在只剩 "
+        f"{detail.get('on_hand')} {unit}，盤虧要扣 {detail.get('requested')} {unit}，"
+        "會變成負數。建立盤點單之後這個倉庫有進出貨，請作廢這張盤點單後重新建立再盤點。",
+        detail=detail,
+    )
+
+
+def note_counted(
+    ctx: CommandContext,
+    by_id: dict[uuid.UUID, CountLineRow],
+    before: dict[uuid.UUID, Decimal | None],
+    counted: dict[uuid.UUID, Decimal | None],
+) -> None:
+    """稽核紀錄記下實盤數量的變動：`{counted_qty: {from: {列號: 數量}, to: {列號: 數量}}}`
+    （目標不變：`count.update` 是盤點單，盤點檔匯入是匯入批次）。"""
+    old: dict[str, str | None] = {}
+    new: dict[str, str | None] = {}
+    for line_id, value in counted.items():
+        if before.get(line_id) == value:
+            continue
+        n = str(by_id[line_id].line_no)
+        old[n], new[n] = dl.fmt(before.get(line_id)), dl.fmt(value)
+    if old:
+        audit.note(ctx, changes={"counted_qty": {"from": old, "to": new}})
 
 
 def moves_since_snapshot(ctx: CommandContext, doc: CountRow) -> int:
