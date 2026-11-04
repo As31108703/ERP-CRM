@@ -25,6 +25,11 @@ OPENINGS = "/api/v1/inventory/openings"
 TRANSFERS = "/api/v1/inventory/transfers"
 ADJUSTMENTS = "/api/v1/inventory/adjustments"
 COUNTS = "/api/v1/inventory/counts"
+SUPPLIERS = "/api/v1/purchasing/suppliers"
+ORDERS = "/api/v1/purchasing/orders"
+RECEIPTS = "/api/v1/purchasing/receipts"
+RETURNS = "/api/v1/purchasing/returns"
+REPLENISHMENT = "/api/v1/purchasing/replenishment"
 
 
 class ErpUser(User):
@@ -110,6 +115,17 @@ class ErpUser(User):
             path += f"&warehouse_id={warehouse}"
         rows = self.ok(self.get(path))["items"]
         return {(r["item_id"], r["warehouse_id"]): r["on_hand"] for r in rows}
+
+    # --- 採購（Task 9） -----------------------------------------------------------------
+
+    def supplier(self, name: str = "供應商甲", **profile: Any) -> str:
+        """建立供應商（`profile` 是交易資料欄位），回傳供應商 id。"""
+        return self.create_doc(SUPPLIERS, {"name": name, "profile": profile})
+
+    def update_doc(self, base: str, doc_id: str, body: dict[str, Any]) -> httpx.Response:
+        """`PATCH {base}/{id}`，自動帶單據目前的 row_version。"""
+        version = self.doc(base, doc_id)["row_version"]
+        return self.patch(f"{base}/{doc_id}", body, record_version=version)
 
 
 @contextmanager
