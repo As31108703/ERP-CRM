@@ -2,6 +2,7 @@
 import { ref } from "vue";
 import type { DocConfig } from "../../shared/production/docConfig";
 import DocWorkbench from "../../shared/production/DocWorkbench.vue";
+import EstimatedMargin from "../../shared/production/EstimatedMargin.vue";
 import { DATE_FIELD, NOTES_FIELD, PRICE_COLUMN, QTY_COLUMN } from "../../shared/production/docColumns";
 
 const cfg: DocConfig = {
@@ -61,6 +62,9 @@ async function setDeposit(run: (verb: string, body?: Record<string, unknown>) =>
           <li v-for="s in (doc.shortages as Shortage[])" :key="s.item_id">{{ shortName(doc.lines as Record<string, unknown>[], s) }} 缺 {{ s.shortfall }}</li>
         </ul>
       </div>
+    </template>
+    <template #after-lines="{ doc }">
+      <EstimatedMargin :doc="doc" />
     </template>
     <template #actions="{ doc, run, busy }">
       <form v-if="doc && (doc.status === 'confirmed' || doc.status === 'partially_shipped')" class="ppage__form" novalidate data-testid="deposit-form" @submit.prevent="setDeposit(run)">

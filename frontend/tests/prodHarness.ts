@@ -31,6 +31,14 @@ import "../src/modules/sales/production/QuotePrint.vue";
 import "../src/modules/sales/production/SalesOrderPage.vue";
 import "../src/modules/sales/production/ShipmentPage.vue";
 import "../src/modules/sales/production/SalesReturnPage.vue";
+import "../src/modules/retail/production/MembersPage.vue";
+import "../src/modules/retail/production/PriceRulesPage.vue";
+import "../src/modules/retail/production/StoreSaleImportPage.vue";
+import "../src/modules/retail/production/StoreSalesPage.vue";
+import "../src/modules/costing/production/CostClosePage.vue";
+import "../src/modules/costing/production/InventoryLedgerPage.vue";
+import "../src/modules/costing/production/LedgerPrint.vue";
+import "../src/modules/company/EventsPage.vue";
 
 export { C1, C2 };
 export const F1 = "33333333-3333-4333-8333-333333333333";

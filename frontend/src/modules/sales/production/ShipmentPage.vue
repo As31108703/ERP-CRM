@@ -2,6 +2,7 @@
 import { ref } from "vue";
 import type { DocConfig } from "../../shared/production/docConfig";
 import DocWorkbench from "../../shared/production/DocWorkbench.vue";
+import EstimatedMargin from "../../shared/production/EstimatedMargin.vue";
 import { DATE_FIELD, NOTES_FIELD, PRICE_COLUMN, QTY_COLUMN } from "../../shared/production/docColumns";
 
 const returnSpec = {
@@ -47,6 +48,9 @@ async function saveTracking(run: (verb: string, body?: Record<string, unknown>) 
 
 <template>
   <DocWorkbench :cfg="cfg" lead="實際出貨。過帳後庫存才會減少；已開發票或已有退回的出貨單不能作廢，要退貨請開銷貨退回。">
+    <template #after-lines="{ doc }">
+      <EstimatedMargin :doc="doc" />
+    </template>
     <template #actions="{ doc, run, busy }">
       <form v-if="doc && doc.status === 'posted'" class="ppage__form" novalidate data-testid="tracking-form" @submit.prevent="saveTracking(run)">
         <p class="ppage__meta">物流：{{ doc.carrier ?? "未填" }} {{ doc.tracking_no ?? "" }}</p>
