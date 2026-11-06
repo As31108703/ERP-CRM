@@ -336,7 +336,9 @@ def test_drafts_void_and_over_receipt(owner: ErpUser, prod_engine: Engine):
     line = owner.doc(RECEIPTS, receipt)["lines"][0]
     more = {"item_id": item, "qty": "3", "source_line_id": line["source_line_id"]}
     assert owner.update_doc(RECEIPTS, receipt, {"lines": [more]}).status_code == 200
-    assert owner.doc(RECEIPTS, receipt)["warnings"] == ["over_receipt"]
+    assert owner.doc(RECEIPTS, receipt)["warnings"] == [
+        {"code": "over_receipt", "label": "這次進貨的數量超過採購量，仍可過帳。"}
+    ]
     # 預設單價：沒填時沿用採購單的單價
     assert owner.doc(RECEIPTS, receipt)["lines"][0]["unit_price_minor"] == 500
     assert owner.verb(RECEIPTS, receipt, "post").status_code == 200

@@ -35,7 +35,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, NoReturn, TypedDict, TypeVar
+from typing import Any, NoReturn, NotRequired, TypedDict, TypeVar
 
 import psycopg
 from fastapi import BackgroundTasks, Request, Response
@@ -96,6 +96,8 @@ class MutationResponse(TypedDict):
     csrf: str
     version: int
     replayed: bool
+    # 正式模式：命令加入的提醒（`ctx.warnings`）；重送（replayed）時是空清單
+    warnings: NotRequired[list[dict[str, Any]]]
 
 
 async def raw_body(request: Request) -> bytes:
@@ -674,6 +676,7 @@ class CommandPipeline:
                         "csrf": auth_session.csrf,
                         "version": workspace.seq,
                         "replayed": True,
+                        "warnings": [],
                     }
                 if module is not None:
                     ensure(module in workspace.modules, 403, "module_disabled", "模組未啟用")
@@ -723,6 +726,7 @@ class CommandPipeline:
             "csrf": auth_session.csrf,
             "version": workspace.seq,
             "replayed": False,
+            "warnings": ctx.warnings,
         }
 
     def auth_write(

@@ -233,6 +233,45 @@ def test_closed_month_does_not_block_orders(
     assert error(res) == (409, "before_opening"), res.text
 
 
+def test_backdated_outflow_warns_month_end_negative(owner: ErpUser):
+    """補登上個月的出庫：目前的庫存夠就照常過帳，但上個月底的庫存變成負數時，
+    寫入回應帶 `month_end_negative` 提醒（code + label）。"""
+    first, prior, _this = _months()
+    owner.ready()
+    owner.set_opening(first.isoformat())
+    main = owner.main_warehouse()
+    item = owner.item("茉莉綠茶")
+    supplier = owner.supplier()
+    owner.receive(supplier, item, "2", 1000, first.isoformat())
+    owner.receive(supplier, item, "10", 1000)
+
+    def _post_out(qty: str, day: str | None) -> Any:
+        body: dict[str, Any] = {
+            "reason": "other",
+            "lines": [{"item_id": item, "warehouse_id": main, "direction": "out", "qty": qty}],
+        }
+        if day is not None:
+            body["doc_date"] = day
+        doc = owner.create_doc(ADJUSTMENTS, body)
+        res = owner.verb(ADJUSTMENTS, doc, "post")
+        assert res.status_code == 200, res.text
+        return res.json()["warnings"]
+
+    # 上個月底還有 1 件：不提醒
+    assert _post_out("1", first.isoformat()) == []
+    # 上個月底變成 −2：照常過帳，帶提醒
+    [warning] = _post_out("3", first.isoformat())
+    assert warning["code"] == "month_end_negative"
+    m = first.month
+    assert warning["label"].startswith(f"總倉的『茉莉綠茶』在 {m} 月底的庫存會是 -2 個。")
+    assert "作廢這張單據" in warning["label"]
+    assert warning["detail"]["yyyymm"] == prior
+    assert (warning["detail"]["item_id"], warning["detail"]["qty"]) == (item, "-2")
+    assert owner.balances(main)[(item, main)] == "8"
+    # 本月的出庫不檢查月底
+    assert _post_out("1", None) == []
+
+
 def test_reopen(owner: ErpUser, prod_engine: Engine):
     first, prior, this = _months()
     owner.ready()

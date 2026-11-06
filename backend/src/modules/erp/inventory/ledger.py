@@ -8,25 +8,31 @@
   `lot_id`、非批號商品不能帶、批號必須屬於該商品，否則 422 `lot_mismatch`（程式錯誤的訊號）。
 - `reverse_moves(ctx, doc_kind, doc_id)`：作廢用，以原單據日期寫入反向異動，`reverses_move_id`
   指回原異動（每筆異動只能被沖回一次，資料庫唯一索引保證）。
+- 補登過去月份的出庫：單據月份月底的在庫數量（含這次）小於 0 時照常寫入，寫入回應帶
+  `month_end_negative` 提醒（見 `_month_end_check`）；
 - `on_hand(db, company_id, item_id, warehouse_id, lot_id=None)`：`lot_id` 為 None 時是該倉所有批號
   的合計（非批號商品就是那一列）。
 """
 
+import calendar
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
+from typing import Any
 
 from sqlalchemy import insert, select, text
 from sqlmodel import Session
 
 from src.core.problem import Problem
+from src.modules.erp.common import notices
 from src.modules.erp.common.qty import QTY_PLACES, format_qty
 from src.modules.erp.inventory import availability
 from src.modules.erp.inventory.entity import ItemRow, WarehouseRow
 from src.modules.erp.inventory.ledger_entity import LotRow, MoveRow
 from src.platform.context import CommandContext
+from src.platform.events import TAIPEI
 
 MOVE_KINDS = frozenset(
     {
@@ -226,8 +232,56 @@ def post_moves(
         )
         if result < 0 and delta < 0 and not allow_negative:
             raise insufficient(ctx.db, company.id, item_id, warehouse_id, result - delta, -delta)
+    _month_end_check(ctx, company.id, rows)
     availability.mark_changed(ctx, {m.item_id for m in moves})
     return ids
+
+
+_MONTH_END_QTY = text(
+    "SELECT COALESCE(sum(qty), 0) FROM inv_move WHERE workspace_id = :c AND item_id = :i "
+    "AND warehouse_id = :w AND lot_id IS NOT DISTINCT FROM :l AND doc_date <= :d"
+)
+
+
+def _month_end_check(
+    ctx: CommandContext, company_id: uuid.UUID, rows: list[dict[str, Any]]
+) -> None:
+    """補登過去月份的出庫：目前的餘額夠，但單據月份月底的在庫數量（含這次）小於 0 時，
+    仍照常寫入，只在寫入回應加一則 `month_end_negative` 提醒（`notices`）。
+    成本結算以月底數量計算，負數會讓該月的平均成本失真。"""
+    this_month = ctx.now.astimezone(TAIPEI).date().replace(day=1)
+    keys: set[tuple[uuid.UUID, uuid.UUID, uuid.UUID | None, date]] = set()
+    for row in rows:
+        day: date = row["doc_date"]
+        if row["qty"] < 0 and day < this_month:
+            month_end = day.replace(day=calendar.monthrange(day.year, day.month)[1])
+            keys.add((row["item_id"], row["warehouse_id"], row["lot_id"], month_end))
+    for item_id, warehouse_id, lot_id, month_end in sorted(keys, key=str):
+        qty = Decimal(
+            ctx.db.execute(
+                _MONTH_END_QTY,
+                {"c": company_id, "i": item_id, "w": warehouse_id, "l": lot_id, "d": month_end},
+            ).scalar_one()
+        )
+        if qty >= 0:
+            continue
+        item = ctx.db.get(ItemRow, {"workspace_id": company_id, "id": item_id})
+        house = ctx.db.get(WarehouseRow, {"workspace_id": company_id, "id": warehouse_id})
+        lot = ctx.db.get(LotRow, {"workspace_id": company_id, "id": lot_id}) if lot_id else None
+        notices.add(
+            ctx,
+            notices.month_end_negative(
+                month=month_end.month,
+                yyyymm=month_end.strftime("%Y%m"),
+                item_id=str(item_id),
+                item_name=item.name if item is not None else "",
+                unit=item.stock_unit if item is not None else "",
+                warehouse_id=str(warehouse_id),
+                warehouse_name=house.name if house is not None else "",
+                lot_no=lot.lot_no if lot is not None else None,
+                qty=qty,
+            ),
+        )
 
 
 def reversible_moves(
