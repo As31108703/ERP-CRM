@@ -2,6 +2,8 @@
 
 - 供應商（模組 `purchasing`）：`GET|POST /api/v1/purchasing/suppliers`、
   `GET|PATCH …/{id}`（`If-Match-Record` 是 crm 紀錄的 `row_version`）、`POST …/{id}/archive|restore`
+- 客戶清單（模組 `crm`）：`GET /api/v1/crm/customers?q=&limit=&cursor=&include_archived=`
+  （同供應商清單：`q` 比對名稱、編號、統一編號，`{items: [{...紀錄, profile}], next_cursor}`）
 - 客戶交易資料（模組 `crm`）：`GET|PATCH /api/v1/crm/customers/{id}/profile`
   （`If-Match-Record` 是交易資料的 `row_version`）、
   `GET /api/v1/crm/customers/duplicates?email=&phone=`
@@ -99,6 +101,21 @@ def read_supplier(
 ) -> dict[str, Any]:
     master.require_module(ctx, PURCHASING)
     return service.read_supplier(ctx, rid)
+
+
+@router.get("/crm/customers", dependencies=[CrmGate])
+def list_customers(
+    ctx: CommandContext = Depends(company_read("crm:read")),
+    q: str | None = None,
+    include_archived: bool = False,
+    cursor: str | None = None,
+    limit: str | None = None,
+) -> dict[str, Any]:
+    """客戶清單（含交易資料）：單據的客戶選擇器以 `q` 搜尋名稱、編號、統一編號。"""
+    master.require_module(ctx, CRM)
+    return service.list_customers(
+        ctx, q=q, include_archived=include_archived, cursor=cursor, limit=limit
+    )
 
 
 @router.get("/crm/customers/duplicates", dependencies=[CrmGate])
