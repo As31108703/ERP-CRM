@@ -29,7 +29,18 @@ from src.modules.erp.inventory.entity import BundleLineRow, ItemRow
 from src.platform import audit
 from src.platform.context import CommandContext
 
-ITEM_TYPES = ("goods", "material", "semi", "finished", "service", "bundle")
+# 商品種類與白話名稱（輸出的 `item_type_label`、`GET /erp/options` 都取自這裡）
+ITEM_TYPE_LABELS: dict[str, str] = {
+    "goods": "一般商品",
+    "material": "原物料",
+    "semi": "半成品",
+    "finished": "製成品",
+    "service": "勞務",
+    "bundle": "組合商品",
+}
+ITEM_TYPES = tuple(ITEM_TYPE_LABELS)
+# 只有啟用製造模組的公司才用得到的種類
+MANUFACTURING_TYPES = frozenset({"semi", "finished"})
 REPLENISH = ("buy", "make", "subcontract")
 NO_STOCK_TYPES = frozenset({"service", "bundle"})
 CODE_MAX = 40
@@ -455,6 +466,7 @@ def item_out(ctx: CommandContext, row: ItemRow, *, with_lines: bool) -> dict[str
         "spec": row.spec,
         "category": row.category,
         "item_type": row.item_type,
+        "item_type_label": ITEM_TYPE_LABELS.get(row.item_type, row.item_type),
         "replenish": row.replenish,
         "stock_unit": row.stock_unit,
         "purchase_unit": row.purchase_unit,

@@ -16,6 +16,7 @@ from src.modules.erp.inventory import bootstrap as _inventory_bootstrap  # noqa:
 from src.modules.erp.inventory import count_import as _count_import  # noqa: F401
 from src.modules.erp.inventory.docs_router import router as inventory_docs_router
 from src.modules.erp.inventory.master_router import router as inventory_master_router
+from src.modules.erp.options_router import router as options_router
 from src.modules.erp.parties.router import router as parties_router
 from src.modules.erp.purchasing.router import router as purchasing_router
 from src.modules.erp.retail.router import router as retail_router
@@ -26,6 +27,8 @@ from src.platform.fileimport.router import router as fileimport_router
 
 ROUTERS: list[APIRouter] = [
     settings_router,
+    # 選項清單（商品種類、通路種類的白話名稱）
+    options_router,
     events_router,
     # 主檔（§5.3）：商品與倉庫、供應商與客戶交易資料、通路帳號
     inventory_master_router,

@@ -676,3 +676,13 @@ def test_import_permission(
 
 def test_imports_absent_in_simulation(client: TestClient):
     assert client.get(f"{BATCHES}/{uuid.uuid4()}").status_code == 404
+
+
+def test_message_falls_back_to_row_message_param():
+    """沒有範本的代碼（例如之後的子專案登記的單據日期檢查）用列參數的白話 `message`。"""
+    from src.platform.fileimport.kinds import ImportKind, message
+
+    k = ImportKind.__new__(ImportKind)
+    object.__setattr__(k, "messages", {})
+    assert message(k, "gl_locked_x", {"message": "總帳已鎖定"}) == "總帳已鎖定"
+    assert message(k, "unknown_code", {}) == "unknown_code"

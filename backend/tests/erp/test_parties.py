@@ -251,8 +251,34 @@ def test_archived_warehouse_rejected_as_default(owner: ErpUser):
     res = owner.patch(
         f"{CUSTOMERS}/{customer}/profile", {"default_warehouse_id": house}, record_version=1
     )
-    assert error(res) == (422, "warehouse_archived")
+    assert error(res) == (409, "record_archived")
     assert error(_supplier(owner, profile={"default_warehouse_id": house})) == (
-        422,
-        "warehouse_archived",
+        409,
+        "record_archived",
     )
+    # 找不到的倉庫：與庫存單據相同的 404 warehouse_missing
+    missing = {"default_warehouse_id": "00000000-0000-0000-0000-000000000000"}
+    assert error(_supplier(owner, profile=missing)) == (404, "warehouse_missing")
+
+
+def test_customer_list_search_and_limit(owner: ErpUser):
+    """客戶選擇器：`q` 以 casefold 後不分大小寫比對名稱、編號、統一編號；`limit` 限制筆數。"""
+    owner.ready()
+    first = owner.create_customer("Alpha 商行")
+    second = owner.create_customer("乙公司")
+    owner.create_customer("丙公司")
+    res = owner.patch(
+        f"{CUSTOMERS}/{second}/profile", {"code": "VIP-9", "tax_id": TAX_IDS[3]}, record_version=1
+    )
+    assert res.status_code == 200, res.text
+
+    def ids(query: str) -> list[str]:
+        return [c["id"] for c in owner.ok(owner.get(f"{CUSTOMERS}?{query}"))["items"]]
+
+    assert ids("q=ALPHA") == [first]
+    assert ids("q=vip-9") == [second]
+    assert ids(f"q={TAX_IDS[3][2:6]}") == [second]
+    assert len(ids("limit=2")) == 2
+    item = owner.ok(owner.get(f"{CUSTOMERS}?q=vip"))["items"][0]
+    assert item["name"] == "乙公司" and item["profile"]["code"] == "VIP-9"
+    assert error(owner.get(f"{CUSTOMERS}?limit=0")) == (422, "query_invalid")

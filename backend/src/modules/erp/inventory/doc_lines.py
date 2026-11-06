@@ -55,10 +55,12 @@ def today(ctx: CommandContext) -> date:
     return ctx.now.astimezone(TAIPEI).date()
 
 
-def doc_date(ctx: CommandContext, value: object, doc_kind: str) -> date:
-    """單據日期（沒填時今天）並通過單據日期檢查。"""
+def doc_date(
+    ctx: CommandContext, value: object, doc_kind: str, *, only: frozenset[str] | None = None
+) -> date:
+    """單據日期（沒填時今天）並通過單據日期檢查；`only` 同 `date_guard.check`。"""
     d = today(ctx) if value is None else routes.parse_date(value)
-    date_guard.check(ctx, d, doc_kind)
+    date_guard.check(ctx, d, doc_kind, only=only)
     return d
 
 
@@ -110,11 +112,11 @@ def warehouse_required() -> Problem:
     )
 
 
-def line_warehouse(
+def resolve_warehouse(
     ctx: CommandContext, value: object, header: WarehouseRow | None = None
-) -> WarehouseRow:
+) -> WarehouseRow | None:
     """明細的倉庫：明細有填用明細的；沒填時用表頭的；表頭也沒有時，公司只有一個未封存的倉庫
-    就用它，否則 422 `warehouse_required`。"""
+    就用它；有多個倉庫而且都沒填時 None（由呼叫端決定要不要擋）。"""
     if value not in (None, ""):
         return warehouse(ctx, value)
     if header is not None:
@@ -127,9 +129,17 @@ def line_warehouse(
             .limit(2)
         ).scalars()
     )
-    if len(active) != 1:
+    return active[0] if len(active) == 1 else None
+
+
+def line_warehouse(
+    ctx: CommandContext, value: object, header: WarehouseRow | None = None
+) -> WarehouseRow:
+    """同 `resolve_warehouse`，但決定不了倉庫時 422 `warehouse_required`。"""
+    house = resolve_warehouse(ctx, value, header)
+    if house is None:
         raise warehouse_required()
-    return active[0]
+    return house
 
 
 def qty(value: object, item: ItemRow, *, allow_zero: bool = False) -> Any:

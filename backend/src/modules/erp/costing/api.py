@@ -31,6 +31,8 @@ Precondition = Callable[[Session, uuid.UUID, str], list[str]]
 CLOSED = "closed"
 OPEN = "open"
 NOT_APPLICABLE = "not_applicable"
+# 月份狀態的白話名稱（輸出的 `status_label`）
+STATUS_LABELS: dict[str, str] = {OPEN: "未結算", CLOSED: "已結算", NOT_APPLICABLE: "不適用"}
 PRIOR_OPEN = "上個月份尚未結算"
 
 
@@ -158,7 +160,8 @@ close_preconditions.register(NO_NEGATIVE_STOCK, _no_negative_stock)
 def estimates(
     db: Session, company_id: uuid.UUID | str, item_ids: list[uuid.UUID]
 ) -> dict[uuid.UUID, dict[str, Any]]:
-    """`{unit_cost_minor, source}`：最近一個已結算月份的平均成本（`last_close`），沒有時用最近進價
+    """`{unit_cost_minor, source}`：最近一個已結算月份的平均成本（`last_close`），沒有或不大於 0
+    時用最近進價
     （`purchase_price`），都沒有為 None。組合商品是組成單品暫估成本 × 每組數量的合計（任一組成沒有
     成本時為 None；全部來自結算時才是 `last_close`）。只供畫面顯示毛利，不寫入、不產生事件。"""
     company = _key(company_id)
@@ -197,8 +200,10 @@ def estimates(
     )
 
     def single(item_id: uuid.UUID) -> tuple[Decimal | None, str | None]:
-        if item_id in avgs:
-            return Decimal(avgs[item_id]), "last_close"
+        avg = avgs.get(item_id)
+        # 結算的平均成本是 0（例如那個月沒有任何有估價的取得）或沒有值時，改用最近進價
+        if avg is not None and Decimal(avg) > 0:
+            return Decimal(avg), "last_close"
         price = prices.get(item_id)
         if price is not None:
             return Decimal(price), "purchase_price"

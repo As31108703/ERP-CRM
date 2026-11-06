@@ -228,7 +228,9 @@ def create(ctx: CommandContext, order: ChannelOrder, confirm: bool = True) -> Ch
     if missing:
         return ChannelOrderResult(None, False, missing, [])
     placed = order.placed_at if order.placed_at.tzinfo else order.placed_at.replace(tzinfo=TAIPEI)
-    doc_date = dl.doc_date(ctx, placed.astimezone(TAIPEI).date().isoformat(), orders.KIND)
+    doc_date = dl.doc_date(
+        ctx, placed.astimezone(TAIPEI).date().isoformat(), orders.KIND, only=orders.DATE_CHECKS
+    )
     house = (
         dl.warehouse(ctx, order.warehouse_id)
         if order.warehouse_id is not None

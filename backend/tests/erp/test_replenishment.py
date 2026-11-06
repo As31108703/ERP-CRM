@@ -60,7 +60,7 @@ def test_suggestion_math(owner: ErpUser, erp_app: TestClient, prod_engine: Engin
     keeper = ErpUser(erp_app.app, prod_engine, "keeper@example.com")
     add_member(prod_engine, keeper, company, "warehouse")
     rows = keeper.ok(keeper.get(REPLENISHMENT))["items"]
-    assert rows and all("estimated_minor" not in r for r in rows)
+    assert rows and all(r["estimated_minor"] is None for r in rows)
     seller = ErpUser(erp_app.app, prod_engine, "seller@example.com")
     add_member(prod_engine, seller, company, "sales")
     assert error(seller.get(REPLENISHMENT)) == (403, "permission_denied")

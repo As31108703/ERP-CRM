@@ -35,7 +35,7 @@ from sqlalchemy import select
 from src.core.problem import Problem
 from src.modules.company import tax_id as tax_ids
 from src.modules.crm import records as crm_records
-from src.modules.erp import date_guard
+from src.modules.erp import date_guard, invoice_requests
 from src.modules.erp.common import docs, master
 from src.modules.erp.common.qty import format_qty
 from src.modules.erp.inventory import availability, bundles
@@ -52,6 +52,9 @@ from src.platform.context import CommandContext
 from src.platform.records import parse_loose_instant
 
 KIND = "sal_order"
+# 訂單不寫庫存也不寫會計，只檢查開帳日：已結算成本或已鎖定總帳的月份仍可建立、確認、作廢訂單
+# （確認後的訂單仍會鎖住開帳日，見 `register_doc_table`）
+DATE_CHECKS = frozenset({date_guard.OPENING_DATE})
 PREFIX = "sales_order"
 CONFIRMED = "confirmed"
 PARTIAL = "partially_shipped"
@@ -59,6 +62,8 @@ SHIPPED = "shipped"
 CLOSED = "closed"
 OPEN = (CONFIRMED, PARTIAL)
 VOIDABLE = (docs.DRAFT, CONFIRMED, PARTIAL, SHIPPED)
+# 可以結案的狀態（`close`）
+CLOSABLE = (CONFIRMED, PARTIAL, SHIPPED)
 VOIDED_EVENT = "sales.order_voided"
 STATUS_LABELS = {
     CONFIRMED: "已確認",
@@ -168,16 +173,8 @@ def encrypt_carrier(ctx: CommandContext, value: object) -> str | None:
 
 
 def mask_carrier(ctx: CommandContext, enc: str | None) -> str | None:
-    """載具號碼的遮罩：末 4 碼以外以 `*` 表示（4 碼以下全部遮住）。"""
-    if enc is None:
-        return None
-    try:
-        plain = secretbox.decrypt_text(ctx.settings, secretbox.CARRIER_ID, enc)
-    except secretbox.DecryptError:
-        return "****"
-    if len(plain) <= 4:
-        return "*" * len(plain)
-    return "*" * (len(plain) - 4) + plain[-4:]
+    """載具號碼的遮罩（與發票請求的輸出共用）。"""
+    return invoice_requests.mask_carrier(ctx, enc)
 
 
 def parse_payment_status(value: object) -> str:
@@ -300,7 +297,7 @@ def create(ctx: CommandContext, body: dict[str, Any]) -> str:
         if "lines" in body or "customer_id" in body:
             raise dl.payload_invalid("由報價單轉出時，客戶與明細一律帶入報價單的內容")
         source = quotes.source_for_order(ctx, body.get("source_id"))
-    doc_date = dl.doc_date(ctx, body.get("doc_date"), KIND)
+    doc_date = dl.doc_date(ctx, body.get("doc_date"), KIND, only=DATE_CHECKS)
     if source is not None:
         customer_id: uuid.UUID | None = source.customer_id
         rows = sl.copy_lines(quotes.quote_lines(ctx, source), SalesOrderLineRow)  # type: ignore[arg-type]
@@ -347,7 +344,7 @@ def update(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int)
     doc = docs.load(ctx, SalesOrderRow, doc_id, expect_version=version)
     docs.require_status(doc, docs.DRAFT, verb="修改")
     if "doc_date" in body:
-        doc.doc_date = dl.doc_date(ctx, body.get("doc_date"), KIND)
+        doc.doc_date = dl.doc_date(ctx, body.get("doc_date"), KIND, only=DATE_CHECKS)
     if "notes" in body:
         doc.notes = dl.notes(body)
     if "customer_id" in body:
@@ -368,7 +365,13 @@ def update(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int)
         doc.order_discount = sl.order_discount(body.get("order_discount"))
     apply_extra(ctx, doc, body)
     if "lines" in body:
-        _save_lines(ctx, doc, sl.parse_lines(ctx, body, SalesOrderLineRow), rules=True)
+        rows = sl.parse_lines(ctx, body, SalesOrderLineRow)
+        # 調整列（例如通路訂單的平台折扣）不由畫面編輯：取代商品明細時原樣保留在最後
+        kept = [r for r in order_lines(ctx, doc) if r.line_kind != "item"]
+        for copy, src in zip(sl.copy_lines(kept, SalesOrderLineRow), kept, strict=True):  # type: ignore[arg-type]
+            copy.source_line_id = src.source_line_id
+            rows.append(copy)
+        _save_lines(ctx, doc, rows, rules=True)
     else:
         sl.totals(doc, order_lines(ctx, doc))  # type: ignore[arg-type]
     docs.touch(ctx, doc)
@@ -441,7 +444,7 @@ def shortages(
 def confirm_doc(ctx: CommandContext, doc: SalesOrderRow) -> list[dict[str, str]]:
     """草稿 → 已確認：計入已承諾量，存下缺貨清單並寫 `inventory.available_changed`。"""
     docs.require_status(doc, docs.DRAFT, verb="確認")
-    date_guard.check(ctx, doc.doc_date, KIND)
+    date_guard.check(ctx, doc.doc_date, KIND, only=DATE_CHECKS)
     if doc.customer_id is None and doc.channel_account_id is None:
         raise Problem(422, "customer_required", "請先選擇客戶再確認訂單")
     rows = order_lines(ctx, doc)
@@ -470,7 +473,7 @@ def close(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) 
     擋下反而讓舊訂單永遠占著可售量。"""
     dl.only_keys(body, set())
     doc = docs.load(ctx, SalesOrderRow, doc_id, expect_version=version)
-    docs.require_status(doc, CONFIRMED, PARTIAL, SHIPPED, verb="結案")
+    docs.require_status(doc, *CLOSABLE, verb="結案")
     was_open = doc.status in OPEN
     doc.status = CLOSED
     docs.touch(ctx, doc)
@@ -512,7 +515,7 @@ def void_doc(ctx: CommandContext, doc: SalesOrderRow, reason: str, *, channel: b
     was_draft = doc.status == docs.DRAFT
     was_open = doc.status in OPEN
     if not was_draft:
-        date_guard.check(ctx, doc.doc_date, KIND)
+        date_guard.check(ctx, doc.doc_date, KIND, only=DATE_CHECKS)
         deposits.withdraw_all(ctx, doc)
     docs.mark_voided(ctx, doc, reason)
     ctx.db.flush()
@@ -704,6 +707,9 @@ def out(ctx: CommandContext, doc: SalesOrderRow) -> dict[str, Any]:
         "payment_note": doc.payment_note,
         "shortages": _shortages_out(ctx, doc),
         "deposits": deposits.deposits_out(ctx, doc),
+        "secondary_actions": (
+            [{"verb": "close", "label": "結案"}] if doc.status in CLOSABLE else []
+        ),
         **sl.money_out(t),
     }
     return data

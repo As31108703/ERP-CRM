@@ -3,7 +3,7 @@
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import ARRAY, Column, DateTime, Text
 from sqlmodel import Field, Session, SQLModel
@@ -97,6 +97,8 @@ class CommandContext:
     firm_id: uuid.UUID | None = None
     # 正式模式：提交之後才寄出的信（收件者, 主旨, 內容），以背景工作送出
     mails: list[tuple[str, str, str]] = field(default_factory=list)
+    # 正式模式：命令執行中加入的提醒（`{code, label, ...}`），放在寫入回應的 `warnings`
+    warnings: list[dict[str, Any]] = field(default_factory=list)
     # 身分種類：account（帳號）；背景工作以 system 進入命令管線（`pipeline.run_system`），
     # 這時 `account` 為 None，`on_behalf_of_account_id` 是觸發工作的人（排程觸發時為 None）
     actor_kind: str = "account"

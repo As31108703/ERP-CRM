@@ -9,7 +9,7 @@
 補貨建議：
 - `GET /api/v1/purchasing/replenishment` → `{items: [{item_id, item_code, item_name, unit,
   supplier_id, supplier_name, qty, available, on_order, reorder_point, reason, estimated_minor}]}`
-  （`estimated_minor` 只有 `cost:read` 看得到）
+  （`estimated_minor` 只有 `cost:read` 看得到，沒有權限時是 null）
 - `POST /api/v1/purchasing/replenishment/create_orders`（`replenish.create_orders`，
   `{warehouse_id?, lines: [{item_id, supplier_id, qty}]}`）
 """
@@ -23,7 +23,7 @@ from sqlalchemy import select
 
 from src.modules.erp.common import master, routes
 from src.modules.erp.common.qty import format_qty
-from src.modules.erp.common.visibility import without_cost
+from src.modules.erp.common.visibility import can_see_cost
 from src.modules.erp.inventory import availability
 from src.modules.erp.inventory.entity import ItemRow
 from src.modules.erp.purchasing import lines, orders, receipts, replenishment, returns
@@ -139,7 +139,8 @@ def read_replenishment(ctx: CommandContext = Read) -> dict[str, Any]:
             "on_order": format_qty(coming.get(s.item_id, (Decimal(0), Decimal(0)))[0]),
             "reorder_point": format_qty(Decimal(item.reorder_point)),
             "reason": s.reason,
-            "estimated_minor": s.estimated_minor,
+            # 沒有 `cost:read` 時是 null（鍵仍在，前端以 null 判斷不顯示）
+            "estimated_minor": s.estimated_minor if can_see_cost(ctx) else None,
         }
-        out.append(without_cost(ctx, row, "estimated_minor"))
+        out.append(row)
     return {"items": out}

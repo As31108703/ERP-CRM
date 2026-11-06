@@ -336,7 +336,9 @@ def test_drafts_void_and_over_receipt(owner: ErpUser, prod_engine: Engine):
     line = owner.doc(RECEIPTS, receipt)["lines"][0]
     more = {"item_id": item, "qty": "3", "source_line_id": line["source_line_id"]}
     assert owner.update_doc(RECEIPTS, receipt, {"lines": [more]}).status_code == 200
-    assert owner.doc(RECEIPTS, receipt)["warnings"] == ["over_receipt"]
+    assert owner.doc(RECEIPTS, receipt)["warnings"] == [
+        {"code": "over_receipt", "label": "這次進貨的數量超過採購量，仍可過帳。"}
+    ]
     # 預設單價：沒填時沿用採購單的單價
     assert owner.doc(RECEIPTS, receipt)["lines"][0]["unit_price_minor"] == 500
     assert owner.verb(RECEIPTS, receipt, "post").status_code == 200
@@ -438,6 +440,68 @@ def test_final_return_matches_receipt(owner: ErpUser, prod_engine: Engine):
     assert inflow == -(1000 + 10000)
     # 已過帳退出單的金額固定（之後的退出單不改變它）
     assert owner.doc(RETURNS, docs3[0]["id"])["total"] == docs3[0]["total"]
+
+
+def test_partial_return_cents_match_event_dollars(owner: ErpUser, prod_engine: Engine):
+    """部分退出的存貨金額（分）= 事件的未稅元 × 100（同進貨單的分攤方式）。"""
+    owner.ready()
+    supplier = owner.supplier()
+    item = owner.item("禮盒")
+    # 未稅 3 件共 100 元，退 1 件：比例 3333.33 分，未稅取整 33 元 → 存貨減 3300 分
+    receipt = _receipt(
+        owner,
+        supplier,
+        [{"item_id": item, "qty": "3", "unit_price_minor": 3333}],
+        price_includes_tax=False,
+    )
+    got = owner.doc(RECEIPTS, receipt)
+    assert got["net"] == "100", got
+    line_id = got["lines"][0]["id"]
+    ret = owner.post_doc(
+        RETURNS, {"receipt_id": receipt, "lines": [{"receipt_line_id": line_id, "qty": "1"}]}
+    )
+    [event] = _events(prod_engine, "purchasing.return_posted")
+    sql = "SELECT inflow_value_minor FROM inv_move WHERE doc_id = CAST(:d AS uuid)"
+    net = sum(event["payload"]["net_by_tax"].values())
+    assert _scalar(prod_engine, sql, d=ret) == -net * 100 == -3300
+    # 退完剩下的 2 件：累計恰好等於原進貨的 10000 分
+    owner.post_doc(
+        RETURNS, {"receipt_id": receipt, "lines": [{"receipt_line_id": line_id, "qty": "2"}]}
+    )
+    total = _scalar(
+        prod_engine,
+        "SELECT sum(inflow_value_minor) FROM inv_move WHERE move_kind = 'purchase_return'",
+    )
+    assert total == -10000
+
+
+def test_partial_returns_capped_at_line_remainder(owner: ErpUser, prod_engine: Engine):
+    """未稅 5 件共 3 元，每次退 1 件：比例每次 0.6 元四捨五入成 1 元，第 4 張起不能再超過
+    原明細剩下的金額，退到全數的那一張不是負數；累計恰好等於原進貨。"""
+    owner.ready()
+    supplier = owner.supplier()
+    item = owner.item("小零件")
+    receipt = _receipt(
+        owner,
+        supplier,
+        [{"item_id": item, "qty": "5", "unit_price_minor": 60}],
+        price_includes_tax=False,
+    )
+    assert owner.doc(RECEIPTS, receipt)["net"] == "3"
+    docs5 = _return_all(owner, receipt, ["1"] * 5)
+    nets = [int(d["net"]) for d in docs5]
+    assert all(n >= 0 for n in nets) and sum(nets) == 3
+    assert all(int(d["tax"]) >= 0 for d in docs5)
+    inflow = _scalar(
+        prod_engine,
+        "SELECT sum(inflow_value_minor) FROM inv_move WHERE move_kind = 'purchase_return'",
+    )
+    assert inflow == -300
+    values = _scalar(
+        prod_engine,
+        "SELECT min(inflow_value_minor) FROM inv_move WHERE move_kind = 'purchase_return'",
+    )
+    assert values >= -100
 
 
 def test_zero_price_keeps_last_price_and_draft_void_quiet(owner: ErpUser, prod_engine: Engine):

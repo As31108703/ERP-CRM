@@ -187,12 +187,14 @@ def get_kind(kind: str) -> ImportKind | None:
 
 
 def message(k: ImportKind, code: str | None, params: Mapping[str, Any]) -> str:
-    """問題代碼的白話說明；沒有範本時為代碼本身。"""
+    """問題代碼的白話說明；沒有範本時用 `params["message"]`（例如單據日期檢查的 Problem 訊息），
+    都沒有時為代碼本身。"""
     if code is None:
         return ""
     template = k.messages.get(code) or FRAMEWORK_MESSAGES.get(code)
     if template is None:
-        return code
+        given = params.get("message")
+        return given if isinstance(given, str) and given else code
     try:
         return template.format_map(dict(params))
     except (KeyError, IndexError, ValueError):

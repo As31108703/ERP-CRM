@@ -445,6 +445,9 @@ def out(ctx: CommandContext, doc: QuoteRow) -> dict[str, Any]:
         "series_id": str(doc.series_id),
         "revision": doc.revision,
         "order_id": str(doc.order_id) if doc.order_id else None,
+        "secondary_actions": (
+            [{"verb": "decline", "label": "客戶拒絕"}] if status in (SENT, EXPIRED) else []
+        ),
         **sl.money_out(t),
     }
     return data

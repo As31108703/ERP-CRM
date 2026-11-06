@@ -189,12 +189,8 @@ def optional_warehouse(
     ctx: CommandContext, value: object, header: WarehouseRow | None
 ) -> uuid.UUID | None:
     """明細 → 表頭 → 公司唯一的倉庫；有多個倉庫而且都沒填時 None。"""
-    try:
-        return dl.line_warehouse(ctx, value, header).id
-    except Problem as exc:
-        if exc.code == "warehouse_required":
-            return None
-        raise
+    house = dl.resolve_warehouse(ctx, value, header)
+    return house.id if house is not None else None
 
 
 @dataclass

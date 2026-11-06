@@ -283,3 +283,23 @@ def test_bundle_cost_from_components(owner: ErpUser, prod_engine: Engine):
     doc = owner.doc(SHIPMENTS, sh)
     assert doc["lines"][0]["cost_minor"] == 6900 and doc["total_cost_minor"] == 6900
     assert uuid.UUID(gift)
+
+
+def test_preview_warnings_have_code_and_label():
+    """預覽的提醒是 `{code, label}`：平均成本為負數、沒有成本資料。"""
+    from decimal import Decimal
+
+    from src.modules.erp.common import notices
+    from src.modules.erp.costing import compute
+
+    cost = compute.ItemCost(uuid.uuid4(), "A", "甲", "goods")
+    cost.open_qty, cost.open_value = Decimal(-2), -2000
+    cost.in_valued_qty, cost.in_valued_value = Decimal(3), 300
+    assert compute._average(cost, None, True) < 0
+    assert cost.warning == notices.NEGATIVE_AVG_COST
+    empty = compute.ItemCost(uuid.uuid4(), "B", "乙", "goods")
+    assert compute._average(empty, None, True) == 0
+    assert notices.warning(empty.warning or "") == {
+        "code": "no_cost_data",
+        "label": notices.LABELS["no_cost_data"],
+    }

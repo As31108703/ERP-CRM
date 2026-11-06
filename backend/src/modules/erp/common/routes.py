@@ -2,8 +2,11 @@
 
 `mount(router, DocResource(...))` 產生：
 - `GET {base}?status=&q=&from=&to=&cursor=&limit=` → `{items: [summary], next_cursor}`
-  （`limit` 1–200，預設 50，依 `doc_date DESC, seq DESC`；`q` 比對單號與備註）
-- `GET {base}/{id}` → `out`
+  （`limit` 1–200，預設 50，依 `doc_date DESC, seq DESC`；`q` 比對單號與備註）；每列補上
+  `status_label`（單據表登記的狀態名稱，`register_doc_table(status_labels=...)`）
+- `GET {base}/{id}` → `out`，另補上 `status_label`、`secondary_actions`（沒有時空陣列），並依目前
+  身分過濾動作（`gate_actions`）：`next_action`、`secondary_actions`、`void.alternative` 只留目前
+  身分能執行的命令（命令宣告的權限與模組）；不能作廢時 `void.allowed` 為 false
 - `POST {base}`（action `{prefix}.create`）
 - `PATCH {base}/{id}`（action `{prefix}.update`，需要 `If-Match-Record`）
 - `POST {base}/{id}/{verb}`（action 為 `verbs[verb][0]`，需要 `If-Match-Record`）
@@ -24,7 +27,7 @@ from sqlalchemy import or_, select, tuple_
 
 from src.core.problem import Problem, ensure
 from src.modules.erp.common import docs
-from src.platform import commands
+from src.platform import commands, permissions
 from src.platform.context import CommandContext
 from src.platform.pipeline import (
     CommandPipeline,
@@ -149,15 +152,68 @@ def list_docs(
     more = len(rows) > n
     rows = rows[:n]
     return {
-        "items": [res.summary(ctx, row) for row in rows],
+        "items": [_with_status_label(res, res.summary(ctx, row)) for row in rows],
         "next_cursor": encode_cursor(rows[-1]) if more else None,
     }
+
+
+def _with_status_label(res: DocResource, data: dict[str, Any]) -> dict[str, Any]:
+    """補上 `status_label`（單據自己已給的不改，例如報價單依顯示狀態算出的）。"""
+    labels = docs.table_of(res.model).status_labels
+    data.setdefault("status_label", labels.get(data["status"], data["status"]))
+    return data
+
+
+def may_run(ctx: CommandContext, action: str) -> bool:
+    """目前身分能否執行這個命令：命令已宣告、所屬模組已啟用、有效角色有命令宣告的權限。"""
+    try:
+        module = commands.module_of(action)
+        permission = commands.get(action).permission
+    except KeyError:
+        return False
+    company = ctx.require_workspace()
+    return module in company.modules and permissions.has(ctx.roles, permission)
+
+
+def _alternative_action(prefix: str, alternative: dict[str, Any]) -> str | None:
+    """`void.alternative` 對應的命令：有 `kind` 時是那種單據的 `create`（或指定的動作），
+    沒有 `kind` 時是這張單據的 `verb`；兩者都沒有時只是說明，沒有命令。"""
+    kind, verb = alternative.get("kind"), alternative.get("verb")
+    if kind is not None:
+        return f"{docs.doc_table(kind).action_prefix}.{verb or 'create'}"
+    if verb is not None:
+        return f"{prefix}.{verb}"
+    return None
+
+
+def gate_actions(ctx: CommandContext, res: DocResource, data: dict[str, Any]) -> dict[str, Any]:
+    """只留下目前身分能執行的動作（前端只依有沒有動作顯示按鈕，不另外對照權限）。"""
+    prefix = res.action_prefix
+    action = data.get("next_action")
+    if action is not None and not may_run(ctx, f"{prefix}.{action['verb']}"):
+        data["next_action"] = None
+    data["secondary_actions"] = [
+        a for a in data.get("secondary_actions") or [] if may_run(ctx, f"{prefix}.{a['verb']}")
+    ]
+    void = data.get("void")
+    if void is not None:
+        void = dict(void)
+        if void.get("allowed") and not may_run(ctx, f"{prefix}.void"):
+            void["allowed"] = False
+        alternative = void.get("alternative")
+        if alternative is not None:
+            target = _alternative_action(prefix, alternative)
+            if target is not None and not may_run(ctx, target):
+                void["alternative"] = None
+        data["void"] = void
+    return data
 
 
 def read_doc(ctx: CommandContext, res: DocResource, doc_id: str) -> dict[str, Any]:
     company = ctx.require_workspace()
     ensure(res.module in company.modules, 403, "module_disabled", "模組未啟用")
-    return res.out(ctx, docs.load(ctx, res.model, doc_id))
+    data = res.out(ctx, docs.load(ctx, res.model, doc_id))
+    return gate_actions(ctx, res, _with_status_label(res, data))
 
 
 def mount(router: APIRouter, res: DocResource) -> None:

@@ -15,8 +15,18 @@ from src.config.settings import Settings
 from src.modules.erp.costing import api as costing_api
 from src.modules.erp.costing import hooks
 from src.modules.erp.inventory import ledger
+from src.modules.erp.sales import api as sales_api
+from src.modules.erp.sales.api import ChannelOrder, ChannelOrderLine
 from src.platform.events import TAIPEI
-from tests.erp.helpers import ADJUSTMENTS, PERIODS, RECEIPTS, TRANSFERS, ErpUser, erp_ctx
+from tests.erp.helpers import (
+    ADJUSTMENTS,
+    PERIODS,
+    RECEIPTS,
+    SALES_ORDERS,
+    TRANSFERS,
+    ErpUser,
+    erp_ctx,
+)
 from tests.prod_helpers import error
 
 
@@ -169,6 +179,97 @@ def test_closed_month_blocks_create_post_void_and_redate(owner: ErpUser):
         assert res.json()["error"]["message"] == message
     # 本月照常
     assert owner.verb(TRANSFERS, new_draft, "post").status_code == 200
+
+
+def test_closed_month_does_not_block_orders(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings
+):
+    """訂單不寫庫存也不寫會計：已結算月份的訂單仍可建立、確認、作廢，通路訂單也能建立與取消；
+    開帳日之前的訂單照樣擋下。"""
+    first, prior, _this = _months()
+    company = owner.ready()
+    owner.set_opening(first.isoformat())
+    owner.item("茉莉綠茶", code="TEA-1", sale_price_minor=30000)
+    item = owner.item("烏龍茶")
+    customer = owner.create_customer("客戶甲")
+    channel = owner.channel()
+    lines = [{"item_id": item, "qty": "1", "unit_price_minor": 1000}]
+    old_day = first.isoformat()
+    draft = owner.create_doc(
+        SALES_ORDERS, {"customer_id": customer, "lines": lines, "doc_date": old_day}
+    )
+    confirmed = owner.confirmed_order(customer, lines, doc_date=old_day)
+
+    def _channel(no: str) -> ChannelOrder:
+        return ChannelOrder(
+            channel_account_id=uuid.UUID(channel),
+            channel_order_no=no,
+            placed_at=datetime(first.year, first.month, 1, 12, tzinfo=TAIPEI),
+            lines=[ChannelOrderLine(qty=Decimal(1), unit_price_minor=30000, item_code="TEA-1")],
+            order_total=300,
+            buyer={"name": "王小明", "phone": "0912345678", "email": None, "address": "台北市"},
+        )
+
+    assert owner.close_month(prior, acknowledge_drafts=True).status_code == 200
+    # 已結算月份：建立、確認、作廢都照常
+    assert owner.verb(SALES_ORDERS, draft, "confirm").status_code == 200
+    res = owner.verb(SALES_ORDERS, confirmed, "void", {"reason": "客戶取消"})
+    assert res.status_code == 200, res.text
+    created = owner.post(
+        SALES_ORDERS, {"customer_id": customer, "lines": lines, "doc_date": old_day}
+    )
+    assert created.status_code == 200, created.text
+    with erp_ctx(prod_engine, prod_settings, company) as ctx:
+        result = sales_api.create_channel_order(ctx, _channel("W-OLD"))
+    assert result.created is True and result.order_id is not None
+    assert owner.doc(SALES_ORDERS, str(result.order_id))["doc_date"] == old_day
+    with erp_ctx(prod_engine, prod_settings, company) as ctx:
+        cancelled = sales_api.cancel_channel_order(ctx, uuid.UUID(channel), "W-OLD", "買家取消")
+    assert cancelled == result.order_id
+    assert owner.doc(SALES_ORDERS, str(result.order_id))["status"] == "voided"
+    # 開帳日仍然擋
+    before = (first - timedelta(days=1)).isoformat()
+    res = owner.post(SALES_ORDERS, {"customer_id": customer, "lines": lines, "doc_date": before})
+    assert error(res) == (409, "before_opening"), res.text
+
+
+def test_backdated_outflow_warns_month_end_negative(owner: ErpUser):
+    """補登上個月的出庫：目前的庫存夠就照常過帳，但上個月底的庫存變成負數時，
+    寫入回應帶 `month_end_negative` 提醒（code + label）。"""
+    first, prior, _this = _months()
+    owner.ready()
+    owner.set_opening(first.isoformat())
+    main = owner.main_warehouse()
+    item = owner.item("茉莉綠茶")
+    supplier = owner.supplier()
+    owner.receive(supplier, item, "2", 1000, first.isoformat())
+    owner.receive(supplier, item, "10", 1000)
+
+    def _post_out(qty: str, day: str | None) -> Any:
+        body: dict[str, Any] = {
+            "reason": "other",
+            "lines": [{"item_id": item, "warehouse_id": main, "direction": "out", "qty": qty}],
+        }
+        if day is not None:
+            body["doc_date"] = day
+        doc = owner.create_doc(ADJUSTMENTS, body)
+        res = owner.verb(ADJUSTMENTS, doc, "post")
+        assert res.status_code == 200, res.text
+        return res.json()["warnings"]
+
+    # 上個月底還有 1 件：不提醒
+    assert _post_out("1", first.isoformat()) == []
+    # 上個月底變成 −2：照常過帳，帶提醒
+    [warning] = _post_out("3", first.isoformat())
+    assert warning["code"] == "month_end_negative"
+    m = first.month
+    assert warning["label"].startswith(f"總倉的『茉莉綠茶』在 {m} 月底的庫存會是 -2 個。")
+    assert "作廢這張單據" in warning["label"]
+    assert warning["detail"]["yyyymm"] == prior
+    assert (warning["detail"]["item_id"], warning["detail"]["qty"]) == (item, "-2")
+    assert owner.balances(main)[(item, main)] == "8"
+    # 本月的出庫不檢查月底
+    assert _post_out("1", None) == []
 
 
 def test_reopen(owner: ErpUser, prod_engine: Engine):

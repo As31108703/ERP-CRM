@@ -6,7 +6,7 @@
   單價、稅別、折扣、倉庫沿用採購單明細（採購單明細沒有倉庫時依進貨單表頭 → 公司唯一的倉庫，
   都沒有 422 `warehouse_required`）；全部進完時 409 `nothing_to_receive`。
   明細的 `source_line_id` 必須是來源採購單的明細；超過採購量時單據輸出帶
-  `warnings: ["over_receipt"]`，仍可過帳；
+  `warnings: [{code: "over_receipt", label}]`，仍可過帳；
 - 批號商品：草稿可以先不填批號，過帳時必須有（422 `lot_required`），新批號以 `resolve_lot` 建立；
 - 過帳：每個庫存商品明細寫一筆 `receipt` 異動，`inflow_value_minor` 是該列未稅金額
   （`net_cents_by_line`，總和 = 未稅元 × 100）；勞務明細（例如運費）不寫異動、不分攤進存貨成本；
@@ -32,7 +32,7 @@ from sqlalchemy import select
 from src.core.problem import Problem
 from src.core.twd import round_half_up
 from src.modules.erp import date_guard
-from src.modules.erp.common import docs, routes
+from src.modules.erp.common import docs, notices, routes
 from src.modules.erp.common.qty import format_qty
 from src.modules.erp.inventory import availability, ledger, lots
 from src.modules.erp.inventory import doc_lines as dl
@@ -53,7 +53,6 @@ KIND = "pur_receipt"
 PREFIX = "receipt"
 EVENT_TYPE = "purchasing.receipt_posted"
 INVOICE_EVENT = "purchasing.supplier_invoice_set"
-OVER_RECEIPT = "over_receipt"
 HEADER_KEYS = {
     "doc_date",
     "notes",
@@ -423,7 +422,9 @@ def set_supplier_invoice(
 # --- 輸出 -------------------------------------------------------------------------------
 
 
-def _warnings(ctx: CommandContext, doc: ReceiptRow, rows: list[ReceiptLineRow]) -> list[str]:
+def _warnings(
+    ctx: CommandContext, doc: ReceiptRow, rows: list[ReceiptLineRow]
+) -> list[dict[str, Any]]:
     """超過採購量：草稿以「已進 + 這張」比較，已過帳的已進數量已含這張。"""
     order = _order(ctx, doc)
     if order is None or doc.status == docs.VOIDED:
@@ -439,7 +440,7 @@ def _warnings(ctx: CommandContext, doc: ReceiptRow, rows: list[ReceiptLineRow]) 
             continue
         got = Decimal(src.received_qty) + (qty if doc.status == docs.DRAFT else 0)
         if got > Decimal(src.stock_qty):
-            return [OVER_RECEIPT]
+            return [notices.warning(notices.OVER_RECEIPT)]
     return []
 
 

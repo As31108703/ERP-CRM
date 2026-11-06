@@ -14,7 +14,7 @@ from src.config.settings import Settings
 from src.core.problem import Problem
 from src.modules.erp import invoice_hooks, invoice_requests, store_invoice_hooks
 from src.modules.erp.invoice_requests import InvoiceRequestRow
-from src.platform import pipeline
+from src.platform import pipeline, secretbox
 from src.platform.context import CommandContext
 from tests.erp.helpers import ErpUser, erp_ctx
 from tests.erp.system_helpers import EMIT
@@ -90,6 +90,29 @@ def _system(engine: Engine, settings: Settings, company_id: str, fn: Any) -> pip
         payload={},
         key=uuid.uuid4().hex,
     )
+
+
+def test_list_masks_buyer(owner: ErpUser, prod_engine: Engine, prod_settings: Settings):
+    """清單輸出同訂單：不給載具密文，只給遮罩；電子郵件只留第一個字與網域。"""
+    company_id = owner.ready()
+    enc = secretbox.encrypt_text(prod_settings, secretbox.CARRIER_ID, "/ABC1234")
+    content = {**CONTENT, "buyer_email": "wang@example.com", "carrier_type": "3J0002"}
+    with erp_ctx(prod_engine, prod_settings, company_id) as ctx:
+        invoice_requests.create(
+            ctx,
+            kind="sale",
+            source_kind="shipment",
+            source_id=uuid.uuid4(),
+            source_doc_no="SH-202611-0001",
+            content={**content, "carrier_id_enc": enc},
+        )
+    [item] = owner.ok(owner.get("/api/v1/erp/invoice-requests"))["items"]
+    got = item["content"]
+    assert "carrier_id_enc" not in got
+    assert got["carrier_id_masked"] == "****1234"
+    assert got["buyer_email"] == "w***@example.com"
+    assert got["buyer_name"] == "王小明" and got["carrier_type"] == "3J0002"
+    assert enc not in owner.get("/api/v1/erp/invoice-requests").text
 
 
 def test_pending_without_handler(owner: ErpUser, prod_engine: Engine, prod_settings: Settings):

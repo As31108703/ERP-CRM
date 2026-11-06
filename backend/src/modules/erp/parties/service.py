@@ -85,9 +85,9 @@ def _warehouse_ok(ctx: CommandContext, warehouse_id: uuid.UUID | None) -> None:
         return
     row = ctx.db.get(WarehouseRow, {"workspace_id": ctx.require_workspace().id, "id": warehouse_id})
     if row is None:
-        raise Problem(422, "warehouse_invalid", "找不到預設倉庫")
+        raise Problem(404, "warehouse_missing", "找不到預設倉庫")
     if row.archived_at is not None:
-        raise Problem(422, "warehouse_archived", "這個倉庫已封存，不能設為預設倉庫")
+        raise Problem(409, "record_archived", "這個倉庫已封存，不能設為預設倉庫")
 
 
 def _taken(
@@ -520,14 +520,19 @@ def read_supplier(ctx: CommandContext, supplier_id: str) -> dict[str, Any]:
     return supplier_out(ctx, row, find_profile(ctx.db, row.workspace_id, row.id))
 
 
-def list_suppliers(
+def list_parties(
     ctx: CommandContext,
+    collection: str,
     *,
     q: str | None,
     include_archived: bool,
     cursor: str | None,
     limit: str | None,
 ) -> dict[str, Any]:
+    """供應商或客戶清單（含交易資料），給單據的對象選擇器搜尋用。
+
+    `q`：先以 casefold 正規化（通用機械規則），再以不分大小寫的「包含」比對名稱、交易資料的
+    編號與統一編號；`limit` 1–200（預設 50），依建立順序以 `cursor` 翻頁。"""
     from src.modules.erp.common.routes import _limit
 
     company_id = _company(ctx)
@@ -539,12 +544,12 @@ def list_suppliers(
             (ProfileRow.company_id == CrmRecordRow.workspace_id)
             & (ProfileRow.party_id == CrmRecordRow.id),
         )
-        .where(CrmRecordRow.workspace_id == company_id, CrmRecordRow.collection == "suppliers")
+        .where(CrmRecordRow.workspace_id == company_id, CrmRecordRow.collection == collection)
     )
     if not include_archived:
         stmt = stmt.where(CrmRecordRow.archived_at.is_(None))
     if (text_q := master.query_text(q)) is not None:
-        pattern = f"%{master.escape_like(text_q)}%"
+        pattern = f"%{master.escape_like(text_q.casefold())}%"
         stmt = stmt.where(
             or_(
                 CrmRecordRow.name.ilike(pattern, escape="\\"),
@@ -561,3 +566,11 @@ def list_suppliers(
         "items": [supplier_out(ctx, r, p) for r, p in pairs],
         "next_cursor": str(pairs[-1][0].seq) if more and pairs else None,
     }
+
+
+def list_suppliers(ctx: CommandContext, **kw: Any) -> dict[str, Any]:
+    return list_parties(ctx, "suppliers", **kw)
+
+
+def list_customers(ctx: CommandContext, **kw: Any) -> dict[str, Any]:
+    return list_parties(ctx, "customers", **kw)

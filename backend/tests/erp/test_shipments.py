@@ -487,3 +487,63 @@ def test_platform_discount_cannot_be_dropped(
     [event] = _events(prod_engine, "sales.shipment_posted", str(sid))
     assert event["payload"]["total"] == 700
     assert owner.doc(SALES_ORDERS, so)["status"] == "shipped"
+
+
+def test_no_zero_adjustment_line_for_missing_tax_type(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings
+):
+    """免稅書＋應稅茶、平台折扣分成兩個稅別的調整列：只出免稅書的出貨單只帶免稅的調整列，
+    不加金額 0 的應稅調整列；退貨同理。最後一張出貨仍帶上應稅的調整列。"""
+    from datetime import datetime
+    from decimal import Decimal
+
+    from src.modules.erp.sales.api import ChannelOrder, ChannelOrderLine
+    from tests.erp.helpers import SALES_RETURNS
+
+    company = owner.ready()
+    main = owner.main_warehouse()
+    book = owner.item("免稅書", code="BOOK", tax_type="exempt", sale_price_minor=50000)
+    tea = owner.item("茶", code="TEA", sale_price_minor=50000)
+    for item in (book, tea):
+        owner.stock(item, main, "5")
+    channel = owner.channel()
+
+    def _order(no: str) -> str:
+        order = ChannelOrder(
+            channel_account_id=uuid.UUID(channel),
+            channel_order_no=no,
+            placed_at=datetime.now(TAIPEI),
+            lines=[
+                ChannelOrderLine(qty=Decimal(1), unit_price_minor=50000, item_code="BOOK"),
+                ChannelOrderLine(qty=Decimal(1), unit_price_minor=50000, item_code="TEA"),
+            ],
+            order_total=900,
+            buyer={"name": "王小明", "phone": None, "email": None, "address": None},
+            platform_discount=100,
+        )
+        with erp_ctx(prod_engine, prod_settings, company) as ctx:
+            return str(sales_api.create_channel_order(ctx, order).order_id)
+
+    def _kinds(base: str, doc_id: str) -> list[tuple[str, str]]:
+        return [(ln["line_kind"], ln["tax_type"]) for ln in owner.doc(base, doc_id)["lines"]]
+
+    so = _order("W-MIX")
+    lines = owner.doc(SALES_ORDERS, so)["lines"]
+    assert sorted(ln["tax_type"] for ln in lines if ln["line_kind"] == "adjustment") == [
+        "exempt",
+        "taxable",
+    ]
+    book_line = next(ln for ln in lines if ln["item_id"] == book)
+    tea_line = next(ln for ln in lines if ln["item_id"] == tea)
+    first = owner.ship(so, {book_line["id"]: "1"})
+    assert _kinds(SHIPMENTS, first) == [("item", "exempt"), ("adjustment", "exempt")]
+    second = owner.ship(so, {tea_line["id"]: "1"})
+    assert _kinds(SHIPMENTS, second) == [("item", "taxable"), ("adjustment", "taxable")]
+    # 退貨：一起出貨的兩項只退免稅書，只帶免稅的調整列
+    both = owner.ship(_order("W-MIX2"))
+    book_ship = next(ln for ln in owner.doc(SHIPMENTS, both)["lines"] if ln["item_id"] == book)
+    ret = owner.create_doc(
+        SALES_RETURNS,
+        {"shipment_id": both, "lines": [{"shipment_line_id": book_ship["id"], "qty": "1"}]},
+    )
+    assert _kinds(SALES_RETURNS, ret) == [("item", "exempt"), ("adjustment", "exempt")]
