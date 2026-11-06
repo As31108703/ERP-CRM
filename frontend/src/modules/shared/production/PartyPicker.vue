@@ -26,10 +26,10 @@ let timer: ReturnType<typeof setTimeout> | null = null;
 
 function url(text: string): string {
   const p = new URLSearchParams();
-  if (props.kind === "customer") p.set("collection", "customers");
   if (text) p.set("q", text);
   p.set("limit", String(LIMIT));
-  return props.kind === "customer" ? `/api/v1/crm/records?${p.toString()}` : `/api/v1/purchasing/suppliers?${p.toString()}`;
+  // 客戶與供應商同一種形狀（紀錄加交易資料），各自的清單端點都接受 q 與 limit
+  return props.kind === "customer" ? `/api/v1/crm/customers?${p.toString()}` : `/api/v1/purchasing/suppliers?${p.toString()}`;
 }
 
 async function search(): Promise<void> {

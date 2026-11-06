@@ -231,8 +231,8 @@ describe("SP2A fix wave: party pickers", () => {
   it("typing searches after a pause (debounced)", async () => {
     const fetchMock = stubApi(
       base("owner", {
-        "/api/v1/crm/records?collection=customers&limit=20": { items: [], next_cursor: null },
-        "/api/v1/crm/records?collection=customers&q=%E5%A5%BD%E5%AE%A2&limit=20": { items: [{ id: "c1", name: "好客" }], next_cursor: null },
+        "/api/v1/crm/customers?limit=20": { items: [], next_cursor: null },
+        "/api/v1/crm/customers?q=%E5%A5%BD%E5%AE%A2&limit=20": { items: [{ id: "c1", name: "好客", archived_at: null, row_version: 1, profile: null }], next_cursor: null },
       }),
     );
     const { wrapper } = await mountApp("/erp/sales/quotes/new");
@@ -478,5 +478,73 @@ describe("SP2A fix wave: master data", () => {
     await wrapper.get("[data-testid=channel-form]").trigger("submit");
     await settle();
     expect(bodyOf(callsTo(fetchMock, "/api/v1/sales/channel-accounts")[0])).toEqual({ kind: "website", display_name: "官網", external_shop_id: null, default_warehouse_id: "w1" });
+  });
+});
+
+describe("SP2A fix wave: alignment with the backend", () => {
+  it("post-response warnings stay visible after the detail reload", async () => {
+    let posted = false;
+    stubApi(
+      base("owner", {
+        "/api/v1/sales/shipments/s1": () => json(200, docOut("sal_shipment", "s1", { status: posted ? "posted" : "draft", warnings: [], lines: [ITEM], next_action: posted ? null : { verb: "post", label: "確認出貨" } })),
+        "POST /api/v1/sales/shipments/s1/post": () => {
+          posted = true;
+          return json(200, { result: "s1", warnings: [{ code: "month_end_negative", label: "總倉的『綠茶』在 10 月底的庫存會是 -2 個。" }] });
+        },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/sales/shipments/s1");
+    await wrapper.get("[data-testid=doc-primary]").trigger("click");
+    await settle();
+    expect(wrapper.get("[data-testid=doc-status]").text()).toBe("posted");
+    expect(wrapper.get("[data-testid=doc-warnings]").text()).toContain("10 月底的庫存會是 -2 個");
+  });
+
+  it("void button follows void.allowed from the backend", async () => {
+    stubApi(base("owner", { "/api/v1/sales/sales-orders/o1": docOut("sal_order", "o1", { status: "confirmed", lines: [ITEM], void: { allowed: false, reason: null, alternative: null }, secondary_actions: [] }) }));
+    const { wrapper } = await mountApp("/erp/sales/orders/o1");
+    expect(wrapper.find("[data-testid=doc-void]").exists()).toBe(false);
+  });
+
+  it("cost preview shows the warning label", async () => {
+    stubApi(
+      base("owner", {
+        "/api/v1/costing/periods": [{ yyyymm: "202611", status: "open", status_label: "未結算" }],
+        "/api/v1/costing/periods/202611/checks": { drafts: [], negative: [], preconditions: [] },
+        "/api/v1/costing/periods/202611/preview": { items: [{ item_id: "i1", code: "P1", name: "綠茶", avg_unit_cost: "1100", warning: { code: "negative_avg_cost", label: "平均成本是負數，請檢查進貨單價" } }] },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/costing/close");
+    await settle();
+    await wrapper.get("[data-testid=start-202611]").trigger("click");
+    await settle();
+    await wrapper.get("[data-testid=cost-next]").trigger("click");
+    await settle();
+    expect(wrapper.get("[data-testid=preview-warning]").text()).toBe("平均成本是負數，請檢查進貨單價");
+    expect(wrapper.text()).not.toContain("negative_avg_cost");
+  });
+
+  it("ledger by item type lists one opening per item; type options come from the backend", async () => {
+    stubApi(
+      base("owner", {
+        "/api/v1/erp/options": { item_types: [{ value: "goods", label: "一般商品" }, { value: "bundle", label: "組合商品" }, { value: "material", label: "原料（後端）" }], channel_kinds: [] },
+        "/api/v1/inventory/ledger?item_type=goods&format=json": {
+          rows: [],
+          opening_qty: null,
+          openings: [
+            { item_id: "i1", item_code: "P1", item_name: "綠茶", opening_qty: "5" },
+            { item_id: "i2", item_code: "P2", item_name: "紅茶", opening_qty: "3" },
+          ],
+          item: null,
+        },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/inventory/ledger?item_type=goods");
+    await settle();
+    const types = wrapper.findAll("select option").map((o) => o.text());
+    expect(types).toContain("原料（後端）");
+    expect(types).not.toContain("組合商品");
+    const openings = wrapper.findAll("[data-testid=ledger-opening]");
+    expect(openings.map((o) => o.text())).toEqual(["期初結存　P1 綠茶5", "期初結存　P2 紅茶3"]);
   });
 });

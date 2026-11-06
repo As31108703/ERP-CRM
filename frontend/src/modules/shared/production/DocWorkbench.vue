@@ -48,6 +48,11 @@ const loadError = ref("");
 const error = ref("");
 const errorCode = ref("");
 const warnings = ref<DocWarning[]>([]);
+/**
+ * 寫入回應（或轉單帶來）的提醒。有些提醒只在那次回應出現（例如過帳時的 `month_end_negative`），
+ * 單據重新讀取後仍要看得到，直到下一次寫入或換單據。
+ */
+const sticky = ref<DocWarning[]>([]);
 const form = reactive<Record<string, unknown>>({});
 /** 讀進來時的表頭值；使用者清空原本有值的欄位時要送 null（不送就不會清掉）。 */
 const original: Record<string, unknown> = {};
@@ -193,7 +198,7 @@ async function load(keepError = false): Promise<void> {
     const d = await getDoc<DocOut>(props.cfg.base, docId.value);
     if (mine !== seq) return;
     doc.value = d;
-    if (Array.isArray(d.warnings)) warnings.value = warningList(d.warnings);
+    warnings.value = [...warningList(d.warnings), ...sticky.value];
     fillForm(d);
     lines.value = toRows(d.lines);
     snapshot.value = currentSnapshot();
@@ -208,7 +213,8 @@ async function load(keepError = false): Promise<void> {
 watch(
   docId,
   () => {
-    warnings.value = queryWarnings();
+    sticky.value = queryWarnings();
+    warnings.value = sticky.value;
     void load();
   },
   { immediate: true },
@@ -232,7 +238,8 @@ async function write(method: "POST" | "PATCH", path: string, body: unknown, with
     fail();
     return null;
   }
-  if (res.warnings?.length) warnings.value = warningList(res.warnings);
+  sticky.value = warningList(res.warnings);
+  if (sticky.value.length) warnings.value = sticky.value;
   return res;
 }
 

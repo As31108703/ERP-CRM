@@ -5,7 +5,7 @@ import { formatCents } from "../../../lib/twd";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import { erpErrorMessage } from "../../shared/production/errors";
 import { fmtQty } from "../../shared/production/qty";
-import { fetchLedger, type LedgerData, type LedgerQuery } from "./ledger";
+import { fetchLedger, openingRows, type LedgerData, type LedgerQuery } from "./ledger";
 
 /** 存貨明細帳的列印版面；「列印／另存 PDF」呼叫瀏覽器的列印。 */
 const route = useRoute();
@@ -51,7 +51,7 @@ function print(): void {
       <table>
         <thead><tr><th>日期</th><th>單號</th><th>摘要</th><th>入庫</th><th>出庫</th><th>結存</th><th v-if="showAmount">金額</th></tr></thead>
         <tbody>
-          <tr v-if="data.opening_qty"><td colspan="5">期初結存</td><td>{{ fmtQty(data.opening_qty) }}</td><td v-if="showAmount"></td></tr>
+          <tr v-for="o in openingRows(data)" :key="o.key"><td colspan="5">{{ o.label }}</td><td>{{ fmtQty(o.qty) }}</td><td v-if="showAmount"></td></tr>
           <tr v-for="(r, i) in data.rows" :key="i">
             <td>{{ r.date }}</td>
             <td>{{ r.doc_no }}</td>

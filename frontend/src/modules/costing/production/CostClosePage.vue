@@ -21,7 +21,7 @@ interface Checks { drafts: { doc_kind: string; label: string; count: number }[];
 interface PreviewItem {
   item_id: string; code?: string | null; name?: string | null;
   open_qty?: string; open_value?: number; in_valued_qty?: string; in_valued_value?: number; in_avg_qty?: string; in_avg_value?: number;
-  avg_unit_cost?: string | number | null; out_qty?: string; out_value?: number; end_qty?: string; end_value?: number; warning?: string | null;
+  avg_unit_cost?: string | number | null; out_qty?: string; out_value?: number; end_qty?: string; end_value?: number; warning?: { code?: string; label?: string | null } | null;
 }
 interface Move { doc_kind?: string | null; doc_id?: string | null; doc_no?: string | null; doc_date?: string; move_kind?: string; qty?: string; value_minor?: number | null; label?: string }
 
@@ -214,7 +214,7 @@ onMounted(() => void loadPeriods());
           <div v-if="checks.negative.length" data-testid="check-negative">
             <h3>有商品庫存是負的</h3>
             <p class="ppage__meta">負庫存會讓平均成本算不準，請先補進貨或做庫存調整。</p>
-            <p class="ppage__meta" data-testid="check-negative-backdated">如果是補登了較早日期的出貨、退出或調整，讓那個月底的庫存變成負的（過帳時會提醒「月底庫存為負」），請作廢那張單據，或把對應的進貨補登到更早的日期，再回來結算。</p>
+            <p class="ppage__meta" data-testid="check-negative-backdated">如果是補登了較早日期的出庫（出貨、進貨退出或調整），可能讓那個月底的庫存變成負數，那個月就不能結算（過帳時系統會提醒「月底庫存為負」）。處理方式：作廢那張出庫單據，或把對應的進貨補登到更早的日期，再回來結算。</p>
             <ul class="ppage__list">
               <li v-for="(n, i) in checks.negative" :key="i" class="ppage__row">
                 <span>{{ n.item_name ?? n.name }}{{ n.warehouse_name ? `（${n.warehouse_name}）` : "" }}：{{ fmtQty(n.on_hand ?? "") }}</span>
@@ -262,7 +262,7 @@ onMounted(() => void loadPeriods());
                 <td><button type="button" class="btn btn--sm btn--ghost" @click="open(it)">{{ avg(it.avg_unit_cost) }}</button></td>
                 <td><button type="button" class="btn btn--sm btn--ghost" @click="open(it)">{{ fmtQty(it.out_qty ?? "0") }} / {{ cents(it.out_value) }}</button></td>
                 <td><button type="button" class="btn btn--sm btn--ghost" @click="open(it)">{{ fmtQty(it.end_qty ?? "0") }} / {{ cents(it.end_value) }}</button></td>
-                <td>{{ it.warning ?? "" }}</td>
+                <td data-testid="preview-warning">{{ it.warning?.label ?? "" }}</td>
               </tr>
             </tbody>
           </table>
