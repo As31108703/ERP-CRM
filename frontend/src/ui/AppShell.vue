@@ -52,7 +52,7 @@ watchEffect(() => {
           <button type="button" class="btn btn--primary btn--sm" @click="prefs.applyTheme(preview.id)">套用這個主題</button>
         </span>
       </div>
-      <GuideBar v-if="store.hasWorkspace" />
+      <GuideBar v-if="store.hasWorkspace || auth.isProduction" />
       <div class="shell__notices"><slot name="notices" /></div>
       <slot />
     </main>

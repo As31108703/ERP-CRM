@@ -1,9 +1,11 @@
 """新手引導的步驟資料：第一段的設定步驟與第二段的三條流程。
 
-每一步以 action 對應 history，以 kind（前端 `lib/records` 的紀錄種類）決定前往哪一頁；
-module 由 action 從各模組 router 的 `HANDLERS` 機械推導，不另外維護對照。
-完成條件 `done(world, record)` 只看 history 的 result 所指紀錄的目前狀態（各模組快照欄位的值），
-不比對顯示文字，也不要求特定的名稱、金額或數量。
+每一步以 action 對應 history，以 kind（模擬模式是前端 `lib/records` 的紀錄種類；正式模式是
+前端的路由名稱）決定前往哪一頁；module 由 action 機械推導（模擬版命令從各模組 router 的
+`HANDLERS`，正式版命令從命令表 `commands.module_of`），不另外維護對照。
+完成條件 `done(world, record)` 只看 history 的 result 所指紀錄的目前狀態（模擬模式是快照欄位的值，
+正式模式是直接查詢資料表得到的單據狀態，見 `guide.production`），不比對顯示文字，也不要求特定的
+名稱、金額或數量。
 """
 
 from collections.abc import Callable
@@ -13,6 +15,12 @@ from typing import Any
 from src.modules.company import entity as company_entity
 from src.modules.crm import router as crm_router
 from src.modules.crm.service import CONFIRMED as QUOTE_CONFIRMED
+
+# 載入正式版命令的宣告（PRODUCTION_FLOWS 的 module 由命令表推導）
+from src.modules.erp import routers as _erp_routers  # noqa: F401
+from src.modules.erp.common.docs import POSTED
+from src.modules.erp.sales.orders import CLOSED as SALES_CLOSED
+from src.modules.erp.sales.orders import SHIPPED as SALES_SHIPPED
 from src.modules.inventory import router as inventory_router
 from src.modules.manufacturing import router as manufacturing_router
 from src.modules.manufacturing.service import COMPLETED, RESERVED, STARTED
@@ -20,6 +28,7 @@ from src.modules.sales import router as sales_router
 from src.modules.services import router as services_router
 from src.modules.services.service import ACCEPTED, DELIVERABLE
 from src.modules.wallets import router as wallets_router
+from src.platform import commands
 
 World = dict[str, Any]
 Record = dict[str, Any]
@@ -42,7 +51,9 @@ _MODULE_OF: dict[str, str] = {
 
 
 def module_of(action: str) -> str:
-    """命令所屬模組；未知命令在載入步驟資料時即失敗。"""
+    """命令所屬模組；正式版命令以命令表的宣告為準。未知命令在載入步驟資料時即失敗。"""
+    if commands.is_production_command(action):
+        return commands.module_of(action)
     return _MODULE_OF[action]
 
 
@@ -55,6 +66,8 @@ class GuideStep:
     title: str
     body: str
     done: Done
+    # 步驟附帶的範例檔下載網址（例如門市銷售匯入）；沒有時不輸出
+    sample: str | None = None
 
 
 @dataclass(frozen=True)
@@ -67,8 +80,10 @@ class GuideFlow:
     steps: tuple[GuideStep, ...]
 
 
-def _step(id: str, action: str, kind: str, title: str, body: str, done: Done) -> GuideStep:
-    return GuideStep(id, action, module_of(action), kind, title, body, done)
+def _step(
+    id: str, action: str, kind: str, title: str, body: str, done: Done, sample: str | None = None
+) -> GuideStep:
+    return GuideStep(id, action, module_of(action), kind, title, body, done, sample)
 
 
 # --- 完成條件 ---------------------------------------------------------------------------------
@@ -206,15 +221,49 @@ SETUP_STEPS: tuple[GuideStep, ...] = (
 )
 
 
+# --- 正式模式的完成條件 ----------------------------------------------------------------------
+# 紀錄由 `guide.production` 直接查詢資料表：單據有 `status` 與 `active`（不是草稿也沒有作廢），
+# 出貨單另有 `order_id`；world 是 `{"records": {id: 紀錄}}`，用來找出貨單所屬的訂單。
+
+
+def _goods_item(_world: World, item: Record) -> bool:
+    return item.get("item_type") not in (None, "service")
+
+
+def _collection(name: str) -> Done:
+    def done(_world: World, record: Record) -> bool:
+        return record.get("collection") == name
+
+    return done
+
+
+def _doc_active(_world: World, doc: Record) -> bool:
+    """單據已不是草稿、也沒有作廢（例如採購單「已確認以後」、報價單「已送出以後」）。"""
+    return doc.get("active") is True
+
+
+def _doc_posted(_world: World, doc: Record) -> bool:
+    return doc.get("status") == POSTED
+
+
+def _shipment_completes_order(world: World, shipment: Record) -> bool:
+    """出貨單已過帳，而且所屬訂單已全部出貨（`shipped`）或已結案（`closed`）。"""
+    if shipment.get("status") != POSTED:
+        return False
+    order = (world.get("records") or {}).get(shipment.get("order_id"))
+    return order is not None and order.get("status") in (SALES_SHIPPED, SALES_CLOSED)
+
+
 # --- 正式模式的第一段：開店設定（依此順序呈現） ---------------------------------------------
-# 「建立公司」是第一步（已完成，見 evaluate.PRODUCTION_WORKSPACE_STEP）；正式模式目前沒有可跑的
-# 業務流程，這三步完成就解鎖（細部設計 §9 第 5 點）。判定依據是 history，正式模式的版本是 seq
+# 「建立公司」是第一步（已完成，見 evaluate.PRODUCTION_WORKSPACE_STEP）。判定依據是 history，
+# 正式模式的版本是 seq。前三步一律出現；`item`、`supplier` 只在可用流程需要時出現
+# （細部設計子專案 2 §5.15「依範本需要的才出現」）。kind 是前端的路由名稱。
 
 PRODUCTION_SETUP_STEPS: tuple[GuideStep, ...] = (
     _step(
         "company-profile",
         "company.update",
-        "company",
+        "company-profile",
         "填寫公司資料",
         "到公司設定確認公司名稱與產業，之後的單據與報表都會用到。",
         _exists,
@@ -222,7 +271,7 @@ PRODUCTION_SETUP_STEPS: tuple[GuideStep, ...] = (
     _step(
         "invite",
         "company.invite",
-        "member",
+        "company-members",
         "邀請一位同仁",
         "輸入同仁的 email 並選好角色，寄出邀請就算完成；對方接受後就能一起使用。",
         _exists,
@@ -234,6 +283,22 @@ PRODUCTION_SETUP_STEPS: tuple[GuideStep, ...] = (
         "建立第一位客戶",
         "到客戶管理新增一位客戶，之後的往來紀錄都會掛在客戶底下。",
         _exists,
+    ),
+    _step(
+        "item",
+        "item.create",
+        "erp-items",
+        "建立第一項商品",
+        "到商品頁新增一項要賣的商品，填好條碼、稅別與售價；勞務不算。",
+        _goods_item,
+    ),
+    _step(
+        "supplier",
+        "supplier.create",
+        "erp-suppliers",
+        "建立第一家供應商",
+        "到供應商頁新增一家進貨的廠商，有統一編號就一起填上。",
+        _collection("suppliers"),
     ),
 )
 
@@ -382,6 +447,80 @@ FLOWS: dict[str, GuideFlow] = {
                 "完工入庫",
                 "完成製作，成品入庫，完成這張工單。",
                 _work_order_reached(COMPLETED),
+            ),
+        ),
+    ),
+}
+
+
+# --- 正式模式的第二段：業務流程（依此順序列為可用流程） -------------------------------------
+
+STORE_SALE_SAMPLE = "/api/v1/retail/store-sales/sample.csv"
+
+PRODUCTION_FLOWS: dict[str, GuideFlow] = {
+    "retail-store": GuideFlow(
+        id="retail-store",
+        title="完成一次進貨與門市銷售",
+        modules=("inventory", "purchasing", "retail"),
+        setup=("item", "supplier"),
+        steps=(
+            _step(
+                "po",
+                "po.confirm",
+                "erp-pur-orders",
+                "開採購單並確認",
+                "到採購單頁向供應商訂貨，選好商品、數量與進價後按「確認」。",
+                _doc_active,
+            ),
+            _step(
+                "receipt",
+                "receipt.post",
+                "erp-pur-receipts",
+                "進貨",
+                "貨到了，在採購單按「轉進貨」，核對數量後過帳，庫存就會增加。",
+                _doc_posted,
+            ),
+            _step(
+                "store-sale",
+                "import.store_sale.confirm",
+                "erp-rtl-store-sale-import",
+                "匯入門市銷售",
+                "把收銀機匯出的銷售檔上傳，預檢沒有問題就確認匯入。"
+                "還沒有檔案時，先下載範例檔試傳。",
+                _doc_posted,
+                sample=STORE_SALE_SAMPLE,
+            ),
+        ),
+    ),
+    "customer-order": GuideFlow(
+        id="customer-order",
+        title="完成一張公司客戶訂單",
+        modules=("inventory", "sales"),
+        setup=("item", "customer"),
+        steps=(
+            _step(
+                "quote",
+                "sales_quote.send",
+                "erp-sal-quotes",
+                "送出報價單",
+                "替客戶開一張報價單，填好商品、數量與單價後按「送出」。",
+                _doc_active,
+            ),
+            _step(
+                "order",
+                "sales_order.confirm",
+                "erp-sal-orders",
+                "確認訂單",
+                "客戶接受報價後轉成訂單，核對內容後按「確認」。",
+                _doc_active,
+            ),
+            _step(
+                "ship",
+                "shipment.post",
+                "erp-sal-shipments",
+                "出貨",
+                "在訂單按「轉出貨」並過帳；可以分次出貨，訂單全部出完才算完成。",
+                _shipment_completes_order,
             ),
         ),
     ),

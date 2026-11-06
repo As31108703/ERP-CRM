@@ -1,6 +1,6 @@
 import { defineStore } from "pinia";
 import { computed, ref, watch } from "vue";
-import { ApiError, get, preference } from "../api/client";
+import { ApiError, get, getMode, preference } from "../api/client";
 import type { Guide, GuideStepView } from "../api/types";
 import { completionHeading, setupOnly } from "../lib/guide";
 import { moduleOfKind, modulePath } from "../lib/records";
@@ -72,9 +72,15 @@ export const useGuideStore = defineStore("guide", () => {
 
   let seq = 0;
 
+  /** 有可讀引導的對象：模擬模式是工作區，正式模式是目前公司（view 已讀到）。 */
+  function hasTarget(): boolean {
+    const ws = useWorkspaceStore();
+    return getMode() === "production" ? Boolean(ws.companyView) : Boolean(ws.view?.workspace);
+  }
+
   async function load(): Promise<void> {
     const ticket = ++seq;
-    if (!useWorkspaceStore().view?.workspace) {
+    if (!hasTarget()) {
       guide.value = null;
       completion.value = null;
       return;

@@ -140,15 +140,19 @@ describe("import wizard", () => {
   });
 
   it("no keys file shows hash-only notice", async () => {
+    // 後端的 notices 已經帶這句提醒，畫面只顯示一次（不再自己補一份）
+    const NO_KEYS = "這份檔案沒有發票號碼或交易序號，系統只能防止同一份檔案重複匯入。";
     stubApi(
       retailBase({
-        "/api/v1/imports/batches/b1": batchOut({ summary: { ok: 0, warning: 0, error: 0, existing: 2 }, rows: [{ row_no: 2, level: "existing", code: "duplicate_file", params: {}, skipped: false }, { row_no: 3, level: "existing", code: "duplicate_file", params: {}, skipped: false }] }),
+        "/api/v1/imports/batches/b1": batchOut({ notices: [NO_KEYS], summary: { ok: 0, warning: 0, error: 0, existing: 2 }, rows: [{ row_no: 2, level: "existing", code: "duplicate_file", params: {}, skipped: false }, { row_no: 3, level: "existing", code: "duplicate_file", params: {}, skipped: false }] }),
       }),
     );
     const { wrapper } = await mountApp(PAGE);
     await uploadFile(wrapper, "b1");
     await settle();
-    expect(wrapper.get("[data-testid=import-file-notice]").text()).toContain("這份檔案沒有發票號碼或交易序號，系統只能防止同一份檔案重複匯入");
+    const notices = wrapper.findAll("[data-testid=import-file-notice]");
+    expect(notices).toHaveLength(1);
+    expect(notices[0].text()).toBe(NO_KEYS);
     expect(wrapper.get("[data-testid=import-existing]").text()).toContain("2 列");
   });
 

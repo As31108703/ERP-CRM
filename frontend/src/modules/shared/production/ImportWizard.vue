@@ -61,14 +61,9 @@ const importable = computed(() => (batch.value ? batch.value.summary.ok + batch.
 const problems = computed(() => (batch.value ? batch.value.rows.filter((r) => r.level === "error" && !r.skipped) : []));
 const warnings = computed(() => (batch.value ? batch.value.rows.filter((r) => r.level === "warning" && !r.skipped) : []));
 const skippedRows = computed(() => (batch.value ? batch.value.rows.filter((r) => r.skipped) : []));
-const existingRows = computed(() => (batch.value ? batch.value.rows.filter((r) => r.level === "existing" && !r.skipped) : []));
-const hashOnly = computed(() => existingRows.value.some((r) => r.code === "duplicate_file"));
 const enumPending = computed(() => Object.entries(batch.value?.enum_unmapped ?? {}).filter(([, v]) => v.length > 0));
-const notices = computed(() => {
-  const out = [...(batch.value?.notices ?? [])];
-  if (hashOnly.value) out.push("這份檔案沒有發票號碼或交易序號，系統只能防止同一份檔案重複匯入。");
-  return out;
-});
+/** 後端依檔案內容產生的提醒（例如「只能防止同一份檔案重複匯入」），原樣顯示。 */
+const notices = computed(() => batch.value?.notices ?? []);
 
 function columnOf(r: Row): string | null {
   const b = batch.value;

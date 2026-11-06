@@ -255,7 +255,10 @@ export interface GuideFlowOption {
   modules: string[];
 }
 
-/** 一個引導步驟：`module` 是模組鍵（決定前往哪一頁），`kind` 是紀錄種類，文案由後端提供。 */
+/**
+ * 一個引導步驟：`module` 是模組鍵（決定前往哪一頁），`kind` 是紀錄種類（正式模式是前端的路由名稱，
+ * 例如 `erp-pur-orders`），文案由後端提供。
+ */
 export interface GuideStepView {
   id: string;
   stage: "setup" | "flow";
@@ -265,6 +268,8 @@ export interface GuideStepView {
   module: string | null;
   kind: string | null;
   done: boolean;
+  /** 步驟附帶的範例檔下載網址（正式模式的門市銷售匯入）；沒有時不出現。 */
+  sample?: string;
 }
 
 export interface Guide {
@@ -279,6 +284,8 @@ export interface Guide {
   setup_done: number;
   flow_total: number;
   flow_done: number;
+  /** 正式模式：開帳月已過完但還沒結算時為 true，首頁顯示月底成本結算提示（不列入引導步驟）。 */
+  cost_close_hint?: boolean;
 }
 
 // ── 正式模式：健康檢查、帳號與公司（後端 /api/health、/api/v1/auth、/api/v1/company） ──
