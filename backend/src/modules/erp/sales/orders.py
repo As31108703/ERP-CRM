@@ -52,6 +52,9 @@ from src.platform.context import CommandContext
 from src.platform.records import parse_loose_instant
 
 KIND = "sal_order"
+# 訂單不寫庫存也不寫會計，只檢查開帳日：已結算成本或已鎖定總帳的月份仍可建立、確認、作廢訂單
+# （確認後的訂單仍會鎖住開帳日，見 `register_doc_table`）
+DATE_CHECKS = frozenset({date_guard.OPENING_DATE})
 PREFIX = "sales_order"
 CONFIRMED = "confirmed"
 PARTIAL = "partially_shipped"
@@ -300,7 +303,7 @@ def create(ctx: CommandContext, body: dict[str, Any]) -> str:
         if "lines" in body or "customer_id" in body:
             raise dl.payload_invalid("由報價單轉出時，客戶與明細一律帶入報價單的內容")
         source = quotes.source_for_order(ctx, body.get("source_id"))
-    doc_date = dl.doc_date(ctx, body.get("doc_date"), KIND)
+    doc_date = dl.doc_date(ctx, body.get("doc_date"), KIND, only=DATE_CHECKS)
     if source is not None:
         customer_id: uuid.UUID | None = source.customer_id
         rows = sl.copy_lines(quotes.quote_lines(ctx, source), SalesOrderLineRow)  # type: ignore[arg-type]
@@ -347,7 +350,7 @@ def update(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int)
     doc = docs.load(ctx, SalesOrderRow, doc_id, expect_version=version)
     docs.require_status(doc, docs.DRAFT, verb="修改")
     if "doc_date" in body:
-        doc.doc_date = dl.doc_date(ctx, body.get("doc_date"), KIND)
+        doc.doc_date = dl.doc_date(ctx, body.get("doc_date"), KIND, only=DATE_CHECKS)
     if "notes" in body:
         doc.notes = dl.notes(body)
     if "customer_id" in body:
@@ -441,7 +444,7 @@ def shortages(
 def confirm_doc(ctx: CommandContext, doc: SalesOrderRow) -> list[dict[str, str]]:
     """草稿 → 已確認：計入已承諾量，存下缺貨清單並寫 `inventory.available_changed`。"""
     docs.require_status(doc, docs.DRAFT, verb="確認")
-    date_guard.check(ctx, doc.doc_date, KIND)
+    date_guard.check(ctx, doc.doc_date, KIND, only=DATE_CHECKS)
     if doc.customer_id is None and doc.channel_account_id is None:
         raise Problem(422, "customer_required", "請先選擇客戶再確認訂單")
     rows = order_lines(ctx, doc)
@@ -512,7 +515,7 @@ def void_doc(ctx: CommandContext, doc: SalesOrderRow, reason: str, *, channel: b
     was_draft = doc.status == docs.DRAFT
     was_open = doc.status in OPEN
     if not was_draft:
-        date_guard.check(ctx, doc.doc_date, KIND)
+        date_guard.check(ctx, doc.doc_date, KIND, only=DATE_CHECKS)
         deposits.withdraw_all(ctx, doc)
     docs.mark_voided(ctx, doc, reason)
     ctx.db.flush()

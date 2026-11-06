@@ -55,10 +55,12 @@ def today(ctx: CommandContext) -> date:
     return ctx.now.astimezone(TAIPEI).date()
 
 
-def doc_date(ctx: CommandContext, value: object, doc_kind: str) -> date:
-    """單據日期（沒填時今天）並通過單據日期檢查。"""
+def doc_date(
+    ctx: CommandContext, value: object, doc_kind: str, *, only: frozenset[str] | None = None
+) -> date:
+    """單據日期（沒填時今天）並通過單據日期檢查；`only` 同 `date_guard.check`。"""
     d = today(ctx) if value is None else routes.parse_date(value)
-    date_guard.check(ctx, d, doc_kind)
+    date_guard.check(ctx, d, doc_kind, only=only)
     return d
 
 
