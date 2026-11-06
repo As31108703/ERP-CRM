@@ -35,7 +35,7 @@ from sqlalchemy import select
 from src.core.problem import Problem
 from src.modules.company import tax_id as tax_ids
 from src.modules.crm import records as crm_records
-from src.modules.erp import date_guard
+from src.modules.erp import date_guard, invoice_requests
 from src.modules.erp.common import docs, master
 from src.modules.erp.common.qty import format_qty
 from src.modules.erp.inventory import availability, bundles
@@ -171,16 +171,8 @@ def encrypt_carrier(ctx: CommandContext, value: object) -> str | None:
 
 
 def mask_carrier(ctx: CommandContext, enc: str | None) -> str | None:
-    """載具號碼的遮罩：末 4 碼以外以 `*` 表示（4 碼以下全部遮住）。"""
-    if enc is None:
-        return None
-    try:
-        plain = secretbox.decrypt_text(ctx.settings, secretbox.CARRIER_ID, enc)
-    except secretbox.DecryptError:
-        return "****"
-    if len(plain) <= 4:
-        return "*" * len(plain)
-    return "*" * (len(plain) - 4) + plain[-4:]
+    """載具號碼的遮罩（與發票請求的輸出共用）。"""
+    return invoice_requests.mask_carrier(ctx, enc)
 
 
 def parse_payment_status(value: object) -> str:

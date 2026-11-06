@@ -13,6 +13,10 @@
 
 `content` 的鍵固定（細部設計 §5.12 `InvoiceRequest`，`schema: 1`）：沒有給的鍵補 null
 （`lines`、`deposit_applied` 補空陣列），處理器拿到的形狀一致；不認得的鍵視為程式錯誤。
+
+`out(ctx, row)`（`GET /erp/invoice-requests`）遮罩買方資料，同訂單的輸出：不給載具密文
+`carrier_id_enc`，改給 `carrier_id_masked`；`buyer_email` 只留第一個字與網域（`mask_email`）。
+處理器（子專案 4）讀資料列本身，不經過這個輸出。
 """
 
 import uuid
@@ -26,6 +30,7 @@ from sqlmodel import Field, Session, SQLModel, select
 from src.core import clock
 from src.core.problem import Problem
 from src.modules.erp import invoice_hooks
+from src.platform import secretbox
 from src.platform.context import CommandContext
 
 KINDS = ("sale", "deposit", "adjustment", "withdraw", "platform_periodic")
@@ -219,7 +224,37 @@ def get(db: Session, company_id: uuid.UUID, request_id: int) -> InvoiceRequestRo
     return row
 
 
-def out(row: InvoiceRequestRow) -> dict[str, Any]:
+def mask_carrier(ctx: CommandContext, enc: str | None) -> str | None:
+    """載具號碼的遮罩：末 4 碼以外以 `*` 表示（4 碼以下全部遮住）；解不開時 `****`。"""
+    if enc is None:
+        return None
+    try:
+        plain = secretbox.decrypt_text(ctx.settings, secretbox.CARRIER_ID, enc)
+    except secretbox.DecryptError:
+        return "****"
+    if len(plain) <= 4:
+        return "*" * len(plain)
+    return "*" * (len(plain) - 4) + plain[-4:]
+
+
+def mask_email(value: str | None) -> str | None:
+    """電子郵件的遮罩：帳號只留第一個字（`a***@example.com`）；沒有 `@` 時全部遮住。"""
+    if not value:
+        return value
+    local, at, domain = value.rpartition("@")
+    if not at or not local:
+        return "***"
+    return f"{local[0]}***@{domain}"
+
+
+def masked_content(ctx: CommandContext, content: dict[str, Any]) -> dict[str, Any]:
+    out = {k: v for k, v in content.items() if k != "carrier_id_enc"}
+    out["carrier_id_masked"] = mask_carrier(ctx, content.get("carrier_id_enc"))
+    out["buyer_email"] = mask_email(content.get("buyer_email"))
+    return out
+
+
+def out(ctx: CommandContext, row: InvoiceRequestRow) -> dict[str, Any]:
     return {
         "id": row.id,
         "kind": row.kind,
@@ -228,7 +263,7 @@ def out(row: InvoiceRequestRow) -> dict[str, Any]:
         "source_doc_no": row.source_doc_no,
         "seq": row.seq,
         "original_request_id": row.original_request_id,
-        "content": row.content,
+        "content": masked_content(ctx, row.content),
         "status": row.status,
         "invoice_no": row.invoice_no,
         "invoice_date": row.invoice_date.isoformat() if row.invoice_date else None,

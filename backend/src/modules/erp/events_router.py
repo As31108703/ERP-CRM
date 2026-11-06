@@ -95,4 +95,4 @@ def list_invoice_requests(
     if status is not None and status != "" and status not in invoice_requests.STATUSES:
         raise _query_invalid()
     rows = invoice_requests.list_requests(ctx.db, company.id, status=status or None)
-    return {"items": [invoice_requests.out(r) for r in rows]}
+    return {"items": [invoice_requests.out(ctx, r) for r in rows]}
