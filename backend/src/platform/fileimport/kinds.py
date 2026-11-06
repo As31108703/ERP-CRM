@@ -16,11 +16,20 @@ register_kind(ImportKind(
   不合法時拋出 Problem。
 - `precheck(ctx, batch, rows) -> list[RowResult]`：只讀不寫業務資料；只需回傳有狀況的列
   （沒有回傳的列為 ok）。框架先檢查必填、數字、日期與列舉值，有問題的列不會傳進來。
-- `commit(ctx, batch, rows) -> str`：在確認命令的交易內寫入；`rows` 是沒有略過、等級不是
-  error 的列（含 existing，由種類自己決定怎麼處理）；回傳值是命令結果（通常是單據 id）。
+- `commit(ctx, batch, rows) -> str | CommitResult`：在確認命令的交易內寫入；`rows` 是沒有略過、
+  等級不是 error 的列（含 existing，由種類自己決定怎麼處理）；回傳值是命令結果（通常是單據 id）。
+  回傳 `CommitResult(result_id, data)` 時，`result_id` 是命令結果（存在 `commit_result`），
+  `data` 是種類的結構化結果（存在 `imp_batch.result`，批次輸出的 `result`）。
   `typed_values(kind, row.values)` 取回型別化的值。
-- `messages`：種類自己的問題代碼 → 白話說明（`str.format_map(params)`），給問題清單下載用；
-  框架的代碼（`FRAMEWORK_MESSAGES`）已內建。
+- `messages`：種類自己的問題代碼 → 白話說明（`str.format_map(params)`），給問題清單下載、
+  批次輸出每一列的 `message` 用；框架的代碼（`FRAMEWORK_MESSAGES`）已內建。
+- `notices(ctx, batch, rows) -> list[str]`（選用）：批次層級的提示（例如「這份檔案沒有發票號碼」），
+  批次輸出的 `notices`。
+- `field_labels(params) -> {欄位鍵: 名稱}`（選用）：依上傳參數改變欄位名稱（例如依比對方式
+  顯示「條碼」或「商品編號」）；表頭的完全相符辨識、問題說明與批次輸出的 `fields` 都用它。
+
+列舉欄位以 `enum_labels` 宣告各選項的白話名稱（與 `enum_values` 一一對應），批次輸出的
+`fields[].options` 帶 `{value, label}`，前端不另外維護欄位或選項名稱。
 """
 
 from collections.abc import Callable, Mapping
@@ -68,6 +77,15 @@ class FieldDef:
     required: bool
     type: FieldType
     enum_values: tuple[str, ...] = ()
+    # 列舉選項的白話名稱，與 enum_values 一一對應；沒有宣告時以值本身當名稱
+    enum_labels: tuple[str, ...] = ()
+
+    def options(self) -> list[dict[str, str]] | None:
+        if self.type != "enum":
+            return None
+        labels = self.enum_labels or self.enum_values
+        pairs = zip(self.enum_values, labels, strict=True)
+        return [{"value": v, "label": label} for v, label in pairs]
 
 
 @dataclass(frozen=True)
@@ -87,6 +105,14 @@ class RowResult:
 
 
 @dataclass(frozen=True)
+class CommitResult:
+    """`commit` 的回傳值之一：命令結果（id）與種類的結構化結果（JSON 物件）。"""
+
+    result_id: str
+    data: dict[str, Any]
+
+
+@dataclass(frozen=True)
 class ImportKind:
     kind: str
     module: str
@@ -97,12 +123,34 @@ class ImportKind:
     max_rows: int
     params: Callable[[CommandContext, dict[str, Any]], dict[str, Any]]
     precheck: Callable[[CommandContext, "ImpBatchRow", list[NormalizedRow]], list[RowResult]]
-    commit: Callable[[CommandContext, "ImpBatchRow", list["ImpRowRow"]], str]
+    commit: Callable[[CommandContext, "ImpBatchRow", list["ImpRowRow"]], "str | CommitResult"]
     template_columns: tuple[str, ...] = ()
     messages: Mapping[str, str] = field(default_factory=dict)
+    notices: Callable[[CommandContext, "ImpBatchRow", list["ImpRowRow"]], list[str]] | None = None
+    field_labels: Callable[[Mapping[str, Any]], Mapping[str, str]] | None = None
 
     def field_def(self, key: str) -> FieldDef | None:
         return next((f for f in self.fields if f.key == key), None)
+
+    def labels(self, params: Mapping[str, Any]) -> dict[str, str]:
+        """欄位鍵 → 這批（依上傳參數）的欄位名稱。"""
+        custom = self.field_labels(params) if self.field_labels is not None else {}
+        return {f.key: custom.get(f.key) or f.label for f in self.fields}
+
+    def fields_out(self, params: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """批次輸出的 `fields`：`[{key, label, required, type, options}]`，`options` 是
+        `[{value, label}]`（列舉欄位）或 null。"""
+        labels = self.labels(params)
+        return [
+            {
+                "key": f.key,
+                "label": labels[f.key],
+                "required": f.required,
+                "type": f.type,
+                "options": f.options(),
+            }
+            for f in self.fields
+        ]
 
 
 _KINDS: dict[str, ImportKind] = {}
@@ -120,6 +168,10 @@ def register_kind(k: ImportKind) -> None:
     for f in k.fields:
         if (f.type == "enum") != bool(f.enum_values):
             raise ValueError(f"匯入種類 {k.kind} 的欄位 {f.key}：只有列舉欄位要宣告 enum_values")
+        if f.enum_labels and len(f.enum_labels) != len(f.enum_values):
+            raise ValueError(
+                f"匯入種類 {k.kind} 的欄位 {f.key}：enum_labels 要與 enum_values 一一對應"
+            )
     commands.register_production(
         k.module,
         *(

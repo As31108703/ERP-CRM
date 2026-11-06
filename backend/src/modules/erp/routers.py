@@ -16,6 +16,7 @@ from src.modules.erp.inventory.docs_router import router as inventory_docs_route
 from src.modules.erp.inventory.master_router import router as inventory_master_router
 from src.modules.erp.parties.router import router as parties_router
 from src.modules.erp.purchasing.router import router as purchasing_router
+from src.modules.erp.retail.router import router as retail_router
 from src.modules.erp.sales.channel_router import router as channel_router
 from src.modules.erp.sales.router import router as sales_router
 from src.modules.erp.sales.shipment_router import router as shipment_router
@@ -36,6 +37,8 @@ ROUTERS: list[APIRouter] = [
     sales_router,
     # 出貨與銷貨退回（§5.8）：出貨單、銷貨退回單與發票請求回呼
     shipment_router,
+    # 零售（§5.12）：會員、價格規則、門市銷售單（門市銷售匯入種類由 retail 登記）
+    retail_router,
     # 檔案匯入框架（§5.18 第 4 項）；各匯入種類由自己的模組以 register_kind 登記
     fileimport_router,
 ]

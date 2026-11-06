@@ -63,6 +63,8 @@ class ImpBatchRow(SQLModel, table=True):
     committed_by: uuid.UUID | None = None
     committed_at: datetime | None = _tz(nullable=True)
     commit_result: str | None = None
+    # 確認後種類的結構化結果（`CommitResult.data`）；沒有時為 null
+    result: dict[str, Any] | None = Field(default=None, sa_column=Column(JSONB, nullable=True))
 
 
 class ImpRowRow(SQLModel, table=True):

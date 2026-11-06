@@ -51,8 +51,10 @@ from src.platform.fileimport.header import (
     normalize_header,
 )
 from src.platform.fileimport.kinds import (
+    FRAMEWORK_MESSAGES,
     LEVELS,
     TARGET_KIND,
+    CommitResult,
     ImportKind,
     NormalizedRow,
     message,
@@ -120,11 +122,11 @@ def _clean_mapping(k: ImportKind, mapping: dict[str, Any], width: int) -> dict[s
     return out
 
 
-def _exact_mapping(k: ImportKind, headers: list[str]) -> dict[str, int]:
+def _exact_mapping(k: ImportKind, headers: list[str], labels: dict[str, str]) -> dict[str, int]:
     normalized = [normalize_header(h) for h in headers]
     out: dict[str, int] = {}
     for f in k.fields:
-        names = {normalize_header(f.key), normalize_header(f.label)}
+        names = {normalize_header(f.key), normalize_header(labels[f.key])}
         for index, h in enumerate(normalized):
             if h and h in names and index not in out.values():
                 out[f.key] = index
@@ -150,7 +152,13 @@ def _layer(k: ImportKind, mapping: dict[str, int], extra: dict[str, int], width:
             mapping[key] = index
 
 
-def _detect(db: Session, company_id: uuid.UUID, k: ImportKind, table: reader.Table) -> _Detected:
+def _detect(
+    db: Session,
+    company_id: uuid.UUID,
+    k: ImportKind,
+    table: reader.Table,
+    params: dict[str, Any],
+) -> _Detected:
     rows = table.rows
     fmt = _saved_format(db, company_id, k, rows)
     header_row = fmt.header_row if fmt is not None else find_header_row(rows)
@@ -163,7 +171,8 @@ def _detect(db: Session, company_id: uuid.UUID, k: ImportKind, table: reader.Tab
         )
     if fmt is not None:
         _layer(k, mapping, fmt.mapping, width)
-    _layer(k, mapping, _exact_mapping(k, rows[header_row] if header_row < len(rows) else []), width)
+    header = rows[header_row] if header_row < len(rows) else []
+    _layer(k, mapping, _exact_mapping(k, header, k.labels(params)), width)
     mapping = {f.key: mapping[f.key] for f in k.fields if f.key in mapping}
     enum_values = _clean_enum_values(k, fmt.enum_values) if fmt is not None else {}
     return _Detected(header_row, mapping, enum_values)
@@ -229,14 +238,17 @@ def _normalize_row(
     enum_values: dict[str, dict[str, str]],
     raw: list[str],
     numeric: tuple[int, ...] = (),
+    labels: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], tuple[str, dict[str, Any]] | None]:
     """一列的型別化值與框架找到的第一個問題（代碼, 參數）。"""
     values: dict[str, Any] = {}
     problem: tuple[str, dict[str, Any]] | None = None
+    names = labels or {}
     for f in k.fields:
         index = mapping.get(f.key)
         text = raw[index].strip() if index is not None and index < len(raw) else ""
-        params = {"field": f.key, "field_label": f.label, "column": index, "value": text}
+        label = names.get(f.key, f.label)
+        params = {"field": f.key, "field_label": label, "column": index, "value": text}
         value: Any = None
         code: str | None = None
         if text == "":
@@ -266,8 +278,11 @@ def _evaluate(
 ) -> list[_Evaluated]:
     out: list[_Evaluated] = []
     clean: list[NormalizedRow] = []
+    labels = k.labels(batch.params)
     for d in data:
-        values, problem = _normalize_row(k, batch.mapping, batch.enum_values, d.raw, d.numeric)
+        values, problem = _normalize_row(
+            k, batch.mapping, batch.enum_values, d.raw, d.numeric, labels
+        )
         if problem is None:
             clean.append(NormalizedRow(d.row_no, values, d.raw))
             out.append(_Evaluated(d.row_no, d.raw, d.numeric, values, "ok", None, {}))
@@ -456,7 +471,7 @@ def upload(ctx: CommandContext, k: ImportKind, prepared: PreparedUpload) -> str:
     params = _jsonable(k.params(ctx, prepared.params))
     table = prepared.table
     company = ctx.require_workspace()
-    detected = _detect(ctx.db, company.id, k, table)
+    detected = _detect(ctx.db, company.id, k, table, params)
     data_rows = _data_rows(table, detected.header_row)
     _check_rows(k, data_rows)
     batch = ImpBatchRow(
@@ -634,7 +649,11 @@ def confirm(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> str:
         )
     audit.note(ctx, target_kind=TARGET_KIND, target_id=str(batch.id))
     rows = [r for r in stored if not r.skipped and r.level != "error"]
-    result = k.commit(ctx, batch, rows)
+    outcome = k.commit(ctx, batch, rows)
+    if isinstance(outcome, CommitResult):
+        result, batch.result = outcome.result_id, _jsonable(outcome.data)
+    else:
+        result = outcome
     batch.status = COMMITTED
     batch.committed_by = ctx.account.id if ctx.account is not None else None
     batch.committed_at = ctx.now
@@ -666,7 +685,17 @@ def _previous_upload(db: Session, batch: ImpBatchRow) -> dict[str, Any] | None:
     return {"at": prior[0].isoformat(), "by_name": prior[1]}
 
 
+def _row_message(k: ImportKind, r: ImpRowRow) -> str | None:
+    """有範本的問題代碼才給白話說明；沒有範本時為 null（不把代碼本身當說明）。"""
+    if r.code is None or (r.code not in k.messages and r.code not in FRAMEWORK_MESSAGES):
+        return None
+    return message(k, r.code, r.params)
+
+
 def batch_out(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> dict[str, Any]:
+    """批次輸出。`fields` 是欄位定義（含這批的欄位名稱與列舉選項名稱）、`notices` 是種類的
+    批次提示、`rows[].message` 是問題代碼的白話說明（前端沒有範本時用）、`result` 是確認後
+    種類的結構化結果（沒有時為 null）；`commit_result` 是命令結果，保留給相容。"""
     rows = _stored_rows(ctx.db, batch.id)
     enum_unmapped: dict[str, list[str]] = {}
     for r in rows:
@@ -697,6 +726,7 @@ def batch_out(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> dict[st
                 "code": r.code,
                 "params": r.params,
                 "skipped": r.skipped,
+                "message": _row_message(k, r),
             }
             for r in rows
             if r.skipped or r.level not in (None, "ok")
@@ -708,6 +738,13 @@ def batch_out(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> dict[st
             None if batch.status == COMMITTED else (batch.created_at + RETENTION).isoformat()
         ),
         "commit_result": batch.commit_result,
+        "result": batch.result,
+        "fields": k.fields_out(batch.params),
+        "notices": (
+            k.notices(ctx, batch, rows)
+            if k.notices is not None and batch.status != NEEDS_MAPPING
+            else []
+        ),
     }
 
 
