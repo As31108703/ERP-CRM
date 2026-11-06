@@ -310,7 +310,8 @@ def _amounts(
     未稅元與稅額元依未稅分分攤到列。
 
     把原進貨明細退到全數的那一列（同一原明細在這張有多列時是最後一列）：未稅分、未稅元、稅額元
-    都是「原列 − 已退（其他已過帳的退出單與這張的其他列）」，累計退出恰好等於原進貨。"""
+    都是「原列 − 已退（其他已過帳的退出單與這張的其他列）」，累計退出恰好等於原進貨。
+    一般的列各自不超過原列剩下的金額，退到全數的那一列不會是負數。"""
     done = _returned(ctx, list({r.receipt_line_id for r in rows}), exclude)
     wanted: dict[uuid.UUID, Decimal] = {}
     last: dict[uuid.UUID, int] = {}
@@ -346,8 +347,21 @@ def _amounts(
             plain, lines.line_dollars(plain_groups, plain_cents, plain_kinds, part), strict=True
         ):
             target[i] = amount
+    original = _original(ctx, receipt, source)
+    # 一般的列依序不超過原明細剩下的金額（原列 − 已退 − 這張前面的列），
+    # 四捨五入累積起來才不會讓之後退到全數的那一列變成負數
+    left: dict[uuid.UUID, list[int]] = {}
+    for i in plain:
+        line_id = rows[i].receipt_line_id
+        _qty, done_cents, done_net, done_tax = done.get(line_id, (Decimal(0), 0, 0, 0))
+        orig_cents, orig_net, orig_tax = original[line_id]
+        rem = left.setdefault(
+            line_id, [orig_cents - done_cents, orig_net - done_net, orig_tax - done_tax]
+        )
+        for slot, target in enumerate((cents, net, tax)):
+            target[i] = max(0, min(target[i], rem[slot]))
+            rem[slot] -= target[i]
     if final:
-        original = _original(ctx, receipt, source)
         for i in sorted(final):
             line_id = rows[i].receipt_line_id
             _qty, done_cents, done_net, done_tax = done.get(line_id, (Decimal(0), 0, 0, 0))

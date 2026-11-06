@@ -267,7 +267,8 @@ def _sync_adjustments(
     exclude: uuid.UUID | None,
 ) -> list[ShipmentLineRow]:
     """商品列之後接上訂單每一個還沒出完金額的調整列（平台折扣），使用者與 `ship_order(lines=…)`
-    都拿不掉；已出的調整金額以已過帳出貨單的金額計算（不看 `shipped_qty`）。"""
+    都拿不掉；已出的調整金額以已過帳出貨單的金額計算（不看 `shipped_qty`）。這張沒有同稅別商品的
+    調整列不加（金額會是 0）。"""
     items = [r for r in rows if r.line_kind == "item"]
     if order is None:
         return items
@@ -277,10 +278,18 @@ def _sync_adjustments(
     sources = _order_sources(ctx, order)
     done = _shipped(ctx, [r.id for r in adjustments], exclude)
     kept = {r.source_line_id: r for r in rows if r.line_kind != "item"}
+    kinds = {r.tax_type for r in items}
+    order_items = [r for r in orders.order_lines(ctx, order) if r.line_kind == "item"]
     out = list(items)
     for src in adjustments:
         left = sources[src.id].amount - done.get(src.id, invoicing.ZERO).amount
-        if left != 0:
+        # 這張沒有同稅別的商品時，分到的金額一定是 0，不加（除非同稅別的商品都已出完、只剩尾差）
+        settled = all(
+            Decimal(r.shipped_qty) >= Decimal(r.qty)
+            for r in order_items
+            if r.tax_type == src.tax_type
+        )
+        if left != 0 and (src.tax_type in kinds or settled):
             out.append(kept.get(src.id) or _adjustment_row(src))
     return out
 

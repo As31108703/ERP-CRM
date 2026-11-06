@@ -475,6 +475,35 @@ def test_partial_return_cents_match_event_dollars(owner: ErpUser, prod_engine: E
     assert total == -10000
 
 
+def test_partial_returns_capped_at_line_remainder(owner: ErpUser, prod_engine: Engine):
+    """未稅 5 件共 3 元，每次退 1 件：比例每次 0.6 元四捨五入成 1 元，第 4 張起不能再超過
+    原明細剩下的金額，退到全數的那一張不是負數；累計恰好等於原進貨。"""
+    owner.ready()
+    supplier = owner.supplier()
+    item = owner.item("小零件")
+    receipt = _receipt(
+        owner,
+        supplier,
+        [{"item_id": item, "qty": "5", "unit_price_minor": 60}],
+        price_includes_tax=False,
+    )
+    assert owner.doc(RECEIPTS, receipt)["net"] == "3"
+    docs5 = _return_all(owner, receipt, ["1"] * 5)
+    nets = [int(d["net"]) for d in docs5]
+    assert all(n >= 0 for n in nets) and sum(nets) == 3
+    assert all(int(d["tax"]) >= 0 for d in docs5)
+    inflow = _scalar(
+        prod_engine,
+        "SELECT sum(inflow_value_minor) FROM inv_move WHERE move_kind = 'purchase_return'",
+    )
+    assert inflow == -300
+    values = _scalar(
+        prod_engine,
+        "SELECT min(inflow_value_minor) FROM inv_move WHERE move_kind = 'purchase_return'",
+    )
+    assert values >= -100
+
+
 def test_zero_price_keeps_last_price_and_draft_void_quiet(owner: ErpUser, prod_engine: Engine):
     owner.ready()
     supplier = owner.supplier()

@@ -431,6 +431,33 @@ def _adjustment_share(
     return out[0], out[1], out[2], out[3]
 
 
+def _cap_allowance(
+    rows: list[ReturnLineRow],
+    sources: dict[uuid.UUID, invoicing.Source],
+    done: dict[uuid.UUID, Done],
+    net: list[int],
+    tax: list[int],
+    a_net: list[int],
+    a_tax: list[int],
+) -> None:
+    """折讓的未稅元與稅額元不超過原出貨列剩下的金額（原列 − 已退已折讓 − 這張前面的退貨與折讓）：
+    折讓拆稅各自四捨五入，全額折讓後再退貨時稅額才不會變成 −1。"""
+    left: dict[uuid.UUID, list[int]] = {}
+    for i, r in enumerate(rows):
+        if r.line_kind != "item":
+            continue
+        key = r.shipment_line_id
+        prior = done.get(key, _NONE).consumed()
+        rem = left.setdefault(key, [sources[key].net - prior.net, sources[key].tax - prior.tax])
+        rem[0] -= net[i]
+        rem[1] -= tax[i]
+        if r.allowance_minor:
+            a_net[i] = invoicing.cap(a_net[i], rem[0])
+            a_tax[i] = invoicing.cap(a_tax[i], rem[1])
+            rem[0] -= a_net[i]
+            rem[1] -= a_tax[i]
+
+
 def compute_amounts(
     shipment: ShipmentRow,
     source: dict[uuid.UUID, ShipmentLineRow],
@@ -459,6 +486,7 @@ def compute_amounts(
     a_net, a_tax = invoicing.allowance_amounts(
         allowance, [r.tax_type for r in rows], shipment.price_includes_tax
     )
+    _cap_allowance(rows, sources, done, net, tax, a_net, a_tax)
     for i, r in enumerate(rows):
         if r.line_kind != "item":
             cents[i], net_cents[i], net[i], tax[i] = _adjustment_share(
@@ -567,16 +595,28 @@ def _sync_adjustments(
     rows: list[ReturnLineRow],
     exclude: uuid.UUID | None,
 ) -> list[ReturnLineRow]:
-    """商品列之後接上原出貨每一個還沒退完金額的調整列（平台折扣），使用者拿不掉。"""
+    """商品列之後接上原出貨每一個還沒退完金額的調整列（平台折扣），使用者拿不掉；這張沒有同稅別
+    商品的調整列不加（金額會是 0）。"""
     items = [r for r in rows if r.line_kind == "item"]
     adjustments = [r for r in source.values() if r.line_kind != "item"]
     if not adjustments:
         return items
     done = returned(ctx, [r.id for r in adjustments], exclude)
     kept = {r.shipment_line_id: r for r in rows if r.line_kind != "item"}
+    kinds = {r.tax_type for r in items}
+    shipped_items = [r for r in source.values() if r.line_kind == "item"]
+    returned_items = returned(ctx, [r.id for r in shipped_items], exclude)
     out = list(items)
     for src in adjustments:
-        if int(src.amount_minor or 0) - done.get(src.id, _NONE).goods.amount != 0:
+        # 這張沒有同稅別的商品（退貨或折讓）時，分到的金額一定是 0，不加
+        # （除非同稅別的商品都已退完、只剩尾差）
+        settled = all(
+            returned_items.get(r.id, _NONE).goods.qty >= Decimal(r.qty)
+            for r in shipped_items
+            if r.tax_type == src.tax_type
+        )
+        left = int(src.amount_minor or 0) - done.get(src.id, _NONE).goods.amount
+        if left != 0 and (src.tax_type in kinds or settled):
             out.append(kept.get(src.id) or _adjustment_row(src))
     return out
 

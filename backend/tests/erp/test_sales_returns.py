@@ -377,3 +377,45 @@ def test_full_return_of_partial_shipment(
     assert owner.verb(SALES_RETURNS, rid, "post").status_code == 200
     assert _refunds(prod_engine, sh) == [_shipment_total(prod_engine, sh)]
     assert owner.doc(SALES_RETURNS, rid)["total"] == str(_shipment_total(prod_engine, sh))
+
+
+def test_full_allowance_then_return_never_negative_tax(owner: ErpUser, prod_engine: Engine):
+    """三項含稅 100 元的商品：出貨的稅額依列分攤是 4／4／6 之類的整數，全額折讓某一列的稅額
+    （折讓拆稅是 5）不能超過那一列剩下的稅額；之後全數退回時每一列的未稅與稅額都不是負數，
+    累計恰好等於原出貨列。"""
+    _company, main, first, customer = _shipped(owner)
+    others = [owner.item(f"商品{n}", sale_price_minor=10000) for n in (2, 3)]
+    for item in others:
+        owner.stock(item, main, "5")
+    goods = [first, *others]
+    so = owner.confirmed_order(customer, [{"item_id": i, "qty": "1"} for i in goods])
+    sh = owner.ship(so)
+    lines = owner.doc(SHIPMENTS, sh)["lines"]
+    shipped = {
+        str(r["id"]): (r["net_amount"], r["tax_amount"])
+        for r in _rows(
+            prod_engine,
+            "SELECT id, net_amount, tax_amount FROM sal_shipment_line "
+            "WHERE doc_id = CAST(:d AS uuid)",
+            d=sh,
+        )
+    }
+    # 稅額最少的那一列全額折讓
+    target = min(lines, key=lambda ln: (shipped[ln["id"]][1], ln["line_no"]))
+    allowance = _new_return(
+        owner, sh, [{"shipment_line_id": target["id"], "qty": "0", "allowance": "100"}]
+    )
+    assert owner.verb(SALES_RETURNS, allowance, "post").status_code == 200
+    full = _new_return(owner, sh)
+    assert owner.verb(SALES_RETURNS, full, "post").status_code == 200
+    got = _rows(
+        prod_engine,
+        "SELECT shipment_line_id, net_amount, tax_amount, allowance_net, allowance_tax "
+        "FROM sal_return_line",
+    )
+    assert all(min(r["net_amount"], r["tax_amount"]) >= 0 for r in got)
+    assert all(min(r["allowance_net"] or 0, r["allowance_tax"] or 0) >= 0 for r in got)
+    for line_id, (net, tax) in shipped.items():
+        mine = [r for r in got if str(r["shipment_line_id"]) == line_id]
+        assert sum(r["net_amount"] + (r["allowance_net"] or 0) for r in mine) == net
+        assert sum(r["tax_amount"] + (r["allowance_tax"] or 0) for r in mine) == tax
