@@ -1,15 +1,17 @@
 """選項清單（`GET /api/v1/erp/options`，`company:read`），只在正式模式掛上。
 
 前端的下拉選單與顯示名稱都取自後端自己的定義，不在前端另存對照表：
-`{"item_types": [{value, label}], "channel_kinds": [{value, label}]}`。
-商品種類的半成品、製成品只有啟用製造模組的公司才列出。
+`{"item_types": [{value, label}], "ledger_item_types": [{value, label}],
+"channel_kinds": [{value, label}]}`。
+商品種類的半成品、製成品只有啟用製造模組的公司才列出。`ledger_item_types` 是存貨明細帳
+可篩選的商品種類：只有有庫存的種類（`bundles.STOCKED_TYPES`，與明細帳的檢查同一份定義）。
 """
 
 from typing import Any
 
 from fastapi import APIRouter, Depends
 
-from src.modules.erp.inventory import items
+from src.modules.erp.inventory import bundles, items
 from src.modules.erp.sales import channels
 from src.platform.context import CommandContext
 from src.platform.pipeline import company_read
@@ -23,12 +25,14 @@ router = APIRouter(prefix="/api/v1/erp")
 def read_options(ctx: CommandContext = Depends(company_read("company:read"))) -> dict[str, Any]:
     company = ctx.require_workspace()
     making = MANUFACTURING in company.modules
+    item_types = [
+        {"value": value, "label": label}
+        for value, label in items.ITEM_TYPE_LABELS.items()
+        if making or value not in items.MANUFACTURING_TYPES
+    ]
     return {
-        "item_types": [
-            {"value": value, "label": label}
-            for value, label in items.ITEM_TYPE_LABELS.items()
-            if making or value not in items.MANUFACTURING_TYPES
-        ],
+        "item_types": item_types,
+        "ledger_item_types": [t for t in item_types if t["value"] in bundles.STOCKED_TYPES],
         "channel_kinds": [
             {"value": value, "label": label} for value, label in channels.KIND_LABELS.items()
         ],

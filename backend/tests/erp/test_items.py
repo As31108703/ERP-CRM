@@ -334,3 +334,19 @@ def test_archived_supplier_rejected_as_default(owner: ErpUser):
     assert owner.verb("/api/v1/purchasing/suppliers", supplier, "archive").status_code == 200
     res = owner.post(ITEMS, {"name": "x", "default_supplier_id": supplier})
     assert error(res) == (422, "supplier_archived")
+
+
+def test_options_list_ledger_item_types_from_backend(owner: ErpUser):
+    """`/erp/options` 另給存貨明細帳可篩選的商品種類：只有有庫存的種類，名稱與商品種類相同，
+    每一個都是明細帳接受的值。"""
+    owner.ready()
+    out = owner.ok(owner.get("/api/v1/erp/options"))
+    labels = {o["value"]: o["label"] for o in out["item_types"]}
+    ledger_types = [o["value"] for o in out["ledger_item_types"]]
+    assert {"goods", "material"} <= set(ledger_types)
+    assert not {"bundle", "service"} & set(ledger_types)
+    assert set(ledger_types) <= bundles.STOCKED_TYPES
+    assert all(o["label"] == labels[o["value"]] for o in out["ledger_item_types"])
+    for value in ledger_types:
+        res = owner.get(f"/api/v1/inventory/ledger?item_type={value}&format=json")
+        assert res.status_code == 200, res.text
