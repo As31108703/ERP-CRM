@@ -292,6 +292,7 @@ def out(ctx: CommandContext, doc: OrderRow) -> dict[str, Any]:
     data["order_discount"] = doc.order_discount
     data["warehouse_id"] = str(doc.warehouse_id) if doc.warehouse_id else None
     data["warehouse_name"] = look.house_name(doc.warehouse_id)
+    data["secondary_actions"] = [{"verb": "close", "label": "結案"}] if doc.status in OPEN else []
     data.update(lines.totals_out(result.groups))
     return data
 

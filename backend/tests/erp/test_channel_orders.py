@@ -168,6 +168,45 @@ def test_platform_discount_split_by_tax_type(
     assert all(net >= 0 and tax >= 0 for net, tax, _ in totals.groups.values())
 
 
+def test_editing_draft_lines_keeps_platform_discount(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings
+):
+    """通路訂單草稿改商品明細（畫面不送調整列）時，平台折扣的調整列原樣保留。"""
+    company = owner.ready()
+    owner.item("免稅書", code="BOOK", tax_type="exempt")
+    channel = owner.channel()
+    lines = [ChannelOrderLine(qty=Decimal(1), unit_price_minor=100000, item_code="BOOK")]
+    order = _order(channel, "W-012", lines, 960, shipping_fee=60, platform_discount=100)
+    with erp_ctx(prod_engine, prod_settings, company) as ctx:
+        result = sales_api.create_channel_order(ctx, order, confirm=False)
+    so = str(result.order_id)
+    before = owner.doc(SALES_ORDERS, so)
+    assert before["status"] == "draft"
+
+    def _adjustments(doc: dict) -> list[tuple[str, int, str]]:
+        return [
+            (ln["tax_type"], ln["amount_minor"], ln["description"])
+            for ln in doc["lines"]
+            if ln["line_kind"] == "adjustment"
+        ]
+
+    items = [
+        {
+            "item_id": ln["item_id"],
+            "qty": "2" if ln["item_id"] == before["lines"][0]["item_id"] else ln["qty"],
+            "unit_price_minor": ln["unit_price_minor"],
+        }
+        for ln in before["lines"]
+        if ln["line_kind"] == "item"
+    ]
+    res = owner.update_doc(SALES_ORDERS, so, {"lines": items})
+    assert res.status_code == 200, res.text
+    after = owner.doc(SALES_ORDERS, so)
+    assert _adjustments(after) == _adjustments(before) and len(_adjustments(after)) == 2
+    assert [ln["qty"] for ln in after["lines"] if ln["line_kind"] == "item"][0] == "2"
+    assert int(after["total"]) == int(before["total"]) + 1000
+
+
 def test_bundle_line_and_cancel(owner: ErpUser, prod_engine: Engine, prod_settings: Settings):
     company = owner.ready()
     main = owner.main_warehouse()

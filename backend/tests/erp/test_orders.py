@@ -15,7 +15,7 @@ from src.modules.erp.sales import api as sales_api
 from src.modules.erp.sales.entity import SalesOrderRow
 from src.platform import secretbox
 from src.platform.events import TAIPEI
-from tests.erp.helpers import QUOTES, SALES_ORDERS, ErpUser, erp_ctx
+from tests.erp.helpers import QUOTES, SALES_ORDERS, ErpUser, add_member, erp_ctx
 from tests.prod_helpers import TAX_IDS, error
 
 
@@ -191,6 +191,47 @@ def test_void_blocked_after_shipment(owner: ErpUser, prod_engine: Engine):
     assert error(res) == (409, "doc_has_downstream")
     # 已出 1，剩 4 仍計入已承諾量
     assert owner.available(item) == "16"
+
+
+def test_actions_follow_permissions_and_status_labels(
+    erp_app: TestClient, prod_engine: Engine, owner: ErpUser
+):
+    """單據輸出只帶目前身分能執行的動作；清單與明細都有 `status_label`。"""
+    main, item, customer = _setup(owner)
+    company = owner.company_id
+    assert company is not None
+    owner.stock(item, main, "20")
+    draft = _order(owner, customer, item)
+    so = _order(owner, customer, item)
+    assert owner.verb(SALES_ORDERS, so, "confirm").status_code == 200
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE sal_order_line SET shipped_qty = 1 WHERE doc_id = CAST(:d AS uuid)"),
+            {"d": so},
+        )
+        conn.execute(
+            text("UPDATE sal_order SET status = 'partially_shipped' WHERE id = CAST(:d AS uuid)"),
+            {"d": so},
+        )
+    # 老闆：草稿有「確認訂單」、可作廢；部分出貨有「結案」與替代做法
+    got = owner.doc(SALES_ORDERS, draft)
+    assert got["next_action"] == {"verb": "confirm", "label": "確認訂單"}
+    assert got["void"]["allowed"] is True and got["secondary_actions"] == []
+    assert got["status_label"] == "草稿"
+    got = owner.doc(SALES_ORDERS, so)
+    assert got["secondary_actions"] == [{"verb": "close", "label": "結案"}]
+    assert got["void"]["alternative"] == {"kind": None, "verb": "close", "label": "結案"}
+    assert got["status_label"] == "部分出貨"
+    # 倉管（只有 sales:read 與 sales:ship）：看得到單據，但沒有任何寫入動作
+    keeper = ErpUser(erp_app.app, prod_engine, "keeper@example.com")
+    add_member(prod_engine, keeper, company, "warehouse")
+    got = keeper.doc(SALES_ORDERS, draft)
+    assert got["next_action"] is None and got["void"]["allowed"] is False
+    got = keeper.doc(SALES_ORDERS, so)
+    assert got["secondary_actions"] == [] and got["void"]["alternative"] is None
+    # 清單每列都有狀態名稱（來自單據表登記的狀態定義）
+    items = keeper.ok(keeper.get(SALES_ORDERS))["items"]
+    assert {r["id"]: r["status_label"] for r in items} == {draft: "草稿", so: "部分出貨"}
 
 
 def test_draft_order_voidable_without_customer(owner: ErpUser, prod_engine: Engine):

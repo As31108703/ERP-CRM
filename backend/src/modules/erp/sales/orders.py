@@ -62,6 +62,8 @@ SHIPPED = "shipped"
 CLOSED = "closed"
 OPEN = (CONFIRMED, PARTIAL)
 VOIDABLE = (docs.DRAFT, CONFIRMED, PARTIAL, SHIPPED)
+# 可以結案的狀態（`close`）
+CLOSABLE = (CONFIRMED, PARTIAL, SHIPPED)
 VOIDED_EVENT = "sales.order_voided"
 STATUS_LABELS = {
     CONFIRMED: "已確認",
@@ -363,7 +365,13 @@ def update(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int)
         doc.order_discount = sl.order_discount(body.get("order_discount"))
     apply_extra(ctx, doc, body)
     if "lines" in body:
-        _save_lines(ctx, doc, sl.parse_lines(ctx, body, SalesOrderLineRow), rules=True)
+        rows = sl.parse_lines(ctx, body, SalesOrderLineRow)
+        # 調整列（例如通路訂單的平台折扣）不由畫面編輯：取代商品明細時原樣保留在最後
+        kept = [r for r in order_lines(ctx, doc) if r.line_kind != "item"]
+        for copy, src in zip(sl.copy_lines(kept, SalesOrderLineRow), kept, strict=True):  # type: ignore[arg-type]
+            copy.source_line_id = src.source_line_id
+            rows.append(copy)
+        _save_lines(ctx, doc, rows, rules=True)
     else:
         sl.totals(doc, order_lines(ctx, doc))  # type: ignore[arg-type]
     docs.touch(ctx, doc)
@@ -465,7 +473,7 @@ def close(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) 
     擋下反而讓舊訂單永遠占著可售量。"""
     dl.only_keys(body, set())
     doc = docs.load(ctx, SalesOrderRow, doc_id, expect_version=version)
-    docs.require_status(doc, CONFIRMED, PARTIAL, SHIPPED, verb="結案")
+    docs.require_status(doc, *CLOSABLE, verb="結案")
     was_open = doc.status in OPEN
     doc.status = CLOSED
     docs.touch(ctx, doc)
@@ -699,6 +707,9 @@ def out(ctx: CommandContext, doc: SalesOrderRow) -> dict[str, Any]:
         "payment_note": doc.payment_note,
         "shortages": _shortages_out(ctx, doc),
         "deposits": deposits.deposits_out(ctx, doc),
+        "secondary_actions": (
+            [{"verb": "close", "label": "結案"}] if doc.status in CLOSABLE else []
+        ),
         **sl.money_out(t),
     }
     return data
