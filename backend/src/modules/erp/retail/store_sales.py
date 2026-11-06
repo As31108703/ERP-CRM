@@ -36,6 +36,8 @@ from src.core.problem import Problem
 from src.core.tax import TAX_TYPES, split_inclusive
 from src.modules.erp import date_guard, store_invoice_hooks
 from src.modules.erp.common import docs
+from src.modules.erp.common.visibility import can_see_cost
+from src.modules.erp.costing import api as costing
 from src.modules.erp.inventory import availability, bundles, ledger
 from src.modules.erp.inventory import doc_lines as dl
 from src.modules.erp.inventory.entity import ItemRow
@@ -530,6 +532,22 @@ def out(ctx: CommandContext, doc: StoreSaleRow) -> dict[str, Any]:
             ],
         }
     )
+    if can_see_cost(ctx):
+        # 賣出列的成本為正、退貨列為負；毛利 = 未稅金額 − 成本合計
+        costs, total_cost = costing.doc_costs(
+            ctx.db,
+            company.id,
+            KIND,
+            doc,
+            [r.id for r in rows],
+            ("store_sale", "store_return"),
+            sign=-1,
+        )
+        for line, cost in zip(data["lines"], costs, strict=True):
+            line["cost_minor"] = cost
+        net_cents = int(data["net"]) * 100
+        data["total_cost_minor"] = total_cost
+        data["gross_margin_minor"] = net_cents - total_cost if total_cost is not None else None
     return data
 
 

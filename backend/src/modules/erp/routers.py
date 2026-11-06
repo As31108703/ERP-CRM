@@ -9,6 +9,8 @@ from fastapi import APIRouter
 from src.modules.erp import date_guard as _date_guard  # noqa: F401
 from src.modules.erp import modules as _modules  # noqa: F401
 from src.modules.erp.common.settings_router import router as settings_router
+from src.modules.erp.costing.router import reports_router as inventory_reports_router
+from src.modules.erp.costing.router import router as costing_router
 from src.modules.erp.events_router import router as events_router
 from src.modules.erp.inventory import bootstrap as _inventory_bootstrap  # noqa: F401
 from src.modules.erp.inventory import count_import as _count_import  # noqa: F401
@@ -39,6 +41,9 @@ ROUTERS: list[APIRouter] = [
     shipment_router,
     # 零售（§5.12）：會員、價格規則、門市銷售單（門市銷售匯入種類由 retail 登記）
     retail_router,
+    # 成本結算與庫存報表（§5.6、§5.7）：月加權平均成本、重新開啟、存貨明細帳、庫存現況、呆滯品
+    costing_router,
+    inventory_reports_router,
     # 檔案匯入框架（§5.18 第 4 項）；各匯入種類由自己的模組以 register_kind 登記
     fileimport_router,
 ]
