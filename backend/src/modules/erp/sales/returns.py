@@ -40,6 +40,8 @@ from src.core.twd import round_half_up
 from src.modules.erp import date_guard, invoice_requests
 from src.modules.erp.common import docs
 from src.modules.erp.common.qty import format_qty
+from src.modules.erp.common.visibility import can_see_cost
+from src.modules.erp.costing import api as costing
 from src.modules.erp.inventory import availability, bundles, ledger, lots
 from src.modules.erp.inventory import doc_lines as dl
 from src.modules.erp.inventory.entity import ItemRow
@@ -1020,6 +1022,16 @@ def out(ctx: CommandContext, doc: ReturnRow) -> dict[str, Any]:
         "tax": str(combined.total_tax),
         "total": str(combined.total),
     }
+    if can_see_cost(ctx):
+        # 退回入庫的商品成本（報廢的另一筆出庫不算）；毛利是這張退回沖掉的毛利
+        costs, total_cost = costing.doc_costs(
+            ctx.db, doc.workspace_id, KIND, doc, [r.id for r in rows], ("sales_return",), sign=1
+        )
+        for line, cost in zip(out_lines, costs, strict=True):
+            line["cost_minor"] = cost
+        net_cents = sum(amounts.goods.net_cents)
+        data["total_cost_minor"] = total_cost
+        data["gross_margin_minor"] = net_cents - total_cost if total_cost is not None else None
     return data
 
 

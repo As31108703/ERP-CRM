@@ -40,6 +40,7 @@ MEMBERS = "/api/v1/retail/members"
 PRICE_RULES = "/api/v1/retail/price-rules"
 STORE_SALES = "/api/v1/retail/store-sales"
 IMPORTS = "/api/v1/imports"
+PERIODS = "/api/v1/costing/periods"
 
 
 class ErpUser(User):
@@ -202,6 +203,72 @@ class ErpUser(User):
     ) -> httpx.Response:
         """`POST /imports/batches/{id}/{verb}`（mapping、skip、recheck、confirm）。"""
         return self.post(f"{IMPORTS}/batches/{batch_id}/{verb}", body or {})
+
+    # --- 成本結算（Task 13） ------------------------------------------------------------
+
+    def set_opening(self, day: str) -> None:
+        """改開帳日（必須是某月 1 號，且還沒有過帳單據）。"""
+        version = self.settings()["row_version"]
+        res = self.patch(ERP_SETTINGS, {"opening_date": day}, record_version=version)
+        assert res.status_code == 200, res.text
+
+    def close_month(self, yyyymm: str, *, acknowledge_drafts: bool = False) -> httpx.Response:
+        return self.post(f"{PERIODS}/{yyyymm}/close", {"acknowledge_drafts": acknowledge_drafts})
+
+    def reopen_month(self, yyyymm: str) -> httpx.Response:
+        return self.post(f"{PERIODS}/{yyyymm}/reopen", {})
+
+    def receive(
+        self,
+        supplier: str,
+        item: str,
+        qty: str,
+        price: int,
+        doc_date: str | None = None,
+        warehouse: str | None = None,
+    ) -> str:
+        """過帳一張未稅的進貨單（單價為每庫存單位的分），回傳進貨單 id。"""
+        body: dict[str, Any] = {
+            "supplier_id": supplier,
+            "price_includes_tax": False,
+            "lines": [{"item_id": item, "qty": qty, "unit_price_minor": price}],
+        }
+        if doc_date is not None:
+            body["doc_date"] = doc_date
+        if warehouse is not None:
+            body["warehouse_id"] = warehouse
+        return self.post_doc(RECEIPTS, body)
+
+    def count_diff(self, warehouse: str, item: str, delta: int) -> str:
+        """過帳一張盤點單，把 `item` 盤成帳面數量加 `delta`，回傳盤點單 id。"""
+        count = self.create_doc(COUNTS, {"warehouse_id": warehouse})
+        doc = self.doc(COUNTS, count)
+        line = next(x for x in doc["lines"] if x["item_id"] == item)
+        counted = str(int(line["snapshot_qty"]) + delta)
+        res = self.patch(
+            f"{COUNTS}/{count}",
+            {"lines": [{"id": line["id"], "counted_qty": counted}]},
+            record_version=doc["row_version"],
+        )
+        assert res.status_code == 200, res.text
+        res = self.verb(COUNTS, count, "post")
+        assert res.status_code == 200, res.text
+        return count
+
+    def return_shipment(self, shipment: str, qty: str) -> str:
+        """過帳一張退回入庫的銷貨退回單（出貨單的第一列退 `qty`），回傳退回單 id。"""
+        body = {"source_kind": "sal_shipment", "source_id": shipment, "shipment_id": shipment}
+        rid = self.create_doc(SALES_RETURNS, body)
+        [line] = [x for x in self.doc(SALES_RETURNS, rid)["lines"] if x["item_id"]]
+        res = self.update_doc(
+            SALES_RETURNS,
+            rid,
+            {"lines": [{"shipment_line_id": line["shipment_line_id"], "qty": qty}]},
+        )
+        assert res.status_code == 200, res.text
+        res = self.verb(SALES_RETURNS, rid, "post")
+        assert res.status_code == 200, res.text
+        return rid
 
 
 @contextmanager
