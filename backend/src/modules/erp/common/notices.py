@@ -4,6 +4,7 @@
 不在前端另存對照表）。提醒的代碼與說明只定義在這裡。
 
 - 單據輸出的 `warnings`（例如進貨單超過採購量）；
+- 成本結算預覽每項商品的 `warning`（沒有成本資料、平均成本為負數）；
 - 命令執行中以 `add(ctx, ...)` 加入的提醒，會放在寫入回應的 `warnings`（例如補登過去月份的出庫，
   單據月份的月底庫存變成負數）。
 """
@@ -15,10 +16,17 @@ from src.platform.context import CommandContext
 
 OVER_RECEIPT = "over_receipt"
 MONTH_END_NEGATIVE = "month_end_negative"
+NO_COST_DATA = "no_cost_data"
+NEGATIVE_AVG_COST = "negative_avg_cost"
 
 LABELS: dict[str, str] = {
     OVER_RECEIPT: "這次進貨的數量超過採購量，仍可過帳。",
     MONTH_END_NEGATIVE: "單據月份的月底庫存會變成負數，成本結算前請處理。",
+    NO_COST_DATA: "沒有成本資料：這個月有出庫，但從來沒有進貨或期初成本，出庫成本會是 0。",
+    NEGATIVE_AVG_COST: (
+        "平均成本是負數：月初存貨加上本月進貨的金額小於 0（常見於進貨退出的金額大於剩下的存貨），"
+        "請檢查進貨與進貨退出的單價後再結算。"
+    ),
 }
 
 

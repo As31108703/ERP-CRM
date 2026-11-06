@@ -2,12 +2,14 @@
 
 成本（讀取需 `cost:read`）：
 - `GET /api/v1/costing/periods` → 開帳日所在月份到本月，依月份由舊到新
-  `[{yyyymm, status: open|closed|not_applicable, closed_at, closed_by}]`（`closed_by` 是姓名）
+  `[{yyyymm, status: open|closed|not_applicable, status_label, closed_at, closed_by}]`
+  （`closed_by` 是姓名）
 - `GET …/periods/{yyyymm}/checks` → `{drafts: [{doc_kind, label, count}],
   negative: [{item_id, item_name, warehouse_name, on_hand}], preconditions: [{code, message}]}`
 - `GET …/periods/{yyyymm}/preview` → `{items: [{item_id, code, name, open_qty, open_value,
   in_valued_qty, in_valued_value, in_avg_qty, in_avg_value, avg_unit_cost, out_qty, out_value,
-  end_qty, end_value, warning}]}`（金額為分、不寫入；`avg_unit_cost` 是分的數字字串）
+  end_qty, end_value, warning: {code, label} | null}]}`
+  （金額為分、不寫入；`avg_unit_cost` 是分的數字字串；`warning` 見 `common.notices`）
 - `GET …/periods/{yyyymm}/items/{item_id}` → `{moves: [{doc_kind, doc_id, doc_no, doc_date,
   move_kind, qty, value_minor}]}`（`value_minor` 是存貨金額增減；調撥為 null）
 - `POST …/periods/{yyyymm}/close {acknowledge_drafts}`（`cost.close`）、`…/reopen {}`
@@ -34,7 +36,7 @@ from sqlalchemy import text
 from src.core import clock
 from src.core.problem import Problem
 from src.core.twd import decimal_context, round_half_up
-from src.modules.erp.common import docs, master, routes
+from src.modules.erp.common import docs, master, notices, routes
 from src.modules.erp.common.qty import format_qty
 from src.modules.erp.common.visibility import can_see_cost
 from src.modules.erp.costing import api, close, compute, reports
@@ -106,10 +108,12 @@ def list_periods(ctx: CommandContext = CostRead) -> list[dict[str, Any]]:
     for m in months:
         row = rows.get(m)
         closed = row is not None and row[1] == api.CLOSED
+        status = api.CLOSED if closed else api.OPEN
         out.append(
             {
                 "yyyymm": m,
-                "status": api.CLOSED if closed else api.OPEN,
+                "status": status,
+                "status_label": api.STATUS_LABELS[status],
                 "closed_at": clock.iso(row[2]) if closed and row is not None else None,
                 "closed_by": row[3] if closed and row is not None else None,
             }
@@ -146,7 +150,7 @@ def read_preview(yyyymm: str, ctx: CommandContext = CostRead) -> dict[str, Any]:
                 "out_value": c.out_value,
                 "end_qty": format_qty(c.end_qty),
                 "end_value": c.end_value,
-                "warning": c.warning,
+                "warning": notices.warning(c.warning) if c.warning else None,
             }
             for c in items
         ]

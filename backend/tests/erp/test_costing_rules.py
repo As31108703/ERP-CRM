@@ -15,9 +15,9 @@ from src.config.settings import Settings
 from src.modules.erp.costing import api as costing_api
 from src.modules.erp.costing import hooks
 from src.modules.erp.inventory import ledger
-from src.platform.events import TAIPEI
 from src.modules.erp.sales import api as sales_api
 from src.modules.erp.sales.api import ChannelOrder, ChannelOrderLine
+from src.platform.events import TAIPEI
 from tests.erp.helpers import (
     ADJUSTMENTS,
     PERIODS,

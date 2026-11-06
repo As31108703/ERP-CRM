@@ -29,7 +29,7 @@ from sqlmodel import Session
 
 from src.core.problem import Problem
 from src.core.twd import decimal_context, round_half_up
-from src.modules.erp.common import docs
+from src.modules.erp.common import docs, notices
 from src.modules.erp.common.qty import format_qty
 from src.modules.erp.inventory.bundles import STOCKED_TYPES
 from src.modules.erp.inventory.warehouses import KINDS as WAREHOUSE_KINDS
@@ -39,7 +39,6 @@ AVG_IN = ("count_gain", "adjust_in", "sales_return", "store_return")
 OUT = ("shipment", "store_sale", "count_loss", "adjust_out")
 AVG_COSTED = AVG_IN + OUT
 AVG_PLACES = Decimal(1).scaleb(-10)
-NO_COST_DATA = "沒有成本資料"
 # 事件 payload 的商品種類鍵（有庫存的商品種類）
 ITEM_TYPES = tuple(sorted(STOCKED_TYPES))
 ADJUST_REASONS = ("count_gain", "count_loss", "scrap", "sample", "other")
@@ -112,6 +111,7 @@ class ItemCost:
     out_value: int = 0
     end_qty: Decimal = _ZERO
     end_value: int = 0
+    # 提醒代碼（`notices.NO_COST_DATA`、`notices.NEGATIVE_AVG_COST`），說明見 `notices.LABELS`
     warning: str | None = None
     # 依異動種類的數量（帶正負號）
     qty_by_kind: dict[str, Decimal] = field(default_factory=dict)
@@ -268,11 +268,16 @@ def _average(cost: ItemCost, prior_avg: Decimal | None, needs_cost: bool) -> Dec
         qty = cost.open_qty + cost.in_valued_qty
         if qty > 0:
             value = Decimal(cost.open_value + cost.in_valued_value)
-            return (value / qty).quantize(AVG_PLACES, rounding=ROUND_HALF_UP)
+            avg = (value / qty).quantize(AVG_PLACES, rounding=ROUND_HALF_UP)
+            if avg < 0:
+                cost.warning = notices.NEGATIVE_AVG_COST
+            return avg
     if prior_avg is not None:
+        if prior_avg < 0:
+            cost.warning = notices.NEGATIVE_AVG_COST
         return prior_avg
     if needs_cost:
-        cost.warning = NO_COST_DATA
+        cost.warning = notices.NO_COST_DATA
     return _ZERO
 
 

@@ -18,7 +18,15 @@ from src.modules.erp.sales.channel_entity import ChannelAccountRow
 from src.platform import audit
 from src.platform.context import CommandContext
 
-KINDS = ("shopee", "momo_supplier", "momo_store", "pchome_24h", "website")
+# 通路種類與白話名稱（輸出的 `kind_label`、`GET /erp/options` 都取自這裡）
+KIND_LABELS: dict[str, str] = {
+    "shopee": "蝦皮購物",
+    "momo_supplier": "momo 供應商",
+    "momo_store": "momo 店家",
+    "pchome_24h": "PChome 24h",
+    "website": "自家官網",
+}
+KINDS = tuple(KIND_LABELS)
 NAME_MAX = 100
 SHOP_ID_MAX = 100
 ALLOWED_CREATE = frozenset({"kind", "display_name", "external_shop_id", "default_warehouse_id"})
@@ -164,6 +172,7 @@ def channel_out(row: ChannelAccountRow) -> dict[str, Any]:
     return {
         "id": str(row.id),
         "kind": row.kind,
+        "kind_label": KIND_LABELS.get(row.kind, row.kind),
         "display_name": row.display_name,
         "external_shop_id": row.external_shop_id,
         "default_warehouse_id": (

@@ -5,7 +5,7 @@ from datetime import datetime
 
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
-from sqlalchemy import Engine
+from sqlalchemy import Engine, text
 
 from src.platform.events import TAIPEI
 from tests.erp.helpers import ErpUser, add_member
@@ -41,6 +41,15 @@ def test_ledger_running_balance_and_cost_visibility(
             "lines": [{"item_id": item, "warehouse_id": main, "direction": "in", "qty": "1"}],
         },
     )
+    # 另一項一般商品（依種類查詢時各自有期初）
+    other = owner.item("烏龍茶")
+    owner.post_doc(
+        "/api/v1/inventory/adjustments",
+        {
+            "reason": "other",
+            "lines": [{"item_id": other, "warehouse_id": main, "direction": "in", "qty": "5"}],
+        },
+    )
     data = owner.ok(owner.get(f"{LEDGER}?item_id={item}"))
     assert data["item"]["name"] == "茉莉綠茶" and data["opening_qty"] == "0"
     rows = data["rows"]
@@ -61,9 +70,12 @@ def test_ledger_running_balance_and_cost_visibility(
     seller = _seller(erp_app, prod_engine, company)
     rows = seller.ok(seller.get(f"{LEDGER}?item_id={item}"))["rows"]
     assert len(rows) == 3 and all("amount_minor" not in r for r in rows)
-    # 依商品種類（一般商品明細帳）；日期區間之前的數量成為期初
+    # 依商品種類（一般商品明細帳）；日期區間之前的數量成為每項商品各自的期初，不加在一起
     later = seller.ok(seller.get(f"{LEDGER}?item_type=goods&from=2999-01-01"))
-    assert later["rows"] == [] and later["opening_qty"] == "8" and later["item"] is None
+    assert later["rows"] == [] and later["opening_qty"] is None and later["item"] is None
+    assert {o["item_id"]: o["opening_qty"] for o in later["openings"]} == {item: "8", other: "5"}
+    one = seller.ok(seller.get(f"{LEDGER}?item_id={item}&from=2999-01-01"))
+    assert one["opening_qty"] == "8"
     assert error(seller.get(LEDGER)) == (422, "query_invalid")
     # XLSX
     res = owner.get(f"{LEDGER}?item_id={item}&format=xlsx")
@@ -130,7 +142,28 @@ def test_estimates_source(owner: ErpUser, erp_app: TestClient, prod_engine: Engi
     never = owner.item("紅茶")
     owner.receive(supplier, tea, "10", 1000)
     owner.receive(supplier, tea, "5", 1300)
-    path = f"/api/v1/costing/estimates?item_ids={tea},{never}"
+    # 只有盤盈調整、沒有任何有估價取得的商品：結算的平均成本是 0
+    free = owner.item("試用包")
+    owner.post_doc(
+        "/api/v1/inventory/adjustments",
+        {
+            "reason": "other",
+            "lines": [
+                {
+                    "item_id": free,
+                    "warehouse_id": owner.main_warehouse(),
+                    "direction": "in",
+                    "qty": "1",
+                }
+            ],
+        },
+    )
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE inv_item SET purchase_price_minor = 800 WHERE id = CAST(:i AS uuid)"),
+            {"i": free},
+        )
+    path = f"/api/v1/costing/estimates?item_ids={tea},{never},{free}"
     got = owner.ok(owner.get(path))["estimates"]
     # 未結算：最近進價（每庫存單位）
     assert got[tea] == {"unit_cost_minor": 1300, "source": "purchase_price"}
@@ -138,5 +171,10 @@ def test_estimates_source(owner: ErpUser, erp_app: TestClient, prod_engine: Engi
     assert owner.close_month(_month()).status_code == 200
     got = owner.ok(owner.get(path))["estimates"]
     assert got[tea] == {"unit_cost_minor": 1100, "source": "last_close"}
+    # 結算的平均成本是 0：改用最近進價
+    avg = "SELECT avg_unit_cost FROM cst_item_cost WHERE item_id = CAST(:i AS uuid)"
+    with prod_engine.connect() as conn:
+        assert conn.execute(text(avg), {"i": free}).scalar_one() == 0
+    assert got[free] == {"unit_cost_minor": 800, "source": "purchase_price"}
     seller = _seller(erp_app, prod_engine, company)
     assert error(seller.get(path)) == (403, "permission_denied")

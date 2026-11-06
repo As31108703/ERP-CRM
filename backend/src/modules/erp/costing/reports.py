@@ -3,7 +3,8 @@
 - `ledger(...)`：依商品（`item_id`）或商品種類（`item_type`，即原物料、製成品明細帳），可再限定
   倉庫與日期；每列是一張單據的一種異動（批號合計），`balance_qty` 是該商品的結存數量（依日期、
   異動順序）。`amount_minor`（存貨金額增減，分）只在有 `cost:read` 時出現，且只有已結算月份有值。
-  摘要是單據登記的名稱，作廢的反向異動加「（作廢沖回）」。
+  摘要是單據登記的名稱，作廢的反向異動加「（作廢沖回）」。期初數量依商品分開：`openings` 是
+  每項商品的期初（不為 0 的），`opening_qty` 只在依單一商品查詢時有值，依種類查詢時為 null。
 - `stock_status(...)`：每項有庫存商品的在庫數量；有 `cost:read` 時另帶最近結算月份的期末金額、
   平均成本與週轉率（銷貨成本 ÷ 平均存貨金額，平均存貨 = (期初 + 期末) ÷ 2）。
 - `slow_moving(...)`：在庫數量大於 0、超過 `days` 天沒有銷售出庫（出貨、門市銷售、領料）的商品。
@@ -159,9 +160,37 @@ def ledger(
         if found is None:
             raise dl.item_missing()
         item_out = {"code": found[0], "name": found[1]}
+    # 期初數量是「每項商品」的：只查一項商品時給 `opening_qty`；依商品種類查詢（多項商品）時
+    # 不能把不同商品的數量加在一起，`opening_qty` 為 null，改看 `openings` 每項商品的期初
+    names = {r[0]: (r[1], r[2]) for r in rows}
+    missing = [i for i in opening if i not in names]
+    if missing:
+        names.update(
+            {
+                r[0]: (r[1], r[2])
+                for r in ctx.db.execute(
+                    text(
+                        "SELECT id, code, name FROM inv_item "
+                        "WHERE workspace_id = :c AND id = ANY(:items)"
+                    ),
+                    {"c": company.id, "items": missing},
+                ).all()
+            }
+        )
+    openings = [
+        {
+            "item_id": str(i),
+            "item_code": names[i][0],
+            "item_name": names[i][1],
+            "opening_qty": format_qty(q),
+        }
+        for i, q in sorted(opening.items(), key=lambda kv: (names[kv[0]][0], str(kv[0])))
+        if q != 0
+    ]
     return {
         "rows": out,
-        "opening_qty": format_qty(sum(opening.values(), _ZERO)),
+        "opening_qty": (format_qty(opening.get(item_id, _ZERO)) if item_id is not None else None),
+        "openings": openings,
         "item": item_out,
         "from": since.isoformat(),
         "to": end.isoformat() if end is not None else None,
