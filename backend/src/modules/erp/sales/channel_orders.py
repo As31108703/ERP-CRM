@@ -25,7 +25,7 @@ from typing import Any
 from sqlalchemy import select
 
 from src.core.problem import Problem
-from src.modules.erp.common import docs, pricing
+from src.modules.erp.common import docs
 from src.modules.erp.common.qty import parse_qty
 from src.modules.erp.inventory import api as inventory_api
 from src.modules.erp.inventory import doc_lines as dl
@@ -38,7 +38,6 @@ from src.modules.erp.sales.entity import SalesOrderLineRow, SalesOrderRow
 from src.platform.context import CommandContext
 from src.platform.events import TAIPEI
 
-PLATFORM_DISCOUNT_LABEL = "平台折扣（平台負擔）"
 CHANNEL_ORDER_NO_MAX = 100
 AMOUNT_MAX = 10**10
 
@@ -172,38 +171,8 @@ def _rows(
             )
         )
     if order.platform_discount:
-        rows.extend(_platform_lines(ctx, rows, order.platform_discount * 100))
+        rows.extend(orders.platform_lines(ctx, rows, order.platform_discount * 100))
     return rows
-
-
-def _platform_lines(
-    ctx: CommandContext, rows: list[SalesOrderLineRow], cents: int
-) -> list[SalesOrderLineRow]:
-    """平台負擔的折扣：每個稅別一列負數調整列，依各稅別（扣明細折扣後）的未稅金額比例以
-    `allocate` 分攤，任何稅別都不會被扣成負數；只有一種稅別時就是一列。"""
-    company = ctx.require_workspace()
-    groups: dict[str, int] = {}
-    for line in sl.amount_inputs(rows):  # type: ignore[arg-type]
-        amount = pricing.line_cents(line) - line.discount_minor
-        weight = pricing.net_weight(amount, line.tax_type, True)
-        groups[line.tax_type] = groups.get(line.tax_type, 0) + weight
-    kinds = sorted(groups)
-    shares = pricing.allocate(cents, [groups[k] for k in kinds])
-    return [
-        SalesOrderLineRow(
-            workspace_id=company.id,
-            doc_id=uuid.uuid4(),
-            line_no=0,
-            line_kind="adjustment",
-            item_id=None,
-            description=PLATFORM_DISCOUNT_LABEL,
-            qty=Decimal(1),
-            unit_price_minor=-share,
-            tax_type=kind,
-        )
-        for kind, share in zip(kinds, shares, strict=True)
-        if share
-    ]
 
 
 def create(ctx: CommandContext, order: ChannelOrder, confirm: bool = True) -> ChannelOrderResult:

@@ -44,7 +44,7 @@ def test_quote_lifecycle_and_revision(owner: ErpUser):
     assert (doc["customer_name"], doc["deal_id"], doc["deal_row_version"]) == ("客戶甲", deal, 1)
     # 客戶交易資料預設含稅：240 元拆成未稅 229、稅 11
     assert (doc["net"], doc["tax"], doc["total"]) == ("229", "11", "240")
-    assert doc["next_action"]["verb"] == "send" and "status_label" not in doc
+    assert doc["next_action"]["verb"] == "send" and doc["status_label"] == "草稿"
     line = doc["lines"][0]
     assert (line["item_id"], line["qty"], line["unit_price_minor"], line["tax_type"]) == (
         item,

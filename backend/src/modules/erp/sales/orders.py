@@ -36,7 +36,7 @@ from src.core.problem import Problem
 from src.modules.company import tax_id as tax_ids
 from src.modules.crm import records as crm_records
 from src.modules.erp import date_guard, invoice_requests
-from src.modules.erp.common import docs, master
+from src.modules.erp.common import docs, master, pricing
 from src.modules.erp.common.qty import format_qty
 from src.modules.erp.inventory import availability, bundles
 from src.modules.erp.inventory import doc_lines as dl
@@ -56,6 +56,7 @@ KIND = "sal_order"
 # （確認後的訂單仍會鎖住開帳日，見 `register_doc_table`）
 DATE_CHECKS = frozenset({date_guard.OPENING_DATE})
 PREFIX = "sales_order"
+PLATFORM_DISCOUNT_LABEL = "平台折扣（平台負擔）"
 CONFIRMED = "confirmed"
 PARTIAL = "partially_shipped"
 SHIPPED = "shipped"
@@ -270,6 +271,55 @@ def _save_lines(
     docs.replace_lines(ctx, SalesOrderLineRow, doc, rows)
 
 
+def platform_lines(
+    ctx: CommandContext,
+    rows: list[SalesOrderLineRow],
+    cents: int,
+    *,
+    price_includes_tax: bool = True,
+) -> list[SalesOrderLineRow]:
+    """平台負擔的折扣：每個稅別一列負數調整列，依各稅別（扣明細折扣後）的未稅金額比例以
+    `allocate` 分攤（尾差放在權重最大的稅別），合計恰好等於 `cents`；只有一種稅別時就是一列。
+    只看商品列：沒有商品的稅別分不到折扣。通路訂單建立與草稿修改明細時共用這一條規則。"""
+    company = ctx.require_workspace()
+    items = [r for r in rows if r.line_kind == "item"]
+    groups: dict[str, int] = {}
+    for line in sl.amount_inputs(items):  # type: ignore[arg-type]
+        amount = pricing.line_cents(line) - line.discount_minor
+        weight = pricing.net_weight(amount, line.tax_type, price_includes_tax)
+        groups[line.tax_type] = groups.get(line.tax_type, 0) + weight
+    kinds = sorted(groups)
+    shares = pricing.allocate(cents, [groups[k] for k in kinds])
+    return [
+        SalesOrderLineRow(
+            workspace_id=company.id,
+            doc_id=uuid.uuid4(),
+            line_no=0,
+            line_kind="adjustment",
+            item_id=None,
+            description=PLATFORM_DISCOUNT_LABEL,
+            qty=Decimal(1),
+            unit_price_minor=-share,
+            tax_type=kind,
+        )
+        for kind, share in zip(kinds, shares, strict=True)
+        if share
+    ]
+
+
+def _check_groups(doc: SalesOrderRow, rows: list[SalesOrderLineRow]) -> None:
+    """有平台折扣調整列時，任何稅別扣完都不能是負數（否則會開出負數的發票請求）。"""
+    if not any(r.line_kind != "item" for r in rows):
+        return
+    for amounts in sl.totals(doc, rows).groups.values():  # type: ignore[arg-type]
+        if amounts[2] < 0:
+            raise Problem(
+                422,
+                "discount_invalid",
+                "平台折扣超過商品金額：調整明細後有稅別扣成負數，請保留足夠的商品金額",
+            )
+
+
 def new_order(
     ctx: CommandContext,
     *,
@@ -366,14 +416,19 @@ def update(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int)
     apply_extra(ctx, doc, body)
     if "lines" in body:
         rows = sl.parse_lines(ctx, body, SalesOrderLineRow)
-        # 調整列（例如通路訂單的平台折扣）不由畫面編輯：取代商品明細時原樣保留在最後
+        sl.apply_rules(ctx, doc, rows, price_includes_tax=doc.price_includes_tax)  # type: ignore[arg-type]
+        # 調整列（通路訂單的平台折扣）不由畫面編輯：取代商品明細時，平台折扣總額不變，依建立
+        # 訂單時的同一條規則重新分攤到新的商品列（沒有商品的稅別分不到，改由其他稅別依比例負擔）
         kept = [r for r in order_lines(ctx, doc) if r.line_kind != "item"]
-        for copy, src in zip(sl.copy_lines(kept, SalesOrderLineRow), kept, strict=True):  # type: ignore[arg-type]
-            copy.source_line_id = src.source_line_id
-            rows.append(copy)
-        _save_lines(ctx, doc, rows, rules=True)
+        if kept:
+            cents = -sum(pricing.line_cents(a) for a in sl.amount_inputs(kept))  # type: ignore[arg-type]
+            rows.extend(platform_lines(ctx, rows, cents, price_includes_tax=doc.price_includes_tax))
+        _check_groups(doc, rows)
+        _save_lines(ctx, doc, rows, rules=False)
     else:
-        sl.totals(doc, order_lines(ctx, doc))  # type: ignore[arg-type]
+        current = order_lines(ctx, doc)
+        sl.totals(doc, current)  # type: ignore[arg-type]
+        _check_groups(doc, current)
     docs.touch(ctx, doc)
     return str(doc.id)
 

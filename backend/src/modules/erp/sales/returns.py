@@ -432,6 +432,7 @@ def _adjustment_share(
 
 
 def _cap_allowance(
+    source: dict[uuid.UUID, ShipmentLineRow],
     rows: list[ReturnLineRow],
     sources: dict[uuid.UUID, invoicing.Source],
     done: dict[uuid.UUID, Done],
@@ -441,7 +442,9 @@ def _cap_allowance(
     a_tax: list[int],
 ) -> None:
     """折讓的未稅元與稅額元不超過原出貨列剩下的金額（原列 − 已退已折讓 − 這張前面的退貨與折讓）：
-    折讓拆稅各自四捨五入，全額折讓後再退貨時稅額才不會變成 −1。"""
+    折讓拆稅各自四捨五入，全額折讓後再退貨時稅額才不會變成 −1。稅額先以剩下的稅額為上限，
+    多出來的移到未稅（反之亦然），折讓的未稅＋稅額維持原本拆出來的合計；兩邊剩下的都不夠時
+    422 allowance_exceeds。"""
     left: dict[uuid.UUID, list[int]] = {}
     for i, r in enumerate(rows):
         if r.line_kind != "item":
@@ -452,8 +455,18 @@ def _cap_allowance(
         rem[0] -= net[i]
         rem[1] -= tax[i]
         if r.allowance_minor:
-            a_net[i] = invoicing.cap(a_net[i], rem[0])
+            want = a_net[i] + a_tax[i]
             a_tax[i] = invoicing.cap(a_tax[i], rem[1])
+            a_net[i] = invoicing.cap(want - a_tax[i], rem[0])
+            a_tax[i] = invoicing.cap(want - a_net[i], rem[1])
+            if a_net[i] + a_tax[i] != want:
+                most = max(rem[0], 0) + max(rem[1], 0)
+                raise Problem(
+                    422,
+                    "allowance_exceeds",
+                    f"第 {source[key].line_no} 列最多還能折讓 {most} 元",
+                    detail={"shipment_line_id": str(key)},
+                )
             rem[0] -= a_net[i]
             rem[1] -= a_tax[i]
 
@@ -486,7 +499,7 @@ def compute_amounts(
     a_net, a_tax = invoicing.allowance_amounts(
         allowance, [r.tax_type for r in rows], shipment.price_includes_tax
     )
-    _cap_allowance(rows, sources, done, net, tax, a_net, a_tax)
+    _cap_allowance(source, rows, sources, done, net, tax, a_net, a_tax)
     for i, r in enumerate(rows):
         if r.line_kind != "item":
             cents[i], net_cents[i], net[i], tax[i] = _adjustment_share(

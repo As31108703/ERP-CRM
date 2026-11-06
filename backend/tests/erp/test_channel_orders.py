@@ -15,6 +15,7 @@ from src.modules.erp.sales.api import ChannelOrder, ChannelOrderLine
 from src.modules.erp.sales.entity import SalesOrderRow
 from src.platform.events import TAIPEI
 from tests.erp.helpers import SALES_ORDERS, ErpUser, erp_ctx
+from tests.prod_helpers import error
 
 
 def _count(engine: Engine, sql: str) -> int:
@@ -171,7 +172,8 @@ def test_platform_discount_split_by_tax_type(
 def test_editing_draft_lines_keeps_platform_discount(
     owner: ErpUser, prod_engine: Engine, prod_settings: Settings
 ):
-    """通路訂單草稿改商品明細（畫面不送調整列）時，平台折扣的調整列原樣保留。"""
+    """通路訂單草稿改商品數量（畫面不送調整列）時，平台折扣總額不變，依建立時的同一條規則
+    （各稅別未稅比例）重新分攤到新的商品列。"""
     company = owner.ready()
     owner.item("免稅書", code="BOOK", tax_type="exempt")
     channel = owner.channel()
@@ -202,9 +204,113 @@ def test_editing_draft_lines_keeps_platform_discount(
     res = owner.update_doc(SALES_ORDERS, so, {"lines": items})
     assert res.status_code == 200, res.text
     after = owner.doc(SALES_ORDERS, so)
-    assert _adjustments(after) == _adjustments(before) and len(_adjustments(after)) == 2
+    assert _adjustments(before) == [
+        ("exempt", -9460, "平台折扣（平台負擔）"),
+        ("taxable", -540, "平台折扣（平台負擔）"),
+    ]
+    # 免稅書變成 2000 元、應稅運費未稅 5714 分：100 元依 200000 : 5714 重新分攤，尾差放在免稅
+    assert _adjustments(after) == [
+        ("exempt", -9723, "平台折扣（平台負擔）"),
+        ("taxable", -277, "平台折扣（平台負擔）"),
+    ]
     assert [ln["qty"] for ln in after["lines"] if ln["line_kind"] == "item"][0] == "2"
     assert int(after["total"]) == int(before["total"]) + 1000
+
+
+def _group_totals(prod_engine: Engine, prod_settings: Settings, company, so: str) -> dict:
+    from src.modules.erp.sales import lines as sl
+    from src.modules.erp.sales import orders
+
+    with erp_ctx(prod_engine, prod_settings, company, commit=False) as ctx:
+        row = docs.load(ctx, SalesOrderRow, so)
+        return dict(sl.totals(row, orders.order_lines(ctx, row)).groups)
+
+
+def test_removing_last_taxable_item_moves_platform_discount(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings
+):
+    """刪掉唯一的應稅商品後，應稅的平台折扣不留下（不會變成沒有商品的負數稅別），改由剩下的
+    免稅商品負擔；平台折扣總額不變。"""
+    company = owner.ready()
+    owner.item("免稅書", code="BOOK", tax_type="exempt")
+    owner.item("茉莉綠茶", code="TEA-1")
+    channel = owner.channel()
+    lines = [
+        ChannelOrderLine(qty=Decimal(1), unit_price_minor=100000, item_code="BOOK"),
+        ChannelOrderLine(qty=Decimal(1), unit_price_minor=30000, item_code="TEA-1"),
+    ]
+    order = _order(channel, "W-013", lines, 1200, platform_discount=100)
+    with erp_ctx(prod_engine, prod_settings, company) as ctx:
+        result = sales_api.create_channel_order(ctx, order, confirm=False)
+    so = str(result.order_id)
+    before = owner.doc(SALES_ORDERS, so)
+    adjustments = {
+        ln["tax_type"]: ln["amount_minor"]
+        for ln in before["lines"]
+        if ln["line_kind"] == "adjustment"
+    }
+    assert adjustments == {"exempt": -7778, "taxable": -2222}
+    book = [
+        {"item_id": ln["item_id"], "qty": ln["qty"], "unit_price_minor": ln["unit_price_minor"]}
+        for ln in before["lines"]
+        if ln["item_code"] == "BOOK"
+    ]
+    res = owner.update_doc(SALES_ORDERS, so, {"lines": book})
+    assert res.status_code == 200, res.text
+    after = owner.doc(SALES_ORDERS, so)
+    assert [
+        (ln["tax_type"], ln["amount_minor"])
+        for ln in after["lines"]
+        if ln["line_kind"] == "adjustment"
+    ] == [("exempt", -10000)]
+    assert after["total"] == "900"
+    groups = _group_totals(prod_engine, prod_settings, company, so)
+    assert set(groups) == {"exempt"}
+    assert all(net >= 0 and tax >= 0 for net, tax, _ in groups.values())
+
+
+def test_editing_quantities_cannot_push_tax_group_negative(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings
+):
+    """改單價或數量後商品金額比平台折扣還少時 422 discount_invalid，草稿不變。"""
+    company = owner.ready()
+    owner.item("免稅書", code="BOOK", tax_type="exempt")
+    owner.item("茉莉綠茶", code="TEA-1")
+    channel = owner.channel()
+    lines = [
+        ChannelOrderLine(qty=Decimal(1), unit_price_minor=100000, item_code="BOOK"),
+        ChannelOrderLine(qty=Decimal(1), unit_price_minor=30000, item_code="TEA-1"),
+    ]
+    order = _order(channel, "W-014", lines, 1200, platform_discount=100)
+    with erp_ctx(prod_engine, prod_settings, company) as ctx:
+        result = sales_api.create_channel_order(ctx, order, confirm=False)
+    so = str(result.order_id)
+    before = owner.doc(SALES_ORDERS, so)
+    cheap = [
+        {"item_id": ln["item_id"], "qty": "1", "unit_price_minor": 2000}
+        for ln in before["lines"]
+        if ln["line_kind"] == "item"
+    ]
+    res = owner.update_doc(SALES_ORDERS, so, {"lines": cheap})
+    assert error(res) == (422, "discount_invalid")
+    assert owner.doc(SALES_ORDERS, so)["total"] == before["total"] == "1200"
+    # 降低數量但商品金額仍足夠：照比例重新分攤，各稅別都不是負數
+    fewer = [
+        {
+            "item_id": ln["item_id"],
+            "qty": "1",
+            "unit_price_minor": 5000 if ln["item_code"] == "BOOK" else ln["unit_price_minor"],
+        }
+        for ln in before["lines"]
+        if ln["line_kind"] == "item"
+    ]
+    res = owner.update_doc(SALES_ORDERS, so, {"lines": fewer})
+    assert res.status_code == 200, res.text
+    after = owner.doc(SALES_ORDERS, so)
+    adjustments = [ln["amount_minor"] for ln in after["lines"] if ln["line_kind"] == "adjustment"]
+    assert sum(adjustments) == -10000 and after["total"] == "250"
+    groups = _group_totals(prod_engine, prod_settings, company, so)
+    assert all(net >= 0 and tax >= 0 for net, tax, _ in groups.values())
 
 
 def test_bundle_line_and_cancel(owner: ErpUser, prod_engine: Engine, prod_settings: Settings):

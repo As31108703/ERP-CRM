@@ -380,9 +380,9 @@ def test_full_return_of_partial_shipment(
 
 
 def test_full_allowance_then_return_never_negative_tax(owner: ErpUser, prod_engine: Engine):
-    """三項含稅 100 元的商品：出貨的稅額依列分攤是 4／4／6 之類的整數，全額折讓某一列的稅額
-    （折讓拆稅是 5）不能超過那一列剩下的稅額；之後全數退回時每一列的未稅與稅額都不是負數，
-    累計恰好等於原出貨列。"""
+    """三項含稅 100 元的商品：出貨的稅額依列分攤是 5／5／4 之類的整數，全額折讓某一列的稅額
+    （折讓拆稅是 5）不能超過那一列剩下的稅額，多出來的 1 元移到未稅，折讓的未稅＋稅額仍恰好是
+    100 元；之後全數退回時每一列的未稅與稅額都不是負數，累計恰好等於原出貨列。"""
     _company, main, first, customer = _shipped(owner)
     others = [owner.item(f"商品{n}", sale_price_minor=10000) for n in (2, 3)]
     for item in others:
@@ -415,6 +415,16 @@ def test_full_allowance_then_return_never_negative_tax(owner: ErpUser, prod_engi
     )
     assert all(min(r["net_amount"], r["tax_amount"]) >= 0 for r in got)
     assert all(min(r["allowance_net"] or 0, r["allowance_tax"] or 0) >= 0 for r in got)
+    [given] = [
+        r
+        for r in got
+        if str(r["shipment_line_id"]) == target["id"]
+        and r["allowance_net"] is not None
+        and (r["allowance_net"] or r["allowance_tax"])
+    ]
+    assert given["allowance_net"] + given["allowance_tax"] == 100
+    assert given["allowance_tax"] == shipped[target["id"]][1]
+    assert owner.doc(SALES_RETURNS, allowance)["total"] == "100"
     for line_id, (net, tax) in shipped.items():
         mine = [r for r in got if str(r["shipment_line_id"]) == line_id]
         assert sum(r["net_amount"] + (r["allowance_net"] or 0) for r in mine) == net
