@@ -8,7 +8,9 @@
 - 退出數量（庫存單位）≤ 已進 − 已退（已過帳的其他退出單），否則 422 `return_qty_exceeds`；
   明細輸出 `received_qty`、`returned_qty`（庫存單位，`returned_qty` 不含這張）；
 - 過帳：庫存商品寫 `purchase_return` 異動（負數量），
-  `inflow_value_minor = −round_half_up(原列未稅分 × 退出庫存數量 ÷ 原列庫存數量)`；把原明細退到
+  `inflow_value_minor` 先以 `round_half_up(原列未稅分 × 退出庫存數量 ÷ 原列庫存數量)` 求比例，
+  各稅別未稅元取整後再以「未稅元 × 100」依比例分回各列（同進貨單的 `net_cents_by_line`，存貨金額
+  恰好等於事件的未稅元 × 100），寫入時取負數；把原明細退到
   全數的那一列改用「原列未稅 − 已退未稅」「原列稅額 − 已退稅額」（分與元都是），累計退出恰好
   等於原進貨（見 `_amounts`）；各列金額過帳時存在明細上；
   並寫一筆 `purchasing.return_posted`（金額為正數，另帶 `receipt_id`；發票欄位是原進貨單的）；
@@ -25,7 +27,7 @@ from sqlalchemy import func, select
 from src.core.problem import Problem
 from src.core.twd import round_half_up
 from src.modules.erp import date_guard
-from src.modules.erp.common import docs
+from src.modules.erp.common import docs, pricing
 from src.modules.erp.common.qty import format_qty
 from src.modules.erp.inventory import availability, ledger, lots
 from src.modules.erp.inventory import doc_lines as dl
@@ -303,8 +305,9 @@ def _amounts(
     rows: list[ReturnLineRow],
     exclude: uuid.UUID | None,
 ) -> Amounts:
-    """一般的列：未稅分 = `round_half_up(原列未稅分 × 退出庫存數量 ÷ 原列庫存數量)`，各稅別的
-    未稅元取整、稅額以 `add_tax` 計算後依未稅分分攤到列。
+    """一般的列：先以 `round_half_up(原列未稅分 × 退出庫存數量 ÷ 原列庫存數量)` 為比例，各稅別的
+    未稅元取整、稅額以 `add_tax` 計算；未稅分改為「各稅別未稅元 × 100」依比例分回各列，
+    未稅元與稅額元依未稅分分攤到列。
 
     把原進貨明細退到全數的那一列（同一原明細在這張有多列時是最後一列）：未稅分、未稅元、稅額元
     都是「原列 − 已退（其他已過帳的退出單與這張的其他列）」，累計退出恰好等於原進貨。"""
@@ -328,8 +331,16 @@ def _amounts(
         share = Decimal(src.net_minor or 0) * Decimal(rows[i].stock_qty) / Decimal(src.stock_qty)
         cents[i] = round_half_up(share)
     plain_kinds = [rows[i].tax_type for i in plain]
+    plain_groups = lines.groups_from_net_cents([cents[i] for i in plain], plain_kinds)
+    # 同進貨單（`net_cents_by_line`）：各稅別的未稅元 × 100 依比例分回各列，
+    # 存貨金額（分）的合計恰好等於事件的未稅元 × 100
+    for kind, (group_net, _tax, _total) in plain_groups.items():
+        idx = [i for i in plain if rows[i].tax_type == kind]
+        for i, share in zip(
+            idx, pricing.allocate(group_net * 100, [cents[i] for i in idx]), strict=True
+        ):
+            cents[i] = share
     plain_cents = [cents[i] for i in plain]
-    plain_groups = lines.groups_from_net_cents(plain_cents, plain_kinds)
     for part, target in ((0, net), (1, tax)):
         for i, amount in zip(
             plain, lines.line_dollars(plain_groups, plain_cents, plain_kinds, part), strict=True

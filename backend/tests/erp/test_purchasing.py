@@ -442,6 +442,39 @@ def test_final_return_matches_receipt(owner: ErpUser, prod_engine: Engine):
     assert owner.doc(RETURNS, docs3[0]["id"])["total"] == docs3[0]["total"]
 
 
+def test_partial_return_cents_match_event_dollars(owner: ErpUser, prod_engine: Engine):
+    """部分退出的存貨金額（分）= 事件的未稅元 × 100（同進貨單的分攤方式）。"""
+    owner.ready()
+    supplier = owner.supplier()
+    item = owner.item("禮盒")
+    # 未稅 3 件共 100 元，退 1 件：比例 3333.33 分，未稅取整 33 元 → 存貨減 3300 分
+    receipt = _receipt(
+        owner,
+        supplier,
+        [{"item_id": item, "qty": "3", "unit_price_minor": 3333}],
+        price_includes_tax=False,
+    )
+    got = owner.doc(RECEIPTS, receipt)
+    assert got["net"] == "100", got
+    line_id = got["lines"][0]["id"]
+    ret = owner.post_doc(
+        RETURNS, {"receipt_id": receipt, "lines": [{"receipt_line_id": line_id, "qty": "1"}]}
+    )
+    [event] = _events(prod_engine, "purchasing.return_posted")
+    sql = "SELECT inflow_value_minor FROM inv_move WHERE doc_id = CAST(:d AS uuid)"
+    net = sum(event["payload"]["net_by_tax"].values())
+    assert _scalar(prod_engine, sql, d=ret) == -net * 100 == -3300
+    # 退完剩下的 2 件：累計恰好等於原進貨的 10000 分
+    owner.post_doc(
+        RETURNS, {"receipt_id": receipt, "lines": [{"receipt_line_id": line_id, "qty": "2"}]}
+    )
+    total = _scalar(
+        prod_engine,
+        "SELECT sum(inflow_value_minor) FROM inv_move WHERE move_kind = 'purchase_return'",
+    )
+    assert total == -10000
+
+
 def test_zero_price_keeps_last_price_and_draft_void_quiet(owner: ErpUser, prod_engine: Engine):
     owner.ready()
     supplier = owner.supplier()
