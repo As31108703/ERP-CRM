@@ -10,7 +10,7 @@ import { useErpFlags } from "../../shared/production/useErpFlags";
 /** 庫存現況：在庫、已承諾、可賣；數字連到該商品的存貨明細帳。 */
 interface Balance { item_id: string; code: string; name: string; unit: string; warehouse_id: string; warehouse_name: string; on_hand: string; committed: string; available: string }
 interface Pending {
-  negative: { item_id: string; item_name?: string; name?: string; warehouse_name?: string; on_hand?: string }[];
+  negative: { item_id: string; item_name?: string; name?: string; warehouse_id?: string; warehouse_name?: string; lot_id?: string | null; lot_no?: string | null; on_hand?: string }[];
   expiring_lots: { item_id: string; item_name?: string; name?: string; lot_no?: string; expiry_date?: string; qty?: string }[];
   below_reorder: { item_id: string; item_name?: string; name?: string; available?: string; reorder_point?: string }[];
 }
@@ -56,6 +56,8 @@ async function loadPending(): Promise<void> {
 
 const ledger = (r: Balance): string => `/erp/inventory/ledger?item_id=${encodeURIComponent(r.item_id)}&warehouse_id=${encodeURIComponent(r.warehouse_id)}`;
 const nm = (x: { item_name?: string; name?: string }): string => x.item_name ?? x.name ?? "";
+/** 負庫存以商品、倉庫、批號區分（同一商品在同一倉可能有好幾個批號是負的）。 */
+const negKey = (n: Pending["negative"][number]): string => [n.item_id, n.warehouse_id ?? n.warehouse_name ?? "", n.lot_id ?? n.lot_no ?? ""].join("|");
 const hasPending = (p: Pending | null): boolean => !!p && (p.negative.length > 0 || p.expiring_lots.length > 0 || p.below_reorder.length > 0);
 
 onMounted(() => {
@@ -72,7 +74,7 @@ onMounted(() => {
       <div v-if="pending!.negative.length">
         <h3>負庫存</h3>
         <ul class="ppage__list">
-          <li v-for="n in pending!.negative" :key="`${n.item_id}-${n.warehouse_name}`" class="ppage__row">{{ nm(n) }}　{{ n.warehouse_name }}　在庫 {{ fmtQty(n.on_hand ?? "") }}</li>
+          <li v-for="n in pending!.negative" :key="negKey(n)" class="ppage__row" data-testid="stock-negative">{{ nm(n) }}　{{ n.warehouse_name }}<template v-if="n.lot_no">　批號 {{ n.lot_no }}</template>　在庫 {{ fmtQty(n.on_hand ?? "") }}</li>
         </ul>
       </div>
       <div v-if="pending!.expiring_lots.length">

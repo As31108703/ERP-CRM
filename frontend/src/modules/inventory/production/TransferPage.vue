@@ -17,6 +17,8 @@ const cfg: DocConfig = {
   ],
   columns: [QTY_COLUMN],
   allowFraction: true,
+  // 調撥一律從表頭的來源倉移到目的倉，後端不看明細的倉庫
+  lineWarehouse: false,
 };
 </script>
 

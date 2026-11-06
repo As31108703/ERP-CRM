@@ -43,7 +43,7 @@ describe("erp purchasing pages", () => {
       base("owner", {
         "/api/v1/purchasing/receipts/r1": docOut("pur_receipt", "r1", {
           supplier_id: "s1",
-          warnings: ["over_receipt"],
+          warnings: [{ code: "over_receipt", label: "這次進貨的數量超過採購量，仍可過帳。" }],
           lines: [
             { id: "rl1", item_id: "i1", item_name: "綠茶", qty: "2", unit: "purchase", purchase_unit: "箱", stock_unit: "個", purchase_factor: 12, unit_price_minor: 60000 },
             { id: "rl2", item_id: "i2", item_name: "紅茶", qty: "3", unit: "stock", purchase_unit: "個", stock_unit: "個", purchase_factor: 1, unit_price_minor: 1000 },

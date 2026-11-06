@@ -6,7 +6,6 @@ import { useWorkspaceStore } from "../../../stores/workspace";
 import ItemForm from "../../inventory/production/ItemForm.vue";
 import { erpErrorMessage } from "./errors";
 import { problemText } from "./importProblems";
-import WorkerBanner from "./WorkerBanner.vue";
 import "./erp.css";
 
 /**
@@ -71,7 +70,7 @@ function columnOf(r: Row): string | null {
   const idx = typeof r.params.column === "number" ? r.params.column : b.mapping[String(r.params.field ?? "item_key")];
   return idx !== undefined && b.headers[idx] ? b.headers[idx] : null;
 }
-const textOf = (r: Row): string => problemText(r.code ?? "", r.params, r.row_no, columnOf(r), r.message);
+const textOf = (r: Row): string => problemText(r.row_no, columnOf(r), r.message);
 const isMissingItem = (r: Row): boolean => r.code === "item_not_found";
 
 function adopt(b: Batch): void {
@@ -263,7 +262,7 @@ const committed = computed(() => batch.value?.status === "committed");
 
 <template>
   <div class="import-wizard" data-testid="import-wizard">
-    <WorkerBanner />
+    <!-- 背景作業暫停的提示由使用匯入精靈的頁面顯示（選檔前就要看得到），這裡不再重複 -->
     <p v-if="error" class="ppage__error" role="alert" data-testid="import-error">{{ error }}</p>
     <p v-if="notice" class="erp-void" role="status" data-testid="import-notice">{{ notice }}</p>
 

@@ -123,15 +123,8 @@ function nextStageText(g: Guide): string {
   return "引導步驟都完成了，正在自動開啟完整功能。";
 }
 
-// 正式模式：換頁時重新讀取引導狀態（單據命令不會重新讀取 view）。
-if (production) {
-  watch(
-    () => route.path,
-    (path, before) => {
-      if (before !== undefined && path !== before && guide.guide) void guide.load();
-    },
-  );
-}
+// 引導狀態不在換頁時另外讀取：每次寫入（store.run／upload）成功後 workspace store 會重新讀取
+// view 並同時讀取引導，換頁再讀一次只是重複的請求。
 
 const sampleError = ref("");
 async function downloadSample(url: string): Promise<void> {

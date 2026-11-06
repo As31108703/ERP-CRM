@@ -14,6 +14,8 @@ export interface HeaderField {
   /** 使用者沒有改過就不送（讓後端依客戶或供應商資料帶預設值）。 */
   sendIfChanged?: boolean;
   default?: string | boolean;
+  /** 下拉沒有選擇時顯示的文字（預設：必填「（請選擇）」，倉庫非必填「（不指定）」）。 */
+  emptyLabel?: string;
 }
 
 export interface ConvertSpec {
@@ -42,10 +44,12 @@ export interface DocConfig {
   /** `editor`：LineEditor；`custom`：頁面自己以 slot 處理；`none`：沒有明細編輯。 */
   lines?: "editor" | "custom" | "none";
   allowFraction?: boolean;
+  /** 明細可以指定倉庫（多倉時顯示）；`false` 表示後端不看明細倉庫，例如調撥用表頭的兩個倉庫。 */
+  lineWarehouse?: boolean;
+  /** 明細顯示套用的價格規則（`applied_rule_label`）並可勾選「不套用」（`remove_rule: true`）。 */
+  priceRules?: boolean;
   /** 數量可以填 0（銷貨退回的純折讓列，須搭配折讓金額）。 */
   allowZeroQty?: boolean;
-  /** 除了後端 `next_action` 以外，依狀態額外提供的動作按鈕。 */
-  secondary?: (doc: DocOut) => { verb: string; label: string }[];
   /** 可編輯的狀態，預設只有 `draft`。 */
   draftStatuses?: string[];
   /** 動作（verb）成功後，結果是另一張單據時要前往的頁面基底，例如 `{ to_order: "/erp/sales/orders" }`。 */

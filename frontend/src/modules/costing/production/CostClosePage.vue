@@ -16,7 +16,7 @@ import WorkerBanner from "../../shared/production/WorkerBanner.vue";
  * 成本結算（月加權平均）：檢查 → 輸入工費（有製造模組才有）→ 試算預覽 → 確認結算。
  * 每一步都先說明為什麼要做；已結算的最近一個月份可以重新開啟。
  */
-interface Period { yyyymm: string; status: "open" | "closed" | "not_applicable" | string; closed_at?: string | null; closed_by?: string | null }
+interface Period { yyyymm: string; status: "open" | "closed" | "not_applicable" | string; status_label?: string | null; closed_at?: string | null; closed_by?: string | null }
 interface Checks { drafts: { doc_kind: string; label: string; count: number }[]; negative: { item_id?: string; item_name?: string; name?: string; warehouse_name?: string; on_hand?: string }[]; preconditions: { code: string; message: string }[] }
 interface PreviewItem {
   item_id: string; code?: string | null; name?: string | null;
@@ -60,7 +60,6 @@ const draftTotal = computed(() => (checks.value?.drafts ?? []).reduce((n, d) => 
 const canNext = computed(() => !!checks.value && blockers.value === 0 && (draftTotal.value === 0 || ack.value));
 
 const monthText = (m: string): string => `${m.slice(0, 4)} 年 ${Number(m.slice(4))} 月`;
-const STATUS_TEXT: Record<string, string> = { open: "還沒結算", closed: "已結算", not_applicable: "開帳前，不需結算" };
 const cents = (n: unknown): string => (typeof n === "number" ? formatCents(n) : "");
 function avg(v: string | number | null | undefined): string {
   if (v === null || v === undefined || v === "") return "";
@@ -185,7 +184,7 @@ onMounted(() => void loadPeriods());
       <p v-if="!periods.length && !loadError" class="ppage__empty">還沒有可以結算的月份。請先完成期初開帳。</p>
       <ul class="ppage__list">
         <li v-for="p in periods" :key="p.yyyymm" class="ppage__row" data-testid="period-row">
-          <span class="ppage__main"><span class="ppage__name">{{ monthText(p.yyyymm) }}</span><span class="ppage__meta">{{ STATUS_TEXT[p.status] ?? "" }}</span></span>
+          <span class="ppage__main"><span class="ppage__name">{{ monthText(p.yyyymm) }}</span><span class="ppage__meta">{{ p.status_label ?? "" }}</span></span>
           <span class="ppage__actions">
             <button v-if="p.status === 'open' && can('cost:close') && p.yyyymm === firstOpen" type="button" class="btn btn--primary" :data-testid="`start-${p.yyyymm}`" @click="start(p.yyyymm)">結算這個月</button>
             <span v-else-if="p.status === 'open' && p.yyyymm !== firstOpen" class="ppage__meta">要先結算前面的月份</span>
@@ -215,6 +214,7 @@ onMounted(() => void loadPeriods());
           <div v-if="checks.negative.length" data-testid="check-negative">
             <h3>有商品庫存是負的</h3>
             <p class="ppage__meta">負庫存會讓平均成本算不準，請先補進貨或做庫存調整。</p>
+            <p class="ppage__meta" data-testid="check-negative-backdated">如果是補登了較早日期的出貨、退出或調整，讓那個月底的庫存變成負的（過帳時會提醒「月底庫存為負」），請作廢那張單據，或把對應的進貨補登到更早的日期，再回來結算。</p>
             <ul class="ppage__list">
               <li v-for="(n, i) in checks.negative" :key="i" class="ppage__row">
                 <span>{{ n.item_name ?? n.name }}{{ n.warehouse_name ? `（${n.warehouse_name}）` : "" }}：{{ fmtQty(n.on_hand ?? "") }}</span>

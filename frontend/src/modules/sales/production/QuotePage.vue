@@ -20,13 +20,14 @@ const cfg: DocConfig = {
     { key: "valid_until", label: "有效期限", type: "date" },
     { key: "payment_terms", label: "付款方式", type: "select", options: [{ value: "cash", label: "現金／當場付清" }, { value: "monthly", label: "月結" }] },
     { key: "price_includes_tax", label: "單價已含稅", type: "checkbox", sendIfChanged: true, hint: "不改的話，依對方的交易資料決定。" },
+    { key: "order_discount", label: "整張折扣（元）", type: "number" },
     NOTES_FIELD,
   ],
   columns: [QTY_COLUMN, PRICE_COLUMN],
   priceField: "unit_price_minor",
-  keepKeys: ["description", "tax_type", "discount_pct", "remove_rule"],
+  keepKeys: ["description", "tax_type", "discount_pct", "discount_minor", "remove_rule"],
   allowFraction: true,
-  secondary: (doc) => (doc.status === "draft" ? [{ verb: "send", label: "送出" }] : doc.status === "sent" ? [{ verb: "decline", label: "客戶拒絕" }] : []),
+  priceRules: true,
   verbNavigate: { to_order: "/erp/sales/orders", revise: "/erp/sales/quotes" },
 };
 
@@ -59,8 +60,8 @@ async function markLost(doc: DocOut, reload: () => Promise<void>): Promise<void>
 
 <template>
   <DocWorkbench :cfg="cfg" lead="給客戶的報價。送出後客戶接受就能轉成訂單；過了有效期限要先另存新版。">
-    <template #header-extra="{ doc, reload }">
-      <div v-if="doc && doc.suggest_deal_lost === true && doc.deal_id && !dealDismissed" class="erp-void" role="status" data-testid="deal-lost-prompt">
+    <template #header-extra="{ doc, reload, canWrite }">
+      <div v-if="canWrite && doc && doc.suggest_deal_lost === true && doc.deal_id && !dealDismissed" class="erp-void" role="status" data-testid="deal-lost-prompt">
         <p>這個商機的報價都已被拒絕或過期。要把商機改為「未成交」嗎？</p>
         <label class="field"><span class="field__label">未成交的原因 *</span><input v-model="lostReason" type="text" maxlength="200" data-testid="deal-lost-reason" /></label>
         <p v-if="dealError" class="ppage__error" role="alert" data-testid="deal-lost-error">{{ dealError }}</p>
@@ -70,10 +71,10 @@ async function markLost(doc: DocOut, reload: () => Promise<void>): Promise<void>
         </div>
       </div>
     </template>
-    <template #actions="{ doc, run, errorCode, busy }">
+    <template #actions="{ doc, run, errorCode, busy, canWrite }">
       <div v-if="doc && (errorCode === 'quote_expired' || doc.status === 'expired')" class="erp-void" data-testid="quote-expired">
         <p>這張報價已經過了有效期限，不能直接接受。請「另存新版」並延長有效期限，再請客戶確認。</p>
-        <button type="button" class="btn" :disabled="busy" data-testid="verb-revise" @click="run('revise')">另存新版</button>
+        <button v-if="canWrite && doc.next_action?.verb !== 'revise'" type="button" class="btn" :disabled="busy" data-testid="verb-revise" @click="run('revise')">另存新版</button>
       </div>
       <RouterLink v-if="doc && doc.status !== 'draft'" :to="`/erp/sales/quotes/${encodeURIComponent(doc.id)}/print`" class="btn btn--ghost" data-testid="quote-print-link">列印／另存 PDF</RouterLink>
     </template>

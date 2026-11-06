@@ -493,6 +493,10 @@ export interface DocOut {
   flow: FlowStep[];
   void: DocVoid;
   next_action: { verb: string; label: string } | null;
+  /** 主要動作以外、目前身分可以執行的動作（後端已過濾）。 */
+  secondary_actions?: { verb: string; label: string }[];
+  /** 狀態名稱（後端自己的狀態定義）。 */
+  status_label?: string | null;
   [field: string]: unknown;
 }
 
@@ -508,6 +512,8 @@ export interface ItemOut {
   spec: string | null;
   category: string | null;
   item_type: ItemType;
+  /** 後端依自己的商品種類定義輸出的名稱。 */
+  item_type_label?: string | null;
   replenish: Replenish | null;
   stock_unit: string;
   purchase_unit: string;
@@ -520,6 +526,9 @@ export interface ItemOut {
   purchase_price_minor?: number | null;
   lot_tracked: boolean;
   shelf_life_days: number | null;
+  safety_stock?: string;
+  reorder_point?: string;
+  default_supplier_id?: string | null;
   /** 只有單筆讀取（`GET items/{id}`）才有。 */
   bundle_lines?: { component_item_id: string; code: string | null; name: string | null; qty: string }[];
   row_version: number;
@@ -581,6 +590,8 @@ export type ChannelKind = "shopee" | "momo_supplier" | "momo_store" | "pchome_24
 export interface ChannelAccountOut {
   id: string;
   kind: ChannelKind;
+  /** 後端依自己的通路定義輸出的名稱。 */
+  kind_label?: string | null;
   display_name: string;
   external_shop_id: string | null;
   default_warehouse_id: string | null;

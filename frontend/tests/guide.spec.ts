@@ -570,7 +570,7 @@ describe("production guide", () => {
     const wrapper = mount(component, { global: { plugins: [router] }, attachTo: document.body });
     mounted.push(wrapper);
     await flush();
-    return { wrapper, fetchMock };
+    return { wrapper, fetchMock, router };
   }
 
   afterEach(() => setMode("simulation"));
@@ -612,6 +612,15 @@ describe("production guide", () => {
     await flush();
     expect(wrapper.get("[data-testid=guide-bar]").text()).toContain("第 1 步／共 2 步：步驟標題-po");
     expect(wrapper.find("[data-testid=guide-return]").exists()).toBe(false);
+  });
+
+  it("production route change does not load the guide again (writes already refresh it)", async () => {
+    const { fetchMock, router } = await mountProduction(GuideBar, "/erp/purchasing/orders");
+    await router.push("/erp/retail/store-sales/import");
+    await flush();
+    await router.push("/erp/items");
+    await flush();
+    expect(fetchMock.mock.calls.filter((c) => String((c as unknown[])[0]) === "/api/v1/guide")).toHaveLength(0);
   });
 
   it("production choose stage lists flows", async () => {

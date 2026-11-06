@@ -27,11 +27,19 @@ const cfg: DocConfig = {
   ],
   columns: [QTY_COLUMN, PRICE_COLUMN],
   priceField: "unit_price_minor",
-  keepKeys: ["description", "tax_type", "discount_pct", "source_line_id", "remove_rule"],
+  keepKeys: ["description", "tax_type", "discount_pct", "discount_minor", "source_line_id"],
   allowFraction: true,
   converts: (doc) => (doc.status === "posted" ? [returnSpec] : []),
   alternatives: { sal_return: returnSpec },
 };
+
+type Line = Record<string, unknown>;
+/** 出貨單的價格規則來自訂單（出貨不重新套用），這裡只顯示名稱。 */
+function ruleLines(d: { lines: Line[] }): { key: string; name: string; label: string }[] {
+  return d.lines
+    .filter((l) => typeof l.applied_rule_label === "string" && l.applied_rule_label)
+    .map((l, i) => ({ key: String(l.id ?? i), name: String(l.item_name ?? l.description ?? "商品"), label: String(l.applied_rule_label) }));
+}
 
 const carrier = ref("");
 const tracking = ref("");
@@ -49,10 +57,13 @@ async function saveTracking(run: (verb: string, body?: Record<string, unknown>) 
 <template>
   <DocWorkbench :cfg="cfg" lead="實際出貨。過帳後庫存才會減少；已開發票或已有退回的出貨單不能作廢，要退貨請開銷貨退回。">
     <template #after-lines="{ doc }">
+      <ul v-if="doc && ruleLines(doc).length" class="ppage__list" data-testid="shipment-rules">
+        <li v-for="r in ruleLines(doc)" :key="r.key" class="ppage__meta">{{ r.name }}：價格規則「{{ r.label }}」（從訂單帶入；要不套用請改訂單）</li>
+      </ul>
       <EstimatedMargin :doc="doc" />
     </template>
-    <template #actions="{ doc, run, busy }">
-      <form v-if="doc && doc.status === 'posted'" class="ppage__form" novalidate data-testid="tracking-form" @submit.prevent="saveTracking(run)">
+    <template #actions="{ doc, run, busy, canWrite }">
+      <form v-if="canWrite && doc && doc.status === 'posted'" class="ppage__form" novalidate data-testid="tracking-form" @submit.prevent="saveTracking(run)">
         <p class="ppage__meta">物流：{{ doc.carrier ?? "未填" }} {{ doc.tracking_no ?? "" }}</p>
         <label class="field"><span class="field__label">物流業者</span><input v-model="carrier" type="text" maxlength="60" data-testid="tracking-carrier" /></label>
         <label class="field"><span class="field__label">物流單號</span><input v-model="tracking" type="text" maxlength="60" data-testid="tracking-no" /></label>
