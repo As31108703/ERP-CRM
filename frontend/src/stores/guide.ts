@@ -14,6 +14,9 @@ export const GUIDE_API = {
   finish: "/api/v1/guide/finish",
 } as const;
 
+/** 換頁時，距離上次讀取引導狀態不到這段時間（毫秒）就不再讀取（見 `refreshOnNavigate`）。 */
+export const NAVIGATE_FRESH_MS = 2000;
+
 /** 引導的首頁；沒有自己模組頁的步驟（例如「建立工作區」）也回到這裡。 */
 export const GUIDE_HOME = "/overview";
 
@@ -71,6 +74,9 @@ export const useGuideStore = defineStore("guide", () => {
   }
 
   let seq = 0;
+  // 最近一次開始讀取的時間與進行中的讀取數：換頁時的重新讀取據此略過剛讀過的狀態
+  let startedAt = 0;
+  let inflight = 0;
 
   /** 有可讀引導的對象：模擬模式是工作區，正式模式是目前公司（view 已讀到）。 */
   function hasTarget(): boolean {
@@ -80,20 +86,34 @@ export const useGuideStore = defineStore("guide", () => {
 
   async function load(): Promise<void> {
     const ticket = ++seq;
+    startedAt = Date.now();
     if (!hasTarget()) {
       guide.value = null;
       completion.value = null;
       return;
     }
     let next: Guide | null = null;
+    inflight++;
     try {
       const data = await get<unknown>(GUIDE_API.state);
       next = isGuide(data) ? data : null;
     } catch {
       next = null;
+    } finally {
+      inflight--;
     }
     // 較晚發出的讀取已經回來時，丟棄這次的結果。
     if (ticket === seq) guide.value = next;
+  }
+
+  /**
+   * 換頁時重新讀取引導狀態：背景作業（例如門市銷售匯入由背景程式寫入）完成的步驟不經過
+   * store.run，要靠換頁讀到。寫入成功後 workspace store 已經讀過一次，緊接著的換頁（例如建立
+   * 單據後進入單據頁）不再重複讀取：正在讀取，或距離上次開始讀取不到 `freshMs` 時略過。
+   */
+  async function refreshOnNavigate(freshMs = NAVIGATE_FRESH_MS): Promise<void> {
+    if (inflight > 0 || Date.now() - startedAt < freshMs) return;
+    await load();
   }
 
   async function write(path: string, body: Record<string, unknown> = {}): Promise<Guide | null> {
@@ -179,6 +199,7 @@ export const useGuideStore = defineStore("guide", () => {
     currentStep,
     stepPath,
     load,
+    refreshOnNavigate,
     skip,
     restart,
     chooseFlow,

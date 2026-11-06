@@ -479,6 +479,58 @@ describe("SP2A fix wave: master data", () => {
     await settle();
     expect(bodyOf(callsTo(fetchMock, "/api/v1/sales/channel-accounts")[0])).toEqual({ kind: "website", display_name: "官網", external_shop_id: null, default_warehouse_id: "w1" });
   });
+  it("editing other item fields does not resend an unchanged default supplier", async () => {
+    const item = {
+      id: "i1", code: "P1", barcode: null, name: "牛奶", spec: null, category: null, item_type: "goods", item_type_label: "一般商品", replenish: null,
+      stock_unit: "瓶", purchase_unit: "瓶", purchase_factor: 1, allow_fraction: false, tax_type: "taxable", sale_price_minor: 8000, wholesale_price_minor: null,
+      lot_tracked: false, shelf_life_days: null, safety_stock: "0", reorder_point: "0", default_supplier_id: "s-archived", row_version: 2, archived_at: null,
+    };
+    const fetchMock = stubApi(
+      base("owner", {
+        "/api/v1/inventory/items?limit=50": { items: [item], next_cursor: null },
+        "/api/v1/erp/options": OPTIONS,
+        "/api/v1/purchasing/suppliers/s-archived": { id: "s-archived", name: "已封存供應商" },
+        "PATCH /api/v1/inventory/items/i1": { result: "i1" },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/items");
+    await settle();
+    await wrapper.get("[data-testid=item-edit-i1]").trigger("click");
+    await settle();
+    await wrapper.get("[data-testid=item-field-sale_price]").setValue("90");
+    await wrapper.get("[data-testid=item-form]").trigger("submit");
+    await settle();
+    const body = bodyOf(callsTo(fetchMock, "/api/v1/inventory/items/i1", "PATCH")[0]);
+    expect(body).toMatchObject({ sale_price_minor: 9000 });
+    expect(body).not.toHaveProperty("default_supplier_id");
+  });
+
+  it("renaming a channel does not resend an unchanged default warehouse; clearing it sends null", async () => {
+    const fetchMock = stubApi(
+      base("owner", {
+        "/api/v1/sales/channel-accounts": { items: [{ id: "ch1", kind: "shopee", kind_label: "蝦皮（後端）", display_name: "旗艦店", external_shop_id: "123", default_warehouse_id: "w-archived", row_version: 1, archived_at: null }], next_cursor: null },
+        "/api/v1/erp/options": OPTIONS,
+        "/api/v1/inventory/warehouses": TWO_WH,
+        "PATCH /api/v1/sales/channel-accounts/ch1": { result: "ch1" },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/channel-accounts");
+    await settle();
+    await wrapper.get("[data-testid=channel-edit-ch1]").trigger("click");
+    await settle();
+    await wrapper.get("[data-testid=channel-field-display_name]").setValue("旗艦店二號");
+    await wrapper.get("[data-testid=channel-form]").trigger("submit");
+    await settle();
+    const calls = callsTo(fetchMock, "/api/v1/sales/channel-accounts/ch1", "PATCH");
+    expect(bodyOf(calls[0])).toEqual({ display_name: "旗艦店二號", external_shop_id: "123" });
+    await wrapper.get("[data-testid=channel-edit-ch1]").trigger("click");
+    await settle();
+    await wrapper.get("[data-testid=channel-field-default_warehouse_id]").setValue("");
+    await wrapper.get("[data-testid=channel-form]").trigger("submit");
+    await settle();
+    const again = callsTo(fetchMock, "/api/v1/sales/channel-accounts/ch1", "PATCH");
+    expect(bodyOf(again[again.length - 1])).toMatchObject({ default_warehouse_id: null });
+  });
 });
 
 describe("SP2A fix wave: alignment with the backend", () => {
@@ -524,10 +576,14 @@ describe("SP2A fix wave: alignment with the backend", () => {
     expect(wrapper.text()).not.toContain("negative_avg_cost");
   });
 
-  it("ledger by item type lists one opening per item; type options come from the backend", async () => {
+  it("ledger by item type lists one opening per item; type options come from the backend ledger_item_types", async () => {
     stubApi(
       base("owner", {
-        "/api/v1/erp/options": { item_types: [{ value: "goods", label: "一般商品" }, { value: "bundle", label: "組合商品" }, { value: "material", label: "原料（後端）" }], channel_kinds: [] },
+        "/api/v1/erp/options": {
+          item_types: [{ value: "goods", label: "一般商品" }, { value: "bundle", label: "組合商品" }, { value: "material", label: "原料（後端）" }],
+          ledger_item_types: [{ value: "goods", label: "一般商品" }, { value: "material", label: "原料（後端）" }],
+          channel_kinds: [],
+        },
         "/api/v1/inventory/ledger?item_type=goods&format=json": {
           rows: [],
           opening_qty: null,

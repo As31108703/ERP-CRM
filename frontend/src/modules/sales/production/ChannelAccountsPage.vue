@@ -53,9 +53,11 @@ async function submit(): Promise<void> {
     error.value = "請填這個通路的店鋪編號。";
     return;
   }
-  const body: Record<string, unknown> = { display_name: v.display_name.trim(), external_shop_id: shop || null, default_warehouse_id: v.default_warehouse_id || null };
+  const body: Record<string, unknown> = { display_name: v.display_name.trim(), external_shop_id: shop || null };
   const row = editing.value;
   if (!row) body.kind = v.kind;
+  // 出貨倉只在新增或有改動時送出（清空送 null）：原本的倉庫之後被封存時，改名稱等其他欄位不會失敗
+  if (row ? v.default_warehouse_id !== (row.default_warehouse_id ?? "") : v.default_warehouse_id) body.default_warehouse_id = v.default_warehouse_id || null;
   const res = row
     ? await store.run("PATCH", `${API}/${encodeURIComponent(row.id)}`, body, { localError: true, recordVersion: row.row_version })
     : await store.run("POST", API, body, { localError: true });

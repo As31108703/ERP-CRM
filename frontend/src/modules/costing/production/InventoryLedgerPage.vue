@@ -25,9 +25,9 @@ const q = reactive({
   to: String(route.query.to ?? ""),
 });
 const itemText = ref("");
-/** 商品種類篩選：選項與名稱來自後端；組合商品與服務沒有庫存，不列入。 */
+/** 商品種類篩選：選項與名稱都來自後端的 `ledger_item_types`（只有有庫存、明細帳接受的種類）。 */
 const { options } = useErpOptions();
-const typeOptions = computed(() => options.value.item_types.filter((o) => o.value !== "bundle" && o.value !== "service"));
+const typeOptions = computed(() => options.value.ledger_item_types);
 const data = ref<LedgerData | null>(null);
 const loading = ref(false);
 const error = ref("");

@@ -116,7 +116,9 @@ function body(): Record<string, unknown> | string {
       if (v !== "" && !/^\d+(\.\d{1,4})?$/.test(v)) return `${label}請填 0 以上的數字（最多 4 位小數）。`;
       b[key] = v === "" ? "0" : v;
     }
-    b.default_supplier_id = f.default_supplier_id || null;
+    // 預設供應商只在新增或有改動時送出（清空送 null）：原本的供應商之後被封存時，改售價等其他欄位不會失敗
+    const before = props.item?.default_supplier_id ?? "";
+    if (props.item ? f.default_supplier_id !== before : f.default_supplier_id) b.default_supplier_id = f.default_supplier_id || null;
   }
   const days = f.shelf_life_days.trim();
   if (stocked.value && f.lot_tracked) {

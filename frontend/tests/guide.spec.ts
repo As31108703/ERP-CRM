@@ -9,7 +9,7 @@ import { routes } from "../src/router";
 import GuideBar from "../src/ui/GuideBar.vue";
 import type { Guide, GuideStepView } from "../src/api/types";
 import { useAuthStore } from "../src/stores/auth";
-import { useGuideStore } from "../src/stores/guide";
+import { NAVIGATE_FRESH_MS, useGuideStore } from "../src/stores/guide";
 import { useUiStore } from "../src/stores/ui";
 import { useWorkspaceStore } from "../src/stores/workspace";
 import { json } from "./overviewHarness";
@@ -614,13 +614,37 @@ describe("production guide", () => {
     expect(wrapper.find("[data-testid=guide-return]").exists()).toBe(false);
   });
 
-  it("production route change does not load the guide again (writes already refresh it)", async () => {
+  it("production route change reloads the guide so background-job steps show up", async () => {
     const { fetchMock, router } = await mountProduction(GuideBar, "/erp/purchasing/orders");
+    const guideCalls = () => fetchMock.mock.calls.filter((c) => String((c as unknown[])[0]) === "/api/v1/guide").length;
+    expect(guideCalls()).toBe(0);
     await router.push("/erp/retail/store-sales/import");
     await flush();
-    await router.push("/erp/items");
-    await flush();
-    expect(fetchMock.mock.calls.filter((c) => String((c as unknown[])[0]) === "/api/v1/guide")).toHaveLength(0);
+    expect(guideCalls()).toBe(1);
+  });
+
+  it("a route change right after a write's guide load does not load it again", async () => {
+    const { fetchMock, router } = await mountProduction(GuideBar, "/erp/purchasing/orders");
+    const guideCalls = () => fetchMock.mock.calls.filter((c) => String((c as unknown[])[0]) === "/api/v1/guide").length;
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+    try {
+      // 寫入成功後 workspace store 讀過一次引導，接著進入單據頁
+      const guide = useGuideStore();
+      await guide.load();
+      guide.guide = retailGuide();
+      expect(guideCalls()).toBe(1);
+      now.mockReturnValue(1_000_500);
+      await router.push("/erp/purchasing/orders/abc");
+      await flush();
+      expect(guideCalls()).toBe(1);
+      // 過了一段時間（例如背景匯入完成）再換頁：重新讀取
+      now.mockReturnValue(1_000_000 + NAVIGATE_FRESH_MS + 1);
+      await router.push("/erp/items");
+      await flush();
+      expect(guideCalls()).toBe(2);
+    } finally {
+      now.mockRestore();
+    }
   });
 
   it("production choose stage lists flows", async () => {

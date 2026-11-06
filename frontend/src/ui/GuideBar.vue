@@ -18,7 +18,7 @@ import { onStepPage, useGuidePath } from "./useGuidePath";
  *   連到工作總覽查看完成卡片（例如在銷售頁出貨後解鎖）。
  * 760px 以下只有一行標題加一個按鈕，說明預設收合。
  * 正式模式：步驟連到 `/erp/...` 等正式頁面；步驟附範例檔時（門市銷售匯入）多一個「下載範例檔」。
- * 正式模式的單據命令不會重新讀取整份 view，所以每次換頁重新讀取引導狀態。
+ * 正式模式：換頁時重新讀取引導狀態（背景作業完成的步驟要靠換頁讀到）；剛因寫入讀過就略過。
  */
 const guide = useGuideStore();
 const route = useRoute();
@@ -123,8 +123,16 @@ function nextStageText(g: Guide): string {
   return "引導步驟都完成了，正在自動開啟完整功能。";
 }
 
-// 引導狀態不在換頁時另外讀取：每次寫入（store.run／upload）成功後 workspace store 會重新讀取
-// view 並同時讀取引導，換頁再讀一次只是重複的請求。
+// 正式模式：換頁時重新讀取引導狀態（背景作業完成的步驟不經過 store.run）。寫入成功後 workspace
+// store 已經讀過一次，緊接著的換頁由 `refreshOnNavigate` 略過，不重複讀取。
+if (production) {
+  watch(
+    () => route.path,
+    (path, before) => {
+      if (before !== undefined && path !== before && guide.guide) void guide.refreshOnNavigate();
+    },
+  );
+}
 
 const sampleError = ref("");
 async function downloadSample(url: string): Promise<void> {
