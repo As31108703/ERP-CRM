@@ -686,8 +686,12 @@ def _previous_upload(db: Session, batch: ImpBatchRow) -> dict[str, Any] | None:
 
 
 def _row_message(k: ImportKind, r: ImpRowRow) -> str | None:
-    """有範本的問題代碼才給白話說明；沒有範本時為 null（不把代碼本身當說明）。"""
-    if r.code is None or (r.code not in k.messages and r.code not in FRAMEWORK_MESSAGES):
+    """有範本（或列參數帶白話 `message`）的問題代碼才給白話說明；都沒有時為 null
+    （不把代碼本身當說明）。"""
+    if r.code is None:
+        return None
+    given = (r.params or {}).get("message")
+    if r.code not in k.messages and r.code not in FRAMEWORK_MESSAGES and not given:
         return None
     return message(k, r.code, r.params)
 
