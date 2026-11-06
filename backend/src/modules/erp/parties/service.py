@@ -85,9 +85,9 @@ def _warehouse_ok(ctx: CommandContext, warehouse_id: uuid.UUID | None) -> None:
         return
     row = ctx.db.get(WarehouseRow, {"workspace_id": ctx.require_workspace().id, "id": warehouse_id})
     if row is None:
-        raise Problem(422, "warehouse_invalid", "找不到預設倉庫")
+        raise Problem(404, "warehouse_missing", "找不到預設倉庫")
     if row.archived_at is not None:
-        raise Problem(422, "warehouse_archived", "這個倉庫已封存，不能設為預設倉庫")
+        raise Problem(409, "record_archived", "這個倉庫已封存，不能設為預設倉庫")
 
 
 def _taken(

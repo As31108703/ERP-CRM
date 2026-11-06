@@ -75,7 +75,7 @@ def test_channel_update_archive_and_permissions(
             {"default_warehouse_id": "00000000-0000-0000-0000-000000000000"},
             record_version=version + 1,
         )
-    ) == (422, "warehouse_invalid")
+    ) == (404, "warehouse_missing")
     assert error(
         owner.patch(f"{CHANNELS}/{channel}", {"display_name": "x"}, record_version=version)
     ) == (
@@ -104,4 +104,4 @@ def test_archived_warehouse_rejected(owner: ErpUser):
     res = owner.post(
         CHANNELS, {"kind": "website", "display_name": "官網", "default_warehouse_id": house}
     )
-    assert error(res) == (422, "warehouse_archived")
+    assert error(res) == (409, "record_archived")

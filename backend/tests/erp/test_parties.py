@@ -251,8 +251,11 @@ def test_archived_warehouse_rejected_as_default(owner: ErpUser):
     res = owner.patch(
         f"{CUSTOMERS}/{customer}/profile", {"default_warehouse_id": house}, record_version=1
     )
-    assert error(res) == (422, "warehouse_archived")
+    assert error(res) == (409, "record_archived")
     assert error(_supplier(owner, profile={"default_warehouse_id": house})) == (
-        422,
-        "warehouse_archived",
+        409,
+        "record_archived",
     )
+    # 找不到的倉庫：與庫存單據相同的 404 warehouse_missing
+    missing = {"default_warehouse_id": "00000000-0000-0000-0000-000000000000"}
+    assert error(_supplier(owner, profile=missing)) == (404, "warehouse_missing")
