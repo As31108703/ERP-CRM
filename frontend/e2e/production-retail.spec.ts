@@ -241,7 +241,8 @@ test("retail › store sale import with missing barcode", async () => {
   await expect(page.getByTestId("import-review")).toBeVisible();
   await expect(page.getByTestId("import-summary")).toHaveText("可以匯入 2 列、有問題 1 列");
   const problem = page.getByTestId("import-problem-4");
-  await expect(problem).toContainText(`條碼 ${MISSING} 找不到商品`);
+  // 問題說明是後端的白話訊息，前端只加「第幾列（哪一欄）」
+  await expect(problem).toContainText(`找不到「${MISSING}」這項商品`);
   await page.getByTestId("import-create-item-4").click();
   const form = page.getByTestId("import-item-form");
   await form.getByTestId("item-field-name").fill(MISSING_NAME);

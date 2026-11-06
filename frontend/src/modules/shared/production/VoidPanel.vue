@@ -3,7 +3,7 @@ import type { DocVoid } from "../../../api/types";
 import "./erp.css";
 
 /** 不能作廢時說明原因，並提供替代做法（例如改開退回單）。 */
-defineProps<{ void: DocVoid }>();
+defineProps<{ void: DocVoid; busy?: boolean }>();
 const emit = defineEmits<{ alternative: [kind: string] }>();
 </script>
 
@@ -14,6 +14,7 @@ const emit = defineEmits<{ alternative: [kind: string] }>();
       v-if="$props.void.alternative"
       type="button"
       class="btn"
+      :disabled="busy"
       data-testid="void-alternative"
       @click="emit('alternative', $props.void.alternative!.kind ?? '')"
     >

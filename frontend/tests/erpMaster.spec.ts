@@ -30,10 +30,12 @@ describe("erp master data pages", () => {
         "/api/v1/inventory/items?limit=50": { items: [], next_cursor: null },
         "POST /api/v1/inventory/items/match": { matches: { "4710001": { item_id: "i9", item_type: "goods", tax_type: "taxable", archived: false } } },
         "POST /api/v1/inventory/items": err(422, "bundle_mixed_tax", "組合商品的組成必須是同一種稅別，請拆成兩個組合。"),
+        "/api/v1/erp/options": { item_types: [{ value: "goods", label: "一般商品" }, { value: "bundle", label: "組合商品" }], channel_kinds: [] },
       }),
     );
     const { wrapper } = await mountApp("/erp/items");
     await wrapper.get("[data-testid=item-create]").trigger("click");
+    await settle();
     expect(wrapper.find("[data-testid=bundle-lines]").exists()).toBe(false);
     await wrapper.get("[data-testid=item-field-name]").setValue("禮盒");
     await wrapper.get("[data-testid=item-field-item_type]").setValue("bundle");

@@ -2,23 +2,22 @@
 import { computed, onMounted, ref } from "vue";
 import { RouterLink } from "vue-router";
 import { get } from "../../../api/client";
-import type { Page } from "../../../api/types";
 import { authErrorMessage } from "../../../lib/authErrors";
 import { formatCents } from "../../../lib/twd";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import { usePermissions } from "../../company/production";
 import PageHead from "../../shared/PageHead.vue";
 import { erpErrorMessage } from "../../shared/production/errors";
+import PartyPicker from "../../shared/production/PartyPicker.vue";
 import { isQty } from "../../shared/production/qty";
 
 /** 補貨建議：勾選要補的商品、改數量，依供應商分組建立採購單草稿。 */
-interface Sug { item_id: string; item_code?: string; item_name?: string; supplier_id: string | null; supplier_name?: string | null; qty: string; reason?: string; estimated_minor?: number }
+interface Sug { item_id: string; item_code?: string; item_name?: string; supplier_id: string | null; supplier_name?: string | null; qty: string; reason?: string; estimated_minor?: number | null }
 interface Row extends Sug { pick: boolean; supplier: string }
 
 const store = useWorkspaceStore();
 const { can } = usePermissions();
 const rows = ref<Row[]>([]);
-const suppliers = ref<{ id: string; name: string }[]>([]);
 const loadError = ref("");
 const error = ref("");
 const done = ref<{ firstId: string; orders: number } | null>(null);
@@ -31,13 +30,6 @@ async function load(): Promise<void> {
     rows.value = items.map((s) => ({ ...s, pick: true, supplier: s.supplier_id ?? "" }));
   } catch (err) {
     loadError.value = authErrorMessage(err);
-  }
-  if (rows.value.some((r) => !r.supplier_id)) {
-    try {
-      suppliers.value = (await get<Page<{ id: string; name: string }>>("/api/v1/purchasing/suppliers?limit=200")).items;
-    } catch {
-      suppliers.value = [];
-    }
   }
 }
 
@@ -81,13 +73,10 @@ onMounted(() => void load());
       <ul class="ppage__list">
         <li v-for="(r, i) in rows" :key="r.item_id" class="ppage__row" data-testid="replenish-row">
           <label class="ppage__check"><input v-model="r.pick" type="checkbox" :data-testid="`replenish-pick-${i}`" :aria-label="`補 ${r.item_name ?? r.item_id}`" /> {{ r.item_code }} {{ r.item_name }}</label>
-          <span class="ppage__meta">{{ r.reason }}<template v-if="r.estimated_minor !== undefined">　預估 {{ formatCents(r.estimated_minor) }}</template></span>
+          <span class="ppage__meta">{{ r.reason }}<template v-if="typeof r.estimated_minor === 'number'">　預估 {{ formatCents(r.estimated_minor) }}</template></span>
           <input v-model="r.qty" type="text" inputmode="decimal" :aria-label="`${r.item_name ?? ''} 數量`" :data-testid="`replenish-qty-${i}`" />
           <span v-if="r.supplier_id" class="ppage__meta">{{ r.supplier_name }}</span>
-          <select v-else v-model="r.supplier" :data-testid="`replenish-supplier-${i}`" aria-label="供應商">
-            <option value="">（選供應商）</option>
-            <option v-for="s in suppliers" :key="s.id" :value="s.id">{{ s.name }}</option>
-          </select>
+          <PartyPicker v-else v-model="r.supplier" kind="supplier" empty-label="（選供應商）" :testid="`replenish-supplier-${i}`" />
         </li>
       </ul>
       <p v-if="error" class="ppage__error" role="alert" data-testid="replenish-error">{{ error }}</p>

@@ -15,9 +15,9 @@ describe("erp document review fixes", () => {
   it("secondary actions beside next_action", async () => {
     const fetchMock = stubApi(
       base("owner", {
-        "/api/v1/sales/quotes/q1": docOut("sal_quote", "q1", { status: "sent", lines: QL, next_action: { verb: "accept", label: "客戶接受報價" } }),
+        "/api/v1/sales/quotes/q1": docOut("sal_quote", "q1", { status: "sent", lines: QL, next_action: { verb: "accept", label: "客戶接受報價" }, secondary_actions: [{ verb: "decline", label: "客戶拒絕" }, { verb: "accept", label: "客戶接受報價" }] }),
         "POST /api/v1/sales/quotes/q1/decline": { result: "q1" },
-        "/api/v1/purchasing/orders/p1": docOut("pur_order", "p1", { status: "confirmed", lines: QL }),
+        "/api/v1/purchasing/orders/p1": docOut("pur_order", "p1", { status: "confirmed", lines: QL, secondary_actions: [{ verb: "close", label: "結案" }] }),
       }),
     );
     const { wrapper, router } = await mountApp("/erp/sales/quotes/q1");
@@ -25,6 +25,8 @@ describe("erp document review fixes", () => {
     await settle();
     expect(callsTo(fetchMock, "/api/v1/sales/quotes/q1/decline")).toHaveLength(1);
     expect(wrapper.find("[data-testid=verb-send]").exists()).toBe(false);
+    // 與主要動作重複的不再列一次
+    expect(wrapper.find("[data-testid=verb-accept]").exists()).toBe(false);
     await router.push("/erp/purchasing/orders/p1");
     await settle();
     expect(wrapper.get("[data-testid=verb-close]").text()).toBe("結案");

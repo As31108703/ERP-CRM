@@ -161,6 +161,7 @@ describe("erp sales pages", () => {
       base("owner", {
         "/api/v1/sales/sales-orders/o1": docOut("sal_order", "o1", {
           status: "partially_shipped",
+          status_label: "部分出貨",
           lines: QL,
           flow: [
             { kind: "sal_quote", id: "q1", doc_no: null, label: "報價", state: "done", progress: null },
@@ -218,7 +219,7 @@ describe("erp sales pages", () => {
       base("owner", {
         "/api/v1/sales/shipments?limit=50": {
           items: [
-            { id: "s1", doc_no: "SH-202611-0001", doc_date: "2026-11-05", status: "partially_shipped", party_name: "好客", total: 105, row_version: 1 },
+            { id: "s1", doc_no: "SH-202611-0001", doc_date: "2026-11-05", status: "partially_shipped", status_label: "部分出貨", party_name: "好客", total: 105, row_version: 1 },
             { id: "s2", doc_no: "SH-202611-0002", doc_date: "2026-11-05", status: "shipped", status_label: "已全數出貨", party_name: null, total: 5, row_version: 1 },
           ],
           next_cursor: null,

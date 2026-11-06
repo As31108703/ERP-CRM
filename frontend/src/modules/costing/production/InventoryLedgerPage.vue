@@ -11,7 +11,8 @@ import ItemPicker from "../../shared/production/ItemPicker.vue";
 import { fmtQty } from "../../shared/production/qty";
 import { docPath } from "../../shared/production/routes";
 import { useErpFlags } from "../../shared/production/useErpFlags";
-import { fetchLedger, ITEM_TYPE_OPTIONS, ledgerQuery, type LedgerData } from "./ledger";
+import { useErpOptions } from "../../shared/production/useErpOptions";
+import { fetchLedger, ledgerQuery, openingRows, type LedgerData } from "./ledger";
 
 /** 存貨明細帳：某項商品（或某類商品）在某段期間的每一筆進出與結存。`?item_id=&warehouse_id=` 由庫存現況連進來。 */
 const route = useRoute();
@@ -24,6 +25,9 @@ const q = reactive({
   to: String(route.query.to ?? ""),
 });
 const itemText = ref("");
+/** 商品種類篩選：選項與名稱來自後端；組合商品與服務沒有庫存，不列入。 */
+const { options } = useErpOptions();
+const typeOptions = computed(() => options.value.item_types.filter((o) => o.value !== "bundle" && o.value !== "service"));
 const data = ref<LedgerData | null>(null);
 const loading = ref(false);
 const error = ref("");
@@ -98,7 +102,8 @@ onMounted(async () => {
         <label class="field">
           <span class="field__label">商品種類</span>
           <select v-model="q.item_type" data-testid="ledger-item-type">
-            <option v-for="o in ITEM_TYPE_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
+            <option value="">全部商品</option>
+            <option v-for="o in typeOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
           </select>
         </label>
         <label v-if="flags.multiWarehouse.value" class="field">
@@ -119,13 +124,13 @@ onMounted(async () => {
           <RouterLink :to="printTo" class="btn" data-testid="ledger-print">列印版面</RouterLink>
           <button type="button" class="btn" data-testid="ledger-xlsx" @click="exportXlsx">匯出 Excel</button>
         </div>
-        <p v-if="!data.rows.length" class="ppage__empty">這段期間沒有進出紀錄。</p>
+        <p v-if="!data.rows.length && !openingRows(data).some((o) => Number(o.qty) !== 0)" class="ppage__empty">這段期間沒有進出紀錄。</p>
         <table v-else class="erp-lines" data-testid="ledger-table">
           <thead>
             <tr><th>日期</th><th>單號</th><th>摘要</th><th>入庫</th><th>出庫</th><th>結存</th><th v-if="showAmount">金額</th></tr>
           </thead>
           <tbody>
-            <tr v-if="data.opening_qty" data-testid="ledger-opening"><td colspan="5">期初結存</td><td>{{ fmtQty(data.opening_qty) }}</td><td v-if="showAmount"></td></tr>
+            <tr v-for="o in openingRows(data)" :key="o.key" data-testid="ledger-opening"><td colspan="5">{{ o.label }}</td><td>{{ fmtQty(o.qty) }}</td><td v-if="showAmount"></td></tr>
             <tr v-for="(r, i) in data.rows" :key="i" data-testid="ledger-row">
               <td>{{ r.date }}</td>
               <td><RouterLink v-if="r.doc_kind && r.doc_id && docPath(r.doc_kind, r.doc_id)" :to="docPath(r.doc_kind, r.doc_id)!">{{ r.doc_no }}</RouterLink><template v-else>{{ r.doc_no }}</template></td>

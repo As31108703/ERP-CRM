@@ -25,10 +25,13 @@ onMounted(async () => {
 
 type Line = Record<string, unknown>;
 const lineText = (l: Line): string => [l.item_code, l.item_name].filter(Boolean).join(" ") || String(l.description ?? "");
-const amount = (l: Line): string => {
-  const price = Number(l.unit_price_minor ?? 0);
-  const discount = Number(l.discount_pct ?? 0);
-  return formatCents(Math.round((price * Number(l.qty ?? 0) * (100 - discount)) / 100));
+/** 金額一律用後端算好的 `amount_minor`（已扣明細折扣與整張折扣分攤），前端不自己重算。 */
+const amount = (l: Line): string => (typeof l.amount_minor === "number" ? formatCents(l.amount_minor) : "");
+const discount = (l: Line): string => {
+  const parts: string[] = [];
+  if (l.discount_pct) parts.push(`${l.discount_pct}%`);
+  if (typeof l.discount_minor === "number" && l.discount_minor > 0) parts.push(`折 ${formatCents(l.discount_minor)}`);
+  return parts.join("、");
 };
 function money(n: unknown): string {
   const v = Number(n);
@@ -60,7 +63,7 @@ function print(): void {
             <td>{{ lineText(l) }}</td>
             <td>{{ fmtQty(String(l.qty ?? "")) }}</td>
             <td>{{ formatCents(Number(l.unit_price_minor ?? 0)) }}</td>
-            <td>{{ l.discount_pct ? `${l.discount_pct}%` : "" }}</td>
+            <td>{{ discount(l) }}</td>
             <td>{{ amount(l) }}</td>
           </tr>
         </tbody>

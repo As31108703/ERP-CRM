@@ -21,8 +21,10 @@ const props = withDefaults(
     warehouses?: WarehouseOut[];
     allowFraction?: boolean;
     allowZero?: boolean;
+    /** 明細倉庫沒選時的說明（有表頭倉庫時是「同表頭倉庫」）。 */
+    warehouseEmptyLabel?: string;
   }>(),
-  { warehouses: () => [], allowFraction: false, allowZero: false },
+  { warehouses: () => [], allowFraction: false, allowZero: false, warehouseEmptyLabel: "（請選擇）" },
 );
 const emit = defineEmits<{ "update:modelValue": [lines: EditableLine[]] }>();
 
@@ -133,7 +135,7 @@ function cellBad(l: EditableLine, c: LineColumn): boolean {
           </td>
           <td v-if="showWarehouse">
             <select :value="l.warehouse_id" data-cell :data-testid="`line-warehouse-${i}`" @change="patch(i, { warehouse_id: ($event.target as HTMLSelectElement).value })" @keydown="onKeydown($event)">
-              <option value="">（預設倉庫）</option>
+              <option value="">{{ warehouseEmptyLabel }}</option>
               <option v-for="w in warehouses" :key="w.id" :value="w.id">{{ w.name }}</option>
             </select>
           </td>

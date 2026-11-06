@@ -20,7 +20,6 @@ const cfg: DocConfig = {
   priceField: "unit_price_minor",
   keepKeys: ["unit", "tax_type", "discount_pct", "expected_date", "description"],
   allowFraction: true,
-  secondary: (doc) => (doc.status === "confirmed" || doc.status === "partially_received" ? [{ verb: "close", label: "結案" }] : []),
   converts: (doc) =>
     doc.status === "confirmed" || doc.status === "partially_received"
       ? [{ key: "receipt", label: "轉進貨", base: "/api/v1/purchasing/receipts", path: "/erp/purchasing/receipts", body: (d) => ({ source_kind: "pur_order", source_id: d.id }) }]

@@ -1,14 +1,18 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref } from "vue";
+import { get } from "../../../api/client";
 import type { ItemOut } from "../../../api/types";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import { erpErrorMessage } from "../../shared/production/errors";
 import ItemPicker from "../../shared/production/ItemPicker.vue";
+import PartyPicker from "../../shared/production/PartyPicker.vue";
 import { dollarsToMinor, isQty, minorToDollars } from "../../shared/production/qty";
+import { useErpOptions } from "../../shared/production/useErpOptions";
 
 /**
  * 商品表單：只放必要欄位，其餘收進「更多」。選「組合商品」才出現組成表；
- * 商品種類建立後不能改。編號不填由系統依流水號產生。
+ * 商品種類建立後不能改。編號不填由系統依流水號產生。商品種類的選項與名稱來自後端（沒有製造模組時
+ * 不出現半成品、成品）。選填欄位清空後送 null（數量類送 0），後端才會清掉原本的值。
  */
 const props = defineProps<{ item: ItemOut | null; prefill?: { code?: string; barcode?: string } }>();
 const emit = defineEmits<{ saved: []; cancel: [] }>();
@@ -27,6 +31,37 @@ const f = reactive({
   lot_tracked: props.item?.lot_tracked ?? false,
   allow_fraction: props.item?.allow_fraction ?? false,
   sale_price: props.item ? minorToDollars(props.item.sale_price_minor) : "",
+  wholesale_price: props.item ? minorToDollars(props.item.wholesale_price_minor) : "",
+  spec: props.item?.spec ?? "",
+  category: props.item?.category ?? "",
+  shelf_life_days: props.item?.shelf_life_days != null ? String(props.item.shelf_life_days) : "",
+  safety_stock: zeroBlank(props.item?.safety_stock),
+  reorder_point: zeroBlank(props.item?.reorder_point),
+  default_supplier_id: props.item?.default_supplier_id ?? "",
+});
+const supplierName = ref<string | null>(null);
+const { options } = useErpOptions();
+/** 商品種類選項：後端給的清單；修改既有商品時一定包含它目前的種類（以輸出的名稱顯示）。 */
+const typeOptions = computed(() => {
+  const list = [...options.value.item_types];
+  const current = props.item?.item_type;
+  if (current && !list.some((o) => o.value === current)) list.push({ value: current, label: props.item?.item_type_label || current });
+  return list;
+});
+
+function zeroBlank(v: string | null | undefined): string {
+  return v === null || v === undefined || Number(v) === 0 ? "" : String(v);
+}
+
+onMounted(async () => {
+  const id = props.item?.default_supplier_id;
+  if (!id) return;
+  try {
+    const res = await get<{ name?: string }>(`/api/v1/purchasing/suppliers/${encodeURIComponent(id)}`);
+    supplierName.value = res.name ?? null;
+  } catch {
+    supplierName.value = null;
+  }
 });
 const bundle = ref<{ key: number; id: string | null; text: string; qty: string }[]>(
   (props.item?.bundle_lines ?? []).map((l, i) => ({
@@ -68,6 +103,26 @@ function body(): Record<string, unknown> | string {
     if (m === null) return "售價請填數字，最多兩位小數。";
     b.sale_price_minor = m;
   }
+  b.spec = f.spec.trim() || null;
+  b.category = f.category.trim() || null;
+  if (f.wholesale_price.trim()) {
+    const m = dollarsToMinor(f.wholesale_price);
+    if (m === null) return "批發價請填數字，最多兩位小數。";
+    b.wholesale_price_minor = m;
+  } else b.wholesale_price_minor = null;
+  if (stocked.value) {
+    for (const [key, label] of [["safety_stock", "安全存量"], ["reorder_point", "再訂購點"]] as const) {
+      const v = f[key].trim();
+      if (v !== "" && !/^\d+(\.\d{1,4})?$/.test(v)) return `${label}請填 0 以上的數字（最多 4 位小數）。`;
+      b[key] = v === "" ? "0" : v;
+    }
+    b.default_supplier_id = f.default_supplier_id || null;
+  }
+  const days = f.shelf_life_days.trim();
+  if (stocked.value && f.lot_tracked) {
+    if (days !== "" && (!/^\d+$/.test(days) || Number(days) < 1 || Number(days) > 36500)) return "保存期限請填 1 到 36500 的整數天數。";
+    b.shelf_life_days = days === "" ? null : Number(days);
+  } else if (props.item?.shelf_life_days != null) b.shelf_life_days = null;
   if (f.item_type === "bundle") {
     const lines = bundle.value.filter((l) => l.id || l.text);
     if (lines.length === 0 || lines.some((l) => !l.id)) return "組合商品要選好每一個組成商品。";
@@ -105,12 +160,7 @@ async function submit(): Promise<void> {
     <label class="field">
       <span class="field__label">商品種類</span>
       <select v-model="f.item_type" :disabled="item !== null" data-testid="item-field-item_type" @change="onType">
-        <option value="goods">一般商品</option>
-        <option value="material">原料</option>
-        <option value="semi">半成品</option>
-        <option value="finished">成品</option>
-        <option value="bundle">組合商品</option>
-        <option value="service">服務或費用</option>
+        <option v-for="o in typeOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
       </select>
       <span v-if="item" class="field__hint">商品種類建立後不能更改。</span>
     </label>
@@ -161,7 +211,37 @@ async function submit(): Promise<void> {
           <option value="subcontract">委外加工</option>
         </select>
       </label>
+      <label class="field">
+        <span class="field__label">批發價（元）</span>
+        <input v-model="f.wholesale_price" type="text" inputmode="decimal" placeholder="不填就沒有批發價" data-testid="item-field-wholesale_price" />
+      </label>
+      <label class="field">
+        <span class="field__label">規格</span>
+        <input v-model="f.spec" type="text" maxlength="200" data-testid="item-field-spec" />
+      </label>
+      <label class="field">
+        <span class="field__label">分類</span>
+        <input v-model="f.category" type="text" maxlength="200" data-testid="item-field-category" />
+      </label>
+      <label v-if="stocked" class="field">
+        <span class="field__label">預設供應商</span>
+        <PartyPicker v-model="f.default_supplier_id" kind="supplier" :saved-label="supplierName" empty-label="（不指定）" testid="item-field-default_supplier_id" />
+        <span class="field__hint">補貨建議會先用這家供應商。</span>
+      </label>
+      <label v-if="stocked" class="field">
+        <span class="field__label">安全存量</span>
+        <input v-model="f.safety_stock" type="text" inputmode="decimal" placeholder="不填就是 0" data-testid="item-field-safety_stock" />
+      </label>
+      <label v-if="stocked" class="field">
+        <span class="field__label">再訂購點</span>
+        <input v-model="f.reorder_point" type="text" inputmode="decimal" placeholder="不填就是 0" data-testid="item-field-reorder_point" />
+        <span class="field__hint">可賣量低於這個數字時，會出現在補貨建議。</span>
+      </label>
       <label v-if="stocked" class="ppage__check"><input v-model="f.lot_tracked" type="checkbox" /> 要管理批號與效期</label>
+      <label v-if="stocked && f.lot_tracked" class="field">
+        <span class="field__label">保存期限（天）</span>
+        <input v-model="f.shelf_life_days" type="text" inputmode="numeric" placeholder="不填就不自動算到期日" data-testid="item-field-shelf_life_days" />
+      </label>
       <label class="ppage__check"><input v-model="f.allow_fraction" type="checkbox" /> 數量可以有小數（例如公斤）</label>
     </details>
     <p v-if="error" class="ppage__error" role="alert" data-testid="item-error">{{ error }}</p>

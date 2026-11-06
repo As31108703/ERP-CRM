@@ -57,8 +57,8 @@ async function saveInvoice(run: (verb: string, body?: Record<string, unknown>) =
     <template #after-lines="{ lines, setLine, editable, form }">
       <LineItemExtras :lines="(lines as Line[])" :set-line="setLine" :editable="editable" units expiry :base-date="(form.doc_date as string) || ''" />
     </template>
-    <template #actions="{ doc, run, busy }">
-      <form v-if="doc && doc.status === 'posted'" class="ppage__form" novalidate data-testid="supplier-invoice" @submit.prevent="saveInvoice(run)">
+    <template #actions="{ doc, run, busy, canWrite }">
+      <form v-if="canWrite && doc && doc.status === 'posted'" class="ppage__form" novalidate data-testid="supplier-invoice" @submit.prevent="saveInvoice(run)">
         <p class="ppage__meta">供應商發票：{{ doc.supplier_invoice_no ?? "尚未補填" }}</p>
         <label class="field"><span class="field__label">發票號碼</span><input v-model="invoiceNo" type="text" maxlength="10" data-testid="invoice-no" /></label>
         <label class="field"><span class="field__label">發票日期</span><input v-model="invoiceDate" type="date" data-testid="invoice-date" /></label>
