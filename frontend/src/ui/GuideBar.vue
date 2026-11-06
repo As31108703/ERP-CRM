@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { RouterLink, useRoute } from "vue-router";
+import { getMode } from "../api/client";
 import type { Guide, GuideStepView } from "../api/types";
+import { downloadFile } from "../lib/download";
 import { completionHeading, setupOnly, stepPosition } from "../lib/guide";
 import { GUIDE_HOME, useGuideStore } from "../stores/guide";
 import { ICONS } from "./icons";
+import { onStepPage, useGuidePath } from "./useGuidePath";
 
 /**
  * 提示列：引導模式下放在操作頁主內容上方。
@@ -14,9 +17,13 @@ import { ICONS } from "./icons";
  * - 兩段走完後引導自動解鎖：完整模式下若有尚未關閉的完成卡片，在首頁以外的頁面顯示完成訊息，
  *   連到工作總覽查看完成卡片（例如在銷售頁出貨後解鎖）。
  * 760px 以下只有一行標題加一個按鈕，說明預設收合。
+ * 正式模式：步驟連到 `/erp/...` 等正式頁面；步驟附範例檔時（門市銷售匯入）多一個「下載範例檔」。
+ * 正式模式的單據命令不會重新讀取整份 view，所以每次換頁重新讀取引導狀態。
  */
 const guide = useGuideStore();
 const route = useRoute();
+const stepPath = useGuidePath();
+const production = getMode() === "production";
 
 const MOBILE_QUERY = "(max-width: 759.98px)";
 const media = typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia(MOBILE_QUERY) : null;
@@ -42,6 +49,8 @@ interface BarView {
   heading: string;
   body: string;
   action: { label: string; to: string; testid: string };
+  /** 目前步驟附帶的範例檔下載網址 */
+  sample?: string;
 }
 
 /** 使用者在這一頁上正在做的步驟（提示列顯示過的 current）；完成後據此出現「前往下一步」。 */
@@ -55,20 +64,21 @@ const view = computed<BarView | null>(() => {
     return {
       key: "completed",
       heading: done.heading,
-      body: "完整功能已經開啟，左側選單已恢復；到工作總覽查看完成摘要與模擬報表。",
+      body: production ? "完整功能已經開啟；回到首頁看看常用功能。" : "完整功能已經開啟，左側選單已恢復；到工作總覽查看完成摘要與模擬報表。",
       action: { label: "前往工作總覽", to: GUIDE_HOME, testid: "guide-bar-home" },
     };
   }
   if (!g || !guide.active) return null;
   const current = guide.currentStep;
-  const currentPath = current ? guide.stepPath(current) : GUIDE_HOME;
+  const currentPath = current ? stepPath(current) : GUIDE_HOME;
 
-  if (current && currentPath === route.path) {
+  if (current && onStepPage(currentPath, route.path)) {
     return {
       key: `current:${current.id}`,
       heading: heading(current),
       body: current.body,
       action: { label: "查看引導進度", to: GUIDE_HOME, testid: "guide-bar-home" },
+      sample: current.sample,
     };
   }
   const finished = working.value?.path === route.path ? g.steps.find((s) => s.id === working.value?.id && s.done) : undefined;
@@ -113,6 +123,21 @@ function nextStageText(g: Guide): string {
   return "引導步驟都完成了，正在自動開啟完整功能。";
 }
 
+// 正式模式：換頁時重新讀取引導狀態（單據命令不會重新讀取 view）。
+if (production) {
+  watch(
+    () => route.path,
+    (path, before) => {
+      if (before !== undefined && path !== before && guide.guide) void guide.load();
+    },
+  );
+}
+
+const sampleError = ref("");
+async function downloadSample(url: string): Promise<void> {
+  sampleError.value = (await downloadFile(url, "門市銷售範例.csv")) ?? "";
+}
+
 // 手機上換了步驟或頁面時，維持收合，只露出一行標題。
 watch(
   () => view.value?.key,
@@ -141,7 +166,11 @@ watch(
     <RouterLink :to="view.action.to" class="btn btn--primary btn--sm guide-bar__action" :data-testid="view.action.testid">
       {{ view.action.label }}
     </RouterLink>
-    <p id="guide-bar-body" class="guide-bar__body" data-testid="guide-body" :hidden="!expanded">{{ view.body }}</p>
+    <p id="guide-bar-body" class="guide-bar__body" data-testid="guide-body" :hidden="!expanded">
+      {{ view.body }}
+      <button v-if="view.sample" type="button" class="btn btn--ghost btn--sm" data-testid="guide-sample" @click="downloadSample(view.sample)">下載範例檔</button>
+    </p>
+    <p v-if="sampleError" class="guide-bar__body" role="alert">{{ sampleError }}</p>
   </section>
 </template>
 

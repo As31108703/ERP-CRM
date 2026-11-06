@@ -3,8 +3,12 @@ import { createPinia, setActivePinia } from "pinia";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMemoryHistory, createRouter } from "vue-router";
 import App from "../src/App.vue";
-import { getSession, setSession } from "../src/api/client";
+import { getSession, setMode, setSession } from "../src/api/client";
+import ProductionHomePage from "../src/modules/company/ProductionHomePage.vue";
+import { routes } from "../src/router";
+import GuideBar from "../src/ui/GuideBar.vue";
 import type { Guide, GuideStepView } from "../src/api/types";
+import { useAuthStore } from "../src/stores/auth";
 import { useGuideStore } from "../src/stores/guide";
 import { useUiStore } from "../src/stores/ui";
 import { useWorkspaceStore } from "../src/stores/workspace";
@@ -506,5 +510,116 @@ describe("guide", () => {
     const g = useGuideStore();
     await g.load();
     expect(g.guide).toBeNull();
+  });
+});
+
+describe("production guide", () => {
+  /** 零售範本走「完成一次進貨與門市銷售」：採購單已確認，目前在匯入門市銷售。 */
+  function retailGuide(): Guide {
+    const setup = [
+      step("workspace", "setup", null, null, true),
+      step("company-profile", "setup", "company", "company-profile", true),
+      step("customer", "setup", "crm", "customer", true),
+      step("item", "setup", "inventory", "erp-items", true),
+    ];
+    return {
+      mode: "guided",
+      stage: "flow",
+      flow: "retail-store",
+      available_flows: [
+        { id: "retail-store", title: "完成一次進貨與門市銷售", modules: ["inventory", "purchasing", "retail"] },
+        { id: "customer-order", title: "完成一張公司客戶訂單", modules: ["inventory", "sales"] },
+      ],
+      steps: [
+        ...setup,
+        step("po", "flow", "purchasing", "erp-pur-orders", true),
+        { ...step("store-sale", "flow", "retail", "erp-rtl-store-sale-import", false), sample: "/api/v1/retail/store-sales/sample.csv" },
+      ],
+      current: "store-sale",
+      setup_total: 4,
+      setup_done: 4,
+      flow_total: 2,
+      flow_done: 1,
+      cost_close_hint: true,
+    };
+  }
+
+  async function mountProduction(component: object, path: string) {
+    const fetchMock = vi.fn(async () => new Response("日期,條碼\n", { status: 200, headers: { "Content-Type": "text/csv" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: vi.fn(() => "blob:x"), revokeObjectURL: vi.fn() }));
+    setActivePinia(createPinia());
+    // auth store 建立時把 api client 的模式設回預設值，之後再切到正式模式
+    useAuthStore();
+    setMode("production");
+    const store = useWorkspaceStore();
+    store.companyView = {
+      mode: "production",
+      company: { id: "c1", name: "好客商行", tax_id: "04595257", industry: "retail" },
+      roles: ["owner"],
+      permissions: ["company:read", "crm:read", "cost:read", "guide:write"],
+      modules: ["inventory", "purchasing", "sales", "retail", "crm"],
+      guide: null,
+      csrf: "c",
+    };
+    store.loaded = true;
+    useGuideStore().guide = retailGuide();
+    const router = createRouter({ history: createMemoryHistory(), routes });
+    await router.push(path);
+    await router.isReady();
+    const wrapper = mount(component, { global: { plugins: [router] }, attachTo: document.body });
+    mounted.push(wrapper);
+    await flush();
+    return { wrapper, fetchMock };
+  }
+
+  afterEach(() => setMode("simulation"));
+
+  it("production flow step links to erp page and sample download", async () => {
+    const { wrapper, fetchMock } = await mountProduction(ProductionHomePage, "/overview");
+    const link = (id: string) => wrapper.get(`[data-testid=guide-step-${id}] [data-testid=guide-step-link]`).attributes("href");
+    expect(link("po")).toBe("/erp/purchasing/orders");
+    expect(link("store-sale")).toBe("/erp/retail/store-sales/import");
+    expect(link("item")).toBe("/erp/items");
+    expect(link("company-profile")).toBe("/company");
+    // 不是路由名稱的種類（客戶）依紀錄種類找模組頁
+    expect(link("customer")).toBe("/m/crm");
+    expect(wrapper.get("[data-testid=guide-step-store-sale]").attributes("aria-current")).toBe("step");
+    expect(wrapper.find("[data-testid=guide-step-po] [data-testid=guide-step-sample]").exists()).toBe(false);
+
+    await wrapper.get("[data-testid=guide-step-store-sale] [data-testid=guide-step-sample]").trigger("click");
+    await flush();
+    expect(fetchMock.mock.calls.map((c) => String((c as unknown[])[0]))).toContain("/api/v1/retail/store-sales/sample.csv");
+
+    // 月底成本結算提示：只是提示卡片，連到成本結算精靈
+    const hint = wrapper.get("[data-testid=cost-close-hint]");
+    expect(hint.text()).toContain("月底到了，跟著步驟完成第一次成本結算");
+    expect(hint.get("[data-testid=cost-close-link]").attributes("href")).toBe("/erp/costing/close");
+  });
+
+  it("production guide bar on the step page offers the sample file", async () => {
+    const { wrapper, fetchMock } = await mountProduction(GuideBar, "/erp/retail/store-sales/import");
+    expect(wrapper.get("[data-testid=guide-bar]").text()).toContain("第 2 步／共 2 步：步驟標題-store-sale");
+    await wrapper.get("[data-testid=guide-sample]").trigger("click");
+    await flush();
+    expect(fetchMock.mock.calls.map((c) => String((c as unknown[])[0]))).toContain("/api/v1/retail/store-sales/sample.csv");
+  });
+
+  it("production guide bar treats a document page as the step page", async () => {
+    const g = retailGuide();
+    const { wrapper } = await mountProduction(GuideBar, "/erp/purchasing/orders/abc");
+    useGuideStore().guide = { ...g, steps: g.steps.map((s) => (s.id === "po" ? { ...s, done: false } : s)), current: "po" };
+    await flush();
+    expect(wrapper.get("[data-testid=guide-bar]").text()).toContain("第 1 步／共 2 步：步驟標題-po");
+    expect(wrapper.find("[data-testid=guide-return]").exists()).toBe(false);
+  });
+
+  it("production choose stage lists flows", async () => {
+    const { wrapper } = await mountProduction(ProductionHomePage, "/overview");
+    useGuideStore().guide = { ...retailGuide(), stage: "choose", flow: null, current: null, cost_close_hint: false };
+    await flush();
+    const flows = wrapper.get("[data-testid=guide-flows]");
+    expect(flows.findAll("button").map((b) => b.text())).toEqual(["完成一次進貨與門市銷售", "完成一張公司客戶訂單"]);
+    expect(wrapper.find("[data-testid=cost-close-hint]").exists()).toBe(false);
   });
 });

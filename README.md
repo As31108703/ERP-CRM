@@ -262,7 +262,9 @@ PostgreSQL 只在 `./data/postgres` 第一次建立時設定密碼，之後一�
 
 正式模式（`APP__MODE=production`）有真實的帳號、公司、成員、記帳事務所與操作紀錄，幣別是新臺幣（`/api/health` 回 `"simulation":false,"currency":"TWD"`，並多了 `mode` 與 `deployment`）。前端依 `/api/health` 切換畫面：頂列固定顯示紅色的「正式環境」標籤與色帶，模擬模式的 SIM 標示不會出現。模擬模式的行為、畫面與資料格式都不受影響。
 
-子專案 1 的正式模式只開放客戶管理（crm 的「客戶」與「聯絡人」），其他模組在正式模式回 404 `not_available_in_production`，之後的子專案再逐一開放。
+正式模式目前開放客戶管理（crm 的「客戶」與「聯絡人」，子專案 1）與進銷存、零售（子專案 2A，見下方「進銷存與零售」）。其他模組（例如製造）在正式模式回 404 `not_available_in_production`，之後的子專案再逐一開放。
+
+資料庫需要 **PostgreSQL 15 以上**：去除重複用的唯一索引使用 `NULLS NOT DISTINCT`（例如背景工作的 `bg_job (company_id, dedup_key)`，平台層工作的公司欄位是空的，也要彼此不重複），15 以前的版本建立 migration 時會失敗。docker compose 使用的是 `postgres:16-alpine`。
 
 ### 兩種模式必須使用不同的資料庫
 
@@ -308,13 +310,14 @@ PostgreSQL 只在 `./data/postgres` 第一次建立時設定密碼，之後一�
 
 `docker-compose.production.yaml` 是覆寫檔，和模擬模式並排執行，共用既有的 `db` 容器。
 
-> 請在主 repo 的資料夾執行 compose 指令。在 git worktree 內執行時，`./data/postgres` 會指到 worktree 裡的空目錄，`db` 會以空的資料庫重新啟動。只需要重建正式模式的前後端時（例如在 worktree 測試修改），加上 `-p erp-crm` 與 `--no-deps backend-prod frontend-prod`，不要動到 `db`。
+> 請在主 repo 的資料夾執行 compose 指令。在 git worktree 內執行時，`./data/postgres` 會指到 worktree 裡的空目錄，`db` 會以空的資料庫重新啟動。只需要重建正式模式的前後端時（例如在 worktree 測試修改），加上 `-p erp-crm` 與 `--no-deps backend-prod worker-prod frontend-prod`，不要動到 `db`。
 
 
 | 服務 | 內容 |
 | --- | --- |
 | `prod-db-init` | 一次性工作：`erpcrm_prod` 不存在才建立，不會刪除任何資料庫 |
 | `backend-prod` | 正式模式的雲端版後端，資料庫 `erpcrm_prod`，寄信到 Mailpit |
+| `worker-prod` | 正式模式的背景工作程序（同一個映像檔，見下方「背景工作程序」），環境變數與 backend-prod 相同 |
 | `frontend-prod` | 正式模式前端，<http://localhost:18081> |
 | `mailpit` | 本機收信，所有信件都留在這裡，不會寄到外部。網頁介面 <http://localhost:8025>（只綁 `127.0.0.1`） |
 
@@ -324,15 +327,57 @@ echo "PROD_SECRET_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(
 
 docker compose -f docker-compose.yaml -f docker-compose.production.yaml up -d --build
 curl http://localhost:18081/api/health
-# {"name":"erpcrm","version":"0.1.0","simulation":false,"real_finance":false,"currency":"TWD","mode":"production","deployment":"cloud"}
+# {"name":"erpcrm","version":"0.1.0","simulation":false,"real_finance":false,"currency":"TWD","mode":"production","deployment":"cloud","worker_ok":true}
 ```
+
+`worker_ok` 是背景工作程序最近一次心跳是否在時限內；worker-prod 沒有啟動時是 `false`，匯入門市銷售、成本結算等頁面上方會出現「背景作業暫停中」的提示。
 
 開啟 <http://localhost:18081> 註冊帳號，到 <http://localhost:8025> 點驗證信中的連結，登入後建立公司。模擬模式仍在 `FRONTEND_PORT`（預設 8080）照常運作。
 
-- 只想啟動正式模式的服務時，在指令最後加上 `prod-db-init mailpit backend-prod frontend-prod`；只停止正式模式時用 `stop backend-prod frontend-prod mailpit`。不要執行 `down -v`，那會刪掉資料。
+- 只想啟動正式模式的服務時，在指令最後加上 `prod-db-init mailpit backend-prod worker-prod frontend-prod`；只停止正式模式時用 `stop backend-prod worker-prod frontend-prod mailpit`。不要執行 `down -v`，那會刪掉資料。
 - 正式模式的前端與後端在獨立的 `prod` 網路，那裡的後端別名也是 `backend`，所以兩邊共用同一份 `frontend/nginx.conf`。
 - backend-prod 以 uvicorn 的 `--proxy-headers` 執行，只信任 frontend-prod（固定 IP `172.31.181.10`）送來的 `X-Forwarded-For`，登入節流與操作紀錄才會記到真正的用戶端 IP。backend-prod 不對主機開放連接埠，只能經由 frontend-prod 進入。這個網段（`172.31.181.0/24`）和其他 docker 網路衝突時，請把覆寫檔中的網段與兩處 IP 一起改掉。
 - 這份覆寫檔只用於本機驗證：Mailpit 不加密，對外網址是 `http://localhost`。真正上線時請改用有 TLS 的寄信服務、`https` 的 `APP__PUBLIC_URL`，並在前面加一層 HTTPS 反向代理。
+
+### 進銷存與零售（子專案 2A）
+
+建立公司時依產業範本開啟模組：零售範本是「庫存、採購、銷售、零售、客戶管理」，製造範本是「庫存、採購、銷售、客戶管理」（製造模組在下一個子專案開放）。左側選單的「庫存」「採購」「銷售」「零售」「成本」各組只列出有權限的頁面。
+
+- **開帳日**：建立公司當月的 1 號。開帳日之前的交易請留在舊系統；期初庫存用「期初開帳」單據補進來。第一張會影響庫存的單據過帳後，開帳日就不能再改。
+- **主檔**：商品（編號不填由系統產生，可以有條碼、稅別、售價、採購單位換算、批號與效期、組合商品）、倉庫（建立公司時就有「總倉」，可以再加門市與委外廠）、供應商與客戶的交易資料（統一編號、付款條件、銀行帳號）。資料不會刪除，不再使用時封存。
+- **單據**：期初開帳、調撥、庫存調整、盤點；採購單、進貨、進貨退出、補貨建議；報價單、訂單（含訂金）、出貨、銷貨退回；門市銷售。單據有草稿、過帳（或確認）、作廢；已過帳的單據不能修改，要更正就作廢或開退回單。採購單「轉進貨」、報價「轉訂單」、訂單「轉出貨」都會帶入還沒處理的數量，可以分次進行。
+- **數量與金額**：數量最多 4 位小數（商品要允許小數才可以填小數），單價與成本以「分」計，單據合計與稅額以「元」計。同一張單據重複送出（例如連按兩次「過帳」）只會過帳一次。
+- **盤點**：建立盤點單時記下當時的帳面數量，手機上逐項輸入實際數量，過帳後差異記為盤盈或盤虧。
+- **成本**：月加權平均。每月在「成本結算」精靈依序「檢查 → 試算預覽 → 確認結算」；預覽可以點數字看是哪幾張單據組成的。結算後這個月的單據會鎖住，要補單據得先請會計「重新開啟」。存貨明細帳可以匯出 Excel。
+- **會計事件**：進貨、出貨、退回、門市銷售、盤點與調整、成本結算都會寫一筆會計事件（「成本」組的「會計事件」頁），之後的會計子專案依這些事件產生傳票。
+
+**檔案匯入（門市銷售）**
+
+- 「匯入門市銷售」接受收銀機匯出的 CSV（UTF-8 或 Big5）或 Excel（`.xlsx`），單一檔案最多 20 MB。頁面上可以下載範例檔，範例檔用公司自己的商品條碼產生，照這個格式整理就不用再指定欄位。
+- 第一次匯入某種格式時，在每個欄位標題下選「這一欄是…」，付款方式的每種寫法也選好各算哪一種；設定會記住，下次同樣格式的檔案自動套用。
+- 確認前一定先預檢：找不到的條碼、格式不對的日期或金額都會列出「哪一列、哪一欄、怎麼改」。找不到商品的列旁邊可以直接「建立商品」，建立後自動重新預檢；也可以略過這一列。門市庫存不足只是提醒，不擋匯入。
+- 以發票號碼或交易序號防止重複匯入；檔案沒有這兩欄時，只能防止同一份檔案重複匯入，畫面會提醒。匯入批次保留 7 天後自動清除。
+
+**背景工作程序（worker）**
+
+`python -m src.worker`（compose 的 `worker`、`worker-prod`，與後端同一個映像檔，不跑 migration）。它負責：
+
+- 會計事件與庫存可賣量的事件讀取方（收到資料庫通知時立即處理，另有每 5 秒的保底輪詢）；
+- 每日排程（台北時間）：03:00 庫存餘額與異動的一致性檢查、03:30 清除過期的匯入批次；
+- 每 30 秒寫一次心跳，`/api/health` 的 `worker_ok` 依此判斷。
+
+可以同時開多個 worker（工作以 `FOR UPDATE SKIP LOCKED` 分配，排程只有一個實例負責）。收到停止訊號時會做完目前的工作再結束。
+
+**新手引導（正式模式）**
+
+建立公司後首頁會出現新手引導。第一段「開店設定」：填寫公司資料、邀請一位同仁、建立第一位客戶、建立第一項商品（勞務不算）、建立第一家供應商（零售範本才有）。完成後選一條業務流程跟著做一次：
+
+| 流程 | 適用範本 | 步驟（完成條件） |
+| --- | --- | --- |
+| 完成一次進貨與門市銷售 | 零售 | 開採購單（已確認）→ 進貨（已過帳）→ 匯入門市銷售（已過帳，步驟附範例檔下載） |
+| 完成一張公司客戶訂單 | 零售、製造 | 送出報價單 → 確認訂單 → 出貨（已過帳，而且訂單全部出貨） |
+
+完成與否直接看單據目前的狀態：單據作廢後，那一步會回到未完成。每一步都連到對應的頁面，提示列會顯示目前在第幾步。開帳當月過完、還沒結算時，首頁另外提醒「月底到了，跟著步驟完成第一次成本結算」，這只是提示，不算在引導步驟裡。隨時可以按「先略過，直接使用」。
 
 ### 帳號、公司與事務所
 
@@ -380,7 +425,22 @@ curl http://localhost:18081/api/health
 | `company:manage_engagements` 委任記帳事務所 | ✓ | ✓ | | | |
 | `audit:read` 查看操作紀錄 | ✓ | ✓ | | | ✓ |
 | `guide:write` 新手引導 | ✓ | ✓ | ✓ | ✓ | |
+| `inventory:read` 查看商品、倉庫、庫存與庫存單據 | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `inventory:write` 商品、調撥、盤點 | ✓ | | | ✓ | |
+| `inventory:manage` 倉庫、期初開帳、庫存調整 | ✓ | ✓ | | | |
+| `purchasing:read` 查看供應商、採購與進貨 | ✓ | ✓ | | ✓ | ✓ |
+| `purchasing:write` 供應商、採購單、進貨、進貨退出 | ✓ | ✓ | | ✓ | |
+| `sales:read` 查看報價、訂單、出貨與退回 | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `sales:write` 報價單、訂單、銷貨退回、通路帳號 | ✓ | ✓ | ✓ | | |
+| `sales:ship` 出貨過帳 | ✓ | | ✓ | ✓ | |
+| `retail:read` 查看門市銷售、會員、價格規則 | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `retail:write` 匯入門市銷售、會員、價格規則 | ✓ | ✓ | ✓ | | |
+| `manufacturing:read` 查看製造（下一個子專案開放） | ✓ | ✓ | | ✓ | ✓ |
+| `manufacturing:write` 製造（下一個子專案開放） | ✓ | | | ✓ | |
+| `cost:read` 查看成本、毛利、存貨金額與會計事件 | ✓ | ✓ | | | ✓ |
+| `cost:close` 成本結算與重新開啟 | ✓ | ✓ | | | ✓ |
 
+- 沒有 `cost:read` 的人在所有畫面都看不到成本、毛利與存貨金額，後端回應直接不帶這些欄位。
 - 沒有權限時回 403 `permission_denied`，畫面上也不顯示對應的入口。
 - 雲端版的記帳士只能經由委任取得；自架版沒有事務所，記帳士是公司內可以直接指派的角色。
 - 事務所內的操作（邀請同仁、委任、指派）只看事務所的身分：負責人全部可以，同仁只能查看客戶清單。
@@ -497,7 +557,7 @@ npx playwright install chromium   # 第一次執行前
 npx playwright test               # 預設 http://localhost:8080
 E2E_BASE_URL=http://localhost:18080 npx playwright test   # 前端改用其他埠時
 
-# 正式模式的端對端測試：先啟動正式模式的覆寫檔（見「正式模式」），兩種模式一起跑
+# 正式模式的端對端測試：先啟動正式模式的覆寫檔（含 worker-prod，見「正式模式」），兩種模式一起跑
 docker compose -f docker-compose.yaml -f docker-compose.production.yaml up -d --build
 cd frontend
 E2E_BASE_URL=http://localhost:18080 E2E_PROD_BASE_URL=http://localhost:18081 npx playwright test
@@ -522,7 +582,7 @@ Playwright 測試位於 `frontend/e2e/`。每個測試都使用全新的瀏覽�
 
 原有的煙霧測試針對完整模式，建置工作區後會先跳過引導（共用的 `e2e/workspace.ts`）。
 
-正式模式的測試在 `frontend/e2e/production.spec.ts`（Playwright 專案 `production`），透過 Mailpit search API（`http://localhost:8025/api/v1/search`，以 `E2E_MAILPIT_URL` 指定）收驗證信與邀請信；寄信前先記下收件人既有的信件，只認新寄來的那封，不比較時間：
+正式模式的測試在 `frontend/e2e/production*.spec.ts`（Playwright 專案 `production`），透過 Mailpit search API（`http://localhost:8025/api/v1/search`，以 `E2E_MAILPIT_URL` 指定）收驗證信與邀請信；寄信前先記下收件人既有的信件，只認新寄來的那封，不比較時間：
 
 - 註冊、驗證信箱、建立公司、邀請業務，業務點邀請連結設定密碼後加入
 - 兩位員工各用自己的瀏覽器修改同一位客戶，後送出的人看到「剛被某人修改」的提示，重新整理後可以再改
@@ -531,6 +591,17 @@ Playwright 測試位於 `frontend/e2e/`。每個測試都使用全新的瀏覽�
 - 畫面上沒有補測試幣、清除工作區、匯入與流程教學的入口，直接呼叫這些 API 回 404 `not_available_in_production`
 - 390px 手機寬度下登入、客戶清單、搜尋與新增客戶都能使用，畫面不會左右捲動
 - 帶偽造的 `X-Forwarded-For` 登入，操作紀錄記下的 IP 不是偽造的值
+
+進銷存的情境一在 `frontend/e2e/production-retail.spec.ts`（需要 worker-prod 也在執行），八個步驟依序共用同一家零售公司：
+
+1. 以介面新增 3 項商品（含條碼、稅別、售價，其中一項要管理批號），確認已有「總倉」，新增門市「中山店」，新增供應商並填統一編號
+2. 開採購單並確認，分兩次「轉進貨」並過帳，第二次填批號與有效期限
+3. 從總倉調撥到中山店
+4. 上傳含不存在條碼 `4710000000000` 的門市銷售檔：第一次點選欄位與付款方式，預檢列出「條碼 4710000000000 找不到商品」，在問題旁「建立商品」後重新預檢，確認匯入；庫存頁的中山店數量減少
+5. 替公司客戶開報價、送出、接受、轉訂單、確認，分兩次出貨，再開一張銷貨退回單並過帳
+6. 390px 手機寬度建立中山店的盤點單、輸入實盤（盤虧 2 件）、過帳，庫存與帳面一致，畫面不會左右捲動
+7. 成本結算精靈完成本月結算，預覽看得到每項商品的平均成本、出庫成本與期末金額
+8. 「會計事件」頁看得到進貨、出貨、退回、門市銷售、盤點、成本結算的事件與金額
 
 每次執行都用新的 email、公司名稱與統一編號，可以重複執行。註冊、驗證、登入、以邀請建立帳號這類沒有工作階段的請求，每個 IP 每分鐘最多 30 次；一次完整執行約 23 次，後五個測試共用同一組帳號。短時間內連續重跑碰到這種 429（`rate_limit`）時，測試的 API 步驟會依 `Retry-After` 等待後重試，其他 429 直接讓測試失敗；若仍被擋，等一分鐘再跑即可。要在本機立刻清掉節流計數，可以刪除正式模式資料庫中的計數（只限本機的 `erpcrm_prod`，不要對真正上線的資料庫這樣做）：
 
