@@ -1,6 +1,7 @@
 """正式模式的完工入庫單（子專案 2 §5.9）：倒扣料（累計尾差、不重複扣）、庫存不足整筆回滾、
 批號與超過計畫數量、作廢回復工單狀態、工時檢查、已結案或作廢的工單、只寫可售量事件。"""
 
+from datetime import date, timedelta
 from typing import Any
 
 from sqlalchemy import Engine, text
@@ -320,3 +321,56 @@ def test_no_business_events_and_issue_not_affected(owner: ErpUser, prod_engine: 
     assert rows == [("inventory.available_changed", True)] * 2
     # 倒扣料不影響領料單的帶入：非倒扣料沒有時帶入全部用料
     assert owner.create_doc(ISSUES, _from_wo(wo))
+
+
+def test_void_earlier_receipt_reopens_auto_completed(owner: ErpUser):
+    """作廢的不是讓工單完工的那一張：自動完工（沒有原因）而累計不足時一樣改回生產中。"""
+    ids = _setup(owner)
+    opening = date.fromisoformat(owner.opening_date())
+    day_a, day_b = opening + timedelta(days=2), opening + timedelta(days=4)
+    wo = owner.work_order(ids["f"], "10")
+    first = owner.fg_receipt(wo, "6", doc_date=day_a.isoformat())
+    owner.fg_receipt(wo, "4", doc_date=day_b.isoformat())
+    order = owner.doc(WORK_ORDERS, wo)
+    assert (order["status"], order["completed_on"]) == ("completed", day_b.isoformat())
+    assert owner.verb(FG_RECEIPTS, first, "void", {"reason": "填錯"}).status_code == 200
+    order = owner.doc(WORK_ORDERS, wo)
+    assert (order["status"], order["completed_qty"], order["completed_on"]) == (
+        "in_progress",
+        "4",
+        None,
+    )
+
+
+def test_backflush_lot_tracked_fefo(owner: ErpUser, prod_engine: Engine):
+    """批號材料倒扣依先到期先出跨兩個批號；明細列出批號；作廢兩個批號都回復。"""
+    owner.ready("manufacturing")
+    main = owner.main_warehouse()
+    year = owner.opening_date()[:4]
+    f = owner.item("成品", item_type="finished")
+    glue = owner.item("膠水", code="G1", item_type="material", lot_tracked=True, stock_unit="瓶")
+    owner.bom(f, [_line(glue, "1")])
+    owner.stock(glue, main, "5", lot_no="L2", expiry_date=f"{year}-12-31")
+    owner.stock(glue, main, "2", lot_no="L1", expiry_date=f"{year}-11-20")
+    wo = owner.work_order(f, "10")
+    doc_id = owner.fg_receipt(wo, "4")
+    assert _moves(prod_engine, doc_id)[1:] == [
+        ("issue", glue, "-2", "L1"),
+        ("issue", glue, "-2", "L2"),
+    ]
+    assert owner.doc(FG_RECEIPTS, doc_id)["lines"] == [
+        {"item_id": glue, "code": "G1", "name": "膠水", "qty": "2", "unit": "瓶", "lot_no": "L1"},
+        {"item_id": glue, "code": "G1", "name": "膠水", "qty": "2", "unit": "瓶", "lot_no": "L2"},
+    ]
+    assert owner.verb(FG_RECEIPTS, doc_id, "void", {"reason": "填錯"}).status_code == 200
+    with prod_engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT l.lot_no, b.qty FROM inv_balance b JOIN inv_lot l "
+                "ON l.workspace_id = b.workspace_id AND l.id::text = b.lot_key "
+                "WHERE b.item_id = :i ORDER BY l.lot_no"
+            ),
+            {"i": glue},
+        ).all()
+    assert [(n, f"{q.normalize():f}") for n, q in rows] == [("L1", "2"), ("L2", "5")]
+    assert _material(owner, wo, glue)["issued_qty"] == "0"

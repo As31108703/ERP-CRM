@@ -13,8 +13,8 @@
   加上工單的完工數量，累計達計畫數量時工單自動完工；超過計畫數量時寫入回應帶
   `warnings: [{code: "over_completion", label}]`，仍可過帳；庫存不足 409 `stock_insufficient`。
 - 作廢：已過帳的要月份未結算、工單不是已結案；反向所有異動（含倒扣料；成品已被用掉而會
-  變成負庫存時 409 `stock_insufficient`），扣回 `issued_qty` 與完工數量，工單因這張單自動
-  完工而累計不足時改回生產中（`work_orders.remove_completed`）。倒扣的材料之後已有退料、
+  變成負庫存時 409 `stock_insufficient`），扣回 `issued_qty` 與完工數量，自動
+  完工的工單累計不足時改回生產中（`work_orders.remove_completed`）。倒扣的材料之後已有退料、
   扣回會讓已領少於已退時不能作廢（409 `doc_has_downstream`，請先作廢退料單）。
 - 單據輸出的 `lines` 是本單倒扣的材料 `[{item_id, code, name, qty, unit, lot_no}]`（唯讀）。
 - 委外工單的完工入庫（協力廠倉倒扣、加工費）尚未開放：422 `payload_invalid`。
@@ -196,8 +196,16 @@ def _backflush(
 ) -> None:
     """每項倒扣料扣到累計完工量的應耗用量（`backflush.amount`），從工單的領料倉先到期先出。"""
     company_id = doc.workspace_id
+    # 先鎖住工單的用料列再讀取累計量（與領料單作廢相同順序），不用鎖之前讀到的舊值
+    ids = set(
+        ctx.db.execute(
+            select(WoMaterialRow.id).where(
+                WoMaterialRow.workspace_id == company_id, WoMaterialRow.work_order_id == wo.id
+            )
+        ).scalars()
+    )
+    issues.lock_materials(ctx, ids, company_id)
     rows = [m for m in work_orders.materials_of(ctx, wo) if m.backflush]
-    issues.lock_materials(ctx, {m.id for m in rows}, company_id)
     for m in rows:
         item = dl.any_item(ctx, m.item_id)
         qty = backflush.amount(output_cum_after, m, item.allow_fraction)
@@ -325,7 +333,7 @@ def void(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
             m = materials[material_id]
             m.issued_qty = Decimal(m.issued_qty) - qty
             ctx.db.add(m)
-        work_orders.remove_completed(ctx, wo, Decimal(doc.qty), doc.doc_date)
+        work_orders.remove_completed(ctx, wo, Decimal(doc.qty))
     docs.mark_voided(ctx, doc, reason)
     availability.emit_changed(ctx, dl.doc_ref(doc), occurred_on=doc.doc_date)
     return str(doc.id)

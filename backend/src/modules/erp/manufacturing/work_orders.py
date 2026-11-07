@@ -7,7 +7,7 @@
   應領量 `required_qty` 一律由 `boms.need` 計算；委外工單的材料一律倒扣（`backflush`）。
 - 狀態：`draft → released → in_progress → completed → closed`，另有 `voided`。第一筆領料或
   完工入庫過帳時 `released → in_progress`（`mark_started`）；完工入庫累計達計畫數量時自動
-  `completed`（`add_completed`），作廢那張完工入庫單而累計不足時改回 `in_progress`
+  `completed`（`add_completed`），作廢完工入庫單使自動完工的工單累計不足時改回 `in_progress`
   （`remove_completed`）；`closed`、`voided` 時領料、退料、
   完工入庫的建立與過帳一律 409 `doc_status`（`require_open`）。
 - 作廢：只限沒有已過帳的下游單據（領料、退料、完工入庫、委外發料：凡是登記的單據表有
@@ -160,13 +160,12 @@ def add_completed(ctx: CommandContext, wo: WorkOrderRow, qty: Decimal, day: date
     return Decimal(wo.completed_qty) > Decimal(wo.planned_qty)
 
 
-def remove_completed(ctx: CommandContext, wo: WorkOrderRow, qty: Decimal, day: date) -> None:
-    """完工入庫作廢：扣回完工數量；工單是因這張單自動完工（`completed_on == day` 且沒有
-    提前完工原因）而累計已不足計畫數量時，改回生產中並清除完工日。"""
+def remove_completed(ctx: CommandContext, wo: WorkOrderRow, qty: Decimal) -> None:
+    """完工入庫作廢：扣回完工數量；已完工、沒有提前完工原因（也就是自動完工的）而累計已不足
+    計畫數量時，改回生產中並清除完工日（不論作廢的是不是讓它完工的那一張）。"""
     wo.completed_qty = Decimal(wo.completed_qty) - qty
     if (
         wo.status == COMPLETED
-        and wo.completed_on == day
         and not wo.complete_reason
         and Decimal(wo.completed_qty) < Decimal(wo.planned_qty)
     ):
