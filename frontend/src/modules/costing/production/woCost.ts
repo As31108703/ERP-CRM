@@ -8,9 +8,8 @@ export const COST_PARTS: { key: keyof CostColumns; head: string }[] = [
   { key: "subcontract", head: "委外" },
 ];
 
-/** 四欄合計（分）；後端給的是單一數字時直接用。 */
-export function costTotal(v: CostColumns | number | null | undefined): number {
-  if (typeof v === "number") return v;
+/** 四欄合計（分）；缺欄為 0。 */
+export function costTotal(v: CostColumns | null | undefined): number {
   if (!v) return 0;
   return COST_PARTS.reduce((s, p) => s + (typeof v[p.key] === "number" ? v[p.key] : 0), 0);
 }

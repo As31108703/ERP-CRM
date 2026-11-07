@@ -19,6 +19,9 @@ from src.modules.crm.service import CONFIRMED as QUOTE_CONFIRMED
 # 載入正式版命令的宣告（PRODUCTION_FLOWS 的 module 由命令表推導）
 from src.modules.erp import routers as _erp_routers  # noqa: F401
 from src.modules.erp.common.docs import POSTED
+from src.modules.erp.manufacturing.boms import ACTIVE as BOM_ACTIVE
+from src.modules.erp.manufacturing.work_orders import CLOSED as WO_CLOSED
+from src.modules.erp.manufacturing.work_orders import COMPLETED as WO_COMPLETED
 from src.modules.erp.sales.orders import CLOSED as SALES_CLOSED
 from src.modules.erp.sales.orders import SHIPPED as SALES_SHIPPED
 from src.modules.inventory import router as inventory_router
@@ -230,6 +233,24 @@ def _goods_item(_world: World, item: Record) -> bool:
     return item.get("item_type") not in (None, "service")
 
 
+def _material_and_finished(world: World, item: Record) -> bool:
+    """這一項是未封存的原料或製成品，而且引導開始後建立的商品中，未封存的原料與製成品都有。"""
+    wanted = {"material", "finished"}
+    if item.get("item_type") not in wanted or item.get("archived"):
+        return False
+    have = {
+        r.get("item_type")
+        for r in (world.get("records") or {}).values()
+        if r.get("kind") == "item" and not r.get("archived")
+    }
+    return wanted <= have
+
+
+def _bom_active(_world: World, bom: Record) -> bool:
+    """BOM 目前是使用中（停用或還是草稿都不算）。"""
+    return bom.get("kind") == "mfg_bom" and bom.get("status") == BOM_ACTIVE
+
+
 def _collection(name: str) -> Done:
     def done(_world: World, record: Record) -> bool:
         return record.get("collection") == name
@@ -246,6 +267,19 @@ def _doc_posted(_world: World, doc: Record) -> bool:
     return doc.get("status") == POSTED
 
 
+def _receipt_has_material(_world: World, receipt: Record) -> bool:
+    """進貨單已過帳，而且至少一列是原料。"""
+    return receipt.get("status") == POSTED and "material" in (receipt.get("item_types") or ())
+
+
+def _fg_completes_work_order(world: World, fg: Record) -> bool:
+    """完工入庫單已過帳，而且所屬工單已完工（`completed`）或已結案（`closed`）。"""
+    if fg.get("status") != POSTED:
+        return False
+    order = (world.get("records") or {}).get(fg.get("work_order_id"))
+    return order is not None and order.get("status") in (WO_COMPLETED, WO_CLOSED)
+
+
 def _shipment_completes_order(world: World, shipment: Record) -> bool:
     """出貨單已過帳，而且所屬訂單已全部出貨（`shipped`）或已結案（`closed`）。"""
     if shipment.get("status") != POSTED:
@@ -258,6 +292,8 @@ def _shipment_completes_order(world: World, shipment: Record) -> bool:
 # 「建立公司」是第一步（已完成，見 evaluate.PRODUCTION_WORKSPACE_STEP）。判定依據是 history，
 # 正式模式的版本是 seq。前三步一律出現；`item`、`supplier` 只在可用流程需要時出現
 # （細部設計子專案 2 §5.15「依範本需要的才出現」）。kind 是前端的路由名稱。
+# `bom` 屬於製造模組，只在啟用製造時出現；啟用製造的公司，`item` 改用
+# PRODUCTION_SETUP_VARIANTS 的版本（要同時有原料與製成品）。
 
 PRODUCTION_SETUP_STEPS: tuple[GuideStep, ...] = (
     _step(
@@ -300,7 +336,30 @@ PRODUCTION_SETUP_STEPS: tuple[GuideStep, ...] = (
         "到供應商頁新增一家進貨的廠商，有統一編號就一起填上。",
         _collection("suppliers"),
     ),
+    _step(
+        "bom",
+        "mfg_bom.activate",
+        "erp-mfg-boms",
+        "建立並啟用一個 BOM",
+        "到 BOM 頁替製成品設定需要哪些原料、各要多少，儲存後按「啟用 BOM」。",
+        _bom_active,
+    ),
 )
+
+# 啟用某個模組時取代同 id 設定步驟的版本（模組 → 步驟 id → 步驟）。
+PRODUCTION_SETUP_VARIANTS: dict[str, dict[str, GuideStep]] = {
+    "manufacturing": {
+        "item": _step(
+            "item",
+            "item.create",
+            "erp-items",
+            "建立原料與成品",
+            "到商品頁各新增一項原料與一項製成品（種類選「原物料」與「製成品」），"
+            "之後的 BOM 與工單都會用到。",
+            _material_and_finished,
+        ),
+    },
+}
 
 
 # --- 第二段：業務流程（依此順序列為可用流程） -------------------------------------------------
@@ -521,6 +580,38 @@ PRODUCTION_FLOWS: dict[str, GuideFlow] = {
                 "出貨",
                 "在訂單按「轉出貨」並過帳；可以分次出貨，訂單全部出完才算完成。",
                 _shipment_completes_order,
+            ),
+        ),
+    ),
+    "work-order": GuideFlow(
+        id="work-order",
+        title="完成一張工單",
+        modules=("inventory", "purchasing", "manufacturing"),
+        setup=("item", "supplier", "bom"),
+        steps=(
+            _step(
+                "wo",
+                "work_order.release",
+                "erp-mfg-work-orders",
+                "下達一張工單",
+                "到工單頁替製成品開一張工單，填好數量後按「下達工單」。",
+                _doc_active,
+            ),
+            _step(
+                "material-receipt",
+                "receipt.post",
+                "erp-pur-receipts",
+                "進貨原料",
+                "向供應商進一批原料並過帳（可以由採購單轉進貨）；原料進來才能領料生產。",
+                _receipt_has_material,
+            ),
+            _step(
+                "fg",
+                "fg_receipt.post",
+                "erp-mfg-fg-receipts",
+                "完工入庫",
+                "在工單按「完工入庫」，填好數量與工時後確認；可以分次入庫，工單全部完工才算完成。",
+                _fg_completes_work_order,
             ),
         ),
     ),

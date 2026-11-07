@@ -15,6 +15,7 @@ from src.modules.guide.flows import (
     FLOWS,
     PRODUCTION_FLOWS,
     PRODUCTION_SETUP_STEPS,
+    PRODUCTION_SETUP_VARIANTS,
     SETUP_STEPS,
     GuideFlow,
     GuideStep,
@@ -126,7 +127,8 @@ def evaluate_production(
     """正式模式的判定：不建整份快照，由呼叫端直接查詢 history（`version` 為 seq）與
     result 所指的紀錄（單據帶目前狀態）。可用流程是 PRODUCTION_FLOWS 中模組全部已啟用的流程；
     第一段是 PRODUCTION_SETUP_STEPS 中模組已啟用（或屬於平台功能，例如公司）的步驟，
-    其中被流程引用的設定步驟（例如 `item`、`supplier`）只在有可用流程需要時出現。
+    其中被流程引用的設定步驟（例如 `item`、`supplier`）只在有可用流程需要時出現；
+    已啟用模組在 PRODUCTION_SETUP_VARIANTS 有同 id 的版本時改用該版本（例如製造公司的 `item`）。
     完成條件收到的 world 是 `{"records": records}`（例如出貨單要找所屬訂單）。"""
     if state is None or state.mode != GUIDED:
         return full_view(modules, PRODUCTION_FLOWS)
@@ -135,13 +137,22 @@ def evaluate_production(
     referenced = {sid for f in PRODUCTION_FLOWS.values() for sid in f.setup}
     needed = {sid for f in flows for sid in f.setup}
     setup = [
-        s
+        production_variant(s, modules)
         for s in PRODUCTION_SETUP_STEPS
         if s.module in enabled and (s.id not in referenced or s.id in needed)
     ]
     history = [h for h in history if h["version"] > state.started_version]
     world = {"records": records}
     return _assemble(state, flows, setup, PRODUCTION_WORKSPACE_STEP, world, records, history)
+
+
+def production_variant(step: GuideStep, modules: list[str]) -> GuideStep:
+    """已啟用模組（依 `modules` 的順序）宣告的同 id 版本；沒有時是原本的步驟。"""
+    for module in modules:
+        variant = PRODUCTION_SETUP_VARIANTS.get(module, {}).get(step.id)
+        if variant is not None:
+            return variant
+    return step
 
 
 def _assemble(

@@ -32,7 +32,9 @@ export function rowsKey(rows: ComponentRow[]): string {
   return JSON.stringify(rows.map((r) => [r.item_id, r.text, r.values, r.backflush]));
 }
 
-const filled = (r: ComponentRow): boolean => Boolean(r.item_id || r.text.trim() || Object.values(r.values).some((v) => v.trim()));
+/** 有內容的列：選了商品、輸入了編號，或有欄位和新列的預設值不同（只帶預設值的空白列不算）。 */
+const filled = (r: ComponentRow, defaults: Record<string, string> = {}): boolean =>
+  Boolean(r.item_id || r.text.trim() || Object.entries(r.values).some(([k, v]) => v.trim() && v.trim() !== (defaults[k] ?? "").trim()));
 
 /**
  * 輸入了編號或條碼卻沒有選定商品的列，以一次批次查詢完全相符帶入（找不到的標紅，不做模糊比對）。
@@ -57,11 +59,16 @@ export async function resolveComponents(rows: ComponentRow[]): Promise<Component
 
 /**
  * 有內容的列轉成送出的明細：`itemKey` 是商品欄位名稱；數量欄位空白的不送（後端用預設值），
- * 格式不對回傳錯誤訊息。
+ * 格式不對回傳錯誤訊息。`defaults` 是新列預設帶入的值，只有這些值的空白列略過。
  */
-export function componentBody(rows: ComponentRow[], columns: ComponentColumn[], itemKey: string): Record<string, unknown>[] | string {
+export function componentBody(
+  rows: ComponentRow[],
+  columns: ComponentColumn[],
+  itemKey: string,
+  defaults: Record<string, string> = {},
+): Record<string, unknown>[] | string {
   const out: Record<string, unknown>[] = [];
-  const used = rows.filter(filled);
+  const used = rows.filter((r) => filled(r, defaults));
   for (let i = 0; i < used.length; i++) {
     const r = used[i];
     const n = i + 1;

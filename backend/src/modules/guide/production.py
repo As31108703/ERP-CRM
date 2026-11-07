@@ -2,8 +2,9 @@
 
 - history 只取引導步驟用到的 action，且 `seq > started_version`（正式模式的版本就是 seq）；
 - result 所指的紀錄以 id 查詢目前的狀態：公司本身、這家公司的邀請、crm 紀錄（客戶、供應商）、
-  商品，以及登記過的單據（`docs.doc_tables()`，帶 `status` 與是否已生效 `active`）；
-  出貨單所屬的訂單一併查出（`order_id`），判定「訂單全部出貨」；
+  商品（型別與是否封存）、BOM（狀態），以及登記過的單據（`docs.doc_tables()`，帶 `status` 與
+  是否已生效 `active`）；出貨單所屬的訂單、完工入庫單所屬的工單一併查出（`order_id`、
+  `work_order_id`），判定「訂單全部出貨」「工單已完工」；進貨單另帶明細的商品型別（`item_types`）；
 - `cost_close_hint`：今天所在月份晚於開帳月、而開帳月還沒結算時為 true，只是提示，不列入完成條件。
 """
 
@@ -21,20 +22,29 @@ from src.modules.erp.common import docs
 from src.modules.erp.costing import api as costing_api
 from src.modules.erp.costing.compute import month_of
 from src.modules.erp.inventory.entity import ItemRow
+from src.modules.erp.manufacturing.entity import MfgBomRow
+from src.modules.erp.purchasing.entity import ReceiptLineRow, ReceiptRow
 from src.modules.guide.entity import GUIDED, GuideStateRow
 from src.modules.guide.evaluate import evaluate_production
-from src.modules.guide.flows import PRODUCTION_FLOWS, PRODUCTION_SETUP_STEPS
+from src.modules.guide.flows import (
+    PRODUCTION_FLOWS,
+    PRODUCTION_SETUP_STEPS,
+    PRODUCTION_SETUP_VARIANTS,
+)
 from src.platform.context import HistoryRow, WorkspaceRow
 from src.platform.events import TAIPEI
 
 _ACTIONS = tuple(
     sorted(
         {s.action for s in PRODUCTION_SETUP_STEPS}
+        | {s.action for v in PRODUCTION_SETUP_VARIANTS.values() for s in v.values()}
         | {s.action for f in PRODUCTION_FLOWS.values() for s in f.steps}
     )
 )
 # 單據之間的關聯欄位：查出這些欄位所指的單據（例如出貨單 → 訂單）
-_LINKS = ("order_id",)
+_LINKS = ("order_id", "work_order_id")
+_RECEIPT_KIND = ReceiptRow.__tablename__
+_BOM_KIND = MfgBomRow.__tablename__
 
 
 def _history(db: Session, workspace: WorkspaceRow, since: int) -> list[dict[str, Any]]:
@@ -106,13 +116,26 @@ def _records(
     for invitation_id in invitations:
         records[str(invitation_id)] = {"id": str(invitation_id)}
     items = db.exec(
-        select(ItemRow.id, ItemRow.item_type).where(
+        select(ItemRow.id, ItemRow.item_type, ItemRow.archived_at).where(
             ItemRow.workspace_id == workspace.id, col(ItemRow.id).in_(ids)
         )
     )
-    for item_id, item_type in items:
-        records[str(item_id)] = {"id": str(item_id), "item_type": item_type}
+    for item_id, item_type, archived_at in items:
+        records[str(item_id)] = {
+            "id": str(item_id),
+            "kind": "item",
+            "item_type": item_type,
+            "archived": archived_at is not None,
+        }
+    boms = db.exec(
+        select(MfgBomRow.id, MfgBomRow.status).where(
+            MfgBomRow.workspace_id == workspace.id, col(MfgBomRow.id).in_(ids)
+        )
+    )
+    for bom_id, status in boms:
+        records[str(bom_id)] = {"id": str(bom_id), "kind": _BOM_KIND, "status": status}
     found = _docs(db, workspace, ids)
+    _receipt_item_types(db, workspace, found)
     linked = {
         uuid.UUID(value)
         for record in found.values()
@@ -122,6 +145,33 @@ def _records(
     records.update(_docs(db, workspace, sorted(linked)))
     records.update(found)
     return records
+
+
+def _receipt_item_types(
+    db: Session, workspace: WorkspaceRow, found: dict[str, dict[str, Any]]
+) -> None:
+    """進貨單補上明細商品的型別（`item_types`，排序後的清單）。"""
+    receipts = [uuid.UUID(r["id"]) for r in found.values() if r["kind"] == _RECEIPT_KIND]
+    if not receipts:
+        return
+    for record in found.values():
+        if record["kind"] == _RECEIPT_KIND:
+            record["item_types"] = []
+    rows = db.execute(
+        sa_select(ReceiptLineRow.doc_id, ItemRow.item_type)
+        .join(
+            ItemRow,
+            (ItemRow.workspace_id == ReceiptLineRow.workspace_id)
+            & (ItemRow.id == ReceiptLineRow.item_id),
+        )
+        .where(
+            ReceiptLineRow.workspace_id == workspace.id,
+            col(ReceiptLineRow.doc_id).in_(receipts),
+        )
+        .distinct()
+    )
+    for doc_id, item_type in rows:
+        found[str(doc_id)]["item_types"] = sorted({*found[str(doc_id)]["item_types"], item_type})
 
 
 def cost_close_hint(db: Session, workspace: WorkspaceRow) -> bool:

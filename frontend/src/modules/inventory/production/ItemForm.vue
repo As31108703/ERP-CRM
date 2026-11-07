@@ -40,7 +40,7 @@ const f = reactive({
   default_supplier_id: props.item?.default_supplier_id ?? "",
 });
 const supplierName = ref<string | null>(null);
-const { options } = useErpOptions();
+const { options, loaded: optionsLoaded } = useErpOptions();
 /** 商品種類選項：後端給的清單；修改既有商品時一定包含它目前的種類（以輸出的名稱顯示）。 */
 const typeOptions = computed(() => {
   const list = [...options.value.item_types];
@@ -73,8 +73,13 @@ const bundle = ref<{ key: number; id: string | null; text: string; qty: string }
 );
 let nextKey = 100;
 const error = ref("");
-/** 有沒有庫存取自後端選項的 `stocked`；選項還沒讀到、或清單沒有這個種類時當作有庫存。 */
-const stocked = computed(() => options.value.item_types.find((o) => o.value === f.item_type)?.stocked !== false);
+/**
+ * 有沒有庫存取自後端選項的 `stocked`。選項還沒讀到時（`stockKnown` 為 false）先不顯示庫存相關欄位，
+ * 儲存時也不送這些欄位（不會把既有商品的批號管理等設定改掉）。讀到之後清單沒有這個種類時
+ * （例如停用製造模組後的半成品）當作有庫存。
+ */
+const stockKnown = computed(() => optionsLoaded.value);
+const stocked = computed(() => stockKnown.value && options.value.item_types.find((o) => o.value === f.item_type)?.stocked !== false);
 
 function addLine(): void {
   bundle.value.push({ key: nextKey++, id: null, text: "", qty: "1" });
@@ -83,7 +88,7 @@ if (f.item_type === "bundle" && bundle.value.length === 0) addLine();
 
 function onType(): void {
   if (f.item_type === "bundle" && bundle.value.length === 0) addLine();
-  if (!stocked.value) f.lot_tracked = false;
+  if (stockKnown.value && !stocked.value) f.lot_tracked = false;
 }
 
 function body(): Record<string, unknown> | string {
@@ -92,8 +97,8 @@ function body(): Record<string, unknown> | string {
     tax_type: f.tax_type,
     barcode: f.barcode.trim() || null,
     allow_fraction: f.allow_fraction,
-    lot_tracked: stocked.value && f.lot_tracked,
   };
+  if (stockKnown.value) b.lot_tracked = stocked.value && f.lot_tracked;
   if (!b.name) return "請填寫商品名稱。";
   if (f.code.trim()) b.code = f.code.trim();
   if (f.stock_unit.trim()) b.stock_unit = f.stock_unit.trim();
@@ -125,7 +130,7 @@ function body(): Record<string, unknown> | string {
   if (stocked.value && f.lot_tracked) {
     if (days !== "" && (!/^\d+$/.test(days) || Number(days) < 1 || Number(days) > 36500)) return "保存期限請填 1 到 36500 的整數天數。";
     b.shelf_life_days = days === "" ? null : Number(days);
-  } else if (props.item?.shelf_life_days != null) b.shelf_life_days = null;
+  } else if (stockKnown.value && props.item?.shelf_life_days != null) b.shelf_life_days = null;
   if (f.item_type === "bundle") {
     const lines = bundle.value.filter((l) => l.id || l.text);
     if (lines.length === 0 || lines.some((l) => !l.id)) return "組合商品要選好每一個組成商品。";

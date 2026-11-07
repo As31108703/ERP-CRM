@@ -21,6 +21,14 @@ export function januaryOf(d = new Date()): string {
   return `${d.getFullYear()}01`;
 }
 
+/**
+ * 查詢區間的起訖檢查：兩邊都有值而「從」晚於「到」時回傳說明，否則空字串。
+ * 日期（YYYY-MM-DD）與月份（YYYYMM）都是固定寬度，字串比較即是先後比較。
+ */
+export function rangeError(from: string, to: string): string {
+  return from && to && from > to ? "「從」不能晚於「到」，請調整查詢區間。" : "";
+}
+
 /** 空值不放進查詢字串；`format` 放最後。 */
 export function reportQuery(q: Record<string, string>, format?: "json" | "xlsx"): string {
   const p = new URLSearchParams();

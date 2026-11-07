@@ -20,8 +20,11 @@ const props = defineProps<{ rows: WoCostRow[]; allocation: CostAllocation | null
 
 const open = ref<{ row: WoCostRow; parts: Part[] } | null>(null);
 const error = ref("");
+/** 每次點選加一；回應回來時已經點了別列（或收合）就丟掉，不讓慢的回應蓋掉後來的選擇。 */
+let seq = 0;
 
 async function toggle(row: WoCostRow): Promise<void> {
+  const mine = ++seq;
   error.value = "";
   if (open.value?.row.work_order_id === row.work_order_id) {
     open.value = null;
@@ -29,10 +32,10 @@ async function toggle(row: WoCostRow): Promise<void> {
   }
   try {
     const qs = props.query ? `?${props.query}` : "";
-    const res = await get<{ moves?: Part[]; items?: Part[] }>(`/api/v1/costing/periods/${props.month}/work-orders/${encodeURIComponent(row.work_order_id)}${qs}`);
-    open.value = { row, parts: res.moves ?? res.items ?? [] };
+    const res = await get<{ moves?: Part[] }>(`/api/v1/costing/periods/${props.month}/work-orders/${encodeURIComponent(row.work_order_id)}${qs}`);
+    if (mine === seq) open.value = { row, parts: res.moves ?? [] };
   } catch (err) {
-    error.value = erpErrorMessage(err);
+    if (mine === seq) error.value = erpErrorMessage(err);
   }
 }
 </script>

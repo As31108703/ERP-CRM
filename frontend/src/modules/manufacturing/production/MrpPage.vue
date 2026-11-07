@@ -29,12 +29,19 @@ const picked = ref<Set<string>>(new Set());
 /** 轉單時後端說缺預設供應商的商品（`supplier_required` 的 `detail.items`）。 */
 const missingSupplier = ref<Set<string>>(new Set());
 
+/** 「要做什麼」收自製與委外；其他（日後新增、這一版不認得的）種類另列一張卡片，不能勾選轉單。 */
+const MAKE_KINDS = new Set(["make", "subcontract"]);
+const known = (l: MrpLine): boolean => l.kind === "buy" || MAKE_KINDS.has(l.kind);
 const buyLines = computed(() => (run.value?.lines ?? []).filter((l) => l.kind === "buy"));
-const makeLines = computed(() => (run.value?.lines ?? []).filter((l) => l.kind !== "buy"));
+const makeLines = computed(() => (run.value?.lines ?? []).filter((l) => MAKE_KINDS.has(l.kind)));
+const otherLines = computed(() => (run.value?.lines ?? []).filter((l) => !known(l)));
 const cards = computed(() => [
   { key: "buy", title: "要買什麼", empty: "沒有需要採購的商品。", lines: buyLines.value },
   { key: "make", title: "要做什麼", empty: "沒有需要生產或委外的商品。", lines: makeLines.value },
+  ...(otherLines.value.length ? [{ key: "other", title: "其他建議（這個畫面還不能轉單）", empty: "", lines: otherLines.value }] : []),
 ]);
+/** 可以勾選轉單的列：認得的種類、還沒轉過。 */
+const pickable = computed(() => (run.value?.lines ?? []).filter((l) => known(l) && !l.converted));
 const pickedCount = computed(() => picked.value.size);
 
 const runAt = (s: string): string => {
@@ -71,9 +78,15 @@ async function calculate(): Promise<void> {
   await load();
 }
 
+/** 全選（所有可以轉單的列）；已全選時改為全部取消。 */
+function pickAll(): void {
+  const all = pickable.value.map((l) => l.id);
+  picked.value = all.length && all.every((id) => picked.value.has(id)) ? new Set() : new Set(all);
+}
+
 function toggle(l: MrpLine, on: boolean): void {
   const next = new Set(picked.value);
-  if (on && !l.converted) next.add(l.id);
+  if (on && !l.converted && known(l)) next.add(l.id);
   else next.delete(l.id);
   picked.value = next;
 }
@@ -144,13 +157,14 @@ onMounted(() => void load());
                 v-if="canWrite"
                 type="checkbox"
                 :checked="picked.has(l.id)"
-                :disabled="!!l.converted"
+                :disabled="!!l.converted || !known(l)"
                 :aria-label="`轉單 ${itemLabel(l.code, l.name)}`"
                 :data-testid="`mrp-pick-${l.id}`"
                 @change="toggle(l, ($event.target as HTMLInputElement).checked)"
               />
               <span class="ppage__name">{{ itemLabel(l.code, l.name) }}</span>
               <span v-if="l.kind === 'subcontract'" class="badge" data-testid="mrp-subcontract">委外</span>
+              <span v-else-if="!known(l)" class="badge" data-testid="mrp-kind">{{ l.kind_label ?? l.kind }}</span>
               <span v-if="l.late" class="badge mrp-late" data-testid="mrp-late">已落後</span>
             </label>
             <span class="ppage__meta num">{{ fmtQty(l.qty) }} {{ l.unit ?? "" }}</span>
@@ -170,6 +184,7 @@ onMounted(() => void load());
       <section class="ppage__section">
         <p v-if="error" class="ppage__error" role="alert" data-testid="mrp-error">{{ error }}</p>
         <div v-if="canWrite" class="ppage__actions">
+          <button type="button" class="btn" :disabled="store.busy || !pickable.length" data-testid="mrp-pick-all" @click="pickAll">{{ pickable.length && pickable.every((l) => picked.has(l.id)) ? "全部取消" : "全選" }}</button>
           <button type="button" class="btn btn--primary" :disabled="store.busy || !pickedCount" data-testid="mrp-convert" @click="convert">一鍵轉單（{{ pickedCount }} 項）</button>
         </div>
         <p v-if="done" class="ppage__meta" role="status" data-testid="mrp-done">

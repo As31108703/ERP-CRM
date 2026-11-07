@@ -9,7 +9,7 @@ import PageHead from "../../shared/PageHead.vue";
 import { erpErrorMessage } from "../../shared/production/errors";
 import { docPath } from "../../shared/production/routes";
 import "../../shared/production/erp.css";
-import { fetchWipLedger, januaryOf, reportQuery, thisMonth, wipXlsxUrl, type WipQuery } from "./mfgReports";
+import { fetchWipLedger, januaryOf, rangeError, reportQuery, thisMonth, wipXlsxUrl, type WipQuery } from "./mfgReports";
 
 /**
  * 在製品明細帳：已結算月份每張工單的期初、本月投入（料、工、費、委外）、轉出、生產損失與期末在製成本。
@@ -32,7 +32,11 @@ const printTo = computed(() => `/erp/manufacturing/wip-ledger/print?${reportQuer
 
 async function load(): Promise<void> {
   const mine = ++seq;
-  error.value = "";
+  error.value = rangeError(query.value.from, query.value.to);
+  if (error.value) {
+    loading.value = false;
+    return;
+  }
   loading.value = true;
   try {
     const res = await fetchWipLedger(query.value);
@@ -45,6 +49,8 @@ async function load(): Promise<void> {
 }
 
 async function exportXlsx(): Promise<void> {
+  error.value = rangeError(query.value.from, query.value.to);
+  if (error.value) return;
   const msg = await downloadFile(wipXlsxUrl(query.value), `在製品明細帳_${query.value.from}-${query.value.to}.xlsx`);
   if (msg) error.value = msg;
 }
@@ -67,7 +73,7 @@ onMounted(() => void load());
         <button type="submit" class="btn btn--primary" data-testid="wip-search">查詢</button>
       </form>
       <p v-if="workOrderId" class="ppage__meta">只看一張工單。<button type="button" class="btn btn--sm btn--ghost" data-testid="wip-all" @click="showAll">顯示全部工單</button></p>
-      <p v-if="error" class="ppage__error" role="alert">{{ error }}</p>
+      <p v-if="error" class="ppage__error" role="alert" data-testid="wip-error">{{ error }}</p>
       <template v-if="rows">
         <div class="ppage__actions">
           <RouterLink :to="printTo" class="btn" data-testid="wip-print">列印版面</RouterLink>
