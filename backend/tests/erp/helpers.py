@@ -42,6 +42,9 @@ STORE_SALES = "/api/v1/retail/store-sales"
 IMPORTS = "/api/v1/imports"
 PERIODS = "/api/v1/costing/periods"
 BOMS = "/api/v1/manufacturing/boms"
+WORK_ORDERS = "/api/v1/manufacturing/work-orders"
+ISSUES = "/api/v1/manufacturing/issues"
+MAT_RETURNS = "/api/v1/manufacturing/returns"
 
 
 class ErpUser(User):
@@ -287,6 +290,26 @@ class ErpUser(User):
             res = self.verb(BOMS, bom_id, "activate")
             assert res.status_code == 200, res.text
         return bom_id
+
+    # --- 工單與領料（第二段 Task 3） ----------------------------------------------------
+
+    def work_order(self, item_id: str, qty: str, *, release: bool = True, **fields: Any) -> str:
+        """建立工單（`fields` 是其他表頭欄位，例如 `materials`），預設一併下達；回傳工單 id。"""
+        wo = self.create_doc(WORK_ORDERS, {"item_id": item_id, "planned_qty": qty, **fields})
+        if release:
+            res = self.verb(WORK_ORDERS, wo, "release")
+            assert res.status_code == 200, res.text
+        return wo
+
+    def issue(self, wo_id: str, lines: list[dict[str, Any]] | None = None) -> str:
+        """由工單建立領料單並過帳；`lines` 為 None 時用工單帶入的數量。回傳領料單 id。"""
+        body: dict[str, Any] = {"source_kind": "mfg_work_order", "source_id": wo_id}
+        if lines is not None:
+            body["lines"] = lines
+        doc_id = self.create_doc(ISSUES, body)
+        res = self.verb(ISSUES, doc_id, "post")
+        assert res.status_code == 200, res.text
+        return doc_id
 
 
 @contextmanager

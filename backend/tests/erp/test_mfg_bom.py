@@ -56,7 +56,12 @@ def test_manufacturing_template_enables_module(
         with pytest.raises(Problem) as exc:
             commands.require_available(prod_settings, action, "manufacturing")
         assert exc.value.code == NOT_AVAILABLE
-    for path in ("/api/v1/manufacturing/work-orders", "/api/v1/manufacturing/work-orders/x/start"):
+    # 模擬版其餘的工單路由（正式版的工單只有 release、complete、close、void）
+    for path in (
+        "/api/v1/manufacturing/work-orders/x/start",
+        "/api/v1/manufacturing/work-orders/x/reserve",
+        "/api/v1/manufacturing/work-orders/x/cancel",
+    ):
         assert error(prod.post(path, content=b"{}")) == (404, NOT_AVAILABLE)
     # 模擬模式的 bom.create 路由照舊（沒有 Origin 時由模擬版的管線擋下）
     assert error(client.post(BOMS, content=b"{}")) == (403, "origin_invalid")
@@ -301,6 +306,26 @@ def test_explode_two_levels_and_cost_visibility(
     assert error(owner.get(f"{EXPLODE}?item_id={fg}&qty=abc")) == (422, "quantity_invalid")
     assert error(owner.get(f"{EXPLODE}?item_id={fg}&qty=1.5")) == (422, "quantity_fraction")
     assert error(owner.get(f"{EXPLODE}?item_id=nope&qty=1")) == (404, "record_missing")
+
+
+def test_explode_rejects_absurd_quantities(owner: ErpUser):
+    """極大的數量（逐階相乘超出數量範圍）或位數過多的數量回 422 quantity_invalid，不是 500。"""
+    _maker(owner)
+    fg = owner.item("成品", item_type="finished")
+    semi = owner.item("半成品", item_type="semi", allow_fraction=True)
+    steel = owner.item("鋼材", item_type="material", allow_fraction=True)
+    owner.bom(fg, [_line(semi, "1000")], base_qty="0.0001")
+    owner.bom(semi, [_line(steel, "1000")], base_qty="0.0001")
+    # 第一階 1 × 1000 ÷ 0.0001 = 10^7 可以；第二階 10^14 超出 NUMERIC(18,4)
+    for qty in ("1", "99999999999999"):
+        res = owner.get(f"{EXPLODE}?item_id={fg}&qty={qty}")
+        assert error(res) == (422, "quantity_invalid"), res.text
+    for qty in ("1" + "0" * 40, "0." + "0" * 40 + "1", "1e99999", "9" * 5000):
+        res = owner.get(f"{EXPLODE}?item_id={fg}&qty={qty}")
+        assert error(res) == (422, "quantity_invalid"), res.text
+    # 一般的數量照常展開
+    out = owner.ok(owner.get(f"{EXPLODE}?item_id={semi}&qty=0.001"))
+    assert out["totals"][0]["qty"] == "10000"
 
 
 def test_cross_company_components_hidden(erp_app: TestClient, prod_engine: Engine, owner: ErpUser):
