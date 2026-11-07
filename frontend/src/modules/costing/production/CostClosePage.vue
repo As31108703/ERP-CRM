@@ -133,6 +133,15 @@ function conversion(): Record<string, number> | string {
   return { labor_minor: l, overhead_minor: o };
 }
 
+/** 試算與鑽取的查詢字串：未結算月份的工單成本隨工費改變，鑽取要帶同樣的工費。 */
+function conversionQuery(conv: Record<string, number>): string {
+  return new URLSearchParams(Object.entries(conv).map(([k, v]) => [k, String(v)])).toString();
+}
+const drillQuery = computed(() => {
+  const conv = conversion();
+  return typeof conv === "string" ? "" : conversionQuery(conv);
+});
+
 async function next(): Promise<void> {
   error.value = "";
   const keys = stepKeys.value;
@@ -144,7 +153,7 @@ async function next(): Promise<void> {
       return;
     }
     laborError.value = "";
-    const qs = new URLSearchParams(Object.entries(conv).map(([k, v]) => [k, String(v)])).toString();
+    const qs = conversionQuery(conv);
     try {
       const res = await get<{ items: PreviewItem[]; work_orders?: WoCostRow[]; allocation?: CostAllocation | null }>(`${API}/${month.value}/preview${qs ? `?${qs}` : ""}`);
       preview.value = res.items;
@@ -169,7 +178,8 @@ async function open(item: PreviewItem): Promise<void> {
     return;
   }
   try {
-    const res = await get<{ moves?: Move[]; items?: Move[] }>(`${API}/${month.value}/items/${encodeURIComponent(item.item_id)}`);
+    const qs = drillQuery.value;
+    const res = await get<{ moves?: Move[]; items?: Move[] }>(`${API}/${month.value}/items/${encodeURIComponent(item.item_id)}${qs ? `?${qs}` : ""}`);
     drill.value = { item, moves: res.moves ?? res.items ?? [] };
   } catch (err) {
     error.value = erpErrorMessage(err);
@@ -351,7 +361,7 @@ onMounted(() => void loadPeriods());
             </li>
           </ul>
         </div>
-        <WorkOrderCostTable v-if="hasMfg" :rows="woCosts" :allocation="allocation" :month="month" />
+        <WorkOrderCostTable v-if="hasMfg" :rows="woCosts" :allocation="allocation" :month="month" :query="drillQuery" />
       </template>
 
       <template v-else>

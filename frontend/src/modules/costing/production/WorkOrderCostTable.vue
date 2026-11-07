@@ -11,11 +11,12 @@ import { COST_PARTS, costPart, costTotal } from "./woCost";
 
 /**
  * 成本結算第 3 步的工單成本表：每張工單的期初、本月投入（料、工、費、委外）、轉出、生產損失、期末。
- * 分攤說明（`allocation.notice`）顯示在表上方；點一列看組成那些數字的異動與單據。
+ * 分攤說明（`allocation.notice`）顯示在表上方，轉為生產損失的說明（`notice`）列在表下方；
+ * 點一列看組成那些數字的異動與單據（`query` 是試算用的工費，鑽取帶同樣的值）。
  */
 interface Part { doc_kind?: string | null; doc_id?: string | null; doc_no?: string | null; doc_date?: string | null; label?: string | null; qty?: string | null; value_minor?: number | null }
 
-const props = defineProps<{ rows: WoCostRow[]; allocation: CostAllocation | null; month: string }>();
+const props = defineProps<{ rows: WoCostRow[]; allocation: CostAllocation | null; month: string; query?: string }>();
 
 const open = ref<{ row: WoCostRow; parts: Part[] } | null>(null);
 const error = ref("");
@@ -27,7 +28,8 @@ async function toggle(row: WoCostRow): Promise<void> {
     return;
   }
   try {
-    const res = await get<{ moves?: Part[]; items?: Part[] }>(`/api/v1/costing/periods/${props.month}/work-orders/${encodeURIComponent(row.work_order_id)}`);
+    const qs = props.query ? `?${props.query}` : "";
+    const res = await get<{ moves?: Part[]; items?: Part[] }>(`/api/v1/costing/periods/${props.month}/work-orders/${encodeURIComponent(row.work_order_id)}${qs}`);
     open.value = { row, parts: res.moves ?? res.items ?? [] };
   } catch (err) {
     error.value = erpErrorMessage(err);
@@ -73,6 +75,9 @@ async function toggle(row: WoCostRow): Promise<void> {
         </tbody>
       </table>
     </div>
+    <template v-for="r in rows" :key="`notice-${r.work_order_id}`">
+      <p v-if="r.notice" class="erp-void" role="status" data-testid="wo-cost-notice">{{ r.notice }}</p>
+    </template>
     <p v-if="error" class="ppage__error" role="alert">{{ error }}</p>
     <div v-if="open" class="erp-void" data-testid="wo-cost-drill">
       <h3>{{ open.row.doc_no }}　成本組成</h3>

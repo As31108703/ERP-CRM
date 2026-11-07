@@ -780,6 +780,8 @@ export interface WoCostRow {
   end: CostColumns;
   fg_qty?: string;
   hours?: string;
+  /** 本月沒有完工入庫而轉為生產損失時的說明（後端文字）。 */
+  notice?: string | null;
 }
 
 export interface CostAllocation {

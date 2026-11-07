@@ -7,6 +7,8 @@
   （後四者需要 `If-Match-Record`）
 - `GET …/daily-report?from=&to=&format=json|xlsx` → 生產日報表（見 `daily_report`；區間最多
   92 天，否則 422 `payload_invalid`；`format=xlsx` 下載試算表）
+- `GET …/wip-ledger?from=YYYYMM&to=YYYYMM&work_order_id=&format=json|xlsx` → 在製品明細帳
+  （見 `wip_ledger`；只列已結算月份；讀取需要 `cost:read`）
 
 讀取需要 `manufacturing:read`，寫入需要 `manufacturing:write`。模擬版的路徑
 `POST /api/v1/manufacturing/boms` 相同：正式模式的 router 先掛（`app.create_app`），所以
@@ -20,12 +22,13 @@ from fastapi import APIRouter, Depends, Query, Response
 
 from src.core.problem import Problem
 from src.modules.erp.common import master, routes
-from src.modules.erp.costing import reports
-from src.modules.erp.manufacturing import boms, daily_report, explode
+from src.modules.erp.costing import compute, reports
+from src.modules.erp.manufacturing import boms, daily_report, explode, wip_ledger
 from src.platform import commands
 from src.platform.commands import Command
 from src.platform.context import CommandContext
 from src.platform.pipeline import company_read
+from src.platform.records import parse_id
 
 MODULE = "manufacturing"
 WRITE = "manufacturing:write"
@@ -42,6 +45,7 @@ commands.register_production(
 router = APIRouter(prefix="/api/v1/manufacturing")
 Gate = Depends(commands.available(MODULE))
 Read = Depends(company_read("manufacturing:read"))
+CostRead = Depends(company_read("cost:read"))
 
 
 def _add(path: str, method: str, action: str, fn: master.CommandFn, *, versioned: bool) -> None:
@@ -103,4 +107,30 @@ def read_daily_report(
     if kind == "xlsx":
         name = f"生產日報表_{data['from']}_{data['to']}.xlsx"
         return reports.download(daily_report.xlsx(data), "daily-report.xlsx", name)
+    return data
+
+
+def _report_month(value: str | None) -> str:
+    if value is None or value == "":
+        raise Problem(422, "query_invalid", "請選擇月份區間")
+    return compute.parse_month(value)
+
+
+@router.get("/wip-ledger", dependencies=[Gate], response_model=None)
+def read_wip_ledger(
+    ctx: CommandContext = CostRead,
+    from_: str | None = Query(None, alias="from"),
+    to: str | None = None,
+    work_order_id: str | None = None,
+    format: str | None = None,
+) -> dict[str, Any] | Response:
+    master.require_module(ctx, MODULE)
+    kind = reports.report_format(format)
+    wo = parse_id(work_order_id) if work_order_id else None
+    if work_order_id and wo is None:
+        raise Problem(422, "query_invalid", "查詢條件不正確")
+    data = wip_ledger.ledger(ctx, _report_month(from_), _report_month(to), wo)
+    if kind == "xlsx":
+        name = f"在製品明細帳_{data['from']}_{data['to']}.xlsx"
+        return reports.download(wip_ledger.xlsx(data), "wip-ledger.xlsx", name)
     return data
