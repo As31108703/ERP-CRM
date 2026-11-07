@@ -728,3 +728,105 @@ export interface WoMaterialOut {
   sent_qty: string;
   notes?: string | null;
 }
+
+/** MRP 建議的一列（`GET /api/v1/manufacturing/mrp/runs/latest`）。`kind` 是補貨方式：`buy`、`make`、`subcontract`。 */
+export interface MrpLine {
+  id: string;
+  kind: string;
+  item_id: string;
+  code?: string | null;
+  name?: string | null;
+  unit?: string | null;
+  qty: string;
+  due_date: string | null;
+  release_date: string | null;
+  late: boolean;
+  supplier_id?: string | null;
+  supplier_name?: string | null;
+  reason: string;
+  /** 還沒下達或確認的草稿（不計入供給），只提示。 */
+  drafts: { kind: string; doc_no: string }[];
+  /** 已轉成的單據；`kind` 是單據種類（例如 `pur_order`、`mfg_work_order`）。 */
+  converted: { kind: string; id: string; doc_no: string } | null;
+}
+
+export interface MrpRun {
+  id: string;
+  run_at: string;
+  run_by_name?: string | null;
+  /** 計算後公司又有新的異動（庫存或訂單變了）。 */
+  stale: boolean;
+  lines: MrpLine[];
+}
+
+/** 工單成本的四欄（金額皆為分）。 */
+export interface CostColumns {
+  material: number;
+  labor: number;
+  overhead: number;
+  subcontract: number;
+}
+
+/** 成本結算預覽的工單成本列（`preview.work_orders`）。 */
+export interface WoCostRow {
+  work_order_id: string;
+  doc_no: string;
+  item_id?: string;
+  item_name?: string | null;
+  open: CostColumns;
+  in: CostColumns;
+  out: CostColumns;
+  loss_minor: number;
+  end: CostColumns;
+  fg_qty?: string;
+  hours?: string;
+}
+
+export interface CostAllocation {
+  basis: "hours" | "material" | null;
+  notice: string | null;
+}
+
+/** 成本結算檢查的製造部分（`checks.manufacturing`）。 */
+export interface CostChecksManufacturing {
+  enabled: boolean;
+  conversion_defaults: { labor_minor: number; overhead_minor: number } | null;
+  wip_open: { work_order_id: string; doc_no: string; item_name?: string | null }[];
+  subcontract_fee_missing: { fg_receipt_id: string; doc_no: string; work_order_no?: string | null }[];
+}
+
+/** 在製品明細帳的一列（`GET /api/v1/manufacturing/wip-ledger`，只列已結算月份）。`open`、`out`、`end` 可能是四欄或合計。 */
+export interface WipLedgerRow {
+  yyyymm: string;
+  work_order_id: string;
+  doc_no: string;
+  item_name?: string | null;
+  open: CostColumns | number;
+  in: CostColumns;
+  out: CostColumns | number;
+  loss_minor: number;
+  end: CostColumns | number;
+}
+
+/** 生產日報表（`GET /api/v1/manufacturing/daily-report`）。 */
+export interface DailyMaterial {
+  item_id: string;
+  name: string;
+  qty: string;
+  unit?: string | null;
+}
+
+export interface DailyReportRow {
+  work_order_id: string;
+  doc_no: string;
+  item_id: string;
+  item_name: string;
+  issued: DailyMaterial[];
+  returned: DailyMaterial[];
+  fg_qty: string;
+  labor_hours: string | null;
+}
+
+export interface DailyReport {
+  days: { date: string; rows: DailyReportRow[] }[];
+}
