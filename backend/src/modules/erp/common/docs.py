@@ -187,10 +187,6 @@ def require_status(doc: Any, *allowed: str, verb: str) -> None:
         )
 
 
-def is_draft(doc: Any) -> bool:
-    return doc.status in table_of(doc).draft_statuses
-
-
 def touch(ctx: CommandContext, doc: Any) -> None:
     """紀錄版本加 1、更新時間。每個改到單據的命令都呼叫一次。"""
     doc.row_version += 1
@@ -198,7 +194,7 @@ def touch(ctx: CommandContext, doc: Any) -> None:
     ctx.db.add(doc)
 
 
-def _account_id(ctx: CommandContext) -> uuid.UUID | None:
+def account_id(ctx: CommandContext) -> uuid.UUID | None:
     """建立、過帳、作廢的人：帳號身分是操作的帳號；系統身分（背景工作、搬遷）是代表的帳號。"""
     if ctx.account is not None:
         return ctx.account.id
@@ -216,7 +212,7 @@ def new_doc[T: SQLModel](
         doc_no=next_doc_no(ctx, table.code, doc_date),
         doc_date=doc_date,
         status=table.draft_statuses[0],
-        created_by=_account_id(ctx),
+        created_by=account_id(ctx),
         created_at=ctx.now,
         updated_at=ctx.now,
         **fields,
@@ -248,7 +244,7 @@ def replace_lines(
 def mark_posted(ctx: CommandContext, doc: Any, status: str = POSTED) -> None:
     doc.status = status
     doc.posted_at = ctx.now
-    doc.posted_by = _account_id(ctx)
+    doc.posted_by = account_id(ctx)
     touch(ctx, doc)
 
 
@@ -267,7 +263,7 @@ def void_reason(value: object) -> str:
 def mark_voided(ctx: CommandContext, doc: Any, reason: str) -> None:
     doc.status = table_of(doc).void_status
     doc.voided_at = ctx.now
-    doc.voided_by = _account_id(ctx)
+    doc.voided_by = account_id(ctx)
     doc.void_reason = void_reason(reason)
     touch(ctx, doc)
 

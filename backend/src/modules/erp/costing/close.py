@@ -160,12 +160,6 @@ def _period(ctx: CommandContext, company_id: uuid.UUID, yyyymm: str) -> CostPeri
     return row
 
 
-def _account_id(ctx: CommandContext) -> uuid.UUID | None:
-    if ctx.account is not None:
-        return ctx.account.id
-    return ctx.on_behalf_of_account_id
-
-
 def close(ctx: CommandContext, body: dict[str, Any], yyyymm: str) -> str:
     company = ctx.require_workspace()
     month = compute.parse_month(yyyymm)
@@ -186,7 +180,7 @@ def close(ctx: CommandContext, body: dict[str, Any], yyyymm: str) -> str:
     period = _period(ctx, company.id, month)
     period.status = api.CLOSED
     period.closed_at = ctx.now
-    period.closed_by = _account_id(ctx)
+    period.closed_by = docs.account_id(ctx)
     period.row_version += 1
     period.updated_at = ctx.now
     ctx.db.flush()

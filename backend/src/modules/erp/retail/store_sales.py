@@ -35,10 +35,10 @@ from sqlalchemy import delete, select, text
 from src.core.problem import Problem
 from src.core.tax import TAX_TYPES, split_inclusive
 from src.modules.erp import date_guard, store_invoice_hooks
-from src.modules.erp.common import docs
+from src.modules.erp.common import docs, reversal
 from src.modules.erp.common.visibility import can_see_cost
 from src.modules.erp.costing import api as costing
-from src.modules.erp.inventory import availability, bundles, ledger
+from src.modules.erp.inventory import availability, bundles, ledger, lots
 from src.modules.erp.inventory import doc_lines as dl
 from src.modules.erp.inventory.entity import ItemRow
 from src.modules.erp.retail.entity import (
@@ -50,7 +50,6 @@ from src.modules.erp.retail.entity import (
 from src.modules.erp.store_invoice_hooks import RegisterResult, StoreSaleInvoice
 from src.platform import audit, events
 from src.platform.context import CommandContext
-from src.platform.events import BusinessEventRow
 
 KIND = "rtl_store_sale"
 PREFIX = "store_sale"
@@ -106,14 +105,6 @@ def latest_lot(ctx: CommandContext, item_id: uuid.UUID) -> uuid.UUID | None:
     ).scalar_one_or_none()
 
 
-_FEFO = text(
-    "SELECT l.id, b.qty FROM inv_balance b "
-    "JOIN inv_lot l ON l.workspace_id = b.workspace_id AND l.id::text = b.lot_key "
-    "WHERE b.workspace_id = :c AND b.item_id = :i AND b.warehouse_id = :w AND b.qty > 0 "
-    "ORDER BY l.expiry_date ASC NULLS LAST, l.received_on, l.created_at, l.lot_no"
-)
-
-
 class _LotPool:
     """同一張單據內批號商品的剩餘量：先到期先出時扣掉前面明細（含組合商品展開的同一單品）
     已經挑走的數量，後面的明細不會重複挑同一批。"""
@@ -129,7 +120,7 @@ class _LotPool:
         if item_id not in self._left:
             company = self.ctx.require_workspace()
             rows = self.ctx.db.execute(
-                _FEFO, {"c": company.id, "i": item_id, "w": self.warehouse_id}
+                lots.FEFO, {"c": company.id, "i": item_id, "w": self.warehouse_id}
             ).all()
             self._left[item_id] = [[lot_id, Decimal(have)] for lot_id, have in rows]
         return self._left[item_id]
@@ -363,32 +354,12 @@ def _negate(values: Any) -> Any:
 
 
 def _emit_reversal(ctx: CommandContext, doc: StoreSaleRow) -> int | None:
-    company = ctx.require_workspace()
-    original = ctx.db.execute(
-        select(BusinessEventRow)
-        .where(BusinessEventRow.company_id == company.id)
-        .where(BusinessEventRow.event_type == EVENT_TYPE)
-        .where(BusinessEventRow.doc_kind == KIND)
-        .where(BusinessEventRow.doc_id == doc.id)
-        .where(BusinessEventRow.reverses_event_id.is_(None))  # type: ignore[union-attr]
-        .order_by(BusinessEventRow.id.desc())  # type: ignore[attr-defined]
-        .limit(1)
-    ).scalar_one_or_none()
-    if original is None:
-        return None
-    payload = dict(original.payload)
-    for key in ("gross_by_tax", "tax_by_tax", "payments"):
-        payload[key] = _negate(payload.get(key))
-    payload["returns_total"] = -int(payload.get("returns_total") or 0)
-    payload["reversal"] = True
-    return events.emit(
-        ctx,
-        EVENT_TYPE,
-        dl.doc_ref(doc),
-        payload,
-        reverses_event_id=original.id,
-        occurred_on=doc.doc_date,
-    )
+    def negate(payload: dict[str, Any]) -> None:
+        for key in ("gross_by_tax", "tax_by_tax", "payments"):
+            payload[key] = _negate(payload.get(key))
+        payload["returns_total"] = -int(payload.get("returns_total") or 0)
+
+    return reversal.emit_reversal(ctx, doc, EVENT_TYPE, negate, doc_kind=KIND)
 
 
 # --- 作廢 -------------------------------------------------------------------------------

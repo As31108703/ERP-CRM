@@ -21,7 +21,7 @@ from typing import Any
 from sqlalchemy import select
 
 from src.modules.erp import date_guard
-from src.modules.erp.common import docs
+from src.modules.erp.common import docs, reversal
 from src.modules.erp.common.qty import format_qty
 from src.modules.erp.inventory import availability, ledger, lots
 from src.modules.erp.inventory import doc_lines as dl
@@ -29,7 +29,6 @@ from src.modules.erp.inventory.entity import ItemRow, WarehouseRow
 from src.modules.erp.inventory.ledger_entity import AdjustLineRow, AdjustRow
 from src.platform import audit, events
 from src.platform.context import CommandContext
-from src.platform.events import BusinessEventRow
 
 KIND = "inv_adjust"
 PREFIX = "adjust"
@@ -92,32 +91,13 @@ def emit_posted(
 
 def emit_reversal(ctx: CommandContext, doc: Any) -> int | None:
     """作廢：找到單據的原事件，寫一筆數量取負、`reversal: true` 的同型別事件。"""
-    company = ctx.require_workspace()
-    original = ctx.db.execute(
-        select(BusinessEventRow)
-        .where(BusinessEventRow.company_id == company.id)
-        .where(BusinessEventRow.event_type == EVENT_TYPE)
-        .where(BusinessEventRow.doc_kind == docs.table_of(doc).kind)
-        .where(BusinessEventRow.doc_id == doc.id)
-        .where(BusinessEventRow.reverses_event_id.is_(None))  # type: ignore[union-attr]
-        .order_by(BusinessEventRow.id.desc())  # type: ignore[attr-defined]
-        .limit(1)
-    ).scalar_one_or_none()
-    if original is None:
-        return None
-    payload = dict(original.payload)
-    payload["lines"] = [
-        {**line, "qty": format_qty(-Decimal(line["qty"]))} for line in payload.get("lines", [])
-    ]
-    payload["reversal"] = True
-    return events.emit(
-        ctx,
-        EVENT_TYPE,
-        dl.doc_ref(doc),
-        payload,
-        reverses_event_id=original.id,
-        occurred_on=doc.doc_date,
-    )
+
+    def negate(payload: dict[str, Any]) -> None:
+        payload["lines"] = [
+            {**line, "qty": format_qty(-Decimal(line["qty"]))} for line in payload.get("lines", [])
+        ]
+
+    return reversal.emit_reversal(ctx, doc, EVENT_TYPE, negate)
 
 
 # --- 解析 -------------------------------------------------------------------------------

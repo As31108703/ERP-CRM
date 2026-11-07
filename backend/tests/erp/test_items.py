@@ -350,3 +350,14 @@ def test_options_list_ledger_item_types_from_backend(owner: ErpUser):
     for value in ledger_types:
         res = owner.get(f"/api/v1/inventory/ledger?item_type={value}&format=json")
         assert res.status_code == 200, res.text
+
+
+def test_options_item_types_carry_stocked_flag(owner: ErpUser):
+    """`/erp/options` 的每個商品種類都帶 `stocked`：與後端有庫存種類的定義一致，
+    勞務與組合商品為 False，前端不必自己寫死哪些種類沒有庫存。"""
+    owner.ready()
+    out = owner.ok(owner.get("/api/v1/erp/options"))
+    flags = {o["value"]: o["stocked"] for o in out["item_types"]}
+    assert flags["goods"] is True and flags["material"] is True
+    assert flags["service"] is False and flags["bundle"] is False
+    assert all(isinstance(v, bool) and v == (k in bundles.STOCKED_TYPES) for k, v in flags.items())

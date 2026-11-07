@@ -340,7 +340,7 @@ def _new_bom(ctx: CommandContext, item: ItemRow, base_qty: Decimal, notes: str |
         base_qty=base_qty,
         status=DRAFT,
         notes=notes,
-        created_by=docs._account_id(ctx),
+        created_by=docs.account_id(ctx),
         created_at=ctx.now,
         updated_at=ctx.now,
     )

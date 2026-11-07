@@ -1,7 +1,8 @@
 import { onMounted, ref } from "vue";
 import { get } from "../../../api/client";
 
-export interface ErpOption { value: string; label: string }
+/** `stocked` 只有商品種類才有：後端定義該種類有沒有庫存（勞務、組合商品沒有）。 */
+export interface ErpOption { value: string; label: string; stocked?: boolean }
 export interface ErpOptions { item_types: ErpOption[]; ledger_item_types: ErpOption[]; channel_kinds: ErpOption[] }
 
 /**

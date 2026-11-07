@@ -37,7 +37,7 @@ from sqlalchemy import func, select
 from src.core.problem import Problem
 from src.core.twd import round_half_up
 from src.modules.erp import date_guard, invoice_requests
-from src.modules.erp.common import docs, master
+from src.modules.erp.common import docs, master, reversal
 from src.modules.erp.common.pricing import compute_totals, net_cents_by_line
 from src.modules.erp.common.qty import format_qty
 from src.modules.erp.common.visibility import can_see_cost
@@ -57,7 +57,6 @@ from src.modules.erp.sales.shipment_entity import (
 )
 from src.platform import audit, events
 from src.platform.context import CommandContext
-from src.platform.events import BusinessEventRow
 from src.platform.records import parse_id
 
 KIND = "sal_shipment"
@@ -914,43 +913,24 @@ def _release_deposits(ctx: CommandContext, doc: ShipmentRow) -> None:
 
 def emit_reversal(ctx: CommandContext, doc: Any, event_type: str) -> int | None:
     """作廢：找到單據的原事件，寫一筆金額與數量取負、`reversal: true` 的同型別事件。"""
-    company = ctx.require_workspace()
-    original = ctx.db.execute(
-        select(BusinessEventRow)
-        .where(BusinessEventRow.company_id == company.id)
-        .where(BusinessEventRow.event_type == event_type)
-        .where(BusinessEventRow.doc_kind == docs.table_of(doc).kind)
-        .where(BusinessEventRow.doc_id == doc.id)
-        .where(BusinessEventRow.reverses_event_id.is_(None))  # type: ignore[union-attr]
-        .order_by(BusinessEventRow.id.desc())  # type: ignore[attr-defined]
-        .limit(1)
-    ).scalar_one_or_none()
-    if original is None:
-        return None
-    payload = dict(original.payload)
-    payload["net_by_tax"] = {k: -v for k, v in payload["net_by_tax"].items()}
-    for key in ("tax", "total", "goods_net", "allowance_net"):
-        if key in payload:
-            payload[key] = -payload[key]
-    payload["deposit_applied"] = {k: -v for k, v in payload["deposit_applied"].items()}
-    payload["lines"] = [
-        {
-            **line,
-            "qty": invoicing.negate_qty(line["qty"]),
-            "amount": -line["amount"],
-            **({"allowance": -line["allowance"]} if "allowance" in line else {}),
-        }
-        for line in payload["lines"]
-    ]
-    payload["reversal"] = True
-    return events.emit(
-        ctx,
-        event_type,
-        dl.doc_ref(doc),
-        payload,
-        reverses_event_id=original.id,
-        occurred_on=doc.doc_date,
-    )
+
+    def negate(payload: dict[str, Any]) -> None:
+        payload["net_by_tax"] = {k: -v for k, v in payload["net_by_tax"].items()}
+        for key in ("tax", "total", "goods_net", "allowance_net"):
+            if key in payload:
+                payload[key] = -payload[key]
+        payload["deposit_applied"] = {k: -v for k, v in payload["deposit_applied"].items()}
+        payload["lines"] = [
+            {
+                **line,
+                "qty": invoicing.negate_qty(line["qty"]),
+                "amount": -line["amount"],
+                **({"allowance": -line["allowance"]} if "allowance" in line else {}),
+            }
+            for line in payload["lines"]
+        ]
+
+    return reversal.emit_reversal(ctx, doc, event_type, negate)
 
 
 def void(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -> str:

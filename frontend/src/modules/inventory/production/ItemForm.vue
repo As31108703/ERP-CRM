@@ -73,7 +73,8 @@ const bundle = ref<{ key: number; id: string | null; text: string; qty: string }
 );
 let nextKey = 100;
 const error = ref("");
-const stocked = computed(() => f.item_type !== "service" && f.item_type !== "bundle");
+/** 有沒有庫存取自後端選項的 `stocked`；選項還沒讀到、或清單沒有這個種類時當作有庫存。 */
+const stocked = computed(() => options.value.item_types.find((o) => o.value === f.item_type)?.stocked !== false);
 
 function addLine(): void {
   bundle.value.push({ key: nextKey++, id: null, text: "", qty: "1" });
