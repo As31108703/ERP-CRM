@@ -5,11 +5,12 @@ from datetime import datetime
 from typing import Any
 
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine
+from sqlalchemy import Engine, text
 
 from src.platform.events import TAIPEI
 from tests.erp.helpers import (
     BOMS,
+    FG_RECEIPTS,
     ISSUES,
     MAT_RETURNS,
     WAREHOUSES,
@@ -228,9 +229,13 @@ def test_status_machine(owner: ErpUser):
         assert error(res) == (409, "doc_status")
         assert "已結案" in res.json()["error"]["message"]
         assert doc["doc_no"] in res.json()["error"]["message"]
-    res = owner.verb(ISSUES, draft, "post")
-    assert error(res) == (409, "doc_status")
-    assert res.json()["error"]["message"] == f"工單 {doc['doc_no']} 目前是『已結案』，不能領料"
+    # 結案時下游的草稿一併作廢（審查 M3），不留下再也不能過帳的草稿
+    voided = owner.doc(ISSUES, draft)
+    assert (voided["status"], voided["void_reason"]) == (
+        "voided",
+        f"工單 {doc['doc_no']} 結案，一併作廢",
+    )
+    assert error(owner.verb(ISSUES, draft, "post")) == (409, "doc_status")
     assert error(owner.verb(WORK_ORDERS, wo, "close")) == (409, "doc_status")
     rows = owner.ok(owner.get(WORK_ORDERS))["items"]
     assert [(r["status"], r["status_label"]) for r in rows] == [("closed", "已結案")]
@@ -341,3 +346,42 @@ def test_cross_company_ids_hidden(erp_app: TestClient, prod_engine: Engine, owne
     # 倉庫清單沒有洩漏
     assert "乙公司" not in owner.get(WAREHOUSES).text
     assert owner.ok(owner.get(WORK_ORDERS))["items"][0]["id"] in (wo_a, wo_b)
+
+
+def test_close_voids_draft_downstream(owner: ErpUser):
+    """結案比照作廢：下游的領料、退料、完工入庫草稿一併作廢，已過帳的不動（審查 M3）。"""
+    _maker(owner)
+    main = owner.main_warehouse()
+    fg = owner.item("成品戊", item_type="finished")
+    x = owner.item("銅片", item_type="material")
+    owner.bom(fg, [_line(x, "1", backflush=False)])
+    owner.stock(x, main, "10")
+    wo = owner.work_order(fg, "4")
+    posted = owner.issue(wo)
+    drafts = [
+        (ISSUES, owner.create_doc(ISSUES, _from_wo(wo))),
+        (MAT_RETURNS, owner.create_doc(MAT_RETURNS, _from_wo(wo))),
+        (FG_RECEIPTS, owner.create_doc(FG_RECEIPTS, {**_from_wo(wo), "qty": "1"})),
+    ]
+    assert owner.verb(WORK_ORDERS, wo, "close").status_code == 200
+    no = owner.doc(WORK_ORDERS, wo)["doc_no"]
+    for base, doc_id in drafts:
+        doc = owner.doc(base, doc_id)
+        assert (doc["status"], doc["void_reason"]) == ("voided", f"工單 {no} 結案，一併作廢")
+    assert owner.doc(ISSUES, posted)["status"] == "posted"
+    assert owner.balances(main)[(x, main)] == "6"
+
+
+def test_fk_indexes_exist(prod_engine: Engine):
+    """migration 20261104000107：領料、退料明細的用料與工單的 BOM 欄位有索引（審查 M7）。"""
+    with prod_engine.connect() as conn:
+        names = set(
+            conn.execute(
+                text("SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()")
+            ).scalars()
+        )
+    assert {
+        "mfg_issue_line_material_idx",
+        "mfg_material_return_line_material_idx",
+        "mfg_work_order_bom_idx",
+    } <= names

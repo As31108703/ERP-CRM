@@ -41,6 +41,10 @@ def test_rows_and_visibility(erp_app: TestClient, owner: ErpUser, prod_engine: E
     receive_fg(owner, wo, "3")
     close(owner, this, 0, 0)
     data = owner.ok(owner.get(f"{WIP_LEDGER}?{q}"))
+    assert data["footnote"] == (
+        "金額單位為元；料、工、費、委外分別是直接材料、直接人工、製造費用、委外加工費。"
+        "只列已結算的月份。"
+    )
     assert (data["from"], data["to"]) == (prior, this)
     assert [r["yyyymm"] for r in data["rows"]] == [prior, this]
     no = owner.doc("/api/v1/manufacturing/work-orders", wo)["doc_no"]

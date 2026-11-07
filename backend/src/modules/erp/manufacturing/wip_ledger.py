@@ -2,7 +2,8 @@
 生產損失與期末，資料來自成本結算寫入的 `cst_wo_cost`（沒結算的月份不會出現）。
 
 `ledger(ctx, start, end, work_order_id)` → `{from, to, rows: [{yyyymm, work_order_id, doc_no,
-item_id, item_name, open, in, out, loss_minor, end, fg_qty, hours}]}`：`open`、`in`、`out`、`end`
+item_id, item_name, open, in, out, loss_minor, end, fg_qty, hours}], footnote}`（`footnote` 是欄位
+說明 `FOOTNOTE`，XLSX 最後一列同一句）：`open`、`in`、`out`、`end`
 是 `{material, labor, overhead, subcontract}`（分）；依月份、工單單號排序。
 `xlsx(data)`：每列一張工單一個月份，金額以元表示，最後一列是欄位說明。
 """
@@ -79,7 +80,7 @@ def ledger(
         row["fg_qty"] = format_qty(Decimal(fg_qty))
         row["hours"] = format_qty(Decimal(hours))
         out.append(row)
-    return {"from": start, "to": end, "rows": out}
+    return {"from": start, "to": end, "rows": out, "footnote": FOOTNOTE}
 
 
 def _yuan(minor: int) -> Any:

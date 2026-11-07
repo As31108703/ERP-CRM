@@ -8,7 +8,8 @@
 - 加工費（元）：`fee_net`（`>= 0` 的整數）、`fee_tax_type`，稅以 `add_tax`；供應商發票號碼沿用
   進貨單的規則（`receipts.invoice_no`，格式錯誤 422 `invoice_no_invalid`）。已過帳的完工入庫單有
   加工費時寫一筆 `purchasing.subcontract_fee_posted`（`occurred_on` 是完工入庫的單據日期），
-  作廢時以 `reversal.emit_reversal` 寫反向事件。
+  作廢時以 `reversal.emit_reversal` 寫反向事件。加工費 0 元（`fee_net == 0`）視為已填，但不寫
+  事件（沒有金額的傳票無從入帳），作廢時也就沒有反向事件。
 - 成本結算用：`fees_by_receipt`、`missing_fees`。
 """
 
@@ -93,6 +94,16 @@ def ensure_warehouse(ctx: CommandContext, supplier_id: uuid.UUID) -> uuid.UUID:
     found = _find_warehouse(ctx, party.id)
     assert found is not None
     return found.id
+
+
+def warehouse_name(ctx: CommandContext, wo: WorkOrderRow) -> str:
+    """委外工單的協力廠倉名稱「{供應商}（委外）」（不建立倉庫）。"""
+    assert wo.subcontract and wo.supplier_id is not None
+    found = _find_warehouse(ctx, wo.supplier_id)
+    if found is not None:
+        return found.name
+    party, _profile = pur_lines.supplier(ctx, wo.supplier_id, active=False)
+    return f"{party.name}{SUFFIX}"
 
 
 def warehouse_of(ctx: CommandContext, wo: WorkOrderRow) -> uuid.UUID:
@@ -207,8 +218,11 @@ def fee_payload(ctx: CommandContext, doc: FgReceiptRow, wo: WorkOrderRow) -> dic
     }
 
 
-def emit_fee(ctx: CommandContext, doc: FgReceiptRow, wo: WorkOrderRow) -> int:
-    """已過帳、有加工費的委外完工入庫單：寫一筆 `purchasing.subcontract_fee_posted`。"""
+def emit_fee(ctx: CommandContext, doc: FgReceiptRow, wo: WorkOrderRow) -> int | None:
+    """已過帳、有加工費的委外完工入庫單：寫一筆 `purchasing.subcontract_fee_posted`；
+    加工費 0 元不寫事件，回傳 None。"""
+    if not doc.fee_net:
+        return None
     return events.emit(
         ctx, FEE_EVENT, dl.doc_ref(doc), fee_payload(ctx, doc, wo), occurred_on=doc.doc_date
     )

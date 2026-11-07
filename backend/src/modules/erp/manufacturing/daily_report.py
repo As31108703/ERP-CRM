@@ -2,7 +2,7 @@
 
 `report(ctx, start, end)` → `{from, to, days: [{date, rows: [{work_order_id, doc_no, item_id,
 item_name, issued: [{item_id, name, qty, unit}], sent: [...], returned: [...], fg_qty,
-labor_hours}]}]}`：
+labor_hours}]}], footnote}`（`footnote` 是欄位說明 `FOOTNOTE`，XLSX 最後一列同一句）：
 - 只計已過帳（未作廢）的領料單、退料單與完工入庫單，依單據日期；完工入庫的倒扣料算在「領料」
   （委外工單的倒扣料是從協力廠倉扣的耗用）。
 - 領料、退料取自單據的庫存異動（`issue`、`material_return`，同一天同一項材料合計）；
@@ -27,13 +27,8 @@ from src.modules.erp.costing import reports
 from src.modules.erp.inventory import doc_lines as dl
 from src.modules.erp.inventory.entity import ItemRow
 from src.modules.erp.inventory.ledger_entity import MoveRow
-from src.modules.erp.manufacturing import fg_receipts, issues, material_returns
-from src.modules.erp.manufacturing.wo_entity import (
-    FgReceiptRow,
-    IssueRow,
-    MaterialReturnRow,
-    WorkOrderRow,
-)
+from src.modules.erp.manufacturing import work_orders
+from src.modules.erp.manufacturing.wo_entity import FgReceiptRow, WorkOrderRow
 from src.platform.context import CommandContext
 
 DAYS_MAX = 92
@@ -42,12 +37,6 @@ ISSUED = "issue"
 RETURNED = "material_return"
 SENT = "subcontract_out"
 SENT_LABEL = "發料到協力廠"
-# 會寫領料、退料異動的單據：(資料表, 單據種類)
-_MATERIAL_DOCS: tuple[tuple[type[Any], str], ...] = (
-    (IssueRow, issues.KIND),
-    (MaterialReturnRow, material_returns.KIND),
-    (FgReceiptRow, fg_receipts.KIND),
-)
 
 Key = tuple[date, uuid.UUID]
 
@@ -62,9 +51,12 @@ def check_range(start: date, end: date) -> None:
 def _material_moves(
     ctx: CommandContext, company_id: uuid.UUID, start: date, end: date
 ) -> list[tuple[date, uuid.UUID, uuid.UUID, str, Decimal]]:
-    """(日期, 工單, 材料, 異動種類, 數量合計)：已過帳單據的領料（含倒扣）與退料異動。"""
+    """(日期, 工單, 材料, 異動種類, 數量合計)：已過帳單據的領料（含倒扣）與退料異動。
+    單據種類由登記推得（`work_orders.downstream_tables`，掛在工單上的單據），不另外維護清單。"""
     out: list[tuple[date, uuid.UUID, uuid.UUID, str, Decimal]] = []
-    for model, kind in _MATERIAL_DOCS:
+    for table in work_orders.downstream_tables():
+        model: Any = table.model
+        kind = table.kind
         stmt = (
             select(
                 MoveRow.doc_date,
@@ -174,7 +166,7 @@ def report(ctx: CommandContext, start: date, end: date) -> dict[str, Any]:
                 }
             )
         days.append({"date": day.isoformat(), "rows": rows})
-    return {"from": start.isoformat(), "to": end.isoformat(), "days": days}
+    return {"from": start.isoformat(), "to": end.isoformat(), "days": days, "footnote": FOOTNOTE}
 
 
 def _materials_text(rows: list[dict[str, Any]]) -> str:

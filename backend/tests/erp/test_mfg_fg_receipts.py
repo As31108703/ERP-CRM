@@ -9,6 +9,7 @@ from sqlalchemy import Engine, text
 from tests.erp.helpers import (
     FG_RECEIPTS,
     ISSUES,
+    MAT_RETURNS,
     TRANSFERS,
     WORK_ORDERS,
     ErpUser,
@@ -284,11 +285,13 @@ def test_closed_or_voided_work_order_blocks(owner: ErpUser):
     assert owner.verb(WORK_ORDERS, wo, "close").status_code == 200
     for res in (
         owner.post(FG_RECEIPTS, _from_wo(wo)),
-        owner.verb(FG_RECEIPTS, draft, "post"),
         owner.verb(FG_RECEIPTS, posted, "void", {"reason": "填錯"}),
     ):
         assert error(res) == (409, "doc_status")
         assert "已結案" in res.json()["error"]["message"]
+    # 結案時草稿一併作廢
+    assert owner.doc(FG_RECEIPTS, draft)["status"] == "voided"
+    assert error(owner.verb(FG_RECEIPTS, draft, "post")) == (409, "doc_status")
     assert owner.doc(FG_RECEIPTS, posted)["void"]["allowed"] is False
     # 作廢的工單：建立 409；工單作廢時草稿一併作廢
     wo2 = owner.work_order(f, "5")
@@ -374,3 +377,28 @@ def test_backflush_lot_tracked_fefo(owner: ErpUser, prod_engine: Engine):
         ).all()
     assert [(n, f"{q.normalize():f}") for n, q in rows] == [("L1", "2"), ("L2", "5")]
     assert _material(owner, wo, glue)["issued_qty"] == "0"
+
+
+def test_return_then_complete_backflushes_returned_again(owner: ErpUser):
+    """一般工單維持累計淨額公式：完工 5 → 退回 1 公斤倒扣料 → 再完工 5，倒扣
+    `need(10) − (5 − 1) = 6`，退回的量沒有被耗用，之後的完工入庫把它扣回（審查 I2 裁決）。"""
+    w = _setup(owner)
+    wo = owner.work_order(w["f"], "10")
+    owner.fg_receipt(wo, "5")
+    x = _material(owner, wo, w["x"])
+    assert (x["issued_qty"], x["returned_qty"]) == ("5", "0")
+    owner.post_doc(
+        MAT_RETURNS, {"work_order_id": wo, "lines": [{"wo_material_id": x["id"], "qty": "1"}]}
+    )
+    assert owner.balances(w["main"])[(w["x"], w["main"])] == "16"
+    second = owner.fg_receipt(wo, "5")
+    assert [(k, q) for k, i, q, _lot in _moves(owner.engine, second) if i == w["x"]] == [
+        ("issue", "-6")
+    ]
+    x = _material(owner, wo, w["x"])
+    assert (x["issued_qty"], x["returned_qty"]) == ("11", "1")
+    assert _material(owner, wo, w["s"])["issued_qty"] == "10"
+    assert owner.balances(w["main"])[(w["x"], w["main"])] == "10"
+    assert "mfg_material_return" in [
+        a["kind"] for a in owner.doc(WORK_ORDERS, wo)["create_actions"]
+    ]

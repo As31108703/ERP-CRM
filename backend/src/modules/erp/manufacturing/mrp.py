@@ -6,8 +6,9 @@
 2. 每項商品的需求：
    - 已確認、部分出貨訂單未出貨的庫存數量（`sales.api.open_demand`，組合商品展開成單品；
      日期是交期）；
-   - 已下達、生產中工單每項用料還沒領足的量 `max(應領 − (已領 − 已退), 0)`（日期是預計開工日，
-     沒有用今天）；
+   - 已下達、生產中工單每項用料還沒領足的量 `max(應領 − (已領 − 已退), 0)`；委外工單是還沒發到
+     協力廠的量 `max(應領 − 已發, 0)`（發出去的材料已在不計入的協力廠倉）。日期是預計開工日，
+     沒有用今天；
    - 上層建議生產量經 `boms.need` 展開的相依需求（日期是上層的建議下單日）。
 3. 供給：nettable 倉庫的在庫量（不是可售量，訂單已經算在需求裡）、已確認與部分進貨採購單
    未進貨的量（日期是預計到貨日）、已下達與生產中工單 `max(計畫 − 已完工, 0)`（日期是預計
@@ -193,9 +194,10 @@ def compute(db: Session, company_id: uuid.UUID, today: date) -> list[PlannedLine
     active = _work_orders(db, company_id, ACTIVE_WO)
     by_id = {w.id: w for w in active}
     for m in _materials(db, company_id, active):
-        left = work_orders.outstanding(m)
+        wo = by_id[m.work_order_id]
+        # 委外工單發出去的材料已離開可用倉（協力廠倉不計入），剩餘需求是還沒發的量
+        left = work_orders.unsent(m) if wo.subcontract else work_orders.outstanding(m)
         if left > 0:
-            wo = by_id[m.work_order_id]
             needs.setdefault(m.item_id, []).append(
                 _Flow(wo.planned_start, left, f"工單 {wo.doc_no}")
             )

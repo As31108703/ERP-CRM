@@ -10,7 +10,9 @@
   過帳後任何一項 `已領 − 已退 > 應領` 而沒有填超領原因時 422 `issue_reason_required`；
   庫存不足 409 `stock_insufficient`。第一筆領料讓已下達的工單改為生產中。
 - 作廢：工單不是已結案；反向異動並扣回 `issued_qty`；會讓已領少於已退時不能作廢
-  （409 `doc_has_downstream`，請先作廢退料單），單據輸出的 `void` 同樣顯示這個原因。
+  （409 `doc_has_downstream`，請先作廢退料單）；已過帳的完工入庫用到這些材料（任一項材料扣回後
+  `已領 − 已退` 少於累計完工量的應耗用量 `need(完工數量)`）時也不能作廢（請先作廢完工入庫單），
+  否則完工入庫的耗用會悄悄消失。單據輸出的 `void` 同樣顯示這些原因。
 - 委外工單的領料單是「發料到協力廠」：帶入每項用料的 `max(應領 − 已發, 0)`（都發足時帶入應領量），
   過帳寫自家倉 `subcontract_out`（負）與協力廠倉 `subcontract_in`（正，同一批號），加 `sent_qty`、
   **不**加 `issued_qty`（委外的耗用在完工入庫時從協力廠倉倒扣），不檢查超領原因；作廢反向兩筆
@@ -35,7 +37,7 @@ from src.modules.erp.common.qty import format_qty
 from src.modules.erp.inventory import availability, ledger, lots
 from src.modules.erp.inventory import doc_lines as dl
 from src.modules.erp.inventory.entity import ItemRow, WarehouseRow
-from src.modules.erp.manufacturing import subcontract, work_orders
+from src.modules.erp.manufacturing import boms, subcontract, work_orders
 from src.modules.erp.manufacturing.wo_entity import (
     IssueLineRow,
     IssueRow,
@@ -346,10 +348,44 @@ def _returned_blockers(
     rows: list[IssueLineRow], materials: dict[uuid.UUID, WoMaterialRow]
 ) -> list[docs.VoidBlocker]:
     """作廢已過帳的領料單會讓某項材料的已領少於已退時，不能作廢（請先作廢退料單）。"""
+    return returned_blockers(_taken_by(rows), materials, "領料單")
+
+
+USED_REASON = "完工入庫已用到這些材料，請先作廢完工入庫單"
+
+
+def _taken_by(rows: list[IssueLineRow]) -> dict[uuid.UUID, Decimal]:
     taken: dict[uuid.UUID, Decimal] = {}
     for r in rows:
         taken[r.wo_material_id] = taken.get(r.wo_material_id, Decimal(0)) + Decimal(r.qty)
-    return returned_blockers(taken, materials, "領料單")
+    return taken
+
+
+def _consumption_blockers(
+    ctx: CommandContext,
+    wo: WorkOrderRow,
+    rows: list[IssueLineRow],
+    materials: dict[uuid.UUID, WoMaterialRow],
+) -> list[docs.VoidBlocker]:
+    """一般工單的已過帳領料單：扣回這張單之後，任一項材料的 `已領 − 已退` 少於累計完工量的
+    應耗用量（`boms.need(完工數量)`）時，表示已過帳的完工入庫用到了這些材料，不能作廢。"""
+    done = Decimal(wo.completed_qty)
+    if done <= 0:
+        return []
+    for material_id, qty in _taken_by(rows).items():
+        m = materials.get(material_id)
+        if m is None:
+            continue
+        used = boms.need(
+            done,
+            Decimal(m.line_qty),
+            Decimal(m.base_qty),
+            Decimal(m.scrap_pct),
+            item_of(ctx, m).allow_fraction,
+        )
+        if Decimal(m.issued_qty) - qty - Decimal(m.returned_qty) < used:
+            return [docs.VoidBlocker(USED_REASON)]
+    return []
 
 
 def returned_blockers(
@@ -371,8 +407,7 @@ def void(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
     if doc.status == docs.POSTED:
         date_guard.check(ctx, doc.doc_date, KIND)
         wo = docs.load(ctx, WorkOrderRow, doc.work_order_id)
-        if wo.status == work_orders.CLOSED:
-            work_orders.require_open(wo, "作廢領料單")
+        work_orders.require_not_closed(wo, "作廢領料單")
         rows = dl.lines_of(ctx, IssueLineRow, doc)
         company = ctx.require_workspace()
         lock_materials(ctx, {r.wo_material_id for r in rows}, company.id)
@@ -381,6 +416,7 @@ def void(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
             docs.ensure_voidable(_consumed_blockers(ctx, doc))
         else:
             docs.ensure_voidable(_returned_blockers(rows, materials))
+            docs.ensure_voidable(_consumption_blockers(ctx, wo, rows, materials))
         for line in rows:
             material = material_of(materials, line.wo_material_id)
             if wo.subcontract:
@@ -493,7 +529,11 @@ def _issue_blockers(
         return []
     if wo.subcontract:
         return _consumed_blockers(ctx, doc)
-    return _returned_blockers(rows, materials_by_id(ctx, wo))
+    materials = materials_by_id(ctx, wo)
+    return [
+        *_returned_blockers(rows, materials),
+        *_consumption_blockers(ctx, wo, rows, materials),
+    ][:1]
 
 
 def _consumed_blockers(ctx: CommandContext, doc: IssueRow) -> list[docs.VoidBlocker]:
