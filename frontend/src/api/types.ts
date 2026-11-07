@@ -255,7 +255,10 @@ export interface GuideFlowOption {
   modules: string[];
 }
 
-/** 一個引導步驟：`module` 是模組鍵（決定前往哪一頁），`kind` 是紀錄種類，文案由後端提供。 */
+/**
+ * 一個引導步驟：`module` 是模組鍵（決定前往哪一頁），`kind` 是紀錄種類（正式模式是前端的路由名稱，
+ * 例如 `erp-pur-orders`），文案由後端提供。
+ */
 export interface GuideStepView {
   id: string;
   stage: "setup" | "flow";
@@ -265,6 +268,8 @@ export interface GuideStepView {
   module: string | null;
   kind: string | null;
   done: boolean;
+  /** 步驟附帶的範例檔下載網址（正式模式的門市銷售匯入）；沒有時不出現。 */
+  sample?: string;
 }
 
 export interface Guide {
@@ -279,6 +284,8 @@ export interface Guide {
   setup_done: number;
   flow_total: number;
   flow_done: number;
+  /** 正式模式：開帳月已過完但還沒結算時為 true，首頁顯示月底成本結算提示（不列入引導步驟）。 */
+  cost_close_hint?: boolean;
 }
 
 // ── 正式模式：健康檢查、帳號與公司（後端 /api/health、/api/v1/auth、/api/v1/company） ──
@@ -294,6 +301,8 @@ export interface HealthResponse {
   currency?: string;
   mode?: AppMode;
   deployment?: Deployment;
+  /** 正式模式：背景工作程序的心跳是否正常；false 時匯入與成本結算會停在排隊中。 */
+  worker_ok?: boolean;
 }
 
 export interface AuthAccount {
@@ -416,11 +425,18 @@ export interface FirmClient {
 export interface AuditEntry {
   at: string;
   actor: { id: string; display_name: string } | null;
+  /** `system` 為背景工作（`actor` 為 null）；舊版後端沒有這個欄位。 */
+  actor_kind?: "account" | "system";
+  /** 系統身分代表的帳號（例如上傳檔案的人）。 */
+  on_behalf_of?: { id: string; display_name: string } | null;
   firm: { id: string; name: string | null } | null;
   event: string;
   event_kind: string | null;
+  /** 驗證事件的固定說明，或命令宣告的白話動作名稱（例如「封存客戶」）；沒有時為 null。 */
   event_label: string | null;
   target_kind: string | null;
+  /** 後端登記的目標名詞（`audit.register_target`）；未登記時為 null。 */
+  target_label: string | null;
   target_id: string | null;
   changes: Record<string, unknown> | null;
   ip: string | null;
@@ -445,4 +461,170 @@ export interface CrmRecord {
 export interface Page<T> {
   items: T[];
   next_cursor: string | null;
+}
+
+// ── 正式版進銷存（子專案 2） ──
+
+export interface FlowStep {
+  kind: string;
+  id: string | null;
+  doc_no: string | null;
+  label: string;
+  state: "done" | "partial" | "pending";
+  progress: string | null;
+}
+
+export interface DocVoid {
+  allowed: boolean;
+  reason: string | null;
+  alternative: { kind: string | null; verb?: string | null; label: string } | null;
+}
+
+/** 單據明細的共同鍵（`docs.header_out`）；各單據另有自己的欄位。 */
+export interface DocOut {
+  id: string;
+  kind: string;
+  doc_no: string;
+  doc_date: string;
+  status: string;
+  row_version: number;
+  notes: string | null;
+  lines: Record<string, unknown>[];
+  flow: FlowStep[];
+  void: DocVoid;
+  next_action: { verb: string; label: string } | null;
+  /** 主要動作以外、目前身分可以執行的動作（後端已過濾）。 */
+  secondary_actions?: { verb: string; label: string }[];
+  /** 狀態名稱（後端自己的狀態定義）。 */
+  status_label?: string | null;
+  [field: string]: unknown;
+}
+
+export type ItemType = "goods" | "material" | "semi" | "finished" | "service" | "bundle";
+export type TaxType = "taxable" | "zero_rated" | "exempt";
+export type Replenish = "buy" | "make" | "subcontract";
+
+export interface ItemOut {
+  id: string;
+  code: string;
+  barcode: string | null;
+  name: string;
+  spec: string | null;
+  category: string | null;
+  item_type: ItemType;
+  /** 後端依自己的商品種類定義輸出的名稱。 */
+  item_type_label?: string | null;
+  replenish: Replenish | null;
+  stock_unit: string;
+  purchase_unit: string;
+  purchase_factor: number;
+  allow_fraction: boolean;
+  tax_type: TaxType;
+  sale_price_minor: number;
+  wholesale_price_minor: number | null;
+  /** 最近進價，系統更新、不能寫入；只有 cost:read 的角色才有。 */
+  purchase_price_minor?: number | null;
+  lot_tracked: boolean;
+  shelf_life_days: number | null;
+  safety_stock?: string;
+  reorder_point?: string;
+  default_supplier_id?: string | null;
+  /** 只有單筆讀取（`GET items/{id}`）才有。 */
+  bundle_lines?: { component_item_id: string; code: string | null; name: string | null; qty: string }[];
+  row_version: number;
+  archived_at: string | null;
+}
+
+export interface ItemMatch {
+  item_id: string;
+  item_type: string;
+  tax_type: string;
+  archived: boolean;
+}
+
+export interface WarehouseOut {
+  id: string;
+  code: string;
+  name: string;
+  kind: "warehouse" | "store" | "subcontractor";
+  nettable: boolean;
+  row_version: number;
+  archived_at: string | null;
+}
+
+export interface BankAccount {
+  bank_code: string;
+  account_no: string;
+}
+
+/** 客戶與供應商共用的交易資料（`profile_out`）。 */
+export interface TradeProfile {
+  party_id: string;
+  collection: string;
+  code: string;
+  tax_id: string | null;
+  invoice_title: string | null;
+  billing_address: string | null;
+  shipping_address: string | null;
+  payment_terms: "cash" | "monthly";
+  terms_days: number;
+  price_includes_tax: boolean;
+  default_warehouse_id: string | null;
+  bank_accounts: BankAccount[];
+  row_version: number;
+}
+
+export interface SupplierOut {
+  id: string;
+  name: string;
+  phone: string | null;
+  email: string | null;
+  notes: string | null;
+  profile: TradeProfile | null;
+  row_version: number;
+  archived_at: string | null;
+}
+
+export type ChannelKind = "shopee" | "momo_supplier" | "momo_store" | "pchome_24h" | "website";
+
+export interface ChannelAccountOut {
+  id: string;
+  kind: ChannelKind;
+  /** 後端依自己的通路定義輸出的名稱。 */
+  kind_label?: string | null;
+  display_name: string;
+  external_shop_id: string | null;
+  default_warehouse_id: string | null;
+  row_version: number;
+  archived_at: string | null;
+}
+
+export interface ErpSettings {
+  opening_date: string;
+  row_version: number;
+  opening_date_locked: boolean;
+}
+
+export interface EditableLine {
+  key: string;
+  item_id: string | null;
+  item_type?: string | null;
+  tax_type?: string | null;
+  /** 商品欄顯示與貼上的原文字。 */
+  text: string;
+  qty: string;
+  unit_price: string;
+  warehouse_id: string;
+  lot_no: string;
+  note: string;
+  /** 銷貨退回的折讓金額（元），只用在退回單。 */
+  allowance?: string;
+  invalid: boolean;
+  hint?: string;
+}
+
+export interface LineColumn {
+  key: "qty" | "unit_price" | "note" | "allowance";
+  label: string;
+  kind?: "qty" | "money" | "text";
 }

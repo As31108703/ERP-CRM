@@ -1,12 +1,12 @@
 """兩步驟驗證：RFC 6238 TOTP（30 秒一期、前後各容許一期）與一次性備用碼。
 
-- TOTP 金鑰以 `APP__SECRET_KEY` 經 HKDF 衍生的 Fernet 金鑰加密後存進資料庫；
+- TOTP 金鑰以 `platform/secretbox`（`APP__SECRET_KEY` 經 HKDF 衍生的 Fernet 金鑰）加密後
+  存進資料庫；
 - 備用碼以另一把衍生金鑰做 HMAC-SHA256 後儲存，拿到資料庫但沒有 `APP__SECRET_KEY`
   的人無法離線猜出備用碼；
 - 用過的 TOTP 時間步記在 `account.totp_last_step`，同一組碼不能重複使用。
 """
 
-import base64
 import hashlib
 import hmac
 import re
@@ -14,11 +14,9 @@ import secrets
 from datetime import datetime
 
 import pyotp
-from cryptography.fernet import Fernet, InvalidToken
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from src.config.settings import Settings
+from src.platform import secretbox
 
 ISSUER = "星軌 ERP-CRM"
 INTERVAL = 30
@@ -32,17 +30,8 @@ _CODE_RE = re.compile(r"[0-9]{6}", re.ASCII)
 _SEPARATORS = re.compile(r"[\s-]+")
 
 
-def _derive(settings: Settings, info: bytes) -> bytes:
-    secret = settings.app.secret_key
-    if secret is None or not secret.get_secret_value():
-        raise RuntimeError("正式模式缺少 APP__SECRET_KEY")
-    return HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=info).derive(
-        secret.get_secret_value().encode("utf-8")
-    )
-
-
-def _fernet(settings: Settings) -> Fernet:
-    return Fernet(base64.urlsafe_b64encode(_derive(settings, b"erpcrm totp secret")))
+_TOTP_PURPOSE = b"erpcrm totp secret"
+_BACKUP_PURPOSE = b"erpcrm backup code"
 
 
 def new_secret() -> str:
@@ -50,13 +39,13 @@ def new_secret() -> str:
 
 
 def encrypt_secret(settings: Settings, secret: str) -> str:
-    return _fernet(settings).encrypt(secret.encode("ascii")).decode("ascii")
+    return secretbox.encrypt_text(settings, _TOTP_PURPOSE, secret)
 
 
 def decrypt_secret(settings: Settings, enc: str) -> str:
     try:
-        return _fernet(settings).decrypt(enc.encode("ascii")).decode("ascii")
-    except InvalidToken:
+        return secretbox.decrypt_text(settings, _TOTP_PURPOSE, enc)
+    except secretbox.DecryptError:
         # APP__SECRET_KEY 換過或資料毀損；訊息不帶任何值
         raise RuntimeError("TOTP 金鑰無法解密，APP__SECRET_KEY 可能已更換") from None
 
@@ -99,7 +88,7 @@ def new_backup_codes() -> list[str]:
 
 def hash_backup_code(settings: Settings, code: str) -> str:
     normalized = _SEPARATORS.sub("", code).casefold()
-    key = _derive(settings, b"erpcrm backup code")
+    key = secretbox.derive_key(settings, _BACKUP_PURPOSE)
     return hmac.new(key, normalized.encode("utf-8"), hashlib.sha256).hexdigest()
 
 

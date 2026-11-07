@@ -2,8 +2,13 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, FastAPI, Request
+from sqlalchemy import Engine
+from sqlalchemy.exc import SQLAlchemyError
+from sqlmodel import Session
 
+from src import bootstrap
 from src.config.settings import Settings, check_production_settings
+from src.core import clock
 from src.core.db import make_engine
 from src.middleware.errors import register_error_handlers
 from src.middleware.headers import SecurityHeadersMiddleware
@@ -19,6 +24,7 @@ from src.modules.company.router import router as company_router
 # 匯入時登記 crm 紀錄在稽核紀錄中的個資欄位
 from src.modules.crm import personal as _crm_audit_fields  # noqa: F401
 from src.modules.crm.router import router as crm_router
+from src.modules.erp.routers import ROUTERS as ERP_ROUTERS
 from src.modules.firm.router import router as firm_router
 from src.modules.guide.router import router as guide_router
 from src.modules.inventory.router import router as inventory_router
@@ -32,7 +38,7 @@ from src.modules.wallets.router import router as wallets_router
 from src.modules.workbench.router import router as workbench_router
 from src.modules.workspace.retention import start_scheduler
 from src.modules.workspace.router import router as workspace_router
-from src.platform import commands
+from src.platform import commands, jobs
 from src.platform.instance import check_instance
 
 APP_NAME = "erpcrm"
@@ -57,7 +63,17 @@ def health(request: Request) -> dict[str, object]:
         body["currency"] = "TWD"
         body["mode"] = app_config.mode
         body["deployment"] = app_config.deployment
+        # 背景工作程序最近 5 分鐘內有心跳（子專案 2 §5.18）；資料庫連不上時視為 False
+        body["worker_ok"] = _worker_ok(request.app.state.engine)
     return body
+
+
+def _worker_ok(engine: Engine) -> bool:
+    try:
+        with Session(engine) as db:
+            return jobs.worker_ok(db, clock.utcnow())
+    except SQLAlchemyError:
+        return False
 
 
 # 新模組的 router 加在這個清單即可，create_app 會依序掛上
@@ -84,6 +100,8 @@ ROUTERS: list[APIRouter] = [
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
+    # 所有模組的登記（命令表、模組登錄、掛鉤）；其他入口（命令列、背景工作程序）也呼叫它
+    bootstrap.load()
     settings = settings or Settings()
     # Settings 的 validator 已檢查過，但 model_copy(update=...) 會略過 validator，這裡再檢查一次
     check_production_settings(settings.app, settings.mail)
@@ -131,4 +149,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.include_router(audit_router)
         # 記帳事務所只在雲端版提供；自架版的路由一律 404 not_available_in_production
         app.include_router(firm_router)
+        # 正式版進銷存（子專案 2）；模組登錄與命令宣告在匯入時完成，兩種模式都相同
+        for router in ERP_ROUTERS:
+            app.include_router(router)
     return app

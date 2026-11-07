@@ -270,4 +270,68 @@ describe("api client", () => {
     expect(pending.readPending()).not.toBeNull();
     expect(client.inflight.value).toBe(0);
   });
+
+  describe("csrf refresh", () => {
+    const STALE = () => jsonResponse(403, { error: { code: "csrf_invalid", message: "CSRF 驗證失敗" } });
+    const ME = (over: Record<string, unknown> = {}) =>
+      jsonResponse(200, { account: { id: "a1" }, csrf: "csrf-token-2", session_id: "s2", companies: [], firms: [], active_company_id: null, ...over });
+
+    async function prod() {
+      const loaded = await load();
+      loaded.client.setMode("production");
+      loaded.client.setAccountId("a1");
+      loaded.client.setSessionId("s1");
+      return loaded;
+    }
+
+    it("accountWrite retries once after csrf_invalid", async () => {
+      const { client } = await prod();
+      const calls = mockFetch(STALE(), ME(), jsonResponse(200, { status: "ok" }));
+      const res = await client.accountWrite<{ status: string }>("PATCH", "/api/v1/auth/profile", { display_name: "甲" });
+      expect(res.status).toBe("ok");
+      expect(calls.map((c) => c.url)).toEqual(["/api/v1/auth/profile", "/api/v1/auth/me", "/api/v1/auth/profile"]);
+      expect(header(calls[0], "x-csrf-token")).toBe("csrf-token-1");
+      expect(header(calls[2], "x-csrf-token")).toBe("csrf-token-2");
+      expect(calls[2].init.body).toBe(calls[0].init.body);
+      expect(client.getSession().csrf).toBe("csrf-token-2");
+
+      // 兩次都被拒：白話說明，不再重送
+      const again = mockFetch(STALE(), ME({ csrf: "csrf-token-3" }), STALE());
+      const err = await failure(client.accountPost("/api/v1/auth/logout-all"));
+      expect(err.message).toBe(client.CSRF_STALE);
+      expect(again).toHaveLength(3);
+    });
+
+    it("accountWrite does not resend for another account", async () => {
+      const { client } = await prod();
+      const calls = mockFetch(STALE(), ME({ account: { id: "a2" } }));
+      const err = await failure(client.accountPost("/api/v1/auth/logout-all"));
+      expect(err.message).toBe(client.CSRF_STALE);
+      expect(calls).toHaveLength(2);
+    });
+
+    it("preference retries once after csrf_invalid", async () => {
+      const { client } = await prod();
+      client.setCompanyId("c1");
+      const calls = mockFetch(STALE(), ME(), jsonResponse(200, { ok: true }));
+      await client.preference("PATCH", "/api/v1/guide/progress", { step: 2 });
+      expect(calls.map((c) => c.url)).toEqual(["/api/v1/guide/progress", "/api/v1/auth/me", "/api/v1/guide/progress"]);
+      expect(header(calls[2], "x-csrf-token")).toBe("csrf-token-2");
+      expect(header(calls[2], "X-Company-Id")).toBe("c1");
+      expect(calls[2].init.body).toBe(calls[0].init.body);
+
+      const again = mockFetch(STALE(), ME(), STALE());
+      const err = await failure(client.preference("PATCH", "/api/v1/guide/progress", { step: 3 }));
+      expect(err.message).toBe(client.CSRF_STALE);
+      expect(again).toHaveLength(3);
+    });
+
+    it("csrf refresh updates session id", async () => {
+      const { client, pending } = await prod();
+      mockFetch(STALE(), ME(), new Error("offline"));
+      await failure(client.mutate("PATCH", "/api/v1/crm/records/r1", { name: "甲" }, { recordVersion: 3 }));
+      expect(client.getSessionId()).toBe("s2");
+      expect(pending.readPending()).toMatchObject({ accountId: "a1", sessionId: "s2" });
+    });
+  });
 });

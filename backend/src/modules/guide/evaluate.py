@@ -13,6 +13,7 @@ from typing import Any
 from src.modules.guide.entity import GUIDED, GuideStateRow
 from src.modules.guide.flows import (
     FLOWS,
+    PRODUCTION_FLOWS,
     PRODUCTION_SETUP_STEPS,
     SETUP_STEPS,
     GuideFlow,
@@ -36,9 +37,12 @@ PRODUCTION_WORKSPACE_STEP = WORKSPACE_STEP | {
 }
 
 
-def available_flows(modules: list[str]) -> list[GuideFlow]:
-    """需要的模組全部已啟用的流程（依 FLOWS 的順序）。"""
-    return [f for f in FLOWS.values() if all(m in modules for m in f.modules)]
+def available_flows(
+    modules: list[str], flows: dict[str, GuideFlow] | None = None
+) -> list[GuideFlow]:
+    """需要的模組全部已啟用的流程（依 `flows` 的順序；預設為模擬模式的 FLOWS）。"""
+    table = FLOWS if flows is None else flows
+    return [f for f in table.values() if all(m in modules for m in f.modules)]
 
 
 def _flows_out(flows: list[GuideFlow]) -> list[dict[str, Any]]:
@@ -87,9 +91,9 @@ def _full(flows: list[GuideFlow]) -> dict[str, Any]:
     }
 
 
-def full_view(modules: list[str]) -> dict[str, Any]:
+def full_view(modules: list[str], flows: dict[str, GuideFlow] | None = None) -> dict[str, Any]:
     """完整模式的內容：只依已啟用模組列出可用流程，不需要工作區快照。"""
-    return _full(available_flows(list(modules)))
+    return _full(available_flows(list(modules), flows))
 
 
 def selected_flow(state: GuideStateRow, flows: list[GuideFlow]) -> GuideFlow | None:
@@ -120,15 +124,24 @@ def evaluate_production(
     platform_modules: tuple[str, ...],
 ) -> dict[str, Any]:
     """正式模式的判定：不建整份快照，由呼叫端直接查詢 history（`version` 為 seq）與
-    result 所指的紀錄。第一段是 PRODUCTION_SETUP_STEPS 中模組已啟用（或屬於平台功能，
-    例如公司）的步驟；可用流程沿用相同的推導，目前沒有可跑的流程，第一段完成就解鎖。"""
+    result 所指的紀錄（單據帶目前狀態）。可用流程是 PRODUCTION_FLOWS 中模組全部已啟用的流程；
+    第一段是 PRODUCTION_SETUP_STEPS 中模組已啟用（或屬於平台功能，例如公司）的步驟，
+    其中被流程引用的設定步驟（例如 `item`、`supplier`）只在有可用流程需要時出現。
+    完成條件收到的 world 是 `{"records": records}`（例如出貨單要找所屬訂單）。"""
     if state is None or state.mode != GUIDED:
-        return full_view(modules)
-    flows = available_flows(modules)
+        return full_view(modules, PRODUCTION_FLOWS)
+    flows = available_flows(modules, PRODUCTION_FLOWS)
     enabled = set(modules) | set(platform_modules)
-    setup = [s for s in PRODUCTION_SETUP_STEPS if s.module in enabled]
+    referenced = {sid for f in PRODUCTION_FLOWS.values() for sid in f.setup}
+    needed = {sid for f in flows for sid in f.setup}
+    setup = [
+        s
+        for s in PRODUCTION_SETUP_STEPS
+        if s.module in enabled and (s.id not in referenced or s.id in needed)
+    ]
     history = [h for h in history if h["version"] > state.started_version]
-    return _assemble(state, flows, setup, PRODUCTION_WORKSPACE_STEP, {}, records, history)
+    world = {"records": records}
+    return _assemble(state, flows, setup, PRODUCTION_WORKSPACE_STEP, world, records, history)
 
 
 def _assemble(
@@ -147,17 +160,18 @@ def _assemble(
     for stage, step in [("setup", s) for s in setup] + [("flow", s) for s in flow_steps]:
         done = not blocked and _step_done(step, world, records, history)
         blocked = blocked or not done
-        steps.append(
-            {
-                "id": step.id,
-                "stage": stage,
-                "title": step.title,
-                "body": step.body,
-                "module": step.module,
-                "kind": step.kind,
-                "done": done,
-            }
-        )
+        row: dict[str, Any] = {
+            "id": step.id,
+            "stage": stage,
+            "title": step.title,
+            "body": step.body,
+            "module": step.module,
+            "kind": step.kind,
+            "done": done,
+        }
+        if step.sample is not None:
+            row["sample"] = step.sample
+        steps.append(row)
 
     setup_rows = [s for s in steps if s["stage"] == "setup"]
     flow_rows = [s for s in steps if s["stage"] == "flow"]

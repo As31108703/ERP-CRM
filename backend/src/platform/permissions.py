@@ -28,7 +28,7 @@ def _granted(*roles: str) -> set[str]:
     return set(roles)
 
 
-# 權限 → 擁有它的角色（照抄 §5.5 的表格，一列一個權限）
+# 權限 → 擁有它的角色（照抄地基 §5.5 與子專案 2 §5.14 的表格，一列一個權限）
 _TABLE: dict[str, set[str]] = {
     "crm:read": _granted(*_ALL),
     "crm:write": _granted(OWNER, ACCOUNTANT, SALES),
@@ -38,11 +38,32 @@ _TABLE: dict[str, set[str]] = {
     "company:manage_engagements": _granted(OWNER, ACCOUNTANT),
     "audit:read": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
     "guide:write": _granted(OWNER, ACCOUNTANT, SALES, WAREHOUSE),
+    # 子專案 2 §5.14：進銷存與製造
+    "inventory:read": _granted(*_ALL),
+    "inventory:write": _granted(OWNER, WAREHOUSE),
+    "inventory:manage": _granted(OWNER, ACCOUNTANT),
+    "purchasing:read": _granted(OWNER, ACCOUNTANT, WAREHOUSE, BOOKKEEPER),
+    "purchasing:write": _granted(OWNER, ACCOUNTANT, WAREHOUSE),
+    "sales:read": _granted(*_ALL),
+    "sales:write": _granted(OWNER, ACCOUNTANT, SALES),
+    "sales:ship": _granted(OWNER, SALES, WAREHOUSE),
+    "retail:read": _granted(*_ALL),
+    "retail:write": _granted(OWNER, ACCOUNTANT, SALES),
+    "manufacturing:read": _granted(OWNER, ACCOUNTANT, WAREHOUSE, BOOKKEEPER),
+    "manufacturing:write": _granted(OWNER, WAREHOUSE),
+    "cost:read": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
+    "cost:close": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
 }
 
 ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
     role: frozenset(p for p, roles in _TABLE.items() if role in roles) for role in _ALL
 }
+
+
+def known_permissions() -> frozenset[str]:
+    """權限表中的所有權限名稱（命令表啟動檢查用）。"""
+    return frozenset(_TABLE)
+
 
 # 公司內可以直接指派的角色。bookkeeper 在雲端版只能經由事務所委任取得（Task 7），
 # 自架版沒有事務所，改為公司內直接指派（§9 第 8 點）

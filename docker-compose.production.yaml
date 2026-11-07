@@ -3,6 +3,7 @@
 #   docker compose -f docker-compose.yaml -f docker-compose.production.yaml up -d --build
 #
 # - backend-prod：正式模式（雲端版）後端，資料庫是同一個 postgres 裡的 erpcrm_prod
+# - worker-prod：正式模式的背景工作程序（排程工作與心跳），環境變數同 backend-prod
 # - frontend-prod：正式模式前端，連接埠 FRONTEND_PROD_PORT（預設 18081）
 # - mailpit：本機收信，信件都寄到這裡，不會寄到外部；網頁介面 http://localhost:8025
 # - prod-db-init：只在 erpcrm_prod 不存在時建立，絕不刪除任何資料庫
@@ -13,11 +14,45 @@
 # 這份檔案只用於本機驗證：Mailpit 不加密（MAIL__TLS=none 只允許 mailpit／localhost），
 # 對外網址是 http://localhost。真正上線時請改用有 TLS 的寄信服務與 https 網址。
 
+# 正式模式後端與背景工作程序共用的環境變數
+x-prod-env: &prod-env
+  DATABASE__HOST: db
+  DATABASE__PORT: 5432
+  # 正式與模擬必須是不同的資料庫：啟動時比對資料庫的模式標記，不符就拒絕啟動
+  DATABASE__NAME: erpcrm_prod
+  APP__MODE: production
+  APP__DEPLOYMENT: cloud
+  APP__SECRET_KEY: ${PROD_SECRET_KEY:?請在 .env 設定 PROD_SECRET_KEY（至少 32 字元的隨機字串）}
+  APP__PUBLIC_URL: http://localhost:${FRONTEND_PROD_PORT:-18081}
+  # .env 的模擬模式設定不能帶進正式模式
+  APP__PUBLIC_DEMO: "false"
+  APP__AUTO_SETUP: "false"
+  APP__ALLOWED_ORIGINS: "[]"
+  MAIL__BACKEND: smtp
+  MAIL__HOST: mailpit
+  MAIL__PORT: 1025
+  MAIL__TLS: none
+  MAIL__USER: ""
+  MAIL__PASSWORD: ""
+  MAIL__SENDER: ERP-CRM <noreply@erpcrm.localhost>
+
 x-prod-network: &prod-network
   # 正式模式的前端（反向代理）使用固定 IP，後端只信任它送來的 X-Forwarded-For，
   # 登入節流與稽核才會記到真正的用戶端 IP，不會全部記成 nginx 容器的 IP。
   # 這個網段與其他 docker 網路衝突時，三個值一起改
   subnet: 172.31.181.0/24
+
+# 同 docker-compose.yaml 的後端健康檢查（錨點不能跨檔案，所以這裡再寫一次）
+x-backend-healthcheck: &backend-healthcheck
+  test:
+    - CMD
+    - python
+    - -c
+    - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=4)"
+  interval: 10s
+  timeout: 5s
+  retries: 5
+  start_period: 60s
 
 services:
   # 一次性工作：erpcrm_prod 不存在才建立。用既有 db 容器的帳號，不新增角色
@@ -57,26 +92,7 @@ services:
       context: ./backend
     env_file:
       - .env
-    environment:
-      DATABASE__HOST: db
-      DATABASE__PORT: 5432
-      # 正式與模擬必須是不同的資料庫：啟動時比對資料庫的模式標記，不符就拒絕啟動
-      DATABASE__NAME: erpcrm_prod
-      APP__MODE: production
-      APP__DEPLOYMENT: cloud
-      APP__SECRET_KEY: ${PROD_SECRET_KEY:?請在 .env 設定 PROD_SECRET_KEY（至少 32 字元的隨機字串）}
-      APP__PUBLIC_URL: http://localhost:${FRONTEND_PROD_PORT:-18081}
-      # .env 的模擬模式設定不能帶進正式模式
-      APP__PUBLIC_DEMO: "false"
-      APP__AUTO_SETUP: "false"
-      APP__ALLOWED_ORIGINS: "[]"
-      MAIL__BACKEND: smtp
-      MAIL__HOST: mailpit
-      MAIL__PORT: 1025
-      MAIL__TLS: none
-      MAIL__USER: ""
-      MAIL__PASSWORD: ""
-      MAIL__SENDER: ERP-CRM <noreply@erpcrm.localhost>
+    environment: *prod-env
     # 只信任前端 nginx 的 X-Forwarded-For（見 x-prod-network）
     command:
       - python
@@ -90,6 +106,7 @@ services:
       - --proxy-headers
       - --forwarded-allow-ips
       - 172.31.181.10
+    healthcheck: *backend-healthcheck
     depends_on:
       db:
         condition: service_healthy
@@ -104,6 +121,33 @@ services:
           # nginx.conf 代理到 backend:8000；在 prod 網路裡指向正式模式的後端
           - backend
     # 不對主機開放連接埠：只能經由 frontend-prod 進入，X-Forwarded-For 才可信
+
+  # 正式模式的背景工作程序（同一個映像檔）：不跑 migration（由 backend-prod 負責），
+  # 等 backend-prod 健康檢查通過（migration 已跑完）才啟動，並確認模式標記相符；
+  # 寄信經由 mailpit，所以也接在 prod 網路
+  worker-prod:
+    restart: always
+    tty: true
+    stdin_open: true
+    build:
+      context: ./backend
+    env_file:
+      - .env
+    environment: *prod-env
+    entrypoint: []
+    command: ["python", "-m", "src.worker"]
+    depends_on:
+      db:
+        condition: service_healthy
+      prod-db-init:
+        condition: service_completed_successfully
+      mailpit:
+        condition: service_started
+      backend-prod:
+        condition: service_healthy
+    networks:
+      default: {}
+      prod: {}
 
   frontend-prod:
     restart: always

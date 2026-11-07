@@ -7,7 +7,9 @@ import { roleLabel } from "./production";
 
 /**
  * 稽核紀錄的白話句子，例如「王小明（代表 大明記帳事務所）修改了客戶『好客商行』的電話」。
- * - 動詞依後端的 `event_kind`：create 新增、update 修改、transition 變更狀態、auth 直接用 `event_label`；
+ * - 動詞依後端的 `event_kind`：create 新增、update 修改、auth 直接用 `event_label`；transition 與 system
+ *   有 `event_label`（命令宣告的動作名稱，例如「封存客戶」）時用它，沒有時寫「變更了…的狀態」等通用說法；
+ * - 目標名詞優先用後端登記的 `target_label`，沒有時沿用下方既有的目標種類；
  * - 欄位名稱沿用各頁表單的欄位定義（客戶管理、公司、成員），不另外維護對照表；
  * - 個資欄位後端只記 `{changed: true}`，這裡顯示「已變更」，不顯示內容。
  */
@@ -33,8 +35,9 @@ const TARGETS: Record<string, { noun: string; fields: readonly FormField[] }> = 
 
 const COMMON_FIELDS: readonly FormField[] = [ARCHIVE_FIELD];
 
-export function targetNoun(kind: string | null): string {
-  return (kind && TARGETS[kind]?.noun) || "資料";
+/** 目標名詞：後端登記的 `target_label` 優先，其次是既有的目標種類，都沒有時為「資料」。 */
+export function targetNoun(kind: string | null, label: string | null = null): string {
+  return label || (kind && TARGETS[kind]?.noun) || "資料";
 }
 
 /**
@@ -74,7 +77,10 @@ function systemPhrase(entry: AuditEntry, target: string): string {
 }
 
 /** 句子的述語（主詞之後的部分），例如「修改了客戶『好客商行』的電話」。 */
-function predicate(entry: AuditEntry, target: string): string {
+function predicate(entry: AuditEntry, target: string, name: string | null): string {
+  if ((entry.event_kind === "transition" || entry.event_kind === "system") && entry.event_label) {
+    return `${entry.event_label}${name ? `『${name}』` : ""}`;
+  }
   switch (entry.event_kind) {
     case "auth":
       return entry.event_label ?? "帳號操作";
@@ -93,23 +99,34 @@ function predicate(entry: AuditEntry, target: string): string {
   }
 }
 
+/** 主詞：系統身分寫「系統」，有代表的帳號時寫「系統（依王小明上傳的檔案）」；其餘是帳號的顯示名稱。 */
+function actorText(entry: AuditEntry): string {
+  if (entry.actor_kind === "system") {
+    const who = entry.on_behalf_of?.display_name;
+    return who ? `系統（依${who}上傳的檔案）` : "系統";
+  }
+  return entry.actor ? entry.actor.display_name || "一位成員" : "系統";
+}
+
 export function auditSentence(entry: AuditEntry, ctx: AuditContext): string {
-  const actor = entry.actor ? entry.actor.display_name || "一位成員" : "系統";
+  const actor = actorText(entry);
   const firm = entry.firm ? `（代表 ${entry.firm.name || ctx.firmName(entry.firm.id) || "記帳事務所"}）` : "";
   const name = entry.target_kind && entry.target_id ? ctx.targetName(entry.target_kind, entry.target_id) : null;
-  const target = `${targetNoun(entry.target_kind)}${name ? `『${name}』` : ""}`;
-  return `${actor}${firm}${predicate(entry, target)}`;
+  const target = `${targetNoun(entry.target_kind, entry.target_label)}${name ? `『${name}』` : ""}`;
+  return `${actor}${firm}${predicate(entry, target, name)}`;
 }
 
 /**
- * 動作篩選選單的文字：由這筆紀錄的事件種類與目標組成（例如「修改客戶」「登入」），
- * 不含人名、目標名稱與欄位，同一個 `event` 一定得到同一段文字。
+ * 動作篩選選單的文字：有 `event_label`（驗證事件的說明或命令宣告的動作名稱）時一律用它；
+ * 否則由這筆紀錄的事件種類與目標組成（例如「修改客戶」）。不含人名、目標名稱與欄位，
+ * 同一個 `event` 一定得到同一段文字。
  */
 export function actionLabel(entry: AuditEntry): string {
-  const noun = targetNoun(entry.target_kind);
+  if (entry.event_label) return entry.event_label;
+  const noun = targetNoun(entry.target_kind, entry.target_label);
   switch (entry.event_kind) {
     case "auth":
-      return entry.event_label ?? entry.event;
+      return entry.event;
     case "create":
       return `新增${noun}`;
     case "update":

@@ -112,7 +112,7 @@ def test_create_company_and_owner(cloud: TestClient, prod_engine: Engine):
         "industry": "retail",
     }
     # 只開放 production_ready 的模組，不含任何模擬專用模組
-    assert view["modules"] == ["crm"]
+    assert view["modules"] == ["inventory", "purchasing", "sales", "retail", "crm"]
     assert "company:manage_members" in view["permissions"]
     assert view["csrf"] == owner.csrf
     guide = view["guide"]
@@ -122,6 +122,8 @@ def test_create_company_and_owner(cloud: TestClient, prod_engine: Engine):
         "company-profile",
         "invite",
         "customer",
+        "item",
+        "supplier",
     ]
     assert guide["steps"][0]["done"] is True
     assert not any(s["done"] for s in guide["steps"][1:])
@@ -463,21 +465,30 @@ def test_production_guide_unlocks_after_setup(cloud: TestClient, prod_engine: En
         return guide["stage"], [s["done"] for s in guide["steps"]]
 
     assert owner.patch(COMPANY, {"name": "甲公司"}).status_code == 200
-    assert steps() == ("setup", [True, True, False, False])
+    assert steps() == ("setup", [True, True, False, False, False, False])
     invite(owner, outbox, "s@example.com", ["sales"])
-    assert steps() == ("setup", [True, True, True, False])
+    assert steps() == ("setup", [True, True, True, False, False, False])
     owner.create_customer()
-    assert steps() == ("done", [True, True, True, True])
+    assert steps() == ("setup", [True, True, True, True, False, False])
+    res = owner.post("/api/v1/inventory/items", {"name": "茉莉綠茶"})
+    assert res.status_code == 200, res.text
+    assert steps() == ("setup", [True, True, True, True, True, False])
+    res = owner.post("/api/v1/purchasing/suppliers", {"name": "茶葉行", "profile": {}})
+    assert res.status_code == 200, res.text
+    # 五個設定步驟完成後進入第二段：選擇要練習的業務流程
+    assert steps() == ("choose", [True] * 6)
     # GET /guide 與 view 相同
-    assert owner.get("/api/v1/guide").json()["stage"] == "done"
-    res = owner.post("/api/v1/guide/finish")
+    assert owner.get("/api/v1/guide").json()["stage"] == "choose"
+    # 還沒走完業務流程不能結束引導；略過後進入完整模式
+    assert error(owner.post("/api/v1/guide/finish")) == (409, "guide_incomplete")
+    res = owner.post("/api/v1/guide/skip")
     assert res.status_code == 200, res.text
     assert res.json()["mode"] == "full"
     # 重新開始時以目前的 seq 為起點，之前的紀錄不算
     res = owner.post("/api/v1/guide/restart")
     assert res.status_code == 200, res.text
     assert res.json()["stage"] == "setup"
-    assert [s["done"] for s in res.json()["steps"]] == [True, False, False, False]
+    assert [s["done"] for s in res.json()["steps"]] == [True] + [False] * 5
 
 
 def test_production_templates_use_twd(cloud: TestClient):
@@ -489,8 +500,12 @@ def test_production_templates_use_twd(cloud: TestClient):
             "simulation": False,
             "real_finance": False,
         }
-        assert item["modules"] == ["crm"]
-        assert item["module_dependencies"] == {}
+        assert "wallets" not in item["modules"]
+        assert item["module_dependencies"] == {
+            "purchasing": ["inventory", "crm"],
+            "sales": ["inventory", "crm"],
+            "retail": ["inventory", "sales"],
+        }
 
 
 def test_invitation_revoke_and_pending_list(cloud: TestClient, prod_engine: Engine, outbox: list):

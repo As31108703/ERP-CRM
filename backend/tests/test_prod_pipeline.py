@@ -99,7 +99,7 @@ def test_identity_check_order(app, prod_engine: Engine):
         "auth_required",
     )
     # 關閉的命令在任何身分檢查之前就是 404
-    assert error(anon.post("/api/v1/crm/deals", json={})) == (404, "not_available_in_production")
+    assert error(anon.post("/api/v1/crm/cases", json={})) == (404, "not_available_in_production")
     a = User(app, prod_engine, "a@example.com")
     a.create_company(TAX_IDS[0])
     # 已登入：Origin 與 CSRF 在公司之前檢查
@@ -179,8 +179,14 @@ def test_permission_matrix(app, prod_engine: Engine, outbox: list):
 
 
 def test_role_permissions_table():
-    """細部設計 §5.5 的表格。"""
-    table = permissions.ROLE_PERMISSIONS
+    """細部設計 §5.5 的表格（子專案 2 §5.14 的列另由 tests/erp/test_modes.py 檢查）。"""
+    sp2 = frozenset(
+        p
+        for p in permissions.known_permissions()
+        if p.split(":", 1)[0]
+        in {"inventory", "purchasing", "sales", "retail", "manufacturing", "cost"}
+    )
+    table = {r: perms - sp2 for r, perms in permissions.ROLE_PERMISSIONS.items()}
     assert set(table) == {"owner", "accountant", "sales", "warehouse", "bookkeeper"}
     assert table["owner"] == {
         "crm:read",

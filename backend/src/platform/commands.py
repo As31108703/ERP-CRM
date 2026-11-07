@@ -7,8 +7,13 @@
   `not_available_in_production`，不透露功能是否存在或需要什麼權限。
 - 讀取路由以 `available(...)` 依賴做同樣的檢查。
 - 模擬模式只做宣告，不檢查可用性與權限，行為與加入命令表之前完全相同。
+- 正式版實作（`erp` 套件）以 `register_production` 宣告命令。模組有正式版實作時
+  （`registry.has_production_impl`），正式模式只開放以 `register_production` 宣告的命令，
+  同模組的模擬版命令一律 404（例如模擬版的 `order.create`、`product.create`）。
+  以 `register_production` 宣告的命令必須有 `label`，否則拒絕啟動。
 
-權限名稱：`<module>:read|write`，平台另有 `PLATFORM_PERMISSIONS`。
+權限名稱：`<module>:read|write`、權限表中的名稱（`permissions.known_permissions()`，例如
+`sales:ship`、`cost:close`），平台另有 `PLATFORM_PERMISSIONS`。
 """
 
 import re
@@ -20,7 +25,7 @@ from fastapi import Request
 
 from src.config.settings import Settings
 from src.core.problem import Problem
-from src.platform import registry
+from src.platform import permissions, registry
 
 Kind = Literal["create", "update", "transition", "delete", "preference", "system"]
 
@@ -46,19 +51,48 @@ class Command:
     simulation_only: bool = False
     # 只在雲端部署提供（例如記帳事務所）；自架版一律 404 not_available_in_production
     cloud_only: bool = False
+    # 命令的白話動作名稱（例如「封存客戶」），給稽核紀錄的「動作」篩選與句子使用；
+    # 由命令自己宣告，不另外維護對照表
+    label: str | None = None
+    # 背景工作能否以系統身分執行（`pipeline.run_system`）；未宣告的命令系統一律 403
+    allow_system: bool = False
 
 
 # action → (宣告的模組, 命令)；同一模組重新載入時取代原本的宣告
 _COMMANDS: dict[str, tuple[str, Command]] = {}
+# 以 register_production 宣告的 action（正式版實作的命令）
+_PRODUCTION_ACTIONS: set[str] = set()
 
 
-def register(module: str, *cmds: Command) -> None:
-    """宣告模組的命令。同一個 action 不能屬於兩個模組。"""
+def _declare(module: str, cmds: tuple[Command, ...]) -> None:
     for cmd in cmds:
         prior = _COMMANDS.get(cmd.action)
         if prior is not None and prior[0] != module:
             raise ValueError(f"命令 {cmd.action} 已由 {prior[0]} 宣告，不能再由 {module} 宣告")
         _COMMANDS[cmd.action] = (module, cmd)
+
+
+def register(module: str, *cmds: Command) -> None:
+    """宣告模組的命令。同一個 action 不能屬於兩個模組，也不能與正式版命令同名
+    （否則會取代正式版的宣告）。"""
+    for cmd in cmds:
+        if cmd.action in _PRODUCTION_ACTIONS:
+            raise ValueError(f"命令 {cmd.action} 已是正式版的命令，模擬版請用另一個名稱")
+    _declare(module, cmds)
+
+
+def register_production(module: str, *cmds: Command) -> None:
+    """宣告模組正式版實作的命令（規則同 `register`）。模組有正式版實作時，正式模式只開放
+    以這個函式宣告的命令。action 不能與模擬版的命令同名（否則會取代模擬版的宣告）。"""
+    for cmd in cmds:
+        if cmd.action in _COMMANDS and cmd.action not in _PRODUCTION_ACTIONS:
+            raise ValueError(f"命令 {cmd.action} 已是模擬版的命令，正式版請用另一個名稱")
+    _declare(module, cmds)
+    _PRODUCTION_ACTIONS.update(cmd.action for cmd in cmds)
+
+
+def is_production_command(action: str) -> bool:
+    return action in _PRODUCTION_ACTIONS
 
 
 def get(action: str) -> Command:
@@ -77,8 +111,10 @@ def all_commands() -> list[tuple[str, Command]]:
 
 
 def _permission_ok(permission: str) -> bool:
-    return permission in PLATFORM_PERMISSIONS or (
-        _MODULE_PERMISSION_RE.fullmatch(permission) is not None
+    return (
+        permission in PLATFORM_PERMISSIONS
+        or permission in permissions.known_permissions()
+        or _MODULE_PERMISSION_RE.fullmatch(permission) is not None
     )
 
 
@@ -93,6 +129,8 @@ def validate_all(settings: Settings) -> None:
             errors.append(f"{module} 的命令 {cmd.action} 權限名稱不符：{cmd.permission}")
         if production and cmd.kind == "delete" and not cmd.simulation_only:
             errors.append(f"{module} 的命令 {cmd.action} 是刪除類型，正式模式不提供刪除")
+        if cmd.action in _PRODUCTION_ACTIONS and not cmd.label:
+            errors.append(f"{module} 的命令 {cmd.action} 是正式版命令，沒有宣告 label")
     if errors:
         raise ValueError("命令表檢查失敗：" + "；".join(errors))
 
@@ -123,7 +161,7 @@ def route_path(request: Request) -> str | None:
 def _platform_features() -> set[str]:
     """平台功能：在命令表宣告過命令、但沒有 ModuleSpec 的模組（workspace、backup、guide、
     learning…）。由各模組自己的宣告推得，不另外維護清單。"""
-    return {m for m, _ in _COMMANDS.values() if registry.get_spec(m) is None}
+    return {m for m, _ in _COMMANDS.values() if registry.get_spec(m, registry.PRODUCTION) is None}
 
 
 def _collection(module: str, path: str | None) -> str | None:
@@ -137,7 +175,7 @@ def _collection(module: str, path: str | None) -> str | None:
 def _module_available(module: str, path: str | None, *, check_collection: bool) -> bool:
     """模組是否開放。平台功能（見 `_platform_features`）由命令或依賴本身的 simulation_only
     決定；既不是業務模組也不是平台功能的名稱一律關閉。"""
-    spec = registry.get_spec(module)
+    spec = registry.get_spec(module, mode=registry.PRODUCTION)
     if spec is None:
         return module in _platform_features()
     if not spec.production_ready:
@@ -165,6 +203,9 @@ def require_available(
     if cmd.simulation_only:
         raise _not_available()
     if cmd.cloud_only and settings.app.deployment != "cloud":
+        raise _not_available()
+    # 模組有正式版實作時，同模組的模擬版命令不開放
+    if registry.has_production_impl(owner) and action not in _PRODUCTION_ACTIONS:
         raise _not_available()
     if not _module_available(owner, path, check_collection=True):
         raise _not_available()

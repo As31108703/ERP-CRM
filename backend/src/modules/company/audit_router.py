@@ -4,10 +4,14 @@
 屬於帳號，`company_id` 為 null）。依時間新到舊，以不透明的游標分頁。
 
 每筆只回傳結構化資料，白話說明由前端產生：
-`{at, actor:{id,display_name}, firm:{id,name}|null, event, event_kind, event_label,
-target_kind, target_id, changes, ip, user_agent}`
+`{at, actor:{id,display_name}, actor_kind, on_behalf_of:{id,display_name}|null,
+firm:{id,name}|null, event, event_kind, event_label, target_kind, target_label, target_id, changes,
+ip, user_agent}`
+- `actor_kind`：`account`（帳號）或 `system`（背景工作，`actor` 為 null）；
+- `on_behalf_of`：系統身分代表的帳號（例如上傳檔案的人），沒有時為 null；
 - `event_kind`：命令事件取自命令表的類型；驗證事件固定為 "auth"；
-- `event_label`：只有驗證事件才有固定的中文說明，命令事件為 null。
+- `event_label`：驗證事件為固定的中文說明；命令事件為命令宣告的 `label`（沒有宣告為 null）；
+- `target_label`：目標種類登記的白話名詞（`audit.register_target`），未登記為 null。
 """
 
 import base64
@@ -34,11 +38,11 @@ MAX_LIMIT = 200
 EVENT_MAX = 100
 
 _COLUMNS = "a.id, a.at, a.account_id, a.firm_id, a.event, a.target_kind, a.target_id, " + (
-    "a.changes, a.ip, a.user_agent"
+    "a.changes, a.ip, a.user_agent, a.actor_kind, a.on_behalf_of_account_id"
 )
 # 兩段各自依索引取前 n 筆再合併：公司的紀錄，以及成員在成員期間的驗證事件
 _QUERY = f"""
-SELECT u.*, acc.display_name, f.name AS firm_name
+SELECT u.*, acc.display_name, ob.display_name AS on_behalf_name, f.name AS firm_name
 FROM (
     (SELECT {_COLUMNS} FROM audit_log a
      WHERE a.company_id = :company {{filters}}
@@ -51,6 +55,7 @@ FROM (
      ORDER BY a.at DESC, a.id DESC LIMIT :n)
 ) u
 LEFT JOIN account acc ON acc.id = u.account_id
+LEFT JOIN account ob ON ob.id = u.on_behalf_of_account_id
 LEFT JOIN firm f ON f.id = u.firm_id
 ORDER BY u.at DESC, u.id DESC
 LIMIT :n
@@ -100,6 +105,15 @@ def _event_kind(event: str) -> str | None:
         return None
 
 
+def _event_label(event: str) -> str | None:
+    if event in audit.AUTH_EVENTS:
+        return audit.AUTH_EVENTS[event]
+    try:
+        return commands.get(event).label
+    except KeyError:
+        return None
+
+
 def _item(row: Any) -> dict[str, Any]:
     return {
         "at": clock.iso(row.at),
@@ -108,13 +122,20 @@ def _item(row: Any) -> dict[str, Any]:
             if row.account_id is not None
             else None
         ),
+        "actor_kind": row.actor_kind,
+        "on_behalf_of": (
+            {"id": str(row.on_behalf_of_account_id), "display_name": row.on_behalf_name}
+            if row.on_behalf_of_account_id is not None
+            else None
+        ),
         "firm": (
             {"id": str(row.firm_id), "name": row.firm_name} if row.firm_id is not None else None
         ),
         "event": row.event,
         "event_kind": _event_kind(row.event),
-        "event_label": audit.AUTH_EVENTS.get(row.event),
+        "event_label": _event_label(row.event),
         "target_kind": row.target_kind,
+        "target_label": audit.target_noun(row.target_kind),
         "target_id": row.target_id,
         "changes": row.changes,
         "ip": row.ip,

@@ -754,7 +754,9 @@ def reset_password(ctx: AuthContext, body: dict[str, Any]) -> dict[str, str]:
 
 
 def change_password(ctx: AuthContext, body: dict[str, Any]) -> dict[str, str]:
-    """改密碼：作廢其他工作階段，目前的工作階段換新的權杖與 csrf（回傳新的 csrf）。"""
+    """改密碼：作廢其他工作階段，目前的工作階段換新的權杖與 csrf。
+
+    回傳新的 csrf 與新工作階段的 id（不是權杖），前端以它更新暫存寫入所屬的工作階段。"""
     account, _session = ctx.require()
     password = passwords.check_policy(body.get("password"))
     _reauth(ctx, body, "current")
@@ -765,7 +767,7 @@ def change_password(ctx: AuthContext, body: dict[str, Any]) -> dict[str, str]:
     session = _create_session(ctx, account)
     _audit(ctx, "auth.password_changed", account)
     logger.info("帳號已修改密碼")
-    return {"status": "changed", "csrf": session.csrf}
+    return {"status": "changed", "csrf": session.csrf, "session_id": str(session.id)}
 
 
 # --- 兩步驟驗證 ----------------------------------------------------------------------

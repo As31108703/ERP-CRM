@@ -1,0 +1,52 @@
+"""正式版的 router，只在 `APP__MODE=production` 時由 `create_app` 掛上（模擬模式沒有這些路徑）。
+
+之後每個 Task 在 `ROUTERS` 加一行。匯入這個模組時一併登錄正式版模組（`modules`）、
+單據日期檢查（`date_guard`）與建立公司的掛鉤（`common.settings`）。
+"""
+
+from fastapi import APIRouter
+
+from src.modules.erp import date_guard as _date_guard  # noqa: F401
+from src.modules.erp import modules as _modules  # noqa: F401
+from src.modules.erp.common.settings_router import router as settings_router
+from src.modules.erp.costing.router import reports_router as inventory_reports_router
+from src.modules.erp.costing.router import router as costing_router
+from src.modules.erp.events_router import router as events_router
+from src.modules.erp.inventory import bootstrap as _inventory_bootstrap  # noqa: F401
+from src.modules.erp.inventory import count_import as _count_import  # noqa: F401
+from src.modules.erp.inventory.docs_router import router as inventory_docs_router
+from src.modules.erp.inventory.master_router import router as inventory_master_router
+from src.modules.erp.options_router import router as options_router
+from src.modules.erp.parties.router import router as parties_router
+from src.modules.erp.purchasing.router import router as purchasing_router
+from src.modules.erp.retail.router import router as retail_router
+from src.modules.erp.sales.channel_router import router as channel_router
+from src.modules.erp.sales.router import router as sales_router
+from src.modules.erp.sales.shipment_router import router as shipment_router
+from src.platform.fileimport.router import router as fileimport_router
+
+ROUTERS: list[APIRouter] = [
+    settings_router,
+    # 選項清單（商品種類、通路種類的白話名稱）
+    options_router,
+    events_router,
+    # 主檔（§5.3）：商品與倉庫、供應商與客戶交易資料、通路帳號
+    inventory_master_router,
+    parties_router,
+    channel_router,
+    # 庫存帳與庫存單據（§5.4）：期初開帳、調撥、調整、盤點，以及庫存查詢
+    inventory_docs_router,
+    # 採購（§5.5）：採購單、進貨、進貨退出與補貨建議
+    purchasing_router,
+    # 銷售（§5.8）：報價單、訂單與訂金
+    sales_router,
+    # 出貨與銷貨退回（§5.8）：出貨單、銷貨退回單與發票請求回呼
+    shipment_router,
+    # 零售（§5.12）：會員、價格規則、門市銷售單（門市銷售匯入種類由 retail 登記）
+    retail_router,
+    # 成本結算與庫存報表（§5.6、§5.7）：月加權平均成本、重新開啟、存貨明細帳、庫存現況、呆滯品
+    costing_router,
+    inventory_reports_router,
+    # 檔案匯入框架（§5.18 第 4 項）；各匯入種類由自己的模組以 register_kind 登記
+    fileimport_router,
+]

@@ -6,7 +6,12 @@ from pydantic import BaseModel
 
 from src.core import twd
 from src.core.problem import Problem, ensure
-from src.platform.registry import MODULE_DEPENDENCIES, MODULES, production_ready_modules
+from src.platform.registry import (
+    MODULE_DEPENDENCIES,
+    MODULES,
+    PRODUCTION_MODULE_DEPENDENCIES,
+    production_ready_modules,
+)
 
 DEFAULT_CONFIG: dict[str, Any] = {"currency": "SIM", "simulation": True, "real_finance": False}
 # 正式模式的公司以新臺幣記帳，不是模擬資料；子專案 1 沒有任何真實金流（付款在子專案 3）
@@ -44,20 +49,23 @@ class Template(BaseModel):
     terminology: Terminology
     sample: Sample
     version: int = 1
+    # 正式模式啟用的模組（細部設計 §5.1）；None 表示這個範本不提供正式模式。
+    # 不出現在 API 輸出，正式模式的 `modules` 由它與 production_ready 推得
+    production_modules: list[str] | None = None
 
     def public(self, *, production: bool = False) -> dict[str, Any]:
         """`GET /api/templates` 的單一範本：未設定的選填示範欄位不輸出。
 
         正式模式只列出 production_ready 的模組。"""
-        out = self.model_dump(exclude_none=True)
+        out = self.model_dump(exclude_none=True, exclude={"production_modules"})
         out["module_dependencies"] = {k: list(v) for k, v in MODULE_DEPENDENCIES.items()}
         out["default_config"] = dict(DEFAULT_CONFIG)
         if production:
             # 正式模式：只有 production_ready 的模組與它們之間的相依，幣別是新臺幣
-            out["modules"] = _production_modules(self.modules)
+            out["modules"] = _production_modules(self.production_modules or [])
             ready = set(production_ready_modules())
             out["module_dependencies"] = {
-                k: list(v) for k, v in MODULE_DEPENDENCIES.items() if k in ready
+                k: list(v) for k, v in PRODUCTION_MODULE_DEPENDENCIES.items() if k in ready
             }
             out["default_config"] = dict(PRODUCTION_CONFIG)
         return out
@@ -68,6 +76,11 @@ _CRAFT = ["inventory", "sales", "wallets", "crm", "manufacturing"]
 _SERVICE = ["services", "wallets", "crm", "projects"]
 
 
+# 正式模式的範本模組（manufacturing 模組在第二段加入）
+_PRODUCTION_RETAIL = ["inventory", "purchasing", "sales", "retail", "crm"]
+_PRODUCTION_MANUFACTURING = ["inventory", "purchasing", "sales", "crm"]
+
+
 def _t(
     id: str,
     name: str,
@@ -76,6 +89,7 @@ def _t(
     terms: tuple[str, str, str],
     sample: dict[str, Any],
     version: int = 1,
+    production_modules: list[str] | None = None,
 ) -> Template:
     customer, product, work_order = terms
     return Template(
@@ -86,6 +100,7 @@ def _t(
         terminology=Terminology(customer=customer, product=product, work_order=work_order),
         sample=Sample(**sample),
         version=version,
+        production_modules=list(production_modules) if production_modules is not None else None,
     )
 
 
@@ -105,6 +120,7 @@ _ALL: list[Template] = [
             "price_minor": 35000,
             "cost_minor": 16000,
         },
+        production_modules=_PRODUCTION_RETAIL,
     ),
     _t(
         "wholesale",
@@ -171,6 +187,7 @@ _ALL: list[Template] = [
             "cost_minor": 60000,
             "bom_quantity": 2,
         },
+        production_modules=_PRODUCTION_MANUFACTURING,
     ),
     _t(
         "ecommerce",
@@ -255,10 +272,14 @@ def resolve_modules(
 ) -> list[str]:
     """依範本決定啟用模組：未指定時用範本預設；指定時須為不重複的已知模組且相依齊全。
 
-    正式模式只能選 production_ready 的模組，範本預設也只保留這些模組。"""
+    正式模式只能選 production_ready 的模組，範本預設是 `production_modules` 中已開放的模組，
+    相依改用 `PRODUCTION_MODULE_DEPENDENCIES`。"""
     template = get_template(industry, production=production)
     allowed = production_ready_modules() if production else list(MODULES)
-    default = _production_modules(template.modules) if production else template.modules
+    default = (
+        _production_modules(template.production_modules or []) if production else template.modules
+    )
+    dependencies = PRODUCTION_MODULE_DEPENDENCIES if production else MODULE_DEPENDENCIES
     selected: object = default if modules is None else modules
     if not (
         isinstance(selected, list)
@@ -267,7 +288,7 @@ def resolve_modules(
     ):
         raise Problem(422, "module_invalid", "無效模組")
     for m in selected:
-        deps = MODULE_DEPENDENCIES.get(m, [])
+        deps = dependencies.get(m, [])
         ensure(
             all(dep in selected for dep in deps),
             422,

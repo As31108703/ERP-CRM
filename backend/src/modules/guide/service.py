@@ -79,7 +79,7 @@ def choose_flow(ctx: CommandContext, body: dict[str, Any]) -> dict[str, Any]:
     )
     workspace = ctx.require_workspace()
     if ctx.mode == "production":
-        # 正式模式目前沒有可跑的業務流程（stage 不會是 choose）；判定方式同 view
+        # 判定方式同 view：第一段完成後 stage 為 choose，只能選可用流程
         current = production.view(ctx.db, workspace)
         state = load_state(ctx.db, workspace)
         if state is None or current["stage"] != "choose":

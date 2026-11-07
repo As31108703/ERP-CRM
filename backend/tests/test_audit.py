@@ -2,13 +2,15 @@
 
 import json
 import re
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
 from sqlalchemy.exc import DBAPIError
 
-from src.platform import audit
+from src.core.problem import Problem
+from src.platform import audit, commands, registry
 from tests.prod_helpers import (
     CLOUD_MAIL,
     COMPANY,
@@ -109,6 +111,75 @@ def test_command_writes_audit_with_diff(cloud: TestClient, prod_engine: Engine):
     assert update["ip"] == "testclient"
     assert update["user_agent"] == UA
     assert update["at"].endswith("Z")
+
+
+def _available_in_production(owner: str, action: str, settings) -> bool:
+    """以讀取路由的 `commands.available` 依賴判定（只看模組是否開放，不看集合）。"""
+    if registry.has_production_impl(owner) and not commands.is_production_command(action):
+        # 模組有正式版實作時，模擬版的命令在正式模式一律 404（`require_available`）
+        return False
+    state = SimpleNamespace(settings=settings)
+    request = SimpleNamespace(app=SimpleNamespace(state=state), scope={})
+    try:
+        commands.available(owner)(request)  # type: ignore[arg-type]
+    except Problem:
+        return False
+    return True
+
+
+def test_transition_events_have_distinct_labels(cloud: TestClient, prod_engine: Engine):
+    owner, cid = _owner_with_customer(cloud.app, prod_engine)
+    res = owner.post(f"{CUSTOMERS}/{cid}/archive", record_version=1)
+    assert res.status_code == 200, res.text
+    res = owner.post(f"{CUSTOMERS}/{cid}/restore", record_version=2)
+    assert res.status_code == 200, res.text
+    items = owner.get(AUDIT).json()["items"]
+    labels = {i["event"]: i["event_label"] for i in items}
+    assert labels["customer.archive"] == "封存客戶"
+    assert labels["customer.restore"] == "還原客戶"
+    # 正式模式可用的狀態轉換命令都要宣告 label，且兩兩不同
+    settings = cloud.app.state.settings
+    declared = [
+        cmd
+        for module, cmd in commands.all_commands()
+        if cmd.kind == "transition"
+        and not cmd.simulation_only
+        and _available_in_production(module, cmd.action, settings)
+    ]
+    assert declared
+    missing = [cmd.action for cmd in declared if not cmd.label]
+    assert missing == []
+    names = [cmd.label for cmd in declared]
+    assert len(names) == len(set(names))
+
+
+def test_target_label_from_registry(cloud: TestClient, prod_engine: Engine):
+    owner, _cid = _owner_with_customer(cloud.app, prod_engine)
+    audit.register_target("widget", "小工具")
+    try:
+        assert audit.target_noun("widget") == "小工具"
+        assert audit.target_noun("gadget") is None
+        assert audit.target_noun(None) is None
+        with prod_engine.begin() as conn:
+            for kind in ("widget", "gadget"):
+                conn.execute(
+                    text(
+                        "INSERT INTO audit_log (company_id, account_id, event, target_kind, at) "
+                        "VALUES (:company, :account, :event, :kind, now())"
+                    ),
+                    {
+                        "company": owner.company_id,
+                        "account": owner.account_id,
+                        "event": f"{kind}.create",
+                        "kind": kind,
+                    },
+                )
+        items = owner.get(AUDIT).json()["items"]
+        by_kind = {i["target_kind"]: i for i in items}
+        assert by_kind["widget"]["target_label"] == "小工具"
+        assert by_kind["gadget"]["target_label"] is None
+    finally:
+        audit._TARGETS.pop("widget", None)
 
 
 def test_personal_fields_masked(cloud: TestClient, prod_engine: Engine):

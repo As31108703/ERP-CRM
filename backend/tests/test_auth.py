@@ -613,6 +613,20 @@ def test_password_change_invalidates_other_sessions(prod: TestClient, outbox: li
     assert login(other, password=NEW_PASSWORD).status_code == 200
 
 
+def test_change_password_returns_new_session_id(prod: TestClient, outbox: list):
+    csrf = logged_in(prod, outbox)
+    before = prod.get(f"{AUTH}/me").json()["session_id"]
+    res = post(prod, "password/change", {"current": PASSWORD, "password": NEW_PASSWORD}, csrf=csrf)
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert set(body) == {"status", "csrf", "session_id"}
+    assert body["status"] == "changed"
+    assert body["session_id"] != before
+    assert prod.get(f"{AUTH}/me").json()["session_id"] == body["session_id"]
+    # 回應不含密碼
+    assert PASSWORD not in res.text and NEW_PASSWORD not in res.text
+
+
 def test_pre_session_routes_require_origin(prod: TestClient, outbox: list):
     res = prod.post(f"{AUTH}/login", json={"email": EMAIL, "password": PASSWORD})
     assert error(res) == (403, "origin_invalid")

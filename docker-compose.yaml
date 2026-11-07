@@ -5,6 +5,19 @@ x-default: &default
   env_file:
     - .env
 
+# 後端的健康檢查：打既有的 /api/health（映像檔沒有 curl，用 python 標準函式庫）。
+# 啟動時先跑 migration，start_period 內的失敗不計入重試次數
+x-backend-healthcheck: &backend-healthcheck
+  test:
+    - CMD
+    - python
+    - -c
+    - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=4)"
+  interval: 10s
+  timeout: 5s
+  retries: 5
+  start_period: 60s
+
 services:
   db:
     <<: *default
@@ -32,12 +45,30 @@ services:
     environment:
       DATABASE__HOST: db
       DATABASE__PORT: 5432
+    healthcheck: *backend-healthcheck
     depends_on:
       db:
         condition: service_healthy
     ports:
       # 只綁本機：方便直接除錯 API；對外一律經由 frontend 的 nginx
       - 127.0.0.1:8000:8000
+
+  # 背景工作程序（同一個映像檔）：模擬模式只執行宣告為模擬可用的工作種類。
+  # 不跑 migration（由 backend 負責），等 backend 健康檢查通過（migration 已跑完）再啟動
+  worker:
+    <<: *default
+    build:
+      context: ./backend
+    entrypoint: []
+    command: ["python", "-m", "src.worker"]
+    environment:
+      DATABASE__HOST: db
+      DATABASE__PORT: 5432
+    depends_on:
+      db:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
 
   # 前端只是 nginx 靜態檔與反向代理，不需要 .env（避免把資料庫帳密帶進容器）
   frontend:

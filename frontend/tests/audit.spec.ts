@@ -18,6 +18,7 @@ function entry(over: Record<string, unknown> = {}) {
     event_kind: "update",
     event_label: null,
     target_kind: "customer",
+    target_label: null,
     target_id: "c1",
     changes: null,
     ip: "203.0.113.5",
@@ -146,10 +147,51 @@ describe("audit page", () => {
     expect(auditSentence(entry({ event: "company.accept", event_kind: "system", target_kind: "member", target_id: "a9" }), ctx)).toBe("王小明加入了這家公司");
   });
 
+  it("action filter uses event_label", async () => {
+    stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": session(),
+      "/api/v1/workspace/view": roleView("owner"),
+      "/api/v1/company/audit?limit=50": {
+        items: [
+          entry({ event: "customer.archive", event_kind: "transition", event_label: "封存客戶", target_label: "客戶" }),
+          entry({ event: "customer.restore", event_kind: "transition", event_label: "還原客戶", target_label: "客戶" }),
+        ],
+        next_cursor: null,
+      },
+      "/api/v1/company/members": { members: [] },
+      "/api/v1/company/engagements": { engagements: [], outgoing: [] },
+      "/api/v1/crm/records?collection=customers&include_archived=true&limit=200": {
+        items: [customer("c1", { name: "好客商行" })],
+        next_cursor: null,
+      },
+    });
+    const { wrapper } = await mountApp("/company/audit");
+    const options = wrapper.get("[data-testid=audit-filter-event]").findAll("option");
+    expect(options.map((o) => o.attributes("value"))).toEqual(["", "customer.archive", "customer.restore"]);
+    expect(options.slice(1).map((o) => o.text())).toEqual(["封存客戶", "還原客戶"]);
+    const ctx = { firmName: () => null, targetName: () => "好客商行" };
+    expect(auditSentence(entry({ event: "customer.archive", event_kind: "transition", event_label: "封存客戶" }), ctx)).toBe("王小明封存客戶『好客商行』");
+    expect(wrapper.text()).toContain("王小明封存客戶『好客商行』");
+  });
+
+  it("target noun comes from target_label", () => {
+    const ctx = { firmName: () => null, targetName: () => null };
+    expect(auditSentence(entry({ event: "widget.create", event_kind: "create", target_kind: "widget", target_label: "小工具" }), ctx)).toBe("王小明新增了小工具");
+  });
+
   it("sentence verbs follow event_kind", () => {
     const ctx = { firmName: () => null, targetName: () => null };
     expect(auditSentence(entry({ event_kind: "create", event: "contact.create", target_kind: "contact" }), ctx)).toBe("王小明新增了聯絡人");
     expect(auditSentence(entry({ event_kind: "auth", event: "auth.logout", event_label: "登出", target_kind: null }), ctx)).toBe("王小明登出");
     expect(auditSentence(entry({ actor: null, firm: { id: F1, name: null } }), ctx)).toBe("系統（代表 記帳事務所）修改了客戶");
+  });
+  it("system actor on behalf of", () => {
+    const ctx = { firmName: () => null, targetName: () => null };
+    const sys = { actor: null, actor_kind: "system", event: "store_sale.import", event_kind: "transition", event_label: "匯入門市銷售", target_kind: "store_sale", target_label: "門市銷售單" };
+    expect(auditSentence(entry({ ...sys, on_behalf_of: { id: "a9", display_name: "王小明" } }), ctx)).toBe("系統（依王小明上傳的檔案）匯入門市銷售");
+    expect(auditSentence(entry({ ...sys, on_behalf_of: null }), ctx)).toBe("系統匯入門市銷售");
+    // 帳號本人的紀錄不受影響，即使帶了 on_behalf_of 以外的欄位
+    expect(auditSentence(entry({ actor_kind: "account", on_behalf_of: null }), ctx)).toBe("王小明修改了客戶");
   });
 });

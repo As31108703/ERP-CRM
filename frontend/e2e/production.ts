@@ -257,3 +257,42 @@ export async function uiLogin(page: Page, account: Account): Promise<void> {
   await page.getByTestId("login-submit").click();
   await expect(page.getByTestId("page-login")).toHaveCount(0);
 }
+
+// ── 進銷存與零售（情境一）的 API 輔助 ─────────────────────────────────────
+
+/** 讀取公司範圍的 API 並要求成功，回傳 JSON。 */
+export async function apiGet<T = Record<string, unknown>>(api: ProdApi, path: string, company: string): Promise<T> {
+  const res = await api.get(path, company);
+  expect(res.ok(), `GET ${path} → ${res.status()} ${await res.text()}`).toBeTruthy();
+  return (await res.json()) as T;
+}
+
+/** 以 API 新增一位客戶，回傳客戶 id。 */
+export async function createCustomerId(api: ProdApi, company: string, name: string): Promise<string> {
+  const out = await api.ok<{ result: string }>("POST", "/api/v1/crm/customers", { name }, { company });
+  return out.result;
+}
+
+/** 台北時間的日期（`YYYY-MM-DD`），`offset` 是往後幾天。 */
+export function taipeiDay(offset = 0): string {
+  const now = new Date(Date.now() + offset * 86_400_000);
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Taipei", year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
+}
+
+/** 公司某個倉庫中各商品的在庫數量（商品 id → 數量字串）。 */
+export async function onHand(api: ProdApi, company: string, warehouseId: string): Promise<Record<string, string>> {
+  const out = await apiGet<{ items: { item_id: string; on_hand: string }[] }>(api, `/api/v1/inventory/balances?limit=200&warehouse_id=${encodeURIComponent(warehouseId)}`, company);
+  return Object.fromEntries(out.items.map((r) => [r.item_id, r.on_hand]));
+}
+
+/** 公司的倉庫（名稱 → id）。 */
+export async function warehouseIds(api: ProdApi, company: string): Promise<Record<string, string>> {
+  const out = await apiGet<{ items: { id: string; name: string }[] }>(api, "/api/v1/inventory/warehouses", company);
+  return Object.fromEntries(out.items.map((w) => [w.name, w.id]));
+}
+
+/** 公司的商品（條碼 → id）。 */
+export async function itemIdsByBarcode(api: ProdApi, company: string): Promise<Record<string, string>> {
+  const out = await apiGet<{ items: { id: string; barcode: string | null }[] }>(api, "/api/v1/inventory/items?limit=200", company);
+  return Object.fromEntries(out.items.filter((i) => i.barcode).map((i) => [i.barcode as string, i.id]));
+}

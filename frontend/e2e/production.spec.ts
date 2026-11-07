@@ -329,7 +329,8 @@ test.describe("production", () => {
   test("simulation-only features absent", async ({ browser, baseURL }) => {
     const { ownerA: owner, companyA: company } = await world(browser, baseURL!);
     const page = owner.page;
-    const forbidden = /補測試幣|清除工作區|清除這個工作區|匯入|流程教學|模擬幣|SIM JSON/;
+    // 子專案 2A 起正式模式有自己的「匯入門市銷售」（零售），只排除模擬模式的備份匯入
+    const forbidden = /補測試幣|清除工作區|清除這個工作區|匯入(?!門市銷售)|流程教學|模擬幣|SIM JSON/;
 
     await page.goto("/#/overview");
     await expect(page.getByTestId("page-production-home")).toBeVisible();

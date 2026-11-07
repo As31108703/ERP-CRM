@@ -25,6 +25,7 @@ import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import Decimal
 from typing import Any
 
 from fastapi import Request
@@ -72,15 +73,21 @@ class AuditLogRow(SQLModel, table=True):
     ip: str | None = None
     user_agent: str | None = None
     at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
+    # 身分種類（account／system…）與系統身分代表的帳號（子專案 2 §5.18 第 3 項）
+    actor_kind: str = "account"
+    on_behalf_of_account_id: uuid.UUID | None = None
 
 
 # --- 欄位差異 --------------------------------------------------------------------------
 
 
 def _json_value(value: Any) -> Any:
-    """轉成可以存進 JSONB 的值：UUID 與時間轉字串，序列逐項轉換。"""
+    """轉成可以存進 JSONB 的值：UUID、時間與 Decimal（數量）轉字串，序列逐項轉換。"""
     if isinstance(value, uuid.UUID):
         return str(value)
+    if isinstance(value, Decimal):
+        text = format(value.normalize(), "f")
+        return "0" if text in ("-0", "0") else text
     if isinstance(value, datetime | date):
         return value.isoformat()
     if isinstance(value, list | tuple):
@@ -219,6 +226,22 @@ def _tracked_changes(db: Session, target_id: str | None) -> dict | None:
     return None
 
 
+# --- 目標名詞 --------------------------------------------------------------------------
+
+# target_kind → 白話名詞（例如 "item" → "商品"）；由各模組在載入時登記
+_TARGETS: dict[str, str] = {}
+
+
+def register_target(kind: str, noun: str) -> None:
+    """登記稽核目標種類的白話名詞。同名重複登記時取代原本的設定。"""
+    _TARGETS[kind] = noun
+
+
+def target_noun(kind: str | None) -> str | None:
+    """目標種類的白話名詞；未登記或沒有目標時為 None。"""
+    return _TARGETS.get(kind) if kind is not None else None
+
+
 # --- 寫入 ------------------------------------------------------------------------------
 
 
@@ -261,7 +284,9 @@ def record(
     - 帳號：預設取 `ctx.account`；以 `account_id=` 指定（例如登入失敗、以邀請建立帳號）；
     - 事務所：`ctx.firm_id`（以記帳士身分操作時）；帳號層級的操作以 `firm_id=` 指定
       （例如記帳士以委任身分切換進客戶公司）；
-    - IP 與 User-Agent：`ctx.request`（驗證路由），或 `track` 記下的請求（命令）。"""
+    - IP 與 User-Agent：`ctx.request`（驗證路由），或 `track` 記下的請求（命令）；
+    - 身分種類：`ctx.actor_kind`（沒有這個屬性時為 account）；系統身分另記
+      `ctx.on_behalf_of_account_id`（觸發工作的人）。"""
     if company_id is _UNSET:
         workspace = getattr(ctx, "workspace", None)
         company_id = workspace.id if workspace is not None else None
@@ -286,6 +311,8 @@ def record(
             ip=ip,
             user_agent=agent,
             at=ctx.now,
+            actor_kind=getattr(ctx, "actor_kind", "account"),
+            on_behalf_of_account_id=getattr(ctx, "on_behalf_of_account_id", None),
         )
     )
 

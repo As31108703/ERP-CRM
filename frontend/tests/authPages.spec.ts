@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getSession } from "../src/api/client";
+import { getSession, getSessionId } from "../src/api/client";
 import { captureLinkToken, holdLinkToken, peekLinkToken } from "../src/lib/linkToken";
 import { useAuthStore } from "../src/stores/auth";
 import {
@@ -386,6 +386,20 @@ describe("account settings", () => {
     });
     expect(wrapper.find("[data-testid=pw-done]").exists()).toBe(true);
     expect(getSession().csrf).toBe("csrf-rotated");
+  });
+
+  it("change password stores new session id", async () => {
+    const { wrapper } = await mountAccount({
+      "POST /api/v1/auth/password/change": { status: "changed", csrf: "csrf-rotated", session_id: "s-new" },
+    });
+    await wrapper.get("[data-testid=pw-current]").setValue("old password here");
+    await wrapper.get("[data-testid=pw-next]").setValue("新的密碼要夠長才比較安全喔");
+    await wrapper.get("[data-testid=pw-confirm]").setValue("新的密碼要夠長才比較安全喔");
+    await wrapper.findAll("form")[0].trigger("submit");
+    await settle();
+    expect(wrapper.find("[data-testid=pw-done]").exists()).toBe(true);
+    expect(getSession().csrf).toBe("csrf-rotated");
+    expect(getSessionId()).toBe("s-new");
   });
 
   it("logout all devices returns to login", async () => {

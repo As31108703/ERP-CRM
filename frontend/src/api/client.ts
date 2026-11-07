@@ -89,6 +89,10 @@ export function setSessionId(id: string | null): void {
   sessionId = id;
 }
 
+export function getSessionId(): string | null {
+  return sessionId;
+}
+
 /** 正式模式目前操作的公司；之後每個請求都帶 `X-Company-Id`。 */
 export function setCompanyId(id: string | null): void {
   companyId = id;
@@ -263,16 +267,18 @@ function sendOnce<T>(op: PendingOperation): Promise<T> {
 
 /**
  * 正式模式的寫入收到 403 `csrf_invalid`（另一個分頁切換公司或改密碼，csrf 已經輪換）：
- * 以 `GET /auth/me` 取得目前的 csrf，用同一把 Idempotency-Key 重送一次。只重送一次；
- * 再失敗、或登入的帳號已經不是送出時的帳號，就以白話說明請使用者重新整理。
+ * 以 `GET /auth/me` 取得目前的 csrf 與工作階段 id，以同一份內容重送一次（`send` 每次呼叫都
+ * 重新讀取目前的 csrf）。只重送一次；再失敗、或登入的帳號已經不是送出時的帳號
+ * （`sentBy`；送出時尚未登入則不比對），就以白話說明請使用者重新整理。
+ * `onRefreshed` 在重送之前呼叫（例如把 pending 改記新的工作階段 id）。
  */
-async function sendWithCsrfRefresh<T>(op: PendingOperation): Promise<T> {
+async function withCsrfRefresh<T>(send: () => Promise<T>, sentBy: string | undefined, onRefreshed?: () => void): Promise<T> {
   try {
-    return await sendOnce<T>(op);
+    return await send();
   } catch (err) {
     if (mode !== "production" || !isCsrfInvalid(err)) throw err;
   }
-  let fresh: { csrf?: unknown; account?: { id?: unknown } | null };
+  let fresh: { csrf?: unknown; session_id?: unknown; account?: { id?: unknown } | null };
   try {
     fresh = await get<typeof fresh>(ME_PATH);
   } catch (err) {
@@ -280,15 +286,37 @@ async function sendWithCsrfRefresh<T>(op: PendingOperation): Promise<T> {
     if (err instanceof ApiError && err.status === 401) throw err;
     throw csrfStale();
   }
-  if (typeof fresh?.csrf !== "string" || !fresh.csrf || (op.accountId !== undefined && fresh.account?.id !== op.accountId)) {
+  if (typeof fresh?.csrf !== "string" || !fresh.csrf || (sentBy !== undefined && fresh.account?.id !== sentBy)) {
     throw csrfStale();
   }
   setCsrf(fresh.csrf);
+  // 另一個分頁改密碼時工作階段也換了：之後的 pending 以新的工作階段為準
+  if (typeof fresh.session_id === "string") setSessionId(fresh.session_id);
+  onRefreshed?.();
   try {
-    return await sendOnce<T>(op);
+    return await send();
   } catch (err) {
     throw isCsrfInvalid(err) ? csrfStale() : err;
   }
+}
+
+/** 寫入（mutate、retryPending）的 csrf 補救：重送前把 pending 改記新的工作階段 id。 */
+function sendWithCsrfRefresh<T>(op: PendingOperation): Promise<T> {
+  return withCsrfRefresh(
+    () => sendOnce<T>(op),
+    op.accountId,
+    () => {
+      if (op.sessionId === undefined || !sessionId) return;
+      op.sessionId = sessionId;
+      // 只在 pending 仍是這一筆時改寫（超過上限而未保存的不補存）
+      if (readPending()?.key === op.key) savePending(op);
+    },
+  );
+}
+
+/** 帳號、偏好等不存 pending 的寫入：送出時登入的帳號（正式模式；未登入時不比對）。 */
+function currentAccount(): string | undefined {
+  return mode === "production" && accountId ? accountId : undefined;
 }
 
 function send<T>(op: PendingOperation): Promise<T> {
@@ -321,24 +349,29 @@ function prepare(method: MutateMethod, path: string, body: unknown, options: Mut
 
 /**
  * 偏好寫入（例如教學路線的開始、暫停與閱讀位置）：只帶 csrf，不帶冪等鍵與版本號，
- * 不存 pending，也不會改變工作區版本。
+ * 不存 pending，也不會改變工作區版本。csrf 補救與 `accountWrite` 相同。
  */
 export function preference<T>(method: MutateMethod, path: string, body: unknown): Promise<T> {
-  return request<T>(path, {
-    method,
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-      "x-csrf-token": session.csrf,
-      ...companyHeaders(),
-    },
-    body: JSON.stringify(body ?? {}),
-  });
+  const payload = JSON.stringify(body ?? {});
+  const company = companyHeaders();
+  const send = () =>
+    request<T>(path, {
+      method,
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "x-csrf-token": session.csrf,
+        ...company,
+      },
+      body: payload,
+    });
+  return withCsrfRefresh(send, currentAccount());
 }
 
 /**
  * 正式模式帳號層級的寫入（登入、註冊、改密碼、建立／切換公司、接受邀請）：只帶 csrf
  * （沒有工作階段的路由後端不檢查），不帶冪等鍵、版本號與公司，也不存 pending。
+ * 收到 403 `csrf_invalid` 時取得新的 csrf 後以同一份內容重送一次（見 `withCsrfRefresh`）。
  */
 export function accountPost<T>(path: string, body: unknown = {}): Promise<T> {
   return accountWrite<T>("POST", path, body);
@@ -346,9 +379,13 @@ export function accountPost<T>(path: string, body: unknown = {}): Promise<T> {
 
 /** 帳號層級的寫入（例如事務所端移除同仁的 DELETE、修改顯示名稱的 PATCH）：與 `accountPost` 相同，只帶 csrf。 */
 export function accountWrite<T>(method: "POST" | "PATCH" | "DELETE", path: string, body: unknown = {}): Promise<T> {
-  const headers: Record<string, string> = { Accept: "application/json", "Content-Type": "application/json" };
-  if (session.csrf) headers["x-csrf-token"] = session.csrf;
-  return request<T>(path, { method, headers, body: JSON.stringify(body ?? {}) });
+  const payload = JSON.stringify(body ?? {});
+  const send = () => {
+    const headers: Record<string, string> = { Accept: "application/json", "Content-Type": "application/json" };
+    if (session.csrf) headers["x-csrf-token"] = session.csrf;
+    return request<T>(path, { method, headers, body: payload });
+  };
+  return withCsrfRefresh(send, currentAccount());
 }
 
 export interface UploadHandlers {

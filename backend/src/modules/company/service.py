@@ -31,6 +31,7 @@ from src.modules.auth import passwords, throttle, tokens
 from src.modules.auth import service as auth_service
 from src.modules.auth.entity import AccountRow, AuthSessionRow
 from src.modules.catalog.templates import get_template, resolve_modules
+from src.modules.company import hooks
 from src.modules.company import tax_id as tax_ids
 from src.modules.company.entity import (
     ACTIVE,
@@ -233,6 +234,9 @@ def create_company(
     db.flush()
     company = db.get(WorkspaceRow, company_id)
     assert company is not None
+    # 其他模組登記的建立公司掛鉤（例如正式版進銷存的開帳日），在同一個交易內
+    hooks.run(db, company, now)
+    db.flush()
     return company
 
 

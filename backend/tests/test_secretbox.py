@@ -1,0 +1,42 @@
+"""`platform/secretbox`：唯一的 HKDF＋Fernet 加密元件；TOTP 金鑰改用它之後舊資料仍可解密。"""
+
+import base64
+
+import pytest
+from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+from src.config.settings import Settings
+from src.modules.auth import totp
+from src.platform import secretbox
+
+
+def _old_totp_encrypt(settings: Settings, secret: str) -> str:
+    """改寫前 `auth/totp.py` 的加密方式（原樣照抄），代表資料庫裡既有的 TOTP 金鑰。"""
+    key = settings.app.secret_key
+    assert key is not None
+    derived = HKDF(
+        algorithm=hashes.SHA256(), length=32, salt=None, info=b"erpcrm totp secret"
+    ).derive(key.get_secret_value().encode("utf-8"))
+    return Fernet(base64.urlsafe_b64encode(derived)).encrypt(secret.encode("ascii")).decode("ascii")
+
+
+def test_existing_totp_secret_still_decrypts(prod_settings: Settings):
+    secret = totp.new_secret()
+    stored = _old_totp_encrypt(prod_settings, secret)
+    assert totp.decrypt_secret(prod_settings, stored) == secret
+    # 新寫入的也能以舊方式的金鑰解開（兩者是同一把金鑰）
+    fresh = totp.encrypt_secret(prod_settings, secret)
+    assert secretbox.decrypt_text(prod_settings, b"erpcrm totp secret", fresh) == secret
+
+
+def test_purposes_are_separate(prod_settings: Settings):
+    token = secretbox.encrypt_text(prod_settings, b"erpcrm carrier id", "/ABC1234")
+    assert "ABC1234" not in token
+    assert secretbox.decrypt_text(prod_settings, b"erpcrm carrier id", token) == "/ABC1234"
+    with pytest.raises(secretbox.DecryptError) as exc:
+        secretbox.decrypt_text(prod_settings, b"erpcrm totp secret", token)
+    assert "ABC1234" not in str(exc.value)
+    with pytest.raises(RuntimeError, match="TOTP"):
+        totp.decrypt_secret(prod_settings, token)

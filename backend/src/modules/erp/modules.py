@@ -1,0 +1,31 @@
+"""正式版模組的登錄（子專案 2 §5.1）：inventory、purchasing、sales、retail。
+
+- 模組鍵與模擬版相同（purchasing、retail 只在正式模式提供），以 `registry.register_production`
+  登錄，正式模式以這裡的登錄取代模擬版；模擬模式完全不受影響。
+- 正式模式沒有快照與還原（不提供備份匯入匯出），`restore` 一律拋出 RuntimeError。
+- `invariants=()`：一致性改由各命令自己檢查本次異動，不在每個命令全表掃描。
+- manufacturing 在第二段加入。
+"""
+
+from typing import Any
+
+from sqlmodel import Session
+
+from src.platform import registry
+from src.platform.registry import ModuleSpec
+
+NAMES = ("inventory", "purchasing", "sales", "retail")
+
+
+def _snapshot(_db: Session, _workspace_id: str) -> dict[str, Any]:
+    return {}
+
+
+def _restore(_db: Session, _workspace_id: str, _data: dict[str, Any]) -> None:
+    raise RuntimeError("正式版模組不提供快照還原")
+
+
+for _name in NAMES:
+    registry.register_production(
+        ModuleSpec(_name, _snapshot, _restore, invariants=(), production_ready=True)
+    )

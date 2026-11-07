@@ -13,6 +13,7 @@
 
 import json
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 from src.core.money import check_int
@@ -33,6 +34,19 @@ from src.platform.records import (
     parse_record_version,
     scoped_get,
 )
+
+# 只在正式模式存在的集合（模擬模式看不到）：不放進 RECORD_COLLECTIONS，快照與備份格式不變
+PRODUCTION_ONLY_COLLECTIONS = ("suppliers",)
+
+# 集合 → 正式模式建立紀錄後（同一個交易）呼叫的掛鉤，例如客戶的交易資料
+CreateHook = Callable[[CommandContext, CrmRecordRow], None]
+_PRODUCTION_CREATE_HOOKS: dict[str, CreateHook] = {}
+
+
+def register_production_create_hook(collection: str, hook: CreateHook) -> None:
+    """登記正式模式建立 `collection` 紀錄後的掛鉤（`generic_create` 在新增並 flush 之後呼叫）。
+    同一集合重複登記時取代原本的設定；模擬模式不呼叫。"""
+    _PRODUCTION_CREATE_HOOKS[collection] = hook
 
 
 def _fields_invalid() -> Problem:
@@ -128,14 +142,16 @@ def _apply(row: CrmRecordRow, p: dict[str, Any]) -> None:
         row.amount_minor = check_int(p["amount_minor"], min_=1)
 
 
-def _check_collection(collection: str) -> None:
-    if collection not in RECORD_COLLECTIONS:
-        raise ValueError(f"未知的通用紀錄集合：{collection}")
+def _check_collection(ctx: CommandContext, collection: str) -> None:
+    """通用集合，或正式模式才有的集合（模擬模式一律不認得）。"""
+    if collection in RECORD_COLLECTIONS:
+        return
+    if collection in PRODUCTION_ONLY_COLLECTIONS and ctx.mode == "production":
+        return
+    raise ValueError(f"未知的通用紀錄集合：{collection}")
 
 
-def generic_create(ctx: CommandContext, collection: str, payload: dict[str, Any]) -> str:
-    """`<x>.create`：檢查欄位、長度與失單原因後新增紀錄；payload 的 id 不採用，回傳新 id。"""
-    _check_collection(collection)
+def _new_row(ctx: CommandContext, collection: str, payload: dict[str, Any]) -> CrmRecordRow:
     _check_record_payload(payload)
     row = CrmRecordRow(
         workspace_id=uuid.UUID(ctx.workspace_id),
@@ -148,7 +164,30 @@ def generic_create(ctx: CommandContext, collection: str, payload: dict[str, Any]
         _check_customer_active(ctx, row, None)
     ctx.db.add(row)
     ctx.db.flush()
+    return row
+
+
+def generic_create(ctx: CommandContext, collection: str, payload: dict[str, Any]) -> str:
+    """`<x>.create`：檢查欄位、長度與失單原因後新增紀錄；payload 的 id 不採用，回傳新 id。
+    正式模式建立後呼叫該集合登記的掛鉤（同一個交易）。"""
+    if collection not in RECORD_COLLECTIONS:
+        raise ValueError(f"未知的通用紀錄集合：{collection}")
+    row = _new_row(ctx, collection, payload)
+    hook = _PRODUCTION_CREATE_HOOKS.get(collection)
+    if ctx.mode == "production" and hook is not None:
+        hook(ctx, row)
+        ctx.db.flush()
     return str(row.id)
+
+
+def create_production_record(
+    ctx: CommandContext, collection: str, payload: dict[str, Any]
+) -> CrmRecordRow:
+    """只在正式模式才有的集合（例如供應商）的建立：欄位檢查同 `generic_create`，回傳新紀錄。
+    模擬模式或其他集合拋出 ValueError，所以模擬模式永遠建立不出這類紀錄。"""
+    if ctx.mode != "production" or collection not in PRODUCTION_ONLY_COLLECTIONS:
+        raise ValueError(f"不是正式模式專用的集合：{collection}")
+    return _new_row(ctx, collection, payload)
 
 
 def generic_update(
@@ -163,7 +202,7 @@ def generic_update(
     正式模式：`record_version` 是 `If-Match-Record` 標頭的原始值，缺少或格式不對 428
     record_version_required，版本不符 409 record_stale，已封存 409 record_archived；
     成功後 `row_version + 1`。"""
-    _check_collection(collection)
+    _check_collection(ctx, collection)
     _check_record_payload(payload)
     if ctx.mode != "production":
         row = find_record(ctx, collection, payload.get("id"))
@@ -198,7 +237,7 @@ def set_archived(
     record_stale）→ 狀態：封存已封存的紀錄 409 record_archived，還原未封存的紀錄 409
     record_not_archived。成功後 `row_version + 1` 並更新 updated_at。
     封存客戶不影響指向它的聯絡人；之後新建或改指向該客戶時 409 record_archived。"""
-    _check_collection(collection)
+    _check_collection(ctx, collection)
     if ctx.mode != "production":
         # 路由只在正式模式開放；直接呼叫時也不改變模擬模式的資料
         raise Problem(404, "not_found", "找不到指定的 API")

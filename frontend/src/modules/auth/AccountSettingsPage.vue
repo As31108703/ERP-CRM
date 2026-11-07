@@ -2,7 +2,7 @@
 import { computed, ref } from "vue";
 import { useRouter } from "vue-router";
 import { toString as qrSvg } from "qrcode";
-import { accountPost, ApiError, setCsrf } from "../../api/client";
+import { accountPost, ApiError, setCsrf, setSessionId } from "../../api/client";
 import { authErrorMessage, PASSWORD_MIN, passwordLongEnough, waitSeconds } from "../../lib/authErrors";
 import { AUTH_API, useAuthStore } from "../../stores/auth";
 import { useWorkspaceStore } from "../../stores/workspace";
@@ -88,9 +88,10 @@ async function changePassword(): Promise<void> {
   }
   pwBusy.value = true;
   try {
-    const res = await accountPost<{ csrf: string }>(AUTH_API.change, { current: pw.value.current, password: pw.value.next });
-    // 改密碼會換新的 csrf，其他裝置都會被登出
+    const res = await accountPost<{ csrf: string; session_id?: unknown }>(AUTH_API.change, { current: pw.value.current, password: pw.value.next });
+    // 改密碼會換新的 csrf 與工作階段，其他裝置都會被登出
     setCsrf(res.csrf);
+    if (typeof res.session_id === "string") setSessionId(res.session_id);
     pw.value = { current: "", next: "", confirm: "" };
     pwDone.value = true;
   } catch (err) {

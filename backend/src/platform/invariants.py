@@ -17,7 +17,7 @@ def check_all(ctx: CommandContext) -> None:
     workspace_id = str(ctx.workspace.id)
     production = ctx.mode == "production"
     enabled = set(ctx.workspace.modules)
-    for spec in registry.all_specs():
+    for spec in registry.all_specs(ctx.mode):
         # 正式模式的公司只啟用 production_ready 的模組，其他模組沒有資料也沒有種子
         # （例如系統錢包），只檢查已啟用的模組
         if production and spec.name not in enabled:
