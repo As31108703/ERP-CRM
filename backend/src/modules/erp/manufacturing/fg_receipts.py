@@ -3,12 +3,14 @@
 - 表頭（沒有明細表；一張只入一個工單的主件）：`work_order_id`（公司內的工單，否則 404
   `doc_missing`）、`qty`、`labor_hours`（可空，`>= 0`、最多 2 位小數，否則 422
   `quantity_invalid`）、`warehouse_id`（預設工單的入庫倉）、`lot_no`、`expiry_date`；
-  委外欄位 `fee_net` 等由委外加工（Task 7）處理，這裡只輸出。
+  委外工單另有加工費 `fee_net`、`fee_tax_type`、`supplier_invoice_no`、`supplier_invoice_date`
+  （見 `subcontract.apply_fee`；非委外工單帶這些值 422 `payload_invalid`）。
 - 由 `{source_kind: "mfg_work_order", source_id}` 建立時，沒帶 `qty` 就帶入
   `max(計畫 − 已完工, 0)`（草稿可以是 0，過帳時必須大於 0）。
 - 過帳（同一交易）：工單必須是已下達、生產中或已完工（否則 409 `doc_status`）；主件批號依
   `lots.resolve_lot`（批號商品沒填 422 `lot_required`）；寫 `fg_receipt` 異動（正數量）；
-  每項倒扣料以 `backflush.amount` 算出本次倒扣量，大於 0 時從工單的領料倉依先到期先出
+  每項倒扣料以 `backflush.amount` 算出本次倒扣量，大於 0 時從工單的領料倉（委外工單是供應商的
+  協力廠倉，不足時訊息另附「請先把材料發到協力廠」）依先到期先出
   （`lots.pick_fefo`）寫 `issue` 異動（`doc_line_id` 是 `mfg_wo_material.id`）並加 `issued_qty`；
   加上工單的完工數量，累計達計畫數量時工單自動完工；超過計畫數量時寫入回應帶
   `warnings: [{code: "over_completion", label}]`，仍可過帳；庫存不足 409 `stock_insufficient`。
@@ -17,9 +19,13 @@
   完工的工單累計不足時改回生產中（`work_orders.remove_completed`）。倒扣的材料之後已有退料、
   扣回會讓已領少於已退時不能作廢（409 `doc_has_downstream`，請先作廢退料單）。
 - 單據輸出的 `lines` 是本單倒扣的材料 `[{item_id, code, name, qty, unit, lot_no}]`（唯讀）。
-- 委外工單的完工入庫（協力廠倉倒扣、加工費）尚未開放：422 `payload_invalid`。
-- 建立、過帳、作廢都經 `date_guard.check`；過帳與作廢最後寫 `inventory.available_changed`，
-  不寫任何會計事件。
+- 委外加工費：過帳時已填的寫一筆 `purchasing.subcontract_fee_posted`；過帳時沒填的之後以
+  `fg_receipt.set_subcontract_fee {fee_net, fee_tax_type, supplier_invoice_no?,
+  supplier_invoice_date?}`（`purchasing:write`）補填，只限已過帳且尚未填（否則 409 `doc_status`），
+  經 `date_guard.check(完工入庫的單據日期)`，同樣寫一筆事件；單據輸出的 `secondary_actions` 只在
+  這時帶這個動作。作廢已填加工費的單據寫一筆反向事件。
+- 建立、過帳、作廢都經 `date_guard.check`；過帳與作廢最後寫 `inventory.available_changed`；
+  除了委外加工費事件，不寫任何會計事件。
 """
 
 import uuid
@@ -36,7 +42,7 @@ from src.modules.erp.inventory import availability, ledger, lots
 from src.modules.erp.inventory import doc_lines as dl
 from src.modules.erp.inventory.entity import ItemRow
 from src.modules.erp.inventory.ledger_entity import MoveRow
-from src.modules.erp.manufacturing import backflush, issues, work_orders
+from src.modules.erp.manufacturing import backflush, issues, subcontract, work_orders
 from src.modules.erp.manufacturing.wo_entity import FgReceiptRow, WoMaterialRow, WorkOrderRow
 from src.platform import audit
 from src.platform.context import CommandContext
@@ -45,6 +51,7 @@ from src.platform.records import scoped_get
 KIND = "mfg_fg_receipt"
 PREFIX = "fg_receipt"
 LABEL = "完工入庫單"
+FEE_LABEL = "填寫委外加工費"
 SOURCE_KIND = work_orders.KIND
 HOURS_PLACES = Decimal("0.01")
 HOURS_MAX = Decimal(10) ** 8  # NUMERIC(10,2)
@@ -56,6 +63,7 @@ HEADER_KEYS = {
     "warehouse_id",
     "lot_no",
     "expiry_date",
+    *subcontract.FEE_KEYS,
 }
 CREATE_KEYS = HEADER_KEYS | {"work_order_id", "source_kind", "source_id"}
 
@@ -103,15 +111,17 @@ def _qty(value: object, item: ItemRow) -> Decimal:
     return parse_qty(value, allow_fraction=item.allow_fraction, field="qty")
 
 
-def _require_not_subcontract(wo: WorkOrderRow) -> None:
-    if wo.subcontract:
-        raise dl.payload_invalid(
-            "委外工單的完工入庫（從協力廠倉倒扣材料、填加工費）還沒有開放，請先用一般工單"
-        )
-
-
 def _remaining(wo: WorkOrderRow) -> Decimal:
     return max(Decimal(wo.planned_qty) - Decimal(wo.completed_qty), Decimal(0))
+
+
+def _fee_fields(doc: FgReceiptRow, wo: WorkOrderRow, body: dict[str, Any]) -> None:
+    """委外工單的加工費欄位；非委外工單帶了值 422 payload_invalid。"""
+    if not wo.subcontract:
+        if subcontract.has_fee_values(body):
+            raise subcontract.not_subcontract()
+        return
+    subcontract.apply_fee(doc, body)
 
 
 def _lot_fields(doc: FgReceiptRow, body: dict[str, Any]) -> None:
@@ -129,7 +139,6 @@ def create(ctx: CommandContext, body: dict[str, Any]) -> str:
     doc_date = dl.doc_date(ctx, body.get("doc_date"), KIND)
     wo = issues.work_order_of(ctx, body)
     work_orders.require_open(wo, "完工入庫")
-    _require_not_subcontract(wo)
     item = dl.any_item(ctx, wo.item_id)
     from_source = body.get("source_kind") not in (None, "")
     if body.get("qty") in (None, ""):
@@ -155,6 +164,7 @@ def create(ctx: CommandContext, body: dict[str, Any]) -> str:
         warehouse_id=house.id,
     )
     _lot_fields(doc, body)
+    _fee_fields(doc, wo, body)
     ctx.db.add(doc)
     ctx.db.flush()
     return str(doc.id)
@@ -179,6 +189,7 @@ def update(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int)
             ctx, value if value not in (None, "") else wo.fg_warehouse_id
         ).id
     _lot_fields(doc, body)
+    _fee_fields(doc, wo, body)
     docs.touch(ctx, doc)
     return str(doc.id)
 
@@ -194,8 +205,10 @@ def _lock_work_order(ctx: CommandContext, doc: FgReceiptRow) -> WorkOrderRow:
 def _backflush(
     ctx: CommandContext, doc: FgReceiptRow, wo: WorkOrderRow, output_cum_after: Decimal
 ) -> None:
-    """每項倒扣料扣到累計完工量的應耗用量（`backflush.amount`），從工單的領料倉先到期先出。"""
+    """每項倒扣料扣到累計完工量的應耗用量（`backflush.amount`），從工單的領料倉（委外工單是
+    協力廠倉）先到期先出。"""
     company_id = doc.workspace_id
+    house = subcontract.warehouse_of(ctx, wo) if wo.subcontract else wo.issue_warehouse_id
     # 先鎖住工單的用料列再讀取累計量（與領料單作廢相同順序），不用鎖之前讀到的舊值
     ids = set(
         ctx.db.execute(
@@ -211,27 +224,32 @@ def _backflush(
         qty = backflush.amount(output_cum_after, m, item.allow_fraction)
         if qty <= 0:
             continue
-        if item.lot_tracked:
-            picks = lots.pick_fefo(ctx.db, company_id, item.id, wo.issue_warehouse_id, qty)
-        else:
-            picks = [(None, qty)]
-        ledger.post_moves(
-            ctx,
-            [
-                ledger.MoveIn(
-                    item_id=item.id,
-                    warehouse_id=wo.issue_warehouse_id,
-                    qty=-q,
-                    move_kind="issue",
-                    doc_kind=KIND,
-                    doc_id=doc.id,
-                    doc_line_id=m.id,
-                    doc_date=doc.doc_date,
-                    lot_id=lot_id,
-                )
-                for lot_id, q in picks
-            ],
-        )
+        try:
+            if item.lot_tracked:
+                picks = lots.pick_fefo(ctx.db, company_id, item.id, house, qty)
+            else:
+                picks = [(None, qty)]
+            ledger.post_moves(
+                ctx,
+                [
+                    ledger.MoveIn(
+                        item_id=item.id,
+                        warehouse_id=house,
+                        qty=-q,
+                        move_kind="issue",
+                        doc_kind=KIND,
+                        doc_id=doc.id,
+                        doc_line_id=m.id,
+                        doc_date=doc.doc_date,
+                        lot_id=lot_id,
+                    )
+                    for lot_id, q in picks
+                ],
+            )
+        except Problem as problem:
+            if not wo.subcontract:
+                raise
+            raise subcontract.with_send_hint(problem) from None
         m.issued_qty = Decimal(m.issued_qty) + qty
         ctx.db.add(m)
 
@@ -255,7 +273,6 @@ def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
     date_guard.check(ctx, doc.doc_date, KIND)
     wo = _lock_work_order(ctx, doc)
     work_orders.require_open(wo, "完工入庫")
-    _require_not_subcontract(wo)
     if Decimal(doc.qty) <= 0:
         raise Problem(
             422, "quantity_invalid", "請填寫這次完工的數量（大於 0）", detail={"field": "qty"}
@@ -285,7 +302,44 @@ def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
     if work_orders.add_completed(ctx, wo, Decimal(doc.qty), doc.doc_date):
         notices.add(ctx, _over_completion(wo, item))
     docs.mark_posted(ctx, doc)
+    if wo.subcontract and doc.fee_net is not None:
+        subcontract.emit_fee(ctx, doc, wo)
     availability.emit_changed(ctx, dl.doc_ref(doc), occurred_on=doc.doc_date)
+    return str(doc.id)
+
+
+def _fee_missing(doc: FgReceiptRow, wo: WorkOrderRow | None) -> bool:
+    """可以補填加工費：已過帳的委外完工入庫單，還沒填加工費。"""
+    return wo is not None and wo.subcontract and doc.status == docs.POSTED and doc.fee_net is None
+
+
+def set_subcontract_fee(
+    ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int
+) -> str:
+    """`fg_receipt.set_subcontract_fee {fee_net, fee_tax_type, supplier_invoice_no?,
+    supplier_invoice_date?}`：補填已過帳委外完工入庫單的加工費，寫一筆加工費事件。"""
+    dl.only_keys(body, set(subcontract.FEE_KEYS))
+    doc = docs.load(ctx, FgReceiptRow, doc_id, expect_version=version)
+    wo = docs.load(ctx, WorkOrderRow, doc.work_order_id)
+    if not wo.subcontract:
+        raise subcontract.not_subcontract()
+    docs.require_status(doc, docs.POSTED, verb="填寫委外加工費")
+    if doc.fee_net is not None:
+        raise Problem(
+            409,
+            "doc_status",
+            "這張完工入庫單已經填過委外加工費，不能再填；金額有誤時請作廢這張單據後重新入庫",
+            detail={"status": doc.status},
+        )
+    date_guard.check(ctx, doc.doc_date, KIND)
+    if body.get("fee_net") in (None, ""):
+        raise Problem(
+            422, "payload_invalid", "請填寫加工費（元，未稅）", detail={"field": "fee_net"}
+        )
+    subcontract.apply_fee(doc, body)
+    docs.touch(ctx, doc)
+    ctx.db.flush()
+    subcontract.emit_fee(ctx, doc, wo)
     return str(doc.id)
 
 
@@ -334,6 +388,8 @@ def void(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
             m.issued_qty = Decimal(m.issued_qty) - qty
             ctx.db.add(m)
         work_orders.remove_completed(ctx, wo, Decimal(doc.qty))
+        if wo.subcontract:
+            subcontract.reverse_fee(ctx, doc)
     docs.mark_voided(ctx, doc, reason)
     availability.emit_changed(ctx, dl.doc_ref(doc), occurred_on=doc.doc_date)
     return str(doc.id)
@@ -430,7 +486,11 @@ def out(ctx: CommandContext, doc: FgReceiptRow) -> dict[str, Any]:
             "supplier_invoice_date": (
                 doc.supplier_invoice_date.isoformat() if doc.supplier_invoice_date else None
             ),
-            "secondary_actions": [],
+            "secondary_actions": (
+                [{"verb": "set_subcontract_fee", "label": FEE_LABEL}]
+                if _fee_missing(doc, wo)
+                else []
+            ),
             "warnings": _warnings(doc, wo, item_row),
         }
     )

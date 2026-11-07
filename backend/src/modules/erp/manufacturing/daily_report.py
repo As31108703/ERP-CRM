@@ -1,9 +1,12 @@
 """生產日報表（子專案 2 §5.9）：依日期列出每張工單當天的領料、退料、完工數量與工時。
 
 `report(ctx, start, end)` → `{from, to, days: [{date, rows: [{work_order_id, doc_no, item_id,
-item_name, issued: [{item_id, name, qty, unit}], returned: [...], fg_qty, labor_hours}]}]}`：
-- 只計已過帳（未作廢）的領料單、退料單與完工入庫單，依單據日期；完工入庫的倒扣料算在「領料」。
-- 領料、退料取自單據的庫存異動（`issue`、`material_return`，同一天同一項材料合計）。
+item_name, issued: [{item_id, name, qty, unit}], sent: [...], returned: [...], fg_qty,
+labor_hours}]}]}`：
+- 只計已過帳（未作廢）的領料單、退料單與完工入庫單，依單據日期；完工入庫的倒扣料算在「領料」
+  （委外工單的倒扣料是從協力廠倉扣的耗用）。
+- 領料、退料取自單據的庫存異動（`issue`、`material_return`，同一天同一項材料合計）；
+  委外工單的發料（`subcontract_out`）另列在 `sent`，XLSX 欄名「發料到協力廠」。
 - 只列有資料的日子，日期由舊到新；同一天依工單單號排序，材料依商品編號、名稱排序。
 - 區間最多 92 天（含首尾），否則 422 `payload_invalid`。
 `xlsx(data)`：每天一個區塊（日期列、欄名、各工單），最後一列是欄位說明。
@@ -37,6 +40,8 @@ DAYS_MAX = 92
 FOOTNOTE = "本報表欄位依一般實務設計，法定格式未查到明確規定。"
 ISSUED = "issue"
 RETURNED = "material_return"
+SENT = "subcontract_out"
+SENT_LABEL = "發料到協力廠"
 # 會寫領料、退料異動的單據：(資料表, 單據種類)
 _MATERIAL_DOCS: tuple[tuple[type[Any], str], ...] = (
     (IssueRow, issues.KIND),
@@ -72,7 +77,7 @@ def _material_moves(
                 model, and_(model.workspace_id == MoveRow.workspace_id, model.id == MoveRow.doc_id)
             )
             .where(MoveRow.workspace_id == company_id, MoveRow.doc_kind == kind)
-            .where(MoveRow.move_kind.in_((ISSUED, RETURNED)))  # type: ignore[attr-defined]
+            .where(MoveRow.move_kind.in_((ISSUED, RETURNED, SENT)))  # type: ignore[attr-defined]
             .where(MoveRow.reverses_move_id.is_(None))  # type: ignore[union-attr]
             .where(MoveRow.doc_date >= start, MoveRow.doc_date <= end)
             .where(model.status == docs.POSTED)
@@ -130,7 +135,7 @@ def report(ctx: CommandContext, start: date, end: date) -> dict[str, Any]:
     materials: dict[tuple[Key, str], dict[uuid.UUID, Decimal]] = {}
     for d, wo, item_id, move_kind, qty in moves:
         bucket = materials.setdefault(((d, wo), move_kind), {})
-        # 領料異動是負數，退料是正數；報表一律列正數
+        # 領料、發料異動是負數，退料是正數；報表一律列正數
         bucket[item_id] = bucket.get(item_id, Decimal(0)) + abs(qty)
     fg = {(d, wo): (q, h) for d, wo, q, h in receipts}
 
@@ -162,6 +167,7 @@ def report(ctx: CommandContext, start: date, end: date) -> dict[str, Any]:
                     "item_id": str(wo.item_id),
                     "item_name": items[wo.item_id].name,
                     "issued": listed(key, ISSUED),
+                    "sent": listed(key, SENT),
                     "returned": listed(key, RETURNED),
                     "fg_qty": dl.fmt(qty),
                     "labor_hours": dl.fmt(hours) if hours is not None else None,
@@ -178,7 +184,7 @@ def _materials_text(rows: list[dict[str, Any]]) -> str:
 def xlsx(data: dict[str, Any]) -> bytes:
     """每天一個區塊：日期列、欄名、各工單一列，區塊之間空一列；最後一列是欄位說明。"""
     title = [f"生產日報表 {data['from']} 至 {data['to']}"]
-    headers = ["工單", "主件", "領料（含倒扣）", "退料", "完工數量", "工時（小時）"]
+    headers = ["工單", "主件", "領料（含倒扣）", SENT_LABEL, "退料", "完工數量", "工時（小時）"]
     rows: list[list[Any]] = []
     for day in data["days"]:
         rows.append([f"日期 {day['date']}"])
@@ -189,6 +195,7 @@ def xlsx(data: dict[str, Any]) -> bytes:
                     r["doc_no"],
                     r["item_name"],
                     _materials_text(r["issued"]),
+                    _materials_text(r["sent"]),
                     _materials_text(r["returned"]),
                     reports.xlsx_number(r["fg_qty"]),
                     reports.xlsx_number(r["labor_hours"]),

@@ -74,6 +74,8 @@ class WarehouseRow(SQLModel, table=True):
     name: str
     kind: str
     nettable: bool = True
+    # 協力廠倉（kind = subcontractor）所屬的委外供應商；其他倉庫為 None
+    party_id: uuid.UUID | None = None
     archived_at: datetime | None = tz(nullable=True)  # type: ignore[assignment]
     row_version: int = 1
     created_at: datetime = tz(nullable=False)  # type: ignore[assignment]
