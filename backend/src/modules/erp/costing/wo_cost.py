@@ -13,9 +13,10 @@
   結算 409。
   一律用 `pricing.allocate`（捨去後尾差放在權重最大的一列）。
 - **轉出與損失**（`settle`）：工單在本月底以前完工或結案時，本月有完工入庫就把四欄「可用」全部
-  依完工數量分到各入庫單，沒有就全部轉為生產損失；部分完工時每張入庫單的材料轉出 =
-  `round_half_up(Σ need(入庫數量, 用量, 基準量, 損耗率, True) × 材料當月平均成本)`，人工、製造費用
-  為分到該入庫單的金額，委外為該入庫單的加工費；任一欄的轉出合計超過「可用」時改以完工數量重新
+  依完工數量分到各入庫單（「可用」為負的欄轉出 0），沒有就全部轉為生產損失；部分完工時每張
+  入庫單的材料轉出 =
+  `round_half_up(Σ need(入庫數量, 用量, 基準量, 損耗率, True) × 材料當月平均成本)`，
+  人工、製造費用為分到該入庫單的金額，委外為該入庫單的加工費；任一欄的轉出合計超過「可用」時改以完工數量重新
   分配「可用」（「可用」為負的欄轉出 0，不進完工入庫成本）。期末每欄不小於 0：「可用」為負的欄
   （例如退料以較高的當月平均成本入帳）以負數計入生產損失（沖減），讓
   `期初 + 投入 − 轉出 − 損失 = 期末` 恆成立。
@@ -473,8 +474,10 @@ def settle(
     notice = None
     if wo.done(month_end):
         if receipts:
+            # 「可用」為負的欄轉出 0（不進完工入庫成本），下面期末小於 0 時轉入生產損失
             for p in PARTS:
-                for r, v in zip(receipts, pricing.allocate(avail[p], weights), strict=True):
+                cap = max(avail[p], 0)
+                for r, v in zip(receipts, pricing.allocate(cap, weights), strict=True):
                     receipt_out[r.id][p] = v
         else:
             loss = total(avail)

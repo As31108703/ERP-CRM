@@ -283,3 +283,30 @@ def test_negative_available_goes_to_loss(owner: ErpUser, prod_engine: Engine):
         assert cols(wo_cost(prod_engine, wo, this), "end") == (0, 0, 0, 0)
         assert all(v >= 0 for v in cols(wo_cost(prod_engine, wo, this), "out"))
     assert payload["production_loss_minor"] == -37000 and payload["wip_ending_minor"] == 0
+
+
+def test_completed_negative_column_goes_to_loss(owner: ErpUser, prod_engine: Engine):
+    """完工的工單有入庫、但材料「可用」為負（退料估價高於領料）：材料轉出 0，負數轉入生產損失；
+    其他欄照樣全部轉出。"""
+    first, prior, this = months()
+    mfg_company(owner, first)
+    day = first.isoformat()
+    supplier = owner.supplier("原料行")
+    x = owner.item("原料 X", code="X", item_type="material", stock_unit="公斤")
+    p = owner.item("成品 P", code="P", item_type="finished")
+    owner.bom(p, [{"component_item_id": x, "qty": "1"}])
+    owner.receive(supplier, x, "10", 1000, doc_date=day)
+    wo = owner.work_order(p, "2", materials=[{"item_id": x, "line_qty": "5", "backflush": False}])
+    issue(owner, wo, {x: "10"}, day)
+    close(owner, prior)
+    # 本月進價 3000：退回 8 公斤（−24000），材料可用 10000 − 24000 = −14000；完工 2 件、工時 1
+    owner.receive(supplier, x, "10", 3000)
+    material_return(owner, wo, {x: "8"})
+    fg = receive_fg(owner, wo, "2", hours="1")
+    payload = close(owner, this, 600, 0)
+    row = wo_cost(prod_engine, wo, this)
+    assert cols(row, "out") == (0, 600, 0, 0)
+    assert cols(row, "end") == (0, 0, 0, 0)
+    assert row["loss_minor"] == -14000
+    assert fg_cost(prod_engine, fg) == [600]
+    assert payload["production_loss_minor"] == -14000 and payload["fg_receipt_minor"] == 600
