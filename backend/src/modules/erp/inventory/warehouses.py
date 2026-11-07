@@ -1,7 +1,8 @@
 """倉庫主檔（`inv_warehouse`，子專案 2 §5.3）。
 
 建立公司時自動建立「總倉」（見 `bootstrap`）。倉庫種類建立後不能改；委外廠倉預設不計入
-MRP 與可售量（`nettable = false`）。有庫存的倉庫不能封存。
+MRP 與可售量（`nettable = false`）。有庫存的倉庫不能封存。委外工單下達時自動建立的協力廠倉
+帶 `party_id`（委外供應商，見 `manufacturing.subcontract.ensure_warehouse`）。
 """
 
 import uuid
@@ -64,7 +65,7 @@ def _parse_code(ctx: CommandContext, value: object, exclude: uuid.UUID | None) -
     return code, key
 
 
-def _auto_code(ctx: CommandContext) -> tuple[str, str]:
+def auto_code(ctx: CommandContext) -> tuple[str, str]:
     for _ in range(1000):
         code = next_code(ctx, "WH", 2)
         key = normalize_code(code)
@@ -86,7 +87,7 @@ def create_warehouse(ctx: CommandContext, body: dict[str, Any], *_: Any) -> str:
     if body.get("code") not in (None, ""):
         code, key = _parse_code(ctx, body["code"], None)
     else:
-        code, key = _auto_code(ctx)
+        code, key = auto_code(ctx)
     row = WarehouseRow(
         workspace_id=ctx.require_workspace().id,
         code=code,

@@ -31,7 +31,7 @@ from src.modules.erp.inventory import bundles
 from src.modules.erp.inventory import doc_lines as dl
 from src.modules.erp.inventory.api import default_warehouse_id
 from src.modules.erp.inventory.entity import ItemRow
-from src.modules.erp.manufacturing import boms
+from src.modules.erp.manufacturing import boms, subcontract
 from src.modules.erp.manufacturing.entity import MfgBomRow
 from src.modules.erp.manufacturing.wo_entity import WoMaterialRow, WorkOrderRow
 from src.modules.erp.purchasing import lines as pur_lines
@@ -523,12 +523,15 @@ def update(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int)
 
 
 def release(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -> str:
-    """`work_order.release`：草稿 → 已下達。"""
+    """`work_order.release`：草稿 → 已下達；委外工單一併建立供應商的協力廠倉（已有時沿用）。"""
     dl.only_keys(body, set())
     wo = docs.load(ctx, WorkOrderRow, doc_id, expect_version=version)
     docs.require_status(wo, DRAFT, verb="下達")
     if not materials_of(ctx, wo):
         raise dl.payload_invalid("工單沒有用料，請先填寫用料")
+    if wo.subcontract:
+        assert wo.supplier_id is not None
+        subcontract.ensure_warehouse(ctx, wo.supplier_id)
     wo.status = RELEASED
     docs.touch(ctx, wo)
     return str(wo.id)
@@ -641,6 +644,11 @@ def outstanding(m: WoMaterialRow) -> Decimal:
     return max(left, Decimal(0))
 
 
+def unsent(m: WoMaterialRow) -> Decimal:
+    """委外工單還沒發到協力廠的量：`應領 − 已發`，不小於 0。"""
+    return max(Decimal(m.required_qty) - Decimal(m.sent_qty), Decimal(0))
+
+
 def _create_actions(
     ctx: CommandContext, wo: WorkOrderRow, rows: list[WoMaterialRow]
 ) -> list[dict[str, str]]:
@@ -649,7 +657,10 @@ def _create_actions(
         return []
     issue = {"kind": "mfg_issue", "label": "發料到協力廠" if wo.subcontract else "領料"}
     receipt = {"kind": "mfg_fg_receipt", "label": "完工入庫"}
-    short = any(not m.backflush and outstanding(m) > 0 for m in rows)
+    if wo.subcontract:
+        short = any(unsent(m) > 0 for m in rows)
+    else:
+        short = any(not m.backflush and outstanding(m) > 0 for m in rows)
     out = [issue, receipt] if short else [receipt, issue]
     if any(Decimal(m.issued_qty) > Decimal(m.returned_qty) for m in rows):
         out.append({"kind": "mfg_material_return", "label": "退料"})
