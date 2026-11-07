@@ -137,6 +137,37 @@ describe("erp manufacturing work order pages", () => {
     expect(router.currentRoute.value.path).toBe("/erp/manufacturing/fg-receipts/f1");
   });
 
+  it("unknown create kind stays the primary button but is disabled", async () => {
+    const fetchMock = stubApi(
+      mfg({
+        [`${WO}/w1`]: workOrder({
+          status: "in_progress",
+          status_label: "生產中",
+          next_action: null,
+          create_actions: [
+            { kind: "mfg_future_doc", label: "未來的單據" },
+            { kind: "mfg_fg_receipt", label: "完工入庫" },
+            { kind: "mfg_other_future", label: "另一種新單據" },
+          ],
+        }),
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/manufacturing/work-orders/w1");
+    // 主要按鈕是後端清單的第一個，不會被下一個認得的動作頂替
+    const primary = wrapper.get("[data-testid=doc-primary]");
+    expect(primary.text()).toBe("未來的單據");
+    expect((primary.element as HTMLButtonElement).disabled).toBe(true);
+    expect(primary.attributes("title")).toContain("還不能建立這種單據");
+    expect((wrapper.get("[data-testid=create-mfg_fg_receipt]").element as HTMLButtonElement).disabled).toBe(false);
+    // 不認得的次要動作也照樣顯示，只是停用
+    const other = wrapper.get("[data-testid=create-mfg_other_future]");
+    expect(other.text()).toBe("另一種新單據");
+    expect((other.element as HTMLButtonElement).disabled).toBe(true);
+    await primary.trigger("click");
+    await settle();
+    expect(fetchMock.mock.calls.some((c) => ((c[1] as RequestInit | undefined)?.method ?? "GET") === "POST")).toBe(false);
+  });
+
   it("subcontract fields and fee default", async () => {
     const fetchMock = stubApi(
       mfg({
@@ -152,6 +183,7 @@ describe("erp manufacturing work order pages", () => {
         }),
         [`${WO}/w2`]: workOrder({ id: "w2", status: "released", subcontract: true, supplier_id: "s1", supplier_name: "精工電鍍", subcontract_unit_price_minor: 12500 }),
         "PATCH /api/v1/manufacturing/fg-receipts/f1": { result: "f1" },
+        "/api/v1/erp/options": { item_types: [], ledger_item_types: [], channel_kinds: [], tax_types: [{ value: "taxable", label: "應稅（後端）" }, { value: "zero_rated", label: "零稅率（後端）" }] },
       }),
     );
     const { wrapper, router } = await mountApp("/erp/manufacturing/work-orders/w1");
@@ -171,6 +203,12 @@ describe("erp manufacturing work order pages", () => {
     expect((wrapper.get("[data-testid=fg-fee-net]").element as HTMLInputElement).value).toBe("500");
     await wrapper.get("[data-testid=hdr-qty]").setValue("6");
     expect((wrapper.get("[data-testid=fg-fee-net]").element as HTMLInputElement).value).toBe("750");
+    // 稅別的選項與名稱來自後端 `/erp/options` 的 `tax_types`
+    expect(wrapper.findAll("[data-testid=fg-fee-tax-type] option").map((o) => o.text())).toEqual(["應稅（後端）", "零稅率（後端）"]);
+    await wrapper.get("[data-testid=fg-invoice-no]").setValue("ab123");
+    await wrapper.get("[data-testid=doc-save]").trigger("click");
+    await settle();
+    expect(wrapper.get("[data-testid=doc-error]").text()).toContain("2 個大寫英文字母加 8 位數字");
     await wrapper.get("[data-testid=fg-invoice-no]").setValue("AB12345678");
     await wrapper.get("[data-testid=doc-save]").trigger("click");
     await settle();

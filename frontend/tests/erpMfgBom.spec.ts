@@ -140,7 +140,7 @@ describe("erp manufacturing bom pages", () => {
     expect(wrapper.get("[data-testid=bom-error]").text()).toContain("請移除其中一項用料");
   });
 
-  it("explode tree recalculates and hides cost without cost read", async () => {
+  it("explode tree recalculates and hides cost when the backend omits cost keys", async () => {
     const node = (code: string, name: string, qty: string, level: number, children: unknown[] = []) => ({
       item_id: `i-${code}`,
       code,
@@ -186,6 +186,38 @@ describe("erp manufacturing bom pages", () => {
     await settle();
     expect(fetchMock.mock.calls.some((c) => c[0] === `${BOM}/explode?item_id=i-F001&qty=5`)).toBe(true);
     expect(wrapper.get("[data-testid=explode-totals]").text()).toContain("20");
+  });
+
+  it("cost columns follow the backend's cost keys, not a frontend permission check", async () => {
+    // 成本欄是否出現由後端決定（只有 cost:read 才輸出 `estimated_*` 鍵）；前端不另外查權限。
+    const leaf = { item_id: "i-X001", code: "X001", name: "鋼料", unit: "公斤", qty: "2", level: 0, bom_id: null, bom_version: null, children: [] };
+    const root = { item_id: "i-F001", code: "F001", name: "支架", unit: "個", qty: "1", level: 1, bom_id: "b1", bom_version: 1 };
+    const withKeys = {
+      root: { ...root, estimated_unit_cost_minor: 3000, estimated_source: "average", children: [{ ...leaf, estimated_unit_cost_minor: 1500, estimated_source: "average" }] },
+      totals: [{ item_id: "i-X001", code: "X001", name: "鋼料", unit: "公斤", qty: "2", estimated_minor: 3000 }],
+    };
+    const withoutKeys = { root: { ...root, children: [leaf] }, totals: [{ item_id: "i-X001", code: "X001", name: "鋼料", unit: "公斤", qty: "2" }] };
+    const routes = (body: unknown) => ({ "/api/v1/inventory/items/i-F001": { id: "i-F001", code: "F001", name: "支架" }, [`${BOM}/explode?item_id=i-F001&qty=1`]: body });
+
+    // 沒有 cost:read 的角色，但回應帶了成本鍵 → 照後端顯示
+    const noCost = roleView("warehouse", C1, "csrf-view", MFG_MODULES).permissions.filter((p) => p !== "cost:read");
+    expect(noCost).not.toContain("cost:read");
+    stubApi(mfg("warehouse", routes(withKeys), noCost));
+    let { wrapper } = await mountApp("/erp/manufacturing/explode?item_id=i-F001&qty=1");
+    expect(wrapper.find("[data-testid=explode-cost-head]").exists()).toBe(true);
+    expect(wrapper.find("[data-testid=explode-total-cost-head]").exists()).toBe(true);
+    wrapper.unmount();
+    document.body.innerHTML = "";
+
+    // 有 cost:read 的角色，但回應沒有成本鍵 → 不顯示
+    resetClient();
+    const owner = roleView("owner", C1, "csrf-view", MFG_MODULES).permissions;
+    expect(owner).toContain("cost:read");
+    stubApi(mfg("owner", routes(withoutKeys)));
+    ({ wrapper } = await mountApp("/erp/manufacturing/explode?item_id=i-F001&qty=1"));
+    expect(wrapper.findAll("[data-testid=explode-node]")).toHaveLength(2);
+    expect(wrapper.find("[data-testid=explode-cost-head]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=explode-total-cost-head]").exists()).toBe(false);
   });
 
   it("explode shows estimated cost and marks purchase price estimates", async () => {

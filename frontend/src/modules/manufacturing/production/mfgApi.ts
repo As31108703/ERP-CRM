@@ -11,6 +11,9 @@ export const WORK_ORDERS = `${MFG}/work-orders`;
 export const ISSUES = `${MFG}/issues`;
 export const RETURNS = `${MFG}/returns`;
 export const FG_RECEIPTS = `${MFG}/fg-receipts`;
+export const MRP_RUNS = `${MFG}/mrp/runs`;
+export const WIP_LEDGER = `${MFG}/wip-ledger`;
+export const DAILY_REPORT = `${MFG}/daily-report`;
 
 /** 依數量展開 BOM（多階），`qty` 以字串送出。 */
 export function explode(itemId: string, qty: string): Promise<ExplodeResult> {

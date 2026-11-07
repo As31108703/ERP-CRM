@@ -46,6 +46,11 @@ import "../src/modules/manufacturing/production/WorkOrderPage.vue";
 import "../src/modules/manufacturing/production/IssuePage.vue";
 import "../src/modules/manufacturing/production/MaterialReturnPage.vue";
 import "../src/modules/manufacturing/production/FgReceiptPage.vue";
+import "../src/modules/manufacturing/production/MrpPage.vue";
+import "../src/modules/manufacturing/production/WipLedgerPage.vue";
+import "../src/modules/manufacturing/production/WipLedgerPrint.vue";
+import "../src/modules/manufacturing/production/DailyReportPage.vue";
+import "../src/modules/manufacturing/production/DailyReportPrint.vue";
 
 export { C1, C2 };
 export const F1 = "33333333-3333-4333-8333-333333333333";

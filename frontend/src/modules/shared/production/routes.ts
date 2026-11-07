@@ -54,6 +54,11 @@ export const ERP_ROUTES: ErpRoute[] = [
   { path: "/erp/manufacturing/issues/:id?", name: "erp-mfg-issues", title: "領料單", permission: "manufacturing:read", module: "manufacturing", component: () => import("../../manufacturing/production/IssuePage.vue") },
   { path: "/erp/manufacturing/returns/:id?", name: "erp-mfg-returns", title: "退料單", permission: "manufacturing:read", module: "manufacturing", component: () => import("../../manufacturing/production/MaterialReturnPage.vue") },
   { path: "/erp/manufacturing/fg-receipts/:id?", name: "erp-mfg-fg-receipts", title: "完工入庫", permission: "manufacturing:read", module: "manufacturing", component: () => import("../../manufacturing/production/FgReceiptPage.vue") },
+  { path: "/erp/manufacturing/mrp", name: "erp-mfg-mrp", title: "物料需求規劃", permission: "manufacturing:read", module: "manufacturing", component: () => import("../../manufacturing/production/MrpPage.vue") },
+  { path: "/erp/manufacturing/wip-ledger/print", name: "erp-mfg-wip-ledger-print", title: "在製品明細帳列印", permission: "cost:read", module: "manufacturing", component: () => import("../../manufacturing/production/WipLedgerPrint.vue") },
+  { path: "/erp/manufacturing/wip-ledger", name: "erp-mfg-wip-ledger", title: "在製品明細帳", permission: "cost:read", module: "manufacturing", component: () => import("../../manufacturing/production/WipLedgerPage.vue") },
+  { path: "/erp/manufacturing/daily-report/print", name: "erp-mfg-daily-report-print", title: "生產日報表列印", permission: "manufacturing:read", module: "manufacturing", component: () => import("../../manufacturing/production/DailyReportPrint.vue") },
+  { path: "/erp/manufacturing/daily-report", name: "erp-mfg-daily-report", title: "生產日報表", permission: "manufacturing:read", module: "manufacturing", component: () => import("../../manufacturing/production/DailyReportPage.vue") },
 ];
 
 export const ERP_NAV: ErpNavItem[] = [
@@ -88,6 +93,9 @@ export const ERP_NAV: ErpNavItem[] = [
   { key: "erp-mfg-issues", label: "領料單", to: "/erp/manufacturing/issues", permission: "manufacturing:read", module: "manufacturing", group: "manufacturing" },
   { key: "erp-mfg-returns", label: "退料單", to: "/erp/manufacturing/returns", permission: "manufacturing:read", module: "manufacturing", group: "manufacturing" },
   { key: "erp-mfg-fg-receipts", label: "完工入庫", to: "/erp/manufacturing/fg-receipts", permission: "manufacturing:read", module: "manufacturing", group: "manufacturing" },
+  { key: "erp-mfg-mrp", label: "物料需求規劃", to: "/erp/manufacturing/mrp", permission: "manufacturing:read", module: "manufacturing", group: "manufacturing" },
+  { key: "erp-mfg-daily-report", label: "生產日報表", to: "/erp/manufacturing/daily-report", permission: "manufacturing:read", module: "manufacturing", group: "manufacturing" },
+  { key: "erp-mfg-wip-ledger", label: "在製品明細帳", to: "/erp/manufacturing/wip-ledger", permission: "cost:read", module: "manufacturing", group: "costing" },
 ];
 
 export const ERP_GROUP_LABELS: Record<ErpGroup, { title: string; code: string }> = {

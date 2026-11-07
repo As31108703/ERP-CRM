@@ -5,7 +5,9 @@ import type { DocOut } from "../../../api/types";
 import type { DocConfig } from "../../shared/production/docConfig";
 import DocWorkbench from "../../shared/production/DocWorkbench.vue";
 import { DATE_FIELD, NOTES_FIELD } from "../../shared/production/docColumns";
+import { INVOICE_NO_HINT, isInvoiceNo } from "../../shared/production/invoice";
 import { fmtQty } from "../../shared/production/qty";
+import { useErpOptions } from "../../shared/production/useErpOptions";
 import { FG_RECEIPTS, WORK_ORDERS, itemLabel } from "./mfgApi";
 
 /**
@@ -27,11 +29,8 @@ let woSeq = 0;
 const savedFee = ref("");
 const feeKey = (fee: string): string => JSON.stringify([fee.trim(), feeTaxType.value, invoiceNo.value.trim(), invoiceDate.value]);
 
-const TAX_TYPES = [
-  { value: "taxable", label: "應稅" },
-  { value: "zero_rated", label: "零稅率" },
-  { value: "exempt", label: "免稅" },
-];
+/** 稅別的選項與名稱來自後端（`/erp/options` 的 `tax_types`）。 */
+const { options } = useErpOptions();
 
 async function loadWorkOrder(id: unknown): Promise<void> {
   const mine = ++woSeq;
@@ -63,7 +62,6 @@ function onFee(text: string): void {
   feeTouched.value = true;
 }
 
-const INVOICE_RE = /^[A-Z]{2}\d{8}$/;
 /** 加工費與發票欄位；格式不對回傳錯誤訊息。 */
 function feeBody(fee: string): Record<string, unknown> | string {
   const out: Record<string, unknown> = {};
@@ -75,7 +73,7 @@ function feeBody(fee: string): Record<string, unknown> | string {
   }
   const no = invoiceNo.value.trim();
   if (no) {
-    if (!INVOICE_RE.test(no)) return "發票號碼是 2 個大寫英文字母加 8 位數字，例如 AB12345678。";
+    if (!isInvoiceNo(no)) return INVOICE_NO_HINT;
     out.supplier_invoice_no = no;
   }
   if (invoiceDate.value) out.supplier_invoice_date = invoiceDate.value;
@@ -150,7 +148,7 @@ const canFillLater = (doc: DocOut): boolean => Array.isArray(doc.secondary_actio
           <label class="field">
             <span class="field__label">稅別</span>
             <select v-model="feeTaxType" :disabled="!editable" data-testid="fg-fee-tax-type">
-              <option v-for="t in TAX_TYPES" :key="t.value" :value="t.value">{{ t.label }}</option>
+              <option v-for="t in options.tax_types" :key="t.value" :value="t.value">{{ t.label }}</option>
             </select>
           </label>
           <label class="field">
@@ -193,7 +191,7 @@ const canFillLater = (doc: DocOut): boolean => Array.isArray(doc.secondary_actio
         <label class="field">
           <span class="field__label">稅別</span>
           <select v-model="feeTaxType" data-testid="fg-fee-later-tax-type">
-            <option v-for="t in TAX_TYPES" :key="t.value" :value="t.value">{{ t.label }}</option>
+            <option v-for="t in options.tax_types" :key="t.value" :value="t.value">{{ t.label }}</option>
           </select>
         </label>
         <label class="field"><span class="field__label">供應商發票號碼</span><input v-model="invoiceNo" type="text" maxlength="10" data-testid="fg-fee-later-invoice-no" /></label>

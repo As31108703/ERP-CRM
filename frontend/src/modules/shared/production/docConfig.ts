@@ -81,7 +81,7 @@ export interface DocConfig {
   noCreate?: boolean;
   /** 新單據的建立內容（預設：表頭欄位加明細）。 */
   buildCreate?: (header: Record<string, unknown>, lines: Record<string, unknown>[]) => Record<string, unknown>;
-  /** 後端 `create_actions` 的單據種類 → 建立方式（POST 目標與頁面）；按鈕文字取自後端。 */
+  /** 後端 `create_actions` 的單據種類 → 建立方式（POST 目標與頁面）；按鈕文字取自後端。沒登記的種類顯示為停用按鈕。 */
   createActions?: Record<string, ConvertSpec>;
   /** 每次讀進單據（或開新單據，`doc` 為 null）後呼叫，讓頁面以 slot 自己管理的內容（例如用料表）重設。 */
   onLoad?: (doc: DocOut | null) => void;
@@ -95,3 +95,6 @@ export interface DocConfig {
   /** 需要另填內容的動作（頁面以 slot 自己畫表單），不放進一般的次要按鈕。 */
   pageVerbs?: string[];
 }
+
+/** 後端給了這個畫面還不會建立的單據種類時，停用按鈕上的說明。 */
+export const UNSUPPORTED_HINT = "這個畫面還不能建立這種單據，請更新到最新版本後再試。";
