@@ -101,7 +101,14 @@ def _lines(ctx: CommandContext, body: dict[str, Any], header: Any) -> list[Order
     return out
 
 
-def create(ctx: CommandContext, body: dict[str, Any]) -> str:
+def create(
+    ctx: CommandContext,
+    body: dict[str, Any],
+    *,
+    source_kind: str | None = None,
+    source_id: uuid.UUID | None = None,
+) -> str:
+    """`po.create`；`source_kind`／`source_id` 只由程式內部的轉單帶入（例如物料需求規劃）。"""
     dl.only_keys(body, BODY_KEYS)
     doc_date = dl.doc_date(ctx, body.get("doc_date"), KIND)
     party, profile = lines.supplier(ctx, body.get("supplier_id"))
@@ -112,6 +119,8 @@ def create(ctx: CommandContext, body: dict[str, Any]) -> str:
         OrderRow,
         doc_date=doc_date,
         notes=dl.notes(body),
+        source_kind=source_kind,
+        source_id=source_id,
         supplier_id=party.id,
         price_includes_tax=lines.price_includes_tax(body, profile),
         order_discount=lines.order_discount(body.get("order_discount")),

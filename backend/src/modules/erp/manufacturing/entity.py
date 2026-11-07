@@ -1,10 +1,13 @@
-"""製造的資料列（子專案 2 §5.9）。BOM 不是單據（沒有單號），以主件與版本號識別。"""
+"""製造的資料列（子專案 2 §5.9）。BOM 不是單據（沒有單號），以主件與版本號識別；
+物料需求規劃的計算結果（`mfg_mrp_run`、`mfg_mrp_line`）也不是單據。"""
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
+from typing import Any
 
-from sqlalchemy import BigInteger, FetchedValue, Numeric
+from sqlalchemy import BigInteger, Column, FetchedValue, Numeric
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlmodel import Field, SQLModel
 
 from src.modules.erp.common.master import tz
@@ -48,3 +51,46 @@ class MfgBomLineRow(SQLModel, table=True):
     scrap_pct: Decimal = Field(default=Decimal(0), sa_type=Numeric(5, 2))  # type: ignore[call-overload]
     backflush: bool = True
     notes: str | None = None
+
+
+class MrpRunRow(SQLModel, table=True):
+    """一次物料需求規劃的計算；`as_of_event_seq` 是計算當時公司最後一個事件的 seq。"""
+
+    __tablename__ = "mfg_mrp_run"
+
+    workspace_id: uuid.UUID = Field(primary_key=True)
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    run_at: datetime = tz(nullable=False)  # type: ignore[assignment]
+    run_by: uuid.UUID | None = None
+    as_of_event_seq: int = Field(sa_type=BigInteger)  # type: ignore[call-overload]
+    today: date
+    seq: int | None = Field(
+        default=None,
+        sa_type=BigInteger,  # type: ignore[call-overload]
+        sa_column_kwargs={"server_default": FetchedValue(), "nullable": False},
+    )
+
+
+class MrpLineRow(SQLModel, table=True):
+    """建議列：`kind` 是 buy｜make｜subcontract；轉單後記下轉出的單據。"""
+
+    __tablename__ = "mfg_mrp_line"
+
+    workspace_id: uuid.UUID = Field(primary_key=True)
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    run_id: uuid.UUID
+    line_no: int
+    kind: str
+    item_id: uuid.UUID
+    supplier_id: uuid.UUID | None = None
+    qty: Decimal = Field(sa_type=Numeric(18, 4))  # type: ignore[call-overload]
+    due_date: date
+    release_date: date
+    late: bool = False
+    reason: str
+    drafts: list[dict[str, Any]] = Field(
+        default_factory=list, sa_column=Column(JSONB, nullable=False)
+    )
+    converted_kind: str | None = None
+    converted_id: uuid.UUID | None = None
+    converted_doc_no: str | None = None

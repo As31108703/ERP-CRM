@@ -5,7 +5,8 @@
 `max(建議量, min_order_qty)`，`order_multiple` 大於 0 時向上取到它的倍數。
 
 - 可售量來自 `inventory.availability.available`（只計 nettable 倉庫）；
-- 未到貨採購量 = 草稿、已確認、部分進貨的採購單明細「庫存數量 − 已進」（不小於 0）的合計，
+- 未到貨採購量 = 草稿、已確認、部分進貨的採購單明細「庫存數量 − 已進」（大於 0 的）合計
+  （`purchasing.api.open_order_supply` 與 `draft_order_supply`），
   只算 nettable 倉庫的明細與還沒決定倉庫的明細（與可售量的範圍一致）；草稿也算，轉成採購單
   草稿之後建議就會消失，不會重複建單；理由文字另外寫出其中草稿的數量；
 - 供應商是商品的預設供應商（可為 None，由畫面選）；預估金額 = 建議量 × 最近進價（分）。
@@ -13,7 +14,7 @@
 `create_orders(ctx, body)`（`replenish.create_orders`）：`{warehouse_id?, lines: [{item_id,
 supplier_id, qty}]}` 依供應商（照第一次出現的順序）各建立一張採購單草稿，回傳第一張的 id；
 `warehouse_id` 是採購單的表頭倉庫，沒給時依供應商預設倉庫 → 公司唯一的倉庫，都沒有時明細的
-倉庫留空，到進貨時再決定。
+倉庫留空，到進貨時再決定（`purchasing.api.create_draft_orders`）。
 """
 
 import uuid
@@ -21,7 +22,7 @@ from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import select
 from sqlmodel import Session
 
 from src.core.twd import round_half_up
@@ -29,7 +30,7 @@ from src.modules.erp.common.qty import format_qty
 from src.modules.erp.inventory import availability, bundles
 from src.modules.erp.inventory import doc_lines as dl
 from src.modules.erp.inventory.entity import ItemRow
-from src.modules.erp.purchasing import orders
+from src.modules.erp.purchasing import api
 from src.platform.context import CommandContext
 
 CREATE_KEYS = {"lines", "warehouse_id"}
@@ -46,26 +47,25 @@ class Suggestion:
     estimated_minor: int
 
 
-_ON_ORDER = text(
-    "SELECT l.item_id, sum(GREATEST(l.stock_qty - l.received_qty, 0)), "
-    "sum(CASE WHEN o.status = 'draft' THEN GREATEST(l.stock_qty - l.received_qty, 0) "
-    "ELSE 0 END) "
-    "FROM pur_order_line l JOIN pur_order o ON o.workspace_id = l.workspace_id AND o.id = l.doc_id "
-    "LEFT JOIN inv_warehouse w ON w.workspace_id = l.workspace_id AND w.id = l.warehouse_id "
-    "WHERE l.workspace_id = :c AND l.item_id = ANY(:items) "
-    "AND o.status IN ('draft', 'confirmed', 'partially_received') "
-    "AND (l.warehouse_id IS NULL OR w.nettable) GROUP BY l.item_id"
-)
-
-
 def on_order(
     db: Session, company_id: uuid.UUID, item_ids: list[uuid.UUID]
 ) -> dict[uuid.UUID, tuple[Decimal, Decimal]]:
-    """商品 → (未到貨採購量, 其中草稿的數量)。"""
+    """商品 → (未到貨採購量, 其中草稿的數量)：已確認、部分進貨與草稿採購單
+    （`api.open_order_supply`、`api.draft_order_supply`）。"""
     if not item_ids:
         return {}
-    rows = db.execute(_ON_ORDER, {"c": company_id, "items": item_ids}).all()
-    return {item: (Decimal(q), Decimal(d)) for item, q, d in rows}
+    wanted = set(item_ids)
+    out: dict[uuid.UUID, tuple[Decimal, Decimal]] = {}
+    for rows, draft in (
+        (api.open_order_supply(db, company_id), False),
+        (api.draft_order_supply(db, company_id), True),
+    ):
+        for row in rows:
+            if row.item_id not in wanted:
+                continue
+            total, drafts = out.get(row.item_id, (_ZERO, _ZERO))
+            out[row.item_id] = (total + row.qty, drafts + row.qty if draft else drafts)
+    return out
 
 
 def _round_up(qty: Decimal, multiple: Decimal) -> Decimal:
@@ -119,22 +119,13 @@ def create_orders(
     ctx: CommandContext, body: dict[str, Any], _rid: str | None = None, _v: int | None = None
 ) -> str:
     dl.only_keys(body, CREATE_KEYS)
-    groups: dict[str, list[dict[str, Any]]] = {}
+    rows: list[api.DraftPoLine] = []
     for raw in dl.raw_lines(body):
         dl.only_keys(raw, LINE_KEYS)
         supplier = raw.get("supplier_id")
         if not isinstance(supplier, str) or not supplier:
             raise dl.payload_invalid("每一列都要選供應商")
-        groups.setdefault(supplier, []).append(
-            {"item_id": raw.get("item_id"), "qty": raw.get("qty")}
-        )
-    house = body.get("warehouse_id")
-    first: str | None = None
-    for supplier, rows in groups.items():
-        order: dict[str, Any] = {"supplier_id": supplier, "lines": rows}
-        if house not in (None, ""):
-            order["warehouse_id"] = house
-        doc_id = orders.create(ctx, order)
-        first = first or doc_id
-    assert first is not None
-    return first
+        rows.append(api.DraftPoLine(raw.get("item_id"), supplier, raw.get("qty")))  # type: ignore[arg-type]
+    created = api.create_draft_orders(ctx, rows, warehouse_id=body.get("warehouse_id"))  # type: ignore[arg-type]
+    assert created
+    return str(created[0])

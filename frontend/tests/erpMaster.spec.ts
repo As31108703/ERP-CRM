@@ -34,6 +34,7 @@ describe("erp master data pages", () => {
           item_types: [{ value: "goods", label: "一般商品", stocked: true }, { value: "bundle", label: "組合商品", stocked: false }],
           channel_kinds: [],
           tax_types: [{ value: "taxable", label: "應稅（後端）" }, { value: "exempt", label: "免稅（後端）" }],
+          replenish_kinds: [{ value: "buy", label: "外購（後端）" }, { value: "make", label: "自製（後端）" }],
         },
       }),
     );
@@ -43,6 +44,8 @@ describe("erp master data pages", () => {
     expect(wrapper.find("[data-testid=bundle-lines]").exists()).toBe(false);
     // 稅別的選項與名稱來自後端 `/erp/options` 的 `tax_types`
     expect(wrapper.findAll("[data-testid=item-field-tax_type] option").map((o) => o.text())).toEqual(["應稅（後端）", "免稅（後端）"]);
+    // 補貨方式的選項與名稱來自後端 `/erp/options` 的 `replenish_kinds`，前端不另存一份
+    expect(wrapper.findAll("[data-testid=item-field-replenish] option").map((o) => o.text())).toEqual(["（依商品種類預設）", "外購（後端）", "自製（後端）"]);
     await wrapper.get("[data-testid=item-field-name]").setValue("禮盒");
     await wrapper.get("[data-testid=item-field-item_type]").setValue("bundle");
     expect(wrapper.find("[data-testid=bundle-lines]").exists()).toBe(true);

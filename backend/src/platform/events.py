@@ -154,6 +154,14 @@ def read_after(
     return list(db.exec(stmt).all())
 
 
+def last_seq(db: Session, company_id: uuid.UUID) -> int:
+    """公司目前最後一個事件的 `seq`（還沒有事件時 0）。"""
+    value = db.execute(
+        text("SELECT last_seq FROM evt_company_seq WHERE company_id = :c"), {"c": company_id}
+    ).scalar()
+    return int(value or 0)
+
+
 # --- 讀取方 ----------------------------------------------------------------------------
 
 
