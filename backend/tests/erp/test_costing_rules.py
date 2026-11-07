@@ -355,8 +355,20 @@ def test_period_status(owner: ErpUser, prod_engine: Engine):
         assert costing_api.period_status(db, uuid.UUID(company), prior) == "open"
     periods = owner.ok(owner.get(PERIODS))
     assert periods == [
-        {"yyyymm": prior, "status": "open", "closed_at": None, "closed_by": None},
-        {"yyyymm": this, "status": "open", "closed_at": None, "closed_by": None},
+        {
+            "yyyymm": prior,
+            "status": "open",
+            "status_label": "未結算",
+            "closed_at": None,
+            "closed_by": None,
+        },
+        {
+            "yyyymm": this,
+            "status": "open",
+            "status_label": "未結算",
+            "closed_at": None,
+            "closed_by": None,
+        },
     ]
     assert owner.close_month(prior).status_code == 200
     with Session(prod_engine) as db:

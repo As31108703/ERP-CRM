@@ -180,7 +180,11 @@ def _alternative_action(prefix: str, alternative: dict[str, Any]) -> str | None:
     沒有 `kind` 時是這張單據的 `verb`；兩者都沒有時只是說明，沒有命令。"""
     kind, verb = alternative.get("kind"), alternative.get("verb")
     if kind is not None:
-        return f"{docs.doc_table(kind).action_prefix}.{verb or 'create'}"
+        try:
+            table = docs.doc_table(kind)
+        except KeyError:
+            return None  # 沒有登記的單據種類：只是說明，照原樣保留
+        return f"{table.action_prefix}.{verb or 'create'}"
     if verb is not None:
         return f"{prefix}.{verb}"
     return None

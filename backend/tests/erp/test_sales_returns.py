@@ -380,9 +380,9 @@ def test_full_return_of_partial_shipment(
 
 
 def test_full_allowance_then_return_never_negative_tax(owner: ErpUser, prod_engine: Engine):
-    """三項含稅 100 元的商品：出貨的稅額依列分攤是 5／5／4 之類的整數，全額折讓某一列的稅額
-    （折讓拆稅是 5）不能超過那一列剩下的稅額，多出來的 1 元移到未稅，折讓的未稅＋稅額仍恰好是
-    100 元；之後全數退回時每一列的未稅與稅額都不是負數，累計恰好等於原出貨列。"""
+    """三項含稅 100 元的商品：出貨的未稅與稅額各自依列分攤，某一列的未稅＋稅額可能只有 99 元。
+    折讓不能超過那一列剩下的未稅＋稅額（超過時 422 allowance_exceeds 並說出上限）；以上限全額
+    折讓時未稅＋稅額恰好是上限，之後全數退回時每一列的未稅與稅額都不是負數。"""
     _company, main, first, customer = _shipped(owner)
     others = [owner.item(f"商品{n}", sale_price_minor=10000) for n in (2, 3)]
     for item in others:
@@ -402,9 +402,21 @@ def test_full_allowance_then_return_never_negative_tax(owner: ErpUser, prod_engi
     }
     # 稅額最少的那一列全額折讓
     target = min(lines, key=lambda ln: (shipped[ln["id"]][1], ln["line_no"]))
-    allowance = _new_return(
-        owner, sh, [{"shipment_line_id": target["id"], "qty": "0", "allowance": "100"}]
+    most = sum(shipped[target["id"]])
+    allowance = owner.create_doc(
+        SALES_RETURNS, {"source_kind": "sal_shipment", "source_id": sh, "shipment_id": sh}
     )
+
+    def _allow(amount: int):
+        line = {"shipment_line_id": target["id"], "qty": "0", "allowance": str(amount)}
+        return owner.update_doc(SALES_RETURNS, allowance, {"lines": [line]})
+
+    if most < 100:
+        res = _allow(100)
+        assert error(res) == (422, "allowance_exceeds"), res.text
+        assert f"{most} 元" in res.json()["error"]["message"]
+    res = _allow(most)
+    assert res.status_code == 200, res.text
     assert owner.verb(SALES_RETURNS, allowance, "post").status_code == 200
     full = _new_return(owner, sh)
     assert owner.verb(SALES_RETURNS, full, "post").status_code == 200
@@ -422,9 +434,9 @@ def test_full_allowance_then_return_never_negative_tax(owner: ErpUser, prod_engi
         and r["allowance_net"] is not None
         and (r["allowance_net"] or r["allowance_tax"])
     ]
-    assert given["allowance_net"] + given["allowance_tax"] == 100
-    assert given["allowance_tax"] == shipped[target["id"]][1]
-    assert owner.doc(SALES_RETURNS, allowance)["total"] == "100"
+    assert given["allowance_net"] + given["allowance_tax"] == most
+    assert given["allowance_tax"] <= shipped[target["id"]][1]
+    assert owner.doc(SALES_RETURNS, allowance)["total"] == str(most)
     for line_id, (net, tax) in shipped.items():
         mine = [r for r in got if str(r["shipment_line_id"]) == line_id]
         assert sum(r["net_amount"] + (r["allowance_net"] or 0) for r in mine) == net
