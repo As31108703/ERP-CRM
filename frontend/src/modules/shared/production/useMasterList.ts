@@ -7,15 +7,16 @@ import { erpErrorMessage } from "./errors";
 interface Row { id: string; row_version: number; archived_at: string | null }
 
 /** 主檔清單的共同行為：搜尋、顯示已封存、載入更多、封存與還原（帶 `If-Match-Record`）。 */
-export function useMasterList<T extends Row>(api: string, opts: { paged?: boolean } = {}) {
+export function useMasterList<T extends Row>(api: string, opts: { paged?: boolean; initialQuery?: string } = {}) {
   const store = useWorkspaceStore();
   const items = shallowRef<T[]>([]);
   const cursor = ref<string | null>(null);
   const loading = ref(false);
   const loadError = ref("");
   const error = ref("");
-  const q = ref("");
-  const searched = ref("");
+  /** `initialQuery`：開頁就帶入的搜尋文字（例如其他頁面連過來時網址的 `q`）。 */
+  const q = ref(opts.initialQuery?.trim() ?? "");
+  const searched = ref(q.value);
   const showArchived = ref(false);
   let seq = 0;
 

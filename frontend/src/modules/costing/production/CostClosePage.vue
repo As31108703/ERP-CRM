@@ -14,6 +14,7 @@ import { DOC_PATHS, docPath } from "../../shared/production/routes";
 import WorkerBanner from "../../shared/production/WorkerBanner.vue";
 import ConversionCostStep from "./ConversionCostStep.vue";
 import WorkOrderCostTable from "./WorkOrderCostTable.vue";
+import { monthLabel } from "./woCost";
 
 /**
  * 成本結算（月加權平均）：檢查 → 輸入工費（有製造模組才有）→ 試算預覽 → 確認結算。
@@ -78,7 +79,6 @@ const blockers = computed(() => (checks.value ? checks.value.negative.length + p
 const draftTotal = computed(() => (checks.value?.drafts ?? []).reduce((n, d) => n + d.count, 0));
 const canNext = computed(() => !!checks.value && blockers.value === 0 && (draftTotal.value === 0 || ack.value));
 
-const monthText = (m: string): string => `${m.slice(0, 4)} 年 ${Number(m.slice(4))} 月`;
 const cents = (n: unknown): string => (typeof n === "number" ? formatCents(n) : "");
 function avg(v: string | number | null | undefined): string {
   if (v === null || v === undefined || v === "") return "";
@@ -207,7 +207,7 @@ async function close(): Promise<void> {
     error.value = reasons.length ? `還不能結算：${reasons.join("；")}` : err ? erpErrorMessage(err) : store.error;
     return;
   }
-  done.value = `${monthText(m)}的成本已經結算。`;
+  done.value = `${monthLabel(m)}的成本已經結算。`;
   month.value = null;
   await loadPeriods();
 }
@@ -219,7 +219,7 @@ async function reopen(m: string): Promise<void> {
   if (res === null) {
     const err = store.lastError;
     if (err instanceof ApiError && err.code === "period_locked") {
-      reopenError.value = `不能重新開啟${monthText(m)}：這個月份已被鎖定。${err.message ? `原因：${err.message}` : ""}`;
+      reopenError.value = `不能重新開啟${monthLabel(m)}：這個月份已被鎖定。${err.message ? `原因：${err.message}` : ""}`;
     } else if (err instanceof ApiError && err.code === "period_not_ready") {
       reopenError.value = reasonsOf(err).join("；") || "只能重新開啟最近一個已結算的月份。";
     } else {
@@ -228,7 +228,7 @@ async function reopen(m: string): Promise<void> {
     return;
   }
   reopening.value = null;
-  done.value = `${monthText(m)}已重新開啟，可以補單據後再結算。`;
+  done.value = `${monthLabel(m)}已重新開啟，可以補單據後再結算。`;
   await loadPeriods();
 }
 
@@ -247,7 +247,7 @@ onMounted(() => void loadPeriods());
       <p v-if="!periods.length && !loadError" class="ppage__empty">還沒有可以結算的月份。請先完成期初開帳。</p>
       <ul class="ppage__list">
         <li v-for="p in periods" :key="p.yyyymm" class="ppage__row" data-testid="period-row">
-          <span class="ppage__main"><span class="ppage__name">{{ monthText(p.yyyymm) }}</span><span class="ppage__meta">{{ p.status_label ?? "" }}</span></span>
+          <span class="ppage__main"><span class="ppage__name">{{ monthLabel(p.yyyymm) }}</span><span class="ppage__meta">{{ p.status_label ?? "" }}</span></span>
           <span class="ppage__actions">
             <button v-if="p.status === 'open' && can('cost:close') && p.yyyymm === firstOpen" type="button" class="btn btn--primary" :data-testid="`start-${p.yyyymm}`" @click="start(p.yyyymm)">結算這個月</button>
             <span v-else-if="p.status === 'open' && p.yyyymm !== firstOpen" class="ppage__meta">要先結算前面的月份</span>
@@ -266,7 +266,7 @@ onMounted(() => void loadPeriods());
     </section>
 
     <section v-else class="ppage__section" data-testid="cost-wizard">
-      <h2 class="ppage__section-title">結算 {{ monthText(month) }}</h2>
+      <h2 class="ppage__section-title">結算 {{ monthLabel(month) }}</h2>
       <StepProgress label="成本結算步驟" :steps="stepKeys.map((k) => STEP_LABEL[k])" :current="current" />
       <p class="ppage__lead" data-testid="step-why">{{ WHY[stepKey] }}</p>
       <p v-if="error" class="ppage__error" role="alert" data-testid="cost-error">{{ error }}</p>
@@ -365,7 +365,7 @@ onMounted(() => void loadPeriods());
       </template>
 
       <template v-else>
-        <p data-testid="confirm-text">確定要結算 {{ monthText(month) }} 嗎？共 {{ preview.length }} 項商品<template v-if="hasMfg">，直接人工 {{ labor }} 元、製造費用 {{ overhead }} 元</template>。結算後這個月的單據會鎖住，要補單據得先請會計重新開啟。</p>
+        <p data-testid="confirm-text">確定要結算 {{ monthLabel(month) }} 嗎？共 {{ preview.length }} 項商品<template v-if="hasMfg">，直接人工 {{ labor }} 元、製造費用 {{ overhead }} 元</template>。結算後這個月的單據會鎖住，要補單據得先請會計重新開啟。</p>
         <button type="button" class="btn btn--primary" :disabled="store.busy" data-testid="cost-confirm" @click="close">確認結算</button>
       </template>
 

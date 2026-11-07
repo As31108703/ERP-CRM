@@ -105,13 +105,11 @@ async function convert(): Promise<void> {
   const res = await store.run<{ result: string | null }>("POST", `${MRP_RUNS}/${encodeURIComponent(r.id)}/convert`, { line_ids: lineIds }, { localError: true });
   if (res === null) {
     const err = store.lastError;
+    // 後端訊息原文顯示（已列出商品名稱）；`detail.items` 只用來標出是哪幾列
     if (err instanceof ApiError && err.code === "supplier_required") {
       const raw = err.detail?.items;
-      const items = Array.isArray(raw) ? (raw as { item_id?: string; code?: string; name?: string }[]) : [];
+      const items = Array.isArray(raw) ? (raw as { item_id?: string }[]) : [];
       missingSupplier.value = new Set(items.map((i) => String(i.item_id ?? "")));
-      const names = items.map((i) => itemLabel(i.code, i.name)).filter(Boolean).join("、");
-      error.value = `請先替這些商品設定預設供應商${names ? `：${names}` : ""}。設定後再轉單。`;
-      return;
     }
     error.value = err ? erpErrorMessage(err) : store.error;
     if (err instanceof ApiError && (err.code === "mrp_run_stale" || err.code === "mrp_line_converted")) await load();
@@ -137,7 +135,7 @@ onMounted(() => void load());
         <span v-if="run" class="ppage__meta" data-testid="mrp-run-at">上次計算：{{ runAt(run.run_at) }}<template v-if="run.run_by_name">（{{ run.run_by_name }}）</template></span>
       </div>
       <p v-if="run?.stale" class="erp-void" role="status" data-testid="mrp-stale">庫存或訂單在計算後有變動，建議重新計算。</p>
-      <p v-if="loaded && !run && !loadError" class="ppage__empty" data-testid="mrp-empty">還沒有計算過。按「計算」看看要買什麼、要做什麼。</p>
+      <p v-if="loaded && !run && !loadError" class="ppage__empty" data-testid="mrp-empty">{{ canWrite ? "還沒有計算過。按「計算」看看要買什麼、要做什麼。" : "還沒有人計算過。請有生產權限的同事按「計算」後再來查看。" }}</p>
     </section>
 
     <template v-if="run">
@@ -163,7 +161,7 @@ onMounted(() => void load());
                 @change="toggle(l, ($event.target as HTMLInputElement).checked)"
               />
               <span class="ppage__name">{{ itemLabel(l.code, l.name) }}</span>
-              <span v-if="l.kind === 'subcontract'" class="badge" data-testid="mrp-subcontract">委外</span>
+              <span v-if="l.kind === 'subcontract'" class="badge" data-testid="mrp-subcontract">{{ l.kind_label ?? l.kind }}</span>
               <span v-else-if="!known(l)" class="badge" data-testid="mrp-kind">{{ l.kind_label ?? l.kind }}</span>
               <span v-if="l.late" class="badge mrp-late" data-testid="mrp-late">已落後</span>
             </label>
@@ -171,7 +169,9 @@ onMounted(() => void load());
             <span class="ppage__meta">建議下單日 {{ l.release_date ?? "—" }}　需要日 {{ l.due_date ?? "—" }}<template v-if="l.supplier_name">　{{ l.supplier_name }}</template></span>
             <span class="ppage__meta mrp-reason" data-testid="mrp-reason">{{ l.reason }}</span>
             <span v-if="l.drafts.length" class="ppage__meta" data-testid="mrp-drafts">{{ draftsText(l) }}</span>
-            <span v-if="missingSupplier.has(l.item_id)" class="ppage__error" data-testid="mrp-supplier-missing">沒有預設供應商</span>
+            <span v-if="missingSupplier.has(l.item_id)" class="ppage__error" data-testid="mrp-supplier-missing">
+              沒有預設供應商。<RouterLink :to="{ path: '/erp/items', query: l.code ? { q: l.code } : {} }" :data-testid="`mrp-item-link-${l.id}`">到商品設定預設供應商</RouterLink>
+            </span>
             <span v-if="l.converted" class="ppage__meta" data-testid="mrp-converted">
               已轉單
               <RouterLink v-if="docPath(l.converted.kind, l.converted.id)" :to="docPath(l.converted.kind, l.converted.id)!">{{ l.converted.doc_no }}</RouterLink>

@@ -826,8 +826,8 @@ export interface DailyReportRow {
   item_id: string;
   item_name: string;
   issued: DailyMaterial[];
-  /** 委外工單發料到協力廠（`subcontract_out`）；舊的回應沒有這個鍵 */
-  sent?: DailyMaterial[];
+  /** 委外工單發料到協力廠（`subcontract_out`）。 */
+  sent: DailyMaterial[];
   returned: DailyMaterial[];
   fg_qty: string;
   labor_hours: string | null;

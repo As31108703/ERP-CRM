@@ -144,6 +144,9 @@ describe("cost close with manufacturing", () => {
     for (const h of ["工單", "期初", "本月投入", "料", "工", "費", "委外", "轉出", "生產損失", "期末"]) expect(heads).toContain(h);
     const f = wrapper.get("[data-testid=wo-cost-row-wo-f]");
     expect(f.text()).toContain("WO-202611-0002 支架");
+    // 後端的完工數量是字串 "0"：沒有完工入庫的工單不顯示「完工 0」
+    expect(f.text()).toContain("完工 4");
+    expect(wrapper.get("[data-testid=wo-cost-row-wo-x]").text()).not.toContain("完工");
     expect(f.get("[data-testid=wo-cost-in-material]").text()).toBe("NT$ 1,340.00");
     expect(f.get("[data-testid=wo-cost-in-labor]").text()).toBe("NT$ 200.00");
     expect(f.get("[data-testid=wo-cost-in-overhead]").text()).toBe("NT$ 100.00");

@@ -30,14 +30,14 @@ const DAYS = {
     {
       date: "2026-11-03",
       rows: [
-        { work_order_id: "wo-s", doc_no: "WO-202611-0001", item_id: "i-s", item_name: "半成品", issued: [{ item_id: "i-x", name: "鋼料", qty: "20.0000", unit: "公斤" }], returned: [], fg_qty: "0", labor_hours: null },
+        { work_order_id: "wo-s", doc_no: "WO-202611-0001", item_id: "i-s", item_name: "半成品", issued: [{ item_id: "i-x", name: "鋼料", qty: "20.0000", unit: "公斤" }], sent: [], returned: [], fg_qty: "0", labor_hours: null },
       ],
     },
     {
       date: "2026-11-04",
       rows: [
-        { work_order_id: "wo-s", doc_no: "WO-202611-0001", item_id: "i-s", item_name: "半成品", issued: [], returned: [{ item_id: "i-x", name: "鋼料", qty: "1.5000", unit: "公斤" }], fg_qty: "10.0000", labor_hours: "6.00" },
-        { work_order_id: "wo-f", doc_no: "WO-202611-0002", item_id: "i-f", item_name: "支架", issued: [{ item_id: "i-s", name: "半成品", qty: "4", unit: "個" }, { item_id: "i-x", name: "鋼料", qty: "4", unit: "公斤" }], returned: [], fg_qty: "4", labor_hours: "2.00" },
+        { work_order_id: "wo-s", doc_no: "WO-202611-0001", item_id: "i-s", item_name: "半成品", issued: [], sent: [], returned: [{ item_id: "i-x", name: "鋼料", qty: "1.5000", unit: "公斤" }], fg_qty: "10.0000", labor_hours: "6.00" },
+        { work_order_id: "wo-f", doc_no: "WO-202611-0002", item_id: "i-f", item_name: "支架", issued: [{ item_id: "i-s", name: "半成品", qty: "4", unit: "個" }, { item_id: "i-x", name: "鋼料", qty: "4", unit: "公斤" }], sent: [], returned: [], fg_qty: "4", labor_hours: "2.00" },
       ],
     },
   ],

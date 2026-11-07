@@ -1,5 +1,5 @@
-import { matchItems } from "../../shared/production/docApi";
 import { erpErrorMessage } from "../../shared/production/errors";
+import { resolveTypedRows } from "../../shared/production/lines";
 import { isQty } from "../../shared/production/qty";
 
 /** BOM 明細與工單用料的編輯列：元件商品加上幾個數量欄位與「倒扣料」勾選。數量一律是字串。 */
@@ -37,24 +37,15 @@ const filled = (r: ComponentRow, defaults: Record<string, string> = {}): boolean
   Boolean(r.item_id || r.text.trim() || Object.entries(r.values).some(([k, v]) => v.trim() && v.trim() !== (defaults[k] ?? "").trim()));
 
 /**
- * 輸入了編號或條碼卻沒有選定商品的列，以一次批次查詢完全相符帶入（找不到的標紅，不做模糊比對）。
- * 回傳更新後的列；查詢失敗回傳錯誤訊息。
+ * 輸入了編號或條碼卻沒有選定商品的列，以一次批次查詢完全相符帶入（與單據明細共用 `resolveTypedRows`）。
+ * 回傳更新後的列；查詢失敗回傳後端的錯誤訊息。
  */
 export async function resolveComponents(rows: ComponentRow[]): Promise<ComponentRow[] | string> {
-  const loose = rows.filter((r) => !r.item_id && r.text.trim());
-  if (!loose.length) return rows;
-  let hits: Awaited<ReturnType<typeof matchItems>>;
   try {
-    hits = await matchItems(loose.map((r) => r.text.trim()));
+    return await resolveTypedRows(rows);
   } catch (err) {
     return erpErrorMessage(err);
   }
-  return rows.map((r) => {
-    if (r.item_id || !r.text.trim()) return r;
-    const hit = hits[r.text.trim()];
-    if (hit && !hit.archived) return { ...r, item_id: hit.item_id, invalid: false, hint: undefined };
-    return { ...r, invalid: true, hint: hit ? "這個商品已經封存" : "找不到這個編號或條碼" };
-  });
 }
 
 /**

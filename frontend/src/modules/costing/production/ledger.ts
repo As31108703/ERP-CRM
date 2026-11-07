@@ -32,9 +32,10 @@ export interface LedgerQuery {
   to?: string;
 }
 
-export function ledgerQuery(q: LedgerQuery, format?: "json" | "xlsx"): string {
+/** 報表查詢字串（存貨明細帳、在製品明細帳、生產日報表共用）：空值不放進去，`format` 放最後。 */
+export function ledgerQuery(q: object, format?: "json" | "xlsx"): string {
   const p = new URLSearchParams();
-  for (const [k, v] of Object.entries(q)) if (v) p.set(k, v);
+  for (const [k, v] of Object.entries(q)) if (typeof v === "string" && v) p.set(k, v);
   if (format) p.set("format", format);
   return p.toString();
 }

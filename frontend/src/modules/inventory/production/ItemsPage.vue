@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref } from "vue";
+import { useRoute } from "vue-router";
 import type { ItemOut } from "../../../api/types";
 import { formatCents } from "../../../lib/twd";
 import { usePermissions } from "../../company/production";
@@ -8,7 +9,9 @@ import { useMasterList } from "../../shared/production/useMasterList";
 import ItemForm from "./ItemForm.vue";
 
 const { can } = usePermissions();
-const list = useMasterList<ItemOut>("/api/v1/inventory/items");
+const route = useRoute();
+// 其他頁面（例如 MRP 缺預設供應商）以 `?q=商品編號` 連過來時，直接搜尋那項商品
+const list = useMasterList<ItemOut>("/api/v1/inventory/items", { initialQuery: typeof route?.query.q === "string" ? route.query.q : "" });
 const { items, loading, loadError, error, q, showArchived } = list;
 const editing = ref<ItemOut | null>(null);
 const creating = ref(false);

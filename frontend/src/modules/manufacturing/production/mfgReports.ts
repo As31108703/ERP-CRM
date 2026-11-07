@@ -1,6 +1,7 @@
 import { get } from "../../../api/client";
 import type { DailyMaterial, DailyReport, WipLedgerRow } from "../../../api/types";
 import { fmtQty } from "../../shared/production/qty";
+import { ledgerQuery as reportQuery } from "../../costing/production/ledger";
 import { DAILY_REPORT, WIP_LEDGER } from "./mfgApi";
 
 /** 在製品明細帳與生產日報表的查詢、匯出網址與共用顯示。 */
@@ -29,13 +30,8 @@ export function rangeError(from: string, to: string): string {
   return from && to && from > to ? "「從」不能晚於「到」，請調整查詢區間。" : "";
 }
 
-/** 空值不放進查詢字串；`format` 放最後。 */
-export function reportQuery(q: Record<string, string>, format?: "json" | "xlsx"): string {
-  const p = new URLSearchParams();
-  for (const [k, v] of Object.entries(q)) if (v) p.set(k, v);
-  if (format) p.set("format", format);
-  return p.toString();
-}
+/** 查詢字串與存貨明細帳共用同一個做法。 */
+export { reportQuery };
 
 export interface WipQuery { from: string; to: string; work_order_id: string }
 export async function fetchWipLedger(q: WipQuery): Promise<WipLedgerRow[]> {

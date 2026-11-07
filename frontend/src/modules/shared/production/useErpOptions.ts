@@ -12,16 +12,20 @@ export interface ErpOptions { item_types: ErpOption[]; ledger_item_types: ErpOpt
 export function useErpOptions() {
   const options = ref<ErpOptions>({ item_types: [], ledger_item_types: [], channel_kinds: [], tax_types: [], replenish_kinds: [] });
   const loaded = ref(false);
+  /** 讀取失敗（清單是空的不代表後端沒有選項）。 */
+  const failed = ref(false);
   async function load(): Promise<void> {
     try {
       const res = await get<Partial<ErpOptions>>("/api/v1/erp/options");
       options.value = { item_types: res.item_types ?? [], ledger_item_types: res.ledger_item_types ?? [], channel_kinds: res.channel_kinds ?? [], tax_types: res.tax_types ?? [], replenish_kinds: res.replenish_kinds ?? [] };
+      failed.value = false;
     } catch {
+      failed.value = true;
       options.value = { item_types: [], ledger_item_types: [], channel_kinds: [], tax_types: [], replenish_kinds: [] };
     } finally {
       loaded.value = true;
     }
   }
   onMounted(() => void load());
-  return { options, loaded, reload: load };
+  return { options, loaded, failed, reload: load };
 }
