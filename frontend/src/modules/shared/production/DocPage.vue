@@ -5,9 +5,12 @@ import DocFlowBar from "./DocFlowBar.vue";
 import { statusText } from "./docStatus";
 import "./erp.css";
 
-/** 單據頁骨架：單號、狀態、流程列；右下唯一的主要按鈕取自後端的 `next_action`。 */
-const props = defineProps<{ doc: DocOut; title: string; busy?: boolean }>();
-const emit = defineEmits<{ action: [verb: string] }>();
+/**
+ * 單據頁骨架：單號、狀態、流程列；右下唯一的主要按鈕取自後端的 `next_action`。
+ * 沒有 `next_action` 時，頁面可以給一個替代的主要按鈕（`fallback`，例如工單的第一個建立動作）。
+ */
+const props = defineProps<{ doc: DocOut; title: string; busy?: boolean; fallback?: { label: string } | null }>();
+const emit = defineEmits<{ action: [verb: string]; fallback: [] }>();
 
 const status = computed(() => statusText(props.doc));
 </script>
@@ -29,6 +32,11 @@ const status = computed(() => statusText(props.doc));
     <footer v-if="doc.next_action" class="erp-doc__foot">
       <button type="button" class="btn btn--primary" :disabled="busy" data-testid="doc-primary" @click="emit('action', doc.next_action!.verb)">
         {{ doc.next_action.label }}
+      </button>
+    </footer>
+    <footer v-else-if="fallback" class="erp-doc__foot">
+      <button type="button" class="btn btn--primary" :disabled="busy" data-testid="doc-primary" @click="emit('fallback')">
+        {{ fallback.label }}
       </button>
     </footer>
   </section>

@@ -495,6 +495,8 @@ export interface DocOut {
   next_action: { verb: string; label: string } | null;
   /** 主要動作以外、目前身分可以執行的動作（後端已過濾）。 */
   secondary_actions?: { verb: string; label: string }[];
+  /** 由這張單據建立下游單據（例如工單的領料、完工入庫；後端已過濾）。 */
+  create_actions?: CreateAction[];
   /** 狀態名稱（後端自己的狀態定義）。 */
   status_label?: string | null;
   [field: string]: unknown;
@@ -627,4 +629,102 @@ export interface LineColumn {
   key: "qty" | "unit_price" | "note" | "allowance";
   label: string;
   kind?: "qty" | "money" | "text";
+}
+
+// ── 正式版製造（子專案 2B） ──
+
+/** 由工單建立下游單據的動作（後端已依目前身分過濾）。`kind` 是新單據的種類，例如 `mfg_fg_receipt`。 */
+export interface CreateAction {
+  kind: string;
+  label: string;
+}
+
+export interface BomLineOut {
+  id?: string;
+  line_no?: number;
+  component_item_id: string;
+  code?: string | null;
+  name?: string | null;
+  unit?: string | null;
+  qty: string;
+  scrap_pct: string;
+  backflush: boolean;
+  notes: string | null;
+}
+
+/** `GET /api/v1/manufacturing/boms/{id}`；清單列是同樣的表頭（沒有 `lines`）。 */
+export interface BomOut {
+  id: string;
+  item_id: string;
+  item_code?: string | null;
+  item_name?: string | null;
+  item_unit?: string | null;
+  version: number;
+  base_qty: string;
+  status: string;
+  status_label?: string | null;
+  notes: string | null;
+  activated_at?: string | null;
+  row_version: number;
+  lines?: BomLineOut[];
+  next_action?: { verb: string; label: string } | null;
+  secondary_actions?: { verb: string; label: string }[];
+}
+
+export interface BomListRow {
+  id: string;
+  item_id: string;
+  item_code?: string | null;
+  item_name?: string | null;
+  version: number;
+  status: string;
+  status_label?: string | null;
+}
+
+/** BOM 展開的節點；`estimated_*` 只在有 `cost:read` 時出現。 */
+export interface ExplodeNode {
+  item_id: string;
+  code: string;
+  name: string;
+  unit: string;
+  qty: string;
+  level: number;
+  bom_id: string | null;
+  bom_version: number | null;
+  children: ExplodeNode[];
+  estimated_unit_cost_minor?: number | null;
+  estimated_source?: string | null;
+}
+
+export interface ExplodeTotal {
+  item_id: string;
+  code: string;
+  name: string;
+  unit: string;
+  qty: string;
+  estimated_minor?: number | null;
+}
+
+export interface ExplodeResult {
+  root: ExplodeNode;
+  totals: ExplodeTotal[];
+}
+
+/** 工單用料（`mfg_wo_material`）。 */
+export interface WoMaterialOut {
+  id: string;
+  line_no?: number;
+  item_id: string;
+  item_code?: string | null;
+  item_name?: string | null;
+  unit?: string | null;
+  line_qty: string;
+  base_qty: string;
+  scrap_pct: string;
+  backflush: boolean;
+  required_qty: string;
+  issued_qty: string;
+  returned_qty: string;
+  sent_qty: string;
+  notes?: string | null;
 }

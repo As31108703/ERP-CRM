@@ -17,3 +17,4 @@
 .erp-picker__list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); background: var(--surface); }
 .erp-picker__list button { width: 100%; text-align: left; background: none; border: 0; padding: 6px 8px; color: inherit; cursor: pointer; }
 .erp-void { padding: 10px 12px; border-left: 3px solid var(--warn, var(--danger)); display: grid; gap: 8px; }
+.erp-field--bad input, .erp-field--bad textarea, .erp-field--bad select { border-color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
