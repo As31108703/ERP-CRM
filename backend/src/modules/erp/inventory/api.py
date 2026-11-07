@@ -6,6 +6,8 @@
 - `ItemRef`：比對結果；組合商品照常回傳（`item_type="bundle"`）。
 - `available(db, company_id, item_ids, warehouse_ids=None)`（藍圖 #54）：可售量，見
   `availability`；`register_committed`、`emit_changed` 由銷售等模組直接從 `availability` 匯入。
+- `default_warehouse_id(db, company_id)`：公司最早建立、未封存的一般倉庫（`kind = "warehouse"`，
+  也就是建立公司時的「總倉」），工單的領料倉與入庫倉沒填時用它；沒有時 422 `warehouse_required`。
 - `opening_value(db, company_id)`（藍圖 #18）：已過帳期初開帳單的取得成本（含作廢的反向），
   依 `item_type` 合計，單位分；不產生會計事件。
 """
@@ -19,12 +21,14 @@ from sqlmodel import Session
 from src.modules.erp.inventory import items
 from src.modules.erp.inventory.availability import available
 from src.modules.erp.inventory.codes import normalize_barcode, normalize_code
-from src.modules.erp.inventory.entity import ItemRow
+from src.modules.erp.inventory.doc_lines import warehouse_required
+from src.modules.erp.inventory.entity import ItemRow, WarehouseRow
 from src.platform.context import CommandContext
 
 __all__ = [
     "ItemInfo",
     "available",
+    "default_warehouse_id",
     "opening_value",
     "ItemRef",
     "list_items",
@@ -116,3 +120,20 @@ def opening_value(db: Session, company_id: uuid.UUID) -> dict[str, int]:
         {"c": company_id},
     ).all()
     return {kind: int(total) for kind, total in rows if total}
+
+
+def default_warehouse_id(db: Session, company_id: uuid.UUID) -> uuid.UUID:
+    """最早建立、未封存、`kind = "warehouse"` 的倉庫（建立公司時的總倉）。"""
+    found = db.execute(
+        select(WarehouseRow.id)
+        .where(
+            WarehouseRow.workspace_id == company_id,
+            WarehouseRow.kind == "warehouse",
+            WarehouseRow.archived_at.is_(None),
+        )
+        .order_by(WarehouseRow.seq)
+        .limit(1)
+    ).scalar_one_or_none()
+    if found is None:
+        raise warehouse_required()
+    return found

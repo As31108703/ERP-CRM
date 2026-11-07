@@ -1,0 +1,429 @@
+"""領料單（`MI`／`mfg_issue`，子專案 2 §5.9）：從倉庫領出材料給工單使用。
+
+- 表頭 `work_order_id`（公司內的工單，否則 404 `doc_missing`）、`warehouse_id`（預設工單的領料倉）、
+  `over_issue_reason`；明細 `{wo_material_id, qty, lot_no?}`：用料必須屬於這張工單（否則 422
+  `payload_invalid`），商品由用料帶出；批號沒填時過帳依先到期先出（`lots.pick_fefo`）。
+- 由 `{source_kind: "mfg_work_order", source_id}` 建立時，帶入每項非倒扣料的
+  `max(應領 − (已領 − 已退), 0)`（大於 0 的才帶入）。
+- 過帳：工單必須是已下達、生產中或已完工；寫 `issue` 異動（負數量）並加 `issued_qty`；
+  過帳後任何一項 `已領 − 已退 > 應領` 而沒有填超領原因時 422 `issue_reason_required`；
+  庫存不足 409 `stock_insufficient`。第一筆領料讓已下達的工單改為生產中。
+- 作廢：工單不是已結案；反向異動並扣回 `issued_qty`（已退料的量不能扣成負數，請先作廢退料單）。
+- 委外工單的領料（發料到協力廠）尚未開放：422 `payload_invalid`。
+- 建立、過帳、作廢都經 `date_guard.check`；過帳與作廢最後寫 `inventory.available_changed`，
+  不寫任何會計事件。
+"""
+
+import uuid
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import select
+
+from src.core.problem import Problem
+from src.modules.erp import date_guard
+from src.modules.erp.common import docs, master
+from src.modules.erp.common.qty import format_qty
+from src.modules.erp.inventory import availability, ledger, lots
+from src.modules.erp.inventory import doc_lines as dl
+from src.modules.erp.inventory.entity import ItemRow
+from src.modules.erp.manufacturing import work_orders
+from src.modules.erp.manufacturing.wo_entity import (
+    IssueLineRow,
+    IssueRow,
+    WoMaterialRow,
+    WorkOrderRow,
+)
+from src.platform import audit
+from src.platform.context import CommandContext
+from src.platform.records import parse_id
+
+KIND = "mfg_issue"
+PREFIX = "material_issue"
+SOURCE_KIND = work_orders.KIND
+REASON_MAX = 200
+HEADER_KEYS = {"doc_date", "notes", "warehouse_id", "over_issue_reason", "lines"}
+CREATE_KEYS = HEADER_KEYS | {"work_order_id", "source_kind", "source_id"}
+LINE_KEYS = {"wo_material_id", "qty", "lot_no", "lot_id"}
+
+docs.register_doc_table(KIND, IssueRow, code="MI", label="領料單", action_prefix=PREFIX)
+audit.register_table(
+    KIND,
+    ("doc_date", "status", "notes", "work_order_id", "warehouse_id", "over_issue_reason"),
+)
+
+
+# --- 工單與用料（退料單共用） -------------------------------------------------------------
+
+
+def work_order_of(ctx: CommandContext, body: dict[str, Any]) -> WorkOrderRow:
+    """建立領料單、退料單的工單：`work_order_id`，
+    或 `{source_kind: "mfg_work_order", source_id}`。"""
+    kind = body.get("source_kind")
+    if kind not in (None, ""):
+        if kind != SOURCE_KIND:
+            raise dl.payload_invalid("只能由工單建立")
+        given = body.get("work_order_id")
+        if given not in (None, "") and str(given) != str(body.get("source_id")):
+            raise dl.payload_invalid("來源工單與指定的工單不同")
+        return docs.load(ctx, WorkOrderRow, body.get("source_id"))
+    if body.get("work_order_id") in (None, ""):
+        raise dl.payload_invalid("請選擇工單")
+    return docs.load(ctx, WorkOrderRow, body.get("work_order_id"))
+
+
+def materials_by_id(ctx: CommandContext, wo: WorkOrderRow) -> dict[uuid.UUID, WoMaterialRow]:
+    return {m.id: m for m in work_orders.materials_of(ctx, wo)}
+
+
+def material_of(materials: dict[uuid.UUID, WoMaterialRow], value: object) -> WoMaterialRow:
+    """這張工單的用料；不存在、屬於其他工單或其他公司時 422 payload_invalid。"""
+    parsed = parse_id(value)
+    found = materials.get(parsed) if parsed is not None else None
+    if found is None:
+        raise dl.payload_invalid("明細的材料不是這張工單的用料")
+    return found
+
+
+def lock_materials(ctx: CommandContext, ids: set[uuid.UUID], company_id: uuid.UUID) -> None:
+    """過帳與作廢前鎖住要更新累計量的用料列（公司列鎖之外的保障）。"""
+    if ids:
+        ctx.db.execute(
+            select(WoMaterialRow.id)
+            .where(WoMaterialRow.workspace_id == company_id, WoMaterialRow.id.in_(ids))
+            .with_for_update()
+        ).all()
+
+
+def require_not_subcontract(wo: WorkOrderRow) -> None:
+    if wo.subcontract:
+        raise dl.payload_invalid(
+            "委外工單的材料要發料到協力廠，這個功能還沒有開放；請先改用調撥單把材料移到協力廠"
+        )
+
+
+def item_of(ctx: CommandContext, material: WoMaterialRow) -> ItemRow:
+    return dl.any_item(ctx, material.item_id)
+
+
+# --- 解析 -------------------------------------------------------------------------------
+
+
+def _reason(body: dict[str, Any]) -> str | None:
+    return master.text_value(
+        body.get("over_issue_reason"),
+        field="over_issue_reason",
+        max_len=REASON_MAX,
+        code="payload_invalid",
+    )
+
+
+def _lines(
+    ctx: CommandContext, raw_lines: list[dict[str, Any]], wo: WorkOrderRow
+) -> list[IssueLineRow]:
+    materials = materials_by_id(ctx, wo)
+    out: list[IssueLineRow] = []
+    for raw in raw_lines:
+        dl.only_keys(raw, LINE_KEYS)
+        material = material_of(materials, raw.get("wo_material_id"))
+        item = item_of(ctx, material)
+        out.append(
+            IssueLineRow(
+                workspace_id=wo.workspace_id,
+                doc_id=uuid.uuid4(),
+                line_no=0,
+                wo_material_id=material.id,
+                item_id=item.id,
+                qty=dl.qty(raw.get("qty"), item),
+                lot_id=lots.outbound_lot(ctx, item, raw),
+            )
+        )
+    return out
+
+
+def _prefill(ctx: CommandContext, wo: WorkOrderRow) -> list[IssueLineRow]:
+    """每項非倒扣料的 `max(應領 − (已領 − 已退), 0)`，大於 0 的才帶入。"""
+    out: list[IssueLineRow] = []
+    for m in work_orders.materials_of(ctx, wo):
+        if m.backflush:
+            continue
+        left = Decimal(m.required_qty) - (Decimal(m.issued_qty) - Decimal(m.returned_qty))
+        if left <= 0:
+            continue
+        out.append(
+            IssueLineRow(
+                workspace_id=wo.workspace_id,
+                doc_id=uuid.uuid4(),
+                line_no=0,
+                wo_material_id=m.id,
+                item_id=m.item_id,
+                qty=left,
+            )
+        )
+    if not out:
+        raise Problem(
+            409,
+            "nothing_to_issue",
+            "這張工單需要領料的材料都已經領足（倒扣料在完工入庫時自動扣料）。"
+            "要多領的話，請在領料單上直接填寫材料與數量",
+        )
+    return out
+
+
+# --- 命令 -------------------------------------------------------------------------------
+
+
+def create(ctx: CommandContext, body: dict[str, Any]) -> str:
+    dl.only_keys(body, CREATE_KEYS)
+    doc_date = dl.doc_date(ctx, body.get("doc_date"), KIND)
+    wo = work_order_of(ctx, body)
+    work_orders.require_open(wo, "領料")
+    require_not_subcontract(wo)
+    house = (
+        dl.warehouse(ctx, body["warehouse_id"])
+        if body.get("warehouse_id") not in (None, "")
+        else dl.warehouse(ctx, wo.issue_warehouse_id)
+    )
+    from_source = body.get("source_kind") not in (None, "")
+    if body.get("lines") is None and from_source:
+        rows = _prefill(ctx, wo)
+    else:
+        rows = _lines(ctx, dl.raw_lines(body), wo)
+    doc = docs.new_doc(
+        ctx,
+        IssueRow,
+        doc_date=doc_date,
+        notes=dl.notes(body),
+        source_kind=SOURCE_KIND if from_source else None,
+        source_id=wo.id if from_source else None,
+        work_order_id=wo.id,
+        warehouse_id=house.id,
+        over_issue_reason=_reason(body),
+    )
+    ctx.db.add(doc)
+    ctx.db.flush()
+    docs.replace_lines(ctx, IssueLineRow, doc, rows)
+    return str(doc.id)
+
+
+def update(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -> str:
+    dl.only_keys(body, HEADER_KEYS)
+    doc = docs.load(ctx, IssueRow, doc_id, expect_version=version)
+    docs.require_status(doc, docs.DRAFT, verb="修改")
+    wo = docs.load(ctx, WorkOrderRow, doc.work_order_id)
+    if "doc_date" in body:
+        doc.doc_date = dl.doc_date(ctx, body.get("doc_date"), KIND)
+    if "notes" in body:
+        doc.notes = dl.notes(body)
+    if "warehouse_id" in body:
+        value = body.get("warehouse_id")
+        doc.warehouse_id = dl.warehouse(
+            ctx, value if value not in (None, "") else wo.issue_warehouse_id
+        ).id
+    if "over_issue_reason" in body:
+        doc.over_issue_reason = _reason(body)
+    if "lines" in body:
+        docs.replace_lines(ctx, IssueLineRow, doc, _lines(ctx, dl.raw_lines(body), wo))
+    docs.touch(ctx, doc)
+    return str(doc.id)
+
+
+def _over_issue(
+    ctx: CommandContext, doc: IssueRow, materials: dict[uuid.UUID, WoMaterialRow]
+) -> None:
+    """過帳後 `已領 − 已退 > 應領` 而沒有填超領原因時 422 issue_reason_required。"""
+    if doc.over_issue_reason:
+        return
+    for m in materials.values():
+        over = Decimal(m.issued_qty) - Decimal(m.returned_qty) - Decimal(m.required_qty)
+        if over <= 0:
+            continue
+        item = item_of(ctx, m)
+        raise Problem(
+            422,
+            "issue_reason_required",
+            f"這張領料單會超領 {item.name} {format_qty(over)} {item.stock_unit}，"
+            "請填寫超領原因，例如報廢或試做",
+            detail={"item_id": str(item.id), "over_qty": format_qty(over)},
+        )
+
+
+def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -> str:
+    dl.only_keys(body, set())
+    doc = docs.load(ctx, IssueRow, doc_id, expect_version=version)
+    docs.require_status(doc, docs.DRAFT, verb="過帳")
+    date_guard.check(ctx, doc.doc_date, KIND)
+    wo = docs.load(ctx, WorkOrderRow, doc.work_order_id)
+    work_orders.require_open(wo, "領料")
+    require_not_subcontract(wo)
+    dl.warehouse(ctx, doc.warehouse_id)
+    company = ctx.require_workspace()
+    rows = dl.lines_of(ctx, IssueLineRow, doc)
+    if not rows:
+        raise dl.payload_invalid("領料單沒有明細")
+    lock_materials(ctx, {r.wo_material_id for r in rows}, company.id)
+    materials = materials_by_id(ctx, wo)
+    touched: dict[uuid.UUID, WoMaterialRow] = {}
+    for line in rows:
+        material = material_of(materials, line.wo_material_id)
+        material.issued_qty = Decimal(material.issued_qty) + Decimal(line.qty)
+        touched[material.id] = material
+    _over_issue(ctx, doc, touched)
+    # 逐列寫入：同一項材料出現在多列時，後面的列以前面列扣過之後的餘額選批號
+    for line in rows:
+        item = dl.any_item(ctx, line.item_id)
+        if line.lot_id is not None or not item.lot_tracked:
+            picks = [(line.lot_id, Decimal(line.qty))]
+        else:
+            picks = lots.pick_fefo(ctx.db, company.id, item.id, doc.warehouse_id, line.qty)
+        ledger.post_moves(
+            ctx,
+            [
+                ledger.MoveIn(
+                    item_id=item.id,
+                    warehouse_id=doc.warehouse_id,
+                    qty=-q,
+                    move_kind="issue",
+                    doc_kind=KIND,
+                    doc_id=doc.id,
+                    doc_line_id=line.id,
+                    doc_date=doc.doc_date,
+                    lot_id=lot_id,
+                )
+                for lot_id, q in picks
+            ],
+        )
+    for material in touched.values():
+        ctx.db.add(material)
+    work_orders.mark_started(ctx, wo)
+    docs.mark_posted(ctx, doc)
+    availability.emit_changed(ctx, dl.doc_ref(doc), occurred_on=doc.doc_date)
+    return str(doc.id)
+
+
+def _closed_blockers(ctx: CommandContext, doc: Any, label: str) -> list[docs.VoidBlocker]:
+    if doc.status != docs.POSTED:
+        return []
+    wo = ctx.db.get(WorkOrderRow, {"workspace_id": doc.workspace_id, "id": doc.work_order_id})
+    if wo is not None and wo.status == work_orders.CLOSED:
+        return [docs.VoidBlocker(f"工單 {wo.doc_no} 已經結案，不能作廢這張{label}")]
+    return []
+
+
+def void(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -> str:
+    reason = dl.void_reason(body)
+    doc = docs.load(ctx, IssueRow, doc_id, expect_version=version)
+    docs.require_status(doc, docs.DRAFT, docs.POSTED, verb="作廢")
+    if doc.status == docs.POSTED:
+        date_guard.check(ctx, doc.doc_date, KIND)
+        wo = docs.load(ctx, WorkOrderRow, doc.work_order_id)
+        if wo.status == work_orders.CLOSED:
+            work_orders.require_open(wo, "作廢領料單")
+        rows = dl.lines_of(ctx, IssueLineRow, doc)
+        company = ctx.require_workspace()
+        lock_materials(ctx, {r.wo_material_id for r in rows}, company.id)
+        materials = materials_by_id(ctx, wo)
+        for line in rows:
+            material = material_of(materials, line.wo_material_id)
+            material.issued_qty = Decimal(material.issued_qty) - Decimal(line.qty)
+            if material.issued_qty < Decimal(material.returned_qty):
+                raise Problem(
+                    409,
+                    "doc_has_downstream",
+                    "這張領料單的材料已經有退料，請先作廢退料單再作廢領料單",
+                    detail={"reason": "這張領料單的材料已經有退料", "alternative": None},
+                )
+            ctx.db.add(material)
+        ledger.reverse_moves(ctx, KIND, doc.id)
+    docs.mark_voided(ctx, doc, reason)
+    availability.emit_changed(ctx, dl.doc_ref(doc), occurred_on=doc.doc_date)
+    return str(doc.id)
+
+
+# --- 輸出（退料單共用） -------------------------------------------------------------------
+
+
+def wo_flow(wo: WorkOrderRow | None, doc: Any, label: str) -> list[dict[str, Any]]:
+    flow: list[dict[str, Any]] = []
+    if wo is not None:
+        flow.append(
+            {
+                "kind": work_orders.KIND,
+                "id": str(wo.id),
+                "doc_no": wo.doc_no,
+                "label": "工單",
+                "state": "done",
+                "progress": None,
+            }
+        )
+    flow.append(
+        {
+            "kind": docs.table_of(doc).kind,
+            "id": str(doc.id),
+            "doc_no": doc.doc_no,
+            "label": label,
+            "state": "done" if doc.status == docs.POSTED else "pending",
+            "progress": None,
+        }
+    )
+    return flow
+
+
+def line_out(r: Any, names: dl.Names, lot_no: str | None) -> dict[str, Any]:
+    return {
+        "id": str(r.id),
+        "line_no": r.line_no,
+        "wo_material_id": str(r.wo_material_id),
+        **names.item(r.item_id),
+        "qty": dl.fmt(Decimal(r.qty)),
+        "lot_id": str(r.lot_id) if r.lot_id else None,
+        "lot_no": lot_no,
+    }
+
+
+def header_fields(doc: Any, wo: WorkOrderRow | None, names: dl.Names) -> dict[str, Any]:
+    return {
+        "work_order_id": str(doc.work_order_id),
+        "work_order_no": wo.doc_no if wo is not None else None,
+        "warehouse_id": str(doc.warehouse_id),
+        "warehouse_name": names.warehouse_name(doc.warehouse_id),
+    }
+
+
+def void_state(ctx: CommandContext, doc: Any, label: str) -> dict[str, Any]:
+    allowed = doc.status in (docs.DRAFT, docs.POSTED)
+    return docs.void_out(
+        _closed_blockers(ctx, doc, label) if allowed else [], allowed_status=allowed
+    )
+
+
+def summary_of(ctx: CommandContext, doc: Any) -> dict[str, Any]:
+    wo = ctx.db.get(WorkOrderRow, {"workspace_id": doc.workspace_id, "id": doc.work_order_id})
+    data = dl.summary(doc, wo.doc_no if wo is not None else None)
+    data["work_order_id"] = str(doc.work_order_id)
+    data["work_order_no"] = wo.doc_no if wo is not None else None
+    return data
+
+
+def out(ctx: CommandContext, doc: IssueRow) -> dict[str, Any]:
+    rows = dl.lines_of(ctx, IssueLineRow, doc)
+    wo = ctx.db.get(WorkOrderRow, {"workspace_id": doc.workspace_id, "id": doc.work_order_id})
+    names = dl.Names(ctx).load(
+        {r.item_id for r in rows},
+        {doc.warehouse_id},
+        {r.lot_id for r in rows if r.lot_id is not None},
+    )
+    data = docs.header_out(
+        doc,
+        lines=[line_out(r, names, names.lot_no(r.lot_id)) for r in rows],
+        flow=wo_flow(wo, doc, "領料單"),
+        void=void_state(ctx, doc, "領料單"),
+        next_action=dl.next_post(doc, "確認領料"),
+    )
+    data.update(header_fields(doc, wo, names))
+    data["over_issue_reason"] = doc.over_issue_reason
+    return data
+
+
+def summary(ctx: CommandContext, doc: IssueRow) -> dict[str, Any]:
+    return summary_of(ctx, doc)

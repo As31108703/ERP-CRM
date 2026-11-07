@@ -16,6 +16,7 @@ from src.modules.erp.inventory import bootstrap as _inventory_bootstrap  # noqa:
 from src.modules.erp.inventory import count_import as _count_import  # noqa: F401
 from src.modules.erp.inventory.docs_router import router as inventory_docs_router
 from src.modules.erp.inventory.master_router import router as inventory_master_router
+from src.modules.erp.manufacturing.docs_router import router as manufacturing_docs_router
 from src.modules.erp.manufacturing.router import router as manufacturing_router
 from src.modules.erp.options_router import router as options_router
 from src.modules.erp.parties.router import router as parties_router
@@ -50,6 +51,8 @@ ROUTERS: list[APIRouter] = [
     inventory_reports_router,
     # 製造（§5.9）：BOM（多階、版本、循環檢查、展開試算）
     manufacturing_router,
+    # 製造單據（§5.9）：工單、領料單、退料單
+    manufacturing_docs_router,
     # 檔案匯入框架（§5.18 第 4 項）；各匯入種類由自己的模組以 register_kind 登記
     fileimport_router,
 ]
