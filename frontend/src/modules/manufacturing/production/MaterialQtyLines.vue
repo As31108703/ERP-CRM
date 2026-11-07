@@ -5,7 +5,7 @@ import type { MaterialQtyRow } from "./materialDoc";
 import "../../shared/production/erp.css";
 
 /** 領料單、退料單的明細：草稿可改數量與批號、刪掉不要的列；之後唯讀。批號欄只在有批號商品時出現。 */
-const props = defineProps<{ modelValue: MaterialQtyRow[]; editable: boolean }>();
+const props = defineProps<{ modelValue: MaterialQtyRow[]; editable: boolean; lotHint?: string }>();
 const emit = defineEmits<{ "update:modelValue": [rows: MaterialQtyRow[]] }>();
 const flags = useErpFlags();
 const showLot = computed(() => flags.hasLotItems.value || props.modelValue.some((r) => r.lot_no));
@@ -36,7 +36,7 @@ function remove(i: number): void {
           <span v-else class="num">{{ r.qty }}</span>
         </td>
         <td v-if="showLot">
-          <input v-if="editable" :value="r.lot_no" type="text" maxlength="50" aria-label="批號" placeholder="不填依先到期先出" :data-testid="`mline-lot-${i}`" @input="patch(i, { lot_no: ($event.target as HTMLInputElement).value })" />
+          <input v-if="editable" :value="r.lot_no" type="text" maxlength="50" aria-label="批號" :placeholder="lotHint ?? '不填依先到期先出'" :data-testid="`mline-lot-${i}`" @input="patch(i, { lot_no: ($event.target as HTMLInputElement).value })" />
           <span v-else>{{ r.lot_no }}</span>
         </td>
         <td v-if="editable"><button type="button" class="btn btn--sm btn--ghost" :aria-label="`刪除第 ${i + 1} 列`" @click="remove(i)">刪除</button></td>

@@ -17,7 +17,7 @@ const { cfg, rows } = useMaterialDoc({
 <template>
   <DocWorkbench :cfg="cfg" lead="把領了沒用完的材料退回倉庫。請從工單按「退料」建立；有批號的材料要填批號。">
     <template #lines="{ editable }">
-      <MaterialQtyLines v-model="rows" :editable="editable" />
+      <MaterialQtyLines v-model="rows" :editable="editable" lot-hint="填這張工單領過的批號" />
     </template>
   </DocWorkbench>
 </template>
