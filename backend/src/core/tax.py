@@ -13,6 +13,11 @@ TaxType = Literal["taxable", "zero_rated", "exempt"]
 
 TAX_TYPES: tuple[str, ...] = get_args(TaxType)
 
+# 稅別的白話名稱（`GET /api/v1/erp/options` 的 `tax_types` 取自這裡），依 TAX_TYPES 的順序
+TAX_TYPE_LABELS: dict[str, str] = {"taxable": "應稅", "zero_rated": "零稅率", "exempt": "免稅"}
+if tuple(TAX_TYPE_LABELS) != TAX_TYPES:
+    raise RuntimeError("TAX_TYPE_LABELS 必須與 TaxType 的稅別一致")
+
 DEFAULT_TAX_RATE = Decimal("0.05")
 
 
