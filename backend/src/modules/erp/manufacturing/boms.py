@@ -44,6 +44,8 @@ NOTES_MAX = 500
 SCRAP_MAX = Decimal(100)
 _SCRAP_RE = re.compile(r"[0-9]{1,3}(\.[0-9]{1,2})?", re.ASCII)
 _QUANTUM = Decimal(1).scaleb(-QTY_PLACES)
+# 數量欄位 NUMERIC(18,4) 的上限（不含）
+QTY_MAX = Decimal(10) ** (18 - QTY_PLACES)
 
 CREATE_KEYS = frozenset({"item_id", "base_qty", "notes", "lines"})
 UPDATE_KEYS = frozenset({"base_qty", "notes", "lines"})
@@ -68,12 +70,30 @@ def need(
     """`output_qty × line_qty ÷ base_qty × (1 + scrap_pct/100)`。
 
     允許小數的元件四捨五入到 4 位，不允許小數的無條件進位到整數。先把分子乘完再做唯一一次
-    除法：剛好整除時結果精確，不會因為中間值的尾數讓整數多進位 1。"""
+    除法：剛好整除時結果精確，不會因為中間值的尾數讓整數多進位 1。
+
+    結果超出數量的範圍（`NUMERIC(18,4)`，整數部分最多 14 位）時 422 `quantity_invalid`：
+    例如多階展開時極大的數量逐階相乘，不讓它在四捨五入時超出精度而變成 500。"""
     with decimal_context():
         raw = (output_qty * line_qty * (100 + scrap_pct)) / (base_qty * 100)
+        if abs(raw) >= QTY_MAX:
+            raise _need_too_large()
         if allow_fraction:
-            return raw.quantize(_QUANTUM, rounding=ROUND_HALF_UP)
-        return raw.to_integral_value(rounding=ROUND_CEILING)
+            out = raw.quantize(_QUANTUM, rounding=ROUND_HALF_UP)
+        else:
+            out = raw.to_integral_value(rounding=ROUND_CEILING)
+        if abs(out) >= QTY_MAX:
+            raise _need_too_large()
+        return out
+
+
+def _need_too_large() -> Problem:
+    return Problem(
+        422,
+        "quantity_invalid",
+        "算出的用量太大，超出數量的範圍。請確認數量、用量與基準數量是否填錯",
+        detail={"field": "qty"},
+    )
 
 
 # --- 查詢 -------------------------------------------------------------------------------
@@ -205,7 +225,7 @@ def _usable(item: ItemRow, allowed: frozenset[str], role: str) -> None:
         raise bom_invalid(message)
 
 
-def _scrap(value: object) -> Decimal:
+def parse_scrap(value: object) -> Decimal:
     """損耗率（%）：`0 <= x < 100`、最多兩位小數；沒填為 0。"""
     if value is None or value == "":
         return Decimal(0)
@@ -241,7 +261,7 @@ def _parse_lines(
         seen.add(item.id)
         fields = {
             "qty": parse_qty(line["qty"], allow_fraction=item.allow_fraction, field="qty"),
-            "scrap_pct": _scrap(line.get("scrap_pct")),
+            "scrap_pct": parse_scrap(line.get("scrap_pct")),
             "backflush": (
                 master.bool_value(line["backflush"], "backflush") if "backflush" in line else True
             ),
@@ -497,17 +517,6 @@ def _actions(bom: MfgBomRow) -> tuple[dict[str, str] | None, list[dict[str, str]
     return _action("activate", "啟用"), [copy]
 
 
-def _gate(ctx: CommandContext, data: dict[str, Any]) -> dict[str, Any]:
-    """只留下目前身分能執行的動作（`routes.may_run`：命令宣告的模組與權限）。"""
-    action = data.get("next_action")
-    if action is not None and not routes.may_run(ctx, f"{PREFIX}.{action['verb']}"):
-        data["next_action"] = None
-    data["secondary_actions"] = [
-        a for a in data["secondary_actions"] if routes.may_run(ctx, f"{PREFIX}.{a['verb']}")
-    ]
-    return data
-
-
 def summary_out(bom: MfgBomRow, item: ItemRow | None) -> dict[str, Any]:
     return {
         "id": str(bom.id),
@@ -551,7 +560,8 @@ def bom_out(ctx: CommandContext, bom: MfgBomRow) -> dict[str, Any]:
     data["updated_at"] = clock.iso(bom.updated_at)
     data["lines"] = [_line_out(line, found.get(line.component_item_id)) for line in lines]
     data["next_action"], data["secondary_actions"] = _actions(bom)
-    return _gate(ctx, data)
+    # 只留下目前身分能執行的動作（與單據相同的 `routes.gate_actions`）
+    return routes.gate_actions(ctx, PREFIX, data)
 
 
 def list_boms(
