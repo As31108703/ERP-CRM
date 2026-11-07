@@ -197,12 +197,16 @@ describe("erp manufacturing work order pages", () => {
     expect(wrapper.get("[data-testid=doc-error]").text()).toContain("委外供應商");
     expect(callsTo(fetchMock, `${WO}/w1`, "PATCH")).toHaveLength(0);
 
-    // 委外工單的完工入庫：加工費預設 round(數量 × 加工單價 ÷ 100) 元
+    // 委外工單的完工入庫：建議加工費 round(數量 × 加工單價 ÷ 100) 元只顯示為提示，按「帶入」才填進欄位
     await router.push("/erp/manufacturing/fg-receipts/f1");
     await settle();
-    expect((wrapper.get("[data-testid=fg-fee-net]").element as HTMLInputElement).value).toBe("500");
+    const fee = () => wrapper.get("[data-testid=fg-fee-net]").element as HTMLInputElement;
+    expect(fee().value).toBe("");
+    expect(fee().placeholder).toBe("500");
     await wrapper.get("[data-testid=hdr-qty]").setValue("6");
-    expect((wrapper.get("[data-testid=fg-fee-net]").element as HTMLInputElement).value).toBe("750");
+    expect(fee().placeholder).toBe("750");
+    await wrapper.get("[data-testid=fg-fee-default]").trigger("click");
+    expect(fee().value).toBe("750");
     // 稅別的選項與名稱來自後端 `/erp/options` 的 `tax_types`
     expect(wrapper.findAll("[data-testid=fg-fee-tax-type] option").map((o) => o.text())).toEqual(["應稅（後端）", "零稅率（後端）"]);
     await wrapper.get("[data-testid=fg-invoice-no]").setValue("ab123");
@@ -214,6 +218,91 @@ describe("erp manufacturing work order pages", () => {
     await settle();
     const [patch] = callsTo(fetchMock, "/api/v1/manufacturing/fg-receipts/f1", "PATCH");
     expect(bodyOf(patch)).toMatchObject({ qty: "6", fee_net: 750, fee_tax_type: "taxable", supplier_invoice_no: "AB12345678" });
+  });
+
+  function subcontractFg(fg: Record<string, unknown> = {}, view: Record<string, unknown> | null = null) {
+    const over: Record<string, unknown> = {
+      "/api/v1/manufacturing/fg-receipts/f1": docOut("mfg_fg_receipt", "f1", {
+        doc_no: "FG-202611-0001",
+        work_order_id: "w2",
+        qty: "4",
+        labor_hours: null,
+        fee_net: null,
+        next_action: { verb: "post", label: "確認完工入庫" },
+        ...fg,
+      }),
+      [`${WO}/w2`]: workOrder({ id: "w2", status: "released", subcontract: true, supplier_id: "s1", supplier_name: "精工電鍍", subcontract_unit_price_minor: 12500 }),
+      "PATCH /api/v1/manufacturing/fg-receipts/f1": { result: "f1" },
+    };
+    if (view) over["/api/v1/workspace/view"] = view;
+    return stubApi(mfg(over));
+  }
+
+  it("fg receipt sends no fee keys when the fee section is untouched", async () => {
+    const fetchMock = subcontractFg();
+    const { wrapper } = await mountApp("/erp/manufacturing/fg-receipts/f1");
+    await wrapper.get("[data-testid=hdr-labor_hours]").setValue("2");
+    await wrapper.get("[data-testid=doc-save]").trigger("click");
+    await settle();
+    const [patch] = callsTo(fetchMock, "/api/v1/manufacturing/fg-receipts/f1", "PATCH");
+    const body = bodyOf(patch) as Record<string, unknown>;
+    expect(body.labor_hours).toBe("2");
+    for (const key of ["fee_net", "fee_tax_type", "supplier_invoice_no", "supplier_invoice_date"]) expect(key in body).toBe(false);
+  });
+
+  it("fg receipt clearing a saved fee sends null", async () => {
+    const fetchMock = subcontractFg({ fee_net: 500, fee_tax_type: "taxable", fee_tax: 25, fee_total: 525, supplier_invoice_no: "AB12345678" });
+    const { wrapper } = await mountApp("/erp/manufacturing/fg-receipts/f1");
+    expect((wrapper.get("[data-testid=fg-fee-net]").element as HTMLInputElement).value).toBe("500");
+    await wrapper.get("[data-testid=fg-fee-net]").setValue("");
+    await wrapper.get("[data-testid=fg-invoice-no]").setValue("");
+    await wrapper.get("[data-testid=doc-save]").trigger("click");
+    await settle();
+    const [patch] = callsTo(fetchMock, "/api/v1/manufacturing/fg-receipts/f1", "PATCH");
+    expect(bodyOf(patch)).toMatchObject({ fee_net: null, supplier_invoice_no: null, supplier_invoice_date: null });
+    expect("fee_tax_type" in (bodyOf(patch) as Record<string, unknown>)).toBe(false);
+  });
+
+  it("fg receipt hides the fee fields without purchasing:write", async () => {
+    const view = roleView("warehouse", C1, "csrf-view", MFG_MODULES);
+    const fetchMock = subcontractFg({}, { ...view, permissions: view.permissions.filter((p) => p !== "purchasing:write") });
+    const { wrapper } = await mountApp("/erp/manufacturing/fg-receipts/f1");
+    expect(wrapper.find("[data-testid=fg-subcontract]").exists()).toBe(false);
+    expect(wrapper.get("[data-testid=fg-fee-no-permission]").text()).toContain("過帳後再請他們補填");
+    await wrapper.get("[data-testid=hdr-labor_hours]").setValue("2");
+    await wrapper.get("[data-testid=doc-save]").trigger("click");
+    await settle();
+    const [patch] = callsTo(fetchMock, "/api/v1/manufacturing/fg-receipts/f1", "PATCH");
+    expect(Object.keys(bodyOf(patch) as Record<string, unknown>).filter((k) => k.startsWith("fee") || k.startsWith("supplier_invoice"))).toEqual([]);
+  });
+
+  it("new work order with the untouched blank material row lets the backend copy the bom", async () => {
+    const fetchMock = stubApi(
+      mfg({
+        "POST /api/v1/inventory/items/match": { matches: { F001: { item_id: "i-f", archived: false } } },
+        [`POST ${WO}`]: { result: "w1" },
+        [`${WO}/w1`]: workOrder(),
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/manufacturing/work-orders/new");
+    expect((wrapper.get("[data-testid=mat-base_qty-0]").element as HTMLInputElement).value).toBe("1");
+    const picker = wrapper.get("[data-testid=picker-input]");
+    await picker.setValue("F001");
+    await picker.trigger("keydown", { key: "Enter" });
+    await settle();
+    await wrapper.get("[data-testid=hdr-planned_qty]").setValue("10");
+    await wrapper.get("[data-testid=doc-save]").trigger("click");
+    await settle();
+    expect(wrapper.find("[data-testid=doc-error]").exists()).toBe(false);
+    const [post] = callsTo(fetchMock, WO);
+    expect(bodyOf(post)).toMatchObject({ item_id: "i-f", planned_qty: "10" });
+    expect(bodyOf(post)).not.toHaveProperty("materials");
+  });
+
+  it("header qty from the backend shows without trailing zeros", async () => {
+    stubApi(mfg({ [`${WO}/w1`]: workOrder({ planned_qty: "10.0000" }) }));
+    const { wrapper } = await mountApp("/erp/manufacturing/work-orders/w1");
+    expect((wrapper.get("[data-testid=hdr-planned_qty]").element as HTMLInputElement).value).toBe("10");
   });
 
   it("issue over required asks for reason", async () => {

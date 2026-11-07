@@ -222,9 +222,9 @@ export async function registerVerified(api: ProdApi, tag: string, name: string):
   return account;
 }
 
-/** 已登入的帳號以 API 建立公司，回傳公司 id（並切到這家公司）。 */
-export async function createCompany(api: ProdApi, name: string, taxId = validTaxId()): Promise<string> {
-  const out = await api.ok<{ company: { id: string } }>("POST", "/api/v1/company", { name, tax_id: taxId, industry: "retail" });
+/** 已登入的帳號以 API 建立公司（產業範本預設零售），回傳公司 id（並切到這家公司）。 */
+export async function createCompany(api: ProdApi, name: string, taxId = validTaxId(), industry: "retail" | "manufacturing" = "retail"): Promise<string> {
+  const out = await api.ok<{ company: { id: string } }>("POST", "/api/v1/company", { name, tax_id: taxId, industry });
   await api.me();
   return out.company.id;
 }
@@ -295,4 +295,41 @@ export async function warehouseIds(api: ProdApi, company: string): Promise<Recor
 export async function itemIdsByBarcode(api: ProdApi, company: string): Promise<Record<string, string>> {
   const out = await apiGet<{ items: { id: string; barcode: string | null }[] }>(api, "/api/v1/inventory/items?limit=200", company);
   return Object.fromEntries(out.items.filter((i) => i.barcode).map((i) => [i.barcode as string, i.id]));
+}
+
+// ── 製造（情境二）的 API 輔助 ─────────────────────────────────────────────
+
+/** 以 API 新增一家供應商，回傳供應商 id。 */
+export async function createSupplierId(api: ProdApi, company: string, name: string): Promise<string> {
+  const out = await api.ok<{ result: string }>("POST", "/api/v1/purchasing/suppliers", { name, profile: {} }, { company });
+  return out.result;
+}
+
+/** 公司的商品（編號 → id）。 */
+export async function itemIdsByCode(api: ProdApi, company: string): Promise<Record<string, string>> {
+  const out = await apiGet<{ items: { id: string; code: string }[] }>(api, "/api/v1/inventory/items?limit=200", company);
+  return Object.fromEntries(out.items.map((i) => [i.code, i.id]));
+}
+
+export interface WorkOrderRow {
+  id: string;
+  doc_no: string;
+  status: string;
+  item_id: string;
+  planned_qty: string;
+  completed_qty: string;
+  subcontract: boolean;
+}
+
+/** 公司的工單（新到舊）。 */
+export async function workOrders(api: ProdApi, company: string): Promise<WorkOrderRow[]> {
+  const out = await apiGet<{ items: WorkOrderRow[] }>(api, "/api/v1/manufacturing/work-orders?limit=200", company);
+  return out.items;
+}
+
+/** 公司的發票請求（`status` 篩選，例如 `pending` 是待開立）。 */
+export async function invoiceRequests(api: ProdApi, company: string, status?: string): Promise<{ source_kind: string; source_id: string; status: string }[]> {
+  const q = status ? `?status=${encodeURIComponent(status)}` : "";
+  const out = await apiGet<{ items: { source_kind: string; source_id: string; status: string }[] }>(api, `/api/v1/erp/invoice-requests${q}`, company);
+  return out.items;
 }

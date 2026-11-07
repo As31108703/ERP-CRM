@@ -475,6 +475,56 @@ describe("SP2A fix wave: master data", () => {
     expect(wrapper.find("[data-testid=item-field-safety_stock]").exists()).toBe(true);
   });
 
+  it("stock fields stay hidden and unsent until the options load", async () => {
+    let release: () => void = () => undefined;
+    const pending = new Promise<void>((r) => (release = r));
+    const fetchMock = stubApi(
+      base("owner", {
+        "/api/v1/inventory/items?limit=50": { items: [], next_cursor: null },
+        "/api/v1/erp/options": async () => {
+          await pending;
+          return json(200, { item_types: [{ value: "goods", label: "一般商品", stocked: true }], channel_kinds: [] });
+        },
+        "POST /api/v1/inventory/items": { result: "i9" },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/items");
+    await settle();
+    await wrapper.get("[data-testid=item-create]").trigger("click");
+    await settle();
+    expect(wrapper.find("[data-testid=item-field-safety_stock]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=item-field-replenish]").exists()).toBe(false);
+    await wrapper.get("[data-testid=item-field-name]").setValue("鋼料");
+    await wrapper.get("[data-testid=item-form]").trigger("submit");
+    await settle();
+    const sent = bodyOf(callsTo(fetchMock, "/api/v1/inventory/items")[0]);
+    for (const k of ["lot_tracked", "safety_stock", "reorder_point", "replenish", "shelf_life_days"]) expect(sent).not.toHaveProperty(k);
+    release();
+    await settle();
+  });
+
+  it("stock fields appear once the options load", async () => {
+    let release: () => void = () => undefined;
+    const pending = new Promise<void>((r) => (release = r));
+    stubApi(
+      base("owner", {
+        "/api/v1/inventory/items?limit=50": { items: [], next_cursor: null },
+        "/api/v1/erp/options": async () => {
+          await pending;
+          return json(200, { item_types: [{ value: "goods", label: "一般商品", stocked: true }], channel_kinds: [] });
+        },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/items");
+    await settle();
+    await wrapper.get("[data-testid=item-create]").trigger("click");
+    await settle();
+    expect(wrapper.find("[data-testid=item-field-safety_stock]").exists()).toBe(false);
+    release();
+    await settle();
+    expect(wrapper.find("[data-testid=item-field-safety_stock]").exists()).toBe(true);
+  });
+
   it("channel kinds come from the backend and the default warehouse is saved", async () => {
     const fetchMock = stubApi(
       base("owner", {

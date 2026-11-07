@@ -75,7 +75,7 @@ const cfg: DocConfig = {
     const resolved = await resolveComponents(materials.value);
     if (typeof resolved === "string") return resolved;
     materials.value = resolved;
-    const rows = componentBody(resolved, COLUMNS, "item_id");
+    const rows = componentBody(resolved, COLUMNS, "item_id", DEFAULTS);
     if (typeof rows === "string") return rows;
     if (creating && rows.length === 0) return {};
     if (rows.length === 0) return "請至少填一項用料。";

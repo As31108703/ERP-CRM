@@ -128,6 +128,44 @@ describe("erp manufacturing reports", () => {
     expect(fetchMock.mock.calls.some((c) => c[0] === `${DAILY}?${Q}&format=xlsx`)).toBe(true);
   });
 
+  it("daily report shows subcontract sends as their own column", async () => {
+    const Q = "from=2026-11-05&to=2026-11-05";
+    const days = {
+      days: [
+        {
+          date: "2026-11-05",
+          rows: [
+            { work_order_id: "wo-p", doc_no: "WO-202611-0003", item_id: "i-p", item_name: "電鍍件", issued: [], sent: [{ item_id: "i-x", name: "鋼料", qty: "3.0000", unit: "公斤" }], returned: [], fg_qty: "0", labor_hours: null },
+          ],
+        },
+      ],
+    };
+    stubApi(mfg("owner", { [`${DAILY}?${Q}&format=json`]: days }));
+    const { wrapper } = await mountApp(`/erp/manufacturing/daily-report?${Q}`);
+    const heads = wrapper.findAll("th").map((t) => t.text());
+    expect(heads.indexOf("發料到協力廠")).toBe(heads.indexOf("領料") + 1);
+    expect(heads.indexOf("退料")).toBe(heads.indexOf("發料到協力廠") + 1);
+    expect(wrapper.get("[data-testid=daily-sent]").text()).toBe("鋼料 3 公斤");
+    expect(wrapper.get("[data-testid=daily-issued]").text()).toBe("");
+
+    // 列印版面也有同一欄
+    const { wrapper: printed } = await mountApp(`/erp/manufacturing/daily-report/print?${Q}`);
+    const sheet = printed.get("[data-testid=daily-print-sheet]");
+    expect(sheet.findAll("th").map((t) => t.text())).toContain("發料到協力廠");
+    expect(sheet.text()).toContain("鋼料 3 公斤");
+  });
+
+  it("daily report and wip ledger reject from later than to without calling the backend", async () => {
+    const fetchMock = stubApi(mfg("owner", {}));
+    const { wrapper } = await mountApp("/erp/manufacturing/daily-report?from=2026-11-05&to=2026-11-04");
+    expect(wrapper.get("[data-testid=daily-error]").text()).toBe("「從」不能晚於「到」，請調整查詢區間。");
+    expect(fetchMock.mock.calls.some((c) => String(c[0]).startsWith(DAILY))).toBe(false);
+
+    const { wrapper: wip } = await mountApp("/erp/manufacturing/wip-ledger?from=202612&to=202611");
+    expect(wip.get("[data-testid=wip-error]").text()).toBe("「從」不能晚於「到」，請調整查詢區間。");
+    expect(fetchMock.mock.calls.some((c) => String(c[0]).startsWith(WIP))).toBe(false);
+  });
+
   it("daily report range too long shows the backend message", async () => {
     stubApi(mfg("owner", { [`${DAILY}?from=2026-01-01&to=2026-11-04&format=json`]: err(422, "payload_invalid", "日期區間最多 92 天，請縮短區間。") }));
     const { wrapper } = await mountApp("/erp/manufacturing/daily-report?from=2026-01-01&to=2026-11-04");

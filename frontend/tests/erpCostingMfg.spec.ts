@@ -156,6 +156,36 @@ describe("cost close with manufacturing", () => {
     expect(wrapper.get("[data-testid=wo-cost-drill]").text()).toContain("WO-202611-0002");
   });
 
+  it("a slow work order drilldown does not replace a later choice", async () => {
+    let releaseSlow: () => void = () => undefined;
+    const slow = new Promise<void>((r) => (releaseSlow = r));
+    const moves = (doc_no: string) => ({ moves: [{ doc_kind: "mfg_issue", doc_id: doc_no, doc_no, doc_date: "2026-11-03", label: "領料", qty: "1", value_minor: 100 }] });
+    stubApi(
+      page({
+        [`${P}/202611/checks`]: checks({ ...MFG_ON, conversion_defaults: { labor_minor: 0, overhead_minor: 0 } }),
+        [`${P}/202611/preview?labor_minor=0&overhead_minor=0`]: { items: [], work_orders: [WO_S, WO_F], allocation: { basis: "hours", notice: null } },
+        [`${P}/202611/work-orders/wo-s?labor_minor=0&overhead_minor=0`]: async () => {
+          await slow;
+          return new Response(JSON.stringify(moves("MI-SLOW")), { status: 200, headers: { "Content-Type": "application/json" } });
+        },
+        [`${P}/202611/work-orders/wo-f?labor_minor=0&overhead_minor=0`]: moves("MI-FAST"),
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/costing/close");
+    await startAndNext(wrapper);
+    await wrapper.get("[data-testid=cost-next]").trigger("click");
+    await settle();
+    // 先點半成品（回應很慢），再點支架：最後顯示的是支架
+    void wrapper.get("[data-testid=wo-cost-row-wo-s]").trigger("click");
+    await wrapper.get("[data-testid=wo-cost-row-wo-f]").trigger("click");
+    await settle();
+    expect(wrapper.get("[data-testid=wo-cost-drill]").text()).toContain("MI-FAST");
+    releaseSlow();
+    await settle();
+    expect(wrapper.get("[data-testid=wo-cost-drill]").text()).toContain("WO-202611-0002");
+    expect(wrapper.get("[data-testid=wo-cost-drill]").text()).not.toContain("MI-SLOW");
+  });
+
   it("no allocation notice when the backend gives none", async () => {
     stubApi(
       page({

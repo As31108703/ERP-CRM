@@ -42,12 +42,13 @@ function print(): void {
       <section v-for="d in data.days" :key="d.date" class="mprint__day">
         <h3>{{ d.date }}</h3>
         <table>
-          <thead><tr><th>工單</th><th>主件</th><th>領料</th><th>退料</th><th>完工數量</th><th>工時</th></tr></thead>
+          <thead><tr><th>工單</th><th>主件</th><th>領料</th><th>發料到協力廠</th><th>退料</th><th>完工數量</th><th>工時</th></tr></thead>
           <tbody>
             <tr v-for="r in d.rows" :key="r.work_order_id">
               <td>{{ r.doc_no }}</td>
               <td>{{ r.item_name }}</td>
               <td>{{ materialsText(r.issued) }}</td>
+              <td>{{ materialsText(r.sent) }}</td>
               <td>{{ materialsText(r.returned) }}</td>
               <td>{{ fmtQty(String(r.fg_qty ?? "0")) }}</td>
               <td>{{ r.labor_hours ? fmtQty(r.labor_hours) : "" }}</td>

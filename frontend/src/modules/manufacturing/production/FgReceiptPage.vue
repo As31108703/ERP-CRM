@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import { get } from "../../../api/client";
 import type { DocOut } from "../../../api/types";
+import { usePermissions } from "../../company/production";
 import type { DocConfig } from "../../shared/production/docConfig";
 import DocWorkbench from "../../shared/production/DocWorkbench.vue";
 import { DATE_FIELD, NOTES_FIELD } from "../../shared/production/docColumns";
@@ -11,16 +12,23 @@ import { useErpOptions } from "../../shared/production/useErpOptions";
 import { FG_RECEIPTS, WORK_ORDERS, itemLabel } from "./mfgApi";
 
 /**
- * 完工入庫：一張只入一個工單的主件（數量、工時、批號）。委外工單另填加工費（元，預設
- * round(數量 × 加工單價 ÷ 100)）、稅別與供應商發票；加工費也可以過帳後再補填。
- * 過帳後明細列出這張單自動扣的倒扣料。
+ * 完工入庫：一張只入一個工單的主件（數量、工時、批號）。委外工單另填加工費（元，未稅）、稅別與
+ * 供應商發票；加工費也可以過帳後再補填。過帳後明細列出這張單自動扣的倒扣料。
+ *
+ * 加工費是應付帳款的來源，後端要求 `purchasing:write`：沒有採購寫入權限的人看不到可編輯的
+ * 加工費欄位，儲存時也不送任何加工費欄位（過帳後由有權限的人補填）。有權限時，只有使用者動過
+ * 加工費區塊才送出這些欄位；清空的欄位送 null（清除草稿上已存的值）。預設金額
+ * round(數量 × 加工單價 ÷ 100) 只顯示為建議，按「帶入預設」才會填進欄位。
  */
 interface WorkOrderInfo { subcontract: boolean; unitPriceMinor: number | null; supplierName: string | null }
 
 const wo = ref<WorkOrderInfo | null>(null);
 const feeNet = ref("");
-/** 使用者改過加工費後就不再依數量重算。 */
-const feeTouched = ref(false);
+/** 使用者動過加工費區塊（金額、稅別、發票）；沒動過時儲存不送這些欄位。 */
+const feeEdited = ref(false);
+const { can } = usePermissions();
+/** 可以填加工費（等同可以執行 `fg_receipt.set_subcontract_fee`）。 */
+const canWriteFee = computed(() => can("purchasing:write"));
 const feeTaxType = ref("taxable");
 const invoiceNo = ref("");
 const invoiceDate = ref("");
@@ -49,36 +57,47 @@ async function loadWorkOrder(id: unknown): Promise<void> {
   }
 }
 
-/** 預設加工費（元）：round(數量 × 加工單價（分）÷ 100)；數量或單價不明時空白。 */
+/** 建議的加工費（元）：round(數量 × 加工單價（分）÷ 100)；數量或單價不明時空白。 */
 function defaultFee(qty: unknown): string {
   const q = Number(qty);
   const price = wo.value?.unitPriceMinor;
   if (typeof price !== "number" || !Number.isFinite(q) || q <= 0) return "";
   return String(Math.round((q * price) / 100));
 }
-const feeValue = (form: Record<string, unknown>): string => (feeTouched.value ? feeNet.value : defaultFee(form.qty));
+function markFeeEdited(): void {
+  feeEdited.value = true;
+}
 function onFee(text: string): void {
   feeNet.value = text;
-  feeTouched.value = true;
+  markFeeEdited();
+}
+function useDefaultFee(form: Record<string, unknown>): void {
+  onFee(defaultFee(form.qty));
 }
 
-/** 加工費與發票欄位；格式不對回傳錯誤訊息。 */
-function feeBody(fee: string): Record<string, unknown> | string {
+/**
+ * 加工費與發票欄位；格式不對回傳錯誤訊息。`clearEmpty` 時空白欄位送 null（清除已存的值），
+ * 否則省略（過帳後補填只送有填的欄位）。
+ */
+function feeBody(fee: string, clearEmpty: boolean): Record<string, unknown> | string {
   const out: Record<string, unknown> = {};
   const text = fee.trim();
   if (text !== "") {
     if (!/^\d+$/.test(text)) return "加工費請輸入 0 以上的整數（元，未稅）。";
     out.fee_net = Number(text);
     out.fee_tax_type = feeTaxType.value;
-  }
+  } else if (clearEmpty) out.fee_net = null;
   const no = invoiceNo.value.trim();
   if (no) {
     if (!isInvoiceNo(no)) return INVOICE_NO_HINT;
     out.supplier_invoice_no = no;
-  }
+  } else if (clearEmpty) out.supplier_invoice_no = null;
   if (invoiceDate.value) out.supplier_invoice_date = invoiceDate.value;
+  else if (clearEmpty) out.supplier_invoice_date = null;
   return out;
 }
+/** 儲存時要送加工費欄位：委外工單、有權限、使用者動過，而且和讀進來時不同。 */
+const sendFee = (): boolean => wo.value?.subcontract === true && canWriteFee.value && feeEdited.value && feeKey(feeNet.value) !== savedFee.value;
 
 const cfg: DocConfig = {
   base: FG_RECEIPTS,
@@ -102,16 +121,16 @@ const cfg: DocConfig = {
   onLoad: (doc) => {
     const fee = doc?.fee_net;
     feeNet.value = typeof fee === "number" ? String(fee) : "";
-    feeTouched.value = typeof fee === "number";
+    feeEdited.value = false;
     feeTaxType.value = typeof doc?.fee_tax_type === "string" ? doc.fee_tax_type : "taxable";
     invoiceNo.value = typeof doc?.supplier_invoice_no === "string" ? doc.supplier_invoice_no : "";
     invoiceDate.value = typeof doc?.supplier_invoice_date === "string" ? doc.supplier_invoice_date : "";
     savedFee.value = feeKey(feeNet.value);
     void loadWorkOrder(doc?.work_order_id);
   },
-  // 委外工單的預設加工費也算未儲存：直接按「確認完工入庫」時先存進去
-  extraDirty: (form) => wo.value?.subcontract === true && feeKey(feeValue(form)) !== savedFee.value,
-  extraBody: (_creating, form) => (wo.value?.subcontract ? feeBody(feeValue(form)) : {}),
+  // 動過的加工費算未儲存：直接按「確認完工入庫」時先存進去
+  extraDirty: () => sendFee(),
+  extraBody: () => (sendFee() ? feeBody(feeNet.value, true) : {}),
 };
 
 type Backflushed = { item_id?: string; code?: string; name?: string; qty?: string; unit?: string; lot_no?: string | null };
@@ -124,7 +143,7 @@ async function saveFeeLater(run: (verb: string, body?: Record<string, unknown>) 
     feeError.value = "請填寫加工費（元，未稅）。";
     return;
   }
-  const body = feeBody(feeNet.value);
+  const body = feeBody(feeNet.value, false);
   if (typeof body === "string") {
     feeError.value = body;
     return;
@@ -137,27 +156,37 @@ const canFillLater = (doc: DocOut): boolean => Array.isArray(doc.secondary_actio
 <template>
   <DocWorkbench :cfg="cfg" lead="做好的成品或半成品入庫。請從工單按「完工入庫」建立；確認後，勾選倒扣料的材料會自動扣庫存。">
     <template #lines="{ doc, form, editable }">
-      <section v-if="wo?.subcontract && (editable || (doc && typeof doc.fee_net === 'number'))" class="ppage__section" data-testid="fg-subcontract">
+      <section v-if="wo?.subcontract && editable && !canWriteFee" class="ppage__section" data-testid="fg-fee-no-permission">
+        <h2 class="ppage__section-title">委外加工費<template v-if="wo.supplierName">（{{ wo.supplierName }}）</template></h2>
+        <p class="ppage__meta">委外加工費要由有採購權限的同事填寫；這張單先完工入庫，過帳後再請他們補填。</p>
+      </section>
+      <section v-if="wo?.subcontract && ((editable && canWriteFee) || (doc && typeof doc.fee_net === 'number'))" class="ppage__section" data-testid="fg-subcontract">
         <h2 class="ppage__section-title">委外加工費<template v-if="wo.supplierName">（{{ wo.supplierName }}）</template></h2>
         <form class="ppage__form" novalidate @submit.prevent>
           <label class="field">
             <span class="field__label">加工費（元，未稅）</span>
-            <input :value="feeValue(form)" type="text" inputmode="numeric" :disabled="!editable" data-testid="fg-fee-net" @input="onFee(($event.target as HTMLInputElement).value)" />
-            <span class="field__hint">預設是完工數量乘以工單的加工單價；可以改成供應商實際請款的金額，或留白之後再補。</span>
+            <input :value="feeNet" type="text" inputmode="numeric" :placeholder="defaultFee(form.qty)" :disabled="!editable || !canWriteFee" data-testid="fg-fee-net" @input="onFee(($event.target as HTMLInputElement).value)" />
+            <span class="field__hint">
+              填供應商實際請款的金額，或留白之後再補。
+              <template v-if="editable && canWriteFee && defaultFee(form.qty)">
+                依完工數量乘以工單的加工單價約 {{ defaultFee(form.qty) }} 元。
+                <button type="button" class="btn btn--ghost btn--sm" data-testid="fg-fee-default" @click="useDefaultFee(form)">帶入 {{ defaultFee(form.qty) }} 元</button>
+              </template>
+            </span>
           </label>
           <label class="field">
             <span class="field__label">稅別</span>
-            <select v-model="feeTaxType" :disabled="!editable" data-testid="fg-fee-tax-type">
+            <select v-model="feeTaxType" :disabled="!editable || !canWriteFee" data-testid="fg-fee-tax-type" @change="markFeeEdited">
               <option v-for="t in options.tax_types" :key="t.value" :value="t.value">{{ t.label }}</option>
             </select>
           </label>
           <label class="field">
             <span class="field__label">供應商發票號碼</span>
-            <input v-model="invoiceNo" type="text" maxlength="10" :disabled="!editable" data-testid="fg-invoice-no" />
+            <input v-model="invoiceNo" type="text" maxlength="10" :disabled="!editable || !canWriteFee" data-testid="fg-invoice-no" @input="markFeeEdited" />
           </label>
           <label class="field">
             <span class="field__label">發票日期</span>
-            <input v-model="invoiceDate" type="date" :disabled="!editable" data-testid="fg-invoice-date" />
+            <input v-model="invoiceDate" type="date" :disabled="!editable || !canWriteFee" data-testid="fg-invoice-date" @input="markFeeEdited" />
           </label>
         </form>
         <p v-if="doc && typeof doc.fee_total === 'number'" class="ppage__meta" data-testid="fg-fee-total">

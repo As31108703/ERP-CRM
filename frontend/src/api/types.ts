@@ -733,6 +733,8 @@ export interface WoMaterialOut {
 export interface MrpLine {
   id: string;
   kind: string;
+  /** 種類的白話名稱（後端的補貨方式名稱） */
+  kind_label?: string | null;
   item_id: string;
   code?: string | null;
   name?: string | null;
@@ -803,11 +805,11 @@ export interface WipLedgerRow {
   work_order_id: string;
   doc_no: string;
   item_name?: string | null;
-  open: CostColumns | number;
+  open: CostColumns;
   in: CostColumns;
-  out: CostColumns | number;
+  out: CostColumns;
   loss_minor: number;
-  end: CostColumns | number;
+  end: CostColumns;
 }
 
 /** 生產日報表（`GET /api/v1/manufacturing/daily-report`）。 */
@@ -824,6 +826,8 @@ export interface DailyReportRow {
   item_id: string;
   item_name: string;
   issued: DailyMaterial[];
+  /** 委外工單發料到協力廠（`subcontract_out`）；舊的回應沒有這個鍵 */
+  sent?: DailyMaterial[];
   returned: DailyMaterial[];
   fg_qty: string;
   labor_hours: string | null;

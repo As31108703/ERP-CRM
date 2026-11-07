@@ -8,10 +8,11 @@ import { erpErrorMessage } from "../../shared/production/errors";
 import { fmtQty } from "../../shared/production/qty";
 import { docPath } from "../../shared/production/routes";
 import "../../shared/production/erp.css";
-import { DAILY_REPORT_FOOTNOTE, dailyXlsxUrl, fetchDailyReport, materialsText, reportQuery, todayIso, type DailyQuery } from "./mfgReports";
+import { DAILY_REPORT_FOOTNOTE, dailyXlsxUrl, fetchDailyReport, materialsText, rangeError, reportQuery, todayIso, type DailyQuery } from "./mfgReports";
 
 /**
- * 生產日報表：依日期列出每張工單當天的領料、退料（含倒扣料）、完工數量與工時。只計已過帳、未作廢的單據。
+ * 生產日報表：依日期列出每張工單當天的領料（含倒扣料）、發料到協力廠、退料、完工數量與工時。
+ * 只計已過帳、未作廢的單據。
  * 區間最多 92 天（超過時後端回錯誤並說明）。`?from=&to=` 可由其他頁連進來。
  */
 const route = useRoute();
@@ -26,6 +27,12 @@ const printTo = computed(() => `/erp/manufacturing/daily-report/print?${reportQu
 async function load(): Promise<void> {
   const mine = ++seq;
   error.value = "";
+  const range = rangeError(q.from, q.to);
+  if (range) {
+    error.value = range;
+    loading.value = false;
+    return;
+  }
   loading.value = true;
   try {
     const res = await fetchDailyReport({ ...q });
@@ -38,6 +45,11 @@ async function load(): Promise<void> {
 }
 
 async function exportXlsx(): Promise<void> {
+  const range = rangeError(q.from, q.to);
+  if (range) {
+    error.value = range;
+    return;
+  }
   const msg = await downloadFile(dailyXlsxUrl({ ...q }), `生產日報表_${q.from}_${q.to}.xlsx`);
   if (msg) error.value = msg;
 }
@@ -66,12 +78,13 @@ onMounted(() => void load());
           <h2 class="ppage__section-title">{{ d.date }}</h2>
           <div class="daily-scroll">
             <table class="erp-lines">
-              <thead><tr><th>工單</th><th>主件</th><th>領料</th><th>退料</th><th>完工數量</th><th>工時</th></tr></thead>
+              <thead><tr><th>工單</th><th>主件</th><th>領料</th><th>發料到協力廠</th><th>退料</th><th>完工數量</th><th>工時</th></tr></thead>
               <tbody>
                 <tr v-for="r in d.rows" :key="r.work_order_id" data-testid="daily-row">
                   <td><RouterLink v-if="docPath('mfg_work_order', r.work_order_id)" :to="docPath('mfg_work_order', r.work_order_id)!">{{ r.doc_no }}</RouterLink></td>
                   <td>{{ r.item_name }}</td>
                   <td data-testid="daily-issued">{{ materialsText(r.issued) }}</td>
+                  <td data-testid="daily-sent">{{ materialsText(r.sent) }}</td>
                   <td data-testid="daily-returned">{{ materialsText(r.returned) }}</td>
                   <td class="num">{{ fmtQty(String(r.fg_qty ?? "0")) }}</td>
                   <td class="num">{{ r.labor_hours ? fmtQty(r.labor_hours) : "" }}</td>

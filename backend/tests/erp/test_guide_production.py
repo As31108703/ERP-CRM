@@ -223,7 +223,7 @@ def test_simulation_flows_unchanged():
         "case",
         "bom",
     ]
-    assert list(flows.PRODUCTION_FLOWS) == ["retail-store", "customer-order"]
+    assert list(flows.PRODUCTION_FLOWS) == ["retail-store", "customer-order", "work-order"]
     retail = flows.PRODUCTION_FLOWS["retail-store"]
     assert retail.modules == ("inventory", "purchasing", "retail")
     assert retail.setup == ("item", "supplier")

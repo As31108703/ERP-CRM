@@ -186,4 +186,40 @@ describe("erp manufacturing mrp", () => {
     expect(wrapper.find("[data-testid=mrp-convert]").exists()).toBe(false);
     expect(wrapper.find("[data-testid=mrp-pick-x]").exists()).toBe(false);
   });
+
+  it("unknown kinds go to a labelled card and cannot be picked; select all picks the rest", async () => {
+    const lines = [
+      line("x", "buy", { supplier_id: "s1", supplier_name: "鋼鐵行" }),
+      line("f", "make"),
+      line("s", "subcontract"),
+      line("c", "converted_kind", { kind_label: "新的補貨方式（後端）" }),
+      line("d", "make", { converted: { kind: "mfg_work_order", id: "w9", doc_no: "WO-202611-0009" } }),
+    ];
+    const fetchMock = stubApi(
+      mfg("owner", {
+        [`${RUNS}/latest`]: run(lines),
+        [`POST ${RUNS}/run1/convert`]: { result: "p1" },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/manufacturing/mrp");
+    expect(wrapper.get("[data-testid=mrp-card-buy]").find("[data-testid=mrp-line-c]").exists()).toBe(false);
+    expect(wrapper.get("[data-testid=mrp-card-make]").find("[data-testid=mrp-line-c]").exists()).toBe(false);
+    const other = wrapper.get("[data-testid=mrp-card-other]");
+    expect(other.get("[data-testid=mrp-line-c]").get("[data-testid=mrp-kind]").text()).toBe("新的補貨方式（後端）");
+    expect((wrapper.get("[data-testid=mrp-pick-c]").element as HTMLInputElement).disabled).toBe(true);
+
+    await wrapper.get("[data-testid=mrp-pick-all]").trigger("click");
+    expect(wrapper.get("[data-testid=mrp-pick-all]").text()).toBe("全部取消");
+    expect(wrapper.get("[data-testid=mrp-convert]").text()).toContain("3 項");
+    await wrapper.get("[data-testid=mrp-convert]").trigger("click");
+    await settle();
+    const [post] = callsTo(fetchMock, `${RUNS}/run1/convert`);
+    expect(bodyOf(post)).toEqual({ line_ids: ["x", "f", "s"] });
+  });
+
+  it("no other card when every kind is known", async () => {
+    stubApi(mfg("owner", { [`${RUNS}/latest`]: run([line("x", "buy"), line("f", "make")]) }));
+    const { wrapper } = await mountApp("/erp/manufacturing/mrp");
+    expect(wrapper.find("[data-testid=mrp-card-other]").exists()).toBe(false);
+  });
 });
