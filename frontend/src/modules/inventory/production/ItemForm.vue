@@ -207,9 +207,7 @@ async function submit(): Promise<void> {
         <span class="field__label">補貨方式</span>
         <select v-model="f.replenish" data-testid="item-field-replenish">
           <option value="">（依商品種類預設）</option>
-          <option value="buy">外購</option>
-          <option value="make">自製</option>
-          <option value="subcontract">委外加工</option>
+          <option v-for="k in options.replenish_kinds" :key="k.value" :value="k.value">{{ k.label }}</option>
         </select>
       </label>
       <label class="field">

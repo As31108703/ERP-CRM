@@ -74,6 +74,13 @@ def _on_hand(
     return {item: Decimal(qty) for item, qty in rows}
 
 
+def on_hand(
+    db: Session, company_id: uuid.UUID, item_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, Decimal]:
+    """在庫量（只計 nettable 倉庫），依商品合計；不扣已承諾量（物料需求規劃用）。"""
+    return _on_hand(db, company_id, item_ids, _nettable_warehouses(db, company_id, None))
+
+
 def committed(
     db: Session,
     company_id: uuid.UUID,

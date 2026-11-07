@@ -20,6 +20,8 @@
   已過帳的出貨單寫 `sales.tracking_set`；
 - `invoice_issued`／`invoice_voided`／`invoice_adjusted`：發票請求的回呼（見 `callbacks`）；
   子專案 4 以系統身分執行同名命令（`sales.invoice_*`，handler 為 `callbacks` 的同名函式）；
+- `open_demand(db, company_id, *, item_ids=None) -> list[OpenDemand]`：已確認與部分出貨訂單
+  尚未出貨的庫存數量（組合商品展開成單品，日期是交期），見 `demand`；已承諾量與物料需求規劃共用；
 - 唯讀查詢（不需要命令 context，找不到或屬於別家公司時回 None／空清單）：
   `order_view(db, company_id, order_id) -> OrderView | None`（訂單表頭、明細與出貨／物流摘要，
   子專案 5 用）、`shipment_invoice_nos(db, company_id, shipment_ids) -> {id: 發票號碼 | None}`
@@ -39,6 +41,7 @@ from src.modules.erp.common import docs
 from src.modules.erp.common.qty import format_qty
 from src.modules.erp.sales import callbacks, channel_orders, orders, shipments
 from src.modules.erp.sales.channel_orders import ChannelOrder, ChannelOrderLine, ChannelOrderResult
+from src.modules.erp.sales.demand import OpenDemand, open_demand
 from src.modules.erp.sales.entity import SalesOrderLineRow, SalesOrderRow
 from src.modules.erp.sales.shipment_entity import ShipmentDepositRow, ShipmentRow
 from src.platform.context import CommandContext
@@ -47,6 +50,7 @@ __all__ = [
     "ChannelOrder",
     "ChannelOrderLine",
     "ChannelOrderResult",
+    "OpenDemand",
     "OrderLineView",
     "OrderView",
     "ShipmentView",
@@ -57,6 +61,7 @@ __all__ = [
     "invoice_adjusted",
     "invoice_issued",
     "invoice_voided",
+    "open_demand",
     "order_view",
     "set_tracking",
     "ship_order",
