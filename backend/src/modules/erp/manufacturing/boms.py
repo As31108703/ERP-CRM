@@ -66,33 +66,36 @@ def need(
     base_qty: Decimal,
     scrap_pct: Decimal,
     allow_fraction: bool,
+    *,
+    field: str = "qty",
 ) -> Decimal:
     """`output_qty × line_qty ÷ base_qty × (1 + scrap_pct/100)`。
 
     允許小數的元件四捨五入到 4 位，不允許小數的無條件進位到整數。先把分子乘完再做唯一一次
     除法：剛好整除時結果精確，不會因為中間值的尾數讓整數多進位 1。
 
+    `field` 是呼叫端要標示的輸入欄位（例如工單的 `planned_qty`）。
     結果超出數量的範圍（`NUMERIC(18,4)`，整數部分最多 14 位）時 422 `quantity_invalid`：
     例如多階展開時極大的數量逐階相乘，不讓它在四捨五入時超出精度而變成 500。"""
     with decimal_context():
         raw = (output_qty * line_qty * (100 + scrap_pct)) / (base_qty * 100)
         if abs(raw) >= QTY_MAX:
-            raise _need_too_large()
+            raise _need_too_large(field)
         if allow_fraction:
             out = raw.quantize(_QUANTUM, rounding=ROUND_HALF_UP)
         else:
             out = raw.to_integral_value(rounding=ROUND_CEILING)
         if abs(out) >= QTY_MAX:
-            raise _need_too_large()
+            raise _need_too_large(field)
         return out
 
 
-def _need_too_large() -> Problem:
+def _need_too_large(field: str) -> Problem:
     return Problem(
         422,
         "quantity_invalid",
         "算出的用量太大，超出數量的範圍。請確認數量、用量與基準數量是否填錯",
-        detail={"field": "qty"},
+        detail={"field": field},
     )
 
 

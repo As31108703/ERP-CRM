@@ -9,7 +9,8 @@
   完工入庫過帳時 `released → in_progress`（`mark_started`）；`closed`、`voided` 時領料、退料、
   完工入庫的建立與過帳一律 409 `doc_status`（`require_open`）。
 - 作廢：只限沒有已過帳的下游單據（領料、退料、完工入庫、委外發料：凡是登記的單據表有
-  `work_order_id` 欄位的都算），否則 409 `doc_has_downstream`，替代做法是這張工單的「結案」。
+  `work_order_id` 欄位的都算），否則 409 `doc_has_downstream`，替代做法是這張工單的「結案」；
+  作廢時下游的草稿一併作廢。取消委外時，用料的倒扣設定改回建立時的 BOM 版本。
 - 工單本身不寫庫存異動，也不寫任何會計事件（製造成本只在成本結算時產生）。
 """
 
@@ -314,10 +315,27 @@ def _refresh_required(ctx: CommandContext, wo: WorkOrderRow) -> None:
             Decimal(r.base_qty),
             Decimal(r.scrap_pct),
             found[r.item_id].allow_fraction,
+            field="planned_qty",
         )
         if wo.subcontract:
             r.backflush = True
         ctx.db.add(r)
+    ctx.db.flush()
+
+
+def _restore_backflush(ctx: CommandContext, wo: WorkOrderRow) -> None:
+    """取消委外：用料的倒扣設定改回建立時的 BOM 版本（委外時一律倒扣）。直接填用料、
+    沒有 BOM 的工單無從得知原本的設定，維持現狀。"""
+    if wo.bom_id is None:
+        return
+    flags = {
+        line.component_item_id: line.backflush
+        for line in boms.bom_lines(ctx.db, wo.workspace_id, wo.bom_id)
+    }
+    for r in materials_of(ctx, wo):
+        if r.item_id in flags:
+            r.backflush = flags[r.item_id]
+            ctx.db.add(r)
     ctx.db.flush()
 
 
@@ -449,6 +467,7 @@ def update(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int)
         wo.issue_warehouse_id = _warehouse(ctx, body.get("issue_warehouse_id"))
     if "fg_warehouse_id" in body:
         wo.fg_warehouse_id = _warehouse(ctx, body.get("fg_warehouse_id"))
+    was_subcontract = wo.subcontract
     if body.get("subcontract") is not None:
         wo.subcontract = master.bool_value(body["subcontract"], "subcontract")
     if wo.subcontract:
@@ -463,6 +482,8 @@ def update(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int)
         _replace_materials(ctx, wo, _materials_from_body(ctx, body["materials"], item))
         wo.bom_id = None
     else:
+        if was_subcontract and not wo.subcontract:
+            _restore_backflush(ctx, wo)
         _refresh_required(ctx, wo)
     docs.touch(ctx, wo)
     return str(wo.id)
@@ -549,12 +570,12 @@ def downstream_docs(ctx: CommandContext, wo: WorkOrderRow) -> list[tuple[docs.Do
     return out
 
 
-def _has_posted_downstream(ctx: CommandContext, wo: WorkOrderRow) -> bool:
-    return any(row.status not in table.draft_statuses for table, row in downstream_docs(ctx, wo))
-
-
-def _blockers(ctx: CommandContext, wo: WorkOrderRow) -> list[docs.VoidBlocker]:
-    if wo.status == DRAFT or not _has_posted_downstream(ctx, wo):
+def _blockers(
+    wo: WorkOrderRow, downstream: list[tuple[docs.DocTable, Any]]
+) -> list[docs.VoidBlocker]:
+    """有已過帳（不是草稿）的下游單據時不能作廢；`downstream` 是 `downstream_docs` 的結果。"""
+    posted = any(row.status not in table.draft_statuses for table, row in downstream)
+    if wo.status == DRAFT or not posted:
         return []
     return [
         docs.VoidBlocker(
@@ -570,8 +591,13 @@ def void(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
     reason = dl.void_reason(body)
     wo = docs.load(ctx, WorkOrderRow, doc_id, expect_version=version)
     docs.require_status(wo, DRAFT, *OPEN, verb="作廢")
-    docs.ensure_voidable(_blockers(ctx, wo))
+    downstream = downstream_docs(ctx, wo)
+    docs.ensure_voidable(_blockers(wo, downstream))
     date_guard.check(ctx, wo.doc_date, KIND)
+    # 下游的草稿（領料單、退料單…）一併作廢，不留下再也不能過帳的草稿
+    for table, row in downstream:
+        if row.status in table.draft_statuses:
+            docs.mark_voided(ctx, row, f"工單 {wo.doc_no} 作廢，一併作廢")
     docs.mark_voided(ctx, wo, reason)
     return str(wo.id)
 
@@ -579,7 +605,7 @@ def void(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
 # --- 輸出 -------------------------------------------------------------------------------
 
 
-def _outstanding(m: WoMaterialRow) -> Decimal:
+def outstanding(m: WoMaterialRow) -> Decimal:
     """還沒領足的量：`應領 − (已領 − 已退)`，不小於 0。"""
     left = Decimal(m.required_qty) - (Decimal(m.issued_qty) - Decimal(m.returned_qty))
     return max(left, Decimal(0))
@@ -593,7 +619,7 @@ def _create_actions(
         return []
     issue = {"kind": "mfg_issue", "label": "發料到協力廠" if wo.subcontract else "領料"}
     receipt = {"kind": "mfg_fg_receipt", "label": "完工入庫"}
-    short = any(not m.backflush and _outstanding(m) > 0 for m in rows)
+    short = any(not m.backflush and outstanding(m) > 0 for m in rows)
     out = [issue, receipt] if short else [receipt, issue]
     if any(Decimal(m.issued_qty) > Decimal(m.returned_qty) for m in rows):
         out.append({"kind": "mfg_material_return", "label": "退料"})
@@ -616,7 +642,7 @@ def _secondary(wo: WorkOrderRow) -> list[dict[str, str]]:
     return []
 
 
-def _flow(ctx: CommandContext, wo: WorkOrderRow) -> list[dict[str, Any]]:
+def _flow(wo: WorkOrderRow, downstream: list[tuple[docs.DocTable, Any]]) -> list[dict[str, Any]]:
     flow: list[dict[str, Any]] = [
         {
             "kind": KIND,
@@ -627,7 +653,7 @@ def _flow(ctx: CommandContext, wo: WorkOrderRow) -> list[dict[str, Any]]:
             "progress": None,
         }
     ]
-    for table, row in downstream_docs(ctx, wo):
+    for table, row in downstream:
         flow.append(
             {
                 "kind": table.kind,
@@ -664,11 +690,12 @@ def out(ctx: CommandContext, wo: WorkOrderRow) -> dict[str, Any]:
         {wo.item_id, *(m.item_id for m in rows)}, {wo.issue_warehouse_id, wo.fg_warehouse_id}
     )
     voidable = wo.status in (DRAFT, *OPEN)
+    downstream = downstream_docs(ctx, wo)
     data = docs.header_out(
         wo,
         lines=[],
-        flow=_flow(ctx, wo),
-        void=docs.void_out(_blockers(ctx, wo) if voidable else [], allowed_status=voidable),
+        flow=_flow(wo, downstream),
+        void=docs.void_out(_blockers(wo, downstream) if voidable else [], allowed_status=voidable),
         next_action={"verb": "release", "label": "下達工單"} if wo.status == DRAFT else None,
     )
     item = names.item(wo.item_id)

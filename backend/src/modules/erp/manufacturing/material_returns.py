@@ -2,8 +2,8 @@
 
 - 表頭 `work_order_id`、`warehouse_id`（預設工單的領料倉）；明細 `{wo_material_id, qty, lot_no}`：
   用料必須屬於這張工單（否則 422 `payload_invalid`）；同一項材料的退料量合計不能超過
-  `已領 − 已退`（422 `return_qty_exceeds`）；批號商品必填批號（422 `lot_required`，過帳時以
-  `lots.resolve_lot` 取得或建立批號）。
+  `已領 − 已退`（422 `return_qty_exceeds`）；批號商品必填批號（422 `lot_required`），而且必須是
+  這張工單已過帳的領料單領出過的既有批號（否則 404 `lot_missing`；退料不建立新批號）。
 - 由 `{source_kind: "mfg_work_order", source_id}` 建立時，帶入每項材料已領未退的量。
 - 過帳：工單必須是已下達、生產中或已完工；寫 `material_return` 異動（正數量）並加 `returned_qty`。
 - 作廢：工單不是已結案；反向異動（退回的材料已被用掉時 409 `stock_insufficient`）並扣回
@@ -16,14 +16,19 @@ import uuid
 from decimal import Decimal
 from typing import Any
 
+from sqlalchemy import select
+
 from src.core.problem import Problem
 from src.modules.erp import date_guard
 from src.modules.erp.common import docs
 from src.modules.erp.common.qty import format_qty
 from src.modules.erp.inventory import availability, ledger, lots
 from src.modules.erp.inventory import doc_lines as dl
+from src.modules.erp.inventory.entity import ItemRow
+from src.modules.erp.inventory.ledger_entity import LotRow, MoveRow
 from src.modules.erp.manufacturing import issues, work_orders
 from src.modules.erp.manufacturing.wo_entity import (
+    IssueRow,
     MaterialReturnLineRow,
     MaterialReturnRow,
     WoMaterialRow,
@@ -40,6 +45,28 @@ LINE_KEYS = {"wo_material_id", "qty", "lot_no"}
 
 docs.register_doc_table(KIND, MaterialReturnRow, code="MR", label="退料單", action_prefix=PREFIX)
 audit.register_table(KIND, ("doc_date", "status", "notes", "work_order_id", "warehouse_id"))
+
+
+def _issued_lot(ctx: CommandContext, wo: WorkOrderRow, item: ItemRow, lot_no: str) -> LotRow:
+    """退料的批號：必須是這張工單已過帳的領料單領出過的既有批號，否則 404 lot_missing。
+    退料不建立新批號（打錯的批號不能變成一個新批號）。"""
+    found = lots.find_lot(ctx.db, wo.workspace_id, item.id, lot_no)
+    if found is None:
+        raise lots.lot_missing()
+    moved = ctx.db.execute(
+        select(MoveRow.id)
+        .join(
+            IssueRow,
+            (IssueRow.workspace_id == MoveRow.workspace_id) & (IssueRow.id == MoveRow.doc_id),
+        )
+        .where(MoveRow.workspace_id == wo.workspace_id)
+        .where(MoveRow.doc_kind == issues.KIND, MoveRow.lot_id == found.id)
+        .where(IssueRow.work_order_id == wo.id, IssueRow.status == docs.POSTED)
+        .limit(1)
+    ).first()
+    if moved is None:
+        raise lots.lot_missing()
+    return found
 
 
 def _returnable(m: WoMaterialRow) -> Decimal:
@@ -84,8 +111,10 @@ def _lines(
         material = issues.material_of(materials, raw.get("wo_material_id"))
         item = issues.item_of(ctx, material)
         lot_no = lots.clean_lot_no(raw.get("lot_no")) if item.lot_tracked else None
-        if item.lot_tracked and lot_no is None:
-            raise lots.lot_required(item)
+        if item.lot_tracked:
+            if lot_no is None:
+                raise lots.lot_required(item)
+            lot_no = _issued_lot(ctx, wo, item, lot_no).lot_no
         out.append(
             MaterialReturnLineRow(
                 workspace_id=wo.workspace_id,
@@ -194,7 +223,11 @@ def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
     moves: list[ledger.MoveIn] = []
     for line in rows:
         item = dl.any_item(ctx, line.item_id)
-        lot_id = lots.resolve_lot(ctx, item, line.lot_no, None, doc.doc_date)
+        lot_id: uuid.UUID | None = None
+        if item.lot_tracked:
+            if line.lot_no is None:
+                raise lots.lot_required(item)
+            lot_id = _issued_lot(ctx, wo, item, line.lot_no).id
         line.lot_id = lot_id
         ctx.db.add(line)
         material = materials[line.wo_material_id]

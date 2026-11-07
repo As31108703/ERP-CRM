@@ -4,11 +4,13 @@
   `over_issue_reason`；明細 `{wo_material_id, qty, lot_no?}`：用料必須屬於這張工單（否則 422
   `payload_invalid`），商品由用料帶出；批號沒填時過帳依先到期先出（`lots.pick_fefo`）。
 - 由 `{source_kind: "mfg_work_order", source_id}` 建立時，帶入每項非倒扣料的
-  `max(應領 − (已領 − 已退), 0)`（大於 0 的才帶入）。
+  `max(應領 − (已領 − 已退), 0)`（大於 0 的才帶入）；都已領足時帶入應領量，讓使用者改成要補領的
+  數量（過帳時須填超領原因）。
 - 過帳：工單必須是已下達、生產中或已完工；寫 `issue` 異動（負數量）並加 `issued_qty`；
   過帳後任何一項 `已領 − 已退 > 應領` 而沒有填超領原因時 422 `issue_reason_required`；
   庫存不足 409 `stock_insufficient`。第一筆領料讓已下達的工單改為生產中。
-- 作廢：工單不是已結案；反向異動並扣回 `issued_qty`（已退料的量不能扣成負數，請先作廢退料單）。
+- 作廢：工單不是已結案；反向異動並扣回 `issued_qty`；會讓已領少於已退時不能作廢
+  （409 `doc_has_downstream`，請先作廢退料單），單據輸出的 `void` 同樣顯示這個原因。
 - 委外工單的領料（發料到協力廠）尚未開放：422 `payload_invalid`。
 - 建立、過帳、作廢都經 `date_guard.check`；過帳與作廢最後寫 `inventory.available_changed`，
   不寫任何會計事件。
@@ -142,32 +144,30 @@ def _lines(
 
 
 def _prefill(ctx: CommandContext, wo: WorkOrderRow) -> list[IssueLineRow]:
-    """每項非倒扣料的 `max(應領 − (已領 − 已退), 0)`，大於 0 的才帶入。"""
-    out: list[IssueLineRow] = []
-    for m in work_orders.materials_of(ctx, wo):
-        if m.backflush:
-            continue
-        left = Decimal(m.required_qty) - (Decimal(m.issued_qty) - Decimal(m.returned_qty))
-        if left <= 0:
-            continue
-        out.append(
-            IssueLineRow(
-                workspace_id=wo.workspace_id,
-                doc_id=uuid.uuid4(),
-                line_no=0,
-                wo_material_id=m.id,
-                item_id=m.item_id,
-                qty=left,
-            )
+    """每項非倒扣料的 `max(應領 − (已領 − 已退), 0)`，大於 0 的才帶入。
+
+    都已領足時（例如報廢後要補領）改為帶入每項非倒扣料的應領量，由使用者改成要補領的數量；
+    過帳時會超領，必須填超領原因。沒有非倒扣料的工單帶入全部用料的應領量。"""
+    rows = work_orders.materials_of(ctx, wo)
+    manual = [m for m in rows if not m.backflush]
+    picks = [(m, work_orders.outstanding(m)) for m in manual]
+    picks = [(m, q) for m, q in picks if q > 0]
+    if not picks:
+        picks = [(m, Decimal(m.required_qty)) for m in (manual or rows)]
+        picks = [(m, q) for m, q in picks if q > 0]
+    if not picks:
+        raise dl.payload_invalid("這張工單沒有可以領料的用料")
+    return [
+        IssueLineRow(
+            workspace_id=wo.workspace_id,
+            doc_id=uuid.uuid4(),
+            line_no=0,
+            wo_material_id=m.id,
+            item_id=m.item_id,
+            qty=q,
         )
-    if not out:
-        raise Problem(
-            409,
-            "nothing_to_issue",
-            "這張工單需要領料的材料都已經領足（倒扣料在完工入庫時自動扣料）。"
-            "要多領的話，請在領料單上直接填寫材料與數量",
-        )
-    return out
+        for m, q in picks
+    ]
 
 
 # --- 命令 -------------------------------------------------------------------------------
@@ -310,6 +310,20 @@ def _closed_blockers(ctx: CommandContext, doc: Any, label: str) -> list[docs.Voi
     return []
 
 
+def _returned_blockers(
+    rows: list[IssueLineRow], materials: dict[uuid.UUID, WoMaterialRow]
+) -> list[docs.VoidBlocker]:
+    """作廢已過帳的領料單會讓某項材料的已領少於已退時，不能作廢（請先作廢退料單）。"""
+    taken: dict[uuid.UUID, Decimal] = {}
+    for r in rows:
+        taken[r.wo_material_id] = taken.get(r.wo_material_id, Decimal(0)) + Decimal(r.qty)
+    for material_id, qty in taken.items():
+        m = materials.get(material_id)
+        if m is not None and Decimal(m.issued_qty) - qty < Decimal(m.returned_qty):
+            return [docs.VoidBlocker("這張領料單的材料已經有退料，請先作廢退料單再作廢領料單")]
+    return []
+
+
 def void(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -> str:
     reason = dl.void_reason(body)
     doc = docs.load(ctx, IssueRow, doc_id, expect_version=version)
@@ -323,16 +337,10 @@ def void(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
         company = ctx.require_workspace()
         lock_materials(ctx, {r.wo_material_id for r in rows}, company.id)
         materials = materials_by_id(ctx, wo)
+        docs.ensure_voidable(_returned_blockers(rows, materials))
         for line in rows:
             material = material_of(materials, line.wo_material_id)
             material.issued_qty = Decimal(material.issued_qty) - Decimal(line.qty)
-            if material.issued_qty < Decimal(material.returned_qty):
-                raise Problem(
-                    409,
-                    "doc_has_downstream",
-                    "這張領料單的材料已經有退料，請先作廢退料單再作廢領料單",
-                    detail={"reason": "這張領料單的材料已經有退料", "alternative": None},
-                )
             ctx.db.add(material)
         ledger.reverse_moves(ctx, KIND, doc.id)
     docs.mark_voided(ctx, doc, reason)
@@ -390,11 +398,16 @@ def header_fields(doc: Any, wo: WorkOrderRow | None, names: dl.Names) -> dict[st
     }
 
 
-def void_state(ctx: CommandContext, doc: Any, label: str) -> dict[str, Any]:
+def void_state(
+    ctx: CommandContext,
+    doc: Any,
+    label: str,
+    extra: list[docs.VoidBlocker] | None = None,
+) -> dict[str, Any]:
+    """`extra` 是單據自己的阻擋原因（例如領料單已有退料）。"""
     allowed = doc.status in (docs.DRAFT, docs.POSTED)
-    return docs.void_out(
-        _closed_blockers(ctx, doc, label) if allowed else [], allowed_status=allowed
-    )
+    blockers = [*_closed_blockers(ctx, doc, label), *(extra or [])] if allowed else []
+    return docs.void_out(blockers, allowed_status=allowed)
 
 
 def summary_of(ctx: CommandContext, doc: Any) -> dict[str, Any]:
@@ -417,12 +430,20 @@ def out(ctx: CommandContext, doc: IssueRow) -> dict[str, Any]:
         doc,
         lines=[line_out(r, names, names.lot_no(r.lot_id)) for r in rows],
         flow=wo_flow(wo, doc, "領料單"),
-        void=void_state(ctx, doc, "領料單"),
+        void=void_state(ctx, doc, "領料單", _issue_blockers(ctx, doc, wo, rows)),
         next_action=dl.next_post(doc, "確認領料"),
     )
     data.update(header_fields(doc, wo, names))
     data["over_issue_reason"] = doc.over_issue_reason
     return data
+
+
+def _issue_blockers(
+    ctx: CommandContext, doc: IssueRow, wo: WorkOrderRow | None, rows: list[IssueLineRow]
+) -> list[docs.VoidBlocker]:
+    if doc.status != docs.POSTED or wo is None:
+        return []
+    return _returned_blockers(rows, materials_by_id(ctx, wo))
 
 
 def summary(ctx: CommandContext, doc: IssueRow) -> dict[str, Any]:

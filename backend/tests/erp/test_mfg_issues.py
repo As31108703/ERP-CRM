@@ -102,12 +102,36 @@ def test_issue_prefill_and_over_issue_reason(owner: ErpUser):
     )
     assert _material(owner, wo, x)["issued_qty"] == "12"
     assert owner.balances(main)[(x, main)] == "38"
-    # 已領足：再由工單建立時沒有可帶入的數量
-    res = owner.post(ISSUES, _from_wo(wo))
-    assert error(res) == (409, "nothing_to_issue")
     # 清單
     [row] = owner.ok(owner.get(ISSUES))["items"]
     assert (row["status_label"], row["work_order_id"]) == ("已過帳", wo)
+
+
+def test_issue_again_after_fully_issued(owner: ErpUser):
+    """已領足（例如報廢後要補領）：由工單建立仍得到帶入應領量的草稿，過帳要填超領原因。"""
+    owner.ready("manufacturing")
+    main = owner.main_warehouse()
+    fg = owner.item("成品", item_type="finished")
+    x = owner.item("鋼板", item_type="material", stock_unit="片")
+    owner.bom(fg, [_line(x, "1", backflush=False)])
+    owner.stock(x, main, "50")
+    wo = owner.work_order(fg, "10")
+    owner.issue(wo)
+    assert _material(owner, wo, x)["issued_qty"] == "10"
+    again = owner.create_doc(ISSUES, _from_wo(wo))
+    [line] = owner.doc(ISSUES, again)["lines"]
+    assert (line["item_id"], line["qty"]) == (x, "10")
+    res = owner.update_doc(
+        ISSUES, again, {"lines": [{"wo_material_id": line["wo_material_id"], "qty": "2"}]}
+    )
+    assert res.status_code == 200, res.text
+    res = owner.verb(ISSUES, again, "post")
+    assert error(res) == (422, "issue_reason_required")
+    assert "超領 鋼板 2 片" in res.json()["error"]["message"]
+    assert owner.update_doc(ISSUES, again, {"over_issue_reason": "報廢補領"}).status_code == 200
+    assert owner.verb(ISSUES, again, "post").status_code == 200
+    assert _material(owner, wo, x)["issued_qty"] == "12"
+    assert owner.balances(main)[(x, main)] == "38"
 
 
 def test_issue_fefo_and_insufficient(owner: ErpUser, prod_engine: Engine):
@@ -180,9 +204,16 @@ def test_return_limits_and_void(owner: ErpUser, prod_engine: Engine):
         "kind": "mfg_material_return",
         "label": "退料",
     }
-    # 已退料時不能作廢領料單
+    # 已退料時不能作廢領料單：畫面上的 void 與命令的 409 一致
+    blocked = "這張領料單的材料已經有退料，請先作廢退料單再作廢領料單"
+    assert owner.doc(ISSUES, issue)["void"] == {
+        "allowed": False,
+        "reason": blocked,
+        "alternative": None,
+    }
     res = owner.verb(ISSUES, issue, "void", {"reason": "領錯"})
     assert error(res) == (409, "doc_has_downstream")
+    assert res.json()["error"]["detail"] == {"reason": blocked, "alternative": None}
     # 作廢退料單後 returned_qty 回復
     assert owner.verb(MAT_RETURNS, ret, "void", {"reason": "退錯"}).status_code == 200
     m = _material(owner, wo, x)
@@ -204,6 +235,7 @@ def test_return_limits_and_void(owner: ErpUser, prod_engine: Engine):
     assert error(res) == (409, "stock_insufficient")
     assert _material(owner, wo, x)["returned_qty"] == "3"
     # 作廢領料單：先作廢退料單才可以
+    assert owner.doc(ISSUES, issue)["void"]["allowed"] is False
     owner.post_doc(
         TRANSFERS,
         {"from_warehouse_id": side, "to_warehouse_id": main, "lines": [{"item_id": x, "qty": "8"}]},
@@ -279,3 +311,35 @@ def test_permissions(make_prod_client, prod_engine: Engine):
     assert bookkeeper.post(ISSUES, _from_wo(wo)).status_code == 403
     res = bookkeeper.post(f"{WORK_ORDERS}/{wo}/close", {}, record_version=doc["row_version"])
     assert res.status_code == 403
+
+
+def test_return_lot_must_be_issued(owner: ErpUser, prod_engine: Engine):
+    """批號材料退料：只能退回這張工單領出過的既有批號，打錯的批號不會變成新批號。"""
+    owner.ready("manufacturing")
+    main = owner.main_warehouse()
+    year = owner.opening_date()[:4]
+    fg = owner.item("成品", item_type="finished")
+    glue = owner.item("膠水", item_type="material", lot_tracked=True)
+    owner.bom(fg, [_line(glue, "1", backflush=False)])
+    owner.stock(glue, main, "5", lot_no="EARLY", expiry_date=f"{year}-11-20")
+    owner.stock(glue, main, "5", lot_no="LATE", expiry_date=f"{year}-12-31")
+    wo = owner.work_order(fg, "3")
+    owner.issue(wo)
+    material = _material(owner, wo, glue)["id"]
+
+    def body(lot_no: str | None) -> dict[str, Any]:
+        line: dict[str, Any] = {"wo_material_id": material, "qty": "1"}
+        if lot_no is not None:
+            line["lot_no"] = lot_no
+        return {"work_order_id": wo, "lines": [line]}
+
+    assert error(owner.post(MAT_RETURNS, body(None))) == (422, "lot_required")
+    # 打錯的批號、這張工單沒領過的批號：404，不建立批號
+    assert error(owner.post(MAT_RETURNS, body("EARLX"))) == (404, "lot_missing")
+    assert error(owner.post(MAT_RETURNS, body("LATE"))) == (404, "lot_missing")
+    ret = owner.post_doc(MAT_RETURNS, body(" early "))
+    assert _moves(prod_engine, ret) == [("material_return", "1", "EARLY")]
+    assert owner.doc(MAT_RETURNS, ret)["lines"][0]["lot_no"] == "EARLY"
+    with prod_engine.connect() as conn:
+        lots = conn.execute(text("SELECT lot_no FROM inv_lot ORDER BY lot_no")).scalars().all()
+    assert lots == ["EARLY", "LATE"]

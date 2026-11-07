@@ -139,6 +139,37 @@ def test_bom_missing_and_manual_materials(owner: ErpUser):
     assert [m["backflush"] for m in doc["materials"]] == [True, True]
 
 
+def test_unsubcontract_restores_bom_backflush_and_qty_field(owner: ErpUser):
+    _maker(owner)
+    vendor = owner.supplier("精工電鍍")
+    sub = owner.item(
+        "電鍍件", item_type="semi", replenish="subcontract", default_supplier_id=vendor
+    )
+    x = owner.item("鐵件", item_type="material")
+    y = owner.item("藥水", item_type="material")
+    owner.bom(sub, [_line(x, "1", backflush=False), _line(y, "1")])
+    wo = owner.work_order(sub, "2", release=False)
+    doc = owner.doc(WORK_ORDERS, wo)
+    assert doc["subcontract"] is True
+    assert [m["backflush"] for m in doc["materials"]] == [True, True]
+    # 取消委外：倒扣設定改回 BOM 的
+    assert owner.update_doc(WORK_ORDERS, wo, {"subcontract": False}).status_code == 200
+    doc = owner.doc(WORK_ORDERS, wo)
+    assert (doc["subcontract"], doc["supplier_id"]) == (False, None)
+    assert [m["backflush"] for m in doc["materials"]] == [False, True]
+    # 算出的應領量超出範圍：標示工單的 planned_qty
+    big = [{"item_id": x, "line_qty": "10"}]
+    res = owner.post(
+        WORK_ORDERS,
+        {"item_id": sub, "planned_qty": "99999999999999", "subcontract": False, "materials": big},
+    )
+    assert error(res) == (422, "quantity_invalid")
+    assert res.json()["error"]["detail"]["field"] == "planned_qty"
+    res = owner.update_doc(WORK_ORDERS, wo, {"planned_qty": "99999999999999", "materials": big})
+    assert error(res) == (422, "quantity_invalid")
+    assert res.json()["error"]["detail"]["field"] == "planned_qty"
+
+
 def test_status_machine(owner: ErpUser):
     _maker(owner)
     main = owner.main_warehouse()
@@ -240,6 +271,13 @@ def test_void_rules(owner: ErpUser):
     # 結案（替代做法）可以執行
     assert owner.verb(WORK_ORDERS, wo2, "close").status_code == 200
     assert error(owner.verb(WORK_ORDERS, wo2, "void", {"reason": "x"})) == (409, "doc_status")
+    # 作廢工單時下游的草稿一併作廢
+    wo4 = owner.work_order(fg, "2")
+    draft = owner.create_doc(ISSUES, _from_wo(wo4))
+    assert owner.verb(WORK_ORDERS, wo4, "void", {"reason": "取消"}).status_code == 200
+    doc = owner.doc(ISSUES, draft)
+    assert (doc["status"], doc["void"]["allowed"]) == ("voided", False)
+    assert doc["void_reason"] == f"工單 {owner.doc(WORK_ORDERS, wo4)['doc_no']} 作廢，一併作廢"
     # 草稿也可以作廢；沒有原因 422
     wo3 = owner.work_order(fg, "1", release=False)
     assert error(owner.verb(WORK_ORDERS, wo3, "void", {})) == (422, "void_reason_required")
