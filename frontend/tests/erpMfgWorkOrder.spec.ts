@@ -1,0 +1,226 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { bodyOf, callsTo, header, mountApp, resetClient, settle, stubApi } from "./authHarness";
+import { base, docOut, err } from "./erpDocHarness";
+import { C1, MFG_MODULES, roleView } from "./prodHarness";
+import { ERP_NAV, erpNavGroups } from "../src/modules/shared/production/routes";
+
+beforeEach(resetClient);
+afterEach(() => {
+  vi.unstubAllGlobals();
+  document.body.innerHTML = "";
+});
+
+const WO = "/api/v1/manufacturing/work-orders";
+
+function mfg(over: Record<string, unknown> = {}) {
+  return base("owner", { "/api/v1/workspace/view": roleView("owner", C1, "csrf-view", MFG_MODULES), ...over });
+}
+
+function sequence(...bodies: unknown[]) {
+  let n = 0;
+  return () => new Response(JSON.stringify(bodies[Math.min(n++, bodies.length - 1)]), { status: 200, headers: { "Content-Type": "application/json" } });
+}
+
+function material(over: Record<string, unknown> = {}) {
+  return {
+    id: "m1",
+    line_no: 1,
+    item_id: "i-x",
+    item_code: "X001",
+    item_name: "鋼料",
+    unit: "公斤",
+    line_qty: "2",
+    base_qty: "1",
+    scrap_pct: "0",
+    backflush: false,
+    required_qty: "20",
+    issued_qty: "0",
+    returned_qty: "0",
+    sent_qty: "0",
+    notes: null,
+    ...over,
+  };
+}
+
+function workOrder(over: Record<string, unknown> = {}) {
+  return docOut("mfg_work_order", "w1", {
+    doc_no: "WO-202611-0001",
+    status_label: "草稿",
+    item_id: "i-f",
+    item_code: "F001",
+    item_name: "支架",
+    planned_qty: "10",
+    completed_qty: "0",
+    planned_start: "2026-11-10",
+    planned_end: "2026-11-12",
+    issue_warehouse_id: "wh1",
+    fg_warehouse_id: "wh1",
+    subcontract: false,
+    supplier_id: null,
+    subcontract_unit_price_minor: null,
+    materials: [material()],
+    create_actions: [],
+    secondary_actions: [],
+    next_action: { verb: "release", label: "下達工單" },
+    ...over,
+  });
+}
+
+describe("erp manufacturing work order pages", () => {
+  it("draft materials editable then locked after release", async () => {
+    const released = workOrder({
+      status: "released",
+      status_label: "已下達",
+      row_version: 5,
+      next_action: null,
+      create_actions: [{ kind: "mfg_issue", label: "領料" }],
+      materials: [material({ line_qty: "3", backflush: true, required_qty: "30", issued_qty: "12", returned_qty: "2" })],
+    });
+    const fetchMock = stubApi(
+      mfg({
+        [`${WO}/w1`]: sequence(workOrder(), workOrder({ row_version: 4, materials: [material({ line_qty: "3", backflush: true, required_qty: "30" })] }), released),
+        [`PATCH ${WO}/w1`]: { result: "w1" },
+        [`POST ${WO}/w1/release`]: { result: "w1" },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/manufacturing/work-orders/w1");
+    expect((wrapper.get("[data-testid=mat-line_qty-0]").element as HTMLInputElement).value).toBe("2");
+    await wrapper.get("[data-testid=mat-line_qty-0]").setValue("3");
+    await wrapper.get("[data-testid=mat-backflush-0]").setValue(true);
+    expect(wrapper.get("[data-testid=doc-primary]").text()).toBe("下達工單");
+    await wrapper.get("[data-testid=doc-primary]").trigger("click");
+    await settle();
+    // 有未儲存的用料先儲存，再以新的 row_version 下達
+    const [patch] = callsTo(fetchMock, `${WO}/w1`, "PATCH");
+    expect(header(patch, "If-Match-Record")).toBe("3");
+    expect(bodyOf(patch).materials).toEqual([{ item_id: "i-x", line_qty: "3", base_qty: "1", scrap_pct: "0", backflush: true }]);
+    const [release] = callsTo(fetchMock, `${WO}/w1/release`);
+    expect(header(release, "If-Match-Record")).toBe("4");
+    // 下達後用料唯讀，顯示應領／已領／已退
+    expect(wrapper.find("[data-testid=mat-line_qty-0]").exists()).toBe(false);
+    const table = wrapper.get("[data-testid=wo-materials]").text();
+    expect(table).toContain("應領");
+    expect(table).toContain("已領");
+    expect(table).toContain("已退");
+    expect(table).not.toContain("已發料到協力廠");
+    expect(wrapper.get("[data-testid=mat-required-0]").text()).toBe("30");
+    expect(wrapper.get("[data-testid=mat-issued-0]").text()).toBe("12");
+    expect(wrapper.get("[data-testid=mat-returned-0]").text()).toBe("2");
+    expect(wrapper.get("[data-testid=doc-primary]").text()).toBe("領料");
+  });
+
+  it("primary action is fg receipt for backflush work order", async () => {
+    const fetchMock = stubApi(
+      mfg({
+        [`${WO}/w1`]: workOrder({
+          status: "in_progress",
+          status_label: "生產中",
+          next_action: null,
+          materials: [material({ backflush: true })],
+          create_actions: [
+            { kind: "mfg_fg_receipt", label: "完工入庫" },
+            { kind: "mfg_material_return", label: "退料" },
+          ],
+        }),
+        "POST /api/v1/manufacturing/fg-receipts": { result: "f1" },
+        "/api/v1/manufacturing/fg-receipts/f1": docOut("mfg_fg_receipt", "f1", { work_order_id: "w1", qty: "10", next_action: { verb: "post", label: "確認完工入庫" } }),
+      }),
+    );
+    const { wrapper, router } = await mountApp("/erp/manufacturing/work-orders/w1");
+    expect(wrapper.get("[data-testid=doc-primary]").text()).toBe("完工入庫");
+    expect(wrapper.get("[data-testid=create-mfg_material_return]").text()).toBe("退料");
+    expect(wrapper.find("[data-testid=create-mfg_fg_receipt]").exists()).toBe(false);
+    await wrapper.get("[data-testid=doc-primary]").trigger("click");
+    await settle();
+    const [post] = callsTo(fetchMock, "/api/v1/manufacturing/fg-receipts");
+    expect(bodyOf(post)).toEqual({ source_kind: "mfg_work_order", source_id: "w1" });
+    expect(router.currentRoute.value.path).toBe("/erp/manufacturing/fg-receipts/f1");
+  });
+
+  it("subcontract fields and fee default", async () => {
+    const fetchMock = stubApi(
+      mfg({
+        [`${WO}/w1`]: workOrder(),
+        [`PATCH ${WO}/w1`]: { result: "w1" },
+        "/api/v1/manufacturing/fg-receipts/f1": docOut("mfg_fg_receipt", "f1", {
+          doc_no: "FG-202611-0001",
+          work_order_id: "w2",
+          qty: "4",
+          labor_hours: null,
+          fee_net: null,
+          next_action: { verb: "post", label: "確認完工入庫" },
+        }),
+        [`${WO}/w2`]: workOrder({ id: "w2", status: "released", subcontract: true, supplier_id: "s1", supplier_name: "精工電鍍", subcontract_unit_price_minor: 12500 }),
+        "PATCH /api/v1/manufacturing/fg-receipts/f1": { result: "f1" },
+      }),
+    );
+    const { wrapper, router } = await mountApp("/erp/manufacturing/work-orders/w1");
+    expect(wrapper.find("[data-testid=hdr-supplier_id]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=hdr-subcontract_unit_price_minor]").exists()).toBe(false);
+    await wrapper.get("[data-testid=hdr-subcontract]").setValue(true);
+    expect(wrapper.find("[data-testid=hdr-supplier_id]").exists()).toBe(true);
+    expect(wrapper.find("[data-testid=hdr-subcontract_unit_price_minor]").exists()).toBe(true);
+    await wrapper.get("[data-testid=doc-save]").trigger("click");
+    await settle();
+    expect(wrapper.get("[data-testid=doc-error]").text()).toContain("委外供應商");
+    expect(callsTo(fetchMock, `${WO}/w1`, "PATCH")).toHaveLength(0);
+
+    // 委外工單的完工入庫：加工費預設 round(數量 × 加工單價 ÷ 100) 元
+    await router.push("/erp/manufacturing/fg-receipts/f1");
+    await settle();
+    expect((wrapper.get("[data-testid=fg-fee-net]").element as HTMLInputElement).value).toBe("500");
+    await wrapper.get("[data-testid=hdr-qty]").setValue("6");
+    expect((wrapper.get("[data-testid=fg-fee-net]").element as HTMLInputElement).value).toBe("750");
+    await wrapper.get("[data-testid=fg-invoice-no]").setValue("AB12345678");
+    await wrapper.get("[data-testid=doc-save]").trigger("click");
+    await settle();
+    const [patch] = callsTo(fetchMock, "/api/v1/manufacturing/fg-receipts/f1", "PATCH");
+    expect(bodyOf(patch)).toMatchObject({ qty: "6", fee_net: 750, fee_tax_type: "taxable", supplier_invoice_no: "AB12345678" });
+  });
+
+  it("issue over required asks for reason", async () => {
+    stubApi(
+      mfg({
+        "/api/v1/manufacturing/issues/mi1": docOut("mfg_issue", "mi1", {
+          doc_no: "MI-202611-0001",
+          work_order_id: "w1",
+          warehouse_id: "wh1",
+          over_issue_reason: null,
+          lines: [{ id: "l1", wo_material_id: "m1", item_id: "i-x", item_code: "X001", item_name: "鋼料", unit: "公斤", qty: "25", lot_no: null }],
+          next_action: { verb: "post", label: "過帳領料單" },
+        }),
+        "POST /api/v1/manufacturing/issues/mi1/post": err(422, "issue_reason_required", "這張領料單會超領 鋼料 5 公斤，請填寫超領原因，例如報廢或試做"),
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/manufacturing/issues/mi1");
+    expect(wrapper.get("[data-testid=hdr-over_issue_reason]").attributes("aria-invalid")).toBeUndefined();
+    expect((wrapper.get("[data-testid=mline-qty-0]").element as HTMLInputElement).value).toBe("25");
+    await wrapper.get("[data-testid=doc-primary]").trigger("click");
+    await settle();
+    expect(wrapper.get("[data-testid=hdr-over_issue_reason]").attributes("aria-invalid")).toBe("true");
+    expect(wrapper.get("[data-testid=doc-error]").text()).toBe("這張領料單會超領 鋼料 5 公斤，請填寫超領原因，例如報廢或試做");
+  });
+
+  it("nav shows manufacturing only when module enabled", async () => {
+    stubApi(
+      mfg({
+        [`${WO}?limit=50`]: { items: [{ id: "w1", doc_no: "WO-202611-0001", doc_date: "2026-11-05", status: "draft", status_label: "草稿" }], next_cursor: null },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/manufacturing/work-orders");
+    const nav = wrapper.get("nav").text();
+    expect(nav).toContain("製造");
+    expect(nav).toContain("工單");
+    expect(nav).toContain("BOM");
+    expect(wrapper.get("[data-testid=doc-row]").text()).toContain("WO-202611-0001");
+    const perms = ["manufacturing:read"];
+    expect(erpNavGroups(ERP_NAV, { modules: ["inventory", "purchasing"], permissions: perms }).some((g) => g.group === "manufacturing")).toBe(false);
+    expect(erpNavGroups(ERP_NAV, { modules: ["inventory", "purchasing", "manufacturing"], permissions: perms }).find((g) => g.group === "manufacturing")?.title).toBe("製造");
+  });
+
+  it("nav hides manufacturing for a company without the module", async () => {
+    stubApi(base("owner", { "/api/v1/inventory/items?limit=50": { items: [], next_cursor: null } }));
+    const { wrapper } = await mountApp("/erp/items");
+    expect(wrapper.get("nav").text()).not.toContain("製造");
+  });
+});
