@@ -9,12 +9,14 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 from sqlalchemy import Engine, text
 from sqlmodel import Session
 
 from src.modules.erp.manufacturing import subcontract
+from src.platform.permissions import ROLE_PERMISSIONS
 from tests.erp.helpers import (
     DAILY_REPORT,
     FG_RECEIPTS,
@@ -30,6 +32,7 @@ SOURCE = "mfg_work_order"
 FEE_EVENT = "purchasing.subcontract_fee_posted"
 SUPPLIER = "精工電鍍"
 HOUSE = "精工電鍍（委外）"
+CONSUMED = "材料已被完工入庫倒扣，請先作廢完工入庫單"
 
 
 @dataclass
@@ -317,12 +320,19 @@ def test_void_writes_reversal_event(owner: ErpUser, prod_engine: Engine):
     with Session(prod_engine) as db:
         assert subcontract.fees_by_receipt(db, uuid.UUID(w.company), month) == {}
 
-    # 已倒扣的發料不能作廢（協力廠倉的材料已用掉）；倒扣作廢後就可以
-    fg2 = _receipt(owner, wo, "4")
-    assert owner.verb(FG_RECEIPTS, fg2, "post").status_code == 200
+    # 已倒扣的發料不能作廢（協力廠倉的材料已用掉）：單據的 void 與 409 同一個原因；倒扣作廢後就可以
     [issue] = [d["id"] for d in owner.ok(owner.get(ISSUES))["items"] if d["status"] == "posted"]
-    assert error(owner.verb(ISSUES, issue, "void", {"reason": "x"})) == (409, "stock_insufficient")
+    assert owner.doc(ISSUES, issue)["void"]["allowed"] is True
+    fg2 = _receipt(owner, wo, "3")
+    assert owner.verb(FG_RECEIPTS, fg2, "post").status_code == 200
+    void = owner.doc(ISSUES, issue)["void"]
+    assert (void["allowed"], void["reason"]) == (False, CONSUMED)
+    res = owner.verb(ISSUES, issue, "void", {"reason": "x"})
+    assert error(res) == (409, "doc_has_downstream")
+    assert res.json()["error"]["detail"]["reason"] == CONSUMED
+    assert _on_hand(owner, w.x, house) == "1"
     assert owner.verb(FG_RECEIPTS, fg2, "void", {"reason": "x"}).status_code == 200
+    assert owner.doc(ISSUES, issue)["void"]["allowed"] is True
     assert len(_events(prod_engine)) == 2  # 沒有加工費的單據作廢不寫事件
     assert owner.verb(ISSUES, issue, "void", {"reason": "x"}).status_code == 200
     assert (_on_hand(owner, w.x, house), _on_hand(owner, w.x, w.main)) == ("0", "10")
@@ -366,3 +376,60 @@ def test_mrp_subcontract_converts_to_subcontract_wo(owner: ErpUser):
     assert _houses(owner) == []
     assert owner.verb(WORK_ORDERS, wo["id"], "release").status_code == 200
     assert [h["name"] for h in _houses(owner)] == [HOUSE]
+
+
+def test_send_from_subcontractor_warehouse_rejected(owner: ErpUser):
+    """發料倉是協力廠倉時一出一入會互相抵銷，帳上記了已發卻沒有材料移動：建立、修改都拒絕。"""
+    w = _world(owner)
+    wo = _wo(owner, w)
+    house = _sub_house(owner)
+    body = {"source_kind": SOURCE, "source_id": wo, "warehouse_id": house}
+    res = owner.post(ISSUES, body)
+    assert error(res) == (422, "payload_invalid")
+    assert HOUSE in res.json()["error"]["message"]
+    other = owner.warehouse("手動協力廠", kind="subcontractor")
+    assert error(owner.post(ISSUES, {**body, "warehouse_id": other})) == (422, "payload_invalid")
+    issue = owner.create_doc(ISSUES, {"source_kind": SOURCE, "source_id": wo})
+    res = owner.update_doc(ISSUES, issue, {"warehouse_id": house})
+    assert error(res) == (422, "payload_invalid")
+    assert owner.doc(ISSUES, issue)["warehouse_id"] == w.main
+    # 一般工單不受影響：可以從任何倉庫領料
+    normal = owner.work_order(w.p, "1", subcontract=False)
+    owner.stock(w.x, other, "1")
+    line = {"wo_material_id": _material(owner, normal, w.x)["id"], "qty": "1"}
+    owner.post_doc(ISSUES, {"work_order_id": normal, "warehouse_id": other, "lines": [line]})
+    assert _material(owner, wo, w.x)["sent_qty"] == "0"
+
+
+def test_fee_requires_purchasing_write(
+    erp_app: TestClient, owner: ErpUser, prod_engine: Engine, monkeypatch: pytest.MonkeyPatch
+):
+    """只有生產權限（manufacturing:write、沒有 purchasing:write）的身分不能填加工費，也不能把
+    別人填好加工費的單據過帳；不帶加工費的建立與過帳照常。"""
+    w = _world(owner)
+    wo = _wo(owner, w)
+    _send(owner, wo)
+    keeper = ErpUser(erp_app.app, prod_engine, "keeper@example.com")
+    add_member(prod_engine, keeper, w.company, "warehouse")
+    production_only = ROLE_PERMISSIONS["warehouse"] - {"purchasing:write"}
+    monkeypatch.setitem(ROLE_PERMISSIONS, "warehouse", production_only)
+
+    with_fee = {"source_kind": SOURCE, "source_id": wo, "qty": "1", "fee_net": 100}
+    assert error(keeper.post(FG_RECEIPTS, with_fee)) == (403, "permission_denied")
+    fg = keeper.create_doc(FG_RECEIPTS, {"source_kind": SOURCE, "source_id": wo, "qty": "1"})
+    res = keeper.update_doc(FG_RECEIPTS, fg, {"fee_net": 100, "fee_tax_type": "taxable"})
+    assert error(res) == (403, "permission_denied")
+    # 清空不算填值
+    assert keeper.update_doc(FG_RECEIPTS, fg, {"fee_net": None}).status_code == 200
+    assert owner.update_doc(FG_RECEIPTS, fg, {"fee_net": 100}).status_code == 200
+    assert error(keeper.verb(FG_RECEIPTS, fg, "post")) == (403, "permission_denied")
+    assert _events(prod_engine) == []
+    assert owner.verb(FG_RECEIPTS, fg, "post").status_code == 200
+    assert len(_events(prod_engine)) == 1
+
+    # 沒有加工費的照常過帳；補填要 purchasing:write
+    fg2 = keeper.create_doc(FG_RECEIPTS, {"source_kind": SOURCE, "source_id": wo, "qty": "1"})
+    assert keeper.verb(FG_RECEIPTS, fg2, "post").status_code == 200
+    assert keeper.doc(FG_RECEIPTS, fg2)["secondary_actions"] == []
+    res = keeper.verb(FG_RECEIPTS, fg2, "set_subcontract_fee", {"fee_net": 100})
+    assert error(res) == (403, "permission_denied")

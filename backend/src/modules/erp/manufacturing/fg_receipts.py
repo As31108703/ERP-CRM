@@ -4,7 +4,9 @@
   `doc_missing`）、`qty`、`labor_hours`（可空，`>= 0`、最多 2 位小數，否則 422
   `quantity_invalid`）、`warehouse_id`（預設工單的入庫倉）、`lot_no`、`expiry_date`；
   委外工單另有加工費 `fee_net`、`fee_tax_type`、`supplier_invoice_no`、`supplier_invoice_date`
-  （見 `subcontract.apply_fee`；非委外工單帶這些值 422 `payload_invalid`）。
+  （見 `subcontract.apply_fee`；非委外工單帶這些值 422 `payload_invalid`）。建立、修改時帶了
+  加工費的值，或過帳一張已填加工費的單據，都要有 `purchasing:write`
+  （否則 403 `permission_denied`）。
 - 由 `{source_kind: "mfg_work_order", source_id}` 建立時，沒帶 `qty` 就帶入
   `max(計畫 − 已完工, 0)`（草稿可以是 0，過帳時必須大於 0）。
 - 過帳（同一交易）：工單必須是已下達、生產中或已完工（否則 409 `doc_status`）；主件批號依
@@ -115,12 +117,17 @@ def _remaining(wo: WorkOrderRow) -> Decimal:
     return max(Decimal(wo.planned_qty) - Decimal(wo.completed_qty), Decimal(0))
 
 
-def _fee_fields(doc: FgReceiptRow, wo: WorkOrderRow, body: dict[str, Any]) -> None:
-    """委外工單的加工費欄位；非委外工單帶了值 422 payload_invalid。"""
+def _fee_fields(
+    ctx: CommandContext, doc: FgReceiptRow, wo: WorkOrderRow, body: dict[str, Any]
+) -> None:
+    """委外工單的加工費欄位；非委外工單帶了值 422 payload_invalid；填值要有採購寫入權限
+    （否則 403 permission_denied）。"""
     if not wo.subcontract:
         if subcontract.has_fee_values(body):
             raise subcontract.not_subcontract()
         return
+    if subcontract.has_fee_values(body):
+        subcontract.require_fee_permission(ctx)
     subcontract.apply_fee(doc, body)
 
 
@@ -164,7 +171,7 @@ def create(ctx: CommandContext, body: dict[str, Any]) -> str:
         warehouse_id=house.id,
     )
     _lot_fields(doc, body)
-    _fee_fields(doc, wo, body)
+    _fee_fields(ctx, doc, wo, body)
     ctx.db.add(doc)
     ctx.db.flush()
     return str(doc.id)
@@ -189,7 +196,7 @@ def update(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int)
             ctx, value if value not in (None, "") else wo.fg_warehouse_id
         ).id
     _lot_fields(doc, body)
-    _fee_fields(doc, wo, body)
+    _fee_fields(ctx, doc, wo, body)
     docs.touch(ctx, doc)
     return str(doc.id)
 
@@ -273,6 +280,8 @@ def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
     date_guard.check(ctx, doc.doc_date, KIND)
     wo = _lock_work_order(ctx, doc)
     work_orders.require_open(wo, "完工入庫")
+    if wo.subcontract and doc.fee_net is not None:
+        subcontract.require_fee_permission(ctx)
     if Decimal(doc.qty) <= 0:
         raise Problem(
             422, "quantity_invalid", "請填寫這次完工的數量（大於 0）", detail={"field": "qty"}

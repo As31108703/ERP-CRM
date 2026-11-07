@@ -15,7 +15,8 @@
 import uuid
 from typing import Any
 
-from sqlalchemy import and_, select
+from sqlalchemy import and_, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlmodel import Session
 
 from src.core.money import INT_MAX
@@ -29,7 +30,7 @@ from src.modules.erp.inventory.entity import WarehouseRow
 from src.modules.erp.manufacturing.wo_entity import FgReceiptRow, WorkOrderRow
 from src.modules.erp.purchasing import lines as pur_lines
 from src.modules.erp.purchasing import receipts
-from src.platform import events
+from src.platform import events, permissions
 from src.platform.context import CommandContext
 
 WAREHOUSE_KIND = "subcontractor"
@@ -37,6 +38,7 @@ SUFFIX = "（委外）"
 FEE_EVENT = "purchasing.subcontract_fee_posted"
 FEE_KEYS = frozenset({"fee_net", "fee_tax_type", "supplier_invoice_no", "supplier_invoice_date"})
 DEFAULT_TAX_TYPE = "taxable"
+FEE_PERMISSION = "purchasing:write"
 SEND_HINT = "請先把材料發到協力廠（在工單按「發料到協力廠」），再做完工入庫。"
 
 
@@ -67,20 +69,30 @@ def ensure_warehouse(ctx: CommandContext, supplier_id: uuid.UUID) -> uuid.UUID:
         return found.id
     party, _profile = pur_lines.supplier(ctx, supplier_id, active=False)
     code, key = warehouses.auto_code(ctx)
-    row = WarehouseRow(
-        workspace_id=ctx.require_workspace().id,
-        code=code,
-        code_key=key,
-        name=f"{party.name[: warehouses.NAME_MAX - len(SUFFIX)]}{SUFFIX}",
-        kind=WAREHOUSE_KIND,
-        nettable=False,
-        party_id=party.id,
-        created_at=ctx.now,
-        updated_at=ctx.now,
+    # 同時下達兩張同供應商的工單時，第二筆插入碰到唯一索引就不插入，改讀先建好的那一筆
+    ctx.db.execute(
+        pg_insert(WarehouseRow)
+        .values(
+            workspace_id=ctx.require_workspace().id,
+            id=uuid.uuid4(),
+            code=code,
+            code_key=key,
+            name=f"{party.name[: warehouses.NAME_MAX - len(SUFFIX)]}{SUFFIX}",
+            kind=WAREHOUSE_KIND,
+            nettable=False,
+            party_id=party.id,
+            row_version=1,
+            created_at=ctx.now,
+            updated_at=ctx.now,
+        )
+        .on_conflict_do_nothing(
+            index_elements=["workspace_id", "party_id"],
+            index_where=text("kind = 'subcontractor'"),
+        )
     )
-    ctx.db.add(row)
-    ctx.db.flush()
-    return row.id
+    found = _find_warehouse(ctx, party.id)
+    assert found is not None
+    return found.id
 
 
 def warehouse_of(ctx: CommandContext, wo: WorkOrderRow) -> uuid.UUID:
@@ -106,6 +118,16 @@ def with_send_hint(problem: Problem) -> Problem:
 
 def has_fee_values(body: dict[str, Any]) -> bool:
     return any(body.get(k) not in (None, "") for k in FEE_KEYS)
+
+
+def require_fee_permission(ctx: CommandContext) -> None:
+    """加工費是應付帳款的來源：填寫（含帶著加工費過帳）要有 `purchasing:write`。"""
+    if not permissions.has(ctx.roles, FEE_PERMISSION):
+        raise Problem(
+            403,
+            "permission_denied",
+            "委外加工費要由有採購權限的同事填寫；請把加工費欄位留空，過帳後再請他們補填",
+        )
 
 
 def not_subcontract() -> Problem:
