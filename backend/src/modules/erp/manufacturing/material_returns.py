@@ -3,14 +3,18 @@
 - 表頭 `work_order_id`、`warehouse_id`（預設工單的領料倉）；明細 `{wo_material_id, qty, lot_no}`：
   用料必須屬於這張工單（否則 422 `payload_invalid`）；同一項材料的退料量合計不能超過
   `已領 − 已退`（422 `return_qty_exceeds`）；批號商品必填批號（422 `lot_required`），而且必須是
-  這張工單已過帳的領料單領出過的既有批號（否則 404 `lot_missing`；退料不建立新批號）。
+  這張工單已領出（領料單或完工入庫倒扣）、還沒退完的既有批號（`work_orders.taken_lots`，與工單
+  輸出的 `returnable_lots` 相同；否則 404 `lot_missing`；退料不建立新批號）。
 - 由 `{source_kind: "mfg_work_order", source_id}` 建立時，帶入每項材料已領未退的量。
 - 過帳：工單必須是已下達、生產中或已完工；寫 `material_return` 異動（正數量）並加 `returned_qty`。
 - 作廢：工單不是已結案；反向異動（退回的材料已被用掉時 409 `stock_insufficient`）並扣回
   `returned_qty`。
-- 委外工單：已領量只來自完工入庫從協力廠倉倒扣的量，所以可退的是「已倒扣、未退」的量（協力廠實際
-  用得比 BOM 少、把差額交回），預設退回工單的領料倉（自家倉）；還沒被倒扣、留在協力廠倉的剩料
-  不用退料單，以調撥單從協力廠倉調回。
+- 一般工單的倒扣維持累計淨額公式 `need(累計完工) − (已領 − 已退)`：退回的材料沒有被耗用，之後的
+  完工入庫會把它扣回（耗用回到標準用量）。
+- 委外工單不能退料（建立、修改、過帳都 422 `payload_invalid`「協力廠的剩料請用調撥單從
+  「{供應商}（委外）」倉調回」）：委外的耗用是完工入庫從協力廠倉倒扣的量，退料會讓之後的倒扣
+  把交回的量再扣一次；協力廠的剩料一律以調撥單從協力廠倉調回。工單的 `create_actions` 也不帶
+  「退料」。
 - 建立、過帳、作廢都經 `date_guard.check`；過帳與作廢最後寫 `inventory.available_changed`，
   不寫任何會計事件。
 """
@@ -19,8 +23,6 @@ import uuid
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
-
 from src.core.problem import Problem
 from src.modules.erp import date_guard
 from src.modules.erp.common import docs
@@ -28,10 +30,9 @@ from src.modules.erp.common.qty import format_qty
 from src.modules.erp.inventory import availability, ledger, lots
 from src.modules.erp.inventory import doc_lines as dl
 from src.modules.erp.inventory.entity import ItemRow
-from src.modules.erp.inventory.ledger_entity import LotRow, MoveRow
-from src.modules.erp.manufacturing import issues, work_orders
+from src.modules.erp.inventory.ledger_entity import LotRow
+from src.modules.erp.manufacturing import issues, subcontract, work_orders
 from src.modules.erp.manufacturing.wo_entity import (
-    IssueRow,
     MaterialReturnLineRow,
     MaterialReturnRow,
     WoMaterialRow,
@@ -51,25 +52,20 @@ audit.register_table(KIND, ("doc_date", "status", "notes", "work_order_id", "war
 
 
 def _issued_lot(ctx: CommandContext, wo: WorkOrderRow, item: ItemRow, lot_no: str) -> LotRow:
-    """退料的批號：必須是這張工單已過帳的領料單領出過的既有批號，否則 404 lot_missing。
-    退料不建立新批號（打錯的批號不能變成一個新批號）。"""
+    """退料的批號：必須是這張工單已領出（領料單或完工入庫倒扣）、還沒退完的既有批號
+    （`work_orders.taken_lots`），否則 404 lot_missing。退料不建立新批號（打錯的批號不能變成
+    一個新批號）。"""
     found = lots.find_lot(ctx.db, wo.workspace_id, item.id, lot_no)
-    if found is None:
-        raise lots.lot_missing()
-    moved = ctx.db.execute(
-        select(MoveRow.id)
-        .join(
-            IssueRow,
-            (IssueRow.workspace_id == MoveRow.workspace_id) & (IssueRow.id == MoveRow.doc_id),
-        )
-        .where(MoveRow.workspace_id == wo.workspace_id)
-        .where(MoveRow.doc_kind == issues.KIND, MoveRow.lot_id == found.id)
-        .where(IssueRow.work_order_id == wo.id, IssueRow.status == docs.POSTED)
-        .limit(1)
-    ).first()
-    if moved is None:
+    if found is None or found.id not in work_orders.taken_lots(ctx, wo).get(item.id, {}):
         raise lots.lot_missing()
     return found
+
+
+def _require_plain(ctx: CommandContext, wo: WorkOrderRow) -> None:
+    """委外工單不能退料（422 payload_invalid），剩料以調撥單從協力廠倉調回。"""
+    if wo.subcontract:
+        house = subcontract.warehouse_name(ctx, wo)
+        raise dl.payload_invalid(f"協力廠的剩料請用調撥單從「{house}」倉調回")
 
 
 def _returnable(m: WoMaterialRow) -> Decimal:
@@ -160,6 +156,7 @@ def create(ctx: CommandContext, body: dict[str, Any]) -> str:
     doc_date = dl.doc_date(ctx, body.get("doc_date"), KIND)
     wo = issues.work_order_of(ctx, body)
     work_orders.require_open(wo, "退料")
+    _require_plain(ctx, wo)
     house = (
         dl.warehouse(ctx, body["warehouse_id"])
         if body.get("warehouse_id") not in (None, "")
@@ -191,6 +188,7 @@ def update(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int)
     doc = docs.load(ctx, MaterialReturnRow, doc_id, expect_version=version)
     docs.require_status(doc, docs.DRAFT, verb="修改")
     wo = docs.load(ctx, WorkOrderRow, doc.work_order_id)
+    _require_plain(ctx, wo)
     if "doc_date" in body:
         doc.doc_date = dl.doc_date(ctx, body.get("doc_date"), KIND)
     if "notes" in body:
@@ -213,6 +211,7 @@ def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
     date_guard.check(ctx, doc.doc_date, KIND)
     wo = docs.load(ctx, WorkOrderRow, doc.work_order_id)
     work_orders.require_open(wo, "退料")
+    _require_plain(ctx, wo)
     dl.warehouse(ctx, doc.warehouse_id)
     company = ctx.require_workspace()
     rows = dl.lines_of(ctx, MaterialReturnLineRow, doc)
@@ -262,8 +261,7 @@ def void(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
     if doc.status == docs.POSTED:
         date_guard.check(ctx, doc.doc_date, KIND)
         wo = docs.load(ctx, WorkOrderRow, doc.work_order_id)
-        if wo.status == work_orders.CLOSED:
-            work_orders.require_open(wo, "作廢退料單")
+        work_orders.require_not_closed(wo, "作廢退料單")
         rows = dl.lines_of(ctx, MaterialReturnLineRow, doc)
         company = ctx.require_workspace()
         issues.lock_materials(ctx, {r.wo_material_id for r in rows}, company.id)

@@ -2,6 +2,7 @@
 變負、委外加工費與用料循環的前置條件、重新開啟清除工單成本、同月作廢的完工入庫不列入。"""
 
 from collections.abc import Iterator
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -310,3 +311,69 @@ def test_completed_negative_column_goes_to_loss(owner: ErpUser, prod_engine: Eng
     assert row["loss_minor"] == -14000
     assert fg_cost(prod_engine, fg) == [600]
     assert payload["production_loss_minor"] == -14000 and payload["fg_receipt_minor"] == 600
+
+
+# --- 工單的單據日期檢查與已結算月份的完工日 ---------------------------------------------
+
+
+def _material_and_product(owner: ErpUser, day: str) -> tuple[str, str]:
+    supplier = owner.supplier("原料行")
+    x = owner.item("原料 X", code="X", item_type="material", stock_unit="公斤")
+    p = owner.item("成品 P", code="P", item_type="finished")
+    owner.bom(p, [{"component_item_id": x, "qty": "1"}])
+    owner.receive(supplier, x, "20", 100, doc_date=day)
+    return x, p
+
+
+def test_work_order_create_update_void_ignore_cost_close(owner: ErpUser):
+    """工單不寫庫存也不寫會計：建立、修改、作廢只檢查開帳日，已結算月份的工單草稿與沒有下游的
+    已下達工單都能作廢；完工、結案的日期仍做完整檢查（審查 I3）。"""
+    first, prior, _this = months()
+    mfg_company(owner, first)
+    day = first.isoformat()
+    _x, p = _material_and_product(owner, day)
+    draft = owner.work_order(p, "5", release=False, doc_date=day)
+    released = owner.work_order(p, "5", doc_date=day)
+    close(owner, prior)
+    assert owner.verb(WORK_ORDERS, draft, "void", {"reason": "不做了"}).status_code == 200
+    assert owner.verb(WORK_ORDERS, released, "void", {"reason": "不做了"}).status_code == 200
+    # 已結算月份仍可開工單、改日期
+    late = owner.work_order(p, "3", release=False, doc_date=day)
+    res = owner.update_doc(WORK_ORDERS, late, {"doc_date": day, "notes": "補開"})
+    assert res.status_code == 200, res.text
+    # 開帳日之前仍擋
+    before = (first - timedelta(days=1)).isoformat()
+    res = owner.post(WORK_ORDERS, {"item_id": p, "planned_qty": "1", "doc_date": before})
+    assert error(res) == (409, "before_opening")
+    # 完工日、結案日是成本結算的輸入：落在已結算月份 409
+    assert owner.verb(WORK_ORDERS, late, "release").status_code == 200
+    res = owner.verb(WORK_ORDERS, late, "complete", {"date": day, "reason": "訂單取消"})
+    assert error(res) == (409, "period_closed")
+    assert error(owner.verb(WORK_ORDERS, late, "close", {"date": day})) == (409, "period_closed")
+
+
+def test_void_fg_receipt_cannot_reopen_completed_in_closed_month(owner: ErpUser):
+    """本月過帳 FG-A 6 件，再補登上月 FG-B 4 件，工單在上月完工；上月結算後作廢 FG-A 會清掉
+    上月的完工日（409 period_closed）；重新開啟上月後才可以（審查 M1）。"""
+    first, prior, _this = months()
+    mfg_company(owner, first)
+    day = first.isoformat()
+    _x, p = _material_and_product(owner, day)
+    wo = owner.work_order(p, "10", doc_date=day)
+    fg_a = receive_fg(owner, wo, "6")
+    fg_b = receive_fg(owner, wo, "4", day)
+    doc = owner.doc(WORK_ORDERS, wo)
+    assert (doc["status"], doc["completed_on"]) == ("completed", day)
+    close(owner, prior)
+    res = owner.verb(FG_RECEIPTS, fg_a, "void", {"reason": "數量填錯"})
+    assert error(res) == (409, "period_closed")
+    assert res.json()["error"]["detail"]["yyyymm"] == prior
+    doc = owner.doc(WORK_ORDERS, wo)
+    assert (doc["status"], doc["completed_on"], doc["completed_qty"]) == ("completed", day, "10")
+    assert owner.doc(FG_RECEIPTS, fg_a)["status"] == "posted"
+    assert owner.doc(FG_RECEIPTS, fg_b)["status"] == "posted"
+    # 重新開啟上月後可以作廢，工單改回生產中
+    assert owner.reopen_month(prior).status_code == 200
+    assert owner.verb(FG_RECEIPTS, fg_a, "void", {"reason": "數量填錯"}).status_code == 200
+    doc = owner.doc(WORK_ORDERS, wo)
+    assert (doc["status"], doc["completed_on"], doc["completed_qty"]) == ("in_progress", None, "4")

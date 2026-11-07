@@ -98,6 +98,7 @@ def test_daily_rows_and_xlsx(owner: ErpUser):
 
     q = f"from={first.isoformat()}&to={(first + timedelta(days=20)).isoformat()}"
     data = owner.ok(owner.get(f"{DAILY_REPORT}?{q}"))
+    assert data["footnote"] == "本報表欄位依一般實務設計，法定格式未查到明確規定。"
     assert data["days"] == [
         {
             "date": day1.isoformat(),
@@ -176,4 +177,5 @@ def test_daily_report_permissions(make_prod_client, prod_engine):
         "from": "2026-11-01",
         "to": "2026-11-02",
         "days": [],
+        "footnote": "本報表欄位依一般實務設計，法定格式未查到明確規定。",
     }

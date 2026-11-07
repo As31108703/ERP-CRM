@@ -4,8 +4,11 @@
 from typing import Any
 
 from sqlalchemy import Engine, text
+from sqlmodel import Session
 
+from tests.erp.conftest import mfg_mismatches
 from tests.erp.helpers import (
+    FG_RECEIPTS,
     ISSUES,
     MAT_RETURNS,
     TRANSFERS,
@@ -348,3 +351,127 @@ def test_return_lot_must_be_issued(owner: ErpUser, prod_engine: Engine):
     with prod_engine.connect() as conn:
         lots = conn.execute(text("SELECT lot_no FROM inv_lot ORDER BY lot_no")).scalars().all()
     assert lots == ["EARLY", "LATE"]
+
+
+USED = "完工入庫已用到這些材料，請先作廢完工入庫單"
+
+
+def test_void_issue_used_by_fg_receipt_blocked(owner: ErpUser):
+    """倒扣料 S 手動領 6 → 完工 4（已領足，不倒扣）：作廢領料單會讓已過帳完工入庫的耗用消失，
+    擋下（409 doc_has_downstream），單據的 void 顯示同一個原因；作廢完工入庫後就可以（審查 M2）。"""
+    owner.ready("manufacturing")
+    main = owner.main_warehouse()
+    fg = owner.item("成品", item_type="finished")
+    s = owner.item("螺絲", item_type="material")
+    owner.bom(fg, [_line(s, "1")])
+    owner.stock(s, main, "10")
+    wo = owner.work_order(fg, "10")
+    material = _material(owner, wo, s)["id"]
+    issue = owner.post_doc(
+        ISSUES, {"work_order_id": wo, "lines": [{"wo_material_id": material, "qty": "6"}]}
+    )
+    receipt = owner.fg_receipt(wo, "4")
+    assert _material(owner, wo, s)["issued_qty"] == "6"  # 已領足，沒有倒扣
+    void = owner.doc(ISSUES, issue)["void"]
+    assert (void["allowed"], void["reason"]) == (False, USED)
+    res = owner.verb(ISSUES, issue, "void", {"reason": "x"})
+    assert error(res) == (409, "doc_has_downstream")
+    assert res.json()["error"]["detail"]["reason"] == USED
+    assert owner.doc(ISSUES, issue)["status"] == "posted"
+    # 完工入庫沒用到的部分不受影響：多領的 2 不擋（另一張單）
+    extra = owner.post_doc(
+        ISSUES,
+        {
+            "work_order_id": wo,
+            "over_issue_reason": "試做",
+            "lines": [{"wo_material_id": material, "qty": "2"}],
+        },
+    )
+    assert owner.doc(ISSUES, extra)["void"]["allowed"] is True
+    assert owner.verb(ISSUES, extra, "void", {"reason": "x"}).status_code == 200
+    assert owner.verb(FG_RECEIPTS, receipt, "void", {"reason": "x"}).status_code == 200
+    assert owner.doc(ISSUES, issue)["void"]["allowed"] is True
+    assert owner.verb(ISSUES, issue, "void", {"reason": "x"}).status_code == 200
+    assert _material(owner, wo, s)["issued_qty"] == "0"
+
+
+def test_counter_reconciliation_detects_drift(owner: ErpUser, prod_engine: Engine):
+    """erp conftest 的製造對帳：用料的已領與工單完工數量和異動不一致時列出（審查 M6）。"""
+    owner.ready("manufacturing")
+    main = owner.main_warehouse()
+    fg = owner.item("成品", item_type="finished")
+    x = owner.item("鋼管", item_type="material")
+    owner.bom(fg, [_line(x, "1", backflush=False)])
+    owner.stock(x, main, "10")
+    wo = owner.work_order(fg, "5")
+    owner.issue(wo)
+    owner.fg_receipt(wo, "2")
+    with Session(prod_engine) as db:
+        assert mfg_mismatches(db) == []
+    with prod_engine.begin() as conn:
+        conn.execute(text("UPDATE mfg_wo_material SET issued_qty = issued_qty + 1"))
+        conn.execute(text("UPDATE mfg_work_order SET completed_qty = completed_qty + 1"))
+    with Session(prod_engine) as db:
+        assert len(mfg_mismatches(db)) == 2
+    with prod_engine.begin() as conn:
+        conn.execute(text("UPDATE mfg_wo_material SET issued_qty = issued_qty - 1"))
+        conn.execute(text("UPDATE mfg_work_order SET completed_qty = completed_qty - 1"))
+
+
+def test_returnable_lots(owner: ErpUser):
+    """工單輸出每項用料的 `returnable_lots`：這張工單領料與倒扣領出、扣掉已退的批號（大於 0 的）；
+    不是批號商品的是空清單。完工入庫倒扣的批號也可以退。"""
+    owner.ready("manufacturing")
+    main = owner.main_warehouse()
+    year = owner.opening_date()[:4]
+    fg = owner.item("成品", item_type="finished")
+    glue = owner.item("膠水", item_type="material", lot_tracked=True)
+    paint = owner.item("漆", item_type="material", lot_tracked=True)
+    pipe = owner.item("鋼管", item_type="material")
+    owner.bom(
+        fg,
+        [_line(glue, "1", backflush=False), _line(paint, "1"), _line(pipe, "1", backflush=False)],
+    )
+    owner.stock(glue, main, "2", lot_no="EARLY", expiry_date=f"{year}-11-20")
+    owner.stock(glue, main, "5", lot_no="LATE", expiry_date=f"{year}-12-31")
+    owner.stock(paint, main, "5", lot_no="P1", expiry_date=f"{year}-12-31")
+    owner.stock(pipe, main, "5")
+    wo = owner.work_order(fg, "3")
+
+    def lots() -> dict[str, list[dict[str, str]]]:
+        return {m["item_id"]: m["returnable_lots"] for m in owner.doc(WORK_ORDERS, wo)["materials"]}
+
+    assert lots() == {glue: [], paint: [], pipe: []}
+    owner.issue(wo)  # 膠水 FEFO：EARLY 2、LATE 1；鋼管 3
+    owner.fg_receipt(wo, "2")  # 倒扣漆 P1 2
+    assert lots() == {
+        glue: [{"lot_no": "EARLY", "qty": "2"}, {"lot_no": "LATE", "qty": "1"}],
+        paint: [{"lot_no": "P1", "qty": "2"}],
+        pipe: [],
+    }
+    glue_id = _material(owner, wo, glue)["id"]
+    paint_id = _material(owner, wo, paint)["id"]
+    owner.post_doc(
+        MAT_RETURNS,
+        {
+            "work_order_id": wo,
+            "lines": [
+                {"wo_material_id": glue_id, "qty": "2", "lot_no": "EARLY"},
+                {"wo_material_id": paint_id, "qty": "1", "lot_no": "P1"},
+            ],
+        },
+    )
+    assert lots() == {
+        glue: [{"lot_no": "LATE", "qty": "1"}],
+        paint: [{"lot_no": "P1", "qty": "1"}],
+        pipe: [],
+    }
+    # 已退完的批號不能再退
+    res = owner.post(
+        MAT_RETURNS,
+        {
+            "work_order_id": wo,
+            "lines": [{"wo_material_id": glue_id, "qty": "1", "lot_no": "EARLY"}],
+        },
+    )
+    assert error(res) == (404, "lot_missing")

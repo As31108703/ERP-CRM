@@ -21,6 +21,7 @@ from tests.erp.helpers import (
     DAILY_REPORT,
     FG_RECEIPTS,
     ISSUES,
+    MAT_RETURNS,
     WAREHOUSES,
     WORK_ORDERS,
     ErpUser,
@@ -433,3 +434,80 @@ def test_fee_requires_purchasing_write(
     assert keeper.doc(FG_RECEIPTS, fg2)["secondary_actions"] == []
     res = keeper.verb(FG_RECEIPTS, fg2, "set_subcontract_fee", {"fee_net": 100})
     assert error(res) == (403, "permission_denied")
+
+
+def _mrp_lines(owner: ErpUser) -> dict[str, dict[str, Any]]:
+    runs = "/api/v1/manufacturing/mrp/runs"
+    assert owner.post(runs, {}).status_code == 200
+    run = owner.ok(owner.get(f"{runs}/latest"))["run"]
+    return {ln["item_id"]: ln for ln in run["lines"]}
+
+
+def test_mrp_does_not_rebuy_sent_material(owner: ErpUser):
+    """委外工單發料之後，發出去的材料已在協力廠倉（不計入），剩餘需求是還沒發的量：
+    發 10 → MRP 不建議買 X；部分完工之後也一樣（審查 I1）。"""
+    w = _world(owner)
+    wo = _wo(owner, w, "10")
+    assert w.x not in _mrp_lines(owner)  # 需要 10、現有 10
+    _send(owner, wo)
+    assert _material(owner, wo, w.x)["sent_qty"] == "10"
+    assert w.x not in _mrp_lines(owner)
+    assert owner.verb(FG_RECEIPTS, _receipt(owner, wo, "5"), "post").status_code == 200
+    assert (_material(owner, wo, w.x)["issued_qty"], _material(owner, wo, w.x)["sent_qty"]) == (
+        "5",
+        "10",
+    )
+    assert w.x not in _mrp_lines(owner)
+
+
+RETURN_REJECTED = f"協力廠的剩料請用調撥單從「{HOUSE}」倉調回"
+
+
+def test_subcontract_work_order_has_no_material_return(owner: ErpUser):
+    """委外工單不能退料（422 payload_invalid，請用調撥單），工單也不提供「退料」（審查 I2）。"""
+    w = _world(owner)
+    wo = _wo(owner, w)
+    _send(owner, wo)
+    assert owner.verb(FG_RECEIPTS, _receipt(owner, wo, "2"), "post").status_code == 200
+    m = _material(owner, wo, w.x)
+    assert (m["issued_qty"], m["sent_qty"]) == ("2", "4")
+    kinds = [a["kind"] for a in owner.doc(WORK_ORDERS, wo)["create_actions"]]
+    assert "mfg_material_return" not in kinds
+    for body in (
+        {"source_kind": SOURCE, "source_id": wo},
+        {"work_order_id": wo, "lines": [{"wo_material_id": m["id"], "qty": "1"}]},
+    ):
+        res = owner.post(MAT_RETURNS, body)
+        assert error(res) == (422, "payload_invalid")
+        assert res.json()["error"]["message"] == RETURN_REJECTED
+    assert owner.ok(owner.get(MAT_RETURNS))["items"] == []
+    # 剩料留在協力廠倉，由調撥單調回
+    assert _on_hand(owner, w.x, _sub_house(owner)) == "2"
+
+
+def test_zero_fee_filled_without_event(owner: ErpUser, prod_engine: Engine):
+    """加工費 0 元：視為已填（不再出現補填、不擋成本結算），但不寫加工費事件，作廢也不寫反向事件
+    （審查 M4）。"""
+    w = _world(owner)
+    wo = _wo(owner, w)
+    _send(owner, wo)
+    fg = _receipt(owner, wo, "2", fee_net=0, fee_tax_type="taxable")
+    assert owner.verb(FG_RECEIPTS, fg, "post").status_code == 200
+    out = owner.doc(FG_RECEIPTS, fg)
+    assert (out["fee_net"], out["fee_tax"], out["fee_total"]) == (0, 0, 0)
+    assert out["secondary_actions"] == []
+    assert _events(prod_engine) == []
+    month = _yyyymm(out["doc_date"])
+    with Session(prod_engine) as db:
+        assert subcontract.missing_fees(db, uuid.UUID(w.company), month) == []
+    # 過帳後補填 0 元同樣不寫事件
+    later = _receipt(owner, wo, "2")
+    assert owner.verb(FG_RECEIPTS, later, "post").status_code == 200
+    res = owner.verb(
+        FG_RECEIPTS, later, "set_subcontract_fee", {"fee_net": 0, "fee_tax_type": "taxable"}
+    )
+    assert res.status_code == 200, res.text
+    assert owner.doc(FG_RECEIPTS, later)["secondary_actions"] == []
+    assert _events(prod_engine) == []
+    assert owner.verb(FG_RECEIPTS, fg, "void", {"reason": "x"}).status_code == 200
+    assert _events(prod_engine) == []

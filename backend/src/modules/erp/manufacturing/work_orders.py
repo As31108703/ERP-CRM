@@ -12,8 +12,17 @@
   完工入庫的建立與過帳一律 409 `doc_status`（`require_open`）。
 - 作廢：只限沒有已過帳的下游單據（領料、退料、完工入庫、委外發料：凡是登記的單據表有
   `work_order_id` 欄位的都算），否則 409 `doc_has_downstream`，替代做法是這張工單的「結案」；
-  作廢時下游的草稿一併作廢。取消委外時，用料的倒扣設定改回建立時的 BOM 版本。
+  作廢與結案時下游的草稿一併作廢（結案後草稿再也不能過帳）。取消委外時，用料的倒扣設定改回
+  建立時的 BOM 版本。
 - 工單本身不寫庫存異動，也不寫任何會計事件（製造成本只在成本結算時產生）。
+- 單據日期檢查：建立、修改、作廢只檢查開帳日（`DATE_CHECKS`，比照訂單：不寫庫存也不寫會計的命令
+  不受成本結算或總帳鎖定影響，所以已結算月份的工單草稿仍可作廢）。完工（`complete`）與結案
+  （`close`）則對完工日、結案日做完整的 `date_guard.check`：`completed_on`、`closed_on` 是成本
+  結算的輸入（工單何時完工、剩餘在製成本何時轉入損失），寫進已結算的月份會改變那個月的結果。
+  同理，作廢完工入庫單使工單改回生產中、清除落在已結算月份的完工日時 409 `period_closed`
+  （`remove_completed`）。
+- 委外工單沒有退料：協力廠的剩料以調撥單從協力廠倉調回（見 `material_returns`），
+  `create_actions` 不帶「退料」。
 """
 
 import uuid
@@ -21,7 +30,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import and_, delete, func, select
 
 from src.core.problem import Problem
 from src.modules.erp import date_guard
@@ -31,6 +40,7 @@ from src.modules.erp.inventory import bundles
 from src.modules.erp.inventory import doc_lines as dl
 from src.modules.erp.inventory.api import default_warehouse_id
 from src.modules.erp.inventory.entity import ItemRow
+from src.modules.erp.inventory.ledger_entity import MoveRow
 from src.modules.erp.manufacturing import boms, subcontract
 from src.modules.erp.manufacturing.entity import MfgBomRow
 from src.modules.erp.manufacturing.wo_entity import WoMaterialRow, WorkOrderRow
@@ -54,6 +64,8 @@ STATUS_LABELS = {
 }
 # 可以領料、退料、完工入庫的狀態
 OPEN = (RELEASED, IN_PROGRESS, COMPLETED)
+# 建立、修改、作廢工單的單據日期檢查（工單不寫庫存也不寫會計）
+DATE_CHECKS = frozenset({date_guard.OPENING_DATE})
 SOURCE_KINDS = frozenset({"manual", "mfg_mrp_run", "sal_order"})
 PARENT_TYPES = boms.PARENT_TYPES
 MATERIAL_TYPES = bundles.STOCKED_TYPES
@@ -139,6 +151,12 @@ def require_open(wo: WorkOrderRow, verb: str) -> None:
         )
 
 
+def require_not_closed(wo: WorkOrderRow, verb: str) -> None:
+    """作廢領料單、退料單、完工入庫單時工單不能是已結案（409 doc_status）。"""
+    if wo.status == CLOSED:
+        require_open(wo, verb)
+
+
 def mark_started(ctx: CommandContext, wo: WorkOrderRow) -> None:
     """第一筆領料或完工入庫過帳：已下達的工單改為生產中。"""
     if wo.status == RELEASED:
@@ -160,17 +178,19 @@ def add_completed(ctx: CommandContext, wo: WorkOrderRow, qty: Decimal, day: date
     return Decimal(wo.completed_qty) > Decimal(wo.planned_qty)
 
 
-def remove_completed(ctx: CommandContext, wo: WorkOrderRow, qty: Decimal) -> None:
+def remove_completed(ctx: CommandContext, wo: WorkOrderRow, qty: Decimal, doc_kind: str) -> None:
     """完工入庫作廢：扣回完工數量；已完工、沒有提前完工原因（也就是自動完工的）而累計已不足
-    計畫數量時，改回生產中並清除完工日（不論作廢的是不是讓它完工的那一張）。"""
-    wo.completed_qty = Decimal(wo.completed_qty) - qty
-    if (
-        wo.status == COMPLETED
-        and not wo.complete_reason
-        and Decimal(wo.completed_qty) < Decimal(wo.planned_qty)
-    ):
+    計畫數量時，改回生產中並清除完工日（不論作廢的是不是讓它完工的那一張）。
+
+    清除的完工日是成本結算的輸入：落在已結算（或總帳已鎖定）的月份時，以完工日跑完整的
+    `date_guard.check`（409 `period_closed`），不讓已結算月份的結果無法重現。"""
+    remaining = Decimal(wo.completed_qty) - qty
+    if wo.status == COMPLETED and not wo.complete_reason and remaining < Decimal(wo.planned_qty):
+        if wo.completed_on is not None:
+            date_guard.check(ctx, wo.completed_on, doc_kind)
         wo.status = IN_PROGRESS
         wo.completed_on = None
+    wo.completed_qty = remaining
     docs.touch(ctx, wo)
 
 
@@ -410,7 +430,7 @@ def _create(
     if source_kind not in SOURCE_KINDS:
         raise ValueError(f"不認得的工單來源 {source_kind}")
     dl.only_keys(body, CREATE_KEYS)
-    doc_date = dl.doc_date(ctx, body.get("doc_date"), KIND)
+    doc_date = dl.doc_date(ctx, body.get("doc_date"), KIND, only=DATE_CHECKS)
     if body.get("item_id") in (None, ""):
         raise dl.payload_invalid("請選擇要生產的主件")
     item = _parent(ctx, body["item_id"])
@@ -483,7 +503,7 @@ def update(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int)
     docs.require_status(wo, DRAFT, verb="修改")
     item = dl.any_item(ctx, wo.item_id)
     if "doc_date" in body:
-        wo.doc_date = dl.doc_date(ctx, body.get("doc_date"), KIND)
+        wo.doc_date = dl.doc_date(ctx, body.get("doc_date"), KIND, only=DATE_CHECKS)
     if "notes" in body:
         wo.notes = dl.notes(body)
     if "planned_qty" in body:
@@ -567,12 +587,14 @@ def complete(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: in
 
 
 def close(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -> str:
-    """`work_order.close {date?}`：已下達、生產中或已完工 → 已結案。"""
+    """`work_order.close {date?}`：已下達、生產中或已完工 → 已結案；下游的草稿一併作廢
+    （結案後再也不能過帳）。"""
     dl.only_keys(body, {"date"})
     wo = docs.load(ctx, WorkOrderRow, doc_id, expect_version=version)
     docs.require_status(wo, *OPEN, verb="結案")
     day = _action_date(ctx, body)
     date_guard.check(ctx, day, KIND)
+    _void_drafts(ctx, wo, downstream_docs(ctx, wo), "結案")
     wo.status = CLOSED
     wo.closed_on = day
     docs.touch(ctx, wo)
@@ -626,13 +648,19 @@ def void(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
     docs.require_status(wo, DRAFT, *OPEN, verb="作廢")
     downstream = downstream_docs(ctx, wo)
     docs.ensure_voidable(_blockers(wo, downstream))
-    date_guard.check(ctx, wo.doc_date, KIND)
-    # 下游的草稿（領料單、退料單…）一併作廢，不留下再也不能過帳的草稿
-    for table, row in downstream:
-        if row.status in table.draft_statuses:
-            docs.mark_voided(ctx, row, f"工單 {wo.doc_no} 作廢，一併作廢")
+    date_guard.check(ctx, wo.doc_date, KIND, only=DATE_CHECKS)
+    _void_drafts(ctx, wo, downstream, "作廢")
     docs.mark_voided(ctx, wo, reason)
     return str(wo.id)
+
+
+def _void_drafts(
+    ctx: CommandContext, wo: WorkOrderRow, downstream: list[tuple[docs.DocTable, Any]], verb: str
+) -> None:
+    """下游的草稿（領料單、退料單、完工入庫單…）一併作廢，不留下再也不能過帳的草稿。"""
+    for table, row in downstream:
+        if row.status in table.draft_statuses:
+            docs.mark_voided(ctx, row, f"工單 {wo.doc_no} {verb}，一併作廢")
 
 
 # --- 輸出 -------------------------------------------------------------------------------
@@ -649,6 +677,40 @@ def unsent(m: WoMaterialRow) -> Decimal:
     return max(Decimal(m.required_qty) - Decimal(m.sent_qty), Decimal(0))
 
 
+# 領出（領料、倒扣）與退回材料的異動種類
+TAKE_MOVE = "issue"
+RETURN_MOVE = "material_return"
+
+
+def taken_lots(ctx: CommandContext, wo: WorkOrderRow) -> dict[uuid.UUID, dict[uuid.UUID, Decimal]]:
+    """商品 id → 批號 id → 這張工單已領出（領料單與完工入庫倒扣）減去已退回的淨量，只列大於 0 的。
+
+    依下游單據的庫存異動加總（作廢的反向異動一併加總，淨額就是有效的量）；單據種類由登記推得
+    （`downstream_tables`）。委外工單的發料（`subcontract_out`）不算領出。"""
+    totals: dict[uuid.UUID, dict[uuid.UUID, Decimal]] = {}
+    for table in downstream_tables():
+        model: Any = table.model
+        stmt = (
+            select(MoveRow.item_id, MoveRow.lot_id, func.sum(MoveRow.qty))
+            .join(
+                model, and_(model.workspace_id == MoveRow.workspace_id, model.id == MoveRow.doc_id)
+            )
+            .where(MoveRow.workspace_id == wo.workspace_id, MoveRow.doc_kind == table.kind)
+            .where(model.work_order_id == wo.id)
+            .where(MoveRow.move_kind.in_((TAKE_MOVE, RETURN_MOVE)))  # type: ignore[attr-defined]
+            .where(MoveRow.lot_id.is_not(None))  # type: ignore[union-attr]
+            .group_by(MoveRow.item_id, MoveRow.lot_id)
+        )
+        for item_id, lot_id, qty in ctx.db.execute(stmt):
+            lots = totals.setdefault(item_id, {})
+            lots[lot_id] = lots.get(lot_id, Decimal(0)) - Decimal(qty)
+    return {
+        item: {lot: q for lot, q in lots.items() if q > 0}
+        for item, lots in totals.items()
+        if any(q > 0 for q in lots.values())
+    }
+
+
 def _create_actions(
     ctx: CommandContext, wo: WorkOrderRow, rows: list[WoMaterialRow]
 ) -> list[dict[str, str]]:
@@ -662,7 +724,8 @@ def _create_actions(
     else:
         short = any(not m.backflush and outstanding(m) > 0 for m in rows)
     out = [issue, receipt] if short else [receipt, issue]
-    if any(Decimal(m.issued_qty) > Decimal(m.returned_qty) for m in rows):
+    # 委外工單沒有退料（協力廠的剩料以調撥單調回）
+    if not wo.subcontract and any(Decimal(m.issued_qty) > Decimal(m.returned_qty) for m in rows):
         out.append({"kind": "mfg_material_return", "label": "退料"})
     return [a for a in out if _may_create(ctx, a["kind"])]
 
@@ -708,7 +771,17 @@ def _flow(wo: WorkOrderRow, downstream: list[tuple[docs.DocTable, Any]]) -> list
     return flow
 
 
-def material_out(m: WoMaterialRow, names: dl.Names) -> dict[str, Any]:
+def material_out(
+    m: WoMaterialRow,
+    names: dl.Names,
+    lots: dict[uuid.UUID, Decimal] | None = None,
+) -> dict[str, Any]:
+    """`returnable_lots` 是可以退回的批號 `[{lot_no, qty}]`（`taken_lots`；不是批號商品、委外工單
+    或沒有傳 `lots` 時是空清單），依批號排序。"""
+    returnable = sorted(
+        ({"lot_no": names.lot_no(lot), "qty": dl.fmt(q)} for lot, q in (lots or {}).items()),
+        key=lambda r: r["lot_no"] or "",
+    )
     return {
         "id": str(m.id),
         "line_no": m.line_no,
@@ -722,13 +795,18 @@ def material_out(m: WoMaterialRow, names: dl.Names) -> dict[str, Any]:
         "returned_qty": dl.fmt(Decimal(m.returned_qty)),
         "sent_qty": dl.fmt(Decimal(m.sent_qty)),
         "notes": m.notes,
+        "returnable_lots": returnable,
     }
 
 
 def out(ctx: CommandContext, wo: WorkOrderRow) -> dict[str, Any]:
     rows = materials_of(ctx, wo)
+    # 委外工單不能退料（剩料以調撥單調回），不列可退批號
+    taken = {} if wo.subcontract else taken_lots(ctx, wo)
     names = dl.Names(ctx).load(
-        {wo.item_id, *(m.item_id for m in rows)}, {wo.issue_warehouse_id, wo.fg_warehouse_id}
+        {wo.item_id, *(m.item_id for m in rows)},
+        {wo.issue_warehouse_id, wo.fg_warehouse_id},
+        {lot for lots in taken.values() for lot in lots},
     )
     voidable = wo.status in (DRAFT, *OPEN)
     downstream = downstream_docs(ctx, wo)
@@ -773,7 +851,7 @@ def out(ctx: CommandContext, wo: WorkOrderRow) -> dict[str, Any]:
             "completed_on": wo.completed_on.isoformat() if wo.completed_on else None,
             "closed_on": wo.closed_on.isoformat() if wo.closed_on else None,
             "complete_reason": wo.complete_reason,
-            "materials": [material_out(m, names) for m in rows],
+            "materials": [material_out(m, names, taken.get(m.item_id)) for m in rows],
             "create_actions": _create_actions(ctx, wo, rows),
             "secondary_actions": _secondary(wo),
         }

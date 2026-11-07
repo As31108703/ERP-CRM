@@ -18,10 +18,12 @@
   `warnings: [{code: "over_completion", label}]`，仍可過帳；庫存不足 409 `stock_insufficient`。
 - 作廢：已過帳的要月份未結算、工單不是已結案；反向所有異動（含倒扣料；成品已被用掉而會
   變成負庫存時 409 `stock_insufficient`），扣回 `issued_qty` 與完工數量，自動
-  完工的工單累計不足時改回生產中（`work_orders.remove_completed`）。倒扣的材料之後已有退料、
+  完工的工單累計不足時改回生產中（`work_orders.remove_completed`；清除的完工日落在已結算或總帳
+  已鎖定的月份時 409 `period_closed`）。倒扣的材料之後已有退料、
   扣回會讓已領少於已退時不能作廢（409 `doc_has_downstream`，請先作廢退料單）。
 - 單據輸出的 `lines` 是本單倒扣的材料 `[{item_id, code, name, qty, unit, lot_no}]`（唯讀）。
-- 委外加工費：過帳時已填的寫一筆 `purchasing.subcontract_fee_posted`；過帳時沒填的之後以
+- 委外加工費：過帳時已填、金額大於 0 的寫一筆 `purchasing.subcontract_fee_posted`（0 元只記為
+  已填，不寫事件，作廢也沒有反向事件）；過帳時沒填的之後以
   `fg_receipt.set_subcontract_fee {fee_net, fee_tax_type, supplier_invoice_no?,
   supplier_invoice_date?}`（`purchasing:write`）補填，只限已過帳且尚未填（否則 409 `doc_status`），
   經 `date_guard.check(完工入庫的單據日期)`，同樣寫一筆事件；單據輸出的 `secondary_actions` 只在
@@ -374,10 +376,6 @@ def _taken(moves: list[MoveRow]) -> dict[uuid.UUID, Decimal]:
     return out
 
 
-def _materials(ctx: CommandContext, wo: WorkOrderRow) -> dict[uuid.UUID, WoMaterialRow]:
-    return issues.materials_by_id(ctx, wo)
-
-
 def void(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -> str:
     reason = dl.void_reason(body)
     doc = docs.load(ctx, FgReceiptRow, doc_id, expect_version=version)
@@ -385,18 +383,17 @@ def void(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
     if doc.status == docs.POSTED:
         date_guard.check(ctx, doc.doc_date, KIND)
         wo = _lock_work_order(ctx, doc)
-        if wo.status == work_orders.CLOSED:
-            work_orders.require_open(wo, f"作廢{LABEL}")
+        work_orders.require_not_closed(wo, f"作廢{LABEL}")
         taken = _taken(_backflushed(ctx, doc))
         issues.lock_materials(ctx, set(taken), doc.workspace_id)
-        materials = _materials(ctx, wo)
+        materials = issues.materials_by_id(ctx, wo)
         docs.ensure_voidable(issues.returned_blockers(taken, materials, LABEL))
         ledger.reverse_moves(ctx, KIND, doc.id)
         for material_id, qty in taken.items():
             m = materials[material_id]
             m.issued_qty = Decimal(m.issued_qty) - qty
             ctx.db.add(m)
-        work_orders.remove_completed(ctx, wo, Decimal(doc.qty))
+        work_orders.remove_completed(ctx, wo, Decimal(doc.qty), KIND)
         if wo.subcontract:
             subcontract.reverse_fee(ctx, doc)
     docs.mark_voided(ctx, doc, reason)
@@ -456,7 +453,7 @@ def _warnings(doc: FgReceiptRow, wo: WorkOrderRow | None, item: ItemRow | None) 
 def out(ctx: CommandContext, doc: FgReceiptRow) -> dict[str, Any]:
     wo = ctx.db.get(WorkOrderRow, {"workspace_id": doc.workspace_id, "id": doc.work_order_id})
     moves = _backflushed(ctx, doc)
-    materials = _materials(ctx, wo) if wo is not None else {}
+    materials = issues.materials_by_id(ctx, wo) if wo is not None else {}
     item_ids = {m.item_id for m in moves} | ({wo.item_id} if wo is not None else set())
     names = dl.Names(ctx).load(
         item_ids, {doc.warehouse_id}, {m.lot_id for m in moves if m.lot_id is not None}
