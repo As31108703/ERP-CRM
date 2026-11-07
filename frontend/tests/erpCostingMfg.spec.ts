@@ -23,6 +23,7 @@ const checks = (manufacturing: Record<string, unknown> | null = MFG_ON, over: Re
 const cols = (material: number, labor = 0, overhead = 0, subcontract = 0) => ({ material, labor, overhead, subcontract });
 const WO_S = { work_order_id: "wo-s", doc_no: "WO-202611-0001", item_id: "i-s", item_name: "半成品", open: cols(0), in: cols(100000, 60000, 30000), out: cols(100000, 60000, 30000), loss_minor: 0, end: cols(0), fg_qty: "10", hours: "6" };
 const WO_F = { work_order_id: "wo-f", doc_no: "WO-202611-0002", item_id: "i-f", item_name: "支架", open: cols(0), in: cols(134000, 20000, 10000), out: cols(96000, 20000, 10000), loss_minor: 0, end: cols(38000), fg_qty: "4", hours: "2" };
+const WO_LOSS = { work_order_id: "wo-x", doc_no: "WO-202611-0003", item_id: "i-f", item_name: "支架", open: cols(300), in: cols(0), out: cols(0), loss_minor: 300, end: cols(0), fg_qty: "0", hours: "0", notice: "工單 WO-202611-0003 本月沒有完工入庫，剩餘在製成本 3 元轉為生產損失" };
 
 function page(over: Record<string, unknown> = {}, modules: string[] = MFG_MODULES) {
   return retailBase({ [P]: PERIODS, ...over }, modules);
@@ -122,10 +123,10 @@ describe("cost close with manufacturing", () => {
         [`${P}/202611/checks`]: checks({ ...MFG_ON, conversion_defaults: { labor_minor: 10000, overhead_minor: 0 } }),
         [`${P}/202611/preview?labor_minor=10000&overhead_minor=0`]: {
           items: [],
-          work_orders: [WO_S, WO_F],
+          work_orders: [WO_S, WO_F, WO_LOSS],
           allocation: { basis: "material", notice: "本月沒有工時資料，改用材料成本比例分攤" },
         },
-        [`${P}/202611/work-orders/wo-f`]: {
+        [`${P}/202611/work-orders/wo-f?labor_minor=10000&overhead_minor=0`]: {
           moves: [
             { doc_kind: "mfg_issue", doc_id: "is1", doc_no: "IS-202611-0001", doc_date: "2026-11-03", label: "領料", qty: "6", value_minor: 114000 },
             { doc_kind: "mfg_fg_receipt", doc_id: "fg1", doc_no: "FG-202611-0001", doc_date: "2026-11-10", label: "完工轉出", qty: "4", value_minor: -126000 },
@@ -138,6 +139,7 @@ describe("cost close with manufacturing", () => {
     await wrapper.get("[data-testid=cost-next]").trigger("click");
     await settle();
     expect(wrapper.get("[data-testid=allocation-notice]").text()).toBe("本月沒有工時資料，改用材料成本比例分攤");
+    expect(wrapper.findAll("[data-testid=wo-cost-notice]").map((n) => n.text())).toEqual([WO_LOSS.notice]);
     const heads = wrapper.findAll("[data-testid=wo-cost-table] th").map((t) => t.text());
     for (const h of ["工單", "期初", "本月投入", "料", "工", "費", "委外", "轉出", "生產損失", "期末"]) expect(heads).toContain(h);
     const f = wrapper.get("[data-testid=wo-cost-row-wo-f]");

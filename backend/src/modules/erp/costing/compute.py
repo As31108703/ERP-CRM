@@ -1,11 +1,15 @@
 """月加權平均成本的計算（子專案 2 §5.6）：試算預覽與確認結算共用，這裡只讀不寫。
 
-全公司合併、不分倉庫；第一段沒有 BOM，所有商品同一階。依異動種類分類：
+全公司合併、不分倉庫。依異動種類分類：
 
 - 有估價的取得（`VALUED`）：`receipt`、`purchase_return`、`opening` 的 `inflow_value_minor`；
-- 以平均成本入帳的入庫（`AVG_IN`）：`count_gain`、`adjust_in`、`sales_return`、`store_return`；
-- 出庫（`OUT`）：`shipment`、`store_sale`、`count_loss`、`adjust_out`；
-- `transfer_in`／`transfer_out` 在全公司合併時相互抵銷，不參與。
+  完工入庫（`PRODUCED`，`fg_receipt`）也是有估價的取得，金額是工單計算的入庫成本
+  （`wo_cost`；作廢的完工入庫單原異動與反向異動都是 0）；
+- 以平均成本入帳的入庫（`AVG_IN`）：`count_gain`、`adjust_in`、`sales_return`、`store_return`、
+  `material_return`（退料）；
+- 出庫（`OUT`）：`shipment`、`store_sale`、`count_loss`、`adjust_out`、`issue`（領料、倒扣）；
+- `transfer_in`／`transfer_out` 與 `subcontract_out`／`subcontract_in`（發料到協力廠）在全公司
+  合併時相互抵銷，不參與。
 
 `avg = (期初金額 + 有估價取得金額) ÷ (期初數量 + 有估價取得數量)`（`Decimal`，取到小數 10 位，
 與 `cst_item_cost.avg_unit_cost` 相同）；分母不大於 0 時用最近一個已結算月份的平均成本，沒有就用 0，
@@ -15,7 +19,13 @@
 （依 `doc_date`、`id`）。期末存貨依倉庫類型 `round_half_up(該類期末數量 × avg)`，尾差放在數量最大的
 倉庫類型。作廢的單據原異動與反向異動各自計價，淨額為 0。
 
-全部是集合式 SQL（依商品、異動種類分組）加上每項商品一次的 Python 計算，沒有逐筆迴圈。
+**低階碼**：`levels(使用中 BOM 的邊 ∪ 本月有異動的工單的「主件 → 用料」)`，依層級由低到高，
+每一層先算主件在這一層的工單（用料都在較低層，平均成本已知），把完工入庫成本加到主件的取得，
+再算這一層商品的平均成本與每筆異動的成本（領料、退料依工單彙總，交給上一層的工單）。沒有 BOM 與
+工單時所有商品同一層，與第一段相同。工費以材料成本比例分攤時，權重是先以「不分攤工費」算一次
+得到的各工單材料成本（多階時半成品的平均成本不含本月工費，避免權重與分攤互相依賴）。
+
+全部是集合式 SQL（依商品、異動種類、工單分組）加上逐層、逐工單的 Python 計算，沒有逐筆迴圈。
 """
 
 import uuid
@@ -31,13 +41,19 @@ from src.core.problem import Problem
 from src.core.twd import decimal_context, round_half_up
 from src.modules.erp.common import docs, notices
 from src.modules.erp.common.qty import format_qty
+from src.modules.erp.costing import wo_cost
 from src.modules.erp.inventory.bundles import STOCKED_TYPES
 from src.modules.erp.inventory.warehouses import KINDS as WAREHOUSE_KINDS
+from src.modules.erp.manufacturing import graph
 
 VALUED = ("receipt", "purchase_return", "opening")
-AVG_IN = ("count_gain", "adjust_in", "sales_return", "store_return")
-OUT = ("shipment", "store_sale", "count_loss", "adjust_out")
+FG_RECEIPT = "fg_receipt"
+PRODUCED = (FG_RECEIPT,)
+AVG_IN = ("count_gain", "adjust_in", "sales_return", "store_return", "material_return")
+OUT = ("shipment", "store_sale", "count_loss", "adjust_out", "issue")
 AVG_COSTED = AVG_IN + OUT
+# 結算時寫 `cost_minor` 的異動種類（存貨金額增減 = sign(qty) × cost_minor）
+COST_WRITTEN = AVG_COSTED + PRODUCED
 AVG_PLACES = Decimal(1).scaleb(-10)
 # 事件 payload 的商品種類鍵（有庫存的商品種類）
 ITEM_TYPES = tuple(sorted(STOCKED_TYPES))
@@ -134,6 +150,10 @@ class ItemCost:
 class MonthCost:
     yyyymm: str
     items: dict[uuid.UUID, ItemCost]
+    # 工單成本與工費分攤（沒有工單時 orders 為空）
+    production: wo_cost.Production = field(
+        default_factory=lambda: wo_cost.Production(0, 0, wo_cost.Allocation(), [])
+    )
 
     def avg_map(self) -> dict[uuid.UUID, Decimal]:
         return {i: c.avg for i, c in self.items.items()}
@@ -192,14 +212,18 @@ def avg_params(avgs: dict[uuid.UUID, Decimal]) -> dict[str, Any]:
 def _costed(
     db: Session, company_id: uuid.UUID, yyyymm: str, avgs: dict[uuid.UUID, Decimal]
 ) -> list[Any]:
+    """(商品, 種類, 原因, 工單, 存貨金額增減)：領料、退料另依工單分組，其他異動的工單為 null。"""
     start, end = docs.month_range(yyyymm)
     return list(
         db.execute(
             text(
-                f"SELECT m.item_id, m.move_kind, m.reason, sum(sign(m.qty) * {COST_EXPR}) "
+                f"SELECT m.item_id, m.move_kind, m.reason, d.work_order_id, "
+                f"sum(sign(m.qty) * {COST_EXPR}) "
                 f"FROM inv_move m JOIN {AVG_TABLE} ON a.item_id = m.item_id "
+                f"{wo_cost.move_work_order_join('d')} "
                 "WHERE m.workspace_id = :c AND m.doc_date >= :s AND m.doc_date < :e "
-                "AND m.move_kind = ANY(:kinds) GROUP BY m.item_id, m.move_kind, m.reason"
+                "AND m.move_kind = ANY(:kinds) "
+                "GROUP BY m.item_id, m.move_kind, m.reason, d.work_order_id"
             ),
             {"c": company_id, "s": start, "e": end, "kinds": list(AVG_COSTED), **avg_params(avgs)},
         ).all()
@@ -208,21 +232,22 @@ def _costed(
 
 def _last_outflows(
     db: Session, company_id: uuid.UUID, yyyymm: str, item_ids: list[uuid.UUID]
-) -> dict[uuid.UUID, tuple[int, str, str | None]]:
-    """每項商品當月最後一筆出庫（依 `doc_date`、`id`）：(異動 id, 種類, 原因)。"""
+) -> dict[uuid.UUID, tuple[int, str, str | None, uuid.UUID | None]]:
+    """每項商品當月最後一筆出庫（依 `doc_date`、`id`）：(異動 id, 種類, 原因, 領料的工單)。"""
     if not item_ids:
         return {}
     start, end = docs.month_range(yyyymm)
     rows = db.execute(
         text(
-            "SELECT DISTINCT ON (item_id) item_id, id, move_kind, reason FROM inv_move "
-            "WHERE workspace_id = :c AND doc_date >= :s AND doc_date < :e AND qty < 0 "
-            "AND move_kind = ANY(:kinds) AND item_id = ANY(:items) "
-            "ORDER BY item_id, doc_date DESC, id DESC"
+            "SELECT DISTINCT ON (m.item_id) m.item_id, m.id, m.move_kind, m.reason, "
+            f"d.work_order_id FROM inv_move m {wo_cost.move_work_order_join('d')} "
+            "WHERE m.workspace_id = :c AND m.doc_date >= :s AND m.doc_date < :e AND m.qty < 0 "
+            "AND m.move_kind = ANY(:kinds) AND m.item_id = ANY(:items) "
+            "ORDER BY m.item_id, m.doc_date DESC, m.id DESC"
         ),
         {"c": company_id, "s": start, "e": end, "kinds": list(OUT), "items": item_ids},
     ).all()
-    return {r[0]: (int(r[1]), r[2], r[3]) for r in rows}
+    return {r[0]: (int(r[1]), r[2], r[3], r[4]) for r in rows}
 
 
 def _ending_qty_by_kind(
@@ -292,12 +317,34 @@ def _allocate_ending(cost: ItemCost, by_kind: dict[str, Decimal]) -> None:
     cost.ending_by_kind = out
 
 
-def compute(
-    db: Session, company_id: uuid.UUID, yyyymm: str, item_ids: list[uuid.UUID] | None = None
+def _not_ready(reason: str) -> Problem:
+    return Problem(409, "period_not_ready", reason, detail={"reasons": [reason]})
+
+
+def _levels(db: Session, company_id: uuid.UUID, inputs: wo_cost.Inputs) -> dict[uuid.UUID, int]:
+    """低階碼；沒有工單時全部同一層。工單用料形成循環時 409 `period_not_ready`。"""
+    if not inputs.orders:
+        return {}
+    edges = wo_cost.edges(db, company_id, inputs)
+    try:
+        return graph.levels(edges)
+    except ValueError:
+        reason = wo_cost.cycle_reason(db, company_id, inputs) or "工單用料形成循環"
+        raise _not_ready(reason) from None
+
+
+def _run(
+    db: Session,
+    company_id: uuid.UUID,
+    yyyymm: str,
+    prior: dict[uuid.UUID, tuple[Decimal, int, Decimal]],
+    month_rows: list[Any],
+    inputs: wo_cost.Inputs,
+    levels: dict[uuid.UUID, int],
+    alloc: wo_cost.Allocation,
+    conversion: tuple[int, int],
 ) -> MonthCost:
-    """`yyyymm` 的成本計算（不寫入）。`item_ids` 只算這些商品（明細鑽取用）。"""
-    prior = _prior(db, company_id, yyyymm, item_ids)
-    month_rows = _month_rows(db, company_id, yyyymm, item_ids)
+    """依低階碼由低到高：每一層先算工單（完工入庫成本加到主件），再算這一層商品的成本。"""
     ids = {r[0] for r in month_rows} | {i for i, (q, v, _a) in prior.items() if q != 0 or v != 0}
     info = _items(db, company_id, sorted(ids))
     items: dict[uuid.UUID, ItemCost] = {}
@@ -317,43 +364,124 @@ def compute(
             value = int(inflow or 0)
             cost.in_valued_value += value
             cost.value_by_kind[(kind, reason)] = cost.value_by_kind.get((kind, reason), 0) + value
+        elif kind in PRODUCED:
+            cost.in_valued_qty += q
+            cost.value_by_kind.setdefault((kind, reason), 0)
         elif kind in AVG_COSTED:
             needs_cost.add(item_id)
             if kind in AVG_IN:
                 cost.in_avg_qty += q
             else:
                 cost.out_qty -= q
-    for item_id, cost in items.items():
-        prior_avg = prior[item_id][2] if item_id in prior else None
-        cost.avg = _average(cost, prior_avg, item_id in needs_cost)
-    costed_avgs = {i: items[i].avg for i in needs_cost}
-    for item_id, kind, reason, value in (
-        _costed(db, company_id, yyyymm, costed_avgs) if costed_avgs else []
-    ):
-        cost = items[item_id]
-        v = int(value)
-        cost.value_by_kind[(kind, reason)] = cost.value_by_kind.get((kind, reason), 0) + v
-        if kind in AVG_IN:
-            cost.in_avg_value += v
-        else:
-            cost.out_value -= v
-    for cost in items.values():
-        cost.end_qty = cost.open_qty + cost.in_valued_qty + cost.in_avg_qty - cost.out_qty
-        cost.end_value = cost.open_value + cost.in_valued_value + cost.in_avg_value - cost.out_value
-    residual_ids = [i for i, c in items.items() if c.end_qty == 0 and c.end_value != 0]
-    for item_id, (move_id, kind, reason) in _last_outflows(
-        db, company_id, yyyymm, residual_ids
-    ).items():
-        cost = items[item_id]
-        delta = cost.end_value
-        cost.residual = (move_id, delta)
-        cost.value_by_kind[(kind, reason)] -= delta
-        cost.out_value += delta
-        cost.end_value = 0
+
+    def avg_of(item_id: uuid.UUID) -> Decimal:
+        if item_id in items:
+            return items[item_id].avg
+        return prior[item_id][2] if item_id in prior else _ZERO
+
+    item_levels: dict[int, list[uuid.UUID]] = {}
+    for item_id in sorted(items, key=str):
+        item_levels.setdefault(levels.get(item_id, 0), []).append(item_id)
+    wo_levels: dict[int, list[wo_cost.WoInput]] = {}
+    for wo in inputs.sorted_orders():
+        wo_levels.setdefault(levels.get(wo.item_id, 0), []).append(wo)
+    # 工單 → 材料 → 本月投入（領料 − 退料，分）
+    material: dict[uuid.UUID, dict[uuid.UUID, int]] = {}
+    results: list[wo_cost.WoResult] = []
+    month_end = wo_cost.month_end(yyyymm)
+    for level in sorted(set(item_levels) | set(wo_levels)):
+        for wo in wo_levels.get(level, []):
+            result = wo_cost.settle(wo, material.get(wo.id, {}), alloc, avg_of, month_end)
+            results.append(result)
+            produced = sum(wo_cost.total(cols) for cols in result.receipt_out.values())
+            if wo.receipts and wo.item_id in items:
+                cost = items[wo.item_id]
+                cost.in_valued_value += produced
+                key = (FG_RECEIPT, None)
+                cost.value_by_kind[key] = cost.value_by_kind.get(key, 0) + produced
+        level_items = item_levels.get(level, [])
+        for item_id in level_items:
+            prior_avg = prior[item_id][2] if item_id in prior else None
+            items[item_id].avg = _average(items[item_id], prior_avg, item_id in needs_cost)
+        costed_avgs = {i: items[i].avg for i in level_items if i in needs_cost}
+        for item_id, kind, reason, wo_id, value in (
+            _costed(db, company_id, yyyymm, costed_avgs) if costed_avgs else []
+        ):
+            cost = items[item_id]
+            v = int(value)
+            cost.value_by_kind[(kind, reason)] = cost.value_by_kind.get((kind, reason), 0) + v
+            if kind in AVG_IN:
+                cost.in_avg_value += v
+            else:
+                cost.out_value -= v
+            if wo_id is not None:
+                bucket = material.setdefault(wo_id, {})
+                bucket[item_id] = bucket.get(item_id, 0) - v
+        for item_id in level_items:
+            cost = items[item_id]
+            cost.end_qty = cost.open_qty + cost.in_valued_qty + cost.in_avg_qty - cost.out_qty
+            cost.end_value = (
+                cost.open_value + cost.in_valued_value + cost.in_avg_value - cost.out_value
+            )
+        residual_ids = [i for i in level_items if items[i].end_qty == 0 and items[i].end_value]
+        for item_id, (move_id, kind, reason, wo_id) in _last_outflows(
+            db, company_id, yyyymm, residual_ids
+        ).items():
+            cost = items[item_id]
+            delta = cost.end_value
+            cost.residual = (move_id, delta)
+            cost.value_by_kind[(kind, reason)] -= delta
+            cost.out_value += delta
+            cost.end_value = 0
+            if wo_id is not None:
+                bucket = material.setdefault(wo_id, {})
+                bucket[item_id] = bucket.get(item_id, 0) + delta
     by_kind = _ending_qty_by_kind(db, company_id, yyyymm, sorted(items))
     for item_id, cost in items.items():
         _allocate_ending(cost, by_kind.get(item_id, {}))
-    return MonthCost(yyyymm=yyyymm, items=items)
+    orders = sorted(
+        (r for r in results if r.has_cost()), key=lambda r: (r.input.doc_no, str(r.input.id))
+    )
+    production = wo_cost.Production(conversion[0], conversion[1], alloc, orders)
+    return MonthCost(yyyymm=yyyymm, items=items, production=production)
+
+
+def compute(
+    db: Session,
+    company_id: uuid.UUID,
+    yyyymm: str,
+    item_ids: list[uuid.UUID] | None = None,
+    *,
+    labor_minor: int = 0,
+    overhead_minor: int = 0,
+) -> MonthCost:
+    """`yyyymm` 的成本計算（不寫入）。`item_ids` 只算這些商品（明細鑽取用；其中有完工入庫的
+    商品時整月計算，因為入庫成本要逐層算出）。`labor_minor`、`overhead_minor` 是本月直接人工與
+    製造費用（分）。"""
+    month_rows = _month_rows(db, company_id, yyyymm, item_ids)
+    if item_ids is not None and any(r[1] in PRODUCED for r in month_rows):
+        full = compute(
+            db, company_id, yyyymm, labor_minor=labor_minor, overhead_minor=overhead_minor
+        )
+        wanted = set(item_ids)
+        items = {i: c for i, c in full.items.items() if i in wanted}
+        return MonthCost(yyyymm=yyyymm, items=items, production=full.production)
+    prior = _prior(db, company_id, yyyymm, item_ids)
+    if item_ids is None:
+        inputs = wo_cost.load(db, company_id, yyyymm)
+    else:
+        inputs = wo_cost.Inputs(yyyymm, {})
+    levels = _levels(db, company_id, inputs)
+    conversion = (labor_minor, overhead_minor)
+    weights: dict[uuid.UUID, int] | None = None
+    if wo_cost.basis_of(inputs, labor_minor, overhead_minor) == wo_cost.MATERIAL:
+        # 材料成本比例：先不分攤工費算一次，取各工單本月的材料成本當權重
+        first = _run(
+            db, company_id, yyyymm, prior, month_rows, inputs, levels, wo_cost.Allocation(), (0, 0)
+        )
+        weights = {r.input.id: r.in_["material"] for r in first.production.orders}
+    alloc = wo_cost.allocate(inputs, labor_minor, overhead_minor, weights)
+    return _run(db, company_id, yyyymm, prior, month_rows, inputs, levels, alloc, conversion)
 
 
 # --- 事件 payload -------------------------------------------------------------------------
@@ -368,7 +496,14 @@ def event_payload(month: MonthCost) -> dict[str, Any]:
 
     `cogs.store_sale` 是門市銷售扣掉門市退貨的淨額；`sales_returns` 是銷貨退回入庫的成本；
     `adjustments` 的 `count_gain` 為增加、`count_loss`、`scrap`、`sample` 為減少（都是正數），
-    `other` 是調整（其他原因）的淨額，存貨增加為正。製造相關鍵第一段固定為 0。"""
+    `other` 是調整（其他原因）的淨額，存貨增加為正。
+
+    製造（全部是分）：`issue_minor` 是全部工單的材料投入（領料 − 退料），`issue_by_type` 依被領用
+    材料的種類；`labor_minor`、`overhead_minor` 是實際分攤出去的合計；`subcontract_minor` 是委外
+    加工費；`fg_receipt_minor` 是完工入庫轉出合計，`fg_receipt_by_type` 依主件的種類；
+    `production_loss_minor`、`wip_opening_minor`、`wip_ending_minor`。恆等式：
+    `wip_opening + issue + labor + overhead + subcontract − fg_receipt − production_loss
+    == wip_ending`。"""
     shipment, store_sale, sales_returns = _by_type(), _by_type(), _by_type()
     adjustments = {reason: _by_type() for reason in ADJUST_REASONS}
     ending = {t: {k: 0 for k in WAREHOUSE_KINDS} for t in ITEM_TYPES}
@@ -394,6 +529,25 @@ def event_payload(month: MonthCost) -> dict[str, Any]:
                     adjustments[reason][t] -= value
         for kind, value in cost.ending_by_kind.items():
             ending[t][kind] += value
+    issue_by_type, fg_by_type = _by_type(), _by_type()
+    keys = ("issue", "labor", "overhead", "subcontract", "fg", "loss", "open", "end")
+    sums = dict.fromkeys(keys, 0)
+    for order in month.production.orders:
+        for item_id, value in order.material_by_item.items():
+            cost = month.items.get(item_id)
+            if cost is not None and cost.item_type in issue_by_type:
+                issue_by_type[cost.item_type] += value
+        fg = wo_cost.total(order.out)
+        if order.input.item_type in fg_by_type:
+            fg_by_type[order.input.item_type] += fg
+        sums["issue"] += order.in_["material"]
+        sums["labor"] += order.in_["labor"]
+        sums["overhead"] += order.in_["overhead"]
+        sums["subcontract"] += order.in_["subcontract"]
+        sums["fg"] += fg
+        sums["loss"] += order.loss
+        sums["open"] += wo_cost.total(order.input.open)
+        sums["end"] += wo_cost.total(order.end)
     return {
         "schema": 1,
         "yyyymm": month.yyyymm,
@@ -401,11 +555,14 @@ def event_payload(month: MonthCost) -> dict[str, Any]:
         "sales_returns": sales_returns,
         "adjustments": adjustments,
         "ending_inventory": ending,
-        "issue_minor": 0,
-        "fg_receipt_minor": 0,
-        "subcontract_minor": 0,
-        "production_loss_minor": 0,
-        "wip_ending_minor": 0,
-        "labor_minor": 0,
-        "overhead_minor": 0,
+        "issue_minor": sums["issue"],
+        "issue_by_type": issue_by_type,
+        "fg_receipt_minor": sums["fg"],
+        "fg_receipt_by_type": fg_by_type,
+        "subcontract_minor": sums["subcontract"],
+        "production_loss_minor": sums["loss"],
+        "wip_opening_minor": sums["open"],
+        "wip_ending_minor": sums["end"],
+        "labor_minor": sums["labor"],
+        "overhead_minor": sums["overhead"],
     }

@@ -123,7 +123,7 @@ def ledger(
         {
             **params,
             "valued": list(compute.VALUED),
-            "costed": list(compute.AVG_COSTED),
+            "costed": list(compute.COST_WRITTEN),
             "n": LEDGER_MAX + 1,
         },
     ).all()
