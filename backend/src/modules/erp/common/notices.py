@@ -18,10 +18,12 @@ OVER_RECEIPT = "over_receipt"
 MONTH_END_NEGATIVE = "month_end_negative"
 NO_COST_DATA = "no_cost_data"
 NEGATIVE_AVG_COST = "negative_avg_cost"
+OVER_COMPLETION = "over_completion"
 
 LABELS: dict[str, str] = {
     OVER_RECEIPT: "這次進貨的數量超過採購量，仍可過帳。",
     MONTH_END_NEGATIVE: "單據月份的月底庫存會變成負數，成本結算前請處理。",
+    OVER_COMPLETION: "累計完工數量超過工單的計畫數量，仍可入庫。",
     NO_COST_DATA: "沒有成本資料：這個月有出庫，但從來沒有進貨或期初成本，出庫成本會是 0。",
     NEGATIVE_AVG_COST: (
         "平均成本是負數：月初存貨加上本月進貨的金額小於 0（常見於進貨退出的金額大於剩下的存貨），"

@@ -185,7 +185,11 @@ def test_status_machine(owner: ErpUser):
     assert owner.verb(WORK_ORDERS, wo, "release").status_code == 200
     doc = owner.doc(WORK_ORDERS, wo)
     assert (doc["status"], doc["status_label"], doc["next_action"]) == ("released", "已下達", None)
-    assert doc["create_actions"] == [{"kind": "mfg_issue", "label": "領料"}]
+    # 還有沒領的料：領料排在完工入庫之前
+    assert doc["create_actions"] == [
+        {"kind": "mfg_issue", "label": "領料"},
+        {"kind": "mfg_fg_receipt", "label": "完工入庫"},
+    ]
     assert [a["verb"] for a in doc["secondary_actions"]] == ["complete", "close"]
     # 下達後不能修改
     res = owner.update_doc(WORK_ORDERS, wo, {"materials": [{"item_id": x, "line_qty": "3"}]})
@@ -196,6 +200,7 @@ def test_status_machine(owner: ErpUser):
     assert (doc["status"], doc["status_label"]) == ("in_progress", "生產中")
     assert doc["create_actions"] == [
         {"kind": "mfg_issue", "label": "領料"},
+        {"kind": "mfg_fg_receipt", "label": "完工入庫"},
         {"kind": "mfg_material_return", "label": "退料"},
     ]
     # 完工數量不足而沒有原因

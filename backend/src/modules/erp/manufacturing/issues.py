@@ -317,10 +317,18 @@ def _returned_blockers(
     taken: dict[uuid.UUID, Decimal] = {}
     for r in rows:
         taken[r.wo_material_id] = taken.get(r.wo_material_id, Decimal(0)) + Decimal(r.qty)
+    return returned_blockers(taken, materials, "領料單")
+
+
+def returned_blockers(
+    taken: dict[uuid.UUID, Decimal], materials: dict[uuid.UUID, WoMaterialRow], label: str
+) -> list[docs.VoidBlocker]:
+    """扣回 `taken`（用料 id → 這張單領出的量）會讓某項材料的已領少於已退時，不能作廢
+    這張 `label`（領料單、完工入庫單的倒扣料共用）。"""
     for material_id, qty in taken.items():
         m = materials.get(material_id)
         if m is not None and Decimal(m.issued_qty) - qty < Decimal(m.returned_qty):
-            return [docs.VoidBlocker("這張領料單的材料已經有退料，請先作廢退料單再作廢領料單")]
+            return [docs.VoidBlocker(f"這張{label}的材料已經有退料，請先作廢退料單再作廢{label}")]
     return []
 
 

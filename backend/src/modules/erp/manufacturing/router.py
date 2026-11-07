@@ -5,18 +5,23 @@
 - `GET …/boms/{id}`（含 `lines`、主件與元件的編號、名稱、單位，以及依身分過濾的動作）
 - `POST …/boms`、`PATCH …/boms/{id}`、`POST …/boms/{id}/activate|deactivate|copy`
   （後四者需要 `If-Match-Record`）
+- `GET …/daily-report?from=&to=&format=json|xlsx` → 生產日報表（見 `daily_report`；區間最多
+  92 天，否則 422 `payload_invalid`；`format=xlsx` 下載試算表）
 
 讀取需要 `manufacturing:read`，寫入需要 `manufacturing:write`。模擬版的路徑
 `POST /api/v1/manufacturing/boms` 相同：正式模式的 router 先掛（`app.create_app`），所以
 正式模式由這裡處理；模擬版的 `bom.create`、`workOrder.*` 命令在正式模式一律 404。
 """
 
+from datetime import date
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query, Response
 
-from src.modules.erp.common import master
-from src.modules.erp.manufacturing import boms, explode
+from src.core.problem import Problem
+from src.modules.erp.common import master, routes
+from src.modules.erp.costing import reports
+from src.modules.erp.manufacturing import boms, daily_report, explode
 from src.platform import commands
 from src.platform.commands import Command
 from src.platform.context import CommandContext
@@ -77,3 +82,25 @@ _add("/boms/{rid}", "PATCH", "mfg_bom.update", boms.update_bom, versioned=True)
 _add("/boms/{rid}/activate", "POST", "mfg_bom.activate", boms.activate_bom, versioned=True)
 _add("/boms/{rid}/deactivate", "POST", "mfg_bom.deactivate", boms.deactivate_bom, versioned=True)
 _add("/boms/{rid}/copy", "POST", "mfg_bom.copy", boms.copy_bom, versioned=True)
+
+
+def _report_date(value: str | None) -> date:
+    if value is None or value == "":
+        raise Problem(422, "query_invalid", "請選擇日期區間")
+    return routes.parse_date(value, "query_invalid", "查詢條件不正確")
+
+
+@router.get("/daily-report", dependencies=[Gate], response_model=None)
+def read_daily_report(
+    ctx: CommandContext = Read,
+    from_: str | None = Query(None, alias="from"),
+    to: str | None = None,
+    format: str | None = None,
+) -> dict[str, Any] | Response:
+    master.require_module(ctx, MODULE)
+    kind = reports.report_format(format)
+    data = daily_report.report(ctx, _report_date(from_), _report_date(to))
+    if kind == "xlsx":
+        name = f"生產日報表_{data['from']}_{data['to']}.xlsx"
+        return reports.download(daily_report.xlsx(data), "daily-report.xlsx", name)
+    return data

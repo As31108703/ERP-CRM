@@ -5,6 +5,7 @@
 - 工單 `/api/v1/manufacturing/work-orders`（`work_order.*`：`release`、`complete`、`close`、`void`）
 - 領料單 `/api/v1/manufacturing/issues`（`material_issue.*`：`post`、`void`）
 - 退料單 `/api/v1/manufacturing/returns`（`material_return.*`：`post`、`void`）
+- 完工入庫單 `/api/v1/manufacturing/fg-receipts`（`fg_receipt.*`：`post`、`void`）
 
 模擬版有同路徑的 `POST /work-orders` 與 `POST /work-orders/{id}/complete`：正式模式的 router
 先掛（`app.create_app`），所以正式模式由這裡處理；模擬版其餘的工單路由在正式模式照舊 404。
@@ -15,8 +16,13 @@ from typing import Any
 from fastapi import APIRouter
 
 from src.modules.erp.common import routes
-from src.modules.erp.manufacturing import issues, material_returns, work_orders
-from src.modules.erp.manufacturing.wo_entity import IssueRow, MaterialReturnRow, WorkOrderRow
+from src.modules.erp.manufacturing import fg_receipts, issues, material_returns, work_orders
+from src.modules.erp.manufacturing.wo_entity import (
+    FgReceiptRow,
+    IssueRow,
+    MaterialReturnRow,
+    WorkOrderRow,
+)
 from src.platform import commands
 from src.platform.commands import Command
 
@@ -39,6 +45,10 @@ commands.register_production(
     Command("material_return.update", WRITE, "update", label="修改退料單"),
     Command("material_return.post", WRITE, "transition", label="過帳退料單"),
     Command("material_return.void", WRITE, "transition", label="作廢退料單"),
+    Command("fg_receipt.create", WRITE, "create", label="新增完工入庫單"),
+    Command("fg_receipt.update", WRITE, "update", label="修改完工入庫單"),
+    Command("fg_receipt.post", WRITE, "transition", label="確認完工入庫"),
+    Command("fg_receipt.void", WRITE, "transition", label="作廢完工入庫單"),
 )
 
 router = APIRouter(prefix="/api/v1/manufacturing")
@@ -71,3 +81,4 @@ _mount(
 )
 _mount("/issues", issues.PREFIX, IssueRow, issues, ("post", "void"))
 _mount("/returns", material_returns.PREFIX, MaterialReturnRow, material_returns, ("post", "void"))
+_mount("/fg-receipts", fg_receipts.PREFIX, FgReceiptRow, fg_receipts, ("post", "void"))
