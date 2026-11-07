@@ -253,7 +253,7 @@ def send(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
     date_guard.check(ctx, doc.doc_date, KIND)
     doc.status = SENT
     doc.posted_at = ctx.now
-    doc.posted_by = docs._account_id(ctx)
+    doc.posted_by = docs.account_id(ctx)
     docs.touch(ctx, doc)
     return str(doc.id)
 
@@ -308,7 +308,7 @@ def revise(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int)
         notes=doc.notes,
         source_kind=KIND,
         source_id=doc.id,
-        created_by=docs._account_id(ctx),
+        created_by=docs.account_id(ctx),
         created_at=ctx.now,
         updated_at=ctx.now,
         customer_id=doc.customer_id,

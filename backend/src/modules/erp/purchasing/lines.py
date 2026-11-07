@@ -29,7 +29,7 @@ from src.core.tax import TAX_TYPES, add_tax
 from src.core.twd import round_dollars, round_half_up
 from src.modules.crm import records as crm_records
 from src.modules.crm.entity import CrmRecordRow
-from src.modules.erp.common import docs, master, pricing
+from src.modules.erp.common import docs, master, pricing, reversal
 from src.modules.erp.common.qty import format_qty, parse_qty
 from src.modules.erp.inventory import doc_lines as dl
 from src.modules.erp.inventory import ledger, lots
@@ -37,9 +37,7 @@ from src.modules.erp.inventory.entity import ItemRow, WarehouseRow
 from src.modules.erp.inventory.ledger_entity import LotRow
 from src.modules.erp.parties.entity import ProfileRow
 from src.modules.erp.parties.service import find_profile
-from src.platform import events
 from src.platform.context import CommandContext
-from src.platform.events import BusinessEventRow
 
 MODULE = "purchasing"
 DESCRIPTION_MAX = 200
@@ -452,33 +450,14 @@ def event_payload(
 
 def emit_reversal(ctx: CommandContext, doc: Any, event_type: str) -> int | None:
     """作廢：找到單據的原事件，寫一筆金額與數量取負、`reversal: true` 的同型別事件。"""
-    company = ctx.require_workspace()
-    original = ctx.db.execute(
-        select(BusinessEventRow)
-        .where(BusinessEventRow.company_id == company.id)
-        .where(BusinessEventRow.event_type == event_type)
-        .where(BusinessEventRow.doc_kind == docs.table_of(doc).kind)
-        .where(BusinessEventRow.doc_id == doc.id)
-        .where(BusinessEventRow.reverses_event_id.is_(None))  # type: ignore[union-attr]
-        .order_by(BusinessEventRow.id.desc())  # type: ignore[attr-defined]
-        .limit(1)
-    ).scalar_one_or_none()
-    if original is None:
-        return None
-    payload = dict(original.payload)
-    payload["net_by_tax"] = {k: -v for k, v in payload["net_by_tax"].items()}
-    payload["tax"] = -payload["tax"]
-    payload["total"] = -payload["total"]
-    payload["lines"] = [
-        {**line, "qty": format_qty(-Decimal(line["qty"])), "net": -line["net"]}
-        for line in payload["lines"]
-    ]
-    payload["reversal"] = True
-    return events.emit(
-        ctx,
-        event_type,
-        dl.doc_ref(doc),
-        payload,
-        reverses_event_id=original.id,
-        occurred_on=doc.doc_date,
-    )
+
+    def negate(payload: dict[str, Any]) -> None:
+        payload["net_by_tax"] = {k: -v for k, v in payload["net_by_tax"].items()}
+        payload["tax"] = -payload["tax"]
+        payload["total"] = -payload["total"]
+        payload["lines"] = [
+            {**line, "qty": format_qty(-Decimal(line["qty"])), "net": -line["net"]}
+            for line in payload["lines"]
+        ]
+
+    return reversal.emit_reversal(ctx, doc, event_type, negate)
