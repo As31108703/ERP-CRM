@@ -32,7 +32,7 @@ SOURCE = "mfg_work_order"
 FEE_EVENT = "purchasing.subcontract_fee_posted"
 SUPPLIER = "精工電鍍"
 HOUSE = "精工電鍍（委外）"
-CONSUMED = "材料已被完工入庫倒扣，請先作廢完工入庫單"
+CONSUMED = "協力廠倉的材料已被完工入庫倒扣或調出，請先作廢那張完工入庫單或把材料調回協力廠倉"
 
 
 @dataclass

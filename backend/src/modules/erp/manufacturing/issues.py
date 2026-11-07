@@ -54,7 +54,7 @@ HEADER_KEYS = {"doc_date", "notes", "warehouse_id", "over_issue_reason", "lines"
 CREATE_KEYS = HEADER_KEYS | {"work_order_id", "source_kind", "source_id"}
 LINE_KEYS = {"wo_material_id", "qty", "lot_no", "lot_id"}
 SEND_LABEL = "發料到協力廠"
-CONSUMED_REASON = "材料已被完工入庫倒扣，請先作廢完工入庫單"
+CONSUMED_REASON = "協力廠倉的材料已被完工入庫倒扣或調出，請先作廢那張完工入庫單或把材料調回協力廠倉"
 
 docs.register_doc_table(KIND, IssueRow, code="MI", label="領料單", action_prefix=PREFIX)
 audit.register_table(
