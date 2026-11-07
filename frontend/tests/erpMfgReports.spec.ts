@@ -23,7 +23,11 @@ const WIP_ROWS = {
     { yyyymm: "202611", work_order_id: "wo-f", doc_no: "WO-202611-0002", item_name: "支架", open: cols(0), in: cols(134000, 20000, 10000), out: cols(96000, 20000, 10000), loss_minor: 0, end: cols(38000) },
     { yyyymm: "202612", work_order_id: "wo-f", doc_no: "WO-202611-0002", item_name: "支架", open: cols(38000), in: cols(76000, 10000, 0, 30000), out: cols(114000, 10000, 0, 30000), loss_minor: 0, end: cols(0) },
   ],
+  footnote: "金額單位為元；料、工、費、委外分別是直接材料、直接人工、製造費用、委外加工費。只列已結算的月份。（後端）",
 };
+
+/** 日報表的欄位說明由後端給（`daily_report.FOOTNOTE`），前端不另存一份。 */
+const DAILY_NOTE = "本報表欄位依一般實務設計，法定格式未查到明確規定。（後端）";
 
 const DAYS = {
   days: [
@@ -41,6 +45,7 @@ const DAYS = {
       ],
     },
   ],
+  footnote: DAILY_NOTE,
 };
 
 function stubDownload(): void {
@@ -69,6 +74,8 @@ describe("erp manufacturing reports", () => {
     expect(rows[0].get("[data-testid=wip-end]").text()).toBe("NT$ 380.00");
     expect(rows[1].text()).toContain("NT$ 300.00"); // 12 月委外投入
     expect(rows[1].get("[data-testid=wip-end]").text()).toBe("NT$ 0.00");
+    // 欄位說明照後端的 footnote 原文
+    expect(wrapper.get("[data-testid=wip-footnote]").text()).toBe(WIP_ROWS.footnote);
     expect(wrapper.get("[data-testid=wip-print]").attributes("href")).toBe(`/erp/manufacturing/wip-ledger/print?${Q}`);
     await wrapper.get("[data-testid=wip-xlsx]").trigger("click");
     await settle();
@@ -78,7 +85,7 @@ describe("erp manufacturing reports", () => {
   });
 
   it("wip ledger month inputs become YYYYMM", async () => {
-    const fetchMock = stubApi(mfg("owner", { [`${WIP}?from=202611&to=202611&format=json`]: { rows: [] }, [`${WIP}?from=202610&to=202611&format=json`]: WIP_ROWS }));
+    const fetchMock = stubApi(mfg("owner", { [`${WIP}?from=202611&to=202611&format=json`]: { rows: [], footnote: WIP_ROWS.footnote }, [`${WIP}?from=202610&to=202611&format=json`]: WIP_ROWS }));
     const { wrapper } = await mountApp("/erp/manufacturing/wip-ledger?from=202611&to=202611");
     expect(wrapper.text()).toContain("沒有已結算的工單成本");
     await wrapper.get("[data-testid=wip-from]").setValue("2026-10");
@@ -96,6 +103,7 @@ describe("erp manufacturing reports", () => {
     const sheet = wrapper.get("[data-testid=wip-print-sheet]").text();
     expect(sheet).toContain("在製品明細帳");
     expect(sheet).toContain("2026 年 11 月 至 2026 年 12 月");
+    expect(wrapper.get("[data-testid=wip-print-footnote]").text()).toBe(WIP_ROWS.footnote);
     await wrapper.get("[data-testid=wip-print-button]").trigger("click");
     expect(print).toHaveBeenCalled();
   });
@@ -121,7 +129,7 @@ describe("erp manufacturing reports", () => {
     expect(s.text()).toContain("6");
     expect(f.get("[data-testid=daily-issued]").text()).toBe("半成品 4 個、鋼料 4 公斤");
     expect(f.get("a").attributes("href")).toBe("/erp/manufacturing/work-orders/wo-f");
-    expect(wrapper.get("[data-testid=daily-footnote]").text()).toBe("本報表欄位依一般實務設計，法定格式未查到明確規定。");
+    expect(wrapper.get("[data-testid=daily-footnote]").text()).toBe(DAILY_NOTE);
     expect(wrapper.get("[data-testid=daily-print]").attributes("href")).toBe(`/erp/manufacturing/daily-report/print?${Q}`);
     await wrapper.get("[data-testid=daily-xlsx]").trigger("click");
     await settle();
@@ -181,7 +189,7 @@ describe("erp manufacturing reports", () => {
     const sheet = wrapper.get("[data-testid=daily-print-sheet]");
     expect(sheet.text()).toContain("2026-11-03");
     expect(sheet.text()).toContain("2026-11-04");
-    expect(sheet.get("[data-testid=daily-print-footnote]").text()).toBe("本報表欄位依一般實務設計，法定格式未查到明確規定。");
+    expect(sheet.get("[data-testid=daily-print-footnote]").text()).toBe(DAILY_NOTE);
     await wrapper.get("[data-testid=daily-print-button]").trigger("click");
     expect(print).toHaveBeenCalled();
   });

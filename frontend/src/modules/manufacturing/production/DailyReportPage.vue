@@ -8,7 +8,7 @@ import { erpErrorMessage } from "../../shared/production/errors";
 import { fmtQty } from "../../shared/production/qty";
 import { docPath } from "../../shared/production/routes";
 import "../../shared/production/erp.css";
-import { DAILY_REPORT_FOOTNOTE, dailyXlsxUrl, fetchDailyReport, materialsText, rangeError, reportQuery, todayIso, type DailyQuery } from "./mfgReports";
+import { dailyXlsxUrl, fetchDailyReport, materialsText, rangeError, reportQuery, todayIso, type DailyQuery } from "./mfgReports";
 
 /**
  * 生產日報表：依日期列出每張工單當天的領料（含倒扣料）、發料到協力廠、退料、完工數量與工時。
@@ -95,7 +95,7 @@ onMounted(() => void load());
         </section>
       </template>
       <p v-else-if="loading" class="ppage__meta">讀取中…</p>
-      <p class="ppage__meta" data-testid="daily-footnote">{{ DAILY_REPORT_FOOTNOTE }}</p>
+      <p v-if="data?.footnote" class="ppage__meta" data-testid="daily-footnote">{{ data.footnote }}</p>
     </section>
   </div>
 </template>

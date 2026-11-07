@@ -727,7 +727,11 @@ export interface WoMaterialOut {
   returned_qty: string;
   sent_qty: string;
   notes?: string | null;
+  /** 這張工單領出、還沒退回的批號與可退量（不是批號商品或委外工單時是空清單）。 */
+  returnable_lots?: ReturnableLot[];
 }
+
+export interface ReturnableLot { lot_no: string | null; qty: string }
 
 /** MRP 建議的一列（`GET /api/v1/manufacturing/mrp/runs/latest`）。`kind` 是補貨方式：`buy`、`make`、`subcontract`。 */
 export interface MrpLine {
@@ -835,4 +839,6 @@ export interface DailyReportRow {
 
 export interface DailyReport {
   days: { date: string; rows: DailyReportRow[] }[];
+  /** 報表的欄位說明（後端 `daily_report.FOOTNOTE`，XLSX 最後一列同一句）。 */
+  footnote: string | null;
 }

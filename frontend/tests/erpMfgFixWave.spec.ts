@@ -430,12 +430,23 @@ describe("SP2B fix wave: issue and return pages (M4, M9, I3)", () => {
     });
   }
   const lotItems = { "/api/v1/inventory/items?lot_tracked=true&limit=1": { items: [{ id: "i-x" }], next_cursor: null } };
+  /** 工單用料帶後端的可退批號（`returnable_lots`）。 */
+  const woWithLots = {
+    [`${WO}/w1`]: workOrder({
+      status: "in_progress",
+      materials: [material({ issued_qty: "5", returnable_lots: [{ lot_no: "L1", qty: "2.0000" }, { lot_no: "L2", qty: "1.5000" }] })],
+    }),
+  };
 
   it("return page sends no lines when untouched and the edited lines when changed", async () => {
-    const fetchMock = stubApi(mfg({ ...lotItems, [`${RETURNS}/mr1`]: returnDoc(), [`PATCH ${RETURNS}/mr1`]: { result: "mr1" } }));
+    const fetchMock = stubApi(mfg({ ...lotItems, ...woWithLots, [`${RETURNS}/mr1`]: returnDoc(), [`PATCH ${RETURNS}/mr1`]: { result: "mr1" } }));
     const { wrapper } = await mountApp("/erp/manufacturing/returns/mr1");
     await settle();
-    expect(wrapper.get("[data-testid=return-lot-hint]").text()).toContain("這張工單已確認的領料單實際領出的批號");
+    expect(wrapper.get("[data-testid=return-lot-hint]").text()).toContain("這張工單領出、還沒退回的批號");
+    // 批號從後端給的可退批號選，並顯示各自的可退量
+    const lot = wrapper.get("[data-testid=mline-lot-0]");
+    expect(lot.element.tagName).toBe("SELECT");
+    expect(lot.findAll("option").map((o) => o.text())).toEqual(["（請選擇批號）", "L1（可退 2 公斤）", "L2（可退 1.5 公斤）"]);
     await wrapper.get("[data-testid=hdr-notes]").setValue("剩料");
     await wrapper.get("[data-testid=doc-save]").trigger("click");
     await settle();
@@ -451,7 +462,7 @@ describe("SP2B fix wave: issue and return pages (M4, M9, I3)", () => {
   });
 
   it("a material issued from two lots splits into two return lines", async () => {
-    const fetchMock = stubApi(mfg({ ...lotItems, [`${RETURNS}/mr1`]: returnDoc(), [`PATCH ${RETURNS}/mr1`]: { result: "mr1" } }));
+    const fetchMock = stubApi(mfg({ ...lotItems, ...woWithLots, [`${RETURNS}/mr1`]: returnDoc(), [`PATCH ${RETURNS}/mr1`]: { result: "mr1" } }));
     const { wrapper } = await mountApp("/erp/manufacturing/returns/mr1");
     await settle();
     await wrapper.get("[data-testid=mline-qty-0]").setValue("2");
@@ -469,7 +480,7 @@ describe("SP2B fix wave: issue and return pages (M4, M9, I3)", () => {
     ]);
   });
 
-  it("a lot this work order did not issue shows the backend message verbatim", async () => {
+  it("without the work order's lots the lot is typed and lot_missing shows verbatim", async () => {
     stubApi(
       mfg({
         ...lotItems,
@@ -479,10 +490,36 @@ describe("SP2B fix wave: issue and return pages (M4, M9, I3)", () => {
     );
     const { wrapper } = await mountApp("/erp/manufacturing/returns/mr1");
     await settle();
+    // 讀不到工單（這裡沒有模擬）時說明，並改成直接輸入批號
+    expect(wrapper.get("[data-testid=return-lots-error]").text()).toContain("讀不到工單的可退批號");
+    expect(wrapper.get("[data-testid=mline-lot-0]").element.tagName).toBe("INPUT");
     await wrapper.get("[data-testid=mline-lot-0]").setValue("ZZ");
     await wrapper.get("[data-testid=doc-save]").trigger("click");
     await settle();
     expect(wrapper.get("[data-testid=doc-error]").text()).toBe("找不到這個批號（後端）");
+  });
+});
+
+describe("SP2B fix wave: subcontract returns", () => {
+  it("a return on a subcontract work order shows the backend rejection verbatim", async () => {
+    stubApi(
+      mfg({
+        "/api/v1/manufacturing/returns/mr2": docOut("mfg_material_return", "mr2", {
+          doc_no: "MR-202611-0002",
+          work_order_id: "w2",
+          warehouse_id: "wh1",
+          lines: [{ id: "r1", wo_material_id: "m1", item_id: "i-x", item_code: "X001", item_name: "鋼料", unit: "公斤", qty: "1", lot_id: null, lot_no: null }],
+          next_action: { verb: "post", label: "確認退料" },
+        }),
+        [`${WO}/w2`]: workOrder({ id: "w2", status: "in_progress", subcontract: true, materials: [material({ returnable_lots: [] })] }),
+        "POST /api/v1/manufacturing/returns/mr2/post": err(422, "payload_invalid", "協力廠的剩料請用調撥單從「精工電鍍（委外）」倉調回"),
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/manufacturing/returns/mr2");
+    await settle();
+    await wrapper.get("[data-testid=doc-primary]").trigger("click");
+    await settle();
+    expect(wrapper.get("[data-testid=doc-error]").text()).toBe("協力廠的剩料請用調撥單從「精工電鍍（委外）」倉調回");
   });
 });
 
