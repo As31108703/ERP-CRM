@@ -28,7 +28,6 @@ import uuid
 from datetime import date
 from decimal import Decimal
 from typing import Any
-from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy import text
@@ -271,28 +270,11 @@ def read_estimates(ctx: CommandContext = CostRead, item_ids: str | None = None) 
 
 # --- 報表 -------------------------------------------------------------------------------
 
-_FORMAT_RE = re.compile(r"json|xlsx", re.ASCII)
-
-
-def _format(value: str | None) -> str:
-    if value is None or value == "":
-        return "json"
-    if _FORMAT_RE.fullmatch(value) is None:
-        raise _query_invalid()
-    return value
-
 
 def _date(value: str | None) -> date | None:
     if value is None or value == "":
         return None
     return routes.parse_date(value, "query_invalid", "查詢條件不正確")
-
-
-def _download(content: bytes, ascii_name: str, name: str) -> Response:
-    disposition = f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name)}"
-    return Response(
-        content, media_type=reports.XLSX_MEDIA_TYPE, headers={"Content-Disposition": disposition}
-    )
 
 
 @reports_router.get("/ledger", dependencies=[Gate], response_model=None)
@@ -306,7 +288,7 @@ def read_ledger(
     format: str | None = None,
 ) -> dict[str, Any] | Response:
     master.require_module(ctx, MODULE)
-    kind = _format(format)
+    kind = reports.report_format(format)
     item = parse_id(item_id) if item_id else None
     house = parse_id(warehouse_id) if warehouse_id else None
     if (item_id and item is None) or (warehouse_id and house is None):
@@ -325,7 +307,7 @@ def read_ledger(
     )
     if kind == "xlsx":
         content = reports.ledger_xlsx(data, with_cost=can_see_cost(ctx))
-        return _download(content, "inventory-ledger.xlsx", "存貨明細帳.xlsx")
+        return reports.download(content, "inventory-ledger.xlsx", "存貨明細帳.xlsx")
     return data
 
 
@@ -334,11 +316,11 @@ def read_stock_status(
     ctx: CommandContext = StockRead, format: str | None = None
 ) -> dict[str, Any] | Response:
     master.require_module(ctx, MODULE)
-    kind = _format(format)
+    kind = reports.report_format(format)
     data = reports.stock_status(ctx)
     if kind == "xlsx":
         content = reports.stock_status_xlsx(data, with_cost=can_see_cost(ctx))
-        return _download(content, "stock-status.xlsx", "庫存現況.xlsx")
+        return reports.download(content, "stock-status.xlsx", "庫存現況.xlsx")
     return data
 
 

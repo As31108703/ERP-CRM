@@ -1,4 +1,4 @@
-"""工單、工單用料、領料單與退料單的資料列（子專案 2 §5.9；單據共同欄位見 `common.docs`）。"""
+"""工單、工單用料、領料、退料與完工入庫單的資料列（子專案 2 §5.9；共同欄位見 `common.docs`）。"""
 
 import uuid
 from datetime import date
@@ -86,3 +86,23 @@ class MaterialReturnLineRow(DocLine, table=True):
     qty: Decimal = _qty()  # type: ignore[assignment]
     lot_no: str | None = None
     lot_id: uuid.UUID | None = None
+
+
+class FgReceiptRow(DocHeader, table=True):
+    """完工入庫單：一張只入一個工單的主件（沒有明細表）；委外欄位的金額是「元」。"""
+
+    __tablename__ = "mfg_fg_receipt"
+
+    work_order_id: uuid.UUID
+    qty: Decimal = _qty()  # type: ignore[assignment]
+    labor_hours: Decimal | None = Field(default=None, sa_type=Numeric(10, 2))  # type: ignore[call-overload]
+    warehouse_id: uuid.UUID
+    lot_no: str | None = None
+    expiry_date: date | None = None
+    lot_id: uuid.UUID | None = None
+    fee_net: int | None = Field(default=None, sa_type=BigInteger)  # type: ignore[call-overload]
+    fee_tax_type: str | None = None
+    fee_tax: int | None = Field(default=None, sa_type=BigInteger)  # type: ignore[call-overload]
+    fee_total: int | None = Field(default=None, sa_type=BigInteger)  # type: ignore[call-overload]
+    supplier_invoice_no: str | None = None
+    supplier_invoice_date: date | None = None

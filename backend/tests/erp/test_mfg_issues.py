@@ -296,7 +296,12 @@ def test_permissions(make_prod_client, prod_engine: Engine):
     wo = keeper.work_order(fg, "2")
     issue = keeper.issue(wo)
     doc = keeper.doc(WORK_ORDERS, wo)
-    assert [a["kind"] for a in doc["create_actions"]] == ["mfg_issue", "mfg_material_return"]
+    # 已領足：完工入庫排第一
+    assert [a["kind"] for a in doc["create_actions"]] == [
+        "mfg_fg_receipt",
+        "mfg_issue",
+        "mfg_material_return",
+    ]
     assert [a["verb"] for a in doc["secondary_actions"]] == ["complete", "close"]
 
     bookkeeper = ErpUser(app.app, prod_engine, "bk@example.com")

@@ -45,6 +45,8 @@ BOMS = "/api/v1/manufacturing/boms"
 WORK_ORDERS = "/api/v1/manufacturing/work-orders"
 ISSUES = "/api/v1/manufacturing/issues"
 MAT_RETURNS = "/api/v1/manufacturing/returns"
+FG_RECEIPTS = "/api/v1/manufacturing/fg-receipts"
+DAILY_REPORT = "/api/v1/manufacturing/daily-report"
 
 
 class ErpUser(User):
@@ -308,6 +310,18 @@ class ErpUser(User):
             body["lines"] = lines
         doc_id = self.create_doc(ISSUES, body)
         res = self.verb(ISSUES, doc_id, "post")
+        assert res.status_code == 200, res.text
+        return doc_id
+
+    # --- 完工入庫（第二段 Task 5） ------------------------------------------------------
+
+    def fg_receipt(self, wo_id: str, qty: str, *, hours: str | None = None, **fields: Any) -> str:
+        """由工單建立完工入庫單並過帳（`fields` 是其他表頭欄位，例如 `lot_no`）；回傳單據 id。"""
+        body: dict[str, Any] = {"source_kind": "mfg_work_order", "source_id": wo_id, "qty": qty}
+        if hours is not None:
+            body["labor_hours"] = hours
+        doc_id = self.create_doc(FG_RECEIPTS, {**body, **fields})
+        res = self.verb(FG_RECEIPTS, doc_id, "post")
         assert res.status_code == 200, res.text
         return doc_id
 
