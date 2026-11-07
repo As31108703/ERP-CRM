@@ -3,6 +3,7 @@ import { ref } from "vue";
 import type { DocConfig } from "../../shared/production/docConfig";
 import DocWorkbench from "../../shared/production/DocWorkbench.vue";
 import { DATE_FIELD, NOTES_FIELD, PRICE_COLUMN, QTY_COLUMN } from "../../shared/production/docColumns";
+import { INVOICE_NO_HINT, isInvoiceNo } from "../../shared/production/invoice";
 import LineItemExtras from "../../shared/production/LineItemExtras.vue";
 
 const returnSpec = {
@@ -40,8 +41,8 @@ const invoiceDate = ref("");
 const invoiceError = ref("");
 async function saveInvoice(run: (verb: string, body?: Record<string, unknown>) => Promise<boolean>): Promise<void> {
   invoiceError.value = "";
-  if (!/^[A-Z]{2}\d{8}$/.test(invoiceNo.value.trim())) {
-    invoiceError.value = "發票號碼是 2 個大寫英文字母加 8 位數字，例如 AB12345678。";
+  if (!isInvoiceNo(invoiceNo.value)) {
+    invoiceError.value = INVOICE_NO_HINT;
     return;
   }
   if (!invoiceDate.value) {

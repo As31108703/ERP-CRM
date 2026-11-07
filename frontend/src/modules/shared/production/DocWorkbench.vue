@@ -13,7 +13,7 @@ import ItemPicker from "./ItemPicker.vue";
 import LineEditor from "./LineEditor.vue";
 import PartyPicker from "./PartyPicker.vue";
 import VoidPanel from "./VoidPanel.vue";
-import type { ConvertSpec, DocConfig, FieldContext, HeaderField } from "./docConfig";
+import { UNSUPPORTED_HINT, type ConvertSpec, type DocConfig, type FieldContext, type HeaderField } from "./docConfig";
 import { getDoc, matchItems } from "./docApi";
 import { erpErrorMessage } from "./errors";
 import { blankLine as newLine } from "./lines";
@@ -151,6 +151,7 @@ function fillForm(d: DocOut | null): void {
     changed.delete(f.key);
     if (f.type === "item") itemText[f.key] = d && f.savedText ? f.savedText(d) : "";
     if (f.type === "money") form[f.key] = typeof v === "number" ? minorToDollars(v) : (f.default ?? "");
+    else if (f.type === "qty") form[f.key] = v === null || v === undefined ? (f.default ?? "") : fmtQty(String(v));
     else form[f.key] = f.type === "checkbox" ? Boolean(v ?? f.default ?? false) : v === null || v === undefined ? (f.default ?? "") : String(v);
     original[f.key] = form[f.key];
   }
@@ -445,12 +446,16 @@ const reload = (): Promise<void> => act(() => load(), undefined);
 
 /**
  * 建立下游單據的動作來自後端的 `create_actions`（已依目前身分過濾）；頁面設定的 `createActions`
- * 只提供 POST 目標與頁面網址。沒有 `next_action` 時，第一個建立動作是主要按鈕。
+ * 只提供 POST 目標與頁面網址。沒有 `next_action` 時，後端清單的第一個建立動作就是主要按鈕。
+ * 頁面不認得的種類照樣顯示（按鈕停用並說明），不默默拿掉，也不讓下一個動作頂替成主要按鈕。
  */
-const createList = computed(() => {
+type CreateAction = { kind: string; label: string; unsupported: boolean };
+const createList = computed<CreateAction[]>(() => {
   const list = doc.value?.create_actions;
   if (!Array.isArray(list)) return [];
-  return list.filter((a) => a && typeof a.kind === "string" && props.cfg.createActions?.[a.kind]);
+  return list
+    .filter((a) => a && typeof a.kind === "string")
+    .map((a) => ({ kind: a.kind, label: a.label, unsupported: !props.cfg.createActions?.[a.kind] }));
 });
 const primaryCreate = computed(() => (doc.value && !doc.value.next_action ? (createList.value[0] ?? null) : null));
 const otherCreates = computed(() => createList.value.filter((a) => a !== primaryCreate.value));
@@ -604,7 +609,7 @@ defineExpose({ runVerb: doRun, patchDoc: doPatch, reload });
             <template v-for="f in cfg.headerFields" :key="f.key">
               <label v-if="fieldVisible(f)" class="field" :class="{ 'erp-field--bad': fieldBad(f) }">
                 <span class="field__label">{{ f.label }}{{ f.required ? " *" : "" }}</span>
-                <input v-if="f.type === 'checkbox'" v-model="form[f.key]" type="checkbox" @change="changed.add(f.key)" :disabled="!editable || (f.createOnly && !isNew)" :data-testid="`hdr-${f.key}`" />
+                <input v-if="f.type === 'checkbox'" v-model="form[f.key]" type="checkbox" @change="changed.add(f.key)" :disabled="!editable || (f.createOnly && !isNew)" :aria-invalid="fieldBad(f)" :data-testid="`hdr-${f.key}`" />
                 <textarea v-else-if="f.type === 'textarea'" v-model="form[f.key] as string" :disabled="!editable" :aria-invalid="fieldBad(f)" :data-testid="`hdr-${f.key}`" />
                 <ItemPicker
                   v-else-if="f.type === 'item' && editable && !(f.createOnly && !isNew)"
@@ -624,7 +629,7 @@ defineExpose({ runVerb: doRun, patchDoc: doPatch, reload });
                   :testid="`hdr-${f.key}`"
                   @update:model-value="setParty(f, $event)"
                 />
-                <select v-else-if="f.type === 'select' || f.type === 'warehouse'" v-model="form[f.key]" :disabled="!editable || (f.createOnly && !isNew)" :data-testid="`hdr-${f.key}`">
+                <select v-else-if="f.type === 'select' || f.type === 'warehouse'" v-model="form[f.key]" :disabled="!editable || (f.createOnly && !isNew)" :aria-invalid="fieldBad(f)" :data-testid="`hdr-${f.key}`">
                   <option value="">{{ emptyLabel(f) }}</option>
                   <option v-for="o in selectOptions(f)" :key="o.value" :value="o.value">{{ o.label }}</option>
                 </select>
@@ -691,7 +696,7 @@ defineExpose({ runVerb: doRun, patchDoc: doPatch, reload });
           <div class="ppage__actions">
             <button v-if="editable && (linesMode !== 'custom' || isNew || cfg.extraBody)" type="button" class="btn" :disabled="busy" data-testid="doc-save" @click="doSave">儲存</button>
             <button v-for="a in secondary" :key="a.verb" type="button" class="btn" :disabled="busy" :data-testid="`verb-${a.verb}`" @click="doRun(a.verb)">{{ a.label }}</button>
-            <button v-for="a in otherCreates" :key="a.kind" type="button" class="btn" :disabled="busy" :data-testid="`create-${a.kind}`" @click="doCreate(a.kind)">{{ a.label }}</button>
+            <button v-for="a in otherCreates" :key="a.kind" type="button" class="btn" :disabled="busy || a.unsupported" :title="a.unsupported ? UNSUPPORTED_HINT : undefined" :data-testid="`create-${a.kind}`" @click="doCreate(a.kind)">{{ a.label }}</button>
             <button v-for="c in converts" :key="c.key" type="button" class="btn" :disabled="busy" :data-testid="`convert-${c.key}`" @click="doConvert(c)">{{ c.label }}</button>
             <button v-if="canVoid && !voiding" type="button" class="btn btn--ghost" :disabled="busy" data-testid="doc-void" @click="voiding = true">作廢</button>
           </div>

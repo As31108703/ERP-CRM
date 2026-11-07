@@ -200,9 +200,7 @@ async function submit(): Promise<void> {
       <label class="field">
         <span class="field__label">稅別</span>
         <select v-model="f.tax_type" data-testid="item-field-tax_type">
-          <option value="taxable">應稅</option>
-          <option value="zero_rated">零稅率</option>
-          <option value="exempt">免稅</option>
+          <option v-for="t in options.tax_types" :key="t.value" :value="t.value">{{ t.label }}</option>
         </select>
       </label>
       <label v-if="stocked" class="field">
