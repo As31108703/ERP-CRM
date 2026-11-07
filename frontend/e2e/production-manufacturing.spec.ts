@@ -9,7 +9,6 @@ import {
   onHand,
   ProdApi,
   registerVerified,
-  taipeiDay,
   uniqueName,
   warehouseIds,
   workOrders,
@@ -98,17 +97,21 @@ async function primary(page: Page, next: string): Promise<void> {
   const button = page.getByTestId("doc-primary");
   await expect(button).toBeEnabled();
   await button.click();
+  // 狀態要等動作後重新讀取單據才會變，等到了就表示讀取完成
   await expect.poll(() => outcome(page)).toBe(next);
-  await page.waitForLoadState("networkidle");
 }
+
+/** 讀取單一單據的請求（`/api/v1/.../{uuid}`）。 */
+const DOC_GET = /^\/api\/v1\/.+\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** 按「儲存」並確認沒有錯誤、狀態是 `expected`。 */
 async function save(page: Page, expected = "草稿"): Promise<void> {
   const written = page.waitForResponse((r) => ["POST", "PATCH"].includes(r.request().method()) && r.url().includes("/api/v1/"), { timeout: 15_000 }).catch(() => null);
+  const reloaded = page.waitForResponse((r) => r.request().method() === "GET" && DOC_GET.test(new URL(r.url()).pathname), { timeout: 15_000 }).catch(() => null);
   await page.getByTestId("doc-save").click();
-  // 前端檢查擋下時不會送出請求：直接以畫面上的錯誤訊息失敗
+  // 前端檢查擋下時不會送出請求：直接以畫面上的錯誤訊息失敗；有送出時等存檔後重新讀取單據
   if ((await written) === null) expect(await outcome(page)).toBe(expected);
-  await page.waitForLoadState("networkidle");
+  else await reloaded;
   await expect.poll(() => outcome(page)).toBe(expected);
 }
 
@@ -196,10 +199,11 @@ async function openWorkOrder(page: Page, itemName: string): Promise<void> {
 /** 庫存頁中某倉庫的列。 */
 async function stockRows(page: Page, warehouse: string): Promise<Locator> {
   await open(page, "/erp/inventory/stock", "page-stock");
+  const loaded = page.waitForResponse((r) => r.url().includes("/api/v1/inventory/balances") && r.url().includes("warehouse_id="));
   await page.getByTestId("stock-warehouse").selectOption({ label: warehouse });
-  // 換倉庫後重新讀取：等總倉的列消失
+  // 換倉庫後等這個倉庫的庫存讀回來，而且總倉的列已經消失
+  await loaded;
   await expect(page.getByTestId("stock-row").filter({ hasText: "總倉" })).toHaveCount(0);
-  await page.waitForLoadState("networkidle");
   return page.getByTestId("stock-row");
 }
 
@@ -231,14 +235,14 @@ test("manufacturing › items and two-level bom", async () => {
   await open(page, `/erp/manufacturing/explode?item_id=${w.items[SHELF]}&qty=10`, "page-mfg-explode");
   const nodes = page.getByTestId("explode-node");
   await expect(nodes).toHaveCount(4);
-  await expect(nodes.nth(0)).toContainText(`${SHELF} 置物架`);
-  await expect(nodes.nth(1)).toContainText(`${FRAME} 焊接框架`);
-  await expect(nodes.nth(2)).toContainText(`${STEEL} 鋼料`);
-  await expect(nodes.nth(2)).toContainText("25 公斤");
-  // 第三層縮排兩階
-  const depth = (i: number) => nodes.nth(i).locator("td").first().evaluate((td) => parseInt(getComputedStyle(td).paddingLeft, 10));
-  expect(await depth(2)).toBeGreaterThan(await depth(1));
-  expect(await depth(1)).toBeGreaterThan(await depth(0));
+  // 以品項文字找列（不依賴排序），再以縮排確認階層
+  const shelf = nodes.filter({ hasText: `${SHELF} 置物架` });
+  const frame = nodes.filter({ hasText: `${FRAME} 焊接框架` });
+  const deepSteel = nodes.filter({ hasText: `${STEEL} 鋼料` }).filter({ hasText: "25 公斤" });
+  for (const [name, row] of [["置物架", shelf], ["焊接框架", frame], ["第三層的鋼料 25 公斤", deepSteel]] as const) await expect(row, name).toHaveCount(1);
+  const depth = (row: Locator) => row.locator("td").first().evaluate((td) => parseInt(getComputedStyle(td).paddingLeft, 10));
+  expect(await depth(deepSteel), "鋼料在焊接框架之下").toBeGreaterThan(await depth(frame));
+  expect(await depth(frame), "焊接框架在置物架之下").toBeGreaterThan(await depth(shelf));
   await expect(page.getByTestId("explode-totals")).toContainText("35 公斤");
 
   w.houses = await warehouseIds(w.api, w.company);
@@ -286,7 +290,9 @@ test("manufacturing › receive then semi and finished work orders", async () =>
   const { page } = w;
   // 確認採購單（填進價）→ 轉進貨並確認
   await open(page, "/erp/purchasing/orders", "page-pur_order");
-  await page.getByTestId("doc-row").first().locator("a").first().click();
+  const orderRows = page.getByTestId("doc-row").filter({ hasText: w.steelSupplier });
+  await expect(orderRows, "MRP 轉出的鋼材行採購單只有一張").toHaveCount(1);
+  await orderRows.locator("a").first().click();
   await expect(status(page)).toHaveText("草稿");
   await expect(page.getByTestId("line-qty-0")).toHaveValue("40");
   await page.getByTestId("line-unit_price-0").fill("50");
@@ -341,7 +347,8 @@ test("manufacturing › subcontract lite", async () => {
   await picker.fill(PLATED);
   await picker.press("Enter");
   await page.getByTestId("hdr-planned_qty").fill("4");
-  await page.getByTestId("hdr-subcontract").check();
+  // 補貨方式是委外加工的主件：選了之後自動勾選「委外加工」
+  await expect(page.getByTestId("hdr-subcontract")).toBeChecked();
   const supplier = page.getByTestId("hdr-supplier_id");
   await expect(supplier.locator("option", { hasText: w.plater })).toHaveCount(1);
   await supplier.selectOption({ label: w.plater });
@@ -393,7 +400,11 @@ test("manufacturing › ship to customer", async () => {
 
 test("manufacturing › month end with labor and overhead", async () => {
   const { page } = w;
-  const month = taipeiDay().slice(0, 7).replace("-", "");
+  // 結算月份取自已過帳的完工入庫單（不是執行當下的日期，避免跨月執行時對不上）
+  const receipts = await apiGet<{ items: { doc_date: string; status: string }[] }>(w.api, "/api/v1/manufacturing/fg-receipts?limit=200", w.company);
+  const months = [...new Set(receipts.items.filter((r) => r.status === "posted").map((r) => r.doc_date.slice(0, 7).replace("-", "")))];
+  expect(months, "完工入庫單都在同一個月").toHaveLength(1);
+  const month = months[0];
   await open(page, "/erp/costing/close", "page-cost-close");
   await page.getByTestId(`start-${month}`).click();
   await expect(page.getByTestId("cost-wizard")).toBeVisible();
