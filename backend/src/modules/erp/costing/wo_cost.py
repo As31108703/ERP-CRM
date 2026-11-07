@@ -9,14 +9,16 @@
 - **工費分攤**（`allocate`）：本月所有完工入庫的工時合計大於 0 時依每張完工入庫單的
   `工時 × 100` 分到入庫單（`hours`）；否則依各工單本月材料成本分到工單，工單內再依完工數量分到
   入庫單（`material`，說明「本月沒有工時資料，改用材料成本比例分攤」）。分攤對象是本月有已過帳
-  完工入庫或領料單的工單；有工費卻沒有對象（或權重合計為 0）時 `blocked`，結算 409。
+  完工入庫或領料單的工單；有工費卻沒有對象（或權重合計為 0）時 `blocked`（`basis` 為 None），
+  結算 409。
   一律用 `pricing.allocate`（捨去後尾差放在權重最大的一列）。
 - **轉出與損失**（`settle`）：工單在本月底以前完工或結案時，本月有完工入庫就把四欄「可用」全部
   依完工數量分到各入庫單，沒有就全部轉為生產損失；部分完工時每張入庫單的材料轉出 =
   `round_half_up(Σ need(入庫數量, 用量, 基準量, 損耗率, True) × 材料當月平均成本)`，人工、製造費用
   為分到該入庫單的金額，委外為該入庫單的加工費；任一欄的轉出合計超過「可用」時改以完工數量重新
-  分配「可用」。期末每欄不小於 0：沒有可轉出對象而「可用」為負的欄（例如退料以較高的當月平均成本
-  入帳）以負數計入生產損失，讓 `期初 + 投入 − 轉出 − 損失 = 期末` 恆成立。
+  分配「可用」（「可用」為負的欄轉出 0，不進完工入庫成本）。期末每欄不小於 0：「可用」為負的欄
+  （例如退料以較高的當月平均成本入帳）以負數計入生產損失（沖減），讓
+  `期初 + 投入 − 轉出 − 損失 = 期末` 恆成立。
 - 作廢的完工入庫單（同月內原異動與反向異動）不列入：只看已過帳的入庫單。
 
 工單與單據的關係由單據登記推得（登記的單據表中有 `work_order_id` 欄位的），不另外維護清單。
@@ -383,7 +385,7 @@ def allocate(
     targets = [wo for wo in inputs.sorted_orders() if wo.target]
     weights = [max((material_weights or {}).get(wo.id, 0), 0) for wo in targets]
     if not targets or sum(weights) == 0:
-        return Allocation(basis=MATERIAL, notice=NO_TARGET, blocked=True)
+        return Allocation(basis=None, notice=NO_TARGET, blocked=True)
     for amount, per_receipt, per_wo in (
         (labor_minor, out.receipt_labor, out.labor),
         (overhead_minor, out.receipt_overhead, out.overhead),
@@ -437,6 +439,18 @@ def standard_material(wo: WoInput, qty: Decimal, avg_of: Callable[[uuid.UUID], D
     return round_half_up(value)
 
 
+def loss_notice(doc_no: str, loss: int) -> str | None:
+    """本月沒有完工入庫、剩餘在製成本轉為生產損失時的說明；為負時是沖減生產損失。"""
+    if loss > 0:
+        return f"工單 {doc_no} 本月沒有完工入庫，剩餘在製成本 {yuan(loss)} 元轉為生產損失"
+    if loss < 0:
+        return (
+            f"工單 {doc_no} 本月沒有完工入庫，剩餘在製成本為負 {yuan(-loss)} 元"
+            "（退料估價高於領料），轉入生產損失沖減"
+        )
+    return None
+
+
 def settle(
     wo: WoInput,
     material_by_item: dict[uuid.UUID, int],
@@ -465,10 +479,7 @@ def settle(
         else:
             loss = total(avail)
             avail = zero()
-            if loss != 0:
-                notice = (
-                    f"工單 {wo.doc_no} 本月沒有完工入庫，剩餘在製成本 {yuan(loss)} 元轉為生產損失"
-                )
+            notice = loss_notice(wo.doc_no, loss)
     elif receipts:
         for r in receipts:
             receipt_out[r.id] = {
@@ -478,8 +489,10 @@ def settle(
                 "subcontract": r.fee,
             }
         for p in PARTS:
-            if sum(receipt_out[r.id][p] for r in receipts) > avail[p]:
-                for r, v in zip(receipts, pricing.allocate(avail[p], weights), strict=True):
+            # 「可用」為負的欄不轉進完工入庫成本（轉出為 0），下面期末小於 0 時轉入生產損失
+            cap = max(avail[p], 0)
+            if sum(receipt_out[r.id][p] for r in receipts) > cap:
+                for r, v in zip(receipts, pricing.allocate(cap, weights), strict=True):
                     receipt_out[r.id][p] = v
     out = {p: sum(receipt_out[r.id][p] for r in receipts) for p in PARTS}
     end = {p: avail[p] - out[p] for p in PARTS}
@@ -524,8 +537,8 @@ def month_end(yyyymm: str) -> date:
 
 
 def wip_open(db: Session, company_id: uuid.UUID, yyyymm: str) -> list[dict[str, Any]]:
-    """結算檢查的「未完工但已領料的工單」：月底還沒完工或結案、月底以前領料（含倒扣）淨額不為 0
-    的工單 `[{work_order_id, doc_no, item_name}]`，依單號。"""
+    """結算檢查的「未完工但已領料的工單」：月底還沒完工或結案、月底以前領料（含倒扣）扣掉退料的
+    淨額不為 0 的工單 `[{work_order_id, doc_no, item_name}]`，依單號。"""
     end = month_end(yyyymm)
     rows = db.execute(
         text(
@@ -537,7 +550,8 @@ def wip_open(db: Session, company_id: uuid.UUID, yyyymm: str) -> list[dict[str, 
             "AND w.id IN (SELECT d.work_order_id FROM inv_move m "
             f"JOIN {doc_union()} d ON d.workspace_id = m.workspace_id "
             "AND d.doc_kind = m.doc_kind AND d.id = m.doc_id "
-            "WHERE m.workspace_id = :c AND m.move_kind = 'issue' AND m.doc_date < :e "
+            "WHERE m.workspace_id = :c AND m.move_kind IN ('issue', 'material_return') "
+            "AND m.doc_date < :e "
             "GROUP BY d.work_order_id HAVING sum(m.qty) <> 0) "
             "ORDER BY w.doc_no"
         ),

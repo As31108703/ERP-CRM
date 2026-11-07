@@ -8,13 +8,15 @@ import pytest
 from sqlalchemy import Engine
 
 from src.modules.erp.costing import hooks
-from tests.erp.helpers import FG_RECEIPTS, PERIODS, ErpUser
+from tests.erp.helpers import FG_RECEIPTS, PERIODS, WORK_ORDERS, ErpUser
 from tests.erp.test_costing_mfg import (
     close,
     cols,
     fg_cost,
     issue,
+    material_return,
     mfg_company,
+    months,
     preview,
     receive_fg,
     rows,
@@ -57,7 +59,7 @@ def test_conversion_costs_without_target_blocks(owner: ErpUser, prod_engine: Eng
     _simple(owner)
     month = this_month()
     assert NO_TARGET in _reasons(_close_raw(owner, month, labor_minor=80000, overhead_minor=0))
-    assert preview(owner, month, 80000)["allocation"] == {"basis": "material", "notice": NO_TARGET}
+    assert preview(owner, month, 80000)["allocation"] == {"basis": None, "notice": NO_TARGET}
     payload = close(owner, month)
     assert payload["labor_minor"] == 0 and payload["wip_ending_minor"] == 0
     period = rows(
@@ -127,6 +129,10 @@ def test_wip_open_listed(owner: ErpUser):
     done = owner.work_order(p, "1")
     issue(owner, done, {x: "1"})
     receive_fg(owner, done, "1")
+    # 領了又全部退回：在製品為 0，不列
+    returned = owner.work_order(p, "3")
+    issue(owner, returned, {x: "3"})
+    material_return(owner, returned, {x: "3"})
     checks = owner.ok(owner.get(f"{PERIODS}/{this_month()}/checks"))
     no = owner.doc("/api/v1/manufacturing/work-orders", wo)["doc_no"]
     assert checks["manufacturing"]["wip_open"] == [
@@ -236,3 +242,44 @@ def test_void_fg_receipt_in_month_excluded(owner: ErpUser, prod_engine: Engine):
         i=p,
     )
     assert p_cost == [{"end_qty": 0, "end_value": 0}]
+
+
+def test_negative_available_goes_to_loss(owner: ErpUser, prod_engine: Engine):
+    """退料以較高的當月平均成本入帳，部分完工工單的材料「可用」為負：不轉進完工入庫成本，
+    轉入生產損失沖減；結案而沒有入庫時的說明不顯示負數金額。"""
+    first, prior, this = months()
+    mfg_company(owner, first)
+    day = first.isoformat()
+    supplier = owner.supplier("原料行")
+    x = owner.item("原料 X", code="X", item_type="material", stock_unit="公斤")
+    p = owner.item("成品 P", code="P", item_type="finished")
+    owner.bom(p, [{"component_item_id": x, "qty": "1"}])
+    owner.receive(supplier, x, "20", 1000, doc_date=day)
+    # 上個月：兩張工單各領 10 公斤（每公斤 1000），都還沒完工
+    partial = owner.work_order(p, "10", doc_date=day)
+    scrapped = owner.work_order(p, "10", doc_date=day)
+    issue(owner, partial, {x: "10"}, day)
+    issue(owner, scrapped, {x: "10"}, day)
+    close(owner, prior)
+    # 本月：進價 3000，平均成本 3000；兩張都全部退回（各 −30000）
+    owner.receive(supplier, x, "10", 3000)
+    material_return(owner, partial, {x: "10"})
+    material_return(owner, scrapped, {x: "10"})
+    # 部分完工 1 件（倒扣 X 1 公斤 3000）：材料可用 10000 − 30000 + 3000 = −17000
+    fg = receive_fg(owner, partial, "1")
+    assert owner.verb(WORK_ORDERS, scrapped, "close").status_code == 200
+    pv = preview(owner, this)
+    by_wo = {r["work_order_id"]: r for r in pv["work_orders"]}
+    assert by_wo[partial]["out"]["material"] == 0
+    assert by_wo[partial]["loss_minor"] == -17000 and by_wo[partial]["notice"] is None
+    no = owner.doc(WORK_ORDERS, scrapped)["doc_no"]
+    assert by_wo[scrapped]["loss_minor"] == -20000
+    assert by_wo[scrapped]["notice"] == (
+        f"工單 {no} 本月沒有完工入庫，剩餘在製成本為負 200 元（退料估價高於領料），轉入生產損失沖減"
+    )
+    payload = close(owner, this)
+    assert fg_cost(prod_engine, fg) == [0]
+    for wo in (partial, scrapped):
+        assert cols(wo_cost(prod_engine, wo, this), "end") == (0, 0, 0, 0)
+        assert all(v >= 0 for v in cols(wo_cost(prod_engine, wo, this), "out"))
+    assert payload["production_loss_minor"] == -37000 and payload["wip_ending_minor"] == 0
