@@ -13,7 +13,7 @@ from tests.erp.helpers import ErpUser
 
 NOT_AVAILABLE = "not_available_in_production"
 RETAIL = ["inventory", "purchasing", "sales", "retail", "crm"]
-MANUFACTURING = ["inventory", "purchasing", "sales", "crm"]
+MANUFACTURING = ["inventory", "purchasing", "sales", "manufacturing", "crm"]
 
 
 @pytest.fixture
@@ -56,6 +56,7 @@ def test_production_template_modules(make_prod_client, client: TestClient, prod_
         "purchasing": ["inventory", "crm"],
         "sales": ["inventory", "crm"],
         "retail": ["inventory", "sales"],
+        "manufacturing": ["inventory", "purchasing"],
     }
     for item in items.values():
         assert "production_modules" not in item

@@ -166,7 +166,7 @@ HIDDEN_ROUTES = [
     ("POST", "/api/v1/sales/orders"),
     ("POST", "/api/v1/inventory/products"),
     ("POST", "/api/v1/services"),
-    ("POST", "/api/v1/manufacturing/boms"),
+    ("POST", "/api/v1/manufacturing/work-orders/x/reserve"),
     ("POST", "/api/v1/projects/tasks"),
 ]
 # 子專案 2 起正式模式開放商機（§5.8）：不再屬於正式模式隱藏的路由，模擬模式的行為照舊
@@ -175,6 +175,8 @@ DEAL_ROUTES = [
     ("PATCH", "/api/v1/crm/deals/x"),
     ("POST", "/api/v1/crm/deals/x/followups"),
 ]
+# 子專案 2 第二段起正式模式開放製造（§5.9）：BOM 與模擬版同路徑，由正式版處理；模擬模式照舊
+MFG_ROUTES = [("POST", "/api/v1/manufacturing/boms")]
 
 
 @pytest.mark.parametrize(("method", "path"), HIDDEN_ROUTES)
@@ -195,6 +197,7 @@ def test_simulation_only_routes_hidden_in_production(make_prod_client, method: s
         ("PATCH", "/api/v1/crm/contacts/x"),
         ("POST", "/api/v1/guide/skip"),
         *DEAL_ROUTES,
+        *MFG_ROUTES,
     ],
 )
 def test_production_routes_reach_pipeline(
@@ -224,7 +227,11 @@ def test_production_routes_reach_pipeline(
 @pytest.mark.parametrize(
     ("method", "path", "status", "code"),
     [
-        *((m, p, 403, "origin_invalid") for m, p in (*HIDDEN_ROUTES, *DEAL_ROUTES) if m != "GET"),
+        *(
+            (m, p, 403, "origin_invalid")
+            for m, p in (*HIDDEN_ROUTES, *DEAL_ROUTES, *MFG_ROUTES)
+            if m != "GET"
+        ),
         ("GET", "/api/v1/backup/export", 409, "workspace_missing"),
         ("GET", "/api/v1/reports", 409, "workspace_missing"),
         ("GET", "/api/v1/workbench", 409, "workspace_missing"),
@@ -276,7 +283,7 @@ def test_production_templates_limited(make_prod_client):
     modules = {t["id"]: t["modules"] for t in body["items"]}
     assert modules == {
         "retail": ["inventory", "purchasing", "sales", "retail", "crm"],
-        "manufacturing": ["inventory", "purchasing", "sales", "crm"],
+        "manufacturing": ["inventory", "purchasing", "sales", "manufacturing", "crm"],
     }
 
 

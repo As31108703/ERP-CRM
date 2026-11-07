@@ -140,16 +140,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(SessionCookieMiddleware)
     register_error_handlers(app)
+    production = settings.app.mode == "production"
+    # 正式版進銷存與製造（子專案 2）；模組登錄與命令宣告在匯入時完成，兩種模式都相同。
+    # 正式模式先掛：與模擬版同路徑的路由（例如 `POST /api/v1/manufacturing/boms`）由正式版處理，
+    # 模擬版其餘的路由照舊回 404 not_available_in_production
+    if production:
+        for router in ERP_ROUTERS:
+            app.include_router(router)
     for router in ROUTERS:
         app.include_router(router)
     # 帳號、登入與公司只存在於正式模式；模擬模式沒有這些路由（404）
-    if settings.app.mode == "production":
+    if production:
         app.include_router(auth_router)
         app.include_router(company_router)
         app.include_router(audit_router)
         # 記帳事務所只在雲端版提供；自架版的路由一律 404 not_available_in_production
         app.include_router(firm_router)
-        # 正式版進銷存（子專案 2）；模組登錄與命令宣告在匯入時完成，兩種模式都相同
-        for router in ERP_ROUTERS:
-            app.include_router(router)
     return app

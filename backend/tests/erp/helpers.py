@@ -41,6 +41,7 @@ PRICE_RULES = "/api/v1/retail/price-rules"
 STORE_SALES = "/api/v1/retail/store-sales"
 IMPORTS = "/api/v1/imports"
 PERIODS = "/api/v1/costing/periods"
+BOMS = "/api/v1/manufacturing/boms"
 
 
 class ErpUser(User):
@@ -269,6 +270,23 @@ class ErpUser(User):
         res = self.verb(SALES_RETURNS, rid, "post")
         assert res.status_code == 200, res.text
         return rid
+
+    # --- 製造（第二段 Task 1） ----------------------------------------------------------
+
+    def bom(
+        self,
+        item_id: str,
+        lines: list[dict[str, Any]],
+        *,
+        base_qty: str = "1",
+        activate: bool = True,
+    ) -> str:
+        """建立 BOM（`lines` 是 `{component_item_id, qty, …}`），預設一併啟用；回傳 BOM id。"""
+        bom_id = self.create_doc(BOMS, {"item_id": item_id, "base_qty": base_qty, "lines": lines})
+        if activate:
+            res = self.verb(BOMS, bom_id, "activate")
+            assert res.status_code == 200, res.text
+        return bom_id
 
 
 @contextmanager

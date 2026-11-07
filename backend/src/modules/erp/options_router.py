@@ -2,15 +2,17 @@
 
 前端的下拉選單與顯示名稱都取自後端自己的定義，不在前端另存對照表：
 `{"item_types": [{value, label}], "ledger_item_types": [{value, label}],
-"channel_kinds": [{value, label}]}`。
+"channel_kinds": [{value, label}], "tax_types": [{value, label}]}`。
 商品種類的半成品、製成品只有啟用製造模組的公司才列出。`ledger_item_types` 是存貨明細帳
 可篩選的商品種類：只有有庫存的種類（`bundles.STOCKED_TYPES`，與明細帳的檢查同一份定義）。
+`tax_types` 是稅別（`core.tax.TAX_TYPE_LABELS`，與單據、商品接受的稅別同一份定義）。
 """
 
 from typing import Any
 
 from fastapi import APIRouter, Depends
 
+from src.core.tax import TAX_TYPE_LABELS
 from src.modules.erp.inventory import bundles, items
 from src.modules.erp.sales import channels
 from src.platform.context import CommandContext
@@ -36,4 +38,5 @@ def read_options(ctx: CommandContext = Depends(company_read("company:read"))) ->
         "channel_kinds": [
             {"value": value, "label": label} for value, label in channels.KIND_LABELS.items()
         ],
+        "tax_types": [{"value": value, "label": label} for value, label in TAX_TYPE_LABELS.items()],
     }
