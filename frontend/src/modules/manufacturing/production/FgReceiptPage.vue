@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { get } from "../../../api/client";
 import type { DocOut } from "../../../api/types";
 import { usePermissions } from "../../company/production";
 import type { DocConfig } from "../../shared/production/docConfig";
 import DocWorkbench from "../../shared/production/DocWorkbench.vue";
 import { DATE_FIELD, NOTES_FIELD } from "../../shared/production/docColumns";
+import { erpErrorMessage } from "../../shared/production/errors";
 import { INVOICE_NO_HINT, isInvoiceNo } from "../../shared/production/invoice";
 import { fmtQty } from "../../shared/production/qty";
 import { useErpOptions } from "../../shared/production/useErpOptions";
@@ -29,7 +30,8 @@ const feeEdited = ref(false);
 const { can } = usePermissions();
 /** 可以填加工費（等同可以執行 `fg_receipt.set_subcontract_fee`）。 */
 const canWriteFee = computed(() => can("purchasing:write"));
-const feeTaxType = ref("taxable");
+/** 稅別：單據上已存的值；沒有時用後端選項的第一個（後端沒收到稅別時也有自己的預設）。 */
+const feeTaxType = ref("");
 const invoiceNo = ref("");
 const invoiceDate = ref("");
 let woSeq = 0;
@@ -39,10 +41,20 @@ const feeKey = (fee: string): string => JSON.stringify([fee.trim(), feeTaxType.v
 
 /** 稅別的選項與名稱來自後端（`/erp/options` 的 `tax_types`）。 */
 const { options } = useErpOptions();
+const taxDefault = (): string => options.value.tax_types[0]?.value ?? "";
+watch(
+  () => options.value.tax_types,
+  () => {
+    if (!feeTaxType.value) feeTaxType.value = taxDefault();
+  },
+);
+/** 讀不到工單時的說明（委外加工費要看工單才知道要不要填）。 */
+const woError = ref("");
 
 async function loadWorkOrder(id: unknown): Promise<void> {
   const mine = ++woSeq;
   wo.value = null;
+  woError.value = "";
   if (typeof id !== "string" || !id) return;
   try {
     const d = await get<DocOut>(`${WORK_ORDERS}/${encodeURIComponent(id)}`);
@@ -52,8 +64,8 @@ async function loadWorkOrder(id: unknown): Promise<void> {
       unitPriceMinor: typeof d.subcontract_unit_price_minor === "number" ? d.subcontract_unit_price_minor : null,
       supplierName: typeof d.supplier_name === "string" ? d.supplier_name : null,
     };
-  } catch {
-    /* 讀不到工單時不顯示委外欄位 */
+  } catch (err) {
+    if (mine === woSeq) woError.value = `讀不到這張單的工單，委外加工費暫時無法顯示：${erpErrorMessage(err)}`;
   }
 }
 
@@ -85,7 +97,7 @@ function feeBody(fee: string, clearEmpty: boolean): Record<string, unknown> | st
   if (text !== "") {
     if (!/^\d+$/.test(text)) return "加工費請輸入 0 以上的整數（元，未稅）。";
     out.fee_net = Number(text);
-    out.fee_tax_type = feeTaxType.value;
+    if (feeTaxType.value) out.fee_tax_type = feeTaxType.value;
   } else if (clearEmpty) out.fee_net = null;
   const no = invoiceNo.value.trim();
   if (no) {
@@ -122,7 +134,7 @@ const cfg: DocConfig = {
     const fee = doc?.fee_net;
     feeNet.value = typeof fee === "number" ? String(fee) : "";
     feeEdited.value = false;
-    feeTaxType.value = typeof doc?.fee_tax_type === "string" ? doc.fee_tax_type : "taxable";
+    feeTaxType.value = typeof doc?.fee_tax_type === "string" ? doc.fee_tax_type : taxDefault();
     invoiceNo.value = typeof doc?.supplier_invoice_no === "string" ? doc.supplier_invoice_no : "";
     invoiceDate.value = typeof doc?.supplier_invoice_date === "string" ? doc.supplier_invoice_date : "";
     savedFee.value = feeKey(feeNet.value);
@@ -156,6 +168,7 @@ const canFillLater = (doc: DocOut): boolean => Array.isArray(doc.secondary_actio
 <template>
   <DocWorkbench :cfg="cfg" lead="做好的成品或半成品入庫。請從工單按「完工入庫」建立；確認後，勾選倒扣料的材料會自動扣庫存。">
     <template #lines="{ doc, form, editable }">
+      <p v-if="woError" class="ppage__error" role="alert" data-testid="fg-wo-error">{{ woError }}</p>
       <section v-if="wo?.subcontract && editable && !canWriteFee" class="ppage__section" data-testid="fg-fee-no-permission">
         <h2 class="ppage__section-title">委外加工費<template v-if="wo.supplierName">（{{ wo.supplierName }}）</template></h2>
         <p class="ppage__meta">委外加工費要由有採購權限的同事填寫；這張單先完工入庫，過帳後再請他們補填。</p>

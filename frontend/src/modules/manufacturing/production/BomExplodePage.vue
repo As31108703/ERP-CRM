@@ -132,52 +132,56 @@ onBeforeUnmount(() => {
     </section>
     <section v-if="result" class="ppage__section">
       <h2 class="ppage__section-title">各階用量</h2>
-      <table class="erp-lines" data-testid="explode-tree">
-        <thead>
-          <tr>
-            <th>品項</th>
-            <th>用量</th>
-            <th>BOM 版本</th>
-            <th v-if="nodeCost" data-testid="explode-cost-head">預估單位成本</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="r in rows" :key="r.key" data-testid="explode-node">
-            <td :style="{ paddingLeft: `${r.depth * 20 + 4}px` }">
-              <button
-                v-if="r.hasChildren"
-                type="button"
-                class="btn btn--sm btn--ghost"
-                :aria-expanded="!collapsed.has(r.key)"
-                :aria-label="collapsed.has(r.key) ? `展開 ${r.node.name}` : `收合 ${r.node.name}`"
-                :data-testid="`explode-toggle-${r.node.code}`"
-                @click="toggle(r.key)"
-              >{{ collapsed.has(r.key) ? "▸" : "▾" }}</button>
-              {{ r.node.code }} {{ r.node.name }}
-            </td>
-            <td class="num">{{ fmtQty(String(r.node.qty)) }} {{ r.node.unit }}</td>
-            <td>{{ r.node.bom_version ? `第 ${r.node.bom_version} 版` : "—" }}</td>
-            <td v-if="nodeCost" :data-testid="`explode-cost-${r.node.code}`">{{ unitCost(r.node) }}</td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="erp-scroll">
+        <table class="erp-lines" data-testid="explode-tree">
+          <thead>
+            <tr>
+              <th>品項</th>
+              <th>用量</th>
+              <th>BOM 版本</th>
+              <th v-if="nodeCost" data-testid="explode-cost-head">預估單位成本</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="r in rows" :key="r.key" data-testid="explode-node">
+              <td :style="{ paddingLeft: `${r.depth * 20 + 4}px` }">
+                <button
+                  v-if="r.hasChildren"
+                  type="button"
+                  class="btn btn--sm btn--ghost"
+                  :aria-expanded="!collapsed.has(r.key)"
+                  :aria-label="collapsed.has(r.key) ? `展開 ${r.node.name}` : `收合 ${r.node.name}`"
+                  :data-testid="`explode-toggle-${r.node.code}`"
+                  @click="toggle(r.key)"
+                >{{ collapsed.has(r.key) ? "▸" : "▾" }}</button>
+                {{ r.node.code }} {{ r.node.name }}
+              </td>
+              <td class="num">{{ fmtQty(String(r.node.qty)) }} {{ r.node.unit }}</td>
+              <td>{{ r.node.bom_version ? `第 ${r.node.bom_version} 版` : "—" }}</td>
+              <td v-if="nodeCost" :data-testid="`explode-cost-${r.node.code}`">{{ unitCost(r.node) }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
       <h2 class="ppage__section-title">材料合計</h2>
-      <table class="erp-lines" data-testid="explode-totals">
-        <thead>
-          <tr>
-            <th>材料</th>
-            <th>合計用量</th>
-            <th v-if="totalCost" data-testid="explode-total-cost-head">預估金額</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="t in result.totals" :key="t.item_id">
-            <td>{{ t.code }} {{ t.name }}</td>
-            <td class="num">{{ fmtQty(String(t.qty)) }} {{ t.unit }}</td>
-            <td v-if="totalCost">{{ typeof t.estimated_minor === "number" ? formatCents(t.estimated_minor) : "尚無成本" }}</td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="erp-scroll">
+        <table class="erp-lines" data-testid="explode-totals">
+          <thead>
+            <tr>
+              <th>材料</th>
+              <th>合計用量</th>
+              <th v-if="totalCost" data-testid="explode-total-cost-head">預估金額</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="t in result.totals" :key="t.item_id">
+              <td>{{ t.code }} {{ t.name }}</td>
+              <td class="num">{{ fmtQty(String(t.qty)) }} {{ t.unit }}</td>
+              <td v-if="totalCost">{{ typeof t.estimated_minor === "number" ? formatCents(t.estimated_minor) : "尚無成本" }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
       <p v-if="totalCost" class="ppage__meta" data-testid="explode-cost-sum">
         預估材料成本 {{ formatCents(totalSum) }}<template v-if="missingCost">（部分材料尚無成本，未計入）</template>
       </p>

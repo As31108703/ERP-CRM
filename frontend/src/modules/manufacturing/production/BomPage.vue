@@ -209,26 +209,28 @@ const doVerb = (verb: string): Promise<void> => act(() => runVerb(verb));
         </label>
       </form>
       <ComponentLines v-if="editable" v-model="rows" :columns="COLUMNS" prefix="bom-line" />
-      <table v-else class="erp-lines" data-testid="bom-lines">
-        <thead>
-          <tr>
-            <th>元件</th>
-            <th>用量</th>
-            <th>損耗率</th>
-            <th>倒扣料</th>
-            <th>備註</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="l in bom?.lines ?? []" :key="l.id ?? l.component_item_id">
-            <td>{{ itemLabel(l.code, l.name) }}</td>
-            <td>{{ fmtQty(String(l.qty)) }} {{ l.unit ?? "" }}</td>
-            <td>{{ fmtQty(String(l.scrap_pct ?? "0")) }}%</td>
-            <td>{{ l.backflush ? "是" : "否" }}</td>
-            <td>{{ l.notes ?? "" }}</td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="erp-scroll" v-else>
+        <table class="erp-lines" data-testid="bom-lines">
+          <thead>
+            <tr>
+              <th>元件</th>
+              <th>用量</th>
+              <th>損耗率</th>
+              <th>倒扣料</th>
+              <th>備註</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="l in bom?.lines ?? []" :key="l.id ?? l.component_item_id">
+              <td>{{ itemLabel(l.code, l.name) }}</td>
+              <td>{{ fmtQty(String(l.qty)) }} {{ l.unit ?? "" }}</td>
+              <td>{{ fmtQty(String(l.scrap_pct ?? "0")) }}%</td>
+              <td>{{ l.backflush ? "是" : "否" }}</td>
+              <td>{{ l.notes ?? "" }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
       <p v-if="cyclePath.length" class="erp-void" role="alert">
         <span>循環路徑：</span><strong data-testid="bom-cycle">{{ cyclePath.join(" → ") }}</strong>
       </p>

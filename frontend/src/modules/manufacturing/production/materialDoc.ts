@@ -28,19 +28,26 @@ function toRow(raw: Record<string, unknown>): MaterialQtyRow {
   };
 }
 
+/** 同一項材料再加一列（例如退料時領自兩個批號）：數量與批號空白，由使用者填。 */
+export function splitRow(r: MaterialQtyRow): MaterialQtyRow {
+  counter += 1;
+  return { ...r, key: `mq-${counter}`, qty: "", lot_no: "" };
+}
+
 const key = (rows: MaterialQtyRow[]): string => JSON.stringify(rows.map((r) => [r.wo_material_id, r.qty, r.lot_no]));
 
 /**
  * 領料單、退料單的共同設定：只能由工單建立（後端帶入數量），明細是工單的用料，
  * 草稿時可以改數量、批號或刪掉不領的列；有改才整份取代 `lines: [{wo_material_id, qty, lot_no}]`。
  */
-export function useMaterialDoc(opts: { base: string; kind: string; title: string; path: string; warehouseLabel: string; extraFields?: HeaderField[] }) {
+export function useMaterialDoc(opts: { base: string; kind: string; title: string; path: string; warehouseLabel: string; extraFields?: HeaderField[]; titleOf?: (doc: DocOut) => string }) {
   const rows = ref<MaterialQtyRow[]>([]);
   const snap = ref("");
   const cfg: DocConfig = {
     base: opts.base,
     kind: opts.kind,
     title: opts.title,
+    titleOf: opts.titleOf,
     path: opts.path,
     writePermission: "manufacturing:write",
     headerFields: [DATE_FIELD, { key: "warehouse_id", label: opts.warehouseLabel, type: "warehouse", emptyLabel: "（依工單）" }, ...(opts.extraFields ?? []), NOTES_FIELD],

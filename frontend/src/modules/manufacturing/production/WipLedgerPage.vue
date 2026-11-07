@@ -23,6 +23,8 @@ const f = reactive({
 });
 const workOrderId = ref(String(route.query.work_order_id ?? ""));
 const rows = ref<WipLedgerRow[] | null>(null);
+/** 後端的欄位說明（照原文顯示）。 */
+const footnote = ref<string | null>(null);
 const loading = ref(false);
 const error = ref("");
 let seq = 0;
@@ -40,7 +42,10 @@ async function load(): Promise<void> {
   loading.value = true;
   try {
     const res = await fetchWipLedger(query.value);
-    if (mine === seq) rows.value = res;
+    if (mine === seq) {
+      rows.value = res.rows;
+      footnote.value = res.footnote;
+    }
   } catch (err) {
     if (mine === seq) error.value = erpErrorMessage(err);
   } finally {
@@ -111,6 +116,7 @@ onMounted(() => void load());
         </div>
       </template>
       <p v-else-if="loading" class="ppage__meta">讀取中…</p>
+      <p v-if="footnote" class="ppage__meta" data-testid="wip-footnote">{{ footnote }}</p>
     </section>
   </div>
 </template>

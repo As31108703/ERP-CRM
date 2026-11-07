@@ -68,7 +68,7 @@ async function toggle(row: WoCostRow): Promise<void> {
             @click="toggle(r)"
             @keydown.enter="toggle(r)"
           >
-            <td>{{ r.doc_no }} {{ r.item_name ?? "" }}<span v-if="r.fg_qty" class="ppage__meta">　完工 {{ fmtQty(r.fg_qty) }}</span></td>
+            <td>{{ r.doc_no }} {{ r.item_name ?? "" }}<span v-if="Number(r.fg_qty) > 0" class="ppage__meta">　完工 {{ fmtQty(r.fg_qty ?? "") }}</span></td>
             <td class="num">{{ formatCents(costTotal(r.open)) }}</td>
             <td v-for="p in COST_PARTS" :key="p.key" class="num" :data-testid="`wo-cost-in-${p.key}`">{{ formatCents(costPart(r.in, p.key)) }}</td>
             <td class="num" data-testid="wo-cost-out">{{ formatCents(costTotal(r.out)) }}</td>

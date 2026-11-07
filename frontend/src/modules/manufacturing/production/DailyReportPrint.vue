@@ -5,7 +5,7 @@ import type { DailyReport } from "../../../api/types";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import { erpErrorMessage } from "../../shared/production/errors";
 import { fmtQty } from "../../shared/production/qty";
-import { DAILY_REPORT_FOOTNOTE, fetchDailyReport, materialsText, type DailyQuery } from "./mfgReports";
+import { fetchDailyReport, materialsText, type DailyQuery } from "./mfgReports";
 
 /** 生產日報表的列印版面（每天一個區塊）；「列印／另存 PDF」呼叫瀏覽器的列印。 */
 const route = useRoute();
@@ -57,7 +57,7 @@ function print(): void {
         </table>
       </section>
       <p v-if="!data.days.length">這段期間沒有領料、退料或完工入庫。</p>
-      <footer class="mprint__foot" data-testid="daily-print-footnote">{{ DAILY_REPORT_FOOTNOTE }}</footer>
+      <footer v-if="data?.footnote" class="mprint__foot" data-testid="daily-print-footnote">{{ data.footnote }}</footer>
     </article>
   </div>
 </template>

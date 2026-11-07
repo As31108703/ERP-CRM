@@ -14,9 +14,9 @@ import LineEditor from "./LineEditor.vue";
 import PartyPicker from "./PartyPicker.vue";
 import VoidPanel from "./VoidPanel.vue";
 import { UNSUPPORTED_HINT, type ConvertSpec, type DocConfig, type FieldContext, type HeaderField } from "./docConfig";
-import { getDoc, matchItems } from "./docApi";
+import { getDoc } from "./docApi";
 import { erpErrorMessage } from "./errors";
-import { blankLine as newLine } from "./lines";
+import { blankLine as newLine, resolveTypedRows } from "./lines";
 import { dollarsToMinor, fmtQty, isQty, minorToDollars } from "./qty";
 import { useErpFlags } from "./useErpFlags";
 import { type DocWarning, warningList, warningText } from "./warnings";
@@ -232,6 +232,7 @@ function fail(): void {
   const e = store.lastError;
   errorCode.value = e instanceof ApiError ? e.code : "";
   error.value = e ? erpErrorMessage(e) : store.error;
+  if (errorCode.value && editable.value) props.cfg.onError?.(errorCode.value, setField);
 }
 
 interface WriteResult { result: string | null; warnings?: DocWarning[] }
@@ -290,22 +291,13 @@ function headerBody(creating: boolean): Record<string, unknown> | null {
 
 /** 輸入了商品編號或條碼卻沒有選定商品的列，存檔前以完全相符比對帶入（找不到的標紅）。 */
 async function resolveTyped(): Promise<boolean> {
-  const loose = lines.value.filter((l) => !l.item_id && l.text.trim());
-  if (!loose.length) return true;
-  let hits: Awaited<ReturnType<typeof matchItems>>;
   try {
-    hits = await matchItems(loose.map((l) => l.text.trim()));
+    lines.value = await resolveTypedRows(lines.value, (hit) => ({ item_type: hit.item_type, tax_type: hit.tax_type }));
+    return true;
   } catch (err) {
     error.value = erpErrorMessage(err);
     return false;
   }
-  lines.value = lines.value.map((l) => {
-    if (l.item_id || !l.text.trim()) return l;
-    const hit = hits[l.text.trim()];
-    if (hit && !hit.archived) return { ...l, item_id: hit.item_id, item_type: hit.item_type, tax_type: hit.tax_type, invalid: false, hint: undefined };
-    return { ...l, invalid: true, hint: hit ? "這個商品已經封存" : "找不到這個編號或條碼" };
-  });
-  return true;
 }
 
 function lineBody(): Record<string, unknown>[] | null {
@@ -562,6 +554,12 @@ function setItem(f: HeaderField, picked: { id: string; text: string } | null): v
   form[f.key] = picked?.id ?? "";
   itemText[f.key] = picked?.text ?? "";
   changed.add(f.key);
+  void f.onPick?.(picked?.id ?? null, setField);
+}
+/** 頁面的預填（`onPick`、`onError`）：填進表單並當作使用者改過。 */
+function setField(key: string, value: unknown): void {
+  form[key] = value;
+  changed.add(key);
 }
 function setParty(f: HeaderField, value: string): void {
   form[f.key] = value;
@@ -599,7 +597,7 @@ defineExpose({ runVerb: doRun, patchDoc: doPatch, reload });
     </template>
     <template v-else>
       <p v-if="loadError" class="ppage__error" role="alert" data-testid="doc-load-error">{{ loadError }}</p>
-      <DocPage v-else-if="doc || isNew" :doc="shell" :title="cfg.title" :busy="busy" :fallback="primaryCreate" @action="doRun($event)" @fallback="primaryCreate && doCreate(primaryCreate.kind)">
+      <DocPage v-else-if="doc || isNew" :doc="shell" :title="doc && cfg.titleOf ? cfg.titleOf(doc) : cfg.title" :busy="busy" :fallback="primaryCreate" @action="doRun($event)" @fallback="primaryCreate && doCreate(primaryCreate.kind)">
         <template #header>
           <slot name="header-extra" :doc="doc" :form="form" :run="doRun" :reload="reload" :editable="editable" :error-code="errorCode" :can-write="canWrite" :busy="busy" />
           <ul v-if="warningLines.length" class="ppage__list" data-testid="doc-warnings">

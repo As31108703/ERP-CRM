@@ -192,10 +192,14 @@ describe("erp manufacturing work order pages", () => {
     await wrapper.get("[data-testid=hdr-subcontract]").setValue(true);
     expect(wrapper.find("[data-testid=hdr-supplier_id]").exists()).toBe(true);
     expect(wrapper.find("[data-testid=hdr-subcontract_unit_price_minor]").exists()).toBe(true);
+    // 供應商不選時用主件的預設供應商（後端決定），前端不擋
+    expect(wrapper.get("[data-testid=hdr-supplier_id] option").text()).toBe("（商品的預設供應商）");
     await wrapper.get("[data-testid=doc-save]").trigger("click");
     await settle();
-    expect(wrapper.get("[data-testid=doc-error]").text()).toContain("委外供應商");
-    expect(callsTo(fetchMock, `${WO}/w1`, "PATCH")).toHaveLength(0);
+    expect(wrapper.find("[data-testid=doc-error]").exists()).toBe(false);
+    const [woPatch] = callsTo(fetchMock, `${WO}/w1`, "PATCH");
+    expect(bodyOf(woPatch)).toMatchObject({ subcontract: true });
+    expect(bodyOf(woPatch)).not.toHaveProperty("supplier_id");
 
     // 委外工單的完工入庫：建議加工費 round(數量 × 加工單價 ÷ 100) 元只顯示為提示，按「帶入」才填進欄位
     await router.push("/erp/manufacturing/fg-receipts/f1");
@@ -263,7 +267,8 @@ describe("erp manufacturing work order pages", () => {
     expect("fee_tax_type" in (bodyOf(patch) as Record<string, unknown>)).toBe(false);
   });
 
-  it("fg receipt hides the fee fields without purchasing:write", async () => {
+  // 內建角色中有 manufacturing:write 的都有 purchasing:write；這是權限設定日後變動時的防護
+  it("fg receipt hides the fee fields if a writer ever lacks purchasing:write", async () => {
     const view = roleView("warehouse", C1, "csrf-view", MFG_MODULES);
     const fetchMock = subcontractFg({}, { ...view, permissions: view.permissions.filter((p) => p !== "purchasing:write") });
     const { wrapper } = await mountApp("/erp/manufacturing/fg-receipts/f1");

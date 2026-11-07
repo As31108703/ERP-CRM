@@ -12,6 +12,7 @@ import { fetchWipLedger, type WipQuery } from "./mfgReports";
 const route = useRoute();
 const store = useWorkspaceStore();
 const rows = ref<WipLedgerRow[] | null>(null);
+const footnote = ref<string | null>(null);
 const error = ref("");
 const company = computed(() => store.companyView?.company ?? null);
 const query = computed<WipQuery>(() => ({ from: String(route.query.from ?? ""), to: String(route.query.to ?? ""), work_order_id: String(route.query.work_order_id ?? "") }));
@@ -19,7 +20,9 @@ const period = computed(() => `${query.value.from ? monthLabel(query.value.from)
 
 onMounted(async () => {
   try {
-    rows.value = await fetchWipLedger(query.value);
+    const res = await fetchWipLedger(query.value);
+    rows.value = res.rows;
+    footnote.value = res.footnote;
   } catch (err) {
     error.value = erpErrorMessage(err);
   }
@@ -63,6 +66,7 @@ function print(): void {
           </tr>
         </tbody>
       </table>
+      <footer v-if="footnote" class="mprint__foot" data-testid="wip-print-footnote">{{ footnote }}</footer>
     </article>
   </div>
 </template>
@@ -70,6 +74,7 @@ function print(): void {
 <style scoped>
 .mprint { max-width: 1000px; margin: 0 auto; padding: 16px; display: grid; gap: 12px; }
 .mprint__sheet table { width: 100%; border-collapse: collapse; }
+.mprint__foot { margin-top: 16px; font-size: 0.85rem; }
 .mprint__sheet th, .mprint__sheet td { border-bottom: 1px solid var(--line); padding: 6px; text-align: left; }
 @media print {
   .mprint__bar { display: none; }

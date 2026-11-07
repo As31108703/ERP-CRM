@@ -40,7 +40,7 @@ const f = reactive({
   default_supplier_id: props.item?.default_supplier_id ?? "",
 });
 const supplierName = ref<string | null>(null);
-const { options, loaded: optionsLoaded } = useErpOptions();
+const { options, loaded: optionsLoaded, failed: optionsFailed } = useErpOptions();
 /** 商品種類選項：後端給的清單；修改既有商品時一定包含它目前的種類（以輸出的名稱顯示）。 */
 const typeOptions = computed(() => {
   const list = [...options.value.item_types];
@@ -74,11 +74,11 @@ const bundle = ref<{ key: number; id: string | null; text: string; qty: string }
 let nextKey = 100;
 const error = ref("");
 /**
- * 有沒有庫存取自後端選項的 `stocked`。選項還沒讀到時（`stockKnown` 為 false）先不顯示庫存相關欄位，
- * 儲存時也不送這些欄位（不會把既有商品的批號管理等設定改掉）。讀到之後清單沒有這個種類時
- * （例如停用製造模組後的半成品）當作有庫存。
+ * 有沒有庫存取自後端選項的 `stocked`。選項還沒讀到或讀取失敗時（`stockKnown` 為 false）不顯示庫存相關欄位，
+ * 儲存時也不送這些欄位（不會把既有商品的批號管理等設定改掉，也不會替勞務商品送出安全存量）。
+ * 讀到之後清單沒有這個種類時（例如停用製造模組後的半成品）當作有庫存。
  */
-const stockKnown = computed(() => optionsLoaded.value);
+const stockKnown = computed(() => optionsLoaded.value && !optionsFailed.value);
 const stocked = computed(() => stockKnown.value && options.value.item_types.find((o) => o.value === f.item_type)?.stocked !== false);
 
 function addLine(): void {
@@ -171,6 +171,7 @@ async function submit(): Promise<void> {
         <option v-for="o in typeOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
       </select>
       <span v-if="item" class="field__hint">商品種類建立後不能更改。</span>
+      <span v-if="optionsFailed" class="field__hint" data-testid="item-options-failed">讀不到商品種類的設定，庫存相關欄位暫時不顯示，也不會變更；請重新整理後再試。</span>
     </label>
     <label class="field">
       <span class="field__label">單位</span>

@@ -26,6 +26,11 @@ export interface HeaderField {
   errorCodes?: string[];
   /** `item` 欄位：已存單據的商品顯示文字（例如「F001 支架」）。 */
   savedText?: (doc: DocOut) => string;
+  /**
+   * `item` 欄位：使用者選了商品（或清掉）後呼叫，讓頁面依商品資料預填其他欄位。`set` 填進表單並
+   * 當作使用者改過（`sendIfChanged` 的欄位也會送出）。
+   */
+  onPick?: (id: string | null, set: (key: string, value: unknown) => void) => void | Promise<void>;
 }
 
 export interface FieldContext {
@@ -48,6 +53,8 @@ export interface DocConfig {
   base: string;
   kind: string;
   title: string;
+  /** 單據頁的標題依單據內容（例如委外工單的領料單叫「發料到協力廠」）；沒有設定時用 `title`。 */
+  titleOf?: (doc: DocOut) => string;
   /** 清單頁與單據頁的網址基底，例如 `/erp/purchasing/orders`。 */
   path: string;
   writePermission: string;
@@ -92,6 +99,11 @@ export interface DocConfig {
   extraBody?: (creating: boolean, form: Record<string, unknown>) => Record<string, unknown> | string | Promise<Record<string, unknown> | string>;
   /** 頁面自己管理的內容是否有未儲存的修改（動作前先儲存）。 */
   extraDirty?: (form: Record<string, unknown>) => boolean;
+  /**
+   * 寫入失敗時以後端的錯誤代碼調整表單（例如後端說委外工單要選供應商時，勾起「委外加工」讓欄位出現）。
+   * `set` 填進表單並當作使用者改過。
+   */
+  onError?: (code: string, set: (key: string, value: unknown) => void) => void;
   /** 需要另填內容的動作（頁面以 slot 自己畫表單），不放進一般的次要按鈕。 */
   pageVerbs?: string[];
 }
