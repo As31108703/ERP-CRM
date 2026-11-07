@@ -48,7 +48,7 @@ SOURCE_KIND = "mfg_mrp_run"
 CONVERT_KEYS = {"line_ids"}
 LINE_IDS_MAX = 500
 # 指紋涵蓋的單據與 BOM：都有 workspace_id 與每次異動加 1 的 row_version
-FINGERPRINT_TABLES = ("pur_order", "sal_order", "mfg_work_order", "mfg_bom")
+FINGERPRINT_TABLES = ("pur_order", "sal_order", "mfg_work_order", "mfg_bom", "inv_warehouse")
 # 商品只看影響計算的欄位：預設供應商在轉單時才讀目前的值，補設定供應商不會讓計算過時
 ITEM_PLAN_FIELDS = (
     "item_type",
