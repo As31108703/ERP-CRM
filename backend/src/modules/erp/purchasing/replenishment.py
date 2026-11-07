@@ -54,15 +54,12 @@ def on_order(
     （`api.open_order_supply`、`api.draft_order_supply`）。"""
     if not item_ids:
         return {}
-    wanted = set(item_ids)
     out: dict[uuid.UUID, tuple[Decimal, Decimal]] = {}
     for rows, draft in (
-        (api.open_order_supply(db, company_id), False),
-        (api.draft_order_supply(db, company_id), True),
+        (api.open_order_supply(db, company_id, item_ids=item_ids), False),
+        (api.draft_order_supply(db, company_id, item_ids=item_ids), True),
     ):
         for row in rows:
-            if row.item_id not in wanted:
-                continue
             total, drafts = out.get(row.item_id, (_ZERO, _ZERO))
             out[row.item_id] = (total + row.qty, drafts + row.qty if draft else drafts)
     return out

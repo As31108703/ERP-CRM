@@ -15,7 +15,8 @@
 4. 淨需求 = 需求合計 + 安全存量 − 供給合計；大於 0 才建議。建議量 = `max(淨需求, 最小訂購量)`
    向上取到訂購倍數，不允許小數的商品再無條件進位到整數。
 5. 需要日 = 依日期累加需求、扣掉同日以前到貨的供給後，第一次低於安全存量的日期（沒有日期的
-   需求視為今天）；建議下單日 = 需要日 − 前置天數；早於今天時 `late`。
+   需求視為今天）；建議下單日 = 需要日 − 前置天數；早於今天時 `late`。只因安全存量不足（需求
+   合計不超過供給合計）時，需要日 = 今天 + 前置天數，建議下單日就是今天，不算落後。
 6. 種類依商品的補貨方式（`buy`、`make`、`subcontract`，沒設定的當作外購）；外購與委外帶商品的
    預設供應商，自製不帶供應商。自製或委外而沒有使用中 BOM 時照樣列出，`reason` 註明
    「沒有使用中的 BOM」，不再往下展開。
@@ -222,8 +223,13 @@ def compute(db: Session, company_id: uuid.UUID, today: date) -> list[PlannedLine
         if net <= 0:
             continue
         qty = _size(net, item)
-        due = _need_date(today, hand, safety, item_needs, item_supply)
-        release = due - timedelta(days=item.lead_time_days or 0)
+        lead = timedelta(days=item.lead_time_days or 0)
+        if net - safety <= 0:
+            # 只因安全存量不足：需求都有供給，最快今天下單、前置天數後到貨，不算落後
+            due = today + lead
+        else:
+            due = _need_date(today, hand, safety, item_needs, item_supply)
+        release = due - lead
         kind = item.replenish or BUY
         bom = boms.active_bom(db, company_id, item.id) if kind in (MAKE, SUBCONTRACT) else None
         no_bom = kind in (MAKE, SUBCONTRACT) and bom is None

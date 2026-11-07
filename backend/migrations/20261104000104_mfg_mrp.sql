@@ -8,8 +8,11 @@ CREATE TABLE mfg_mrp_run (
     id UUID NOT NULL,
     run_at TIMESTAMPTZ NOT NULL,
     run_by UUID,
-    -- 計算當時公司最後一個事件的 seq；之後有新事件就提示「建議重新計算」
+    -- 計算當時公司最後一個事件的 seq
     as_of_event_seq BIGINT NOT NULL CHECK (as_of_event_seq >= 0),
+    -- 計算依據的指紋：事件 seq、採購單／訂單／工單／BOM 的筆數與 row_version 合計、商品計算
+    -- 欄位的雜湊（確認採購單、下達工單、改商品主檔都不寫事件）；轉單成功後更新
+    as_of_fingerprint TEXT NOT NULL,
     today DATE NOT NULL,
     seq BIGSERIAL NOT NULL,
     PRIMARY KEY (workspace_id, id)
@@ -38,7 +41,9 @@ CREATE TABLE mfg_mrp_line (
     UNIQUE (workspace_id, run_id, line_no),
     CHECK ((converted_kind IS NULL) = (converted_id IS NULL)),
     FOREIGN KEY (workspace_id, run_id) REFERENCES mfg_mrp_run (workspace_id, id) ON DELETE CASCADE,
-    FOREIGN KEY (workspace_id, item_id) REFERENCES inv_item (workspace_id, id)
+    FOREIGN KEY (workspace_id, item_id) REFERENCES inv_item (workspace_id, id),
+    -- 供應商是往來對象（crm_record，collection = 'suppliers'）
+    FOREIGN KEY (workspace_id, supplier_id) REFERENCES crm_record (workspace_id, id)
 );
 -- +goose StatementEnd
 

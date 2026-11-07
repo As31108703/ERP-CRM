@@ -54,7 +54,8 @@ class MfgBomLineRow(SQLModel, table=True):
 
 
 class MrpRunRow(SQLModel, table=True):
-    """一次物料需求規劃的計算；`as_of_event_seq` 是計算當時公司最後一個事件的 seq。"""
+    """一次物料需求規劃的計算；`as_of_event_seq` 是計算當時公司最後一個事件的 seq，
+    `as_of_fingerprint` 是計算依據的指紋（見 `mrp_convert.fingerprint`），不同時就過時了。"""
 
     __tablename__ = "mfg_mrp_run"
 
@@ -63,6 +64,7 @@ class MrpRunRow(SQLModel, table=True):
     run_at: datetime = tz(nullable=False)  # type: ignore[assignment]
     run_by: uuid.UUID | None = None
     as_of_event_seq: int = Field(sa_type=BigInteger)  # type: ignore[call-overload]
+    as_of_fingerprint: str
     today: date
     seq: int | None = Field(
         default=None,

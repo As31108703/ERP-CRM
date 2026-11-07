@@ -15,7 +15,7 @@ from sqlalchemy import Engine, text
 from sqlmodel import Session
 
 from src.modules.erp.manufacturing import mrp
-from tests.erp.helpers import ORDERS, SALES_ORDERS, WORK_ORDERS, ErpUser, add_member
+from tests.erp.helpers import ITEMS, ORDERS, SALES_ORDERS, WORK_ORDERS, ErpUser, add_member
 from tests.prod_helpers import TAX_IDS, error
 
 RUNS = "/api/v1/manufacturing/mrp/runs"
@@ -182,8 +182,9 @@ def test_safety_stock_and_bundle_demand(owner: ErpUser, prod_engine: Engine):
     with Session(prod_engine) as db:
         got = {str(p.item_id): p for p in mrp.compute(db, uuid.UUID(company), TODAY)}
     assert set(got) == {g, a, c}
-    assert (got[g].kind, got[g].qty, got[g].due_date) == ("buy", 5, TODAY)
-    assert got[g].release_date == date(2026, 11, 4) and got[g].late
+    assert (got[g].kind, got[g].qty) == ("buy", 5)
+    # 只因安全存量不足：今天下單、前置天數後到貨，不算落後
+    assert (got[g].due_date, got[g].release_date, got[g].late) == (date(2026, 11, 6), TODAY, False)
     assert got[g].reason == "現有 0 個，在途 0 個，安全存量 5 個"
     # 組合商品展開成單品；沒有交期視為今天
     assert (got[a].qty, got[c].qty) == (6, 3)
@@ -317,6 +318,17 @@ def test_supplier_required(owner: ErpUser, prod_engine: Engine):
         404,
         "record_missing",
     )
+    # 照提示補上預設供應商：不必重新計算，同一次計算就能轉單（轉單時讀商品目前的供應商）
+    supplier = owner.supplier("鋼料行")
+    res = owner.update_doc(ITEMS, w.x, {"default_supplier_id": supplier})
+    assert res.status_code == 200, res.text
+    assert owner.ok(owner.get(f"{RUNS}/latest"))["run"]["stale"] is False
+    res = owner.post(f"{RUNS}/{run['id']}/convert", {"line_ids": [lines[w.x]["id"]]})
+    assert res.status_code == 200, res.text
+    po = owner.doc(ORDERS, res.json()["result"])
+    assert po["supplier_id"] == supplier
+    after = _by_item(owner.ok(owner.get(f"{RUNS}/latest"))["run"])
+    assert (after[w.x]["supplier_id"], after[w.x]["supplier_name"]) == (supplier, "鋼料行")
 
 
 def test_stale_flag(owner: ErpUser):
@@ -328,6 +340,57 @@ def test_stale_flag(owner: ErpUser):
     assert run["stale"] is False
     owner.receive(supplier, w.x, "1", 100)
     assert owner.ok(owner.get(f"{RUNS}/latest"))["run"]["stale"] is True
+
+
+def _stale_convert_rejected(owner: ErpUser, engine: Engine, w: World, run: dict[str, Any]) -> None:
+    latest = owner.ok(owner.get(f"{RUNS}/latest"))["run"]
+    assert latest["id"] == run["id"] and latest["stale"] is True
+    counts = (_count(engine, "pur_order", w.company), _count(engine, "mfg_work_order", w.company))
+    res = owner.post(f"{RUNS}/{run['id']}/convert", {"line_ids": [_by_item(run)[w.f]["id"]]})
+    assert error(res) == (409, "mrp_run_stale")
+    assert "重新計算" in res.json()["error"]["message"]
+    assert (
+        _count(engine, "pur_order", w.company),
+        _count(engine, "mfg_work_order", w.company),
+    ) == counts
+
+
+def test_confirming_po_outside_mrp_makes_run_stale(owner: ErpUser, prod_engine: Engine):
+    company = owner.ready("manufacturing")
+    supplier = owner.supplier("鋼料行")
+    w = _world(owner, company=company)
+    po = owner.create_doc(
+        ORDERS, {"supplier_id": supplier, "lines": [{"item_id": w.x, "qty": "20"}]}
+    )
+    run = _run(owner)
+    assert run["stale"] is False
+    # 確認採購單不寫事件，但會讓計算過時
+    assert owner.verb(ORDERS, po, "confirm").status_code == 200
+    _stale_convert_rejected(owner, prod_engine, w, run)
+
+
+def test_releasing_wo_outside_mrp_makes_run_stale(owner: ErpUser, prod_engine: Engine):
+    w = _world(owner)
+    wo = owner.work_order(w.s, "8", release=False)
+    run = _run(owner)
+    assert run["stale"] is False
+    assert owner.verb(WORK_ORDERS, wo, "release").status_code == 200
+    _stale_convert_rejected(owner, prod_engine, w, run)
+
+
+def test_convert_lines_one_after_another(owner: ErpUser, prod_engine: Engine):
+    w = _world(owner)
+    run = _run(owner)
+    lines = _by_item(run)
+    # 轉出的單據不會讓同一次計算過時：其他列可以接著轉
+    for item in (w.f, w.s):
+        res = owner.post(f"{RUNS}/{run['id']}/convert", {"line_ids": [lines[item]["id"]]})
+        assert res.status_code == 200, res.text
+        assert owner.ok(owner.get(f"{RUNS}/latest"))["run"]["stale"] is False
+    after = _by_item(owner.ok(owner.get(f"{RUNS}/latest"))["run"])
+    assert {after[i]["converted"]["kind"] for i in (w.f, w.s)} == {"mfg_work_order"}
+    assert after[w.x]["converted"] is None
+    assert _count(prod_engine, "mfg_work_order", w.company) == 2
 
 
 def test_cross_company_line_hidden(erp_app: TestClient, prod_engine: Engine, owner: ErpUser):
