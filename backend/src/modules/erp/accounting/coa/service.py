@@ -297,6 +297,8 @@ def add_child(
     角色移到這個子科目。銀行帳戶或通路帳號的科目不能分細項（409 `account_linked`），
     否則它會變成不可入帳，收付款都記不進去。"""
     company_id = ctx.require_workspace().id
+    # 先鎖母科目再檢查有沒有明細：過帳會以 FOR SHARE 讀科目，兩者互斥，不會拆分到剛入帳的科目。
+    ctx.db.refresh(parent, with_for_update=True)
     if parent.archived_at is not None:
         raise archived()
     if parent.channel_account_id is not None or _bank_of(ctx.db, company_id, parent.id):
