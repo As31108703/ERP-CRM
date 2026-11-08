@@ -14,10 +14,12 @@
   （`occurred_on` 是沖帳日）。
 - `unmatch(ctx, match_id)`：填 `voided_at`，項目變回 `open` 時寫入 `arap.open_item_reopened`
   （`occurred_on` 是命令時間的台北日期）。沖回造成的配對不能取消（要恢復請重新開傳票）。
-  項目的單據已經沖回時（項目身上有沖回配對），重新打開的金額先與沖回傳票產生、還沒沖完的項目
-  再配對（沖回的配對，日期是沖回配對與被取消配對中較晚的那一個）；再配對後仍是 `settled` 的
-  項目不寫 `reopened`（Task 4 R-M2：收款單在原單據沖回之後作廢）。項目與沖回對象一起依 id 排序
-  加鎖。
+  項目的單據已經沖回時，重新打開的金額先與沖回傳票同一列產生、還沒沖完的項目再配對（沖回的
+  配對，日期是沖回傳票與被取消配對中較晚的那一個）；再配對後仍是 `settled` 的項目不寫
+  `reopened`（Task 4 R-M2：收款單在原單據沖回之後作廢）。項目與沖回對象一起依 id 排序加鎖。
+  沖回對象由傳票明細本身推得（`_reversal_links`：沖回傳票與原傳票逐列對應，同一個 `seq`），
+  不靠沖回配對：原項目在沖回時已經被收款沖完、沒有留下沖回配對時也找得到（Task 13 端到端：
+  出貨 → 收款 → 出貨單作廢 → 收款單作廢，最後不留下互相抵銷的兩筆未沖項目）。
 - `has_active_matches(db, company_id, item_ids)`：項目有沒有未取消的配對（調整傳票時檢查）；
   `lock_items(db, company_id, ids)`：依 id 排序加列鎖（與沖帳同一個順序）；
   `reversal_counterparts(ctx, company_id, ids)`：項目的沖回對象（一起加鎖用）。
@@ -26,10 +28,11 @@
 """
 
 import uuid
+from dataclasses import dataclass
 from datetime import date
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlmodel import Session
 
 from src.core import clock
@@ -370,7 +373,7 @@ def unmatch(ctx: CommandContext, match_id: int) -> None:
     pair_ids = [row.debit_item_id, row.credit_item_id]
     ids = set(pair_ids)
     for item_id in pair_ids:
-        ids |= {_counterpart(m, item_id) for m in _reversal_matches(ctx, company_id, item_id)}
+        ids |= {link.counterpart for link in _reversal_links(ctx, company_id, item_id)}
     locked = _lock(ctx.db, company_id, list(ids))
     row.voided_at = ctx.now
     ctx.db.add(row)
@@ -411,12 +414,8 @@ def reversal_counterparts(
     """這些項目的沖回對象（給呼叫端一次把要動到的項目全部排序加鎖）。"""
     out: set[uuid.UUID] = set()
     for item_id in item_ids:
-        out |= {_counterpart(m, item_id) for m in _reversal_matches(ctx, company_id, item_id)}
+        out |= {link.counterpart for link in _reversal_links(ctx, company_id, item_id)}
     return out
-
-
-def _counterpart(pair: ItemMatchRow, item_id: uuid.UUID) -> uuid.UUID:
-    return pair.credit_item_id if pair.debit_item_id == item_id else pair.debit_item_id
 
 
 def _reversal_matches(
@@ -436,6 +435,49 @@ def _reversal_matches(
     return list(ctx.db.execute(stmt).scalars())
 
 
+@dataclass(frozen=True)
+class _Link:
+    """項目的沖回對象：沖回傳票同一列建立的項目（或反過來，原傳票同一列的項目）。"""
+
+    counterpart: uuid.UUID
+    # 沖回傳票
+    voucher_id: uuid.UUID
+    voucher_date: date
+    period: str
+
+
+# 原傳票的項目 → 沖回傳票同一列的項目；沖回傳票的項目 → 原傳票同一列的項目
+_LINKS = text(
+    """
+    SELECT rl.open_item_id AS counterpart, rv.id AS voucher_id, rv.voucher_date, rv.period
+    FROM acc_open_item i
+    JOIN acc_voucher_line ol ON ol.company_id = i.company_id AND ol.id = i.origin_voucher_line_id
+    JOIN acc_voucher ov ON ov.company_id = ol.company_id AND ov.id = ol.voucher_id
+    JOIN acc_voucher rv ON rv.company_id = ov.company_id AND rv.id = ov.reversed_by_voucher_id
+    JOIN acc_voucher_line rl ON rl.company_id = rv.company_id AND rl.voucher_id = rv.id
+        AND rl.seq = ol.seq
+    WHERE i.company_id = :c AND i.id = :i AND rv.status = 'posted'
+        AND rl.open_item_id IS NOT NULL
+    UNION
+    SELECT ol.open_item_id, rv.id, rv.voucher_date, rv.period
+    FROM acc_open_item i
+    JOIN acc_voucher_line rl ON rl.company_id = i.company_id AND rl.id = i.origin_voucher_line_id
+    JOIN acc_voucher rv ON rv.company_id = rl.company_id AND rv.id = rl.voucher_id
+    JOIN acc_voucher_line ol ON ol.company_id = rv.company_id
+        AND ol.voucher_id = rv.reverses_voucher_id AND ol.seq = rl.seq
+    WHERE i.company_id = :c AND i.id = :i AND rv.status = 'posted'
+        AND ol.open_item_id IS NOT NULL
+    """
+)
+
+
+def _reversal_links(ctx: CommandContext, company_id: uuid.UUID, item_id: uuid.UUID) -> list[_Link]:
+    """項目的沖回對象，依沖回日期、傳票排序（見模組說明）。"""
+    rows = ctx.db.execute(_LINKS, {"c": company_id, "i": item_id}).all()
+    links = [_Link(r.counterpart, r.voucher_id, r.voucher_date, r.period) for r in rows]
+    return sorted(links, key=lambda link: (link.voucher_date, str(link.voucher_id)))
+
+
 def _reversal_voucher(ctx: CommandContext, item: OpenItemRow) -> uuid.UUID:
     found = _reversal_matches(ctx, item.company_id, item.id)
     return uuid.UUID(found[-1].source_id)
@@ -447,24 +489,30 @@ def _rematch_reversal(
     voided: ItemMatchRow,
     locked: dict[uuid.UUID, OpenItemRow],
 ) -> None:
-    """取消沖帳後，項目的單據若已經沖回（項目身上有沖回配對），把重新打開的金額與沖回傳票
-    產生、還沒沖完的項目再配對（沖回的配對）。新配對記在沖回配對與被取消配對之中較晚的日期
-    （與它的期間），該期間不能已鎖定。
+    """取消沖帳後，項目的單據若已經沖回，把重新打開的金額與沖回傳票同一列產生、還沒沖完的項目
+    再配對（沖回的配對）。新配對記在沖回傳票與被取消配對之中較晚的日期（與它的期間），該期間
+    不能已鎖定。
 
     例如應收 10,500 收了 4,000 後出貨被沖回（沖回項目剩 4,000），之後收款單作廢：不這樣做，
     客戶身上會留下互相抵銷的一借一貸兩筆未沖項目，原應收也會多一筆「重新打開」的事件。
+    應收在沖回前已經全部收完（沖回時沒有留下沖回配對）也一樣。
     沖回對象已在 `unmatch` 一起加鎖（`locked`）；鎖定期間新出現的對象（只有並行時才可能）另外加鎖。
     """
-    for pair in _reversal_matches(ctx, item.company_id, item.id):
+    for link in _reversal_links(ctx, item.company_id, item.id):
         if item.open_amount <= 0:
             return
-        other_id = _counterpart(pair, item.id)
-        other = locked.get(other_id) or _lock(ctx.db, item.company_id, [other_id])[other_id]
+        other = (
+            locked.get(link.counterpart)
+            or _lock(ctx.db, item.company_id, [link.counterpart])[link.counterpart]
+        )
         amount = min(item.open_amount, other.open_amount)
         if amount <= 0:
             continue
-        later = pair if pair.matched_on >= voided.matched_on else voided
-        periods.guard(ctx, later.matched_on, period=later.period)
+        if link.voucher_date >= voided.matched_on:
+            on, period = link.voucher_date, link.period
+        else:
+            on, period = voided.matched_on, voided.period
+        periods.guard(ctx, on, period=period)
         debit, credit = (item, other) if item.dc == "debit" else (other, item)
         ctx.db.add(
             ItemMatchRow(
@@ -473,9 +521,9 @@ def _rematch_reversal(
                 credit_item_id=credit.id,
                 amount=amount,
                 source_kind=REVERSAL_SOURCE,
-                source_id=pair.source_id,
-                matched_on=later.matched_on,
-                period=later.period,
+                source_id=str(link.voucher_id),
+                matched_on=on,
+                period=period,
                 created_at=ctx.now,
             )
         )
@@ -485,4 +533,4 @@ def _rematch_reversal(
                 target.status = SETTLED
             ctx.db.add(target)
         if other.status == SETTLED:
-            _emit_reversed(ctx, other, later.matched_on, uuid.UUID(pair.source_id))
+            _emit_reversed(ctx, other, on, link.voucher_id)
