@@ -8,6 +8,7 @@ from fastapi import APIRouter
 
 from src.modules.erp import date_guard as _date_guard  # noqa: F401
 from src.modules.erp import modules as _modules  # noqa: F401
+from src.modules.erp.accounting.arap.router import router as accounting_arap_router
 from src.modules.erp.accounting.coa.router import router as accounting_coa_router
 from src.modules.erp.accounting.opening.router import router as accounting_opening_router
 from src.modules.erp.accounting.settings_router import router as accounting_settings_router
@@ -70,4 +71,6 @@ ROUTERS: list[APIRouter] = [
     accounting_voucher_router,
     # 會計（子專案 3）：期初餘額與開帳傳票、期初未沖項目
     accounting_opening_router,
+    # 會計（子專案 3）：收款、付款、支票、沖帳、呆帳、帳齡與往來餘額
+    accounting_arap_router,
 ]

@@ -6,7 +6,8 @@
   尚未加入、可以直接記帳的科目；`q` 以 NFKC＋casefold 比對代碼或名稱
 - `GET /api/v1/accounting/accounts/role-targets?role=` → `[{id, code, name}]`：角色可以移過去
   的科目（同類別、未封存；一般角色要可入帳，parent 角色要是母科目）
-- `GET /api/v1/accounting/bank-accounts?include_archived=` → `{items: [...]}`
+- `GET /api/v1/accounting/bank-accounts?include_archived=` → `{items: [...]}`（唯讀；
+  `accounting:read`、`arap:read` 或 `expense:write` 任一個即可，收付款與費用的帳戶選單用）
 
 寫入（`accounting:settings`）：
 - `POST /api/v1/accounting/accounts`：body 有 `template_code` 時是 `account.add_standard`，
@@ -25,9 +26,10 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Request
 
+from src.core.problem import Problem
 from src.modules.erp.accounting.coa import bank_accounts, service
 from src.modules.erp.common import master
-from src.platform import commands
+from src.platform import commands, permissions
 from src.platform.commands import Command
 from src.platform.context import CommandContext
 from src.platform.pipeline import CommandPipeline, company_read, get_pipeline, raw_body
@@ -143,10 +145,16 @@ for _path, _method, _action, _fn, _versioned in (
     )
 
 
+# 銀行帳戶清單（唯讀）也給收款、付款、費用、支票的帳戶選單用：有其中任一個權限就能讀
+BANK_READERS = ("accounting:read", "arap:read", "expense:write")
+
+
 @router.get(BANKS, dependencies=[Gate])
 def list_bank_accounts(
-    ctx: CommandContext = Depends(company_read("accounting:read")),
+    ctx: CommandContext = Depends(company_read("company:read")),
     include_archived: bool = False,
 ) -> dict[str, Any]:
     _read(ctx)
+    if not any(permissions.has(ctx.roles, p) for p in BANK_READERS):
+        raise Problem(403, "permission_denied", "您的角色沒有這項操作的權限")
     return bank_accounts.list_banks(ctx, include_archived=include_archived)

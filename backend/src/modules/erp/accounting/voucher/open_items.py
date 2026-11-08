@@ -14,6 +14,9 @@
   （`occurred_on` 是沖帳日）。
 - `unmatch(ctx, match_id)`：填 `voided_at`，項目變回 `open` 時寫入 `arap.open_item_reopened`
   （`occurred_on` 是命令時間的台北日期）。沖回造成的配對不能取消（要恢復請重新開傳票）。
+  項目的單據已經沖回時（項目身上有沖回配對），重新打開的金額先與沖回傳票產生、還沒沖完的項目
+  再配對（沖回的配對）；再配對後仍是 `settled` 的項目不寫 `reopened`（Task 4 R-M2：收款單在
+  原單據沖回之後作廢）。
 沖帳記在的總帳期間（`period`，預設沖帳日的月份；沖回決算調整期的傳票時是 `yyyy13`）不能已鎖定；
 取消沖帳時檢查原配對記在的期間（`periods.guard`）。
 """
@@ -356,11 +359,73 @@ def unmatch(ctx: CommandContext, match_id: int) -> None:
     locked = _lock(ctx.db, company_id, [row.debit_item_id, row.credit_item_id])
     row.voided_at = ctx.now
     ctx.db.add(row)
+    ctx.db.flush()
     for item in (locked[row.debit_item_id], locked[row.credit_item_id]):
         was_settled = item.status == SETTLED
         item.settled_amount -= row.amount
         item.status = OPEN
         ctx.db.add(item)
-        if was_settled:
+        _rematch_reversal(ctx, item, row)
+        if was_settled and item.status == OPEN:
             _emit(ctx, REOPENED_EVENT, item, today, settled=False)
+        elif not was_settled and item.status == SETTLED:
+            _emit_reversed(ctx, item, row.matched_on, _reversal_voucher(ctx, item))
     ctx.db.flush()
+
+
+def _reversal_matches(ctx: CommandContext, item: OpenItemRow) -> list[ItemMatchRow]:
+    """項目身上未取消的沖回配對（原項目與沖回傳票產生的項目之間）。"""
+    stmt = (
+        select(ItemMatchRow)
+        .where(
+            ItemMatchRow.company_id == item.company_id,
+            ItemMatchRow.source_kind == REVERSAL_SOURCE,
+            ItemMatchRow.voided_at.is_(None),  # type: ignore[union-attr]
+            (ItemMatchRow.debit_item_id == item.id) | (ItemMatchRow.credit_item_id == item.id),
+        )
+        .order_by(ItemMatchRow.id)
+    )
+    return list(ctx.db.execute(stmt).scalars())
+
+
+def _reversal_voucher(ctx: CommandContext, item: OpenItemRow) -> uuid.UUID:
+    found = _reversal_matches(ctx, item)
+    return uuid.UUID(found[-1].source_id)
+
+
+def _rematch_reversal(ctx: CommandContext, item: OpenItemRow, voided: ItemMatchRow) -> None:
+    """取消沖帳後，項目的單據若已經沖回（項目身上有沖回配對），把重新打開的金額與沖回傳票
+    產生、還沒沖完的項目再配對（沖回的配對，記在被取消配對的日期與期間）。
+
+    例如應收 10,500 收了 4,000 後出貨被沖回（沖回項目剩 4,000），之後收款單作廢：不這樣做，
+    客戶身上會留下互相抵銷的一借一貸兩筆未沖項目，原應收也會多一筆「重新打開」的事件。
+    """
+    for pair in _reversal_matches(ctx, item):
+        if item.open_amount <= 0:
+            return
+        other_id = pair.credit_item_id if pair.debit_item_id == item.id else pair.debit_item_id
+        other = _lock(ctx.db, item.company_id, [other_id])[other_id]
+        amount = min(item.open_amount, other.open_amount)
+        if amount <= 0:
+            continue
+        debit, credit = (item, other) if item.dc == "debit" else (other, item)
+        ctx.db.add(
+            ItemMatchRow(
+                company_id=item.company_id,
+                debit_item_id=debit.id,
+                credit_item_id=credit.id,
+                amount=amount,
+                source_kind=REVERSAL_SOURCE,
+                source_id=pair.source_id,
+                matched_on=voided.matched_on,
+                period=voided.period,
+                created_at=ctx.now,
+            )
+        )
+        for target in (item, other):
+            target.settled_amount += amount
+            if target.settled_amount == target.amount:
+                target.status = SETTLED
+            ctx.db.add(target)
+        if other.status == SETTLED:
+            _emit_reversed(ctx, other, voided.matched_on, uuid.UUID(pair.source_id))
