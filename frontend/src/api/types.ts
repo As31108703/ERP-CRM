@@ -423,6 +423,16 @@ export interface FirmClient {
   created_at: string;
   activated_at: string | null;
   assignees?: string[];
+  /** 會計待處理（SP3 Task 20；公司沒有啟用會計時沒有）。 */
+  accounting?: ClientAccounting | null;
+}
+
+/** 客戶清單的排序與分頁（帶 `page` 時後端每頁 20 家；`sorts` 是可選的排序與名稱，由後端給）。 */
+export interface FirmClientsPaging {
+  page: number;
+  pages: number;
+  sort: string;
+  sorts: { value: string; label: string }[];
 }
 
 /** 稽核紀錄一筆（白話句子由前端組成）。 */
@@ -1468,4 +1478,216 @@ export interface PayoutOut {
   warnings: AccWarning[];
   next_action: AccAction | null;
   secondary_actions: AccAction[];
+}
+
+/* ── 會計 SP3 Task 22：營業稅、進項發票、記帳士工作畫面、年結與封存 ─────────────── */
+
+/** 表格（欄名與哪一欄是金額由後端給；每列的值在 `cells`）。 */
+export interface AccTable {
+  columns: ReportColumn[];
+  rows: { key?: string; voucher_id?: string | null; cells: Record<string, string | number | null> }[];
+}
+
+/** 營業稅期清單的一列（`GET /api/v1/accounting/vat-periods`，陣列）。 */
+export interface VatPeriodListItem {
+  period: string;
+  /** 例如「115 年 11–12 月」。 */
+  period_label: string;
+  status: string;
+  status_label: string;
+  due_date: string;
+  days_left: number;
+}
+
+/** 帳與發票的一筆差異：`explanation` 是後端寫好的白話說明；`needs_review` 為 true 時畫面標「請確認」。 */
+export interface VatDifference {
+  kind: string;
+  kind_label: string;
+  amount: number;
+  explanation: string;
+  needs_review: boolean;
+}
+
+/** 營業稅期的下載檔（401 申報書檔、媒體檔、試算表 PDF、明細 Excel）。 */
+export interface VatFile {
+  key: string;
+  label: string;
+  url: string;
+  file_name: string;
+}
+
+/** 一期營業稅（`GET /api/v1/accounting/vat-periods/{period}`）。 */
+export interface VatPeriodOut extends VatPeriodListItem {
+  steps: WorkflowStep[];
+  /** 後端的提醒，`step` 是要顯示在哪一步（例如電子發票模組未啟用的說明在 `output`）。 */
+  notices: { step: string; text: string }[];
+  /** 各步驟的數字表格，鍵是步驟的 `key`。 */
+  tables: Record<string, AccTable>;
+  differences: VatDifference[];
+  files: VatFile[];
+  /** 第一期要由使用者填上期累積留抵。 */
+  needs_carry_forward_in: boolean;
+  /** `prepare`、`mark_filed`、`reopen`（依狀態與權限給）。 */
+  actions: AccAction[];
+  result: { source_registered: boolean; mixed_exempt: boolean } | null;
+}
+
+/** 進項憑證清單（`GET /api/v1/accounting/input-docs?vat_period=`）。 */
+export interface InputDocsOut {
+  columns: ReportColumn[];
+  items: { id: string; status: string; status_label: string; cells: Record<string, string | number | null> }[];
+  /** 已過帳但還沒有供應商發票號碼的進貨單。 */
+  missing_receipts: { receipt_id: string; doc_no: string; supplier_name: string | null; total: number }[];
+  /** 這些進貨單會影響什麼（後端給的說明，例如補上後才能扣抵）。 */
+  missing_receipts_explanation?: string | null;
+  /** `import`（匯入大平台進項發票，帶 `to`），依權限給。 */
+  create_actions?: AccAction[];
+}
+
+/** 大平台進項發票核對結果的一列。 */
+export interface InputImportRow {
+  id: string;
+  seller_tax_id: string;
+  seller_name?: string | null;
+  invoice_no: string;
+  invoice_date: string;
+  net: number;
+  tax: number;
+  status: string;
+  status_label: string;
+  explanation?: string | null;
+  /** 可以連過去的進貨單（同賣方、還沒有進項憑證），由後端找好。 */
+  receipt_candidates?: { id: string; label: string }[];
+  actions: AccAction[];
+}
+
+/** 大平台進項發票核對結果（`GET /api/v1/accounting/vat/input-import?vat_period=`）。 */
+export interface InputImportOut {
+  sections: { key: string; label: string; explanation?: string | null; rows: InputImportRow[] }[];
+}
+
+/** 傳票確認的一張傳票。 */
+export interface ReviewVoucher {
+  voucher_id: string;
+  doc_no: string | null;
+  voucher_date?: string | null;
+  summary: string;
+  amount?: number | null;
+  /** 有警示的傳票才有：為什麼要看一下。 */
+  reasons?: AccWarning[];
+  /** 每張的按鈕（`adjust` 帶 `to` 連到傳票、`question` 詢問客戶）。 */
+  actions?: AccAction[];
+}
+
+/** 傳票確認的一組（依來源分組）。 */
+export interface ReviewGroup {
+  source_group: string;
+  label: string;
+  /** 沒有警示、可以整批確認的傳票。 */
+  clean_ids: string[];
+  items: ReviewVoucher[];
+  warnings: ReviewVoucher[];
+}
+
+/** 傳票確認（`GET /api/v1/accounting/review?period=`）。 */
+export interface ReviewOut {
+  period: string;
+  period_label: string;
+  /** 可以選的期間（含決算調整期），名稱由後端給；沒給時畫面用月份選擇。 */
+  periods?: { value: string; label: string }[];
+  groups: ReviewGroup[];
+  /** `review`（整批確認）；沒有權限時沒有。 */
+  actions: AccAction[];
+}
+
+/** 記帳士的詢問（`GET /api/v1/accounting/questions?status=open`）。 */
+export interface QuestionOut {
+  id: string;
+  text: string;
+  asked_by_label?: string | null;
+  created_at?: string | null;
+  /** 問的是哪一張（站內連結）。 */
+  link?: { label: string; to: string } | null;
+  replies?: { text: string; by_label?: string | null; created_at?: string | null }[];
+  /** `reply`（回覆記帳士）。 */
+  actions: AccAction[];
+}
+
+/** 首頁的提醒（`GET /api/v1/accounting/reminders`），例如營業稅截止前 10 天。 */
+export interface AccReminder {
+  code: string;
+  label: string;
+  to?: string | null;
+}
+
+/** 保存年限（年度決算終了日加 5 年、10 年）。 */
+export interface Retention {
+  vouchers_until: string;
+  books_until: string;
+}
+
+/** 會計年度清單的一列（`GET /api/v1/accounting/years`，陣列）。 */
+export interface AccYearItem {
+  fiscal_year: number;
+  fiscal_year_label: string;
+  status: string;
+  status_label: string;
+  closed_at: string | null;
+  retention: Retention;
+  archive_ready: boolean;
+  /** 封存包的下載檔名（後端給，例如「04595257_2025_年度封存包.zip」）。 */
+  archive_file_name: string;
+}
+
+/** 一個年度的年結（`GET /api/v1/accounting/years/{fy}`）。 */
+export interface AccYearOut extends AccYearItem {
+  steps: WorkflowStep[];
+  /** 結帳分錄預覽。 */
+  preview: AccTable;
+  ready: boolean;
+  /** `close`、`reopen`。 */
+  actions: AccAction[];
+}
+
+/** 年度封存（`GET /api/v1/accounting/archives`）。 */
+export interface ArchivesOut {
+  items: AccYearItem[];
+  /** `export_all`（匯出全部年度封存包）、`manual`（下載會計作業說明 PDF）。 */
+  actions: AccAction[];
+}
+
+/** 定期傳票（`GET /api/v1/accounting/recurring`）。 */
+export interface RecurringItem {
+  id: string;
+  name: string;
+  summary: string;
+  day_of_month: number;
+  next_run_on: string | null;
+  row_version: number;
+  source_voucher?: { id: string; doc_no: string | null } | null;
+  /** `update`、`archive`。 */
+  actions: AccAction[];
+}
+
+export interface RecurringOut {
+  items: RecurringItem[];
+  create_actions: AccAction[];
+}
+
+/** 記帳士客戶清單上每家公司的待處理（`accounting.pending_summary`；公司沒有啟用會計時沒有）。 */
+export interface ClientAccounting {
+  pending_review: number;
+  open_questions: number;
+  posting_failed: number;
+  bank_unmatched: number;
+  last_locked: string | null;
+  /** 最後結帳的期間名稱（後端給，例如「11 月」「2025 決算調整期」）；還沒有結帳的期間時是 null。 */
+  last_locked_label: string | null;
+  next_period: string;
+  close_step: number;
+  close_steps_total: number;
+  vat: { period: string; period_label: string; status: string; status_label: string; due_date: string; days_left: number } | null;
+  overdue_entries: number;
+  /** 其他計數（`key` 是代碼，`label` 是後端給的名稱，例如「發票異常」）。 */
+  extra: { key: string; label: string; count: number }[];
 }

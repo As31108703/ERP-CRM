@@ -94,6 +94,7 @@ function buildBody(): Record<string, unknown> | string {
     attachment_ids: form.attachment_ids,
   };
   if (isNew.value && bankLine.value) body.bank_line_id = bankLine.value.bank_line_id;
+  if (isNew.value && importRow.value) body.import_row_id = importRow.value.import_row_id;
   if (form.has_invoice) {
     if (!form.invoice_no.trim()) return "請填發票號碼。";
     if (!form.seller_tax_id.trim()) return "請填賣方統一編號（發票上「賣方」的 8 碼）。";
@@ -151,10 +152,43 @@ async function submit(): Promise<void> {
 /** 從銀行對帳明細開的新費用（query 帶 `bank_line_id`、日期、金額、帳戶）；不是的話是 null。 */
 const bankLine = computed(() => (isNew.value ? bankLinePrefill(route.query) : null));
 
+/**
+ * 從進項發票核對開的新費用（「記為費用」，網址由後端組好：`import_row_id`、發票日期、含稅金額、發票號碼、賣方統編、發票種類）；
+ * 不是的話是 null。費用過帳時後端以 `import_row_id` 連回那一列。
+ */
+const importRow = computed(() => {
+  if (!isNew.value) return null;
+  const one = (v: unknown): string => {
+    const x = Array.isArray(v) ? v[0] : v;
+    return typeof x === "string" ? x.trim() : "";
+  };
+  const id = one(route.query.import_row_id);
+  if (!id) return null;
+  const amount = one(route.query.amount);
+  const date = one(route.query.date);
+  return {
+    import_row_id: id,
+    date: /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : null,
+    amount: /^\d+$/.test(amount) ? Number(amount) : null,
+    invoice_no: one(route.query.invoice_no),
+    seller_tax_id: one(route.query.seller_tax_id),
+    invoice_format: one(route.query.invoice_format),
+  };
+});
+
 /** 開新單據時清空表單（從另一張單據頁換到 `/new` 時元件會被重用）；從銀行明細開的帶入日期、金額與付款帳戶。 */
 function resetForm(): void {
   Object.assign(form, blankForm());
   formError.value = null;
+  const inv = importRow.value;
+  if (inv) {
+    if (inv.date) form.doc_date = inv.date;
+    if (inv.amount !== null) form.amount = yuan(inv.amount);
+    form.has_invoice = true;
+    form.invoice_no = inv.invoice_no;
+    form.seller_tax_id = inv.seller_tax_id;
+    if (inv.invoice_format) form.invoice_format = inv.invoice_format;
+  }
   const pre = bankLine.value;
   if (pre) {
     if (pre.date) form.doc_date = pre.date;
@@ -176,7 +210,8 @@ async function reload(): Promise<void> {
 }
 
 watch(docId, () => void reload());
-watch(() => route.query.bank_line_id, () => {
+// 只在預先帶入的來源換了才重設（比對字串，`route.query` 換成新物件但這兩個值沒變時不重設）
+watch(() => `${route.query.bank_line_id ?? ""}|${route.query.import_row_id ?? ""}`, () => {
   if (isNew.value) resetForm();
 });
 onMounted(() => {
