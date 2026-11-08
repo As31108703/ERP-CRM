@@ -36,8 +36,9 @@ const categories = shallowRef<ExpenseCategory[]>([]);
 const categoriesError = ref<ApiError | null>(null);
 const invoiceFormats = shallowRef<AccOption[]>([]);
 const banks = shallowRef<BankAccountOut[]>([]);
+const banksFailed = ref(false);
 
-const form = reactive({
+const blankForm = () => ({
   doc_date: todayTaipei(),
   account_id: "",
   description: "",
@@ -53,6 +54,7 @@ const form = reactive({
   supplier_name: null as string | null,
   attachment_ids: [] as string[],
 });
+const form = reactive(blankForm());
 const formError = ref<ApiError | null>(null);
 /** 讀進來的單據附件（修改時顯示已上傳的檔案）。 */
 const savedAttachments = computed(() => doc.value?.attachments ?? []);
@@ -71,7 +73,7 @@ function fillFrom(d: ExpenseOut): void {
   form.paid = d.paid === "paid";
   form.pay_from = d.pay_from === CASH ? CASH : (d.bank_account_id ?? "");
   form.supplier_id = d.supplier_id;
-  form.supplier_name = null;
+  form.supplier_name = d.supplier_name ?? null;
   form.attachment_ids = (d.attachments ?? []).map((a) => a.id);
 }
 
@@ -144,8 +146,17 @@ async function submit(): Promise<void> {
   if (doc.value) fillFrom(doc.value);
 }
 
+/** 開新單據時清空表單（從另一張單據頁換到 `/new` 時元件會被重用）。 */
+function resetForm(): void {
+  Object.assign(form, blankForm());
+  formError.value = null;
+}
+
 async function reload(): Promise<void> {
-  if (isNew.value) return;
+  if (isNew.value) {
+    resetForm();
+    return;
+  }
   await load(docId.value);
   if (doc.value && editable.value) fillFrom(doc.value);
 }
@@ -161,7 +172,10 @@ onMounted(() => {
     .catch(() => (invoiceFormats.value = []));
   fetchBankAccounts()
     .then((r) => (banks.value = (r.items ?? []).filter((b) => !b.archived_at)))
-    .catch(() => (banks.value = []));
+    .catch(() => {
+      banks.value = [];
+      banksFailed.value = true;
+    });
 });
 
 function showAttachment(id: string): void {
@@ -204,7 +218,7 @@ const optionText = (c: ExpenseCategory) => (c.explanation ? `${c.label}：${c.ex
         </ul>
         <p v-if="notice" class="ppage__ok" role="status">{{ notice }}</p>
         <PlainError :error="error" testid="expense-error" />
-        <MoneyDocActions :doc="doc" :secondary="secondary" :busy="store.busy" @run="(verb, label, body) => run(verb, label, body)" />
+        <MoneyDocActions :doc="doc" :secondary="secondary" :busy="store.busy" :run="run" />
       </template>
     </DocPage>
 
@@ -265,13 +279,14 @@ const optionText = (c: ExpenseCategory) => (c.explanation ? `${c.label}：${c.ex
             <option :value="CASH">現金</option>
             <option v-for="b in banks" :key="b.id" :value="b.id">{{ b.display_name }}</option>
           </select>
+          <span v-if="banksFailed" class="field__hint" role="alert" data-testid="expense-banks-failed">讀不到銀行帳戶清單，目前只能選現金；請確認權限或稍後再試。</span>
         </label>
         <div v-else class="field">
           <span class="field__label">還沒付，付給誰</span>
           <PartyPicker v-model="form.supplier_id" kind="supplier" :kinds="['supplier']" :saved-label="form.supplier_name" testid="expense-supplier" />
           <span class="field__hint">不是供應商（例如房東、臨時工）可以不選。</span>
         </div>
-        <AttachmentInput v-model="form.attachment_ids" :saved="savedAttachments" />
+        <AttachmentInput :key="doc?.id ?? 'new'" v-model="form.attachment_ids" :saved="savedAttachments" />
         <div class="money-form__wide">
           <PlainError :error="formError" testid="expense-form-error" />
         </div>

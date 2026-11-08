@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { ref, watch } from "vue";
 import type { ApiError } from "../../../../api/client";
 import type { AttachmentRef } from "../../../../api/types";
 import { useWorkspaceStore } from "../../../../stores/workspace";
@@ -17,6 +17,11 @@ const emit = defineEmits<{ "update:modelValue": [ids: string[]] }>();
 
 const store = useWorkspaceStore();
 const uploaded = ref<{ id: string; file_name: string }[]>(props.saved.map((a) => ({ id: a.id, file_name: a.file_name })));
+/** 換了一張單據（`saved` 改變）時，清單改成那張單據的附件。 */
+watch(
+  () => props.saved,
+  (list) => (uploaded.value = list.map((a) => ({ id: a.id, file_name: a.file_name }))),
+);
 const uploading = ref(false);
 const error = ref<ApiError | null>(null);
 const input = ref<HTMLInputElement | null>(null);

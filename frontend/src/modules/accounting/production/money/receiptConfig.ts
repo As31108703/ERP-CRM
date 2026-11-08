@@ -14,9 +14,7 @@ export const RECEIPT_CFG: CashDocConfig = {
   partyLabel: "客戶",
   amountLabel: "收到的金額（元）",
   feeLabel: "對方少匯的匯費（元）",
-  feeCounts: true,
   allocTitle: "這次收的錢抵哪幾筆",
-  excessText: (n) => `多收的 ${n} 元會記為預收，下次出貨時可以抵`,
   testid: "receipt",
 };
 
@@ -36,8 +34,6 @@ export const PAYMENT_CFG: CashDocConfig = {
   partyLabel: "付給誰",
   amountLabel: "付出的金額（元）",
   feeLabel: "我們付的匯費（元）",
-  feeCounts: false,
   allocTitle: "這次付的錢抵哪幾筆",
-  excessText: (n) => `多付的 ${n} 元會記為預付，下次進貨時可以抵`,
   testid: "payment",
 };

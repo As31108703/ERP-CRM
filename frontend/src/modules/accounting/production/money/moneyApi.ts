@@ -1,5 +1,5 @@
 import { decodeError, get, notify, plainGetInit } from "../../../../api/client";
-import type { AgingOut, CheckOut, ExpenseCategory, OpenItemOut, PartyBalance, StatementOut } from "../../../../api/types";
+import type { AgingOut, BalancesView, CheckOut, ExpenseCategory, OpenItemOut, PartyBalance, StatementOut } from "../../../../api/types";
 import { type AccOption, ACC_API } from "../components/accountingApi";
 
 /** 收款、付款、費用、欠款、支票的 API 路徑（Task 9、10 的 HTTP 契約）。寫入一律經 `store.run`。 */
@@ -15,6 +15,7 @@ export const MONEY_API = {
   checks: `${BASE}/checks`,
   check: (id: string, verb: string) => `${BASE}/checks/${encodeURIComponent(id)}/${encodeURIComponent(verb)}`,
   partyBalance: `${BASE}/party-balance`,
+  balancesViews: `${BASE}/balances/views`,
   aging: (side: "ar" | "ap") => `${BASE}/${side}/aging`,
   statement: (side: "ar" | "ap") => `${BASE}/${side}/statement`,
 } as const;
@@ -44,15 +45,37 @@ export async function fetchOpenItems(side: "receivable" | "payable", party: Part
   return itemsOf(await get<OpenItemOut[] | { items: OpenItemOut[] }>(`${MONEY_API.openItems}?${qs({ side, ...partyParams(party), status: "open" })}`));
 }
 
-export async function fetchSuggest(side: "receivable" | "payable", party: PartyRef, amount: number): Promise<{ open_item_id: string; amount: number }[]> {
-  const url = `${MONEY_API.suggest}?${qs({ side, ...partyParams(party), amount })}`;
-  return itemsOf(await get<{ open_item_id: string; amount: number }[] | { items: { open_item_id: string; amount: number }[] }>(url));
+/** 手動改勾選後，等使用者停下來再問後端多出多少（毫秒）。 */
+export const LABEL_DEBOUNCE_MS = 250;
+
+/** 自動勾選的建議與多收（多付）說明（`GET /open-items/suggest`）。 */
+export interface SuggestOut {
+  items: { open_item_id: string; amount: number }[];
+  /** 後端算出這次可以抵的金額（匯費算不算由後端決定）。 */
+  usable: number;
+  /** 多出來的錢怎麼處理的說明（後端組好）；沒有多出來或沒有對象時是 null。 */
+  excess_label: string | null;
+}
+
+/**
+ * `amount`、`fee` 分開送，由後端決定匯費算不算。`allocated` 有值時是使用者目前勾選的合計，
+ * 後端依它組 `excess_label`（`items` 仍是建議，畫面不拿來改勾選）。
+ */
+export async function fetchSuggest(side: "receivable" | "payable", party: PartyRef, amount: number, fee: number, allocated: number | null = null): Promise<SuggestOut> {
+  const url = `${MONEY_API.suggest}?${qs({ side, ...partyParams(party), amount, fee, allocated })}`;
+  const res = await get<Partial<SuggestOut>>(url);
+  return { items: res.items ?? [], usable: res.usable ?? 0, excess_label: res.excess_label ?? null };
 }
 
 /** 費用類別；最近用過的排在最前面（後端已排好，這裡只確保 `recent` 的在前，順序不變）。 */
 export async function fetchCategories(): Promise<ExpenseCategory[]> {
   const list = itemsOf(await get<ExpenseCategory[] | { items: ExpenseCategory[] }>(MONEY_API.categories));
   return [...list.filter((c) => c.recent), ...list.filter((c) => !c.recent)];
+}
+
+/** 欠款頁可以看的頁籤（後端依權限給）。 */
+export async function fetchBalancesViews(): Promise<BalancesView[]> {
+  return get<BalancesView[]>(MONEY_API.balancesViews);
 }
 
 export function fetchAging(side: "ar" | "ap", asOf: string): Promise<AgingOut> {
@@ -97,7 +120,12 @@ export async function openAttachment(id: string): Promise<void> {
   const url = URL.createObjectURL(await res.blob());
   if (win) win.location.href = url;
   else window.location.assign(url);
+  // 新分頁載入後就不需要這份 blob 網址
+  setTimeout(() => URL.revokeObjectURL(url), ATTACHMENT_URL_TTL_MS);
 }
+
+/** 附件的 blob 網址保留多久（毫秒）才釋放。 */
+export const ATTACHMENT_URL_TTL_MS = 60_000;
 
 /** 檔案 → base64（不含 `data:` 前綴）。 */
 export function fileToBase64(file: Blob): Promise<string> {
@@ -127,11 +155,7 @@ export interface CashDocConfig {
   partyLabel: string;
   amountLabel: string;
   feeLabel: string;
-  /** 匯費算不算在這次可以抵的金額裡（收款：對方少匯的匯費算；付款：我們自己付的匯費不算）。 */
-  feeCounts: boolean;
   allocTitle: string;
-  /** 勾選合計小於金額時的說明。 */
-  excessText: (n: string) => string;
   testid: string;
 }
 

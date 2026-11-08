@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, shallowRef, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import type { ApiError } from "../../../../api/client";
 import type { BankAccountOut, CashDocOut, OpenItemOut } from "../../../../api/types";
@@ -13,7 +13,7 @@ import PlainError from "../components/PlainError.vue";
 import { parseAmount, todayTaipei, yuan } from "../components/voucherApi";
 import AllocationList from "./AllocationList.vue";
 import MoneyDocActions from "./MoneyDocActions.vue";
-import { type CashDocConfig, fetchMoneyOptions, fetchOpenItems, fetchSuggest, type PartyRef } from "./moneyApi";
+import { type CashDocConfig, fetchMoneyOptions, fetchOpenItems, fetchSuggest, LABEL_DEBOUNCE_MS, type PartyRef } from "./moneyApi";
 import { useMoneyDoc } from "./useMoneyDoc";
 import "./money.css";
 
@@ -30,9 +30,10 @@ const { doc, loadError, error, notice, load, run, editable, secondary } = useMon
 const methods = shallowRef<AccOption[]>([]);
 const optionsFailed = ref(false);
 const banks = shallowRef<BankAccountOut[]>([]);
+const banksFailed = ref(false);
 
 /* ── 表單 ───────────────────────────── */
-const form = reactive({
+const blankForm = () => ({
   doc_date: todayTaipei(),
   party_kind: props.cfg.partyKinds[0]?.value as string,
   party_id: null as string | null,
@@ -45,6 +46,7 @@ const form = reactive({
   check_due_date: "",
   notes: "",
 });
+const form = reactive(blankForm());
 const allocs = ref<Record<string, string>>({});
 const items = shallowRef<OpenItemOut[]>([]);
 const formError = ref<ApiError | null>(null);
@@ -73,33 +75,59 @@ async function loadItems(): Promise<void> {
   }
 }
 
-/** 可以拿來抵的金額：收款是實收加對方少匯的匯費，付款是實付。 */
-const usable = computed(() => {
-  const amount = parseAmount(form.amount) ?? 0;
-  const fee = props.cfg.feeCounts ? (parseAmount(form.fee) ?? 0) : 0;
-  return amount + fee;
-});
-const allocTotal = computed(() => Object.values(allocs.value).reduce((s, t) => s + (parseAmount(t) ?? 0), 0));
-const excess = computed(() => (party.value && (parseAmount(form.amount) ?? 0) > 0 ? usable.value - allocTotal.value : 0));
+/**
+ * 多收（多付）的說明由後端依目前的金額、匯費與勾選合計組好（`excess_label`；沒有多出來或沒有對象時是 null），
+ * 前端照登，不自己判斷匯費算不算、多出來的錢怎麼記。
+ */
+const excessLabel = ref<string | null>(null);
+let suggestSeq = 0;
+let labelTimer: ReturnType<typeof setTimeout> | null = null;
 
-/** 填好金額後，依後端的建議（由舊到新沖滿）自動勾選。 */
-async function suggest(): Promise<void> {
+function inputs(): { p: PartyRef; amount: number; fee: number } | null {
   const p = party.value;
-  const amount = usable.value;
-  if (!p || !(amount > 0)) return;
+  const amount = parseAmount(form.amount) ?? 0;
+  const fee = parseAmount(form.fee) ?? 0;
+  return p && amount > 0 && fee >= 0 ? { p, amount, fee } : null;
+}
+
+/**
+ * 問後端的建議。`fill` 為 true（填好金額、匯費或換對象）時依建議（由舊到新沖滿）重新勾選；
+ * 為 false（使用者自己改了勾選）時帶目前勾選合計 `allocated`，只更新說明，不動勾選。
+ */
+async function suggest(fill = true): Promise<void> {
+  const mine = ++suggestSeq;
+  const got = inputs();
+  if (!got) {
+    excessLabel.value = null;
+    return;
+  }
+  const allocated = fill ? null : Object.values(allocs.value).reduce((s, t) => s + (parseAmount(t) ?? 0), 0);
   try {
-    const rows = await fetchSuggest(props.cfg.side, p, amount);
-    if (p !== party.value || amount !== usable.value) return;
-    const next: Record<string, string> = {};
-    for (const r of rows) next[r.open_item_id] = yuan(r.amount);
-    allocs.value = next;
+    const res = await fetchSuggest(props.cfg.side, got.p, got.amount, got.fee, allocated);
+    if (mine !== suggestSeq) return;
+    if (fill) {
+      const next: Record<string, string> = {};
+      for (const r of res.items) next[r.open_item_id] = yuan(r.amount);
+      allocs.value = next;
+    }
+    excessLabel.value = res.excess_label ?? null;
   } catch (err) {
-    formError.value = asApiError(err, "沒辦法自動勾選，請自己勾選要抵的單據。");
+    if (mine === suggestSeq) formError.value = asApiError(err, "沒辦法自動勾選，請自己勾選要抵的單據。");
   }
 }
 
+function onAllocs(next: Record<string, string>): void {
+  allocs.value = next;
+  if (labelTimer) clearTimeout(labelTimer);
+  labelTimer = setTimeout(() => void suggest(false), LABEL_DEBOUNCE_MS);
+}
+onBeforeUnmount(() => {
+  if (labelTimer) clearTimeout(labelTimer);
+});
+
 function onPartyPick(): void {
   allocs.value = {};
+  excessLabel.value = null;
   void loadItems().then(() => suggest());
 }
 function onPartyKind(kind: string): void {
@@ -124,7 +152,17 @@ function fillFrom(d: CashDocOut): void {
   const next: Record<string, string> = {};
   for (const a of d.allocations ?? []) next[a.open_item_id] = yuan(a.amount);
   allocs.value = next;
+  excessLabel.value = d.excess_label ?? null;
   void loadItems();
+}
+
+/** 開新單據時清空表單（從另一張單據頁換到 `/new` 時元件會被重用）。 */
+function resetForm(): void {
+  Object.assign(form, blankForm());
+  allocs.value = {};
+  items.value = [];
+  excessLabel.value = null;
+  formError.value = null;
 }
 
 /** 只檢查必填與金額是整數；能不能沖、會不會超過，由後端判斷並回白話訊息。 */
@@ -197,7 +235,10 @@ async function submit(): Promise<void> {
 }
 
 async function reload(): Promise<void> {
-  if (isNew.value) return;
+  if (isNew.value) {
+    resetForm();
+    return;
+  }
   await load(docId.value);
   if (doc.value && editable.value) fillFrom(doc.value);
 }
@@ -213,10 +254,16 @@ onMounted(() => {
     .catch(() => (optionsFailed.value = true));
   fetchBankAccounts()
     .then((r) => (banks.value = (r.items ?? []).filter((b) => !b.archived_at)))
-    .catch(() => (banks.value = []));
+    .catch(() => {
+      banks.value = [];
+      banksFailed.value = true;
+    });
 });
 
 const showForm = computed(() => isNew.value || editable.value);
+/** 這個畫面能選的對象種類；其他種類（例如通路）的單據修改時只顯示名稱，不換對象。 */
+const pickable = computed(() => form.party_kind === "customer" || form.party_kind === "supplier");
+const kindKnown = computed(() => props.cfg.partyKinds.some((k) => k.value === form.party_kind));
 const noPartyText = computed(() => props.cfg.partyKinds.find((k) => k.value === "none")?.label ?? "");
 const allocLink = (a: { doc_kind?: string | null; doc_id?: string | null }) => (a.doc_kind && a.doc_id ? docPath(a.doc_kind, a.doc_id) : null);
 </script>
@@ -259,7 +306,7 @@ const allocLink = (a: { doc_kind?: string | null; doc_id?: string | null }) => (
         <p v-if="doc.notes" class="ppage__meta">{{ doc.notes }}</p>
         <p v-if="notice" class="ppage__ok" role="status">{{ notice }}</p>
         <PlainError :error="error" :testid="`${cfg.testid}-error`" />
-        <MoneyDocActions :doc="doc" :secondary="secondary" :busy="store.busy" @run="(verb, label, body) => run(verb, label, body)" />
+        <MoneyDocActions :doc="doc" :secondary="secondary" :busy="store.busy" :run="run" />
       </template>
     </DocPage>
 
@@ -272,15 +319,16 @@ const allocLink = (a: { doc_kind?: string | null; doc_id?: string | null }) => (
         </label>
         <div class="field">
           <span class="field__label">{{ cfg.partyLabel }} *</span>
-          <fieldset v-if="cfg.partyKinds.length > 1" class="money-radios" :data-testid="`${cfg.testid}-party-kinds`">
+          <fieldset v-if="cfg.partyKinds.length > 1 && kindKnown" class="money-radios" :data-testid="`${cfg.testid}-party-kinds`">
             <legend class="sr-only">{{ cfg.partyLabel }}的種類</legend>
             <label v-for="k in cfg.partyKinds" :key="k.value">
               <input type="radio" :checked="form.party_kind === k.value" :data-testid="`${cfg.testid}-party-kind-${k.value}`" @change="onPartyKind(k.value)" />
               {{ k.label }}
             </label>
           </fieldset>
+          <span v-if="!kindKnown" class="ppage__meta" :data-testid="`${cfg.testid}-party-fixed`">{{ form.party_name }}</span>
           <PartyPicker
-            v-if="form.party_kind !== 'none'"
+            v-else-if="pickable"
             v-model="form.party_id"
             :kind="form.party_kind as 'customer' | 'supplier'"
             :kinds="[form.party_kind as 'customer' | 'supplier']"
@@ -291,11 +339,11 @@ const allocLink = (a: { doc_kind?: string | null; doc_id?: string | null }) => (
         </div>
         <label class="field">
           <span class="field__label">{{ cfg.amountLabel }} *</span>
-          <input v-model="form.amount" type="text" inputmode="numeric" :data-testid="`${cfg.testid}-amount`" @change="suggest" />
+          <input v-model="form.amount" type="text" inputmode="numeric" :data-testid="`${cfg.testid}-amount`" @change="suggest()" />
         </label>
         <label class="field">
           <span class="field__label">{{ cfg.feeLabel }}</span>
-          <input v-model="form.fee" type="text" inputmode="numeric" :data-testid="`${cfg.testid}-fee`" @change="cfg.feeCounts && suggest()" />
+          <input v-model="form.fee" type="text" inputmode="numeric" :data-testid="`${cfg.testid}-fee`" @change="suggest()" />
         </label>
         <fieldset class="money-radios money-form__wide" :data-testid="`${cfg.testid}-methods`">
           <legend>方式 *</legend>
@@ -311,6 +359,7 @@ const allocLink = (a: { doc_kind?: string | null; doc_id?: string | null }) => (
             <option value="">（請選擇）</option>
             <option v-for="b in banks" :key="b.id" :value="b.id">{{ b.display_name }}</option>
           </select>
+          <span v-if="banksFailed" class="field__hint" role="alert" :data-testid="`${cfg.testid}-banks-failed`">讀不到銀行帳戶清單，請確認權限或稍後再試。</span>
         </label>
         <template v-if="form.method === 'check'">
           <label class="field">
@@ -322,8 +371,8 @@ const allocLink = (a: { doc_kind?: string | null; doc_id?: string | null }) => (
             <input v-model="form.check_due_date" type="date" :data-testid="`${cfg.testid}-check-due`" />
           </label>
         </template>
-        <AllocationList v-if="party" v-model="allocs" :items="items" :title="cfg.allocTitle" />
-        <p v-if="excess > 0" class="money-note money-form__wide" role="status" :data-testid="`${cfg.testid}-excess-note`">{{ cfg.excessText(yuan(excess)) }}</p>
+        <AllocationList v-if="party" :model-value="allocs" :items="items" :title="cfg.allocTitle" @update:model-value="onAllocs" />
+        <p v-if="excessLabel" class="money-note money-form__wide" role="status" :data-testid="`${cfg.testid}-excess-note`">{{ excessLabel }}</p>
         <label class="field money-form__wide">
           <span class="field__label">備註</span>
           <input v-model="form.notes" type="text" maxlength="200" :data-testid="`${cfg.testid}-notes`" />

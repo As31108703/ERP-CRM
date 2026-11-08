@@ -2,51 +2,40 @@
 import { computed, nextTick, onMounted, ref, shallowRef, watch } from "vue";
 import { RouterLink } from "vue-router";
 import type { ApiError } from "../../../../api/client";
-import type { AccAction, AgingOut, AgingRow, StatementOut } from "../../../../api/types";
-import { useWorkspaceStore } from "../../../../stores/workspace";
+import type { AccAction, AgingOut, AgingRow, BalancesView, StatementOut } from "../../../../api/types";
 import PageHead from "../../../shared/PageHead.vue";
 import { asApiError } from "../components/accountingApi";
 import PlainError from "../components/PlainError.vue";
 import { todayTaipei, yuan } from "../components/voucherApi";
-import { fetchAging, fetchStatement } from "./moneyApi";
+import { fetchAging, fetchBalancesViews, fetchStatement } from "./moneyApi";
 import "./money.css";
 
 /**
- * 欠款：「客戶欠我們」與「我們欠供應商」兩個頁籤，依帳齡分欄並加總；逾期的金額醒目顯示。
- * 每列可以點開對帳單。「我們欠供應商」要能看採購（`purchasing:read`），業務只看得到客戶的。
+ * 欠款：頁籤（例如「客戶欠我們」「我們欠供應商」）由後端依權限給（`/balances/views`），畫面只顯示收到的；
+ * 帳齡欄位與欄名也來自後端（`columns`），逾期欄的金額醒目顯示。每列可以點開對帳單。
  * 新增收款、付款的按鈕只照帳齡輸出的 `create_actions`（後端依權限給）。
  */
-type Side = "ar" | "ap";
-const store = useWorkspaceStore();
-const perms = computed(() => new Set(store.companyView?.permissions ?? []));
-const tabs = computed(() => {
-  const out: { key: Side; label: string }[] = [{ key: "ar", label: "客戶欠我們" }];
-  if (perms.value.has("purchasing:read")) out.push({ key: "ap", label: "我們欠供應商" });
-  return out;
-});
-const tab = ref<Side>("ar");
+type Side = BalancesView["key"];
+const tabs = shallowRef<BalancesView[]>([]);
+const viewsError = ref<ApiError | null>(null);
+const tab = ref<Side | null>(null);
 const asOf = ref(todayTaipei());
 const data = shallowRef<AgingOut | null>(null);
 const loading = ref(false);
 const loadError = ref<ApiError | null>(null);
 let seq = 0;
 
-/** 帳齡欄位（後端的欄位鍵）與欄名；「未到期」以外的都是逾期。 */
-const COLUMNS: { key: "current" | "d1_30" | "d31_60" | "d61_90" | "d90_plus"; label: string; overdue: boolean }[] = [
-  { key: "current", label: "還沒到期", overdue: false },
-  { key: "d1_30", label: "逾期 1–30 天", overdue: true },
-  { key: "d31_60", label: "逾期 31–60 天", overdue: true },
-  { key: "d61_90", label: "逾期 61–90 天", overdue: true },
-  { key: "d90_plus", label: "逾期超過 90 天", overdue: true },
-];
+const columns = computed(() => data.value?.columns ?? []);
 
 async function load(): Promise<void> {
+  const side = tab.value;
+  if (!side) return;
   const mine = ++seq;
   loading.value = true;
   loadError.value = null;
   open.value = null;
   try {
-    const res = await fetchAging(tab.value, asOf.value);
+    const res = await fetchAging(side, asOf.value);
     if (mine === seq) data.value = res;
   } catch (err) {
     if (mine === seq) {
@@ -78,6 +67,7 @@ async function toggle(r: AgingRow): Promise<void> {
   statementError.value = null;
   const mine = ++stSeq;
   try {
+    if (!tab.value) return;
     const res = await fetchStatement(tab.value, r.party_kind, r.party_id);
     if (mine === stSeq) statement.value = res;
   } catch (err) {
@@ -101,7 +91,14 @@ function onKey(e: KeyboardEvent): void {
 }
 
 watch(tab, () => void load());
-onMounted(() => void load());
+onMounted(async () => {
+  try {
+    tabs.value = await fetchBalancesViews();
+    tab.value = tabs.value[0]?.key ?? null;
+  } catch (err) {
+    viewsError.value = asApiError(err, "讀不到可以看的欠款種類，請稍後再試。");
+  }
+});
 </script>
 
 <template>
@@ -138,14 +135,15 @@ onMounted(() => void load());
         </label>
         <button type="submit" class="btn" :disabled="loading">重新計算</button>
       </form>
+      <PlainError :error="viewsError" testid="balances-views-error" />
       <PlainError :error="loadError" testid="balances-error" />
-      <p v-if="data && data.rows.length === 0" class="ppage__empty" data-testid="balances-empty">{{ tab === "ar" ? "目前沒有客戶欠款。" : "目前沒有欠供應商的錢。" }}</p>
+      <p v-if="data && data.rows.length === 0" class="ppage__empty" data-testid="balances-empty">目前沒有欠款。</p>
       <div v-if="data && data.rows.length" class="money-table-wrap">
         <table class="money-table" data-testid="balances-table">
           <thead>
             <tr>
-              <th scope="col">{{ tab === "ar" ? "客戶" : "供應商" }}</th>
-              <th v-for="c in COLUMNS" :key="c.key" scope="col">{{ c.label }}</th>
+              <th scope="col">名稱</th>
+              <th v-for="c in columns" :key="c.key" scope="col">{{ c.label }}</th>
               <th scope="col">合計</th>
             </tr>
           </thead>
@@ -155,11 +153,11 @@ onMounted(() => void load());
                 <td>
                   <button type="button" class="btn btn--sm btn--ghost" :aria-expanded="open === rowKey(r) ? 'true' : 'false'" :data-testid="`balances-statement-${r.party_id}`" @click="toggle(r)">{{ r.name }}</button>
                 </td>
-                <td v-for="c in COLUMNS" :key="c.key" class="num" :class="{ 'money-overdue': c.overdue && r[c.key] > 0 }">{{ r[c.key] ? yuan(r[c.key]) : "—" }}</td>
+                <td v-for="c in columns" :key="c.key" class="num" :class="{ 'money-overdue': c.overdue && r[c.key] > 0 }">{{ r[c.key] ? yuan(r[c.key]) : "—" }}</td>
                 <td class="num">{{ yuan(r.total) }}</td>
               </tr>
               <tr v-if="open === rowKey(r)">
-                <td :colspan="COLUMNS.length + 2" class="bal-statement" :data-testid="`statement-${r.party_id}`">
+                <td :colspan="columns.length + 2" class="bal-statement" :data-testid="`statement-${r.party_id}`">
                   <PlainError :error="statementError" testid="statement-error" />
                   <p v-if="!statement && !statementError" class="ppage__meta">讀取中…</p>
                   <template v-if="statement">
@@ -187,7 +185,7 @@ onMounted(() => void load());
           <tfoot>
             <tr data-testid="balances-totals">
               <td>合計</td>
-              <td v-for="c in COLUMNS" :key="c.key" class="num" :class="{ 'money-overdue': c.overdue && data.totals[c.key] > 0 }">{{ yuan(data.totals[c.key]) }}</td>
+              <td v-for="c in columns" :key="c.key" class="num" :class="{ 'money-overdue': c.overdue && data.totals[c.key] > 0 }">{{ yuan(data.totals[c.key]) }}</td>
               <td class="num">{{ yuan(data.totals.total) }}</td>
             </tr>
           </tfoot>

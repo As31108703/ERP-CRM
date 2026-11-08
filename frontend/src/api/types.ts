@@ -1134,6 +1134,8 @@ export interface ExpenseOut extends DocOut {
   pay_from: string | null;
   bank_account_id: string | null;
   supplier_id: string | null;
+  /** 還沒付時付給的供應商名稱（修改表單顯示目前的選擇）。 */
+  supplier_name?: string | null;
   /** 付款方式的白話（例如「從公司帳戶付」「還沒付，付給大同茶行」），後端組好。 */
   payment_label: string;
   hint: string | null;
@@ -1153,7 +1155,21 @@ export interface AgingRow {
   total: number;
 }
 
+/** 帳齡欄位（分桶的鍵、欄名與是否逾期都由後端定義）。 */
+export interface AgingColumn {
+  key: "current" | "d1_30" | "d31_60" | "d61_90" | "d90_plus";
+  label: string;
+  overdue: boolean;
+}
+
+/** 欠款頁的頁籤（`GET /api/v1/accounting/balances/views`），後端依權限給。 */
+export interface BalancesView {
+  key: "ar" | "ap";
+  label: string;
+}
+
 export interface AgingOut {
+  columns: AgingColumn[];
   rows: AgingRow[];
   totals: Omit<AgingRow, "party_kind" | "party_id" | "name">;
   /** 頁面上的建立按鈕（例如「新增收款」），後端依權限給。 */

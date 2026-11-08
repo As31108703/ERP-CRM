@@ -54,7 +54,17 @@ const OPEN_ITEMS = {
 };
 
 const OPEN_URL = `${API}/open-items?side=receivable&party_kind=customer&party_id=c1&status=open`;
-const suggestUrl = (amount: number) => `${API}/open-items/suggest?side=receivable&party_kind=customer&party_id=c1&amount=${amount}`;
+const suggestUrl = (amount: number, fee = 0, allocated?: number) =>
+  `${API}/open-items/suggest?side=receivable&party_kind=customer&party_id=c1&amount=${amount}&fee=${fee}${allocated === undefined ? "" : `&allocated=${allocated}`}`;
+const BOTH = [{ open_item_id: "oi1", amount: 10500 }, { open_item_id: "oi2", amount: 5000 }];
+const suggestion = (items: { open_item_id: string; amount: number }[], usable: number, excess_label: string | null) => ({ items, usable, excess_label });
+/** 前端不得自己組多收／多付的說明（規則在後端）。 */
+const FRONTEND_EXCESS = /下次(出貨|進貨)時可以抵/;
+/** 等手動勾選後的說明更新（防抖之後才問後端）。 */
+async function afterLabelDebounce(): Promise<void> {
+  await new Promise((r) => setTimeout(r, 300));
+  await settle();
+}
 
 const CATEGORIES = [
   { account_id: "a-6112", label: "租金支出", explanation: "店面、倉庫的房租", recent: false, hint: null },
@@ -62,8 +72,22 @@ const CATEGORIES = [
   { account_id: "a-6116", label: "水電瓦斯費", explanation: "電費、水費、瓦斯費", recent: false, hint: null },
 ];
 
+const COLUMNS = [
+  { key: "current", label: "還沒到期（後端）", overdue: false },
+  { key: "d1_30", label: "逾期 1–30 天（後端）", overdue: true },
+  { key: "d31_60", label: "逾期 31–60 天（後端）", overdue: true },
+  { key: "d61_90", label: "逾期 61–90 天（後端）", overdue: true },
+  { key: "d90_plus", label: "逾期超過 90 天（後端）", overdue: true },
+];
+const VIEWS_URL = `${API}/balances/views`;
+const BOTH_VIEWS = [
+  { key: "ar", label: "客戶欠我們" },
+  { key: "ap", label: "我們欠供應商" },
+];
+
 function aging(over: Record<string, unknown> = {}) {
   return {
+    columns: COLUMNS,
     rows: [
       { party_kind: "customer", party_id: "c1", name: "好客商行", current: 5000, d1_30: 3000, d31_60: 0, d61_90: 0, d90_plus: 2000, total: 10000 },
       { party_kind: "customer", party_id: "c2", name: "大同茶行", current: 13000, d1_30: 0, d31_60: 0, d61_90: 0, d90_plus: 0, total: 13000 },
@@ -94,6 +118,7 @@ function base(role: Parameters<typeof roleView>[0] = "owner", over: Record<strin
     "/api/v1/purchasing/suppliers?limit=20": { items: [{ id: "s9", name: "大同茶行" }], next_cursor: null },
     [OPEN_URL]: OPEN_ITEMS,
     [`${API}/expense-categories`]: CATEGORIES,
+    [VIEWS_URL]: BOTH_VIEWS,
     ...over,
   };
 }
@@ -141,7 +166,7 @@ describe("money pages", () => {
   it("money pages never show bookkeeping words", async () => {
     stubApi(
       base("owner", {
-        [suggestUrl(17500)]: [{ open_item_id: "oi1", amount: 10500 }, { open_item_id: "oi2", amount: 5000 }],
+        [suggestUrl(17500)]: suggestion(BOTH, 17500, "多收的 2,000 元會記為預收（後端）"),
         [`${API}/open-items?side=payable&party_kind=supplier&party_id=s9&status=open`]: { items: [] },
         [agingUrl("ar")]: aging(),
         [agingUrl("ap")]: aging({ rows: [{ party_kind: "supplier", party_id: "s9", name: "大同茶行", current: 0, d1_30: 15750, d31_60: 0, d61_90: 0, d90_plus: 0, total: 15750 }], totals: { current: 0, d1_30: 15750, d31_60: 0, d61_90: 0, d90_plus: 0, total: 15750 } }),
@@ -207,8 +232,10 @@ describe("money pages", () => {
   it("receipt auto allocates oldest and explains overpay", async () => {
     const fetchMock = stubApi(
       base("owner", {
-        [suggestUrl(15500)]: [{ open_item_id: "oi1", amount: 10500 }, { open_item_id: "oi2", amount: 5000 }],
-        [suggestUrl(17500)]: [{ open_item_id: "oi1", amount: 10500 }, { open_item_id: "oi2", amount: 5000 }],
+        [suggestUrl(15500)]: suggestion(BOTH, 15500, null),
+        [suggestUrl(17500)]: suggestion(BOTH, 17500, "多收的 2,000 元會記為預收（後端）"),
+        [suggestUrl(17500, 0, 10500)]: suggestion(BOTH, 17500, "多收的 7,000 元會記為預收（後端）"),
+        [suggestUrl(17500, 0, 15500)]: suggestion(BOTH, 17500, "多收的 2,000 元會記為預收（後端）"),
         [`POST ${API}/receipts`]: { result: "r1" },
         [`${API}/receipts/r1`]: receiptDoc(),
         [`POST ${API}/receipts/r1/post`]: { result: "r1" },
@@ -232,16 +259,21 @@ describe("money pages", () => {
     await wrapper.get("[data-testid=receipt-amount]").setValue("17500");
     await wrapper.get("[data-testid=receipt-amount]").trigger("change");
     await settle();
-    expect(wrapper.get("[data-testid=receipt-excess-note]").text()).toBe("多收的 2,000 元會記為預收，下次出貨時可以抵");
+    // 說明照登後端的 excess_label，前端不自己組句
+    expect(wrapper.get("[data-testid=receipt-excess-note]").text()).toBe("多收的 2,000 元會記為預收（後端）");
+    expect(wrapper.get("[data-testid=page-receipt]").text()).not.toMatch(FRONTEND_EXCESS);
     expect(wrapper.get("[data-testid=alloc-total]").text()).toContain("15,500");
 
-    // 取消勾選第二筆：多收的錢跟著變
+    // 取消勾選第二筆：帶目前勾選合計再問後端，說明跟著換，勾選不被建議蓋掉
     await wrapper.get("[data-testid=alloc-check-oi2]").setValue(false);
-    await settle();
-    expect(wrapper.get("[data-testid=receipt-excess-note]").text()).toBe("多收的 7,000 元會記為預收，下次出貨時可以抵");
+    await afterLabelDebounce();
+    expect(callsTo(fetchMock, suggestUrl(17500, 0, 10500), "GET")).toHaveLength(1);
+    expect(wrapper.get("[data-testid=receipt-excess-note]").text()).toBe("多收的 7,000 元會記為預收（後端）");
+    expect((wrapper.get("[data-testid=alloc-check-oi2]").element as HTMLInputElement).checked).toBe(false);
     // 再勾回來
     await wrapper.get("[data-testid=alloc-check-oi2]").setValue(true);
-    await settle();
+    await afterLabelDebounce();
+    expect(wrapper.get("[data-testid=receipt-excess-note]").text()).toBe("多收的 2,000 元會記為預收（後端）");
 
     await wrapper.get("[data-testid=receipt-method-bank]").setValue(true);
     await settle();
@@ -289,12 +321,14 @@ describe("money pages", () => {
     const [call] = callsTo(fetchMock, `${API}/receipts/r1/void`);
     expect(bodyOf(call)).toEqual({ reason: "客戶匯錯帳號" });
     expect(wrapper.get("[data-testid=receipt-error-message]").text()).toBe("11 月已經結帳，不能作廢這張收款單。請先到月結重新開啟 11 月。");
+    // 後端拒絕：作廢表單與原因都留著，可以直接再送
+    expect((wrapper.get("[data-testid=void-reason]").element as HTMLInputElement).value).toBe("客戶匯錯帳號");
   });
 
   it("receipt check fields only for check", async () => {
     const fetchMock = stubApi(
       base("owner", {
-        [suggestUrl(15500)]: [{ open_item_id: "oi1", amount: 10500 }, { open_item_id: "oi2", amount: 5000 }],
+        [suggestUrl(15500)]: suggestion(BOTH, 15500, null),
         [`POST ${API}/receipts`]: { result: "r1" },
         [`${API}/receipts/r1`]: receiptDoc({ method: "check", method_label: "支票", check_no: "AB0001234", check_due_date: "2026-12-31", bank_account_id: null, bank_account_name: null }),
       }),
@@ -332,13 +366,14 @@ describe("money pages", () => {
     expect(wrapper.get("[data-testid=receipt-summary]").text()).toContain("票號 AB0001234");
   });
 
-  it("payment to other party has no party and its own overpay text", async () => {
+  it("payment to other party has no party and no overpay text", async () => {
     const fetchMock = stubApi(
       base("owner", {
         [`${API}/open-items?side=payable&party_kind=none&status=open`]: {
           items: [{ id: "op1", doc_kind: "acc_expense", doc_id: "e1", doc_no: "EX-202611-0001", doc_date: "2026-11-03", due_date: null, amount: 800, open_amount: 800, overdue: false }],
         },
-        [`${API}/open-items/suggest?side=payable&party_kind=none&amount=1000`]: [{ open_item_id: "op1", amount: 800 }],
+        // 沒有對象：後端不給多付說明（null），畫面什麼都不寫
+        [`${API}/open-items/suggest?side=payable&party_kind=none&amount=1000&fee=0`]: suggestion([{ open_item_id: "op1", amount: 800 }], 1000, null),
         [`POST ${API}/payments`]: { result: "p1" },
         [`${API}/payments/p1`]: docOut("acc_payment", "p1", { party_kind: null, party_id: null, party_name: null, method: "cash", method_label: "現金", bank_account_id: null, check_no: null, check_due_date: null, amount: 1000, fee: 0, allocations: [] }),
       }),
@@ -351,12 +386,201 @@ describe("money pages", () => {
     await wrapper.get("[data-testid=payment-amount]").setValue("1000");
     await wrapper.get("[data-testid=payment-amount]").trigger("change");
     await settle();
-    expect(wrapper.get("[data-testid=payment-excess-note]").text()).toBe("多付的 200 元會記為預付，下次進貨時可以抵");
+    expect((wrapper.get("[data-testid=alloc-check-op1]").element as HTMLInputElement).checked).toBe(true);
+    expect(wrapper.find("[data-testid=payment-excess-note]").exists()).toBe(false);
+    expect(wrapper.get("[data-testid=page-payment]").text()).not.toMatch(FRONTEND_EXCESS);
     await wrapper.get("[data-testid=payment-method-cash]").setValue(true);
     await wrapper.get("[data-testid=payment-form]").trigger("submit");
     await settle();
     expect(bodyOf(callsTo(fetchMock, `${API}/payments`)[0])).toMatchObject({ party_kind: null, party_id: null, method: "cash", amount: 1000, allocations: [{ open_item_id: "op1", amount: 800 }] });
     expect(wrapper.get("[data-testid=payment-summary]").text()).toContain("其他（沒有指定對象）");
+  });
+
+  it("receipt draft edit refills form and sends PATCH", async () => {
+    const draft = receiptDoc({
+      amount: 15450,
+      fee: 50,
+      notes: "11 月貨款",
+      allocations: [{ open_item_id: "oi1", amount: 10500, doc_no: "SO-202611-0001", doc_kind: "sal_shipment", doc_id: "s1" }],
+      excess_label: "多收的 5,000 元記為預收（後端）",
+      secondary_actions: [{ verb: "update", label: "修改" }],
+    });
+    const fetchMock = stubApi(
+      base("owner", {
+        [`${API}/receipts/r1`]: draft,
+        [`PATCH ${API}/receipts/r1`]: { result: "r1" },
+        [suggestUrl(16000, 50)]: suggestion(BOTH, 16050, "多收的 550 元會記為預收（後端）"),
+        [suggestUrl(16000, 80)]: suggestion(BOTH, 16080, "多收的 580 元會記為預收（後端）"),
+      }),
+    );
+    const { wrapper, router } = await mountApp("/erp/money/receipts/r1");
+    const val = (id: string) => (wrapper.get(`[data-testid=${id}]`).element as HTMLInputElement).value;
+    // 回填：金額、匯費、方式、帳戶、勾選與後端的多收說明
+    expect(val("receipt-amount")).toBe("15,450");
+    expect(val("receipt-fee")).toBe("50");
+    expect((wrapper.get("[data-testid=receipt-method-bank]").element as HTMLInputElement).checked).toBe(true);
+    expect(val("receipt-bank")).toBe("b1");
+    expect(val("receipt-notes")).toBe("11 月貨款");
+    expect((wrapper.get("[data-testid=alloc-check-oi1]").element as HTMLInputElement).checked).toBe(true);
+    expect(val("alloc-amount-oi1")).toBe("10,500");
+    expect((wrapper.get("[data-testid=alloc-check-oi2]").element as HTMLInputElement).checked).toBe(false);
+    expect(wrapper.get("[data-testid=receipt-excess-note]").text()).toBe("多收的 5,000 元記為預收（後端）");
+
+    // 匯費大於 0：金額與匯費分開送給後端，由後端決定怎麼算
+    await wrapper.get("[data-testid=receipt-amount]").setValue("16000");
+    await wrapper.get("[data-testid=receipt-fee]").setValue("80");
+    await settle();
+    expect(callsTo(fetchMock, suggestUrl(16000, 80), "GET")).toHaveLength(1);
+    expect(fetchMock.mock.calls.some((c) => String(c[0]).includes("amount=16080"))).toBe(false);
+    expect(wrapper.get("[data-testid=receipt-excess-note]").text()).toBe("多收的 580 元會記為預收（後端）");
+
+    await wrapper.get("[data-testid=receipt-form]").trigger("submit");
+    await settle();
+    const [patch] = callsTo(fetchMock, `${API}/receipts/r1`, "PATCH");
+    expect(header(patch, "If-Match-Record")).toBe("3");
+    expect(bodyOf(patch)).toEqual({
+      party_kind: "customer",
+      party_id: "c1",
+      doc_date: "2026-11-05",
+      method: "bank",
+      bank_account_id: "b1",
+      amount: 16000,
+      fee: 80,
+      allocations: [
+        { open_item_id: "oi1", amount: 10500 },
+        { open_item_id: "oi2", amount: 5000 },
+      ],
+      notes: "11 月貨款",
+    });
+    expect(wrapper.text()).toContain("已儲存。");
+
+    // 換到新增：表單是空的，不帶上一張的資料
+    await router.push("/erp/money/receipts/new");
+    await settle();
+    expect(val("receipt-amount")).toBe("");
+    expect(val("receipt-fee")).toBe("");
+    expect(wrapper.find("[data-testid=alloc-list]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=receipt-excess-note]").exists()).toBe(false);
+  });
+
+  it("expense draft edit refills bank, invoice and supplier", async () => {
+    const draft = (over: Record<string, unknown>) =>
+      docOut("acc_expense", "e1", {
+        account_id: "a-6112",
+        category_label: "租金支出",
+        description: "11 月房租",
+        amount: 21000,
+        evidence: "invoice",
+        invoice_format: "e_invoice",
+        invoice_format_label: "電子發票（後端）",
+        invoice_no: "AB12345678",
+        seller_tax_id: "12345675",
+        paid: "paid",
+        pay_from: "bank",
+        bank_account_id: "b1",
+        supplier_id: null,
+        supplier_name: null,
+        payment_label: "從台北富邦活存付（後端）",
+        hint: null,
+        attachments: [{ id: "att1", file_name: "發票.jpg", mime: "image/jpeg" }],
+        secondary_actions: [{ verb: "update", label: "修改" }],
+        ...over,
+      });
+    let current = draft({});
+    const fetchMock = stubApi(
+      base("owner", {
+        [`${API}/expenses/e1`]: () => json(200, current),
+        [`PATCH ${API}/expenses/e1`]: { result: "e1" },
+        "/api/v1/purchasing/suppliers?limit=20": { items: [], next_cursor: null },
+      }),
+    );
+    let { wrapper } = await mountApp("/erp/money/expenses/e1");
+    const val = (id: string) => (wrapper.get(`[data-testid=${id}]`).element as HTMLInputElement).value;
+    expect(val("expense-category")).toBe("a-6112");
+    expect(val("expense-amount")).toBe("21,000");
+    expect((wrapper.get("[data-testid=expense-has-invoice]").element as HTMLInputElement).checked).toBe(true);
+    expect(val("expense-invoice-no")).toBe("AB12345678");
+    expect(val("expense-seller-tax-id")).toBe("12345675");
+    expect(val("expense-invoice-format")).toBe("e_invoice");
+    // 從銀行付的：下拉選中的是帳戶 id，不是 "bank"
+    expect(val("expense-pay-from")).toBe("b1");
+    expect(wrapper.get("[data-testid=attachment-list]").text()).toContain("發票.jpg");
+    await wrapper.get("[data-testid=expense-description]").setValue("11 月店面房租");
+    await wrapper.get("[data-testid=expense-form]").trigger("submit");
+    await settle();
+    const [patch] = callsTo(fetchMock, `${API}/expenses/e1`, "PATCH");
+    expect(header(patch, "If-Match-Record")).toBe("3");
+    expect(bodyOf(patch)).toEqual({
+      doc_date: "2026-11-05",
+      account_id: "a-6112",
+      description: "11 月店面房租",
+      amount: 21000,
+      evidence: "invoice",
+      paid: "paid",
+      attachment_ids: ["att1"],
+      invoice_no: "AB12345678",
+      seller_tax_id: "12345675",
+      invoice_format: "e_invoice",
+      pay_from: "bank",
+      bank_account_id: "b1",
+    });
+    wrapper.unmount();
+    document.body.innerHTML = "";
+
+    // 還沒付、付給供應商：顯示已存的供應商名稱，送出帶 supplier_id
+    resetClient();
+    current = draft({ evidence: "receipt", invoice_format: null, invoice_no: null, seller_tax_id: null, paid: "unpaid", pay_from: null, bank_account_id: null, supplier_id: "s9", supplier_name: "大同茶行", attachments: [] });
+    const mock2 = stubApi(
+      base("owner", {
+        [`${API}/expenses/e1`]: () => json(200, current),
+        [`PATCH ${API}/expenses/e1`]: { result: "e1" },
+        "/api/v1/purchasing/suppliers?limit=20": { items: [], next_cursor: null },
+      }),
+    );
+    ({ wrapper } = await mountApp("/erp/money/expenses/e1"));
+    expect((wrapper.get("[data-testid=expense-paid-no]").element as HTMLInputElement).checked).toBe(true);
+    const sup = wrapper.get("[data-testid=expense-supplier-select]");
+    expect((sup.element as HTMLSelectElement).value).toBe("s9");
+    expect(sup.text()).toContain("大同茶行");
+    await wrapper.get("[data-testid=expense-form]").trigger("submit");
+    await settle();
+    const body = bodyOf(callsTo(mock2, `${API}/expenses/e1`, "PATCH")[0]);
+    expect(body).toMatchObject({ paid: "unpaid", supplier_id: "s9", evidence: "receipt" });
+    expect(body).not.toHaveProperty("pay_from");
+    expect(body).not.toHaveProperty("invoice_no");
+  });
+
+  it("bank list failure is explained", async () => {
+    stubApi(base("warehouse", { [`${API}/bank-accounts`]: err(403, "permission_denied", "沒有權限") }));
+    const { wrapper } = await mountApp("/erp/money/expenses/new");
+    expect(wrapper.get("[data-testid=expense-banks-failed]").text()).toContain("讀不到銀行帳戶清單");
+  });
+
+  it("balances shows exactly the tabs the backend returns", async () => {
+    const fetchMock = stubApi(base("owner", { [VIEWS_URL]: [{ key: "ap", label: "我們欠供應商（後端）" }], [agingUrl("ap")]: aging({ create_actions: [] }), [agingUrl("ar")]: aging() }));
+    const { wrapper } = await mountApp("/erp/money/balances");
+    expect(wrapper.get("[data-testid=balances-tabs]").findAll("[role=tab]").map((t) => t.text())).toEqual(["我們欠供應商（後端）"]);
+    expect(callsTo(fetchMock, agingUrl("ap"), "GET")).toHaveLength(1);
+    expect(callsTo(fetchMock, agingUrl("ar"), "GET")).toHaveLength(0);
+  });
+
+  it("sales order header shows customer balance", async () => {
+    const BAL = `${API}/party-balance?party_kind=customer&party_id=c1`;
+    const order = { "/api/v1/sales/sales-orders/o1": docOut("sal_order", "o1", { customer_id: "c1", status: "confirmed" }), [BAL]: { receivable: 23000, payable: 0, advance: 0, prepaid: 0, overdue: 5000 } };
+    const fetchMock = stubApi(base("owner", order));
+    let { wrapper } = await mountApp("/erp/sales/orders/o1");
+    expect(wrapper.get("[data-testid=party-balance]").text()).toBe("目前未收 23,000 元，其中逾期 5,000 元");
+    wrapper.unmount();
+    document.body.innerHTML = "";
+
+    // 公司沒有啟用會計：不呼叫、不顯示
+    resetClient();
+    const noAcc = stubApi({ ...base("owner", order), "/api/v1/workspace/view": roleView("owner", C1, "csrf-view", ["crm", "inventory", "purchasing", "sales"]) });
+    ({ wrapper } = await mountApp("/erp/sales/orders/o1"));
+    expect(wrapper.find("[data-testid=doc-sal_order]").exists()).toBe(true);
+    expect(wrapper.find("[data-testid=party-balance]").exists()).toBe(false);
+    expect(callsTo(noAcc, BAL, "GET")).toHaveLength(0);
+    expect(callsTo(fetchMock, BAL, "GET")).toHaveLength(1);
   });
 
   it("expense invoice fields and mfg hint", async () => {
@@ -519,6 +743,8 @@ describe("money pages", () => {
     );
     let { wrapper } = await mountApp("/erp/money/balances");
     expect(wrapper.get("[data-testid=balances-tabs]").findAll("[role=tab]").map((t) => t.text())).toEqual(["客戶欠我們", "我們欠供應商"]);
+    // 欄名照後端的 columns
+    expect(wrapper.get("[data-testid=balances-table]").findAll("thead th").map((t) => t.text())).toEqual(["名稱", ...COLUMNS.map((c) => c.label), "合計"]);
     const row = wrapper.get("[data-testid=balances-row-c1]");
     const cells = row.findAll("td");
     expect(cells.map((c) => c.text())).toEqual(["好客商行", "5,000", "3,000", "—", "—", "2,000", "10,000"]);
@@ -538,14 +764,14 @@ describe("money pages", () => {
     await wrapper.get("[data-testid=balances-tab-ap]").trigger("click");
     await settle();
     expect(callsTo(fetchMock, agingUrl("ap"), "GET")).toHaveLength(1);
-    expect(wrapper.get("[data-testid=balances-empty]").text()).toBe("目前沒有欠供應商的錢。");
+    expect(wrapper.get("[data-testid=balances-empty]").text()).toBe("目前沒有欠款。");
     expect(wrapper.get("[data-testid=balances-create]").text()).toBe("新增付款");
     wrapper.unmount();
     document.body.innerHTML = "";
 
-    // 業務：只看到「客戶欠我們」，沒有新增收款（後端不給 create_actions），也不讀應付帳齡
+    // 業務：後端只給「客戶欠我們」一個頁籤，畫面就只有它；沒有新增收款（後端不給 create_actions），也不讀應付帳齡
     resetClient();
-    const salesMock = stubApi(base("sales", { [agingUrl("ar")]: aging({ create_actions: [] }), [agingUrl("ap")]: aging() }));
+    const salesMock = stubApi(base("sales", { [VIEWS_URL]: [{ key: "ar", label: "客戶欠我們" }], [agingUrl("ar")]: aging({ create_actions: [] }), [agingUrl("ap")]: aging() }));
     ({ wrapper } = await mountApp("/erp/money/balances"));
     expect(wrapper.get("[data-testid=balances-tabs]").findAll("[role=tab]").map((t) => t.text())).toEqual(["客戶欠我們"]);
     expect(wrapper.find("[data-testid=balances-create]").exists()).toBe(false);

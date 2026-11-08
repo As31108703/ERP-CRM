@@ -39,10 +39,10 @@ const text = computed(() => {
   const parts: string[] = [];
   if (props.partyKind === "customer") {
     parts.push(b.receivable > 0 ? `目前未收 ${yuan(b.receivable)} 元${b.overdue > 0 ? `，其中逾期 ${yuan(b.overdue)} 元` : ""}` : "目前沒有未收的錢");
-    if (b.advance > 0) parts.push(`預收 ${yuan(b.advance)} 元可以抵`);
+    if (b.advance > 0) parts.push(`另有預收 ${yuan(b.advance)} 元`);
   } else {
     parts.push(b.payable > 0 ? `目前未付 ${yuan(b.payable)} 元` : "目前沒有未付的錢");
-    if (b.prepaid > 0) parts.push(`預付 ${yuan(b.prepaid)} 元可以抵`);
+    if (b.prepaid > 0) parts.push(`另有預付 ${yuan(b.prepaid)} 元`);
   }
   return parts.join("；");
 });
