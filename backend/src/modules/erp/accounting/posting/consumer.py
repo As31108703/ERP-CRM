@@ -18,6 +18,7 @@ payload**、`on_behalf_of_account_id=None` 重試一次，以純系統身分入�
 手動觸發：`python -m src.cli jobs run-once --kind events.consume:accounting.posting`。
 """
 
+import logging
 import uuid
 from typing import Any
 
@@ -31,6 +32,8 @@ from src.platform import commands, events
 from src.platform.commands import Command
 from src.platform.context import CommandContext
 from src.platform.events import BusinessEventRow
+
+_log = logging.getLogger(__name__)
 
 NAME = "accounting.posting"
 MODULE = "accounting"
@@ -96,5 +99,9 @@ def handle(db: Session, event: BusinessEventRow, settings: Settings) -> None:
         # 命令交易已整筆回滾（入帳紀錄也一起）：另開交易記為 failed，讓它出現在入帳待處理；
         # 例外照樣往外丟，`consume` 記下 evt_consumer_failure（診斷用）並推進游標
         kind = exc.code if isinstance(exc, Problem) else type(exc).__name__
-        engine.record_failure(db.get_bind(), event, kind)  # type: ignore[arg-type]
+        try:
+            engine.record_failure(db.get_bind(), event, kind)  # type: ignore[arg-type]
+        except Exception:
+            # 連失敗紀錄都寫不進去（例如資料庫斷線）時，保留原本的例外讓 evt_consumer_failure 記下
+            _log.exception("無法記錄入帳失敗：event %s", event.id)
         raise
