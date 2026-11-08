@@ -29,7 +29,9 @@
 - 手動完成的草稿：連按兩次回傳同一張；缺少角色的列寫進摘要（角色、借貸、金額）；過帳時照規則
   的 `auto_match` 沖帳（`item_overrides` 依規則列序，草稿可能已改過，不套用）。
 - `register_after(event_type, fn)`：`fn(ctx, event, voucher_id | None)`，在同一個交易內、入帳之後
-  執行（例如補填供應商發票時更新進項發票的連結）。
+  執行（例如補填供應商發票時更新進項發票的連結）。反向事件（`reverses_event_id` 不為空，同一個
+  事件型別）也會執行（`voucher_id` 是沖回傳票，不需要沖回時 None），處理函式自己以
+  `event.reverses_event_id` 分辨（例如來源單據作廢時把進項憑證改為作廢）。
 """
 
 import json
@@ -392,7 +394,10 @@ def _process(
     ctx: CommandContext, event: BusinessEventRow, post_to: str, original_actor: uuid.UUID | None
 ) -> _Result:
     if event.reverses_event_id is not None:
-        return _mirror(ctx, event, post_to)
+        result = _mirror(ctx, event, post_to)
+        # 反向事件（來源單據作廢）也執行登記的處理，例如把進項憑證改為作廢
+        _run_after(ctx, event, result.voucher_id)
+        return result
     if event.event_type in rules.HANDLED:
         _run_after(ctx, event, None)
         return _Result(HANDLED, message="這筆事件沒有傳票，已處理")

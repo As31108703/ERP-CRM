@@ -27,6 +27,7 @@ from sqlalchemy import exists, func, or_, select, text, tuple_
 
 from src.core import clock
 from src.core.problem import Problem
+from src.modules.erp.accounting.archive import attachments
 from src.modules.erp.accounting.coa.entity import AccountRow
 from src.modules.erp.accounting.voucher import (
     corrections,
@@ -601,6 +602,7 @@ def voucher_out(ctx: CommandContext, row: VoucherRow) -> dict[str, Any]:
                 for line in lines
             ],
             "money_flow": display.money_flow(ctx.db, company_id, row),
+            "attachments": attachments.of_owner(ctx.db, company_id, "voucher", row.id),
             "prepared_by": _prepared_by(row, names),
             "prepared_at": _iso(row.created_at),
             "posted_by_name": names.get(row.posted_by) if row.posted_by else None,

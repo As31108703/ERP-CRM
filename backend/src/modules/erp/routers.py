@@ -9,10 +9,15 @@ from fastapi import APIRouter
 from src.modules.erp import date_guard as _date_guard  # noqa: F401
 from src.modules.erp import modules as _modules  # noqa: F401
 from src.modules.erp.accounting.arap.router import router as accounting_arap_router
+from src.modules.erp.accounting.archive.attachments_router import (
+    router as accounting_attachments_router,
+)
 from src.modules.erp.accounting.coa.router import router as accounting_coa_router
+from src.modules.erp.accounting.expense.router import router as accounting_expense_router
 from src.modules.erp.accounting.opening.router import router as accounting_opening_router
 from src.modules.erp.accounting.posting.router import router as accounting_posting_router
 from src.modules.erp.accounting.settings_router import router as accounting_settings_router
+from src.modules.erp.accounting.vat.input_router import router as accounting_input_docs_router
 from src.modules.erp.accounting.voucher.router import router as accounting_voucher_router
 from src.modules.erp.common.settings_router import router as settings_router
 from src.modules.erp.costing.router import reports_router as inventory_reports_router
@@ -76,4 +81,8 @@ ROUTERS: list[APIRouter] = [
     accounting_posting_router,
     # 會計（子專案 3）：收款、付款、支票、沖帳、呆帳、帳齡與往來餘額
     accounting_arap_router,
+    # 會計（子專案 3）：費用登錄、進項憑證與原始憑證附件
+    accounting_expense_router,
+    accounting_input_docs_router,
+    accounting_attachments_router,
 ]

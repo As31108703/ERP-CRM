@@ -37,6 +37,8 @@ class AppConfig(BaseModel):
     default_company: str = "星軌示範商店"
     # None 表示依產業預設啟用的模組
     default_modules: list[str] | None = None
+    # 上傳檔案（例如原始憑證附件）的存放目錄；容器內掛 volume，不進資料庫也不進版控
+    storage_dir: str = "/data/storage"
 
     @field_validator("public_url")
     @classmethod

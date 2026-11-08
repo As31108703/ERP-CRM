@@ -6,13 +6,15 @@
 `bad_debt_expense`（其餘），貸項目所在的科目並配對（`common.bad_debt_lines`）。結果是一張沖帳單
 （`acc_settlement`，`kind = "bad_debt"`），可以用「取消沖帳」恢復。
 
-`attachment_ids` 先原樣存在沖帳單上（附件的資料表由 Task 10 建立，連結也由它接上）。
+`attachment_ids` 要是這家公司的附件（否則 404），存在沖帳單上，並連結為這張呆帳沖銷的附件
+（`archive.attachments`，擁有者種類 `bad_debt`）。
 """
 
 import uuid
 from typing import Any
 
 from src.modules.erp.accounting.arap import common, reports, settlements
+from src.modules.erp.accounting.archive import attachments
 from src.modules.erp.common import master
 from src.platform import audit
 from src.platform.context import CommandContext
@@ -45,7 +47,8 @@ def write_off(
 ) -> str:
     common.only_keys(body, KEYS)
     ids = _ids(body.get("open_item_ids"), "open_item_ids", required=True)
-    attachments = _ids(body.get("attachment_ids"), "attachment_ids", required=False)
+    attachment_ids = _ids(body.get("attachment_ids"), "attachment_ids", required=False)
+    attachments.require_all(ctx, attachment_ids)
     reason = common.text(body.get("reason"), "reason", REASON_MAX)
     if reason is None:
         raise common.invalid(f"請填沖銷原因（{REASON_MAX} 字以內），日後查帳時看得到")
@@ -73,8 +76,9 @@ def write_off(
         doc_date=when,
         picks=picks,
         reason=reason,
-        attachment_ids=[str(a) for a in attachments],
+        attachment_ids=[str(a) for a in attachment_ids],
         notes=common.notes(body),
     )
     settlements.execute(ctx, doc, picks, items, extra)
+    attachments.link_many(ctx, settlements.BAD_DEBT, doc.id, attachment_ids)
     return str(doc.id)

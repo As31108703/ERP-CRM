@@ -4,6 +4,7 @@
 是那個科目，否則是身上有這個系統角色的科目（`system_roles`）。
 """
 
+import base64
 import uuid
 from datetime import date, datetime
 from typing import Any
@@ -29,6 +30,10 @@ CHECKS = f"{ACC}/checks"
 OPEN_ITEMS = f"{ACC}/open-items"
 BAD_DEBTS = f"{ACC}/bad-debts"
 PARTY_BALANCE = f"{ACC}/party-balance"
+EXPENSES = f"{ACC}/expenses"
+EXPENSE_CATEGORIES = f"{ACC}/expense-categories"
+INPUT_DOCS = f"{ACC}/input-docs"
+ATTACHMENTS = f"{ACC}/attachments"
 
 # 每列為（角色或代碼, 借, 貸），第 4 項可選往來對象 id
 VoucherLine = tuple[str, int, int] | tuple[str, int, int, str]
@@ -344,6 +349,38 @@ class AccUser(ErpUser):
         """銀行帳戶的科目 id。"""
         [row] = [b for b in self.bank_accounts() if b["id"] == bank_id]
         return row["account_id"]
+
+    # --- 費用、進項憑證與附件（Task 10） ----------------------------------------------------
+
+    def expense_body(self, account: str, amount: int, **fields: Any) -> dict[str, Any]:
+        """費用單的 body：`account` 是角色或代碼；預設收據、現金付、11/05。"""
+        body: dict[str, Any] = {
+            "doc_date": "2026-11-05",
+            "account_id": self.acc_account_id(account),
+            "description": "測試費用",
+            "amount": amount,
+            "evidence": "receipt",
+            "paid": "paid",
+            "pay_from": "cash",
+            "attachment_ids": [],
+        }
+        body.update(fields)
+        return body
+
+    def expense(self, account: str, amount: int, *, post: bool = True, **fields: Any) -> str:
+        """新增（預設並確認）一張費用單，回傳費用單 id。"""
+        expense_id = self.create_doc(EXPENSES, self.expense_body(account, amount, **fields))
+        if post:
+            res = self.verb(EXPENSES, expense_id, "post")
+            assert res.status_code == 200, res.text
+        return expense_id
+
+    def upload(self, data: bytes, file_name: str = "發票.jpg") -> httpx.Response:
+        content = base64.b64encode(data).decode("ascii")
+        return self.post(ATTACHMENTS, {"file_name": file_name, "content_base64": content})
+
+    def input_docs(self, vat_period: str = "11512") -> dict[str, Any]:
+        return self.ok(self.get(f"{INPUT_DOCS}?vat_period={vat_period}"))
 
 
 # --- 自動入帳（Task 6） -----------------------------------------------------------------------
