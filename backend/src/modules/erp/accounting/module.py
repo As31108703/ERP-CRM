@@ -10,6 +10,8 @@
 - 成本結算的掛鉤 `costing.hooks.set_period_locked(api.period_locked)`：鎖定的月份不能重新開啟成本。
 - 傳票核心匯入時登記科目表的掛鉤（`voucher.balance` → `coa.service.register_ledger`）；這裡確認
   已登記，否則拒絕啟動（沒有登記時「已有傳票不能分細項、有餘額不能封存」會一律放行）。
+- 自動入帳的事件讀取方 `accounting.posting`（`posting.consumer.handle`，`with_settings=True`）：
+  子專案 2 的業務事件 → 自動傳票（週期工作 `events.consume:accounting.posting`）。
 - 模組 `accounting` 的 ModuleSpec 在 `erp.modules` 登錄（與其他正式版模組相同）。
 """
 
@@ -23,10 +25,12 @@ from src.modules.erp import date_guard
 from src.modules.erp.accounting import api, settings
 from src.modules.erp.accounting.coa import bootstrap
 from src.modules.erp.accounting.coa import service as coa_service
+from src.modules.erp.accounting.posting import consumer as posting_consumer
 from src.modules.erp.accounting.voucher import balance as _balance  # noqa: F401  (登記掛鉤)
 from src.modules.erp.accounting.voucher import periods
 from src.modules.erp.common import docs
 from src.modules.erp.costing import hooks as costing_hooks
+from src.platform import events
 from src.platform.context import CommandContext, WorkspaceRow
 
 MODULE = "accounting"
@@ -63,6 +67,7 @@ date_guard.register(date_guard.GL_LOCKED, _gl_locked)
 # 已有過帳傳票時開帳日不能再改（開帳日設定只看子專案 2 的單據表，會計以掛鉤加入）
 docs.register_posted_check(settings.has_posted_vouchers)
 costing_hooks.set_period_locked(api.period_locked)
+events.register_consumer(posting_consumer.NAME, posting_consumer.handle, with_settings=True)
 
 if not coa_service.ledger_registered():
     raise RuntimeError("傳票核心沒有登記科目表的掛鉤（coa.service.register_ledger）")

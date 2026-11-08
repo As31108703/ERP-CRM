@@ -1,0 +1,592 @@
+"""自動入帳引擎（細部設計 §5.4）：一個業務事件 → 一張自動傳票，恰好一次。
+
+- `post_event(ctx, event_id, *, post_to="original", original_actor_account_id=None)`：
+  先 `INSERT … ON CONFLICT DO NOTHING` 再 `SELECT … FOR UPDATE` 這個事件的 `acc_posting_log`
+  （同一個事件同時被背景讀取方與「重新入帳」處理時在這裡排隊）；已是 `posted|skipped|handled`
+  直接回傳。
+  - **反向事件**（`reverses_event_id` 不為空，例如單據作廢、`sales.deposit_invoice_voided`）不呼叫
+    規則：原事件 `posted` → 以 `corrections.reverse` 產生鏡像沖回（原傳票已被調整時沖回最新的
+    更正傳票；沖回日期是反向事件的日期）；原事件 `skipped|handled` → `skipped`；原事件 `failed`
+    → 原事件與本事件都改為 `skipped`（「原事件已被作廢，不需要入帳」）。
+  - 一般事件：`HANDLED` 的型別執行 `register_after` 的處理、記 `handled`；沒有規則的型別記
+    `skipped`；其他：查名稱 → 規則 → 在 SAVEPOINT 內 `create_and_post`（`kind="auto"`、
+    `source_kind="business_event"`、`source_id=str(event_id)`）→ 補未沖項目的備註／單據 →
+    `auto_match` → `register_after` 的處理。
+  - `post_to="first_open"` 且原月份已鎖定時，日期改為第一個未鎖定月份的 1 號，摘要加
+    「（原日期 {M/D}，因 {m} 月已結帳改記在 {n} 月）」。
+  - 任何 `Problem` 回滾 SAVEPOINT，log 記 `failed`（`code`、白話 `message`、`detail`、
+    `attempts + 1`），不拋出（`PostingOutcome.problem` 帶著原錯誤，給「重新入帳」回應）。
+  - 代表的帳號已不在公司、改以純系統身分入帳（`ctx.on_behalf_of_account_id is None` 且有
+    `original_actor_account_id`）：傳票的 `original_actor_account_id` 是原操作人，log 的
+    `detail` 加 `{original_actor_account_id, actor_unavailable: true}`，稽核記
+    `changes.on_behalf_dropped`。
+- `retry(ctx, event_id, post_to)`：log 不是 `failed` 時 409 `posting_not_failed`。
+- `complete_manually(ctx, event_id) -> uuid`：以規則能確定的列（缺少角色的列不帶入、摘要列出）
+  建立草稿（`kind="auto"`、同一個來源）；草稿過帳時（`voucher.service` 的過帳掛鉤）log 改為
+  `posted` 並記 `voucher_id`。事件已入帳或不需要入帳時，草稿不能過帳（409 `posting_not_failed`）。
+- `register_after(event_type, fn)`：`fn(ctx, event, voucher_id | None)`，在同一個交易內、入帳之後
+  執行（例如補填供應商發票時更新進項發票的連結）。
+"""
+
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import date
+from typing import Any, Literal
+
+from sqlalchemy import select, text
+
+from src.core import clock
+from src.core.problem import Problem
+from src.modules.erp.accounting.coa import roles as role_defs
+from src.modules.erp.accounting.coa.service import RoleAccounts
+from src.modules.erp.accounting.posting import names, rules
+from src.modules.erp.accounting.posting.entity import (
+    DONE,
+    FAILED,
+    HANDLED,
+    POSTED,
+    SKIPPED,
+    PostingLogRow,
+)
+from src.modules.erp.accounting.posting.summaries import md, month
+from src.modules.erp.accounting.voucher import corrections, messages, open_items, periods, service
+from src.modules.erp.accounting.voucher.entity import OpenItemRow, VoucherRow
+from src.modules.erp.accounting.voucher.service import VoucherIn
+from src.platform import audit
+from src.platform.context import CommandContext
+from src.platform.events import BusinessEventRow
+
+SOURCE_KIND = "business_event"
+PostTo = Literal["original", "first_open"]
+POST_TO = ("original", "first_open")
+# 引擎自己過帳時設在 db.info：過帳掛鉤（手動完成的草稿）不處理引擎產生的傳票
+_ENGINE_FLAG = "accounting.posting.engine"
+# 手動完成時缺少角色的列
+_MISSING = uuid.UUID(int=0)
+
+for _code, _label in rules.WARNING_LABELS.items():
+    messages.register_warning(_code, _label)
+
+AfterFn = Callable[[CommandContext, BusinessEventRow, uuid.UUID | None], None]
+_AFTER: dict[str, list[AfterFn]] = {}
+
+
+def register_after(event_type: str, fn: AfterFn) -> None:
+    """登記事件入帳之後（同一個交易）要做的處理；同一個函式重複登記只算一次。"""
+    handlers = _AFTER.setdefault(event_type, [])
+    if fn not in handlers:
+        handlers.append(fn)
+
+
+@dataclass
+class PostingOutcome:
+    status: str
+    voucher_id: uuid.UUID | None
+    code: str | None
+    # 入帳失敗時的原錯誤（「重新入帳」以它回應；背景讀取方不拋出）
+    problem: Problem | None = field(default=None, repr=False)
+
+
+@dataclass
+class _Result:
+    status: str
+    voucher_id: uuid.UUID | None = None
+    code: str | None = None
+    message: str | None = None
+    detail: dict[str, Any] = field(default_factory=dict)
+
+
+# --- 讀取 -------------------------------------------------------------------------------------
+
+
+def _event(ctx: CommandContext, event_id: object) -> BusinessEventRow:
+    company_id = ctx.require_workspace().id
+    if isinstance(event_id, bool) or not isinstance(event_id, int):
+        raise Problem(422, "payload_invalid", "請指定要入帳的事件")
+    row = ctx.db.get(BusinessEventRow, event_id)
+    if row is None or row.company_id != company_id:
+        raise Problem(404, "record_missing", "找不到這筆事件，可能不屬於這家公司")
+    return row
+
+
+_ENSURE_LOG = text(
+    "INSERT INTO acc_posting_log (company_id, event_id, seq, event_type, status, created_at,"
+    " updated_at) VALUES (:c, :e, :s, :t, 'failed', :now, :now)"
+    " ON CONFLICT (event_id) DO NOTHING"
+)
+
+
+def _lock_log(ctx: CommandContext, event: BusinessEventRow) -> PostingLogRow:
+    """這個事件的入帳紀錄（沒有時建立）並加列鎖。新建立的列 `attempts == 0`、還沒有代碼。"""
+    ctx.db.execute(
+        _ENSURE_LOG,
+        {
+            "c": event.company_id,
+            "e": event.id,
+            "s": event.seq,
+            "t": event.event_type,
+            "now": ctx.now,
+        },
+    )
+    stmt = (
+        select(PostingLogRow)
+        .where(PostingLogRow.company_id == event.company_id, PostingLogRow.event_id == event.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return ctx.db.execute(stmt).scalars().one()
+
+
+def _outcome(log: PostingLogRow, problem: Problem | None = None) -> PostingOutcome:
+    return PostingOutcome(log.status, log.voucher_id, log.code, problem)
+
+
+def _touch(ctx: CommandContext, log: PostingLogRow) -> None:
+    log.row_version += 1
+    log.updated_at = ctx.now
+    ctx.db.add(log)
+
+
+# --- 規則 -------------------------------------------------------------------------------------
+
+
+def _rule_input(
+    ctx: CommandContext, event: BusinessEventRow, roles: RoleAccounts, *, partial: bool
+) -> rules.RuleInput:
+    company_id = ctx.require_workspace().id
+    extra = names.extra(ctx.db, company_id, event)
+    if partial:
+        extra["partial"] = True
+    return rules.RuleInput(
+        event_type=event.event_type,
+        payload=dict(event.payload) if isinstance(event.payload, dict) else {},
+        occurred_on=event.occurred_on,
+        doc_kind=event.doc_kind,
+        doc_id=event.doc_id,
+        doc_no=event.doc_no,
+        roles=roles,
+        names=names.resolve(ctx.db, company_id, event),
+        extra=extra,
+    )
+
+
+def _run_rule(rule: rules.Rule, inp: rules.RuleInput) -> rules.RuleOutput:
+    try:
+        return rule(inp)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        # payload 的形狀不對（例如金額是字串、明細不是物件）：與缺少金額相同
+        raise rules.incomplete(inp, "金額或明細的格式不正確") from None
+
+
+def _summary(text_: str) -> str:
+    if len(text_) <= service.SUMMARY_MAX:
+        return text_
+    return text_[: service.SUMMARY_MAX - 1] + "…"
+
+
+def _target(
+    ctx: CommandContext, d: date, post_to: str, summary: str
+) -> tuple[date, str, list[str]]:
+    """`first_open` 且原月份已鎖定時改到第一個未鎖定月份的 1 號，摘要註明原日期。"""
+    if post_to != "first_open":
+        return d, summary, []
+    company_id = ctx.require_workspace().id
+    period = periods.period_of(d)
+    if not periods.is_locked(ctx.db, company_id, period):
+        return d, summary, []
+    target = periods.first_open_period(ctx.db, company_id, after=period)
+    note = f"（原日期 {md(d)}，因 {month(period)} 月已結帳改記在 {month(target)} 月）"
+    return periods.first_day(target), summary + note, [rules.WARN_MOVED_PERIOD]
+
+
+def _voucher_in(
+    ctx: CommandContext,
+    event: BusinessEventRow,
+    out: rules.RuleOutput,
+    post_to: str,
+    original_actor: uuid.UUID | None,
+) -> VoucherIn:
+    when, summary, moved = _target(ctx, out.voucher_date, post_to, out.summary)
+    return VoucherIn(
+        voucher_date=when,
+        summary=_summary(summary),
+        lines=out.lines,
+        kind=messages.AUTO,
+        source_kind=SOURCE_KIND,
+        source_id=str(event.id),
+        source_seq=corrections._next_seq(
+            ctx.db, ctx.require_workspace().id, SOURCE_KIND, str(event.id)
+        ),
+        source_doc_kind=event.doc_kind,
+        source_doc_id=event.doc_id,
+        source_doc_no=event.doc_no,
+        source_event_type=event.event_type,
+        original_actor_account_id=original_actor,
+        warnings=list(dict.fromkeys(out.warnings + moved)),
+    )
+
+
+def _apply_overrides(
+    ctx: CommandContext, voucher_id: uuid.UUID, overrides: dict[int, rules.ItemOverride]
+) -> None:
+    if not overrides:
+        return
+    company_id = ctx.require_workspace().id
+    lines = service.lines_of(ctx.db, company_id, voucher_id)
+    for index, override in overrides.items():
+        if index >= len(lines) or lines[index].open_item_id is None:
+            continue
+        item = ctx.db.get(OpenItemRow, {"company_id": company_id, "id": lines[index].open_item_id})
+        assert item is not None
+        if override.note is not None:
+            item.note = override.note
+        if override.doc_kind is not None and override.doc_id is not None:
+            item.doc_kind, item.doc_id = override.doc_kind, override.doc_id
+            item.doc_no = override.doc_no
+        ctx.db.add(item)
+    ctx.db.flush()
+
+
+def _auto_match(
+    ctx: CommandContext,
+    event: BusinessEventRow,
+    voucher: VoucherRow,
+    roles: RoleAccounts,
+    matches: list[rules.AutoMatch],
+) -> None:
+    """這張傳票記到 `role` 科目、往來對象相同的項目，與指定單據的反方向未沖項目沖掉
+    （依單據日期由舊到新，金額取兩者較小）。"""
+    company_id = voucher.company_id
+    lines = service.lines_of(ctx.db, company_id, voucher.id)
+    for m in matches:
+        account_id = roles.get(m.role)
+        for line in lines:
+            if (
+                line.open_item_id is None
+                or line.account_id != account_id
+                or (line.party_kind, line.party_id) != (m.party_kind, m.party_id)
+            ):
+                continue
+            item = ctx.db.get(OpenItemRow, {"company_id": company_id, "id": line.open_item_id})
+            assert item is not None
+            candidates = ctx.db.execute(
+                select(OpenItemRow)
+                .where(
+                    OpenItemRow.company_id == company_id,
+                    OpenItemRow.account_id == account_id,
+                    OpenItemRow.party_kind == m.party_kind,
+                    OpenItemRow.party_id == m.party_id,
+                    OpenItemRow.doc_kind == m.doc_kind,
+                    OpenItemRow.doc_id == m.doc_id,
+                    OpenItemRow.status == open_items.OPEN,
+                    OpenItemRow.dc != item.dc,
+                )
+                .order_by(OpenItemRow.doc_date, OpenItemRow.created_at, OpenItemRow.id)
+            ).scalars()
+            for other in list(candidates):
+                remaining = item.open_amount
+                if remaining <= 0:
+                    break
+                amount = min(remaining, other.open_amount)
+                if amount <= 0:
+                    continue
+                debit, credit = (item, other) if item.dc == "debit" else (other, item)
+                open_items.match(
+                    ctx,
+                    debit.id,
+                    credit.id,
+                    amount,
+                    source_kind=SOURCE_KIND,
+                    source_id=str(event.id),
+                    matched_on=voucher.voucher_date,
+                    period=voucher.period,
+                )
+
+
+def _run_after(ctx: CommandContext, event: BusinessEventRow, voucher_id: uuid.UUID | None) -> None:
+    for fn in _AFTER.get(event.event_type, []):
+        fn(ctx, event, voucher_id)
+
+
+# --- 反向事件 ---------------------------------------------------------------------------------
+
+
+def _live_voucher(ctx: CommandContext, voucher_id: uuid.UUID) -> VoucherRow | None:
+    """原傳票；已被調整時是最新的更正傳票；已被沖回（沒有更正）時 None。"""
+    company_id = ctx.require_workspace().id
+    current = service.load(ctx, voucher_id)
+    while current.reversed_by_voucher_id is not None:
+        found = ctx.db.execute(
+            select(VoucherRow).where(
+                VoucherRow.company_id == company_id,
+                VoucherRow.correction_of_voucher_id == current.id,
+                VoucherRow.status == messages.POSTED,
+            )
+        ).scalar_one_or_none()
+        if found is None:
+            return None
+        current = found
+    return current
+
+
+def _void_reason(event: BusinessEventRow) -> str:
+    payload = event.payload if isinstance(event.payload, dict) else {}
+    if event.event_type == rules.DEPOSIT_VOIDED:
+        return f"訂金發票 {payload.get('invoice_no') or ''} 作廢"[: messages.REASON_MAX]
+    label = rules.EVENT_LABELS.get(event.event_type, "單據")
+    return f"{label}單 {event.doc_no or ''} 作廢"[: messages.REASON_MAX]
+
+
+ORIGINAL_VOIDED = "原事件已被作廢，不需要入帳"
+
+
+def _mirror(ctx: CommandContext, event: BusinessEventRow, post_to: str) -> _Result:
+    assert event.reverses_event_id is not None
+    original = _event(ctx, event.reverses_event_id)
+    log = _lock_log(ctx, original)
+    if log.status == POSTED:
+        assert log.voucher_id is not None
+        target = _live_voucher(ctx, log.voucher_id)
+        if target is None:
+            return _Result(SKIPPED, message="原傳票已經沖回，不需要再入帳")
+        when = max(event.occurred_on, target.voucher_date)
+        when, _summary_unused, _moved = _target(ctx, when, post_to, "")
+        reversal_id = corrections.reverse(
+            ctx,
+            target.id,
+            reason=_void_reason(event),
+            voucher_date=when,
+            source_kind=SOURCE_KIND,
+            source_id=str(event.id),
+        )
+        return _Result(POSTED, reversal_id)
+    if log.status in (SKIPPED, HANDLED):
+        return _Result(SKIPPED, message="原事件不需要入帳，作廢也不需要")
+    # 原事件入帳失敗（或還沒處理）：兩筆都不需要入帳
+    log.status, log.code, log.message = SKIPPED, None, ORIGINAL_VOIDED
+    _touch(ctx, log)
+    return _Result(SKIPPED, message=ORIGINAL_VOIDED)
+
+
+# --- 入帳 -------------------------------------------------------------------------------------
+
+
+def _process(
+    ctx: CommandContext, event: BusinessEventRow, post_to: str, original_actor: uuid.UUID | None
+) -> _Result:
+    if event.reverses_event_id is not None:
+        return _mirror(ctx, event, post_to)
+    if event.event_type in rules.HANDLED:
+        _run_after(ctx, event, None)
+        return _Result(HANDLED, message="這筆事件沒有傳票，已處理")
+    rule = rules.RULES.get(event.event_type)
+    if rule is None:
+        return _Result(SKIPPED, message="這種事件不需要入帳")
+    roles = RoleAccounts(ctx.db, ctx.require_workspace().id)
+    out = _run_rule(rule, _rule_input(ctx, event, roles, partial=False))
+    if not out.lines:
+        return _Result(SKIPPED, message="金額是 0，不需要入帳")
+    voucher_id = service.create_and_post(ctx, _voucher_in(ctx, event, out, post_to, original_actor))
+    _apply_overrides(ctx, voucher_id, out.item_overrides)
+    _auto_match(ctx, event, service.load(ctx, voucher_id), roles, out.auto_match)
+    _run_after(ctx, event, voucher_id)
+    return _Result(POSTED, voucher_id)
+
+
+def _failure_message(ctx: CommandContext, event: BusinessEventRow, exc: Problem) -> str:
+    if exc.code != "period_locked" or not isinstance(exc.detail, dict):
+        return exc.message
+    period = exc.detail.get("period")
+    first = exc.detail.get("first_open_period")
+    if not isinstance(period, str) or not isinstance(first, str):
+        return exc.message
+    label = rules.EVENT_LABELS.get(event.event_type, "單據")
+    no = f" {event.doc_no}" if event.doc_no else ""
+    year = int(period[:4])
+    locked = messages.month_label(period)
+    target = messages.month_label(first, base_year=year)
+    return (
+        f"{locked}已經結帳，這筆{label}{no}記不進去。可以重新開啟 {locked}後再入帳，"
+        f"或改記在 {target}（第一個未結帳的月份），摘要會註明原日期"
+    )
+
+
+def post_event(
+    ctx: CommandContext,
+    event_id: int,
+    *,
+    post_to: str = "original",
+    original_actor_account_id: uuid.UUID | None = None,
+) -> PostingOutcome:
+    if post_to not in POST_TO:
+        raise Problem(422, "payload_invalid", "入帳日期的選項不正確")
+    event = _event(ctx, event_id)
+    log = _lock_log(ctx, event)
+    if log.status in DONE:
+        return _outcome(log)
+    actor = original_actor_account_id or event.actor_account_id
+    dropped = (
+        ctx.actor_kind == "system"
+        and ctx.on_behalf_of_account_id is None
+        and original_actor_account_id is not None
+    )
+    extra: dict[str, Any] = (
+        {"original_actor_account_id": str(original_actor_account_id), "actor_unavailable": True}
+        if dropped
+        else {}
+    )
+    problem: Problem | None = None
+    savepoint = ctx.db.begin_nested()
+    ctx.db.info[_ENGINE_FLAG] = True
+    try:
+        result = _process(ctx, event, post_to, actor)
+        ctx.db.flush()
+        savepoint.commit()
+    except Problem as exc:
+        savepoint.rollback()
+        problem = exc
+        detail = dict(exc.detail) if isinstance(exc.detail, dict) else {}
+        result = _Result(FAILED, None, exc.code, _failure_message(ctx, event, exc), detail)
+    finally:
+        ctx.db.info.pop(_ENGINE_FLAG, None)
+    ctx.db.refresh(log)
+    log.status = result.status
+    log.voucher_id = result.voucher_id
+    log.code = result.code
+    log.message = result.message
+    log.detail = {**result.detail, **extra}
+    if result.status == FAILED:
+        log.attempts += 1
+    _touch(ctx, log)
+    ctx.db.flush()
+    if dropped and result.voucher_id is not None:
+        audit.note(
+            ctx,
+            target_kind="voucher",
+            target_id=str(result.voucher_id),
+            changes={
+                "original_actor_account_id": str(original_actor_account_id),
+                "on_behalf_dropped": True,
+            },
+        )
+    return _outcome(log, problem)
+
+
+def not_failed() -> Problem:
+    return Problem(
+        409,
+        "posting_not_failed",
+        "這筆事件已經入帳（或不需要入帳），不用再處理；請重新整理入帳待處理清單",
+    )
+
+
+def retry(ctx: CommandContext, event_id: int, post_to: str = "original") -> PostingOutcome:
+    event = _event(ctx, event_id)
+    log = _lock_log(ctx, event)
+    if log.status != FAILED or log.attempts == 0:
+        raise not_failed()
+    return post_event(ctx, event.id, post_to=post_to)
+
+
+# --- 手動完成 ---------------------------------------------------------------------------------
+
+
+class _LenientRoles(RoleAccounts):
+    """手動完成用：角色沒有科目時不拋錯，記下角色並回傳佔位 id（那一列不帶入草稿）。"""
+
+    def __init__(self, ctx: CommandContext) -> None:
+        super().__init__(ctx.db, ctx.require_workspace().id)
+        self.missing: list[str] = []
+
+    def get(self, role: str) -> uuid.UUID:
+        try:
+            return super().get(role)
+        except Problem as exc:
+            if exc.code != "account_role_missing":
+                raise
+            if role not in self.missing:
+                self.missing.append(role)
+            return _MISSING
+
+
+def complete_manually(ctx: CommandContext, event_id: int) -> uuid.UUID:
+    event = _event(ctx, event_id)
+    log = _lock_log(ctx, event)
+    if log.status != FAILED or log.attempts == 0:
+        raise not_failed()
+    rule = rules.RULES.get(event.event_type)
+    if event.reverses_event_id is not None or rule is None:
+        raise Problem(
+            422,
+            "payload_invalid",
+            "這筆事件沒有可以手動完成的傳票；請依說明處理後按「重新入帳」",
+        )
+    roles = _LenientRoles(ctx)
+    out = _run_rule(rule, _rule_input(ctx, event, roles, partial=True))
+    lines = [line for line in out.lines if line.account_id != _MISSING]
+    if not lines:
+        raise Problem(
+            422,
+            "event_incomplete",
+            "這筆事件沒有可以帶入的金額，請直接新增一張傳票",
+        )
+    summary = out.summary
+    if roles.missing:
+        what = "、".join(f"『{role_defs.label(r)}』" for r in roles.missing)
+        summary += f"（系統找不到{what}的科目，這幾列請補上）"
+    out.summary = summary
+    out.lines = lines
+    v = _voucher_in(ctx, event, out, "original", event.actor_account_id)
+    voucher_id = service.create_draft(ctx, v)
+    log.detail = {**(log.detail or {}), "draft_voucher_id": str(voucher_id)}
+    _touch(ctx, log)
+    ctx.db.flush()
+    return voucher_id
+
+
+def _on_voucher_posted(ctx: CommandContext, voucher: VoucherRow) -> None:
+    """手動完成的草稿過帳時，事件改為已入帳。引擎自己產生的傳票、沖回與更正傳票不處理。"""
+    if (
+        ctx.db.info.get(_ENGINE_FLAG)
+        or voucher.source_kind != SOURCE_KIND
+        or voucher.kind != messages.AUTO
+        or voucher.reverses_voucher_id is not None
+        or voucher.correction_of_voucher_id is not None
+    ):
+        return
+    try:
+        event_id = int(voucher.source_id)
+    except ValueError:
+        return
+    log = ctx.db.execute(
+        select(PostingLogRow)
+        .where(PostingLogRow.company_id == voucher.company_id, PostingLogRow.event_id == event_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if log is None:
+        return
+    if log.status == POSTED and log.voucher_id == voucher.id:
+        return
+    if log.status != FAILED:
+        raise Problem(
+            409,
+            "posting_not_failed",
+            "這筆事件已經入帳（或不需要入帳），這張草稿不能再過帳，請把草稿作廢",
+        )
+    log.status, log.voucher_id, log.code = POSTED, voucher.id, None
+    log.message = "已手動完成"
+    _touch(ctx, log)
+    ctx.db.flush()
+    event = ctx.db.get(BusinessEventRow, event_id)
+    if event is not None:
+        _run_after(ctx, event, voucher.id)
+
+
+service.register_after_post(_on_voucher_posted)
+
+
+def age_days(ctx: CommandContext, log: PostingLogRow) -> int:
+    today = ctx.now.astimezone(clock.TAIPEI).date()
+    return max(0, (today - log.created_at.astimezone(clock.TAIPEI).date()).days)

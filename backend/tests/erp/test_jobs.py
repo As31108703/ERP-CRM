@@ -193,8 +193,14 @@ def test_dedup_key_and_scheduler_lock(
         ("test.daily", datetime(2026, 11, 3, 19, 0, tzinfo=UTC)),
         ("test.tick", datetime(2026, 11, 4, 1, 0, tzinfo=UTC)),
     ]
-    # 同一個排程時間再跑一次不會重複排入
-    assert jobs.run_scheduler_tick(prod_engine, now + timedelta(minutes=1)) == 0
+    # 同一個排程時間再跑一次不會重複排入（只看這裡登記的工作：其他模組可能有更短週期的工作，
+    # 例如每 5 秒的事件讀取方，一分鐘後本來就有新的排程時間）
+    jobs.run_scheduler_tick(prod_engine, now + timedelta(minutes=1))
+    with prod_engine.connect() as conn:
+        again = conn.execute(
+            text("SELECT count(*) FROM bg_job WHERE kind IN ('test.tick', 'test.daily')")
+        ).scalar()
+    assert again == 2
 
 
 def test_simulation_worker_runs_only_simulation_kinds(

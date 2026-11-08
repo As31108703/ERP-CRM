@@ -4,13 +4,16 @@
 是那個科目，否則是身上有這個系統角色的科目（`system_roles`）。
 """
 
-from datetime import datetime
+import uuid
+from datetime import date, datetime
 from typing import Any
 
 import httpx
-from sqlalchemy import text
+from sqlalchemy import Engine, text
 
-from tests.erp.helpers import ErpUser
+from src.config.settings import Settings
+from src.platform import events
+from tests.erp.helpers import ErpUser, erp_ctx
 
 ACC = "/api/v1/accounting"
 ACC_SETTINGS = f"{ACC}/settings"
@@ -181,3 +184,63 @@ class AccUser(ErpUser):
                 ),
                 {"c": self.company_id, "p": period, "at": when, "label": label, "role": role},
             )
+
+    # --- 自動入帳（Task 6） ----------------------------------------------------------------
+
+    def posting_pending(self) -> list[dict[str, Any]]:
+        """入帳待處理清單（`GET /accounting/posting/pending` 的 items）。"""
+        return self.ok(self.get(f"{POSTING}/pending"))["items"]
+
+
+# --- 自動入帳（Task 6） -----------------------------------------------------------------------
+
+POSTING = f"{ACC}/posting"
+POSTING_CONSUMER = "accounting.posting"
+
+
+def emit_test_event(
+    engine: Engine,
+    settings: Settings,
+    company_id: str,
+    event_type: str,
+    payload: dict[str, Any],
+    *,
+    doc: tuple[str, str, str | None] | None = None,
+    occurred_on: date | None = None,
+    reverses_event_id: int | None = None,
+    actor_account_id: str | uuid.UUID | None = None,
+) -> int:
+    """直接寫入一筆業務事件（測試用），回傳事件 id。`doc` 是（單據種類, id, 單號）；
+    `occurred_on` 預設今天（台北）；`actor_account_id` 是觸發的人（系統身分代表他寫入）。"""
+    with erp_ctx(engine, settings, company_id) as ctx:
+        ctx.actor_kind = "system"
+        ctx.on_behalf_of_account_id = (
+            uuid.UUID(str(actor_account_id)) if actor_account_id is not None else None
+        )
+        ref = events.DocRef(doc[0], uuid.UUID(doc[1]), doc[2]) if doc is not None else None
+        return events.emit(
+            ctx,
+            event_type,
+            ref,
+            payload,
+            reverses_event_id=reverses_event_id,
+            occurred_on=occurred_on or ctx.now.astimezone(events.TAIPEI).date(),
+        )
+
+
+def consume_all(engine: Engine, settings: Settings) -> int:
+    """讓入帳讀取方處理完所有還沒處理的事件，回傳處理的筆數。"""
+    total = 0
+    while (done := events.consume(engine, POSTING_CONSUMER, settings=settings)) > 0:
+        total += done
+    return total
+
+
+def posting_logs(engine: Engine, event_id: int | None = None) -> list[dict[str, Any]]:
+    sql = "SELECT * FROM acc_posting_log"
+    params: dict[str, Any] = {}
+    if event_id is not None:
+        sql += " WHERE event_id = :e"
+        params["e"] = event_id
+    with engine.connect() as conn:
+        return [dict(r._mapping) for r in conn.execute(text(sql + " ORDER BY seq"), params)]

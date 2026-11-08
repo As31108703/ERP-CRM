@@ -10,7 +10,9 @@
   在同一個交易取單號（`JV-yyyymm-nnnn`）、寫狀態、累加 `acc_balance`、建立未沖項目；
   過帳者以記帳士身分操作時直接標為已確認；
 - `create_and_post(ctx, v)`：建立並過帳（入帳引擎、沖回與調整用）；
-- `void_draft(ctx, voucher_id, reason, expect_version)`：作廢草稿（不產生任何帳）。
+- `void_draft(ctx, voucher_id, reason, expect_version)`：作廢草稿（不產生任何帳）；
+- `register_after_post(fn)`：其他模組在傳票過帳（同一個交易）之後要做的事，例如入帳引擎把
+  「手動完成」的草稿過帳時標記事件已入帳。只能新增。
 
 製單者：一般帳號為 `account`；系統身分（`ctx.actor_kind == "system"`）為 `system`，記下代表的
 帳號 `on_behalf_of_account_id`；`original_actor_account_id` 是原本觸發事件的人（資訊用；代表的
@@ -18,6 +20,7 @@
 """
 
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
@@ -52,6 +55,15 @@ audit.register_table(
     ("doc_no", "voucher_date", "summary", "status", "review_status", "reversed_by_voucher_id"),
 )
 audit.register_target("voucher", "傳票")
+
+# 過帳之後（同一個交易）要執行的掛鉤：`fn(ctx, voucher)`
+_AFTER_POST: list[Callable[[CommandContext, VoucherRow], None]] = []
+
+
+def register_after_post(fn: Callable[[CommandContext, VoucherRow], None]) -> None:
+    """登記傳票過帳之後要執行的處理（只能新增；同一個函式重複登記只算一次）。"""
+    if fn not in _AFTER_POST:
+        _AFTER_POST.append(fn)
 
 
 @dataclass
@@ -409,6 +421,8 @@ def post_loaded(
     ctx.db.flush()
     balance.apply(ctx.db, company_id, voucher.period, lines)
     open_items.create_for_lines(ctx, voucher, lines, reversed_items=reversed_items)
+    for fn in _AFTER_POST:
+        fn(ctx, voucher)
 
 
 def post(ctx: CommandContext, voucher_id: object, *, expect_version: int | None = None) -> None:
