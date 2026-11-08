@@ -22,6 +22,13 @@ BANK_ACCOUNTS = f"{ACC}/bank-accounts"
 VOUCHERS = f"{ACC}/vouchers"
 OPENING = f"{ACC}/opening"
 OPENING_ITEMS = f"{OPENING}/open-items"
+RECEIPTS = f"{ACC}/receipts"
+PAYMENTS = f"{ACC}/payments"
+SETTLEMENTS = f"{ACC}/settlements"
+CHECKS = f"{ACC}/checks"
+OPEN_ITEMS = f"{ACC}/open-items"
+BAD_DEBTS = f"{ACC}/bad-debts"
+PARTY_BALANCE = f"{ACC}/party-balance"
 
 # 每列為（角色或代碼, 借, 貸），第 4 項可選往來對象 id
 VoucherLine = tuple[str, int, int] | tuple[str, int, int, str]
@@ -248,6 +255,95 @@ class AccUser(ErpUser):
     def posting_pending(self) -> list[dict[str, Any]]:
         """入帳待處理清單（`GET /accounting/posting/pending` 的 items）。"""
         return self.ok(self.get(f"{POSTING}/pending"))["items"]
+
+    # --- 應收應付（Task 9） --------------------------------------------------------------
+
+    def post_entry(self, date: str, lines: list[dict[str, Any]], summary: str = "測試") -> str:
+        """新增並過帳一張手動傳票；`lines` 每列是 `{role, debit?, credit?, party?, due_date?}`。"""
+        body_lines = []
+        for line in lines:
+            out: dict[str, Any] = {
+                "account_id": self.acc_account_id(line["role"]),
+                "debit": line.get("debit", 0),
+                "credit": line.get("credit", 0),
+            }
+            if line.get("party") is not None:
+                out["party_kind"] = self.party_kind(line["party"])
+                out["party_id"] = line["party"]
+            if line.get("due_date") is not None:
+                out["due_date"] = line["due_date"]
+            body_lines.append(out)
+        body = {"voucher_date": date, "summary": summary, "lines": body_lines}
+        voucher_id = self.create_doc(VOUCHERS, body)
+        res = self.verb(VOUCHERS, voucher_id, "post")
+        assert res.status_code == 200, res.text
+        return voucher_id
+
+    def voucher_item(self, voucher_id: str, role: str | None = None) -> str:
+        """傳票過帳時建立的未沖項目 id（有多筆時以角色指定科目）。"""
+        sql = (
+            "SELECT i.id, i.account_id FROM acc_open_item i JOIN acc_voucher_line l"
+            " ON l.company_id = i.company_id AND l.id = i.origin_voucher_line_id"
+            " WHERE l.voucher_id = :v"
+        )
+        with self.engine.connect() as conn:
+            rows = conn.execute(text(sql), {"v": voucher_id}).all()
+        if role is not None:
+            account = self.acc_account_id(role)
+            rows = [r for r in rows if str(r.account_id) == account]
+        assert len(rows) == 1, rows
+        return str(rows[0].id)
+
+    def receivable(
+        self, customer: str, amount: int, date: str = "2026-11-01", due: str | None = None
+    ) -> str:
+        """手動記一筆客戶的應收（借應收、貸銷貨收入），回傳未沖項目 id。"""
+        voucher = self.post_entry(
+            date,
+            [
+                {"role": "ar", "debit": amount, "party": customer, "due_date": due or date},
+                {"role": "sales_revenue", "credit": amount},
+            ],
+        )
+        return self.voucher_item(voucher)
+
+    def payable(
+        self, supplier: str | None, amount: int, date: str = "2026-11-01", due: str | None = None
+    ) -> str:
+        """手動記一筆應付（借進貨費用、貸應付；沒有供應商時貸其他應付），回傳未沖項目 id。"""
+        role = "ap" if supplier is not None else "other_payable"
+        voucher = self.post_entry(
+            date,
+            [
+                {"role": "purchase_expense", "debit": amount},
+                {"role": role, "credit": amount, "party": supplier, "due_date": due or date},
+            ],
+        )
+        return self.voucher_item(voucher)
+
+    def open_item(self, item_id: str) -> dict[str, Any]:
+        with self.engine.connect() as conn:
+            row = conn.execute(
+                text("SELECT * FROM acc_open_item WHERE id = :i"), {"i": item_id}
+            ).one()
+        return dict(row._mapping)
+
+    def doc_voucher_lines(
+        self, base: str, doc_id: str, index: int = 0
+    ) -> dict[tuple[str, str], int]:
+        """單據第 `index` 張傳票的明細：{(科目 id, "debit"|"credit"): 金額}（同科目同邊合計）。"""
+        voucher_id = self.doc(base, doc_id)["vouchers"][index]["id"]
+        out: dict[tuple[str, str], int] = {}
+        for line in self.voucher(voucher_id)["lines"]:
+            side = "debit" if line["debit"] else "credit"
+            key = (line["account"]["id"], side)
+            out[key] = out.get(key, 0) + (line["debit"] or line["credit"])
+        return out
+
+    def bank_sub_account(self, bank_id: str) -> str:
+        """銀行帳戶的科目 id。"""
+        [row] = [b for b in self.bank_accounts() if b["id"] == bank_id]
+        return row["account_id"]
 
 
 # --- 自動入帳（Task 6） -----------------------------------------------------------------------

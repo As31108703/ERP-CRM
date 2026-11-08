@@ -16,6 +16,8 @@
 `normal_sides` 是科目的正常餘額方向（`roles.NORMAL_SIDE_LABELS`）。
 `voucher_statuses`、`voucher_review_statuses`、`voucher_kinds` 是傳票的狀態、確認狀態與種類
 （`accounting.voucher.messages`，與傳票輸出的 `*_label` 同一份定義）。
+`money_methods` 是收付款方式（`accounting.arap.common.METHOD_LABELS`，與收款單、付款單接受的
+值同一份定義）；`check_statuses` 是支票狀態（`accounting.arap.checks.STATUS_LABELS`）。
 """
 
 from typing import Any
@@ -23,6 +25,8 @@ from typing import Any
 from fastapi import APIRouter, Depends
 
 from src.core.tax import TAX_TYPE_LABELS
+from src.modules.erp.accounting.arap import checks as arap_checks
+from src.modules.erp.accounting.arap import common as arap_common
 from src.modules.erp.accounting.coa import roles as account_roles
 from src.modules.erp.accounting.settings import VAT_CYCLE_LABELS
 from src.modules.erp.accounting.voucher import messages as voucher_messages
@@ -66,4 +70,6 @@ def read_options(ctx: CommandContext = Depends(company_read("company:read"))) ->
         "voucher_statuses": voucher_messages.options(voucher_messages.STATUS_LABELS),
         "voucher_review_statuses": voucher_messages.options(voucher_messages.REVIEW_STATUS_LABELS),
         "voucher_kinds": voucher_messages.options(voucher_messages.KIND_LABELS),
+        "money_methods": voucher_messages.options(arap_common.METHOD_LABELS),
+        "check_statuses": voucher_messages.options(arap_checks.STATUS_LABELS),
     }

@@ -508,8 +508,23 @@ def _actions(ctx: CommandContext, row: VoucherRow) -> tuple[dict | None, list[di
         )
     else:
         out.append({"verb": "reverse", "label": "沖回", "hint": reverse_hint})
-    out.append({"verb": "adjust", "label": "調整", "hint": adjust_hint})
+    # 已有沖帳的傳票不能調整（corrections.adjust 會 409 adjust_has_matches）：不提供這個動作，
+    # 改在 warnings 說明（voucher_out）
+    if not corrections.matched_items(ctx.db, row):
+        out.append({"verb": "adjust", "label": "調整", "hint": adjust_hint})
     return None, out
+
+
+def _adjust_warning(ctx: CommandContext, row: VoucherRow) -> list[dict[str, str]]:
+    """已過帳、還沒沖回、不是沖回或開帳傳票，卻因為有沖帳而不能調整時的提醒。"""
+    if (
+        row.status != messages.POSTED
+        or row.kind in (messages.REVERSAL, messages.OPENING)
+        or row.reversed_by_voucher_id is not None
+        or not corrections.matched_items(ctx.db, row)
+    ):
+        return []
+    return [{"code": corrections.ADJUST_HAS_MATCHES, "label": corrections.adjust_blocked_text(row)}]
 
 
 def voucher_out(ctx: CommandContext, row: VoucherRow) -> dict[str, Any]:
@@ -556,6 +571,7 @@ def voucher_out(ctx: CommandContext, row: VoucherRow) -> dict[str, Any]:
         }
     next_action, secondary = _actions(ctx, row)
     data = summary_out(row, sum(line.debit for line in lines))
+    data["warnings"] = data["warnings"] + _adjust_warning(ctx, row)
     data.update(
         {
             "lines": [

@@ -58,11 +58,11 @@ export interface SuggestOut {
 }
 
 /**
- * `amount`、`fee` 分開送，由後端決定匯費算不算。`allocated` 有值時是使用者目前勾選的合計，
+ * `amount`、`fee`、`method` 分開送，由後端決定匯費算不算。`allocated` 有值時是使用者目前勾選的合計，
  * 後端依它組 `excess_label`（`items` 仍是建議，畫面不拿來改勾選）。
  */
-export async function fetchSuggest(side: "receivable" | "payable", party: PartyRef, amount: number, fee: number, allocated: number | null = null): Promise<SuggestOut> {
-  const url = `${MONEY_API.suggest}?${qs({ side, ...partyParams(party), amount, fee, allocated })}`;
+export async function fetchSuggest(side: "receivable" | "payable", party: PartyRef, amount: number, fee: number, allocated: number | null = null, method: string | null = null): Promise<SuggestOut> {
+  const url = `${MONEY_API.suggest}?${qs({ side, ...partyParams(party), amount, fee, allocated, method: method || null })}`;
   const res = await get<Partial<SuggestOut>>(url);
   return { items: res.items ?? [], usable: res.usable ?? 0, excess_label: res.excess_label ?? null };
 }

@@ -13,7 +13,9 @@
 - `adjust(ctx, voucher_id, *, reason, lines)`：一次產生沖回與更正（`correction_of_voucher_id`）
   兩張，三張互相連結；原因必填（422 `reason_required`）。自動傳票只允許改科目與往來對象，
   任一列金額或列數不同時 409 `auto_voucher_amount_locked`。開帳傳票不能調整（409
-  `opening_adjust_blocked`）：要沖回後在期初餘額修改再重新過帳。
+  `opening_adjust_blocked`）：要沖回後在期初餘額修改再重新過帳。傳票建立的未沖項目已有未取消的
+  沖帳配對時不能調整（409 `adjust_has_matches`，不分單據種類）：調整產生的新項目不會帶著原本的
+  沖帳，會留下沒人沖的項目；`detail.alternative` 指向來源單據的作廢。
 
 沖回與更正傳票沿用原傳票的來源（`source_kind`、`source_id`），`source_seq` 取下一號：同一個來源
 的唯一約束擋住重複的更正。
@@ -27,7 +29,7 @@ from sqlalchemy import func, select, text
 from sqlmodel import Session
 
 from src.core.problem import Problem
-from src.modules.erp.accounting.voucher import messages, periods, service
+from src.modules.erp.accounting.voucher import messages, open_items, periods, service
 from src.modules.erp.accounting.voucher.entity import VoucherRow
 from src.modules.erp.accounting.voucher.service import LineIn, VoucherIn
 from src.modules.erp.common import docs
@@ -93,6 +95,54 @@ def _correctable(voucher: VoucherRow, verb: str) -> None:
         )
     if voucher.reversed_by_voucher_id is not None:
         raise Problem(409, "doc_status", f"這張傳票已經沖回過了，不能再{verb}")
+
+
+def matched_items(db: Session, voucher: VoucherRow) -> bool:
+    """傳票過帳時建立的未沖項目，有沒有未取消的沖帳配對（已收款、已付款或已互抵）。"""
+    ids = [
+        line.open_item_id
+        for line in service.lines_of(db, voucher.company_id, voucher.id)
+        if line.open_item_id is not None
+    ]
+    return open_items.has_active_matches(db, voucher.company_id, ids)
+
+
+ADJUST_HAS_MATCHES = "adjust_has_matches"
+_MATCHED = "這張傳票的應收應付已經有沖帳紀錄（例如已收款、已付款或已互抵），不能直接調整。"
+_ACCOUNT_FIX = "只是收入、費用或稅額的科目記錯：另開一張傳票，把金額從記錯的科目轉到正確的科目。"
+
+
+def adjust_blocked_text(voucher: VoucherRow) -> str:
+    """有沖帳的傳票為什麼不能調整、要怎麼改（409 訊息與傳票頁的提醒共用）。"""
+    links = source_links(voucher)
+    if links:
+        party_fix = f"要改客戶（供應商）或金額：請到{links[0]['label']} 作廢後重開。"
+    else:
+        party_fix = "要改往來對象或金額：請先取消相關的沖帳，或沖回這張傳票後重開一張。"
+    return f"{_MATCHED}{_ACCOUNT_FIX}{party_fix}"
+
+
+def _no_matches(ctx: CommandContext, voucher: VoucherRow) -> None:
+    """調整會沖回再重開一張傳票，原項目的沖帳不會跟到新傳票上，所以有沖帳的傳票不能調整。
+    科目記錯用另一張轉帳傳票；改往來對象或金額時作廢來源單據（沒有單據時取消沖帳或沖回）。"""
+    if not matched_items(ctx.db, voucher):
+        return
+    links = source_links(voucher)
+    alternative = (
+        {
+            "label": f"改客戶（供應商）或金額：作廢{links[0]['label']}後重開",
+            "kind": voucher.source_doc_kind,
+            "verb": "void",
+        }
+        if links
+        else None
+    )
+    raise Problem(
+        409,
+        ADJUST_HAS_MATCHES,
+        adjust_blocked_text(voucher),
+        detail={"links": links, "alternative": alternative},
+    )
 
 
 def _opening_reversal_date(
@@ -251,6 +301,7 @@ def adjust(
             "opening_adjust_blocked",
             "開帳傳票不能直接調整：請先沖回開帳傳票，到『期初餘額』修改後再重新過帳",
         )
+    _no_matches(ctx, original)
     if original.kind == messages.AUTO:
         before = [
             (line.debit, line.credit)

@@ -15,6 +15,9 @@
 - `create_account(ctx, code, name, parent_code) -> uuid.UUID`：搬遷精靈用，只新增子科目，
   代碼由呼叫端給，公司內唯一否則 409 `code_taken`；母科目第一次有子科目時的規則與
   `account.create` 相同。
+- `party_balance(db, company_id, party_kind, party_id) -> {receivable, payable, advance, prepaid,
+  overdue}`（藍圖 #28，元）：`receivable` 是 `ar` 的未沖淨額，`overdue` 是其中已過到期日（今天，
+  台北時間）的部分；`payable` 是 `ap` 與 `other_payable`；`advance` 是預收、`prepaid` 是預付。
 """
 
 import uuid
@@ -22,6 +25,8 @@ from typing import Any
 
 from sqlmodel import Session
 
+from src.core import clock
+from src.modules.erp.accounting.arap import reports as _arap_reports
 from src.modules.erp.accounting.coa import service as _coa
 from src.modules.erp.accounting.posting import conversion as _conversion
 from src.modules.erp.accounting.voucher import messages as _messages
@@ -58,3 +63,12 @@ def conversion_costs(db: Session, company_id: uuid.UUID, yyyymm: str) -> dict[st
 
 def unallocated_conversion(db: Session, company_id: uuid.UUID, yyyymm: str) -> dict[str, int]:
     return _conversion.unallocated(db, company_id, yyyymm)
+
+
+def party_balance(
+    db: Session, company_id: uuid.UUID, party_kind: str, party_id: uuid.UUID
+) -> dict[str, int]:
+    cid = company_id if isinstance(company_id, uuid.UUID) else uuid.UUID(str(company_id))
+    pid = party_id if isinstance(party_id, uuid.UUID) else uuid.UUID(str(party_id))
+    today = clock.utcnow().astimezone(clock.TAIPEI).date()
+    return _arap_reports.party_balance(db, cid, party_kind, pid, today)

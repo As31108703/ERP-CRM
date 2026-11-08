@@ -54,8 +54,8 @@ const OPEN_ITEMS = {
 };
 
 const OPEN_URL = `${API}/open-items?side=receivable&party_kind=customer&party_id=c1&status=open`;
-const suggestUrl = (amount: number, fee = 0, allocated?: number) =>
-  `${API}/open-items/suggest?side=receivable&party_kind=customer&party_id=c1&amount=${amount}&fee=${fee}${allocated === undefined ? "" : `&allocated=${allocated}`}`;
+const suggestUrl = (amount: number, fee = 0, allocated?: number, method?: string) =>
+  `${API}/open-items/suggest?side=receivable&party_kind=customer&party_id=c1&amount=${amount}&fee=${fee}${allocated === undefined ? "" : `&allocated=${allocated}`}${method === undefined ? "" : `&method=${method}`}`;
 const BOTH = [{ open_item_id: "oi1", amount: 10500 }, { open_item_id: "oi2", amount: 5000 }];
 const suggestion = (items: { open_item_id: string; amount: number }[], usable: number, excess_label: string | null) => ({ items, usable, excess_label });
 /** 前端不得自己組多收／多付的說明（規則在後端）。 */
@@ -409,8 +409,8 @@ describe("money pages", () => {
       base("owner", {
         [`${API}/receipts/r1`]: draft,
         [`PATCH ${API}/receipts/r1`]: { result: "r1" },
-        [suggestUrl(16000, 50)]: suggestion(BOTH, 16050, "多收的 550 元會記為預收（後端）"),
-        [suggestUrl(16000, 80)]: suggestion(BOTH, 16080, "多收的 580 元會記為預收（後端）"),
+        [suggestUrl(16000, 50, undefined, "bank")]: suggestion(BOTH, 16050, "多收的 550 元會記為預收（後端）"),
+        [suggestUrl(16000, 80, undefined, "bank")]: suggestion(BOTH, 16080, "多收的 580 元會記為預收（後端）"),
       }),
     );
     const { wrapper, router } = await mountApp("/erp/money/receipts/r1");
@@ -430,7 +430,7 @@ describe("money pages", () => {
     await wrapper.get("[data-testid=receipt-amount]").setValue("16000");
     await wrapper.get("[data-testid=receipt-fee]").setValue("80");
     await settle();
-    expect(callsTo(fetchMock, suggestUrl(16000, 80), "GET")).toHaveLength(1);
+    expect(callsTo(fetchMock, suggestUrl(16000, 80, undefined, "bank"), "GET")).toHaveLength(1);
     expect(fetchMock.mock.calls.some((c) => String(c[0]).includes("amount=16080"))).toBe(false);
     expect(wrapper.get("[data-testid=receipt-excess-note]").text()).toBe("多收的 580 元會記為預收（後端）");
 

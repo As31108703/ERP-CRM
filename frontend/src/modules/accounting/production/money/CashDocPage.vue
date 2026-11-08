@@ -104,7 +104,7 @@ async function suggest(fill = true): Promise<void> {
   }
   const allocated = fill ? null : Object.values(allocs.value).reduce((s, t) => s + (parseAmount(t) ?? 0), 0);
   try {
-    const res = await fetchSuggest(props.cfg.side, got.p, got.amount, got.fee, allocated);
+    const res = await fetchSuggest(props.cfg.side, got.p, got.amount, got.fee, allocated, form.method);
     if (mine !== suggestSeq) return;
     if (fill) {
       const next: Record<string, string> = {};
@@ -366,7 +366,7 @@ const allocLink = (a: { doc_kind?: string | null; doc_id?: string | null }) => (
         <fieldset class="money-radios money-form__wide" :data-testid="`${cfg.testid}-methods`">
           <legend>方式 *</legend>
           <label v-for="m in methods" :key="m.value">
-            <input v-model="form.method" type="radio" :value="m.value" :data-testid="`${cfg.testid}-method-${m.value}`" />
+            <input v-model="form.method" type="radio" :value="m.value" :data-testid="`${cfg.testid}-method-${m.value}`" @change="suggest()" />
             {{ m.label }}
           </label>
           <span v-if="optionsFailed" class="ppage__error" role="alert">讀不到可以選的方式，請重新整理頁面。</span>

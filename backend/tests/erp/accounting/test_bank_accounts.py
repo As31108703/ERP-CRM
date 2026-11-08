@@ -149,7 +149,7 @@ def test_bank_role_missing(acc_owner: AccUser):
 
 
 def test_permissions(make_prod_client, prod_engine: Engine):
-    """業務不能新增銀行帳戶；記帳士可以（自架版直接指派的記帳士角色）。"""
+    """業務不能新增銀行帳戶（但能讀清單）；記帳士可以（自架版直接指派的記帳士角色）。"""
     app = make_prod_client()
     owner = AccUser(app.app, prod_engine, "owner@example.com")
     company = owner.ready_books()
@@ -157,7 +157,8 @@ def test_permissions(make_prod_client, prod_engine: Engine):
     add_member(prod_engine, sales, company, "sales")
     body = {"bank_code": "012", "account_no": "123456789", "display_name": "活存"}
     assert error(sales.post(BANK_ACCOUNTS, body)) == (403, "permission_denied")
-    assert error(sales.get(BANK_ACCOUNTS)) == (403, "permission_denied")
+    # 清單是唯讀的帳戶選單（收付款與費用用），有 arap:read 或 expense:write 就能讀
+    assert sales.get(BANK_ACCOUNTS).status_code == 200
     bookkeeper = AccUser(app.app, prod_engine, "bk@example.com")
     add_member(prod_engine, bookkeeper, company, "bookkeeper")
     res = bookkeeper.post(BANK_ACCOUNTS, body)
