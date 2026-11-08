@@ -4,7 +4,7 @@ import type { AccountOut } from "../src/api/types";
 import { useVoucherView } from "../src/modules/accounting/production/components/useVoucherView";
 import { invalidateChart } from "../src/modules/accounting/production/components/useChart";
 import DocVouchersPanel from "../src/modules/accounting/production/DocVouchersPanel.vue";
-import { bodyOf, callsTo, mountApp, PROD_HEALTH, resetClient, session, settle, stubApi } from "./authHarness";
+import { bodyOf, callsTo, header, mountApp, PROD_HEALTH, resetClient, session, settle, stubApi } from "./authHarness";
 import { docOut } from "./erpDocHarness";
 import { json } from "./overviewHarness";
 import { ACC_MODULES, C1, roleView } from "./prodHarness";
@@ -122,10 +122,10 @@ const err = (status: number, code: string, message: string, detail?: Record<stri
 
 describe("vouchers", () => {
   it("default view by role", async () => {
-    expect(useVoucherView(["owner"])).toBe("flow");
-    expect(useVoucherView(["sales"])).toBe("flow");
-    expect(useVoucherView(["bookkeeper"])).toBe("entries");
-    expect(useVoucherView(["accountant"])).toBe("entries");
+    // 依後端的 nav_open_groups（含 accounting 的人預設看借貸分錄），不看角色鍵
+    expect(useVoucherView([])).toBe("flow");
+    expect(useVoucherView(undefined)).toBe("flow");
+    expect(useVoucherView(["accounting"])).toBe("entries");
 
     stubApi(base("owner", { [`${API}/vouchers/v1`]: voucher() }));
     let { wrapper } = await mountApp("/erp/accounting/vouchers/v1");
@@ -343,6 +343,13 @@ describe("vouchers", () => {
       }),
     );
     let { wrapper } = await mountApp("/erp/sales/shipments/s1");
+    // 收合時不讀取；展開「更多」才讀
+    expect(wrapper.find("[data-testid=doc-vouchers]").exists()).toBe(false);
+    expect(callsTo(fetchMock, list, "GET")).toHaveLength(0);
+    const more = wrapper.get("[data-testid=doc-more]");
+    (more.element as HTMLDetailsElement).open = true;
+    await more.trigger("toggle");
+    await settle();
     const panel = wrapper.get("[data-testid=doc-vouchers]");
     expect(panel.text()).toContain("這張單據產生的傳票");
     expect(panel.text()).toContain("JV-202611-0001");
@@ -362,13 +369,13 @@ describe("vouchers", () => {
     stubApi({ [`${API}/vouchers?source_doc_kind=pur_receipt&source_doc_id=p1`]: { items: [], next_cursor: null } });
     const wrapper = mount(DocVouchersPanel, { props: { docKind: "pur_receipt", docId: "p1" }, global: { stubs: { RouterLink: true } } });
     await settle();
-    expect(wrapper.text()).toContain("還沒有產生傳票");
+    expect(wrapper.text()).toContain("沒有這張單據產生的傳票");
   });
 
   it("voucher list filters and links", async () => {
     const fetchMock = stubApi(
       base("bookkeeper", {
-        [`${API}/vouchers?limit=50`]: { items: [voucher()], next_cursor: null },
+        [`${API}/vouchers?limit=50`]: { items: [voucher()], next_cursor: null, create_actions: [{ verb: "create", label: "新增傳票" }] },
         [`${API}/vouchers?period=202611&limit=50`]: { items: [], next_cursor: null },
       }),
     );
@@ -383,5 +390,114 @@ describe("vouchers", () => {
     await wrapper.get("[data-testid=voucher-filter]").trigger("submit");
     await settle();
     expect(callsTo(fetchMock, `${API}/vouchers?period=202611&limit=50`, "GET")).toHaveLength(1);
+  });
+
+  it("voucher list loads more and hides create without backend action", async () => {
+    const fetchMock = stubApi(
+      base("owner", {
+        [`${API}/vouchers?limit=50`]: { items: [voucher()], next_cursor: "c2" },
+        [`${API}/vouchers?cursor=c2&limit=50`]: { items: [voucher({ id: "v2", doc_no: "JV-202611-0002" })], next_cursor: null },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/accounting/vouchers");
+    expect(wrapper.find("[data-testid=voucher-create]").exists()).toBe(false);
+    await wrapper.get("[data-testid=voucher-more]").trigger("click");
+    await settle();
+    expect(callsTo(fetchMock, `${API}/vouchers?cursor=c2&limit=50`, "GET")).toHaveLength(1);
+    expect(wrapper.find("[data-testid=voucher-row-v1]").exists()).toBe(true);
+    expect(wrapper.find("[data-testid=voucher-row-v2]").exists()).toBe(true);
+    expect(wrapper.find("[data-testid=voucher-more]").exists()).toBe(false);
+  });
+
+  it("manually completed draft lets user add the missing party and saves with row version", async () => {
+    const draft = voucher({
+      id: "v7",
+      doc_no: null,
+      status: "draft",
+      status_label: "草稿（後端）",
+      lines: [
+        { seq: 1, account: { id: "a-1191", code: "1191", name: "應收帳款", explanation: null }, debit: 10500, credit: 0, party: null, memo: null, invoice_no: null, due_date: null },
+        { seq: 2, account: { id: "a-4111", code: "4111", name: "銷貨收入", explanation: null }, debit: 0, credit: 10500, party: null, memo: null, invoice_no: null, due_date: null },
+      ],
+      row_version: 4,
+      next_action: { verb: "post", label: "過帳" },
+      secondary_actions: [
+        { verb: "update", label: "修改傳票草稿" },
+        { verb: "void", label: "作廢" },
+      ],
+    });
+    const fetchMock = stubApi(base("bookkeeper", { [`${API}/vouchers/v7`]: draft, [`PATCH ${API}/vouchers/v7`]: { result: "v7" } }));
+    const { wrapper } = await mountApp("/erp/accounting/vouchers/v7");
+    // 應收帳款依科目表要選往來對象，即使這一列目前沒有
+    expect(wrapper.find("[data-testid=draft-lines-party-0]").exists()).toBe(true);
+    expect(wrapper.find("[data-testid=draft-lines-party-1]").exists()).toBe(false);
+    // update 不是按鈕，是可以修改的表示
+    expect(wrapper.find("[data-testid=voucher-action-update]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=voucher-action-post]").exists()).toBe(true);
+    await wrapper.get("[data-testid=draft-summary]").setValue("補上客戶");
+    await wrapper.get("[data-testid=draft-save]").trigger("click");
+    await settle();
+    const [patch] = callsTo(fetchMock, `${API}/vouchers/v7`, "PATCH");
+    expect(header(patch, "If-Match-Record")).toBe("4");
+    expect(bodyOf(patch)).toMatchObject({ summary: "補上客戶", lines: [{ account_id: "a-1191", debit: 10500, credit: 0 }, { account_id: "a-4111", debit: 0, credit: 10500 }] });
+  });
+
+  it("draft without update action is read-only", async () => {
+    stubApi(base("owner", { [`${API}/vouchers/v7`]: voucher({ id: "v7", status: "draft", secondary_actions: [] }) }));
+    const { wrapper } = await mountApp("/erp/accounting/vouchers/v7");
+    expect(wrapper.find("[data-testid=voucher-draft-edit]").exists()).toBe(false);
+  });
+
+  it("reverse and void ask for a reason with the backend hint", async () => {
+    const hint = "不填日期就和原傳票同一天（後端說明）";
+    const fetchMock = stubApi(
+      base("bookkeeper", {
+        [`${API}/vouchers/v1`]: voucher({ secondary_actions: [{ verb: "reverse", label: "沖回", hint }] }),
+        [`POST ${API}/vouchers/v1/reverse`]: { result: "v2" },
+        [`${API}/vouchers/v8`]: voucher({ id: "v8", status: "draft", secondary_actions: [{ verb: "void", label: "作廢" }] }),
+        [`POST ${API}/vouchers/v8/void`]: { result: "v8" },
+      }),
+    );
+    const { wrapper, router } = await mountApp("/erp/accounting/vouchers/v1");
+    await wrapper.get("[data-testid=voucher-action-reverse]").trigger("click");
+    expect(wrapper.get("[data-testid=voucher-reason-hint]").text()).toBe(hint);
+    await wrapper.get("[data-testid=voucher-reason-submit]").trigger("click");
+    await settle();
+    expect(callsTo(fetchMock, `${API}/vouchers/v1/reverse`)).toHaveLength(0);
+    expect(wrapper.get("[data-testid=voucher-reason-error]").text()).toContain("請填寫原因");
+    await wrapper.get("[data-testid=voucher-reason-input]").setValue("重複入帳");
+    await wrapper.get("[data-testid=voucher-reason-date]").setValue("2026-12-01");
+    await wrapper.get("[data-testid=voucher-reason-submit]").trigger("click");
+    await settle();
+    const [rev] = callsTo(fetchMock, `${API}/vouchers/v1/reverse`);
+    expect(bodyOf(rev)).toEqual({ reason: "重複入帳", voucher_date: "2026-12-01" });
+    expect(header(rev, "If-Match-Record")).toBe("2");
+
+    await router.push("/erp/accounting/vouchers/v8");
+    await settle();
+    await wrapper.get("[data-testid=voucher-action-void]").trigger("click");
+    expect(wrapper.find("[data-testid=voucher-reason-date]").exists()).toBe(false);
+    await wrapper.get("[data-testid=voucher-reason-input]").setValue("開錯了");
+    await wrapper.get("[data-testid=voucher-reason-submit]").trigger("click");
+    await settle();
+    expect(bodyOf(callsTo(fetchMock, `${API}/vouchers/v8/void`)[0])).toEqual({ reason: "開錯了" });
+  });
+
+  it("posting pending shows the backend error on the row", async () => {
+    const message = "這筆事件已經不是失敗狀態（後端訊息）";
+    stubApi(
+      base("bookkeeper", {
+        [`${API}/posting/pending`]: {
+          items: [
+            { event_id: 103, seq: 1, event_type: "purchasing.receipt_posted", doc_kind: "pur_receipt", doc_id: "p1", doc_no: "PR-1", occurred_on: "2026-11-02", code: "account_role_missing", message: "少了科目", attempts: 1, age_days: 2, actions: [{ verb: "retry", label: "重新入帳" }] },
+          ],
+        },
+        [`POST ${API}/posting/retry`]: err(409, "posting_not_failed", message),
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/accounting/posting-pending");
+    await wrapper.get("[data-testid=pending-103-retry]").trigger("click");
+    await settle();
+    expect(wrapper.get("[data-testid=pending-103-error-message]").text()).toBe(message);
   });
 });

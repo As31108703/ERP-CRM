@@ -1,5 +1,5 @@
 import { get } from "../../../../api/client";
-import type { OpeningStatusOut, PostingPendingItem, VoucherLineOut, VoucherListItem, VoucherOut } from "../../../../api/types";
+import type { AccAction, AccountOut, OpeningStatusOut, PostingPendingItem, VoucherLineOut, VoucherListItem, VoucherOut } from "../../../../api/types";
 
 /** 傳票、入帳待處理與期初餘額的 API 路徑（Task 4、5、6 的 HTTP 契約）。寫入一律經 `store.run`。 */
 const BASE = "/api/v1/accounting";
@@ -25,7 +25,7 @@ export interface VoucherQuery {
   limit?: number;
 }
 
-export function fetchVouchers(query: VoucherQuery): Promise<{ items: VoucherListItem[]; next_cursor: string | null }> {
+export function fetchVouchers(query: VoucherQuery): Promise<{ items: VoucherListItem[]; next_cursor: string | null; create_actions?: AccAction[] }> {
   const p = new URLSearchParams();
   for (const key of ["period", "status", "q", "source_doc_kind", "source_doc_id", "cursor"] as const) {
     const v = query[key];
@@ -108,12 +108,17 @@ export function blankLine(): EditLine {
   };
 }
 
-export function fromVoucherLines(lines: VoucherLineOut[]): EditLine[] {
+/**
+ * 傳票明細 → 編輯列。要不要選往來對象看科目表該科目的 `requires_party`（後端規則），
+ * 不看這一列目前有沒有往來對象：手動完成的草稿常常就是缺了往來對象，要讓使用者補上。
+ */
+export function fromVoucherLines(lines: VoucherLineOut[], chart: readonly AccountOut[]): EditLine[] {
+  const requires = new Map(chart.map((a) => [a.id, a.requires_party]));
   return lines.map((l) => ({
     key: ++seq,
     account_id: l.account.id,
     account_text: `${l.account.code} ${l.account.name}`,
-    requires_party: l.party !== null,
+    requires_party: requires.get(l.account.id) ?? false,
     party_kind: l.party?.kind ?? "customer",
     party_id: l.party?.id ?? null,
     party_name: l.party?.name ?? null,

@@ -55,7 +55,8 @@ async function run(it: PostingPendingItem, a: AccAction): Promise<void> {
   notice.value = "";
   const res = await store.run<{ result: string | null }>("POST", req.path, req.body, { localError: true });
   if (res === null) {
-    rowError.value = { eventId: it.event_id, error: asApiError(store.lastError, store.error || "沒有成功，請再試一次。")! };
+    const e = asApiError(store.lastError, store.error || "沒有成功，請再試一次。") ?? asApiError(null, "沒有成功，請再試一次。");
+    if (e) rowError.value = { eventId: it.event_id, error: e };
     return;
   }
   if (a.verb === "complete_manually" && res.result) {

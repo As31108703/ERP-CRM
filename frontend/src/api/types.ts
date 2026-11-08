@@ -348,6 +348,8 @@ export interface ProductionView {
   modules: string[];
   guide: unknown;
   csrf: string;
+  /** 依角色預設展開的選單分組（後端算好，例如記帳士與會計是 ["accounting"]）。 */
+  nav_open_groups?: string[];
 }
 
 // ── 正式模式：公司、成員、事務所、委任、稽核與客戶管理 ──
@@ -926,6 +928,8 @@ export interface AccAction {
   verb: string;
   label: string;
   to?: string | null;
+  /** 按下後面板上的說明（例如沖回日期怎麼決定），由後端依實際規則提供。 */
+  hint?: string | null;
 }
 
 /** 後端的提醒（`{code, label}`），畫面只顯示 `label`。 */
@@ -991,7 +995,7 @@ export interface VoucherOut extends VoucherListItem {
   row_version: number;
   /** 主要按鈕（例如草稿的「過帳」）；後端依權限決定，沒有就不顯示。 */
   next_action?: AccAction | null;
-  /** 其他按鈕（作廢草稿、沖回、調整）；後端依權限決定。 */
+  /** 其他按鈕（作廢草稿、沖回、調整）；後端依權限決定。`update` 代表草稿可以修改（不顯示成按鈕）。 */
   secondary_actions?: AccAction[];
 }
 
@@ -1039,4 +1043,8 @@ export interface OpeningStatusOut {
   row_version?: number | null;
   /** 開帳精靈的步驟（後端算好狀態與「去處理」連結）。 */
   steps?: WorkflowStep[];
+  /** 目前狀態的白話說明（後端定義）。 */
+  state_label?: string | null;
+  /** 可以做的事（後端依權限給）：`save` 儲存草稿、`post` 過帳開帳傳票、`skip` 沒有期初餘額。 */
+  actions?: AccAction[];
 }

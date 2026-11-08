@@ -2,9 +2,8 @@
 import { computed, onMounted, ref, shallowRef } from "vue";
 import { RouterLink } from "vue-router";
 import { ApiError } from "../../../api/client";
-import type { AccountOut, OpeningStatusOut } from "../../../api/types";
+import type { AccAction, AccountOut, OpeningStatusOut } from "../../../api/types";
 import { useWorkspaceStore } from "../../../stores/workspace";
-import { usePermissions } from "../../company/production";
 import PageHead from "../../shared/PageHead.vue";
 import AccountPicker from "./components/AccountPicker.vue";
 import { asApiError } from "./components/accountingApi";
@@ -17,10 +16,9 @@ import WorkflowCard from "./components/WorkflowCard.vue";
  * 開帳精靈：確認科目表 → 新增銀行帳戶 → 輸入期初餘額 → 完成（步驟與狀態由後端給）。
  * 應收、應付、存貨這些統制科目的金額由系統依期初未沖項目與庫存期初開帳單決定，這裡只顯示並附後端說明。
  * 每個科目只填一個金額：照科目平常的方向記；方向相反的餘額（例如累積虧損）填負數。
+ * 目前狀態的說明與可以按的按鈕（儲存、過帳、沒有期初餘額）都照後端的 `state_label`／`actions`。
  */
 const store = useWorkspaceStore();
-const { can } = usePermissions();
-const canEdit = computed(() => can("accounting:settings"));
 
 interface OpLine {
   key: number;
@@ -61,8 +59,12 @@ async function load(): Promise<void> {
 onMounted(() => void load());
 
 const steps = computed(() => status.value?.steps ?? []);
-const isDraft = computed(() => status.value?.state === "draft");
-const editable = computed(() => canEdit.value && isDraft.value);
+/** 後端給的動作（依權限與狀態）；沒有給就不顯示對應按鈕。 */
+const act = (verb: string): AccAction | null => status.value?.actions?.find((a) => a.verb === verb) ?? null;
+const saveAction = computed(() => act("save"));
+const postAction = computed(() => act("post"));
+const skipAction = computed(() => act("skip"));
+const editable = computed(() => saveAction.value !== null || postAction.value !== null);
 
 /** 統制科目所在的角色；這些科目不能在一般列再填一次。 */
 const controlRoles = computed(() => new Set((status.value?.control ?? []).map((c) => c.role)));
@@ -120,7 +122,7 @@ async function saveOnly(): Promise<void> {
 async function post(): Promise<void> {
   error.value = null;
   notice.value = "";
-  if (!(await save())) return;
+  if (saveAction.value && !(await save())) return;
   const res = await store.run<{ result: string | null }>("POST", VOUCHER_API.openingPost, { suspense: suspense.value }, { localError: true });
   if (res === null) {
     const e = asApiError(store.lastError, store.error || "沒有過帳成功，請再試一次。");
@@ -159,11 +161,10 @@ async function skip(): Promise<void> {
     <WorkflowCard v-if="steps.length" title="開帳步驟" :steps="steps" testid="opening-wf" />
 
     <template v-if="status">
-      <p v-if="status.state === 'posted'" class="ppage__lead" data-testid="opening-posted">
-        開帳傳票已經過帳。
-        <RouterLink v-if="status.voucher_id" :to="`/erp/accounting/vouchers/${encodeURIComponent(status.voucher_id)}`">打開開帳傳票</RouterLink>
+      <p v-if="status.state_label || status.voucher_id" class="ppage__lead" data-testid="opening-state">
+        <span v-if="status.state_label">{{ status.state_label }}</span>
+        <RouterLink v-if="status.voucher_id" :to="`/erp/accounting/vouchers/${encodeURIComponent(status.voucher_id)}`" data-testid="opening-voucher">打開開帳傳票</RouterLink>
       </p>
-      <p v-else-if="status.state === 'skipped'" class="ppage__lead" data-testid="opening-skipped">從開始使用那天起算，沒有輸入期初餘額。</p>
 
       <section class="ppage__section" data-testid="opening-balances">
         <h2 class="ppage__section-title">輸入期初餘額</h2>
@@ -206,16 +207,16 @@ async function skip(): Promise<void> {
         </label>
 
         <div v-if="editable" class="ppage__actions">
-          <button type="button" class="btn btn--primary" :disabled="store.busy" data-testid="opening-post" @click="post">儲存並過帳開帳傳票</button>
-          <button type="button" class="btn" :disabled="store.busy" data-testid="opening-save" @click="saveOnly">先儲存</button>
+          <button v-if="postAction" type="button" class="btn btn--primary" :disabled="store.busy" data-testid="opening-post" @click="post">{{ postAction.label }}</button>
+          <button v-if="saveAction" type="button" class="btn" :disabled="store.busy" data-testid="opening-save" @click="saveOnly">{{ saveAction.label }}</button>
         </div>
       </section>
 
-      <section v-if="editable" class="ppage__section">
+      <section v-if="skipAction" class="ppage__section">
         <h2 class="ppage__section-title">剛成立、沒有期初餘額？</h2>
         <p class="ppage__lead">公司剛成立、之前沒有任何帳，可以直接從今天開始記帳。</p>
         <div class="ppage__actions">
-          <button type="button" class="btn btn--ghost" :disabled="store.busy" data-testid="opening-skip" @click="skip">從今天開始，沒有期初餘額</button>
+          <button type="button" class="btn btn--ghost" :disabled="store.busy" data-testid="opening-skip" @click="skip">{{ skipAction.label }}</button>
         </div>
       </section>
     </template>

@@ -92,6 +92,8 @@ export function roleView(role: keyof typeof PERMS, companyId = C1, csrf = "csrf-
     modules,
     guide: null,
     csrf,
+    // 後端依角色算好的預設展開分組（SP3 Task 1 契約）
+    nav_open_groups: role === "bookkeeper" || role === "accountant" ? ["accounting"] : [],
   };
 }
 

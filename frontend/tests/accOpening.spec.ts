@@ -71,6 +71,12 @@ function status(over: Record<string, unknown> = {}) {
     credit_total: 100000,
     row_version: 2,
     steps: STEPS,
+    state_label: "還在輸入（後端）",
+    actions: [
+      { verb: "save", label: "先儲存" },
+      { verb: "post", label: "儲存並過帳開帳傳票" },
+      { verb: "skip", label: "從今天開始，沒有期初餘額" },
+    ],
     ...over,
   };
 }
@@ -152,10 +158,46 @@ describe("opening wizard", () => {
   });
 
   it("posted opening links to the voucher and hides write buttons", async () => {
-    stubApi(base("owner", { [OPENING]: status({ state: "posted", voucher_id: "v-open" }) }));
+    stubApi(base("owner", { [OPENING]: status({ state: "posted", state_label: "開帳傳票已過帳（後端）", voucher_id: "v-open", actions: [] }) }));
     const { wrapper } = await mountApp("/erp/accounting/opening");
     expect(wrapper.find("[data-testid=opening-post]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=opening-save]").exists()).toBe(false);
     expect(wrapper.find("[data-testid=opening-skip]").exists()).toBe(false);
-    expect(wrapper.get("[data-testid=opening-posted]").get("a").attributes("href")).toBe("/erp/accounting/vouchers/v-open");
+    expect(wrapper.find("[data-testid=opening-add]").exists()).toBe(false);
+    const state = wrapper.get("[data-testid=opening-state]");
+    expect(state.text()).toContain("開帳傳票已過帳（後端）");
+    expect(state.get("[data-testid=opening-voucher]").attributes("href")).toBe("/erp/accounting/vouchers/v-open");
+  });
+
+  it("draft without backend actions is read-only", async () => {
+    stubApi(base("bookkeeper", { [OPENING]: status({ actions: [] }) }));
+    const { wrapper } = await mountApp("/erp/accounting/opening");
+    expect(wrapper.get("[data-testid=opening-state]").text()).toContain("還在輸入（後端）");
+    expect(wrapper.get("[data-testid=opening-amount-a-1111]").attributes("disabled")).toBeDefined();
+    expect(wrapper.find("[data-testid=opening-post]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=opening-save]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=opening-skip]").exists()).toBe(false);
+  });
+
+  it("save only and negative balance goes to the other side", async () => {
+    const fetchMock = stubApi(base("owner", { [`PATCH ${OPENING}`]: { result: null } }));
+    const { wrapper } = await mountApp("/erp/accounting/opening");
+    await wrapper.get("[data-testid=opening-add]").trigger("click");
+    await settle();
+    await wrapper.get("[data-testid=opening-picker-opt-3351]").trigger("click");
+    // 累積盈虧平常在貸方；累積虧損填負數，換成借方
+    await wrapper.get("[data-testid=opening-amount-a-3351]").setValue("-20,000");
+    await wrapper.get("[data-testid=opening-save]").trigger("click");
+    await settle();
+    const [patch] = callsTo(fetchMock, OPENING, "PATCH");
+    expect(bodyOf(patch)).toEqual({
+      lines: [
+        { account_id: "a-1111", debit: 30000, credit: 0 },
+        { account_id: "a-3110", debit: 0, credit: 100000 },
+        { account_id: "a-3351", debit: 20000, credit: 0 },
+      ],
+    });
+    expect(callsTo(fetchMock, `${OPENING}/post`)).toHaveLength(0);
+    expect(wrapper.get("[data-testid=opening-notice]").text()).toContain("已儲存");
   });
 });

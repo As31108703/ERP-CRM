@@ -2,15 +2,15 @@
 import { computed, ref, shallowRef, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import type { ApiError } from "../../../api/client";
-import type { AccAction, VoucherOut } from "../../../api/types";
+import type { AccAction, AccountOut, VoucherOut } from "../../../api/types";
 import { formatDateTime } from "../../../lib/format";
 import { useWorkspaceStore } from "../../../stores/workspace";
-import { usePermissions } from "../../company/production";
 import PageHead from "../../shared/PageHead.vue";
 import { docPath } from "../../shared/production/routes";
 import { asApiError } from "./components/accountingApi";
 import MoneyFlow from "./components/MoneyFlow.vue";
 import PlainError from "./components/PlainError.vue";
+import { loadChart } from "./components/useChart";
 import { useVoucherView, type VoucherView } from "./components/useVoucherView";
 import { blankLine, type EditLine, fetchVoucher, fromVoucherLines, type LineIn, todayTaipei, toLineIn, VOUCHER_API, yuan } from "./components/voucherApi";
 import SimpleVoucherForm from "./SimpleVoucherForm.vue";
@@ -18,15 +18,14 @@ import VoucherEditor from "./VoucherEditor.vue";
 
 /**
  * 傳票頁。第一行是後端寫好的白話摘要；下面可以切換「錢的流向」與「借貸分錄」兩種看法，
- * 記帳士與會計預設看借貸分錄，其他人預設看錢的流向。按鈕只照後端給的 `next_action`／`secondary_actions` 顯示。
+ * 後端 `nav_open_groups` 含會計的人預設看借貸分錄，其他人預設看錢的流向。按鈕與能不能修改草稿只照後端給的
+ * `next_action`／`secondary_actions`（`update` 動作代表可以修改草稿）。
  * 網址是 `/new` 時是新增傳票：可以用「我不懂借貸」模式，或直接填借貸分錄。
  */
 const route = useRoute();
 const router = useRouter();
 const store = useWorkspaceStore();
-const { can } = usePermissions();
-const roles = computed(() => store.companyView?.roles ?? []);
-const defaultView = computed<VoucherView>(() => useVoucherView(roles.value));
+const defaultView = computed<VoucherView>(() => useVoucherView(store.companyView?.nav_open_groups));
 
 const isNew = computed(() => route.name === "erp-acc-voucher-new");
 const id = computed(() => (isNew.value ? null : String(route.params.id ?? "")));
@@ -80,6 +79,8 @@ function submitEntries(post: boolean): void {
 
 /* ── 檢視 ───────────────────────────── */
 const v = shallowRef<VoucherOut | null>(null);
+/** 科目表：編輯列要不要選往來對象看科目的 `requires_party`。 */
+const chart = shallowRef<AccountOut[]>([]);
 const loadError = ref<ApiError | null>(null);
 const error = ref<ApiError | null>(null);
 const notice = ref("");
@@ -90,8 +91,9 @@ async function load(): Promise<void> {
   if (!vid) return;
   loadError.value = null;
   try {
-    const out = await fetchVoucher(vid);
+    const [out, c] = await Promise.all([fetchVoucher(vid), loadChart().catch(() => [] as AccountOut[])]);
     if (vid !== id.value) return;
+    chart.value = c;
     v.value = out;
     resetDraftForm(out);
   } catch (err) {
@@ -113,23 +115,25 @@ const totals = computed(() => {
   }
   return { debit, credit };
 });
-const actions = computed<AccAction[]>(() => {
+const allActions = computed<AccAction[]>(() => {
   const out: AccAction[] = [];
   if (v.value?.next_action) out.push(v.value.next_action);
   out.push(...(v.value?.secondary_actions ?? []));
   return out;
 });
+/** `update` 不是按鈕：它代表草稿可以修改，畫面直接顯示修改表單。 */
+const actions = computed(() => allActions.value.filter((a) => a.verb !== "update"));
 const voucherPath = (vid: string) => `/erp/accounting/vouchers/${encodeURIComponent(vid)}`;
 
 /* ── 草稿修改 ───────────────────────── */
-const editable = computed(() => v.value?.status === "draft" && can("accounting:write"));
+const editable = computed(() => allActions.value.some((a) => a.verb === "update"));
 const draftDate = ref("");
 const draftSummary = ref("");
 const draftLines = ref<EditLine[]>([]);
 function resetDraftForm(out: VoucherOut): void {
   draftDate.value = out.voucher_date;
   draftSummary.value = out.summary;
-  draftLines.value = out.lines.length ? fromVoucherLines(out.lines) : [blankLine(), blankLine()];
+  draftLines.value = out.lines.length ? fromVoucherLines(out.lines, chart.value) : [blankLine(), blankLine()];
 }
 async function saveDraft(): Promise<void> {
   const cur = v.value;
@@ -166,7 +170,7 @@ function onAction(a: AccAction): void {
   reason.value = "";
   reverseDate.value = "";
   if (a.verb === "adjust" && v.value) {
-    adjustLines.value = fromVoucherLines(v.value.lines);
+    adjustLines.value = fromVoucherLines(v.value.lines, chart.value);
     panel.value = { kind: "adjust", action: a };
   } else if (a.verb === "reverse" || a.verb === "void") {
     panel.value = { kind: "reason", action: a };
@@ -401,6 +405,7 @@ watch(
 
         <section v-if="panel?.kind === 'reason'" class="ppage__section" data-testid="voucher-reason">
           <h2 class="ppage__section-title">{{ panel.action.label }}</h2>
+          <p v-if="panel.action.hint" class="ppage__lead" data-testid="voucher-reason-hint">{{ panel.action.hint }}</p>
           <label class="field">
             <span class="field__label">原因 *</span>
             <textarea v-model="reason" maxlength="500" data-testid="voucher-reason-input" />
@@ -408,7 +413,6 @@ watch(
           <label v-if="panel.action.verb === 'reverse'" class="field">
             <span class="field__label">沖回日期</span>
             <input v-model="reverseDate" type="date" data-testid="voucher-reason-date" />
-            <span class="field__hint">不填就和原傳票同一天；原本的月份已經結帳時，系統會記在第一個還沒結帳的月份。</span>
           </label>
           <PlainError :error="panelError" testid="voucher-reason-error" />
           <div class="ppage__actions">
@@ -419,9 +423,9 @@ watch(
 
         <section v-if="panel?.kind === 'adjust'" class="ppage__section" data-testid="voucher-adjust">
           <h2 class="ppage__section-title">{{ panel.action.label }}</h2>
-          <p class="ppage__lead">調整會產生一張沖回原傳票、一張更正後的傳票，三張互相連結，原傳票不會被改掉。</p>
+          <p v-if="panel.action.hint" class="ppage__lead" data-testid="adjust-hint">{{ panel.action.hint }}</p>
           <p v-if="isAuto" class="ppage__lead" data-testid="adjust-locked">
-            這張傳票是單據自動產生的，只能改科目或往來對象。金額錯誤請到原單據作廢或開反向單據：
+            這張傳票是單據自動產生的。金額錯誤請到原單據作廢或開反向單據：
             <RouterLink v-if="sourcePath" :to="sourcePath">{{ v.source_link?.doc_no || v.source_doc_no }}</RouterLink>
             <span v-else>{{ v.source_doc_no }}</span>
           </p>

@@ -2,8 +2,7 @@
 import { computed, onMounted, reactive, ref, shallowRef } from "vue";
 import { RouterLink } from "vue-router";
 import type { ApiError } from "../../../api/client";
-import type { VoucherListItem } from "../../../api/types";
-import { usePermissions } from "../../company/production";
+import type { AccAction, VoucherListItem } from "../../../api/types";
 import PageHead from "../../shared/PageHead.vue";
 import { type AccOption, asApiError, fetchAccOptions } from "./components/accountingApi";
 import PlainError from "./components/PlainError.vue";
@@ -11,15 +10,14 @@ import { fetchVouchers, yuan } from "./components/voucherApi";
 
 /**
  * 傳票清單：依月份、狀態或關鍵字找傳票；每列是單號、日期、白話摘要與金額，點進去看明細。
- * 狀態名稱與篩選選項都來自後端。
+ * 狀態名稱與篩選選項都來自後端；「新增傳票」只照清單輸出的 `create_actions` 顯示（後端依權限給）。
  */
-const { can } = usePermissions();
-const canWrite = computed(() => can("accounting:write"));
 const PAGE = 50;
 
 const f = reactive({ month: "", status: "", q: "" });
 const statuses = shallowRef<AccOption[]>([]);
 const items = shallowRef<VoucherListItem[]>([]);
+const createActions = shallowRef<AccAction[]>([]);
 const cursor = ref<string | null>(null);
 const loading = ref(false);
 const loadError = ref<ApiError | null>(null);
@@ -37,6 +35,7 @@ async function load(more = false): Promise<void> {
     if (mine !== seq) return;
     items.value = more ? [...items.value, ...(res.items ?? [])] : (res.items ?? []);
     cursor.value = res.next_cursor ?? null;
+    if (!more) createActions.value = (res.create_actions ?? []).filter((a) => a.verb === "create");
   } catch (err) {
     if (mine === seq) loadError.value = asApiError(err, "讀不到傳票，請稍後再試。");
   } finally {
@@ -56,7 +55,7 @@ onMounted(() => {
   <div class="ppage" data-testid="page-acc-vouchers">
     <PageHead code="JV" title="傳票" lead="每一筆進出的帳。單據過帳時系統會自動產生傳票；其他收支可以在這裡自己記。">
       <RouterLink to="/erp/accounting/posting-pending" class="btn" data-testid="voucher-pending-link">入帳待處理</RouterLink>
-      <RouterLink v-if="canWrite" to="/erp/accounting/vouchers/new" class="btn btn--primary" data-testid="voucher-create">新增傳票</RouterLink>
+      <RouterLink v-for="a in createActions" :key="a.verb" :to="a.to || '/erp/accounting/vouchers/new'" class="btn btn--primary" data-testid="voucher-create">{{ a.label }}</RouterLink>
     </PageHead>
 
     <section class="ppage__section">

@@ -1,11 +1,9 @@
 /**
- * 傳票頁預設的檢視：記帳士與會計習慣看借貸分錄，其他人先看「錢的流向」。
- * 這是計畫指定的介面規則（不是權限或名稱的對照表）；角色鍵與選單「會計」分組預設展開的角色相同。
+ * 傳票頁預設的檢視：後端的 `nav_open_groups` 含「accounting」的人（記帳士、會計）預設看借貸分錄，
+ * 其他人先看「錢的流向」。哪些角色屬於會計由後端決定，前端不存角色鍵。
  */
 export type VoucherView = "flow" | "entries";
 
-const ENTRIES_ROLES = ["bookkeeper", "accountant"];
-
-export function useVoucherView(roles: readonly string[]): VoucherView {
-  return roles.some((r) => ENTRIES_ROLES.includes(r)) ? "entries" : "flow";
+export function useVoucherView(navOpenGroups: readonly string[] | null | undefined): VoucherView {
+  return (navOpenGroups ?? []).includes("accounting") ? "entries" : "flow";
 }

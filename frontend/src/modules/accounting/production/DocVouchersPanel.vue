@@ -35,7 +35,7 @@ watch(() => [props.docKind, props.docId], () => void load(), { immediate: true }
   <section class="acc-dv" data-testid="doc-vouchers">
     <h2 class="acc-dv__title">這張單據產生的傳票</h2>
     <PlainError :error="error" testid="doc-vouchers-error" />
-    <p v-if="loaded && !error && items.length === 0" class="acc-dv__empty">還沒有產生傳票（單據過帳後，系統會在背景自動入帳）。</p>
+    <p v-if="loaded && !error && items.length === 0" class="acc-dv__empty">沒有這張單據產生的傳票。</p>
     <ul v-if="items.length" class="acc-dv__list">
       <li v-for="v in items" :key="v.id">
         <RouterLink :to="`/erp/accounting/vouchers/${encodeURIComponent(v.id)}`" class="num" :data-testid="`doc-voucher-${v.id}`">{{ v.doc_no || "草稿" }}</RouterLink>
