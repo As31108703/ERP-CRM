@@ -340,6 +340,10 @@ def _void_reason(event: BusinessEventRow) -> str:
     payload = event.payload if isinstance(event.payload, dict) else {}
     if event.event_type == rules.DEPOSIT_VOIDED:
         return f"訂金發票 {payload.get('invoice_no') or ''} 作廢"[: messages.REASON_MAX]
+    if event.event_type == rules.COST_REOPENED:
+        yyyymm = payload.get("yyyymm")
+        which = f" {month(yyyymm)} 月" if isinstance(yyyymm, str) and len(yyyymm) == 6 else ""
+        return f"重新開啟{which}成本結算"
     label = rules.EVENT_LABELS.get(event.event_type, "單據")
     return f"{label}單 {event.doc_no or ''} 作廢"[: messages.REASON_MAX]
 

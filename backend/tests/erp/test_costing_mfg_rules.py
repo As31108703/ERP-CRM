@@ -49,10 +49,12 @@ def _simple(owner: ErpUser) -> tuple[str, str]:
 
 
 @pytest.fixture
-def conversion_hook() -> Iterator[None]:
-    hooks.set_conversion_costs(lambda db, c, m: {"labor_minor": 12300, "overhead_minor": 4500})
+def conversion_hook(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    # monkeypatch 結束時還原成原本登記的掛鉤（會計模組登記的 conversion_costs），不是 None
+    monkeypatch.setattr(
+        hooks, "_conversion_costs", lambda db, c, m: {"labor_minor": 12300, "overhead_minor": 4500}
+    )
     yield
-    hooks.set_conversion_costs(None)
 
 
 def test_conversion_costs_without_target_blocks(owner: ErpUser, prod_engine: Engine):

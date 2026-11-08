@@ -7,7 +7,7 @@
 
 `RuleInput.extra["partial"]` 為 True 時（手動完成）不檢查合計、缺少的金額當 0，只帶入能確定的列。
 
-- `RULES`：有傳票的事件型別 → 規則（`cost.period_closed` 由月底成本傳票的 Task 加入）；
+- `RULES`：有傳票的事件型別 → 規則（`cost.period_closed` 是 `cost_rules.cost_period_closed`）；
 - `HANDLED`：沒有傳票、由 `engine.register_after` 的處理完成的事件型別（記為 `handled`）；
 - 其他所有型別（`invoice.*`、`allowance.*`、`channel_order.*`、`arap.*`、`sales.order_voided`、
   `inventory.*`、不認得的型別）記為 `skipped`；
@@ -35,6 +35,8 @@ SALES_RETURN = "sales.return_posted"
 STORE_SALE = "retail.store_sale_posted"
 DEPOSIT_INVOICED = "sales.deposit_invoiced"
 DEPOSIT_VOIDED = "sales.deposit_invoice_voided"
+COST_CLOSED = "cost.period_closed"
+COST_REOPENED = "cost.period_reopened"
 
 # 事件型別的白話名稱（入帳待處理的 `event_type_label`；沒有名稱時為 None）
 EVENT_LABELS: dict[str, str] = {
@@ -47,8 +49,8 @@ EVENT_LABELS: dict[str, str] = {
     STORE_SALE: "門市銷售",
     DEPOSIT_INVOICED: "訂金發票",
     DEPOSIT_VOIDED: "訂金發票作廢",
-    "cost.period_closed": "月底成本結算",
-    "cost.period_reopened": "重新開啟成本結算",
+    COST_CLOSED: "月底成本結算",
+    COST_REOPENED: "重新開啟成本結算",
 }
 
 HANDLED = frozenset({SUPPLIER_INVOICE})
@@ -125,7 +127,8 @@ Rule = Callable[[RuleInput], RuleOutput]
 # --- 共用 -------------------------------------------------------------------------------------
 
 
-def _partial(inp: RuleInput) -> bool:
+def is_partial(inp: RuleInput) -> bool:
+    """手動完成（`extra["partial"]`）：不檢查合計、缺少的金額當 0（月底成本規則也用）。"""
     return bool(inp.extra.get("partial"))
 
 
@@ -142,13 +145,13 @@ def incomplete(inp: RuleInput, what: str) -> Problem:
 
 
 def _require(inp: RuleInput, ok: bool, what: str) -> None:
-    if not ok and not _partial(inp):
+    if not ok and not is_partial(inp):
         raise incomplete(inp, what)
 
 
 def _amount(inp: RuleInput, value: object, what: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
-        if _partial(inp):
+        if is_partial(inp):
             return 0
         raise incomplete(inp, f"缺少{what}")
     return value
@@ -161,7 +164,7 @@ def _key(inp: RuleInput, source: object, key: str, what: str) -> int:
 
 def _sum(inp: RuleInput, source: object, what: str) -> int:
     if not isinstance(source, dict):
-        if _partial(inp):
+        if is_partial(inp):
             return 0
         raise incomplete(inp, f"缺少{what}")
     return sum(_amount(inp, v, what) for v in source.values())
@@ -177,7 +180,7 @@ def _has_amounts(source: object) -> bool:
 
 def _known(inp: RuleInput, source: dict[str, Any], key: str) -> bool:
     """手動完成（partial）時這個金額是否真的有給；一般模式一律 True（缺少時早已拋錯）。"""
-    return not _partial(inp) or _is_amount(source.get(key))
+    return not is_partial(inp) or _is_amount(source.get(key))
 
 
 def _uuid(value: object) -> uuid.UUID | None:
@@ -294,7 +297,7 @@ def _purchase_parts(inp: RuleInput) -> tuple[dict[str, int], int, list[str]]:
     warnings: list[str] = []
     diff = net - sum(ordered.values())
     # 手動完成時未稅合計缺少：不從明細推差額（否則最大的一列會被歸零）
-    if diff and not (_partial(inp) and not _has_amounts(p.get("net_by_tax"))):
+    if diff and not (is_partial(inp) and not _has_amounts(p.get("net_by_tax"))):
         if ordered:
             biggest = max(ordered, key=lambda r: abs(ordered[r]))
             ordered[biggest] += diff
@@ -552,6 +555,13 @@ def deposit_invoiced(inp: RuleInput) -> RuleOutput:
     return RuleOutput(out.lines, summary, inp.occurred_on)
 
 
+def _cost_period_closed(inp: RuleInput) -> RuleOutput:
+    # cost_rules 使用本檔的型別，在呼叫時才載入（避免循環 import）
+    from src.modules.erp.accounting.posting import cost_rules
+
+    return cost_rules.cost_period_closed(inp)
+
+
 RULES: dict[str, Rule] = {
     RECEIPT: receipt,
     PURCHASE_RETURN: purchase_return,
@@ -560,6 +570,7 @@ RULES: dict[str, Rule] = {
     SALES_RETURN: sales_return,
     STORE_SALE: store_sale,
     DEPOSIT_INVOICED: deposit_invoiced,
+    COST_CLOSED: _cost_period_closed,
 }
 
 
