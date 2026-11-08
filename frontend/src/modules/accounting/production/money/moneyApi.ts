@@ -100,13 +100,15 @@ export interface MoneyOptions {
   money_methods: AccOption[];
   /** 統一發票的種類（白話選項）。 */
   invoice_formats: AccOption[];
+  /** 費用發票能不能扣抵（後端給的值與白話名稱，第一個是預設）。 */
+  deduction_codes: AccOption[];
   /** 支票狀態（篩選用）。 */
   check_statuses: AccOption[];
 }
 
 export async function fetchMoneyOptions(): Promise<MoneyOptions> {
   const res = await get<Partial<MoneyOptions>>(ACC_API.options);
-  return { money_methods: res.money_methods ?? [], invoice_formats: res.invoice_formats ?? [], check_statuses: res.check_statuses ?? [] };
+  return { money_methods: res.money_methods ?? [], invoice_formats: res.invoice_formats ?? [], deduction_codes: res.deduction_codes ?? [], check_statuses: res.check_statuses ?? [] };
 }
 
 /** 打開附件（`GET /attachments/{id}`，帶公司標頭）：在新分頁顯示照片或 PDF。 */

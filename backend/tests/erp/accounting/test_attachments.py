@@ -96,6 +96,11 @@ def test_link_and_read_permissions(acc_owner: AccUser, erp_app: TestClient, prod
     only_voucher = {**to_voucher, "attachment_id": receipt_photo}
     assert acc_owner.post(f"{ATTACHMENTS}/link", only_voucher).status_code == 200
     assert error(keeper.get(f"{ATTACHMENTS}/{receipt_photo}")) == (403, "permission_denied")
+    # 知道 id 也不能掛到自己的費用單再讀出來
+    stolen = acc_owner.expense_body("6115", 100, attachment_ids=[receipt_photo])
+    assert error(keeper.post(EXPENSES, stolen)) == (403, "permission_denied")
+    to_expense = {"owner_kind": "expense", "owner_id": expense, "attachment_id": receipt_photo}
+    assert error(keeper.post(f"{ATTACHMENTS}/link", to_expense)) == (403, "permission_denied")
     assert keeper.get(f"{ATTACHMENTS}/{photo}").status_code == 200
     # 收款單：明細帶出附件
     customer = acc_owner.create_customer("好客商行")

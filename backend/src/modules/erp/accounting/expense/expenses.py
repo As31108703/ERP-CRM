@@ -24,10 +24,10 @@
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import date, timedelta
 from typing import Any
 
-from sqlalchemy import BigInteger, func, select
+from sqlalchemy import BigInteger, Column, Date, func, select
 from sqlmodel import Field
 
 from src.core import clock
@@ -80,6 +80,8 @@ class ExpenseRow(DocHeader, table=True):
     pay_from: str | None = None
     bank_account_id: uuid.UUID | None = None
     supplier_id: uuid.UUID | None = None
+    deduction_code: str = "1"
+    invoice_date: date | None = Field(default=None, sa_column=Column(Date, nullable=True))
     bank_line_id: uuid.UUID | None = None
     import_row_id: uuid.UUID | None = None
 
@@ -101,10 +103,21 @@ audit.register_table(
         "pay_from",
         "bank_account_id",
         "supplier_id",
+        "deduction_code",
+        "invoice_date",
         "notes",
         "void_reason",
     ),
 )
+
+# 費用發票的扣抵選項（`GET /erp/options` 的 `deduction_codes`）：值是 401 的扣抵代號；不能扣抵
+# 時（營業稅法第 19 條，例如交際費、員工私人用途）稅額計入費用，不記進項稅額
+DEDUCTIBLE = "1"
+NON_DEDUCTIBLE = "3"
+DEDUCTION_LABELS: dict[str, str] = {
+    DEDUCTIBLE: "可以扣抵（一般的進貨與費用）",
+    NON_DEDUCTIBLE: "不能扣抵（例如交際費、送禮、員工私人用途）",
+}
 
 
 # --- 進項發票匯入的連結（由進項發票匯入的 Task 登記） ----------------------------------------
@@ -259,6 +272,8 @@ BASE_KEYS = frozenset(
         "bank_account_id",
         "supplier_id",
         "attachment_ids",
+        "deduction_code",
+        "invoice_date",
         "notes",
     }
 )
@@ -295,6 +310,8 @@ def _parse(ctx: CommandContext, body: dict[str, Any], creating: bool) -> Parsed:
         "invoice_format": None,
         "invoice_no": None,
         "seller_tax_id": None,
+        "deduction_code": DEDUCTIBLE,
+        "invoice_date": None,
         "notes": common.notes(body),
     }
     if evidence == INVOICE:
@@ -302,8 +319,19 @@ def _parse(ctx: CommandContext, body: dict[str, Any], creating: bool) -> Parsed:
         fields["invoice_format"] = fmt
         fields["invoice_no"] = input_docs.normalize_doc_no(body.get("invoice_no"), fmt)
         fields["seller_tax_id"] = input_docs.normalize_tax_id(body.get("seller_tax_id"))
-    elif not all(_blank(body.get(k)) for k in ("invoice_format", "invoice_no", "seller_tax_id")):
-        raise common.invalid("只有收據時不用填發票種類、發票號碼與賣方統編")
+        code = body.get("deduction_code", DEDUCTIBLE)
+        if code in (None, ""):
+            code = DEDUCTIBLE
+        if code not in DEDUCTION_LABELS:
+            raise common.invalid("請選擇這張發票能不能扣抵")
+        fields["deduction_code"] = code
+        if not _blank(body.get("invoice_date")):
+            fields["invoice_date"] = common.date_value(body.get("invoice_date"), "發票日期")
+    elif not all(
+        _blank(body.get(k))
+        for k in ("invoice_format", "invoice_no", "seller_tax_id", "invoice_date")
+    ) or body.get("deduction_code") not in (None, "", DEDUCTIBLE):
+        raise common.invalid("只有收據時不用填發票種類、發票號碼、賣方統編、發票日期與扣抵")
     paid = body.get("paid")
     if paid not in (PAID, UNPAID):
         raise common.invalid("請選擇已經付款，或還沒付")
@@ -334,9 +362,41 @@ def _parse(ctx: CommandContext, body: dict[str, Any], creating: bool) -> Parsed:
                 fields[key] = master.id_value(body.get(key), key, code="payload_invalid")
         if fields.get("bank_line_id") is not None:
             _check_bank_line(fields["paid"], fields["pay_from"])
-        if fields.get("import_row_id") is not None and evidence != INVOICE:
-            raise _import_mismatch("從進項發票建立的費用要選「有統一發票」")
+        if fields.get("import_row_id") is not None:
+            if evidence != INVOICE:
+                raise _import_mismatch(IMPORT_NEEDS_INVOICE)
+            if _IMPORT_ROWS:
+                row = _IMPORT_ROWS[0].load(ctx, fields["import_row_id"])
+                _same_invoice(row, fields["seller_tax_id"], fields["invoice_no"])
     return Parsed(fields, ids)
+
+
+IMPORT_NEEDS_INVOICE = "這筆費用是從大平台進項發票建立的，要選「有統一發票」"
+
+
+def _same_invoice(row: ImportRow, seller_tax_id: str | None, invoice_no: str | None) -> None:
+    if (row.seller_tax_id, row.invoice_no) != (seller_tax_id, invoice_no):
+        raise _import_mismatch(
+            f"這張費用的發票號碼或賣方統編和大平台的發票（{row.invoice_no}，賣方 "
+            f"{row.seller_tax_id}）不同，請改回一樣的再確認"
+        )
+
+
+def _keep_import_invoice(doc: "ExpenseRow", fields: dict[str, Any]) -> None:
+    """從大平台進項發票建立的費用（`import_row_id` 建立時就固定）：修改草稿不能把憑證、發票種類、
+    賣方統編或發票號碼改離那一張發票（422）。"""
+    if doc.import_row_id is None:
+        return
+    if fields["evidence"] != INVOICE:
+        raise Problem(422, "import_row_mismatch", IMPORT_NEEDS_INVOICE)
+    keys = ("invoice_format", "seller_tax_id", "invoice_no")
+    if any(fields[k] != getattr(doc, k) for k in keys):
+        raise Problem(
+            422,
+            "import_row_mismatch",
+            "這筆費用是從大平台進項發票建立的，發票種類、賣方統編與發票號碼不能改；"
+            "不是這張發票的話，請作廢這筆費用重新登錄",
+        )
 
 
 def _check_bank_line(paid: str, pay_from: str | None) -> None:
@@ -368,6 +428,7 @@ def update(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int)
     doc = docs.load(ctx, ExpenseRow, doc_id, expect_version=version)
     docs.require_status(doc, docs.DRAFT, verb="修改")
     p = _parse(ctx, body, creating=False)
+    _keep_import_invoice(doc, p.fields)
     for key, value in p.fields.items():
         setattr(doc, key, value)
     attachments.replace_links(ctx, ATTACH, doc.id, p.attachment_ids)
@@ -376,18 +437,17 @@ def update(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int)
 
 
 def _split(ctx: CommandContext, doc: ExpenseRow) -> tuple[int, int, ImportRow | None]:
-    """（未稅, 稅額, 匯入那一列）：收據全額是費用；發票以含稅拆；從匯入建立的取那一列。"""
+    """（未稅, 稅額, 匯入那一列）：收據全額是費用；發票以含稅拆；從匯入建立的取那一列
+    （`import_row_id` 有值時一律檢查，不論草稿改成什麼）。"""
+    if doc.import_row_id is not None and doc.evidence != INVOICE:
+        raise _import_mismatch(IMPORT_NEEDS_INVOICE)
     if doc.evidence != INVOICE:
         return doc.amount, 0, None
     if doc.import_row_id is None:
         net, tax, _total = split_inclusive(doc.amount, "taxable")
         return net, tax, None
     row = _import_hooks().load(ctx, doc.import_row_id)
-    if (row.seller_tax_id, row.invoice_no) != (doc.seller_tax_id, doc.invoice_no):
-        raise _import_mismatch(
-            f"這張費用的發票號碼或賣方統編和大平台的發票（{row.invoice_no}，賣方 "
-            f"{row.seller_tax_id}）不同，請改回一樣的再確認"
-        )
+    _same_invoice(row, doc.seller_tax_id, doc.invoice_no)
     if doc.amount != row.net + row.tax:
         raise _import_mismatch(
             f"這張費用的金額 {common.yuan(doc.amount)} 元和大平台的發票（未稅 "
@@ -431,8 +491,12 @@ def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
         _check_bank_line(doc.paid, doc.pay_from)
     net, tax, imported = _split(ctx, doc)
     memo = f"費用 {doc.doc_no} {doc.description}"[: voucher_service.MEMO_MAX]
-    lines = [LineIn(account_id=account.id, debit=net, memo=memo)]
-    if tax:
+    if doc.deduction_code == NON_DEDUCTIBLE:
+        # 不能扣抵：稅額計入費用，不記進項稅額（營業稅法第 19 條）
+        lines = [LineIn(account_id=account.id, debit=net + tax, memo=memo)]
+    else:
+        lines = [LineIn(account_id=account.id, debit=net, memo=memo)]
+    if tax and doc.deduction_code != NON_DEDUCTIBLE:
         input_vat = RoleAccounts(ctx.db, company_id).get("input_vat")
         lines.append(LineIn(account_id=input_vat, debit=tax, memo=memo))
     lines.append(_money_line(ctx, doc, memo))
@@ -457,10 +521,11 @@ def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
             ctx,
             doc_no=doc.invoice_no,
             seller_tax_id=doc.seller_tax_id,
-            doc_date=doc.doc_date,
+            doc_date=doc.invoice_date or doc.doc_date,
             format_code=input_docs.FORMAT_CODE_OF[doc.invoice_format],
             net=net,
             tax=tax,
+            deduction_code=doc.deduction_code,
             source_kind=KIND,
             source_id=doc.id,
             source_doc_no=doc.doc_no,
@@ -473,7 +538,12 @@ def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
 
 def _summary(ctx: CommandContext, doc: ExpenseRow, net: int, tax: int) -> str:
     pay = payment_label(ctx, doc)
-    if tax:
+    if tax and doc.deduction_code == NON_DEDUCTIBLE:
+        text = (
+            f"費用 {doc.doc_no} {doc.description}：{common.yuan(net + tax)} 元"
+            f"（發票稅額 {common.yuan(tax)} 元不能扣抵，計入費用），{pay}"
+        )
+    elif tax:
         text = (
             f"費用 {doc.doc_no} {doc.description}：未稅 {common.yuan(net)} 元、"
             f"進項稅額 {common.yuan(tax)} 元，{pay}"
@@ -593,6 +663,11 @@ def out(ctx: CommandContext, doc: ExpenseRow) -> dict[str, Any]:
             ),
             "invoice_no": doc.invoice_no,
             "seller_tax_id": doc.seller_tax_id,
+            "invoice_date": doc.invoice_date.isoformat() if doc.invoice_date else None,
+            "deduction_code": doc.deduction_code if doc.evidence == INVOICE else None,
+            "deduction_label": (
+                DEDUCTION_LABELS[doc.deduction_code] if doc.evidence == INVOICE else None
+            ),
             "paid": doc.paid,
             "pay_from": doc.pay_from,
             "bank_account_id": str(doc.bank_account_id) if doc.bank_account_id else None,

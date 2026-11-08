@@ -32,6 +32,10 @@ const OPTIONS = {
     { value: "cash", label: "現金" },
     { value: "check", label: "支票" },
   ],
+  deduction_codes: [
+    { value: "1", label: "可以扣抵（後端）" },
+    { value: "3", label: "不能扣抵（後端）" },
+  ],
   invoice_formats: [
     { value: "e_invoice", label: "電子發票（後端）" },
     { value: "triplicate", label: "三聯式手開發票（後端）" },
@@ -475,6 +479,8 @@ describe("money pages", () => {
         invoice_format_label: "電子發票（後端）",
         invoice_no: "AB12345678",
         seller_tax_id: "12345675",
+        deduction_code: "3",
+        deduction_label: "不能扣抵（後端）",
         paid: "paid",
         pay_from: "bank",
         bank_account_id: "b1",
@@ -504,6 +510,9 @@ describe("money pages", () => {
     expect(val("expense-invoice-format")).toBe("e_invoice");
     // 從銀行付的：下拉選中的是帳戶 id，不是 "bank"
     expect(val("expense-pay-from")).toBe("b1");
+    // 能不能扣抵：選項與名稱都是後端給的，修改時帶入已存的值
+    expect(val("expense-deduction")).toBe("3");
+    expect(wrapper.get("[data-testid=expense-deduction]").findAll("option").map((o) => o.text())).toEqual(["可以扣抵（後端）", "不能扣抵（後端）"]);
     expect(wrapper.get("[data-testid=attachment-list]").text()).toContain("發票.jpg");
     await wrapper.get("[data-testid=expense-description]").setValue("11 月店面房租");
     await wrapper.get("[data-testid=expense-form]").trigger("submit");
@@ -521,6 +530,7 @@ describe("money pages", () => {
       invoice_no: "AB12345678",
       seller_tax_id: "12345675",
       invoice_format: "e_invoice",
+      deduction_code: "3",
       pay_from: "bank",
       bank_account_id: "b1",
     });
@@ -645,6 +655,7 @@ describe("money pages", () => {
     expect(body).not.toHaveProperty("invoice_no");
     expect(body).not.toHaveProperty("seller_tax_id");
     expect(body).not.toHaveProperty("invoice_format");
+    expect(body).not.toHaveProperty("deduction_code");
     // 單據頁照登後端的 hint
     expect(wrapper.get("[data-testid=expense-doc-hint]").text()).toBe("這筆會在月底分攤到工單成本");
     expect(wrapper.get("[data-testid=doc-primary]").text()).toBe("確認費用");

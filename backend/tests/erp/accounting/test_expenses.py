@@ -1,5 +1,6 @@
 """費用登錄（Task 10）：傳票、進項憑證、費用類別與權限。"""
 
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 
@@ -7,10 +8,12 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine
 
+from src.modules.erp.accounting.expense import expenses
 from tests.erp.accounting.helpers import (
     BANK_ACCOUNTS,
     EXPENSE_CATEGORIES,
     EXPENSES,
+    INPUT_DOCS,
     OPEN_ITEMS,
     PAYMENTS,
     VOUCHERS,
@@ -267,3 +270,96 @@ def test_warehouse_can_expense_but_not_read_vouchers(
         403,
         "permission_denied",
     )
+
+
+def test_non_deductible_invoice(acc_owner: AccUser):
+    """C5：交際費的發票不能扣抵 → 稅額計入費用，傳票沒有進項稅額；進項憑證扣抵代號 3、稅額照列。
+    確認後在進項憑證改變能不能扣抵 → 409（要重開費用單）。"""
+    acc_owner.books()
+    bank = acc_owner.bank_account()
+    options = acc_owner.ok(acc_owner.get("/api/v1/erp/options"))
+    assert [o["value"] for o in options["deduction_codes"]] == ["1", "3"]
+    body = acc_owner.expense_body(
+        "6121",
+        1050,
+        description="請客戶吃飯",
+        pay_from="bank",
+        bank_account_id=bank,
+        **INVOICE,
+    )
+    expense = acc_owner.create_doc(EXPENSES, body)
+    assert acc_owner.doc(EXPENSES, expense)["deduction_code"] == "1"
+    # 草稿改成不能扣抵
+    assert (
+        acc_owner.update_doc(EXPENSES, expense, {**body, "deduction_code": "3"}).status_code == 200
+    )
+    out = acc_owner.doc(EXPENSES, expense)
+    assert (out["deduction_code"], out["deduction_label"]) == (
+        "3",
+        "不能扣抵（例如交際費、送禮、員工私人用途）",
+    )
+    assert acc_owner.verb(EXPENSES, expense, "post").status_code == 200
+    assert acc_owner.doc_voucher_lines(EXPENSES, expense) == {
+        (acc_owner.acc_account_id("6121"), "debit"): 1050,
+        (acc_owner.bank_sub_account(bank), "credit"): 1050,
+    }
+    voucher = acc_owner.voucher(acc_owner.doc(EXPENSES, expense)["vouchers"][0]["id"])
+    assert "發票稅額 50 元不能扣抵，計入費用" in voucher["summary"]
+    [doc] = acc_owner.input_docs("11512")["items"]
+    assert (doc["deduction_code"], doc["cells"]["net"], doc["cells"]["tax"]) == ("3", 1000, 50)
+    path = f"{INPUT_DOCS}/{doc['id']}"
+    res = acc_owner.patch(path, {"deduction_code": "1"}, record_version=doc["row_version"])
+    assert error(res) == (409, "doc_has_downstream")
+    res = acc_owner.patch(path, {"deduction_code": "4"}, record_version=doc["row_version"])
+    assert res.status_code == 200, res.text
+    # 收據不能選扣抵
+    receipt = acc_owner.expense_body("6121", 300, deduction_code="3")
+    assert error(acc_owner.post(EXPENSES, receipt)) == (422, "payload_invalid")
+
+
+def test_import_row_fixed_and_non_deductible(acc_owner: AccUser, monkeypatch: pytest.MonkeyPatch):
+    """I3：從大平台進項發票建立的費用，建立後不能把發票改掉（422），確認時一定核對那一列；
+    不能扣抵時匯入的稅額也計入費用。"""
+    acc_owner.books()
+    row_id = uuid.uuid4()
+    row = expenses.ImportRow(seller_tax_id="12345675", invoice_no="EF12345678", net=1001, tax=49)
+    links: list[uuid.UUID] = []
+    hooks = expenses.ImportRowHooks(
+        load=lambda _ctx, _rid: row,
+        link=lambda _ctx, rid, _doc: links.append(rid),
+        unlink=lambda _ctx, _rid: None,
+    )
+    monkeypatch.setattr(expenses, "_IMPORT_ROWS", [hooks])
+    invoice = {**INVOICE, "invoice_no": "EF12345678"}
+    body = acc_owner.expense_body("6121", 1050, import_row_id=str(row_id), **invoice)
+    # 建立時號碼就要和那一列相同
+    wrong = {**body, "invoice_no": "EF12345670"}
+    assert error(acc_owner.post(EXPENSES, wrong)) == (409, "import_row_mismatch")
+    expense = acc_owner.create_doc(EXPENSES, body)
+    patched = {k: v for k, v in body.items() if k != "import_row_id"}
+    for change in (
+        {"evidence": "receipt", "invoice_format": None, "invoice_no": None, "seller_tax_id": None},
+        {"invoice_no": "EF12345679"},
+        {"seller_tax_id": "22099131"},
+        {"invoice_format": "triplicate"},
+    ):
+        res = acc_owner.update_doc(EXPENSES, expense, {**patched, **change})
+        assert error(res) == (422, "import_row_mismatch"), change
+    ok = {**patched, "deduction_code": "3", "description": "請客戶吃飯"}
+    assert acc_owner.update_doc(EXPENSES, expense, ok).status_code == 200
+    assert acc_owner.verb(EXPENSES, expense, "post").status_code == 200
+    assert acc_owner.doc_voucher_lines(EXPENSES, expense) == {
+        (acc_owner.acc_account_id("6121"), "debit"): 1050,
+        (acc_owner.acc_account_id("cash"), "credit"): 1050,
+    }
+    [doc] = acc_owner.input_docs("11512")["items"]
+    assert (doc["deduction_code"], doc["cells"]["net"], doc["cells"]["tax"]) == ("3", 1001, 49)
+    assert links == [row_id]
+
+
+def test_invoice_date_sets_period(acc_owner: AccUser):
+    """發票日期是上一期的（例如 10 月的發票 11 月才付）：進項憑證以發票日期決定日期與申報期別。"""
+    acc_owner.books()
+    acc_owner.expense("6119", 1050, invoice_date="2026-10-28", **INVOICE)
+    [doc] = acc_owner.input_docs("11510")["items"]
+    assert (doc["cells"]["doc_date"], doc["vat_period"]) == ("2026-10-28", "11510")

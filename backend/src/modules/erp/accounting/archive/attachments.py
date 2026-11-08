@@ -193,8 +193,15 @@ def relative_path(company_id: uuid.UUID, digest: str) -> str:
 def _write(root: Path, rel: str, data: bytes) -> None:
     """寫到同一個目錄的暫存檔再改名，讀的人不會看到寫一半的檔案。"""
     target = root / rel
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".upload-")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".upload-")
+    except OSError:
+        raise Problem(
+            503,
+            "storage_unavailable",
+            "附件的存放空間沒辦法寫入，請系統管理員確認 APP__STORAGE_DIR 的目錄存在而且可以寫入",
+        ) from None
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
@@ -303,6 +310,8 @@ def link(
     spec, owner = _owner(ctx, body.get("owner_kind"), body.get("owner_id"))
     if not spec.readable(ctx, owner) or not spec.writable(ctx, owner):
         raise _denied()
+    if not _may_read(ctx, attachment):
+        raise _denied()
     _link_row(ctx, spec.kind, owner.id, attachment.id)
     return str(attachment.id)
 
@@ -324,9 +333,11 @@ def parse_ids(raw: object) -> list[uuid.UUID]:
 
 
 def require_all(ctx: CommandContext, ids: list[uuid.UUID]) -> None:
-    """每個附件都要是這家公司的（否則 404，不透露別家公司有沒有這個附件）。"""
+    """每個附件都要是這家公司的（否則 404，不透露別家公司有沒有這個附件），而且目前身分讀得到
+    （否則 403：拿到別人單據上的附件 id，也不能掛到自己的單據上再讀出來）。"""
     for attachment_id in ids:
-        get(ctx, attachment_id)
+        if not _may_read(ctx, get(ctx, attachment_id)):
+            raise _denied()
 
 
 def link_many(ctx: CommandContext, kind: str, owner_id: uuid.UUID, ids: list[uuid.UUID]) -> None:

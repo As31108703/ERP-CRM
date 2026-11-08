@@ -17,7 +17,8 @@
 `voucher_statuses`、`voucher_review_statuses`、`voucher_kinds` 是傳票的狀態、確認狀態與種類
 （`accounting.voucher.messages`，與傳票輸出的 `*_label` 同一份定義）。
 `invoice_formats` 是費用單的發票種類（`accounting.vat.input_docs.INVOICE_FORMAT_LABELS`，與費用單、
-進項憑證接受的值同一份定義）；`input_deduction_codes` 是進項憑證的扣抵代號（`DEDUCTION_LABELS`）。
+進項憑證接受的值同一份定義）；`input_deduction_codes` 是進項憑證的扣抵代號（`DEDUCTION_LABELS`）；
+`deduction_codes` 是費用發票能不能扣抵的選項（`accounting.expense.expenses.DEDUCTION_LABELS`）。
 `money_methods` 是收付款方式（`accounting.arap.common.METHOD_LABELS`，與收款單、付款單接受的
 值同一份定義）；`check_statuses` 是支票狀態（`accounting.arap.checks.STATUS_LABELS`）。
 """
@@ -30,6 +31,7 @@ from src.core.tax import TAX_TYPE_LABELS
 from src.modules.erp.accounting.arap import checks as arap_checks
 from src.modules.erp.accounting.arap import common as arap_common
 from src.modules.erp.accounting.coa import roles as account_roles
+from src.modules.erp.accounting.expense import expenses
 from src.modules.erp.accounting.settings import VAT_CYCLE_LABELS
 from src.modules.erp.accounting.vat import input_docs
 from src.modules.erp.accounting.voucher import messages as voucher_messages
@@ -77,4 +79,5 @@ def read_options(ctx: CommandContext = Depends(company_read("company:read"))) ->
         "check_statuses": voucher_messages.options(arap_checks.STATUS_LABELS),
         "invoice_formats": voucher_messages.options(input_docs.INVOICE_FORMAT_LABELS),
         "input_deduction_codes": voucher_messages.options(input_docs.DEDUCTION_LABELS),
+        "deduction_codes": voucher_messages.options(expenses.DEDUCTION_LABELS),
     }

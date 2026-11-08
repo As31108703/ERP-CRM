@@ -1146,6 +1146,9 @@ export interface ExpenseOut extends DocOut {
   invoice_format_label?: string | null;
   invoice_no: string | null;
   seller_tax_id: string | null;
+  /** 發票能不能扣抵（`/erp/options` 的 `deduction_codes` 的值）；收據時為 null。 */
+  deduction_code?: string | null;
+  deduction_label?: string | null;
   paid: string;
   pay_from: string | null;
   bank_account_id: string | null;
