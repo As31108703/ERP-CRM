@@ -10,13 +10,15 @@ from typing import Any
 import httpx
 from sqlalchemy import text
 
-from tests.erp.helpers import ErpUser
+from tests.erp.helpers import OPENINGS, ErpUser
 
 ACC = "/api/v1/accounting"
 ACC_SETTINGS = f"{ACC}/settings"
 ACCOUNTS = f"{ACC}/accounts"
 BANK_ACCOUNTS = f"{ACC}/bank-accounts"
 VOUCHERS = f"{ACC}/vouchers"
+OPENING = f"{ACC}/opening"
+OPENING_ITEMS = f"{OPENING}/open-items"
 
 # 每列為（角色或代碼, 借, 貸），第 4 項可選往來對象 id
 VoucherLine = tuple[str, int, int] | tuple[str, int, int, str]
@@ -181,3 +183,59 @@ class AccUser(ErpUser):
                 ),
                 {"c": self.company_id, "p": period, "at": when, "label": label, "role": role},
             )
+
+    # --- 期初餘額（Task 5） --------------------------------------------------------------
+
+    def opening(self) -> dict[str, Any]:
+        return self.ok(self.get(OPENING))
+
+    def save_opening(self, lines: list[tuple[str, int, int]]) -> httpx.Response:
+        """存期初餘額草稿：每列（角色或代碼, 借, 貸），帶目前的 row_version。"""
+        body = {
+            "lines": [
+                {"account_id": self.acc_account_id(a), "debit": d, "credit": c} for a, d, c in lines
+            ]
+        }
+        version = self.opening()["row_version"]
+        return self.patch(OPENING, body, record_version=version)
+
+    def post_opening(self, suspense: bool | None = None) -> httpx.Response:
+        body = {} if suspense is None else {"suspense": suspense}
+        return self.post(f"{OPENING}/post", body)
+
+    def add_opening_item(
+        self,
+        side: str,
+        party_id: str | None,
+        open_amount: int,
+        *,
+        doc_no: str = "OPENING",
+        doc_date: str = "2026-10-20",
+        original_amount: int | None = None,
+        **fields: Any,
+    ) -> httpx.Response:
+        body: dict[str, Any] = {
+            "side": side,
+            "party_id": party_id,
+            "doc_no": doc_no,
+            "doc_date": doc_date,
+            "original_amount": original_amount or open_amount,
+            "open_amount": open_amount,
+            **fields,
+        }
+        return self.post(OPENING_ITEMS, body)
+
+    def stock_opening(self, minor: int, item_type: str = "goods") -> str:
+        """過帳一張庫存期初開帳單：一個 `item_type` 的商品，數量 1、成本 `minor` 分。"""
+        item = self.item(f"期初{item_type}", item_type=item_type)
+        body = {
+            "lines": [
+                {
+                    "item_id": item,
+                    "warehouse_id": self.main_warehouse(),
+                    "qty": "1",
+                    "unit_cost_minor": minor,
+                }
+            ]
+        }
+        return self.post_doc(OPENINGS, body)

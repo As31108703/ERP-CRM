@@ -121,10 +121,16 @@ def _table_exists(db: Session, name: str) -> bool:
 
 
 def has_posted_vouchers(db: Session, company_id: uuid.UUID) -> bool:
-    """公司是否已有過帳的傳票（草稿與作廢的草稿不算）。"""
+    """公司是否已有過帳的傳票（草稿與作廢的草稿不算）。
+
+    已沖回的開帳傳票與它的沖回傳票不算（兩張互相抵銷、期初餘額回到草稿）：沖回開帳傳票後，
+    還沒有其他過帳的單據或傳票時，開帳日與會計年度開始月份仍可以修改，不會因為過帳過一次開帳傳票
+    就被鎖住。"""
     return db.execute(
         text(
-            "SELECT EXISTS (SELECT 1 FROM acc_voucher WHERE company_id = :c AND status = 'posted')"
+            "SELECT EXISTS (SELECT 1 FROM acc_voucher WHERE company_id = :c AND status = 'posted'"
+            " AND NOT (source_kind = 'opening'"
+            " AND (reversed_by_voucher_id IS NOT NULL OR reverses_voucher_id IS NOT NULL)))"
         ),
         {"c": company_id},
     ).scalar_one()

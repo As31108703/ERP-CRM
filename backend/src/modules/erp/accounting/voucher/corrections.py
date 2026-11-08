@@ -8,9 +8,12 @@
   ：{原因}」。自動傳票（`kind == "auto"`）只有入帳引擎（呼叫端給 `source_kind`）可以沖回，其他人
   409 `auto_voucher_reverse_blocked`，訊息附上業務單據的連結：帳要和業務單據對得起來，取消要從
   單據作廢或開反向單據。
+  開帳傳票（`kind == "opening"`）只能在原日期（開帳日）沖回，開帳月已鎖定時 409 `period_locked`
+  （訊息 `messages.opening_locked`）；沖回後期初餘額恢復成可以修改（`opening` 的狀態由傳票推得）。
 - `adjust(ctx, voucher_id, *, reason, lines)`：一次產生沖回與更正（`correction_of_voucher_id`）
   兩張，三張互相連結；原因必填（422 `reason_required`）。自動傳票只允許改科目與往來對象，
-  任一列金額或列數不同時 409 `auto_voucher_amount_locked`。
+  任一列金額或列數不同時 409 `auto_voucher_amount_locked`。開帳傳票不能調整（409
+  `opening_adjust_blocked`）：要沖回後在期初餘額修改再重新過帳。
 
 沖回與更正傳票沿用原傳票的來源（`source_kind`、`source_id`），`source_seq` 取下一號：同一個來源
 的唯一約束擋住重複的更正。
@@ -92,6 +95,28 @@ def _correctable(voucher: VoucherRow, verb: str) -> None:
         raise Problem(409, "doc_status", f"這張傳票已經沖回過了，不能再{verb}")
 
 
+def _opening_reversal_date(
+    ctx: CommandContext, original: VoucherRow, voucher_date: date | None
+) -> date:
+    """開帳傳票只能在開帳日（原傳票的日期）沖回：沖回後期初餘額恢復成草稿，重新過帳的開帳傳票
+    也記在開帳日。開帳月已鎖定時 409 `period_locked`（不改記到之後的月份）。"""
+    if voucher_date is not None and voucher_date != original.voucher_date:
+        raise Problem(
+            422,
+            "payload_invalid",
+            f"開帳傳票只能在開帳日（{messages.slash_date(original.voucher_date)}）沖回",
+        )
+    row = periods.locked_row(ctx.db, original.company_id, original.period)
+    if row is not None:
+        raise Problem(
+            409,
+            "period_locked",
+            messages.opening_locked(row, original.voucher_date),
+            detail={"period": original.period},
+        )
+    return original.voucher_date
+
+
 def default_date(db: Session, voucher: VoucherRow) -> date:
     """沖回傳票的預設日期：與原傳票相同；原期間已鎖定時為第一個未鎖定月份的 1 號。"""
     if not periods.is_locked(db, voucher.company_id, voucher.period):
@@ -112,6 +137,10 @@ def _next_seq(db: Session, company_id: uuid.UUID, source_kind: str, source_id: s
         VoucherRow.source_id == source_id,
     )
     return int(db.execute(stmt).scalar() or 0) + 1
+
+
+# 其他產生同一來源傳票的命令（例如重新過帳開帳傳票）用同一個取號
+next_seq = _next_seq
 
 
 def _reverse(
@@ -192,6 +221,8 @@ def reverse(
     _correctable(original, "沖回")
     if original.kind == messages.AUTO and source_kind is None:
         raise _auto_locked(original, "auto_voucher_reverse_blocked")
+    if original.kind == messages.OPENING:
+        voucher_date = _opening_reversal_date(ctx, original, voucher_date)
     reversal_id, _when, _period = _reverse(
         ctx,
         original,
@@ -214,6 +245,12 @@ def adjust(
     why = reason_value(reason)
     original = service.load_locked(ctx, voucher_id, expect_version)
     _correctable(original, "調整")
+    if original.kind == messages.OPENING:
+        raise Problem(
+            409,
+            "opening_adjust_blocked",
+            "開帳傳票不能直接調整：請先沖回開帳傳票，到『期初餘額』修改後再重新過帳",
+        )
     if original.kind == messages.AUTO:
         before = [
             (line.debit, line.credit)

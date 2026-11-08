@@ -4,7 +4,8 @@
   等都取自這裡）；
 - 提醒（`warnings`）：傳票只存代碼，輸出時轉成 `[{code, label}]`。產生提醒的模組（例如入帳規則）
   以 `register_warning(code, label)` 登記自己的代碼，這裡不知道它們的存在；
-- 期間鎖定的訊息：`voucher_locked`（傳票）、`doc_locked`（子專案 2 的單據）。
+- 期間鎖定的訊息：`voucher_locked`（傳票）、`doc_locked`（子專案 2 的單據）、`opening_locked`
+  （開帳傳票）。
 """
 
 from datetime import date
@@ -110,6 +111,16 @@ def doc_locked(row: AccPeriodRow) -> str:
     month = month_label(row.period)
     contact = "記帳士" if row.locked_by_role == BOOKKEEPER else "老闆"
     return f"{month}已經結帳{_who(row)}。要補 {month}的單據，請聯絡{contact}重新開啟 {month}"
+
+
+def opening_locked(row: AccPeriodRow, opening: date) -> str:
+    """開帳月已鎖定時，開帳傳票不能過帳或沖回（開帳傳票一定記在開帳日）：「11 月已經結帳（記帳士
+    王小明，12/05）。開帳傳票要記在開帳日 2026/11/1，請先請他重新開啟 11 月」。"""
+    month = month_label(row.period)
+    return (
+        f"{month}已經結帳{_who(row)}。開帳傳票要記在開帳日 {slash_date(opening)}，"
+        f"請先請他重新開啟 {month}；之後的月份要更正期初餘額，請用一般傳票調整"
+    )
 
 
 def slash_date(d: date) -> str:

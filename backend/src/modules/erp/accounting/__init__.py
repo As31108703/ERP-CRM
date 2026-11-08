@@ -5,6 +5,7 @@
 - `settings`：每家公司一列的會計設定（科目表範本、會計年度開始月份、營業稅申報週期）；
 - `settings_router`：`GET|PATCH /api/v1/accounting/settings`；
 - `coa`：科目表與銀行帳戶；`voucher`：傳票核心（過帳、沖回、調整、餘額、未沖項目、期間）；
+- `opening`：期初餘額與開帳傳票、期初未沖項目；
 - `consistency`：會計不變式；
 - `api`：給其他模組呼叫的介面（例如總帳期間是否已鎖定、鎖定月份的訊息）。
 
