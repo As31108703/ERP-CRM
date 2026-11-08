@@ -508,7 +508,9 @@ def _actions(ctx: CommandContext, row: VoucherRow) -> tuple[dict | None, list[di
         )
     else:
         out.append({"verb": "reverse", "label": "沖回", "hint": reverse_hint})
-    out.append({"verb": "adjust", "label": "調整", "hint": adjust_hint})
+    # 已有沖帳的傳票不能調整（corrections.adjust 會 409 adjust_has_matches），不提供這個動作
+    if not corrections.matched_items(ctx.db, row):
+        out.append({"verb": "adjust", "label": "調整", "hint": adjust_hint})
     return None, out
 
 

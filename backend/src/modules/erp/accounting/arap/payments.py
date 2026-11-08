@@ -7,7 +7,7 @@
   `prepaid_purchase`（同供應商；付給「其他」時不能多付，422）；貸銀行帳戶的科目／`cash`／
   `notes_payable`（支票，同供應商）。勾選合計超過 `amount` 時 422 `allocation_exceeds_payment`。
 
-付款單屬於供應商那一邊：清單與明細另外需要 `purchasing:read`（router 檢查）。
+付款單屬於供應商那一邊：清單與明細（router 檢查）以及所有寫入命令另外需要 `purchasing:read`。
 """
 
 from typing import Any
@@ -119,18 +119,22 @@ SPEC = cashdoc.CashSpec(
 
 
 def create(ctx: CommandContext, body: dict[str, Any]) -> str:
+    common.require_suppliers(ctx)
     return cashdoc.create(ctx, SPEC, body)
 
 
 def update(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -> str:
+    common.require_suppliers(ctx)
     return cashdoc.update(ctx, SPEC, body, doc_id, version)
 
 
 def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -> str:
+    common.require_suppliers(ctx)
     return cashdoc.post(ctx, SPEC, body, doc_id, version)
 
 
 def void(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -> str:
+    common.require_suppliers(ctx)
     return cashdoc.void(ctx, SPEC, body, doc_id, version)
 
 

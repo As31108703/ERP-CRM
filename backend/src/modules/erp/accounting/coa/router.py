@@ -7,7 +7,8 @@
 - `GET /api/v1/accounting/accounts/role-targets?role=` → `[{id, code, name}]`：角色可以移過去
   的科目（同類別、未封存；一般角色要可入帳，parent 角色要是母科目）
 - `GET /api/v1/accounting/bank-accounts?include_archived=` → `{items: [...]}`（唯讀；
-  `accounting:read`、`arap:read` 或 `expense:write` 任一個即可，收付款與費用的帳戶選單用）
+  `accounting:read`、`arap:read` 或 `expense:write` 任一個即可，收付款與費用的帳戶選單用；沒有
+  `accounting:read` 時每列只有 `{id, display_name, bank_code}`，也不列封存的帳戶）
 
 寫入（`accounting:settings`）：
 - `POST /api/v1/accounting/accounts`：body 有 `template_code` 時是 `account.add_standard`，
@@ -157,4 +158,13 @@ def list_bank_accounts(
     _read(ctx)
     if not any(permissions.has(ctx.roles, p) for p in BANK_READERS):
         raise Problem(403, "permission_denied", "您的角色沒有這項操作的權限")
-    return bank_accounts.list_banks(ctx, include_archived=include_archived)
+    if permissions.has(ctx.roles, "accounting:read"):
+        return bank_accounts.list_banks(ctx, include_archived=include_archived)
+    # 只是帳戶選單：不給帳號、科目與開戶日（沒有 accounting:read 的人不需要，也不該看到）
+    full = bank_accounts.list_banks(ctx, include_archived=False)
+    return {
+        "items": [
+            {"id": b["id"], "display_name": b["display_name"], "bank_code": b["bank_code"]}
+            for b in full["items"]
+        ]
+    }

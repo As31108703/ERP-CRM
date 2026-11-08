@@ -14,15 +14,25 @@ from datetime import date
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy import text as sql
 from sqlmodel import Session
 
 from src.core.problem import Problem
 from src.modules.erp import date_guard
 from src.modules.erp.accounting.coa.entity import AccBankAccountRow
-from src.modules.erp.accounting.voucher import corrections, display, messages, open_items
+from src.modules.erp.accounting.coa.service import RoleAccounts
+from src.modules.erp.accounting.voucher import (
+    corrections,
+    display,
+    messages,
+    open_items,
+    periods,
+)
 from src.modules.erp.accounting.voucher import service as voucher_service
 from src.modules.erp.accounting.voucher.entity import ItemMatchRow, OpenItemRow, VoucherRow
+from src.modules.erp.accounting.voucher.service import LineIn
 from src.modules.erp.common import master, routes
+from src.platform import permissions
 from src.platform.context import CommandContext
 
 ONLY_ACCOUNTING = voucher_service.ONLY_ACCOUNTING
@@ -51,6 +61,19 @@ def record_missing(what: str) -> Problem:
 def only_keys(body: dict[str, Any], allowed: frozenset[str]) -> None:
     if not set(body) <= allowed:
         raise invalid("欄位不正確")
+
+
+SUPPLIER_READ = "purchasing:read"
+
+
+def sees_suppliers(ctx: CommandContext) -> bool:
+    return permissions.has(ctx.roles, SUPPLIER_READ)
+
+
+def require_suppliers(ctx: CommandContext) -> None:
+    """供應商那一邊的資料（讀與寫）另外要 `purchasing:read`（T11-I2）。"""
+    if not sees_suppliers(ctx):
+        raise Problem(403, "permission_denied", "您的角色沒有這項操作的權限")
 
 
 def amount(value: object, label: str, *, positive: bool) -> int:
@@ -265,3 +288,34 @@ def undo(ctx: CommandContext, kind: str, doc: Any, reason: str) -> None:
     if voucher is not None:
         why = f"作廢 {doc.doc_no}：{reason}"[: messages.REASON_MAX]
         corrections.reverse(ctx, voucher.id, reason=why, source_kind=kind, source_id=str(doc.id))
+
+
+def allowance_balance(ctx: CommandContext, account_id: uuid.UUID, period: str) -> int:
+    """備抵呆帳到 `period` 為止的貸方餘額（貸減借；借方餘額時為 0）。"""
+    value = ctx.db.execute(
+        sql(
+            "SELECT COALESCE(SUM(credit_total - debit_total), 0) FROM acc_balance"
+            " WHERE company_id = :c AND account_id = :a AND period <= :p"
+        ),
+        {"c": ctx.require_workspace().id, "a": account_id, "p": period},
+    ).scalar_one()
+    return max(int(value), 0)
+
+
+def bad_debt_lines(ctx: CommandContext, total: int, when: date, memo: str) -> list[LineIn]:
+    """認列收不回來的 `total` 元：先借備抵呆帳（以沖銷日所在期間為止的貸方餘額為上限），
+    其餘借呆帳損失。讀餘額前以交易鎖鎖住這家公司的備抵呆帳，並行的沖銷不會用掉同一筆餘額。"""
+    company_id = ctx.require_workspace().id
+    ctx.db.execute(
+        sql("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"),
+        {"k": f"acc_ar_allowance:{company_id}"},
+    )
+    role = RoleAccounts(ctx.db, company_id)
+    allowance_id = role.get("ar_allowance")
+    use = min(total, allowance_balance(ctx, allowance_id, periods.period_of(when)))
+    lines: list[LineIn] = []
+    if use > 0:
+        lines.append(LineIn(account_id=allowance_id, debit=use, memo=memo))
+    if total - use > 0:
+        lines.append(LineIn(account_id=role.get("bad_debt_expense"), debit=total - use, memo=memo))
+    return lines

@@ -435,7 +435,8 @@ def test_draft_edit_bank_line_and_supplier_visibility(erp_app: TestClient, prod_
     assert seen["next_action"] is None and seen["secondary_actions"] == []
     assert seen["void"]["allowed"] is False
     assert sales.ok(sales.get(RECEIPTS))["create_actions"] == []
-    assert sales.get(BANK_ACCOUNTS).status_code == 200
+    picker = sales.ok(sales.get(BANK_ACCOUNTS))["items"]
+    assert picker == [{"id": bank, "display_name": "台北富邦活存", "bank_code": "012"}]
     assert error(sales.get(PAYMENTS)) == (403, "permission_denied")
     assert error(sales.get(f"{PAYMENTS}/{payment}")) == (403, "permission_denied")
     assert error(
@@ -488,3 +489,54 @@ def test_payment_to_other(acc_owner: AccUser):
     out = acc_owner.doc(PAYMENTS, payment)
     assert out["party_name"] is None and out["excess_label"] is None
     assert acc_owner.open_item(item)["status"] == "settled"
+
+
+def test_adjust_matched_voucher_refused(acc_owner: AccUser):
+    """收款單的傳票已經沖了應收：調整會沖回再重開，原本的沖帳不會跟過去，所以 409
+    `adjust_has_matches`，也不會多出沒人沖的項目；傳票頁不提供「調整」。"""
+    acc_owner.books()
+    customer = acc_owner.create_customer("好客商行")
+    item = acc_owner.receivable(customer, 10500)
+    receipt = _receipt(acc_owner, customer, 4000, [{"open_item_id": item, "amount": 4000}])
+    _post(acc_owner, RECEIPTS, receipt)
+    voucher_id = acc_owner.doc(RECEIPTS, receipt)["vouchers"][0]["id"]
+    voucher = acc_owner.voucher(voucher_id)
+    assert all(a["verb"] != "adjust" for a in voucher["secondary_actions"])
+    lines = [
+        {"account_id": line["account"]["id"], "debit": line["debit"], "credit": line["credit"]}
+        | (
+            {"party_kind": line["party"]["kind"], "party_id": line["party"]["id"]}
+            if line["party"]
+            else {}
+        )
+        for line in voucher["lines"]
+    ]
+    res = acc_owner.post(
+        f"{VOUCHERS}/{voucher_id}/adjust",
+        {"reason": "改科目", "lines": lines},
+        record_version=voucher["row_version"],
+    )
+    assert error(res) == (409, "adjust_has_matches")
+    body = res.json()["error"]
+    assert "作廢" in body["message"] and body["detail"]["alternative"]["verb"] == "void"
+    query = f"side=receivable&party_kind=customer&party_id={customer}&status=open"
+    items = acc_owner.ok(acc_owner.get(f"{OPEN_ITEMS}?{query}"))["items"]
+    assert [(i["id"], i["open_amount"]) for i in items] == [(item, 6500)]
+    # 沒有沖帳的手動傳票照樣可以調整
+    sale = acc_owner.voucher(
+        acc_owner.post_entry(
+            "2026-11-02",
+            [{"role": "cash", "debit": 50}, {"role": "sales_revenue", "credit": 50}],
+        )
+    )
+    assert any(a["verb"] == "adjust" for a in sale["secondary_actions"])
+
+
+def test_suggest_ignores_fee_for_cash(acc_owner: AccUser):
+    acc_owner.books()
+    customer = acc_owner.create_customer("好客商行")
+    acc_owner.receivable(customer, 3000)
+    query = f"side=receivable&party_kind=customer&party_id={customer}&amount=3000&fee=50"
+    assert acc_owner.ok(acc_owner.get(f"{OPEN_ITEMS}/suggest?{query}"))["usable"] == 3050
+    cash = acc_owner.ok(acc_owner.get(f"{OPEN_ITEMS}/suggest?{query}&method=cash"))
+    assert (cash["usable"], cash["excess_label"]) == (3000, None)

@@ -6,7 +6,8 @@
   開票借 `notes_payable`、貸銀行；
 - `check_note.bounce {date, reason}`（「支票退票」）：收票借 `ar`（產生新的應收項目，單號是票號）、
   貸 `notes_receivable`；開票借 `notes_payable`、貸 `ap`（新的應付項目）。
-狀態不是 `holding` 時 409 `check_status`。日期不能早於收（開）票的單據日期。兩張傳票都是自動傳票，
+狀態不是 `holding` 時 409 `check_status`；開出的票另外要 `purchasing:read`。日期不能早於收（開）票的
+單據日期。兩張傳票都是自動傳票，
 `source_kind = "acc_check"`、`source_doc_kind = "acc_check"`、`source_doc_no` 是票號。
 
 `GET /api/v1/accounting/checks?status=&due_before=`：開出的票屬於供應商那一邊，沒有
@@ -119,6 +120,8 @@ def clear(ctx: CommandContext, body: dict[str, Any], rid: str | None, version: i
     common.only_keys(body, frozenset({"bank_account_id", "date"}))
     row = load(ctx, rid, expect_version=version)
     _require_holding(row, "兌現")
+    if row.direction == "out":
+        common.require_suppliers(ctx)
     bank = common.bank_account(ctx, body.get("bank_account_id"))
     when = _when(ctx, row, body.get("date"))
     role = RoleAccounts(ctx.db, row.company_id)
@@ -146,6 +149,8 @@ def bounce(ctx: CommandContext, body: dict[str, Any], rid: str | None, version: 
     common.only_keys(body, frozenset({"date", "reason"}))
     row = load(ctx, rid, expect_version=version)
     _require_holding(row, "退票")
+    if row.direction == "out":
+        common.require_suppliers(ctx)
     reason = common.text(body.get("reason"), "reason", REASON_MAX)
     if reason is None:
         raise Problem(422, "reason_required", f"請填退票原因（{REASON_MAX} 字以內）")

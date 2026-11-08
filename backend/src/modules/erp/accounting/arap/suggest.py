@@ -6,7 +6,8 @@
   項目（付給「其他」）；
 - `suggest_allocations(db, company_id, side, party_kind, party_id, amount)`：同樣的順序，由舊到新
   依序沖滿，直到金額用完；
-- `suggest(…, amount, fee, allocated)`：HTTP 的 `{items, usable, excess_label}`。可抵金額
+- `suggest(…, amount, fee, allocated, method=None)`：HTTP 的 `{items, usable, excess_label}`；
+  `method` 不是匯款時匯費不算。可抵金額
   （`usable`）與多出來的錢怎麼記由收款單、付款單自己的規則決定（收款含對方少匯的匯費）。
 """
 
@@ -17,7 +18,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlmodel import Session
 
-from src.modules.erp.accounting.arap import payments, receipts
+from src.modules.erp.accounting.arap import common, payments, receipts
 from src.modules.erp.accounting.voucher import open_items as core
 from src.modules.erp.accounting.voucher.entity import OpenItemRow
 
@@ -117,8 +118,12 @@ def suggest(
     amount: int,
     fee: int,
     allocated: int | None,
+    method: str | None = None,
 ) -> dict[str, Any]:
     spec = receipts.SPEC if side == core.RECEIVABLE else payments.SPEC
+    # 只有匯款會有匯費；呼叫端給了別的方式時匯費不算（沒給方式時照舊計入）
+    if method is not None and method != common.BANK:
+        fee = 0
     usable = spec.usable(amount, fee)
     if allocated is None:
         items = suggest_allocations(db, company_id, side, party_kind, party_id, usable)

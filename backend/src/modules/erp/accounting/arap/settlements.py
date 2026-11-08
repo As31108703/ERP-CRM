@@ -9,8 +9,9 @@ credit_items: [...], difference_reason?}`（「沖帳」）建立即生效（狀
    每一筆借方項目在它的科目記一筆貸方、每一筆貸方項目記一筆借方，再把傳票產生的項目與原項目配對；
 3. 借貸兩邊合計不同時必須選 `difference_reason`（否則 422 `payload_invalid`），差額記到對應的角色
    （同一張傳票）：借方多（例如應收 10,500 對收款 10,450）時借 `bank_fee`／`sales_discount`／
-   `rounding`／`bad_debt_expense`；貸方多時貸 `bank_fee`／`sales_discount`／`rounding`／
-   `bad_debt_recovery`。
+   `rounding`／呆帳（先用 `ar_allowance`，其餘 `bad_debt_expense`）；貸方多時貸 `bank_fee`／
+   `sales_discount`／`rounding`／`bad_debt_recovery`。折扣與呆帳只用在客戶（含通路）。
+   供應商的沖帳（建立與取消）另外要 `purchasing:read`。
 
 `settlement.void {reason}`（「取消沖帳」）：沖帳日所在的總帳期間未鎖定時，取消配對並沖回傳票。
 """
@@ -59,13 +60,15 @@ class Difference:
     # 借方項目合計比較多時記在借方的角色、貸方項目合計比較多時記在貸方的角色
     debit_role: str
     credit_role: str
+    # 只有客戶（含通路）那一邊有意義的原因（銷貨折扣、呆帳）
+    receivable_only: bool = False
 
 
 DIFFERENCE_REASONS: dict[str, Difference] = {
     "bank_fee": Difference("匯費", "bank_fee", "bank_fee"),
-    "sales_discount": Difference("折扣", "sales_discount", "sales_discount"),
+    "sales_discount": Difference("折扣", "sales_discount", "sales_discount", True),
     "rounding": Difference("尾數差額", "rounding", "rounding"),
-    "bad_debt": Difference("收不回來（呆帳）", "bad_debt_expense", "bad_debt_recovery"),
+    "bad_debt": Difference("收不回來（呆帳）", "bad_debt_expense", "bad_debt_recovery", True),
 }
 
 docs.register_doc_table(
@@ -223,6 +226,8 @@ def create(ctx: CommandContext, body: dict[str, Any]) -> str:
     party_kind, party_id = common.party(
         ctx, body.get("party_kind"), body.get("party_id"), PARTY_KINDS, "往來對象"
     )
+    if party_kind == "supplier":
+        common.require_suppliers(ctx)
     when = common.doc_date(ctx, body.get("doc_date"), KIND, common.ONLY_ACCOUNTING)
     debit = _items(body.get("debit_items"), "借方項目")
     credit = _items(body.get("credit_items"), "貸方項目")
@@ -239,9 +244,14 @@ def create(ctx: CommandContext, body: dict[str, Any]) -> str:
                 f"兩邊差 {common.yuan(abs(diff))} 元，請選差額的原因：匯費、折扣、尾數差額或呆帳"
             )
         how = DIFFERENCE_REASONS[str(reason)]
+        if how.receivable_only and party_kind == "supplier":
+            raise common.invalid(f"供應商的沖帳差額不能記為「{how.label}」，請選匯費或尾數差額")
         role = RoleAccounts(ctx.db, ctx.require_workspace().id)
         memo = f"沖帳差額（{how.label}）"
-        if diff > 0:
+        if diff > 0 and reason == "bad_debt":
+            # 與沖銷呆帳相同：先用備抵呆帳，其餘才是呆帳損失
+            extra.extend(common.bad_debt_lines(ctx, diff, when, memo))
+        elif diff > 0:
             extra.append(LineIn(account_id=role.get(how.debit_role), debit=diff, memo=memo))
         else:
             extra.append(LineIn(account_id=role.get(how.credit_role), credit=-diff, memo=memo))
@@ -268,6 +278,8 @@ def void(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
     reason = docs.void_reason(body.get("reason"))
     doc = docs.load(ctx, SettlementRow, doc_id, expect_version=version)
     docs.require_status(doc, docs.POSTED, verb="取消")
+    if doc.party_kind == "supplier":
+        common.require_suppliers(ctx)
     common.undo(ctx, KIND, doc, reason)
     docs.mark_voided(ctx, doc, reason)
     return str(doc.id)

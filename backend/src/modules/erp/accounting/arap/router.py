@@ -11,7 +11,7 @@
   `{result: 沖帳單 id}`；
 - `GET /checks?status=&due_before=`；`POST /checks/{id}/clear|bounce`（需要 `If-Match-Record`）；
 - `GET /open-items?side=&party_kind=&party_id=&status=`、`GET /open-items/suggest?side=&party_kind=
-  &party_id=&amount=&fee=[&allocated=]`（`party_kind=none` 是沒有往來對象的項目）；
+  &party_id=&amount=&fee=[&allocated=][&method=]`（`party_kind=none` 是沒有往來對象的項目）；
 - `GET /ar/aging?as_of=&group=party`、`/ap/aging`、`/ap/forecast?days=30`、
   `/ar/statement?party_kind=&party_id=&from=&to=`、`/ap/statement`（沒有 `from`／`to` 時
   從開帳日到今天）；
@@ -44,7 +44,7 @@ from src.modules.erp.accounting.voucher import open_items as core
 from src.modules.erp.accounting.voucher import service as voucher_service
 from src.modules.erp.common import docs, master, routes
 from src.modules.erp.common.settings import opening_date
-from src.platform import commands, permissions
+from src.platform import commands
 from src.platform.commands import Command
 from src.platform.context import CommandContext
 from src.platform.pipeline import (
@@ -59,7 +59,6 @@ from src.platform.records import RECORD_VERSION_HEADER, parse_record_version
 MODULE = "accounting"
 READ = "arap:read"
 WRITE = "arap:write"
-SUPPLIER = "purchasing:read"
 
 commands.register_production(
     MODULE,
@@ -94,13 +93,8 @@ def _ready(ctx: CommandContext) -> uuid.UUID:
     return ctx.require_workspace().id
 
 
-def sees_suppliers(ctx: CommandContext) -> bool:
-    return permissions.has(ctx.roles, SUPPLIER)
-
-
-def require_suppliers(ctx: CommandContext) -> None:
-    if not sees_suppliers(ctx):
-        raise Problem(403, "permission_denied", "您的角色沒有這項操作的權限")
+sees_suppliers = arap_common.sees_suppliers
+require_suppliers = arap_common.require_suppliers
 
 
 def _query_invalid() -> Problem:
@@ -471,6 +465,7 @@ def suggest_allocations(
     amount: str | None = None,
     fee: str | None = None,
     allocated: str | None = None,
+    method: str | None = None,
 ) -> dict[str, Any]:
     company_id = _ready(ctx)
     which = _side(side)
@@ -487,7 +482,16 @@ def suggest_allocations(
         amount=total,
         fee=_int(fee) or 0,
         allocated=_int(allocated),
+        method=_method(method),
     )
+
+
+def _method(value: str | None) -> str | None:
+    if value is None or value == "":
+        return None
+    if value not in arap_common.METHOD_LABELS:
+        raise _query_invalid()
+    return value
 
 
 # --- 報表 -------------------------------------------------------------------------------------

@@ -202,10 +202,14 @@ CREATE TABLE acc_check (
     FOREIGN KEY (company_id, bank_account_id) REFERENCES acc_bank_account (company_id, id)
 );
 CREATE INDEX acc_check_status_idx ON acc_check (company_id, status, due_date);
+
+-- 單據自己的沖帳配對（明細的作廢阻擋、作廢時取消配對）以來源查詢
+CREATE INDEX acc_item_match_source_idx ON acc_item_match (company_id, source_kind, source_id);
 -- +goose StatementEnd
 
 -- +goose Down
 -- +goose StatementBegin
+DROP INDEX IF EXISTS acc_item_match_source_idx;
 DROP TABLE IF EXISTS acc_check;
 DROP TABLE IF EXISTS acc_settlement_item;
 DROP TABLE IF EXISTS acc_settlement;

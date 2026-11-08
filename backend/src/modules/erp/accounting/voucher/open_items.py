@@ -15,8 +15,11 @@
 - `unmatch(ctx, match_id)`：填 `voided_at`，項目變回 `open` 時寫入 `arap.open_item_reopened`
   （`occurred_on` 是命令時間的台北日期）。沖回造成的配對不能取消（要恢復請重新開傳票）。
   項目的單據已經沖回時（項目身上有沖回配對），重新打開的金額先與沖回傳票產生、還沒沖完的項目
-  再配對（沖回的配對）；再配對後仍是 `settled` 的項目不寫 `reopened`（Task 4 R-M2：收款單在
-  原單據沖回之後作廢）。
+  再配對（沖回的配對，日期是沖回配對與被取消配對中較晚的那一個）；再配對後仍是 `settled` 的
+  項目不寫 `reopened`（Task 4 R-M2：收款單在原單據沖回之後作廢）。項目與沖回對象一起依 id 排序
+  加鎖。
+- `has_active_matches(db, company_id, item_ids)`：項目有沒有未取消的配對（調整傳票時檢查）；
+  `lock_items(db, company_id, ids)`：依 id 排序加列鎖（與沖帳同一個順序）。
 沖帳記在的總帳期間（`period`，預設沖帳日的月份；沖回決算調整期的傳票時是 `yyyy13`）不能已鎖定；
 取消沖帳時檢查原配對記在的期間（`periods.guard`）。
 """
@@ -170,6 +173,12 @@ def _lock(db: Session, company_id: uuid.UUID, ids: list[uuid.UUID]) -> dict[uuid
         .execution_options(populate_existing=True)
     )
     return {row.id: row for row in db.execute(stmt).scalars()}
+
+
+def lock_items(
+    db: Session, company_id: uuid.UUID, ids: list[uuid.UUID]
+) -> dict[uuid.UUID, OpenItemRow]:
+    return _lock(db, company_id, ids)
 
 
 def _exceeds(item: OpenItemRow, amount: int, *, document: bool) -> Problem:
@@ -356,7 +365,12 @@ def unmatch(ctx: CommandContext, match_id: int) -> None:
     today = _today(ctx)
     # 檢查原配對記在的總帳期間（不是今天的月份）
     periods.guard(ctx, row.matched_on, period=row.period)
-    locked = _lock(ctx.db, company_id, [row.debit_item_id, row.credit_item_id])
+    # 先找出兩個項目的沖回對象，與這兩個項目一起依 id 排序一次加列鎖（與其他沖帳同一個順序）
+    pair_ids = [row.debit_item_id, row.credit_item_id]
+    ids = set(pair_ids)
+    for item_id in pair_ids:
+        ids |= {_counterpart(m, item_id) for m in _reversal_matches(ctx, company_id, item_id)}
+    locked = _lock(ctx.db, company_id, list(ids))
     row.voided_at = ctx.now
     ctx.db.add(row)
     ctx.db.flush()
@@ -365,7 +379,7 @@ def unmatch(ctx: CommandContext, match_id: int) -> None:
         item.settled_amount -= row.amount
         item.status = OPEN
         ctx.db.add(item)
-        _rematch_reversal(ctx, item, row)
+        _rematch_reversal(ctx, item, row, locked)
         if was_settled and item.status == OPEN:
             _emit(ctx, REOPENED_EVENT, item, today, settled=False)
         elif not was_settled and item.status == SETTLED:
@@ -373,15 +387,38 @@ def unmatch(ctx: CommandContext, match_id: int) -> None:
     ctx.db.flush()
 
 
-def _reversal_matches(ctx: CommandContext, item: OpenItemRow) -> list[ItemMatchRow]:
+def has_active_matches(db: Session, company_id: uuid.UUID, item_ids: list[uuid.UUID]) -> bool:
+    """這些項目有沒有未取消的沖帳配對（任何來源，含沖回）。"""
+    if not item_ids:
+        return False
+    stmt = (
+        select(ItemMatchRow.id)
+        .where(
+            ItemMatchRow.company_id == company_id,
+            ItemMatchRow.voided_at.is_(None),  # type: ignore[union-attr]
+            ItemMatchRow.debit_item_id.in_(item_ids)  # type: ignore[attr-defined]
+            | ItemMatchRow.credit_item_id.in_(item_ids),  # type: ignore[attr-defined]
+        )
+        .limit(1)
+    )
+    return db.execute(stmt).first() is not None
+
+
+def _counterpart(pair: ItemMatchRow, item_id: uuid.UUID) -> uuid.UUID:
+    return pair.credit_item_id if pair.debit_item_id == item_id else pair.debit_item_id
+
+
+def _reversal_matches(
+    ctx: CommandContext, company_id: uuid.UUID, item_id: uuid.UUID
+) -> list[ItemMatchRow]:
     """項目身上未取消的沖回配對（原項目與沖回傳票產生的項目之間）。"""
     stmt = (
         select(ItemMatchRow)
         .where(
-            ItemMatchRow.company_id == item.company_id,
+            ItemMatchRow.company_id == company_id,
             ItemMatchRow.source_kind == REVERSAL_SOURCE,
             ItemMatchRow.voided_at.is_(None),  # type: ignore[union-attr]
-            (ItemMatchRow.debit_item_id == item.id) | (ItemMatchRow.credit_item_id == item.id),
+            (ItemMatchRow.debit_item_id == item_id) | (ItemMatchRow.credit_item_id == item_id),
         )
         .order_by(ItemMatchRow.id)
     )
@@ -389,25 +426,34 @@ def _reversal_matches(ctx: CommandContext, item: OpenItemRow) -> list[ItemMatchR
 
 
 def _reversal_voucher(ctx: CommandContext, item: OpenItemRow) -> uuid.UUID:
-    found = _reversal_matches(ctx, item)
+    found = _reversal_matches(ctx, item.company_id, item.id)
     return uuid.UUID(found[-1].source_id)
 
 
-def _rematch_reversal(ctx: CommandContext, item: OpenItemRow, voided: ItemMatchRow) -> None:
+def _rematch_reversal(
+    ctx: CommandContext,
+    item: OpenItemRow,
+    voided: ItemMatchRow,
+    locked: dict[uuid.UUID, OpenItemRow],
+) -> None:
     """取消沖帳後，項目的單據若已經沖回（項目身上有沖回配對），把重新打開的金額與沖回傳票
-    產生、還沒沖完的項目再配對（沖回的配對，記在被取消配對的日期與期間）。
+    產生、還沒沖完的項目再配對（沖回的配對）。新配對記在沖回配對與被取消配對之中較晚的日期
+    （與它的期間），該期間不能已鎖定。
 
     例如應收 10,500 收了 4,000 後出貨被沖回（沖回項目剩 4,000），之後收款單作廢：不這樣做，
     客戶身上會留下互相抵銷的一借一貸兩筆未沖項目，原應收也會多一筆「重新打開」的事件。
+    沖回對象已在 `unmatch` 一起加鎖（`locked`）；鎖定期間新出現的對象（只有並行時才可能）另外加鎖。
     """
-    for pair in _reversal_matches(ctx, item):
+    for pair in _reversal_matches(ctx, item.company_id, item.id):
         if item.open_amount <= 0:
             return
-        other_id = pair.credit_item_id if pair.debit_item_id == item.id else pair.debit_item_id
-        other = _lock(ctx.db, item.company_id, [other_id])[other_id]
+        other_id = _counterpart(pair, item.id)
+        other = locked.get(other_id) or _lock(ctx.db, item.company_id, [other_id])[other_id]
         amount = min(item.open_amount, other.open_amount)
         if amount <= 0:
             continue
+        later = pair if pair.matched_on >= voided.matched_on else voided
+        periods.guard(ctx, later.matched_on, period=later.period)
         debit, credit = (item, other) if item.dc == "debit" else (other, item)
         ctx.db.add(
             ItemMatchRow(
@@ -417,8 +463,8 @@ def _rematch_reversal(ctx: CommandContext, item: OpenItemRow, voided: ItemMatchR
                 amount=amount,
                 source_kind=REVERSAL_SOURCE,
                 source_id=pair.source_id,
-                matched_on=voided.matched_on,
-                period=voided.period,
+                matched_on=later.matched_on,
+                period=later.period,
                 created_at=ctx.now,
             )
         )
@@ -428,4 +474,4 @@ def _rematch_reversal(ctx: CommandContext, item: OpenItemRow, voided: ItemMatchR
                 target.status = SETTLED
             ctx.db.add(target)
         if other.status == SETTLED:
-            _emit_reversed(ctx, other, voided.matched_on, uuid.UUID(pair.source_id))
+            _emit_reversed(ctx, other, later.matched_on, uuid.UUID(pair.source_id))

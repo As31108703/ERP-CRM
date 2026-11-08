@@ -391,6 +391,12 @@ def void(
     doc = docs.load(ctx, spec.model, doc_id, expect_version=version)
     docs.require_status(doc, docs.DRAFT, docs.POSTED, verb="作廢")
     if doc.status == docs.POSTED:
+        # 先鎖住單據傳票建立的項目，再判斷「多收（多付）的部分有沒有被抵用」：並行的沖帳
+        # 要等這張作廢完成（或先完成、讓這裡看到它）
+        voucher = common.posted_voucher(ctx.db, doc.workspace_id, spec.kind, doc.id)
+        if voucher is not None:
+            ids = [i.id for i in common.voucher_items(ctx.db, doc.workspace_id, voucher.id)]
+            open_items.lock_items(ctx.db, doc.workspace_id, ids)
         docs.ensure_voidable(blockers(ctx, spec, doc))
         common.undo(ctx, spec.kind, doc, reason)
         check = check_of(ctx, spec, doc)

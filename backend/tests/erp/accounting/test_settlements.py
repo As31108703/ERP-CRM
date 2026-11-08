@@ -82,6 +82,26 @@ def test_difference_requires_reason(acc_owner: AccUser):
     }
     out = acc_owner.doc(SETTLEMENTS, settlement)
     assert out["difference_reason_label"] == "匯費"
+    # 供應商的差額不能記為銷貨折扣或呆帳
+    supplier = acc_owner.supplier("大同茶行")
+    payable = acc_owner.payable(supplier, 1000)
+    paid = acc_owner.voucher_item(
+        acc_owner.post_entry(
+            "2026-11-05",
+            [{"role": "ap", "debit": 990, "party": supplier}, {"role": "cash", "credit": 990}],
+        )
+    )
+    supplier_body = {
+        "party_kind": "supplier",
+        "party_id": supplier,
+        "doc_date": "2026-11-15",
+        "debit_items": [{"open_item_id": paid, "amount": 990}],
+        "credit_items": [{"open_item_id": payable, "amount": 1000}],
+    }
+    for reason in ("sales_discount", "bad_debt"):
+        res = acc_owner.post(SETTLEMENTS, {**supplier_body, "difference_reason": reason})
+        assert error(res) == (422, "payload_invalid")
+    acc_owner.create_doc(SETTLEMENTS, {**supplier_body, "difference_reason": "rounding"})
     assert [acc_owner.open_item(i)["status"] for i in (receivable, credit)] == [
         "settled",
         "settled",
@@ -111,6 +131,21 @@ def test_bad_debt_write_off_uses_allowance_first(acc_owner: AccUser):
     out = acc_owner.doc(SETTLEMENTS, settlement)
     assert (out["settlement_kind"], out["reason"]) == ("bad_debt", "客戶倒閉")
     assert [acc_owner.open_item(i)["status"] for i in (first, second)] == ["settled", "settled"]
+    # 只能沖銷應收帳款（預付貨款這類借方項目不行）
+    supplier = acc_owner.supplier("大同茶行")
+    prepaid = acc_owner.voucher_item(
+        acc_owner.post_entry(
+            "2026-11-05",
+            [
+                {"role": "prepaid_purchase", "debit": 700, "party": supplier},
+                {"role": "cash", "credit": 700},
+            ],
+        )
+    )
+    res = acc_owner.post(
+        BAD_DEBTS, {"open_item_ids": [prepaid], "doc_date": "2026-11-20", "reason": "x"}
+    )
+    assert error(res) == (422, "payload_invalid")
     # 原因必填
     third = acc_owner.receivable(customer, 100)
     res = acc_owner.post(BAD_DEBTS, {"open_item_ids": [third], "doc_date": "2026-11-20"})

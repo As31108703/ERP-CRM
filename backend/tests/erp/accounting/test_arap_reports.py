@@ -5,7 +5,7 @@ from datetime import date
 from typing import Any
 
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine
+from sqlalchemy import Engine, text
 
 from src.modules.erp.accounting import api
 from src.modules.erp.accounting.voucher import service
@@ -280,3 +280,68 @@ def test_statement_rows(acc_owner: AccUser, prod_engine: Engine, prod_settings):
         acc_owner.get(f"{PARTY_BALANCE}?party_kind=customer&party_id={customer}")
     )
     assert out["closing"] == balance["receivable"] == 5000
+
+
+def test_aging_as_of_matches_ledger_after_void(acc_owner: AccUser):
+    """應收 10,500（10/20），10/25 收 4,000，11/03 沖回出貨，之後作廢收款單：作廢的收款
+    沖回傳票記在 10/25，所以 11/01 當天總帳的應收是 10,500，帳齡也要是 10,500（已取消的沖帳
+    不算；再配對記在較晚的 11/03）；11/05 起兩邊都是 0。"""
+    acc_owner.books()
+    customer = acc_owner.create_customer("好客商行")
+    sale = acc_owner.post_entry(
+        "2026-10-20",
+        [
+            {"role": "ar", "debit": 10500, "party": customer},
+            {"role": "sales_revenue", "credit": 10500},
+        ],
+    )
+    item = acc_owner.voucher_item(sale)
+    receipt = acc_owner.create_doc(
+        RECEIPTS,
+        {
+            "party_kind": "customer",
+            "party_id": customer,
+            "doc_date": "2026-10-25",
+            "method": "cash",
+            "amount": 4000,
+            "fee": 0,
+            "allocations": [{"open_item_id": item, "amount": 4000}],
+        },
+    )
+    assert acc_owner.verb(RECEIPTS, receipt, "post").status_code == 200
+    version = acc_owner.voucher(sale)["row_version"]
+    res = acc_owner.post(
+        f"{ACC}/vouchers/{sale}/reverse",
+        {"reason": "出貨取消", "voucher_date": "2026-11-03"},
+        record_version=version,
+    )
+    assert res.status_code == 200, res.text
+    assert acc_owner.verb(RECEIPTS, receipt, "void", {"reason": "收錯"}).status_code == 200
+
+    def aging_total(as_of: str) -> int:
+        return acc_owner.ok(acc_owner.get(f"{AR_AGING}?as_of={as_of}"))["totals"]["total"]
+
+    def ledger(as_of: str) -> int:
+        return acc_owner.ok(
+            acc_owner.get(
+                f"{AR_STATEMENT}?party_kind=customer&party_id={customer}&from=2026-10-01&to={as_of}"
+            )
+        )["closing"]
+
+    assert aging_total("2026-10-31") == ledger("2026-10-31") == 10500
+    assert aging_total("2026-11-01") == ledger("2026-11-01") == 10500
+    assert aging_total("2026-11-05") == ledger("2026-11-05") == 0
+    with acc_owner.engine.connect() as conn:
+        rematch = (
+            conn.execute(
+                text(
+                    "SELECT matched_on FROM acc_item_match WHERE source_kind = 'reversal'"
+                    " AND voided_at IS NULL AND (debit_item_id = :i OR credit_item_id = :i)"
+                    " ORDER BY id"
+                ),
+                {"i": item},
+            )
+            .scalars()
+            .all()
+        )
+    assert [d.isoformat() for d in rematch] == ["2026-11-03", "2026-11-03"]

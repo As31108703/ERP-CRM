@@ -5,7 +5,8 @@
 沒有科目或傳票欄位（業務也看得到應收的報表）。
 
 - `aging(db, company_id, side, as_of)` → `{columns, rows, totals}`：依往來對象，未沖金額以
-  `as_of` 當天為準（之後的沖帳不算、之後才取消的沖帳仍算），依到期日（沒有時用單據日期）分到
+  `as_of` 當天為準（之後的沖帳不算；已取消的沖帳一律不算——作廢單據時沖回傳票記在原單據的日期，
+  總帳上那筆收付款從沒發生過，帳齡要與總帳一致），依到期日（沒有時用單據日期）分到
   未到期、逾期 1–30、31–60、61–90、90 天以上；
 - `forecast(db, company_id, today, days)` → `{total, items}`：`days` 天內到期（含已逾期）
   還沒付的應付；
@@ -80,7 +81,7 @@ SELECT i.id, i.party_kind, i.party_id, i.dc, i.doc_kind, i.doc_id, i.doc_no,
            WHERE m.company_id = i.company_id
              AND (m.debit_item_id = i.id OR m.credit_item_id = i.id)
              AND m.matched_on <= :d
-             AND (m.voided_at IS NULL OR (m.voided_at AT TIME ZONE 'Asia/Taipei')::date > :d)
+             AND m.voided_at IS NULL
        ), 0) AS open_amount
 FROM acc_open_item i
 WHERE i.company_id = :c AND i.account_id = ANY(:accounts) AND i.doc_date <= :d {party}
