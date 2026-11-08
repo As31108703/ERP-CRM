@@ -3,7 +3,8 @@
 前端的下拉選單與顯示名稱都取自後端自己的定義，不在前端另存對照表：
 `{"item_types": [{value, label, stocked}], "ledger_item_types": [{value, label, stocked}],
 "channel_kinds": [{value, label}], "tax_types": [{value, label}],
-"replenish_kinds": [{value, label}], "vat_cycles": [{value, label}]}`。
+"replenish_kinds": [{value, label}], "vat_cycles": [{value, label}],
+"account_roles": [{value, label}]}`。
 `stocked` 表示該種類有庫存（`bundles.STOCKED_TYPES`；勞務、組合商品沒有）。
 商品種類的半成品、製成品只有啟用製造模組的公司才列出。`ledger_item_types` 是存貨明細帳
 可篩選的商品種類：只有有庫存的種類（`bundles.STOCKED_TYPES`，與明細帳的檢查同一份定義）。
@@ -11,6 +12,7 @@
 `replenish_kinds` 是補貨方式（`items.REPLENISH_LABELS`，與商品接受的補貨方式同一份定義）。
 `vat_cycles` 是營業稅申報週期（`accounting.settings.VAT_CYCLE_LABELS`，與會計設定接受的值同一份
 定義）。
+`account_roles` 是會計科目的系統角色（`accounting.coa.roles.ROLES`，依宣告順序）。
 """
 
 from typing import Any
@@ -18,6 +20,7 @@ from typing import Any
 from fastapi import APIRouter, Depends
 
 from src.core.tax import TAX_TYPE_LABELS
+from src.modules.erp.accounting.coa import roles as account_roles
 from src.modules.erp.accounting.settings import VAT_CYCLE_LABELS
 from src.modules.erp.inventory import bundles, items
 from src.modules.erp.sales import channels
@@ -51,4 +54,5 @@ def read_options(ctx: CommandContext = Depends(company_read("company:read"))) ->
         "vat_cycles": [
             {"value": value, "label": label} for value, label in VAT_CYCLE_LABELS.items()
         ],
+        "account_roles": account_roles.options(),
     }
