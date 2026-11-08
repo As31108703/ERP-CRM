@@ -18,6 +18,11 @@ export interface ErpNavItem {
   group: ErpGroup;
   /** 選單圖示（`ui/icons.ts` 的鍵）；沒給時用模組名稱。 */
   icon?: string;
+  /**
+   * 只在公司的 view `nav_features` 含這個值時出現（後端依公司資料算好，例如有未封存的通路帳號是
+   * `channel_accounts`）；沒給就不看這個條件。
+   */
+  feature?: string;
 }
 
 /** 正式版進銷存的頁面。後續前端任務只在這兩個陣列加項目。 */
@@ -72,6 +77,11 @@ export const ERP_ROUTES: ErpRoute[] = [
   { path: "/erp/accounting/reports/:kind(trial-balance|income|balance-sheet|equity)", name: "erp-acc-reports", title: "報表", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/ReportsPage.vue") },
   { path: "/erp/accounting/closing", name: "erp-acc-closing", title: "月結", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/ClosingListPage.vue") },
   { path: "/erp/accounting/closing/:yyyymm(\\d{6})", name: "erp-acc-month-close", title: "月結", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/MonthClosePage.vue") },
+  // 銀行對帳與撥款對帳（SP3 Task 17）：後端只有 recon:write 一個權限，讀寫都用它
+  { path: "/erp/accounting/bank", name: "erp-acc-bank", title: "銀行對帳", permission: "recon:write", module: "accounting", component: () => import("../../accounting/production/BankPage.vue") },
+  { path: "/erp/accounting/bank/:statementId", name: "erp-acc-bank-statement", title: "銀行對帳", permission: "recon:write", module: "accounting", component: () => import("../../accounting/production/BankStatementPage.vue") },
+  { path: "/erp/accounting/payouts", name: "erp-acc-payouts", title: "撥款對帳", permission: "recon:write", module: "accounting", component: () => import("../../accounting/production/PayoutsPage.vue") },
+  { path: "/erp/accounting/payouts/:id", name: "erp-acc-payout", title: "撥款對帳", permission: "recon:write", module: "accounting", component: () => import("../../accounting/production/PayoutPage.vue") },
   { path: "/erp/accounting/settings", name: "erp-acc-settings", title: "會計設定", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/AccountingSettingsPage.vue") },
   // 收支（SP3 Task 11）：員工每天用的收款、付款、費用、欠款與支票
   { path: "/erp/money/receipts", name: "erp-money-receipts", title: "收款", permission: "arap:read", module: "accounting", component: () => import("../../accounting/production/money/ReceiptsPage.vue") },
@@ -132,6 +142,9 @@ export const ERP_NAV: ErpNavItem[] = [
   // 會計（記帳士與會計預設展開，其他角色預設收合）
   { key: "erp-acc-vouchers", label: "傳票", to: "/erp/accounting/vouchers", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },
   { key: "erp-acc-posting-pending", label: "入帳待處理", to: "/erp/accounting/posting-pending", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },
+  { key: "erp-acc-bank", label: "銀行對帳", to: "/erp/accounting/bank", permission: "recon:write", module: "accounting", group: "accounting", icon: "money" },
+  // 有未封存的通路帳號才出現（後端的 view `nav_features` 含 channel_accounts）
+  { key: "erp-acc-payouts", label: "撥款對帳", to: "/erp/accounting/payouts", permission: "recon:write", module: "accounting", group: "accounting", icon: "money", feature: "channel_accounts" },
   { key: "erp-acc-books", label: "帳簿", to: "/erp/accounting/books/journal", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },
   { key: "erp-acc-reports", label: "報表", to: "/erp/accounting/reports/trial-balance", permission: "accounting:read", module: "accounting", group: "accounting", icon: "reports" },
   { key: "erp-acc-closing", label: "月結", to: "/erp/accounting/closing", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },
@@ -203,15 +216,19 @@ export function groupDefaultOpen(info: ErpGroupInfo, roles: readonly string[]): 
   return roles.some((r) => info.collapsible!.openFor.includes(r));
 }
 
-/** 依公司啟用的模組與角色權限，把選單項目分組；沒有任何可看項目的群組不出現。 */
+/**
+ * 依公司啟用的模組與角色權限，把選單項目分組；沒有任何可看項目的群組不出現。
+ * 帶 `feature` 的項目另外要 view 的 `nav_features` 含它（後端算好；沒給當作沒有）。
+ */
 export function erpNavGroups(
   items: ErpNavItem[],
-  view: { modules: string[]; permissions: string[] },
+  view: { modules: string[]; permissions: string[]; nav_features?: string[] },
 ): ({ group: ErpGroup; items: ErpNavItem[] } & ErpGroupInfo)[] {
   const perms = new Set(view.permissions);
+  const features = new Set(view.nav_features ?? []);
   const out: ({ group: ErpGroup; items: ErpNavItem[] } & ErpGroupInfo)[] = [];
   for (const group of Object.keys(ERP_GROUP_LABELS) as ErpGroup[]) {
-    const visible = items.filter((i) => i.group === group && view.modules.includes(i.module) && perms.has(i.permission));
+    const visible = items.filter((i) => i.group === group && view.modules.includes(i.module) && perms.has(i.permission) && (!i.feature || features.has(i.feature)));
     if (visible.length) out.push({ group, ...ERP_GROUP_LABELS[group], items: visible });
   }
   return out;

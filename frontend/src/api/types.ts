@@ -350,6 +350,8 @@ export interface ProductionView {
   csrf: string;
   /** 依角色預設展開的選單分組（後端算好，例如記帳士與會計是 ["accounting"]）。 */
   nav_open_groups?: string[];
+  /** 依公司資料決定要不要出現的選單項目（後端算好，例如有未封存的通路帳號時含 `channel_accounts`）。 */
+  nav_features?: string[];
 }
 
 // ── 正式模式：公司、成員、事務所、委任、稽核與客戶管理 ──
@@ -1331,4 +1333,139 @@ export interface MonthCloseOut {
   ready: boolean;
   /** 可以按的按鈕（後端依狀態與權限給）：`lock` 結帳、`reopen` 重新開啟。 */
   actions: AccAction[];
+}
+
+/* ── 會計 SP3 Task 17：銀行對帳、撥款對帳 ─────────────── */
+
+/** 銀行對帳單清單的一列（`GET /api/v1/accounting/bank-statements?bank_account_id=`）。 */
+export interface BankStatementListItem {
+  id: string;
+  bank_account_id: string;
+  bank_account_name: string;
+  period_from: string;
+  period_to: string;
+  /** 整數元。 */
+  opening_balance: number;
+  closing_balance: number;
+  line_count: number;
+  /** 還沒對上（也沒忽略）的明細筆數。 */
+  unmatched_count: number;
+  imported_at: string | null;
+}
+
+/** 對帳單的表頭（`GET /bank-statements/{id}` 的 `statement`）。 */
+export type BankStatementHead = BankStatementListItem;
+
+/** 一筆比對建議：`label` 是確認後會做的事，`reason` 是為什麼這樣建議（後端組好）。 */
+export interface BankSuggestion {
+  id: string;
+  kind: "receipt" | "payment" | "clear_payment" | "platform_payout";
+  confidence: "exact" | "possible";
+  /** 可信程度的白話（`possible` 是「可能是，請確認」）。 */
+  confidence_label: string;
+  label: string;
+  reason: string;
+}
+
+/** 銀行明細（`GET /bank-statements/{id}` 的 `lines`）。顯示用的欄位值在 `cells`，欄名在 `columns`。 */
+export interface BankLineOut {
+  id: string;
+  txn_date: string;
+  /** 整數元：正數是存入，負數是支出。 */
+  amount: number;
+  balance: number | null;
+  summary: string | null;
+  memo: string | null;
+  counterparty_account: string | null;
+  status: string;
+  status_label: string;
+  suggestions: BankSuggestion[];
+  /** 已對上的單據或傳票（`kind` 是單據種類，對 `DOC_PATHS`）。 */
+  matched: { kind: string; id: string; doc_no: string | null } | null;
+  note: string | null;
+  /** 這筆明細可以怎麼處理（後端依狀態、金額方向與權限給）。 */
+  actions: AccAction[];
+  cells: Record<string, string | number | null>;
+}
+
+export interface BankStatementOut {
+  statement: BankStatementHead;
+  columns: ReportColumn[];
+  lines: BankLineOut[];
+}
+
+/** 銀行調節表的一列：照順序顯示；`kind` 決定樣式。 */
+export interface ReconciliationRow {
+  key: string;
+  label: string;
+  /** 整數元；段落標題沒有金額。 */
+  amount: number | null;
+  kind: "section" | "line" | "detail" | "total";
+  date?: string | null;
+  link?: string | null;
+}
+
+/** 銀行調節表（`GET /bank-accounts/{id}/reconciliation?period=YYYYMM`）：最後一列是差額。 */
+export interface ReconciliationOut {
+  period_label: string;
+  rows: ReconciliationRow[];
+  difference: number;
+}
+
+/** 撥款資料清單的一列（`GET /api/v1/accounting/payouts?channel_account_id=&status=`）。 */
+export interface PayoutListItem {
+  id: string;
+  channel_account_id: string;
+  channel_name: string;
+  kind: string;
+  kind_label: string;
+  statement_key: string;
+  period_from: string;
+  period_to: string;
+  payout_date: string | null;
+  net_amount: number;
+  status: string;
+  status_label: string;
+}
+
+/** 撥款明細的一筆扣款或補貼：`raw_name` 是平台報表的原始欄位名稱。 */
+export interface PayoutFeeOut {
+  fee_kind: string;
+  label: string;
+  amount: number;
+  raw_name: string | null;
+  warnings: AccWarning[];
+}
+
+/** 撥款明細的一列：`match` 決定在哪個分頁；`explanation` 說明原因（後端組好）。 */
+export interface PayoutLineOut {
+  line_seq: number;
+  channel_order_no: string | null;
+  line_kind: string;
+  gross: number;
+  fees: PayoutFeeOut[];
+  net: number;
+  match: string;
+  open_item_id: string | null;
+  diff: number;
+  explanation: string;
+  /** 這一列確認時要選差額怎麼記（金額不同、找不到訂單）；不用選是空陣列。 */
+  resolution_options: { value: string; label: string }[];
+  cells: Record<string, string | number | null>;
+}
+
+/** 一份撥款資料（`GET /api/v1/accounting/payouts/{id}`）。 */
+export interface PayoutOut {
+  statement: PayoutListItem;
+  /** 分頁（完全相符、金額不同、找不到訂單），名稱與筆數由後端給。 */
+  tabs: { key: string; label: string; count: number }[];
+  columns: ReportColumn[];
+  lines: PayoutLineOut[];
+  totals: { key: string; label: string; amount: number }[];
+  /** 這個通路的待撥款：`explanation` 例如「這裡是錢包裡還沒提領的錢」。 */
+  clearing: { label: string; balance: number; explanation: string } | null;
+  superseded_by: { id: string } | null;
+  warnings: AccWarning[];
+  next_action: AccAction | null;
+  secondary_actions: AccAction[];
 }

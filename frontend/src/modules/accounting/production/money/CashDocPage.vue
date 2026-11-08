@@ -10,6 +10,7 @@ import { docPath } from "../../../shared/production/routes";
 import { type AccOption, asApiError, fetchBankAccounts } from "../components/accountingApi";
 import PartyPicker from "../components/PartyPicker.vue";
 import PlainError from "../components/PlainError.vue";
+import { bankLinePrefill } from "../components/reconApi";
 import { parseAmount, todayTaipei, yuan } from "../components/voucherApi";
 import AllocationList from "./AllocationList.vue";
 import MoneyDocActions from "./MoneyDocActions.vue";
@@ -156,13 +157,25 @@ function fillFrom(d: CashDocOut): void {
   void loadItems();
 }
 
-/** 開新單據時清空表單（從另一張單據頁換到 `/new` 時元件會被重用）。 */
+/** 從銀行對帳明細開的新單據（query 帶 `bank_line_id`、日期、金額、帳戶）；不是的話是 null。 */
+const bankLine = computed(() => (isNew.value ? bankLinePrefill(route.query) : null));
+
+/** 開新單據時清空表單（從另一張單據頁換到 `/new` 時元件會被重用）；從銀行明細開的帶入日期、金額與匯款帳戶。 */
 function resetForm(): void {
   Object.assign(form, blankForm());
   allocs.value = {};
   items.value = [];
   excessLabel.value = null;
   formError.value = null;
+  const pre = bankLine.value;
+  if (pre) {
+    if (pre.date) form.doc_date = pre.date;
+    if (pre.amount !== null) form.amount = yuan(pre.amount);
+    if (pre.bank_account_id) {
+      form.method = "bank";
+      form.bank_account_id = pre.bank_account_id;
+    }
+  }
 }
 
 /** 只檢查必填與金額是整數；能不能沖、會不會超過，由後端判斷並回白話訊息。 */
@@ -198,6 +211,7 @@ function buildBody(): Record<string, unknown> | string {
     body.check_due_date = form.check_due_date;
   }
   if (form.notes.trim()) body.notes = form.notes.trim();
+  if (isNew.value && bankLine.value) body.bank_line_id = bankLine.value.bank_line_id;
   return body;
 }
 
@@ -244,6 +258,9 @@ async function reload(): Promise<void> {
 }
 
 watch(docId, () => void reload());
+watch(() => route.query.bank_line_id, () => {
+  if (isNew.value) resetForm();
+});
 onMounted(() => {
   void reload();
   fetchMoneyOptions()
@@ -312,6 +329,7 @@ const allocLink = (a: { doc_kind?: string | null; doc_id?: string | null }) => (
 
     <section v-if="showForm && (isNew || doc)" class="ppage__section">
       <h2 v-if="!isNew" class="ppage__section-title">修改</h2>
+      <p v-if="bankLine" class="money-note" role="note" :data-testid="`${cfg.testid}-bank-line`">這張單是從銀行對帳的明細開的：日期、金額和銀行帳戶已經帶入。存檔並確認之後，那筆明細就算對上了。</p>
       <form class="money-form" novalidate :data-testid="`${cfg.testid}-form`" @submit.prevent="submit">
         <label class="field">
           <span class="field__label">日期 *</span>
