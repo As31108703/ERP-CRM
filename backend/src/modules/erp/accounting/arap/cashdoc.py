@@ -19,6 +19,7 @@ from src.core.problem import Problem
 from src.modules.erp import date_guard
 from src.modules.erp.accounting.arap import common
 from src.modules.erp.accounting.arap.entity import CheckRow
+from src.modules.erp.accounting.archive import attachments
 from src.modules.erp.accounting.voucher import messages, open_items
 from src.modules.erp.accounting.voucher import service as voucher_service
 from src.modules.erp.accounting.voucher.entity import OpenItemRow, VoucherLineRow
@@ -89,6 +90,8 @@ class CashSpec:
     # 錢那一邊與匯費、多收多付的分錄
     money_lines: LinesFn
     excess_label: Callable[[Any, int], str | None]
+    # 原始憑證附件的擁有者種類（`archive.attachments`）
+    attachment_owner: str
 
 
 # --- 解析 -------------------------------------------------------------------------------------
@@ -488,8 +491,7 @@ def out(ctx: CommandContext, spec: CashSpec, doc: Any) -> dict[str, Any]:
             "excess_label": spec.excess_label(doc, excess),
             "bank_line_id": str(doc.bank_line_id) if doc.bank_line_id else None,
             "vouchers": common.vouchers_of(ctx.db, company_id, spec.kind, doc.id),
-            # 附件由附件的 Task（Task 10）接上；收付款單目前沒有附件
-            "attachments": [],
+            "attachments": attachments.of_owner(ctx.db, company_id, spec.attachment_owner, doc.id),
         }
     )
     return data

@@ -115,6 +115,7 @@ SPEC = cashdoc.CashSpec(
     exceeds_message=_exceeds_message,
     money_lines=_money_lines,
     excess_label=_excess_label,
+    attachment_owner="payment",
 )
 
 

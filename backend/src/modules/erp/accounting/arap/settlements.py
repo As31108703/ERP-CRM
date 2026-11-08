@@ -26,6 +26,7 @@ from sqlalchemy import select
 from src.core.problem import Problem
 from src.modules.erp.accounting.arap import common
 from src.modules.erp.accounting.arap.entity import SettlementItemRow, SettlementRow
+from src.modules.erp.accounting.archive import attachments
 from src.modules.erp.accounting.coa.service import RoleAccounts
 from src.modules.erp.accounting.voucher import messages, open_items
 from src.modules.erp.accounting.voucher import service as voucher_service
@@ -349,6 +350,11 @@ def out(ctx: CommandContext, doc: SettlementRow) -> dict[str, Any]:
             "difference_reason_label": DIFFERENCE_REASONS[reason].label if reason else None,
             "reason": doc.reason,
             "attachment_ids": list(doc.attachment_ids or []),
+            "attachments": (
+                attachments.of_owner(ctx.db, doc.workspace_id, BAD_DEBT, doc.id)
+                if doc.kind == BAD_DEBT
+                else []
+            ),
             "vouchers": common.vouchers_of(ctx.db, doc.workspace_id, KIND, doc.id),
         }
     )

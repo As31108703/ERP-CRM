@@ -40,6 +40,8 @@ class AppConfig(BaseModel):
     # 報表 PDF 的中文字型（Docker 映像安裝 fonts-arphic-uming）；檔案不存在時改用
     # reportlab 內建的 CID 字型 MSung-Light
     pdf_font: str = "/usr/share/fonts/truetype/arphic/uming.ttc"
+    # 上傳檔案（例如原始憑證附件）的存放目錄；容器內掛 volume，不進資料庫也不進版控
+    storage_dir: str = "/data/storage"
 
     @field_validator("public_url")
     @classmethod

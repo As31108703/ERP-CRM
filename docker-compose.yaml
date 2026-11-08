@@ -45,6 +45,9 @@ services:
     environment:
       DATABASE__HOST: db
       DATABASE__PORT: 5432
+    # 上傳的檔案（原始憑證附件）存在主機的 ./data/storage（data/ 不進版控）
+    volumes:
+      - ./data/storage:/data/storage
     healthcheck: *backend-healthcheck
     depends_on:
       db:
@@ -64,6 +67,8 @@ services:
     environment:
       DATABASE__HOST: db
       DATABASE__PORT: 5432
+    volumes:
+      - ./data/storage:/data/storage
     depends_on:
       db:
         condition: service_healthy

@@ -36,6 +36,7 @@ const { doc, loadError, error, notice, load, run, editable, secondary } = useMon
 const categories = shallowRef<ExpenseCategory[]>([]);
 const categoriesError = ref<ApiError | null>(null);
 const invoiceFormats = shallowRef<AccOption[]>([]);
+const deductionCodes = shallowRef<AccOption[]>([]);
 const banks = shallowRef<BankAccountOut[]>([]);
 const banksFailed = ref(false);
 
@@ -46,6 +47,8 @@ const blankForm = () => ({
   amount: "",
   has_invoice: false,
   invoice_format: "",
+  /** 發票能不能扣抵（後端選項的值；預設是選項的第一個）。 */
+  deduction_code: deductionCodes.value[0]?.value ?? "",
   invoice_no: "",
   seller_tax_id: "",
   paid: true,
@@ -69,6 +72,7 @@ function fillFrom(d: ExpenseOut): void {
   form.amount = yuan(d.amount);
   form.has_invoice = d.evidence === "invoice";
   form.invoice_format = d.invoice_format ?? "";
+  form.deduction_code = d.deduction_code ?? deductionCodes.value[0]?.value ?? "";
   form.invoice_no = d.invoice_no ?? "";
   form.seller_tax_id = d.seller_tax_id ?? "";
   form.paid = d.paid === "paid";
@@ -102,6 +106,8 @@ function buildBody(): Record<string, unknown> | string {
     body.invoice_no = form.invoice_no.trim();
     body.seller_tax_id = form.seller_tax_id.trim();
     body.invoice_format = form.invoice_format;
+    const deduction = form.deduction_code || deductionCodes.value[0]?.value;
+    if (deduction) body.deduction_code = deduction;
   }
   if (form.paid) {
     if (!form.pay_from) return "請選擇從哪個帳戶付的。";
@@ -220,8 +226,15 @@ onMounted(() => {
     .then((c) => (categories.value = c))
     .catch((err) => (categoriesError.value = asApiError(err, "讀不到費用類別，請稍後再試。")));
   fetchMoneyOptions()
-    .then((o) => (invoiceFormats.value = o.invoice_formats))
-    .catch(() => (invoiceFormats.value = []));
+    .then((o) => {
+      invoiceFormats.value = o.invoice_formats;
+      deductionCodes.value = o.deduction_codes;
+      if (!form.deduction_code) form.deduction_code = o.deduction_codes[0]?.value ?? "";
+    })
+    .catch(() => {
+      invoiceFormats.value = [];
+      deductionCodes.value = [];
+    });
   fetchBankAccounts()
     .then((r) => (banks.value = (r.items ?? []).filter((b) => !b.archived_at)))
     .catch(() => {
@@ -257,7 +270,7 @@ const optionText = (c: ExpenseCategory) => (c.explanation ? `${c.label}：${c.ex
           <dd><span class="num">{{ yuan(doc.amount) }}</span> 元</dd>
           <template v-if="doc.invoice_no">
             <dt>發票</dt>
-            <dd>{{ doc.invoice_no }}<template v-if="doc.invoice_format_label">（{{ doc.invoice_format_label }}）</template><template v-if="doc.seller_tax_id"> · 賣方 {{ doc.seller_tax_id }}</template></dd>
+            <dd>{{ doc.invoice_no }}<template v-if="doc.invoice_format_label">（{{ doc.invoice_format_label }}）</template><template v-if="doc.seller_tax_id"> · 賣方 {{ doc.seller_tax_id }}</template><template v-if="doc.deduction_label"> · {{ doc.deduction_label }}</template></dd>
           </template>
           <dt>付款</dt>
           <dd>{{ doc.payment_label }}</dd>
@@ -317,6 +330,12 @@ const optionText = (c: ExpenseCategory) => (c.explanation ? `${c.label}：${c.ex
             <select v-model="form.invoice_format" data-testid="expense-invoice-format">
               <option value="">（請選擇）</option>
               <option v-for="o in invoiceFormats" :key="o.value" :value="o.value">{{ o.label }}</option>
+            </select>
+          </label>
+          <label v-if="deductionCodes.length" class="field money-form__wide">
+            <span class="field__label">稅額能不能扣抵</span>
+            <select v-model="form.deduction_code" data-testid="expense-deduction">
+              <option v-for="o in deductionCodes" :key="o.value" :value="o.value">{{ o.label }}</option>
             </select>
           </label>
         </template>
