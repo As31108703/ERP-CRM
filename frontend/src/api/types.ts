@@ -842,3 +842,79 @@ export interface DailyReport {
   /** 報表的欄位說明（後端 `daily_report.FOOTNOTE`，XLSX 最後一列同一句）。 */
   footnote: string | null;
 }
+
+/* ── 會計（SP3）──────────────────────────────────────────── */
+
+/** 科目表的一列（`GET /api/v1/accounting/accounts` 的 `items`；後端 `api.chart` 加上餘額）。 */
+export interface AccountOut {
+  id: string;
+  code: string;
+  name: string;
+  parent_id: string | null;
+  category: string;
+  /** 類別的白話名稱（後端定義；前端不另存對照表）。 */
+  category_label?: string | null;
+  normal_side: "debit" | "credit";
+  postable: boolean;
+  system_roles: string[];
+  system_role: string | null;
+  cost_class: string | null;
+  requires_party: boolean;
+  explanation: string | null;
+  archived: boolean;
+  /** 官方科目表的代碼；有值時名稱不能改。 */
+  template_code?: string | null;
+  /** 目前餘額（整數元）。 */
+  balance?: number;
+  /** 修改與封存送 `If-Match-Record` 用。 */
+  row_version?: number;
+}
+
+/** 官方科目表中尚未加入的科目（`GET /api/v1/accounting/accounts/standard?q=`）。 */
+export interface StandardAccountOut {
+  code: string;
+  name: string;
+  level?: number;
+}
+
+/** 銀行帳戶（`GET /api/v1/accounting/bank-accounts`）。 */
+export interface BankAccountOut {
+  id: string;
+  bank_code: string;
+  branch_code: string | null;
+  /** 後端只留數字。 */
+  account_no: string;
+  display_name: string;
+  account_id: string;
+  /** 自動建立的科目代碼與名稱（例如 1113-01）。 */
+  account_code?: string | null;
+  opening_date: string | null;
+  archived_at: string | null;
+  row_version: number;
+}
+
+/** 會計設定（`GET /api/v1/accounting/settings`）。 */
+export interface AccSettingsOut {
+  coa_template: string;
+  coa_template_label?: string | null;
+  fiscal_start_month: number;
+  vat_cycle: string;
+  require_review_before_close: boolean;
+  opening_skipped: boolean;
+  row_version: number;
+  fiscal_year_locked: boolean;
+  vat_cycle_locked: boolean;
+}
+
+/** 工作流程卡片的一步（月結、營業稅、年結、開帳）。 */
+export interface WorkflowStep {
+  key: string;
+  title: string;
+  why: string;
+  status: "done" | "todo" | "blocked" | "warn";
+  /** 狀態的白話名稱（後端一律提供；前端不存狀態名稱表）。 */
+  status_label: string;
+  required: boolean;
+  summary: string;
+  fix?: { label: string; to: string } | null;
+}

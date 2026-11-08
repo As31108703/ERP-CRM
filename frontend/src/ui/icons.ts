@@ -28,6 +28,8 @@ export const ICONS: Record<string, string> = {
   audit: "M9 4h6v3H9zM7 5H5v16h14V5h-2M8 11h8m-8 4h8m-8 4h5",
   firm: "M4 8h16v12H4zM9 8V5h6v3M4 13h16",
   clients: "M4 5h16M4 12h16M4 19h10",
+  money: "M3 6h18v12H3zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6ZM6 9v.01M18 15v.01",
+  accounting: "M6 3h12v18H6zM9 7h6M9 11h6M9 15h3",
   appearance: "M12 3v2m0 14v2M5.6 5.6l1.4 1.4m10 10 1.4 1.4M3 12h2m14 0h2M5.6 18.4 7 17M17 7l1.4-1.4M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z",
 };
 
