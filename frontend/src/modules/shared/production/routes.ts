@@ -63,6 +63,11 @@ export const ERP_ROUTES: ErpRoute[] = [
   { path: "/erp/manufacturing/daily-report", name: "erp-mfg-daily-report", title: "生產日報表", permission: "manufacturing:read", module: "manufacturing", component: () => import("../../manufacturing/production/DailyReportPage.vue") },
   { path: "/erp/accounting/accounts", name: "erp-acc-accounts", title: "科目表", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/AccountsPage.vue") },
   { path: "/erp/accounting/bank-accounts", name: "erp-acc-bank-accounts", title: "銀行帳戶", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/BankAccountsPage.vue") },
+  { path: "/erp/accounting/vouchers", name: "erp-acc-vouchers", title: "傳票", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/VouchersPage.vue") },
+  { path: "/erp/accounting/vouchers/new", name: "erp-acc-voucher-new", title: "新增傳票", permission: "accounting:write", module: "accounting", component: () => import("../../accounting/production/VoucherPage.vue") },
+  { path: "/erp/accounting/vouchers/:id", name: "erp-acc-voucher", title: "傳票", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/VoucherPage.vue") },
+  { path: "/erp/accounting/posting-pending", name: "erp-acc-posting-pending", title: "入帳待處理", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/PostingPendingPage.vue") },
+  { path: "/erp/accounting/opening", name: "erp-acc-opening", title: "期初餘額", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/OpeningWizardPage.vue") },
   { path: "/erp/accounting/settings", name: "erp-acc-settings", title: "會計設定", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/AccountingSettingsPage.vue") },
 ];
 
@@ -109,6 +114,7 @@ export const ERP_NAV: ErpNavItem[] = [
   { key: "erp-money-dashboard", label: "老闆看板", to: "/erp/money/dashboard", permission: "accounting:read", module: "accounting", group: "money", icon: "reports" },
   // 會計（記帳士與會計預設展開，其他角色預設收合）
   { key: "erp-acc-vouchers", label: "傳票", to: "/erp/accounting/vouchers", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },
+  { key: "erp-acc-posting-pending", label: "入帳待處理", to: "/erp/accounting/posting-pending", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },
   { key: "erp-acc-books", label: "帳簿", to: "/erp/accounting/books/journal", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },
   { key: "erp-acc-reports", label: "報表", to: "/erp/accounting/reports/trial-balance", permission: "accounting:read", module: "accounting", group: "accounting", icon: "reports" },
   { key: "erp-acc-closing", label: "月結", to: "/erp/accounting/closing", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },
@@ -116,6 +122,7 @@ export const ERP_NAV: ErpNavItem[] = [
   { key: "erp-acc-year-close", label: "年結", to: "/erp/accounting/year-close", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },
   { key: "erp-acc-accounts", label: "科目表", to: "/erp/accounting/accounts", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },
   { key: "erp-acc-bank-accounts", label: "銀行帳戶", to: "/erp/accounting/bank-accounts", permission: "accounting:read", module: "accounting", group: "accounting", icon: "money" },
+  { key: "erp-acc-opening", label: "期初餘額", to: "/erp/accounting/opening", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },
   { key: "erp-acc-settings", label: "會計設定", to: "/erp/accounting/settings", permission: "accounting:read", module: "accounting", group: "accounting", icon: "settings" },
 ];
 
@@ -160,6 +167,7 @@ export const DOC_PATHS: Record<string, string> = {
   mfg_issue: "/erp/manufacturing/issues",
   mfg_material_return: "/erp/manufacturing/returns",
   mfg_fg_receipt: "/erp/manufacturing/fg-receipts",
+  acc_voucher: "/erp/accounting/vouchers",
 };
 
 export function docPath(kind: string, id: string): string | null {

@@ -49,7 +49,7 @@ describe("accounting shared", () => {
     const toggle = nav.wrapper.get("[data-testid=nav-group-accounting-toggle]");
     expect(toggle.attributes("aria-expanded")).toBe("false");
     expect(nav.group("accounting").get("ul").classes()).toContain("rail__list--collapsed");
-    expect(nav.labels("accounting")).toEqual(["傳票", "帳簿", "報表", "月結", "營業稅", "年結", "科目表", "銀行帳戶", "會計設定"]);
+    expect(nav.labels("accounting")).toEqual(["傳票", "入帳待處理", "帳簿", "報表", "月結", "營業稅", "年結", "科目表", "銀行帳戶", "期初餘額", "會計設定"]);
     // 使用者展開後記在瀏覽器
     await toggle.trigger("click");
     expect(toggle.attributes("aria-expanded")).toBe("true");

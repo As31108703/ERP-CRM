@@ -54,6 +54,10 @@ import "../src/modules/manufacturing/production/DailyReportPrint.vue";
 import "../src/modules/accounting/production/AccountsPage.vue";
 import "../src/modules/accounting/production/BankAccountsPage.vue";
 import "../src/modules/accounting/production/AccountingSettingsPage.vue";
+import "../src/modules/accounting/production/VouchersPage.vue";
+import "../src/modules/accounting/production/VoucherPage.vue";
+import "../src/modules/accounting/production/PostingPendingPage.vue";
+import "../src/modules/accounting/production/OpeningWizardPage.vue";
 
 export { C1, C2 };
 export const F1 = "33333333-3333-4333-8333-333333333333";
@@ -88,6 +92,8 @@ export function roleView(role: keyof typeof PERMS, companyId = C1, csrf = "csrf-
     modules,
     guide: null,
     csrf,
+    // 後端依角色算好的預設展開分組（SP3 Task 1 契約）
+    nav_open_groups: role === "bookkeeper" || role === "accountant" ? ["accounting"] : [],
   };
 }
 

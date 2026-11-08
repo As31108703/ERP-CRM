@@ -281,6 +281,13 @@ describe("chart of accounts", () => {
     await wrapper.get("[data-testid=bank-archive-b1]").trigger("click");
     expect(wrapper.find("[data-testid=bank-archive-confirm-b1]").exists()).toBe(true);
     expect(callsTo(fetchMock, "/api/v1/accounting/bank-accounts/b1/archive")).toHaveLength(0);
+    // 按「取消」：確認按鈕收起來，也不送出
+    await wrapper.get("[data-testid=bank-archive-cancel-b1]").trigger("click");
+    expect(wrapper.find("[data-testid=bank-archive-confirm-b1]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=bank-archive-b1]").exists()).toBe(true);
+    await settle();
+    expect(callsTo(fetchMock, "/api/v1/accounting/bank-accounts/b1/archive")).toHaveLength(0);
+    await wrapper.get("[data-testid=bank-archive-b1]").trigger("click");
     await wrapper.get("[data-testid=bank-archive-confirm-b1]").trigger("click");
     await settle();
     const [call] = callsTo(fetchMock, "/api/v1/accounting/bank-accounts/b1/archive");

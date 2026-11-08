@@ -55,11 +55,13 @@ export type AccRoleOption = AccOption;
 export interface AccOptions {
   account_roles: AccRoleOption[];
   vat_cycles: AccOption[];
+  /** 傳票狀態（草稿、已過帳、已作廢等），給傳票清單篩選用（Task 8 加入）。 */
+  voucher_statuses: AccOption[];
 }
 
 export async function fetchAccOptions(): Promise<AccOptions> {
   const res = await get<Partial<AccOptions>>(ACC_API.options);
-  return { account_roles: res.account_roles ?? [], vat_cycles: res.vat_cycles ?? [] };
+  return { account_roles: res.account_roles ?? [], vat_cycles: res.vat_cycles ?? [], voucher_statuses: res.voucher_statuses ?? [] };
 }
 
 /** 科目顯示為「代碼 名稱」。 */
