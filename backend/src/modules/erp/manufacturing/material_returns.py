@@ -76,8 +76,11 @@ def _check_limits(
     ctx: CommandContext,
     rows: list[MaterialReturnLineRow],
     materials: dict[uuid.UUID, WoMaterialRow],
+    wo: WorkOrderRow,
 ) -> None:
-    """同一項材料的退料量合計不能超過 `已領 − 已退`，否則 422 return_qty_exceeds。"""
+    """同一項材料的退料量合計不能超過 `已領 − 已退`；批號商品每個批號也不能超過這張工單
+    從該批號領出未退的量（`work_orders.taken_lots`），否則 422 return_qty_exceeds。"""
+    _check_lot_limits(ctx, rows, wo)
     totals: dict[uuid.UUID, Decimal] = {}
     for r in rows:
         totals[r.wo_material_id] = totals.get(r.wo_material_id, Decimal(0)) + Decimal(r.qty)
@@ -95,6 +98,37 @@ def _check_limits(
                 detail={
                     "item_id": str(item.id),
                     "returnable": format_qty(max(left, Decimal(0))),
+                    "requested": format_qty(qty),
+                },
+            )
+
+
+def _check_lot_limits(
+    ctx: CommandContext, rows: list[MaterialReturnLineRow], wo: WorkOrderRow
+) -> None:
+    by_lot: dict[tuple[uuid.UUID, str], Decimal] = {}
+    for r in rows:
+        if r.lot_no:
+            key = (r.item_id, r.lot_no)
+            by_lot[key] = by_lot.get(key, Decimal(0)) + Decimal(r.qty)
+    if not by_lot:
+        return
+    taken = work_orders.taken_lots(ctx, wo)
+    for (item_id, lot_no), qty in by_lot.items():
+        found = lots.find_lot(ctx.db, wo.workspace_id, item_id, lot_no)
+        left = taken.get(item_id, {}).get(found.id, Decimal(0)) if found else Decimal(0)
+        if qty > left:
+            item = dl.any_item(ctx, item_id)
+            raise Problem(
+                422,
+                "return_qty_exceeds",
+                f"『{item.name}』批號 {lot_no} 這張工單領出未退只有 {format_qty(left)} "
+                f"{item.stock_unit}，這張要退 {format_qty(qty)} {item.stock_unit}。"
+                "請把退料數量改小或改用其他批號",
+                detail={
+                    "item_id": str(item.id),
+                    "lot_no": lot_no,
+                    "returnable": format_qty(left),
                     "requested": format_qty(qty),
                 },
             )
@@ -125,7 +159,7 @@ def _lines(
                 lot_no=lot_no,
             )
         )
-    _check_limits(ctx, out, materials)
+    _check_limits(ctx, out, materials, wo)
     return out
 
 
@@ -221,7 +255,7 @@ def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
     materials = issues.materials_by_id(ctx, wo)
     for line in rows:
         issues.material_of(materials, line.wo_material_id)
-    _check_limits(ctx, rows, materials)
+    _check_limits(ctx, rows, materials, wo)
     moves: list[ledger.MoveIn] = []
     for line in rows:
         item = dl.any_item(ctx, line.item_id)

@@ -475,3 +475,25 @@ def test_returnable_lots(owner: ErpUser):
         },
     )
     assert error(res) == (404, "lot_missing")
+
+
+def test_return_lot_cannot_exceed_issued_from_that_lot(owner: ErpUser):
+    """批號材料退料：同一個批號退回的量不能超過這張工單從該批號領出未退的量（即使材料總量還夠）。"""
+    owner.ready("manufacturing")
+    main = owner.main_warehouse()
+    year = owner.opening_date()[:4]
+    fg = owner.item("成品", item_type="finished")
+    glue = owner.item("膠水", item_type="material", lot_tracked=True)
+    owner.bom(fg, [_line(glue, "1", backflush=False)])
+    owner.stock(glue, main, "2", lot_no="EARLY", expiry_date=f"{year}-11-20")
+    owner.stock(glue, main, "5", lot_no="LATE", expiry_date=f"{year}-12-31")
+    wo = owner.work_order(fg, "3")
+    owner.issue(wo)  # FEFO：EARLY 2、LATE 1
+    glue_id = _material(owner, wo, glue)["id"]
+    res = owner.post(
+        MAT_RETURNS,
+        {"work_order_id": wo, "lines": [{"wo_material_id": glue_id, "qty": "2", "lot_no": "LATE"}]},
+    )
+    assert error(res) == (422, "return_qty_exceeds"), res.text
+    assert res.json()["error"]["detail"]["lot_no"] == "LATE"
+    assert res.json()["error"]["detail"]["returnable"] == "1"
