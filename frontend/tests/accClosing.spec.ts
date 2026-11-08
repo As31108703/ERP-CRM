@@ -109,6 +109,33 @@ describe("month close", () => {
     expect(router.currentRoute.value.path).toBe("/erp/costing/close");
   });
 
+  it("draft reasons with a kind link to that kind's list page", async () => {
+    stubApi(
+      base("owner", {
+        [PAGE]: month({
+          steps: sevenSteps({
+            documents: {
+              reasons: [
+                { text: "1 張進貨單草稿（後端）", link: null, kind: "pur_receipt" },
+                { text: "1 張不認得的單據草稿（後端）", link: null, kind: "no_such_kind" },
+                { text: "還有 2 筆入帳失敗（後端）", link: "/erp/accounting/posting-pending", kind: null },
+              ],
+            },
+          }),
+        }),
+      }),
+    );
+    const { wrapper } = await mountApp(`/erp/accounting/closing/${P}`);
+    const list = wrapper.get("[data-testid=close-steps-reasons-documents]");
+    const links = list.findAll("a");
+    expect(links.map((a) => [a.text(), a.attributes("href")])).toEqual([
+      ["1 張進貨單草稿（後端）", "/erp/purchasing/receipts"],
+      ["還有 2 筆入帳失敗（後端）", "/erp/accounting/posting-pending"],
+    ]);
+    // 沒登記的單據種類只顯示文字
+    expect(list.text()).toContain("1 張不認得的單據草稿（後端）");
+  });
+
   it("drafts acknowledgement", async () => {
     let acked = false;
     const fetchFn = stubApi(

@@ -23,6 +23,17 @@ BOOKKEEPER = "bookkeeper"
 
 _ALL = (OWNER, ACCOUNTANT, SALES, WAREHOUSE, BOOKKEEPER)
 
+# 角色的白話名稱（後端定義；例如月結記下「記帳士 王小明」）
+ROLE_LABELS: dict[str, str] = {
+    OWNER: "老闆",
+    ACCOUNTANT: "會計",
+    SALES: "業務",
+    WAREHOUSE: "倉管",
+    BOOKKEEPER: "記帳士",
+}
+# 同一個人有幾個角色時，月結記錄哪一個身分（產品規則：委任的記帳士優先，其次老闆、會計）
+CLOSE_ROLE_ORDER: tuple[str, ...] = (BOOKKEEPER, OWNER, ACCOUNTANT)
+
 
 def _granted(*roles: str) -> set[str]:
     return set(roles)

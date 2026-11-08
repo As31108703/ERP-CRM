@@ -1313,6 +1313,8 @@ export interface DashboardOut {
 export interface CloseReason {
   text: string;
   link?: string | null;
+  /** 單據種類（例如業務草稿的 `pur_receipt`）：沒有 `link` 時連到該種單據的清單頁。 */
+  kind?: string | null;
 }
 
 /** 月結步驟的「日後處理」勾選：`label` 是要勾選確認的事。 */

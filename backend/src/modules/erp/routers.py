@@ -12,6 +12,7 @@ from src.modules.erp.accounting.arap.router import router as accounting_arap_rou
 from src.modules.erp.accounting.archive.attachments_router import (
     router as accounting_attachments_router,
 )
+from src.modules.erp.accounting.closing.router import router as accounting_closing_router
 from src.modules.erp.accounting.coa.router import router as accounting_coa_router
 from src.modules.erp.accounting.expense.router import router as accounting_expense_router
 from src.modules.erp.accounting.ledger.router import router as accounting_ledger_router
@@ -88,4 +89,6 @@ ROUTERS: list[APIRouter] = [
     accounting_expense_router,
     accounting_input_docs_router,
     accounting_attachments_router,
+    # 會計（子專案 3）：月結（步驟、結帳鎖定、重新開啟、勾選日後處理）
+    accounting_closing_router,
 ]

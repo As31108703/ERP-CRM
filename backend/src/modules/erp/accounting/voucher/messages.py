@@ -45,6 +45,8 @@ KIND_LABELS: dict[str, str] = {
 }
 
 PARTY_KINDS = ("customer", "supplier", "channel")
+# 往來對象種類的白話名稱（例如月結提醒「客戶 好客商行 溢付…」「通路 momo 溢付…」）
+PARTY_KIND_LABELS: dict[str, str] = {"customer": "客戶", "supplier": "供應商", "channel": "通路"}
 # 沖回、調整、作廢草稿的原因上限（字）
 REASON_MAX = 150
 
@@ -105,11 +107,16 @@ def voucher_locked(row: AccPeriodRow, next_month: str) -> str:
     )
 
 
+def reopen_contact(row: AccPeriodRow) -> str:
+    """誰能重新開啟這個月份：記帳士結的找記帳士，其他找老闆（會計沒有重新開啟的權限）。"""
+    return "記帳士" if row.locked_by_role == BOOKKEEPER else "老闆"
+
+
 def doc_locked(row: AccPeriodRow) -> str:
     """子專案 2 的單據記在已鎖定的期間：「11 月已經結帳（記帳士 王小明，12/05）。要補 11 月的
     單據，請聯絡記帳士重新開啟 11 月」（鎖定者不是記帳士時為「聯絡老闆」）。"""
     month = month_label(row.period)
-    contact = "記帳士" if row.locked_by_role == BOOKKEEPER else "老闆"
+    contact = reopen_contact(row)
     return f"{month}已經結帳{_who(row)}。要補 {month}的單據，請聯絡{contact}重新開啟 {month}"
 
 

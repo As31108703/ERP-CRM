@@ -1,6 +1,10 @@
 """會計給其他模組呼叫的介面（藍圖 #25、#68 等）。其他模組只 import 這個檔案，不碰會計的內部。
 
 - `period_locked(db, company_id, yyyymm) -> bool`：總帳期間是否已鎖定（藍圖 #25）。
+- `period_locked_for_command(db, company_id, yyyymm) -> bool`：命令內的檢查，期間列加共享鎖
+  （`periods.locked_row`），與月結的 `FOR UPDATE` 互斥；成本結算重新開啟時用它（Task 13 I2）。
+- `reopen_contact(db, company_id, yyyymm) -> str | None`：誰能重新開啟這個已鎖定的月份
+  （「記帳士」或「老闆」）；沒有鎖定時 None。
 - `locked_message(db, company_id, yyyymm) -> str`：鎖定月份給子專案 2 單據的白話訊息（藍圖 #42），
   例如「11 月已經結帳（記帳士 王小明，12/05）。要補 11 月的單據，請聯絡記帳士重新開啟 11 月」。
 - `chart(db, company_id) -> list[dict]`：科目表（含封存的科目），每列 `id, code, name,
@@ -38,6 +42,18 @@ from src.platform.context import CommandContext
 def period_locked(db: Session, company_id: uuid.UUID, yyyymm: str) -> bool:
     """總帳期間是否已鎖定（`yyyymm`）。"""
     return _periods.is_locked(db, company_id, yyyymm)
+
+
+def period_locked_for_command(db: Session, company_id: uuid.UUID, yyyymm: str) -> bool:
+    return _periods.locked_row(db, company_id, yyyymm) is not None
+
+
+def reopen_contact(db: Session, company_id: uuid.UUID, yyyymm: str) -> str | None:
+    cid = company_id if isinstance(company_id, uuid.UUID) else uuid.UUID(str(company_id))
+    row = db.get(AccPeriodRow, {"company_id": cid, "period": yyyymm})
+    if row is None or row.status != _periods.LOCKED:
+        return None
+    return _messages.reopen_contact(row)
 
 
 def locked_message(db: Session, company_id: uuid.UUID, yyyymm: str) -> str:

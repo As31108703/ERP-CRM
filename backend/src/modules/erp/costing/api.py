@@ -5,6 +5,8 @@
 - `close_preconditions.register(name, fn, *, code=None)`：結算前置條件，`fn(db, company_id, yyyymm)`
   回傳不通過的原因（空清單表示通過）；檢查頁以 `{code, message}` 列出（`code` 預設為 `name`）。
   內建 `prior_closed`（代碼 `prior_month_open`，「上個月份尚未結算」）與 `no_negative_stock`。
+- `closed_payload(db, company_id, yyyymm)`：已結算月份的 `cost.period_closed` payload（金額是分，
+  含 `ending_inventory`、`wip_ending_minor`）；沒有結算時 None。給會計月結的數字檢查。
 - `estimates(db, company_id, item_ids)`：暫估單位成本（每庫存單位，分），只供畫面顯示毛利。
 - `doc_line_costs(db, company_id, doc_kind, doc_id, move_kinds)`：單據各明細的存貨金額增減。
 """
@@ -61,6 +63,16 @@ def period_status(db: Session, company_id: uuid.UUID | str, yyyymm: str) -> Stat
     if yyyymm < opening_month(db, company_id):
         return NOT_APPLICABLE
     return CLOSED if is_closed(db, company_id, yyyymm) else OPEN
+
+
+def closed_payload(db: Session, company_id: uuid.UUID | str, yyyymm: str) -> dict[str, Any] | None:
+    row = db.get(CostPeriodRow, {"workspace_id": _key(company_id), "yyyymm": yyyymm})
+    if row is None or row.status != CLOSED or row.close_event_id is None:
+        return None
+    payload = db.execute(
+        text("SELECT payload FROM evt_business_event WHERE id = :e"), {"e": row.close_event_id}
+    ).scalar()
+    return payload if isinstance(payload, dict) else None
 
 
 def last_closed(db: Session, company_id: uuid.UUID | str) -> str | None:

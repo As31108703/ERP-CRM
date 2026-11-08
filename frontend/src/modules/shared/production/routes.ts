@@ -216,6 +216,11 @@ export const DOC_PATHS: Record<string, string> = {
   acc_expense: "/erp/money/expenses",
 };
 
+/** 一種單據的清單頁（例如月結第 1 步「1 張進貨單草稿」連到進貨單清單）；沒登記的種類回 null。 */
+export function docListPath(kind: string | null | undefined): string | null {
+  return (kind && DOC_PATHS[kind]) || null;
+}
+
 export function docPath(kind: string, id: string): string | null {
   const base = DOC_PATHS[kind];
   return base ? `${base}/${encodeURIComponent(id)}` : null;
