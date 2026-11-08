@@ -4,8 +4,10 @@
 是那個科目，否則是身上有這個系統角色的科目（`system_roles`）。
 """
 
+from datetime import datetime
 from typing import Any
 
+import httpx
 from sqlalchemy import text
 
 from tests.erp.helpers import ErpUser
@@ -116,3 +118,55 @@ class AccUser(ErpUser):
         res = self.verb(VOUCHERS, voucher_id, "post")
         assert res.status_code == 200, res.text
         return voucher_id
+
+    # --- 傳票核心（Task 4） --------------------------------------------------------------
+
+    def books(self, opening: str = "2026-10-01", industry: str = "retail") -> str:
+        """建立公司並把開帳日設在 `opening`（測試用固定的月份，不受今天日期影響）。"""
+        company = self.ready_books(industry)
+        self.set_opening(opening)
+        return company
+
+    def voucher_body(
+        self, date: str, lines: list[VoucherLine], summary: str = "測試"
+    ) -> dict[str, Any]:
+        return {
+            "voucher_date": date,
+            "summary": summary,
+            "lines": [self.voucher_line(line) for line in lines],
+        }
+
+    def draft_voucher(self, date: str, lines: list[VoucherLine], summary: str = "測試") -> str:
+        return self.create_doc(VOUCHERS, self.voucher_body(date, lines, summary))
+
+    def try_post_voucher(
+        self, date: str, lines: list[VoucherLine], summary: str = "測試"
+    ) -> httpx.Response:
+        """建立草稿後過帳，回傳過帳的回應（給檢查錯誤的測試）。"""
+        voucher_id = self.draft_voucher(date, lines, summary)
+        return self.post(f"{VOUCHERS}/{voucher_id}/post", {})
+
+    def voucher(self, voucher_id: str) -> dict[str, Any]:
+        return self.doc(VOUCHERS, voucher_id)
+
+    def lock_period(
+        self,
+        period: str,
+        *,
+        label: str = "記帳士 王小明",
+        role: str | None = "bookkeeper",
+        at: datetime | None = None,
+    ) -> None:
+        """直接把總帳期間設為鎖定（月結的 Task 之前用）。`at` 預設為台北時間 12/05 10:00。"""
+        when = at or datetime.fromisoformat("2026-12-05T10:00:00+08:00")
+        with self.engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO acc_period (company_id, period, status, locked_at,"
+                    " locked_by_label, locked_by_role, updated_at)"
+                    " VALUES (:c, :p, 'locked', :at, :label, :role, now())"
+                    " ON CONFLICT (company_id, period) DO UPDATE SET status = 'locked',"
+                    " locked_at = :at, locked_by_label = :label, locked_by_role = :role"
+                ),
+                {"c": self.company_id, "p": period, "at": when, "label": label, "role": role},
+            )

@@ -81,12 +81,17 @@ def test_rules_from_official_table():
     assert templates.template_side("tw-112", "1199") == "credit"
     assert templates.template_side("tw-112", "4114-02") == "debit"
     assert templates.template_side("tw-117", "7111") == "credit"
-    # 可以加入的標準科目：四級項目；8 字頭只有 82（所得稅費用）之下
+    # 可以加入的標準科目：官方表中沒有下層項目的列；8 字頭只有 82（所得稅費用）之下
     for key in ("tw-112", "tw-117"):
         addable = {r.code for r in templates.standard_rows(key)}
         assert "8211" in addable and "7232" in addable
-        assert not {"86", "811", "831", "8411", "8412", "8711", "8761", "111", "234"} & addable
-        assert all(r.level == 4 for r in templates.standard_rows(key))
+        assert not {"86", "88", "811", "831", "8411", "8412", "8711", "8761", "111"} & addable
+        parents = templates.official_parents(key)
+        assert not {p for p in parents.values() if p is not None} & addable
+    # 沒有下層的三級項目也可以加入（不只四級）：112 版的 218、117 版的 234
+    assert "218" in {r.code for r in templates.standard_rows("tw-112")}
+    assert "234" not in {r.code for r in templates.standard_rows("tw-112")}  # 112 版有下層
+    assert "234" in {r.code for r in templates.standard_rows("tw-117")}
     parents = templates.official_parents("tw-112")
     assert (parents["1111"], parents["111"], parents["11-12"], parents["1"]) == (
         "111",
@@ -289,10 +294,14 @@ def test_archive_and_role_missing(acc_owner: AccUser, monkeypatch: pytest.Monkey
     assert acc_owner.account("7232")["normal_side"] == "credit"
     added = acc_owner.account("7232")
     monkeypatch.setitem(service._ledger, "has_entries", lambda _db, _c, a: str(a) == added["id"])
+    monkeypatch.setitem(
+        service._ledger, "accounts_with_entries", lambda _db, _c: {uuid.UUID(added["id"])}
+    )
     assert acc_owner.account("7232")["normal_side_editable"] is False
     res = acc_owner.patch(url, {"normal_side": "debit"}, record_version=added["row_version"])
     assert error(res) == (409, "account_has_balance")
     monkeypatch.setitem(service._ledger, "has_entries", lambda *_: False)
+    monkeypatch.setitem(service._ledger, "accounts_with_entries", lambda *_: set())
     # 範本科目的方向不能改
     cash = acc_owner.account("1111")
     res = acc_owner.patch(
@@ -467,9 +476,22 @@ def test_startup_check_rejects_shared_role_account(monkeypatch: pytest.MonkeyPat
         templates.check()
 
 
-@pytest.mark.xfail(reason="T4 registers ledger", strict=True)
+def test_add_childless_level3_standard_account(acc_owner: AccUser):
+    """官方表中沒有下層的三級項目（112 年度版的 218 應付建造合約款）可以加入並直接記帳。"""
+    acc_owner.ready_books()
+    standard = acc_owner.ok(acc_owner.get(f"{ACCOUNTS}/standard?q=218"))["items"]
+    assert {"code": "218", "name": "應付建造合約款", "level": 3} in standard
+    res = acc_owner.post(ACCOUNTS, {"template_code": "218"})
+    assert res.status_code == 200, res.text
+    added = acc_owner.account("218")
+    assert added["postable"] is True and added["level"] == 3 and added["template_code"] == "218"
+    assert added["parent_id"] == acc_owner.account("21-22")["id"]
+    # 有下層的項目仍不能加入
+    assert error(acc_owner.post(ACCOUNTS, {"template_code": "217"})) == (422, "payload_invalid")
+
+
 def test_ledger_registered():
-    """TODO(T4)：傳票核心登記 `service.register_ledger` 之後這個測試會通過，屆時拿掉 xfail。"""
+    """傳票核心在匯入時登記科目表的掛鉤（`accounting.module` 匯入時確認）。"""
     from src.modules.erp import routers  # noqa: F401  (匯入全部正式版模組)
 
     assert service.ledger_registered()

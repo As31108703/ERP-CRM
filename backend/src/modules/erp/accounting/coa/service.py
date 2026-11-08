@@ -5,8 +5,8 @@
   非 parent 角色自動移到新的子科目，避免角色留在不可入帳的科目上）。
 - 命令：`account.create`（新增子科目）、`account.add_standard`（加入標準科目）、
   `account.update`、`account.archive`、`account.move_role`。
-- 傳票的掛鉤：科目是否已有過帳明細、各科目目前餘額，由傳票的 Task 以 `register_ledger`
-  登記；登記之前一律視為沒有明細、餘額 0（見 `register_ledger` 的 TODO(T4)）。
+- 傳票的掛鉤：科目是否已有過帳明細、各科目目前餘額，由傳票核心（`voucher.balance`）以
+  `register_ledger` 登記（`accounting.module` 匯入時確認已登記）。
 """
 
 import re
@@ -49,6 +49,7 @@ audit.register_target("account", "會計科目")
 # --- 傳票的掛鉤 ---------------------------------------------------------------------------
 
 HasEntries = Callable[[Session, uuid.UUID, uuid.UUID], bool]
+AccountsWithEntries = Callable[[Session, uuid.UUID], set[uuid.UUID]]
 Balances = Callable[[Session, uuid.UUID], dict[uuid.UUID, int]]
 
 
@@ -56,32 +57,52 @@ def _no_entries(_db: Session, _company_id: uuid.UUID, _account_id: uuid.UUID) ->
     return False
 
 
+def _no_accounts(_db: Session, _company_id: uuid.UUID) -> set[uuid.UUID]:
+    return set()
+
+
 def _no_balances(_db: Session, _company_id: uuid.UUID) -> dict[uuid.UUID, int]:
     return {}
 
 
-_ledger: dict[str, Any] = {"has_entries": _no_entries, "balances": _no_balances}
+_ledger: dict[str, Any] = {
+    "has_entries": _no_entries,
+    "accounts_with_entries": _no_accounts,
+    "balances": _no_balances,
+}
 
 
-def register_ledger(*, has_entries: HasEntries, balances: Balances) -> None:
-    """傳票的 Task 登記：`has_entries(db, company_id, account_id)` 科目是否已有過帳明細；
-    `balances(db, company_id)` 各科目目前餘額（依科目正常餘額方向，整數元）。
-
-    TODO(T4)：傳票核心（Task 4）必須在匯入時呼叫這個函式，並以真的過帳傳票測試「已有傳票的
-    科目不能分細項、有餘額的科目與銀行帳戶不能封存、科目表的 balance」，再加上啟動時確認
-    已登記（`ledger_registered()`）。沒有登記之前預設值會讓這些檢查一律放行（fail open），
-    `tests/erp/accounting/test_coa.py::test_ledger_registered` 以 xfail 標記這件事。"""
+def register_ledger(
+    *,
+    has_entries: HasEntries,
+    balances: Balances,
+    accounts_with_entries: AccountsWithEntries,
+) -> None:
+    """傳票核心（`voucher.balance`）在匯入時登記：`has_entries(db, company_id, account_id)` 科目
+    是否已有過帳明細；`accounts_with_entries(db, company_id)` 已有過帳明細的全部科目（科目表清單
+    一次查完）；`balances(db, company_id)` 各科目目前餘額（依科目正常餘額方向，整數元）。
+    `accounting.module` 在匯入時確認已登記（`ledger_registered()`），否則拒絕啟動：沒有登記時
+    預設值會讓「已有傳票不能分細項、有餘額不能封存」的檢查一律放行。"""
     _ledger["has_entries"] = has_entries
+    _ledger["accounts_with_entries"] = accounts_with_entries
     _ledger["balances"] = balances
 
 
 def ledger_registered() -> bool:
-    """傳票的 Task 是否已經登記掛鉤（TODO(T4)）。"""
-    return _ledger["has_entries"] is not _no_entries and _ledger["balances"] is not _no_balances
+    """傳票核心是否已經登記掛鉤。"""
+    return (
+        _ledger["has_entries"] is not _no_entries
+        and _ledger["accounts_with_entries"] is not _no_accounts
+        and _ledger["balances"] is not _no_balances
+    )
 
 
 def has_entries(db: Session, company_id: uuid.UUID, account_id: uuid.UUID) -> bool:
     return _ledger["has_entries"](db, company_id, account_id)
+
+
+def accounts_with_entries(db: Session, company_id: uuid.UUID) -> set[uuid.UUID]:
+    return _ledger["accounts_with_entries"](db, company_id)
 
 
 def balances(db: Session, company_id: uuid.UUID) -> dict[uuid.UUID, int]:
@@ -356,8 +377,8 @@ def _template_key(ctx: CommandContext) -> str:
 
 
 def add_standard(ctx: CommandContext, body: dict[str, Any]) -> tuple[str, list[str]]:
-    """`account.add_standard {template_code}`：加入官方表的四級科目（名稱照官方）。官方的上一級
-    還不在科目表時一併加入。正常餘額方向先依類別，沒有過帳明細前可以在「修改科目」調整。"""
+    """`account.add_standard {template_code}`：加入官方表沒有下層項目的科目（名稱照官方）。
+    官方的上一級還不在科目表時一併加入。正常餘額方向先依類別，沒有過帳明細前可以在「修改科目」調整。"""
     if set(body) != {"template_code"} or not isinstance(body["template_code"], str):
         raise invalid("加入標準科目只要選一個官方科目表的代碼")
     key = _template_key(ctx)
@@ -466,16 +487,20 @@ def _preset_codes(db: Session, company_id: uuid.UUID) -> set[str]:
 
 
 def _side_editable(
-    db: Session, row: AccountRow, held: list[str], preset: set[str], linked_ids: set[uuid.UUID]
+    row: AccountRow,
+    held: list[str],
+    preset: set[str],
+    linked_ids: set[uuid.UUID],
+    entries: bool,
 ) -> bool:
     """正常餘額方向可以改：加入的標準科目或自己建的科目、未封存、身上沒有角色（角色決定
-    方向）、不是銀行或通路專用、還沒有過帳明細。"""
+    方向）、不是銀行或通路專用、還沒有過帳明細（`entries`）。"""
     return (
         row.archived_at is None
         and not held
         and row.code not in preset
         and row.id not in linked_ids
-        and not has_entries(db, row.company_id, row.id)
+        and not entries
     )
 
 
@@ -489,7 +514,7 @@ def _check_side_editable(db: Session, row: AccountRow) -> None:
             f"『{row.code} {row.name}』已經有傳票，正常餘額方向不能再改",
         )
     if not _side_editable(
-        db, row, held, _preset_codes(db, company_id), _linked_ids(db, company_id)
+        row, held, _preset_codes(db, company_id), _linked_ids(db, company_id), False
     ):
         raise invalid(
             "這個科目的正常餘額方向由範本或系統角色決定，不能修改；"
@@ -660,6 +685,7 @@ def chart(
     held = roles_by_account(db, cid)
     preset = _preset_codes(db, cid)
     linked_ids = _linked_ids(db, cid)
+    with_entries = accounts_with_entries(db, cid)
     out = []
     for a in all_accounts(db, cid):
         if not include_archived and a.archived_at is not None:
@@ -670,7 +696,9 @@ def chart(
                 a,
                 roles_here,
                 allows_children=a.archived_at is None and a.id not in linked_ids,
-                side_editable=_side_editable(db, a, roles_here, preset, linked_ids),
+                side_editable=_side_editable(
+                    a, roles_here, preset, linked_ids, a.id in with_entries
+                ),
             )
         )
     return out
