@@ -18,6 +18,8 @@
 （`accounting.voucher.messages`，與傳票輸出的 `*_label` 同一份定義）。
 `money_methods` 是收付款方式（`accounting.arap.common.METHOD_LABELS`，與收款單、付款單接受的
 值同一份定義）；`check_statuses` 是支票狀態（`accounting.arap.checks.STATUS_LABELS`）。
+`trial_balance_bases` 是試算表的計算方式（`accounting.ledger.books.BASIS_LABELS`，第一個是預設，
+與試算表接受的 `basis` 同一份定義）。
 """
 
 from typing import Any
@@ -28,6 +30,7 @@ from src.core.tax import TAX_TYPE_LABELS
 from src.modules.erp.accounting.arap import checks as arap_checks
 from src.modules.erp.accounting.arap import common as arap_common
 from src.modules.erp.accounting.coa import roles as account_roles
+from src.modules.erp.accounting.ledger import books as ledger_books
 from src.modules.erp.accounting.settings import VAT_CYCLE_LABELS
 from src.modules.erp.accounting.voucher import messages as voucher_messages
 from src.modules.erp.inventory import bundles, items
@@ -72,4 +75,5 @@ def read_options(ctx: CommandContext = Depends(company_read("company:read"))) ->
         "voucher_kinds": voucher_messages.options(voucher_messages.KIND_LABELS),
         "money_methods": voucher_messages.options(arap_common.METHOD_LABELS),
         "check_statuses": voucher_messages.options(arap_checks.STATUS_LABELS),
+        "trial_balance_bases": voucher_messages.options(ledger_books.BASIS_LABELS),
     }

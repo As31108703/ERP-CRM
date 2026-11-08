@@ -37,6 +37,9 @@ class AppConfig(BaseModel):
     default_company: str = "星軌示範商店"
     # None 表示依產業預設啟用的模組
     default_modules: list[str] | None = None
+    # 報表 PDF 的中文字型（Docker 映像安裝 fonts-arphic-uming）；檔案不存在時改用
+    # reportlab 內建的 CID 字型 MSung-Light
+    pdf_font: str = "/usr/share/fonts/truetype/arphic/uming.ttc"
 
     @field_validator("public_url")
     @classmethod
