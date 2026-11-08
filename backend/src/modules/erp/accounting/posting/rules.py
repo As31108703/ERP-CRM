@@ -127,7 +127,8 @@ Rule = Callable[[RuleInput], RuleOutput]
 # --- 共用 -------------------------------------------------------------------------------------
 
 
-def _partial(inp: RuleInput) -> bool:
+def is_partial(inp: RuleInput) -> bool:
+    """手動完成（`extra["partial"]`）：不檢查合計、缺少的金額當 0（月底成本規則也用）。"""
     return bool(inp.extra.get("partial"))
 
 
@@ -144,13 +145,13 @@ def incomplete(inp: RuleInput, what: str) -> Problem:
 
 
 def _require(inp: RuleInput, ok: bool, what: str) -> None:
-    if not ok and not _partial(inp):
+    if not ok and not is_partial(inp):
         raise incomplete(inp, what)
 
 
 def _amount(inp: RuleInput, value: object, what: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
-        if _partial(inp):
+        if is_partial(inp):
             return 0
         raise incomplete(inp, f"缺少{what}")
     return value
@@ -163,7 +164,7 @@ def _key(inp: RuleInput, source: object, key: str, what: str) -> int:
 
 def _sum(inp: RuleInput, source: object, what: str) -> int:
     if not isinstance(source, dict):
-        if _partial(inp):
+        if is_partial(inp):
             return 0
         raise incomplete(inp, f"缺少{what}")
     return sum(_amount(inp, v, what) for v in source.values())
@@ -179,7 +180,7 @@ def _has_amounts(source: object) -> bool:
 
 def _known(inp: RuleInput, source: dict[str, Any], key: str) -> bool:
     """手動完成（partial）時這個金額是否真的有給；一般模式一律 True（缺少時早已拋錯）。"""
-    return not _partial(inp) or _is_amount(source.get(key))
+    return not is_partial(inp) or _is_amount(source.get(key))
 
 
 def _uuid(value: object) -> uuid.UUID | None:
@@ -296,7 +297,7 @@ def _purchase_parts(inp: RuleInput) -> tuple[dict[str, int], int, list[str]]:
     warnings: list[str] = []
     diff = net - sum(ordered.values())
     # 手動完成時未稅合計缺少：不從明細推差額（否則最大的一列會被歸零）
-    if diff and not (_partial(inp) and not _has_amounts(p.get("net_by_tax"))):
+    if diff and not (is_partial(inp) and not _has_amounts(p.get("net_by_tax"))):
         if ordered:
             biggest = max(ordered, key=lambda r: abs(ordered[r]))
             ordered[biggest] += diff

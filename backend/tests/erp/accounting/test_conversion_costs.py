@@ -106,3 +106,35 @@ def test_reversed_manual_voucher_not_counted(acc_owner: AccUser, prod_engine: En
     )
     assert res.status_code == 200, res.text
     assert _defaults(prod_engine, owner.company_id) is None
+
+
+def test_three_equal_overhead_accounts_no_phantom_dollar(
+    acc_owner: AccUser, prod_engine: Engine, prod_settings: Settings
+):
+    """（審查 M1）製造費用 10,000 元分到三個發生額相同的製造費用科目（各 5,000）、同月原料領料
+    5,000 元：原料存貨恰好貸 5,000，製造費用各列合計 10,000，未分攤恰好 15,000 − 10,000 =
+    5,000。以分分配時是 3,333 × 3 = 9,999，尾差 1 元併到原料存貨，未分攤會變成 5,001。
+    （發生額相同又合計剛好 10,000 的整數元不存在，所以用 5,000 × 3。）"""
+    owner = acc_owner
+    company = owner.books(industry="manufacturing")
+    for code in ("5151", "5152", "5153"):
+        owner.post_voucher("2026-11-05", [(code, 5000, 0), ("cash", 0, 5000)])
+    payload = cost_payload(
+        issue_minor=500000,
+        issue_by_type=by_type(material=500000),
+        overhead_minor=1000000,
+        wip_ending_minor=1500000,
+    )
+    event = emit_test_event(prod_engine, prod_settings, company, COST, payload, occurred_on=NOV30)
+    consume_all(prod_engine, prod_settings)
+    [log] = posting_logs(prod_engine, event)
+    assert log["status"] == "posted", log
+    doc = owner.voucher(str(log["voucher_id"]))
+    by_code = {line["account"]["code"]: (line["debit"], line["credit"]) for line in doc["lines"]}
+    material = owner.role_account("inventory_material")["code"]
+    wip = owner.role_account("wip")["code"]
+    assert by_code[material] == (0, 5000)
+    assert by_code[wip] == (15000, 0)
+    assert sorted(by_code[c][1] for c in ("5151", "5152", "5153")) == [3333, 3333, 3334]
+    assert "尾差" not in doc["summary"]
+    assert _unallocated(prod_engine, company) == {"labor": 0, "overhead": 5000}

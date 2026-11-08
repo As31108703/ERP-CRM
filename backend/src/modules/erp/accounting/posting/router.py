@@ -7,7 +7,8 @@
   `period_locked` → `first_open`（「改記在 12 月」）、`reopen_month`（連到月結頁，需要
   `accounting:reopen`）、`retry`；`account_role_missing`／`account_not_postable`／
   `cost_class_missing`（月底成本傳票找不到直接人工或製造費用科目）→ `chart`（連到科目表）、
-  `retry`；`event_incomplete` → `complete_manually`（已經手動建立草稿時改為
+  `retry`（`cost_class_missing` 另加 `complete_manually`／`open_draft`）；`event_incomplete` →
+  `complete_manually`（已經手動建立草稿時改為
   `open_draft`，連到草稿）；其他（含非預期錯誤 `posting_error`）→ `retry` 加上
   `complete_manually`／`open_draft` 當備案（反向事件與沒有規則的型別沒有手動完成）。
   寫入的動作依目前身分過濾（`routes.may_run`）。
@@ -156,6 +157,9 @@ def _actions(
         out.append({"verb": "chart", "label": "前往科目表", "to": CHART_PATH})
         if write:
             out.append(retry_action)
+        if log.code == COST_CLASS_MISSING:
+            # 範本沒有工費科目時不一定能新增：另給手動完成（工費那組分錄由使用者補上）
+            out += _manual(ctx, event, draft_id)
     elif log.code == "event_incomplete":
         out += _manual(ctx, event, draft_id)
     else:
