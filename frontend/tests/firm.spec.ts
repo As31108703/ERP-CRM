@@ -68,7 +68,7 @@ describe("firm home", () => {
       "/api/health": PROD_HEALTH,
       "/api/v1/auth/me": firmSession(),
       [`/api/v1/firm/${F1}`]: FIRM_READ,
-      [`/api/v1/firm/${F1}/clients`]: CLIENTS,
+      [`/api/v1/firm/${F1}/clients?page=1`]: CLIENTS,
       "POST /api/v1/company/switch": { active_company_id: CLIENT, csrf: "csrf-client", roles: ["bookkeeper"] },
       "/api/v1/workspace/view": (_u: string, init: RequestInit) => json(200, roleView("bookkeeper", new Headers(init.headers).get("X-Company-Id") ?? "", "csrf-client")),
       "/api/v1/crm/records?collection=customers&limit=50": { items: [], next_cursor: null },
@@ -119,7 +119,7 @@ describe("losing a client", () => {
       "/api/v1/auth/me": firmSession({ active_company_id: CLIENT }),
       "/api/v1/workspace/view": () => json(404, { error: { code: "company_missing", message: "找不到公司" } }),
       [`/api/v1/firm/${F1}`]: FIRM_READ,
-      [`/api/v1/firm/${F1}/clients`]: { clients: [], outgoing: [] },
+      [`/api/v1/firm/${F1}/clients?page=1`]: { clients: [], outgoing: [] },
     });
     const { router } = await mountApp("/m/crm");
     await vi.waitFor(() => expect(router.currentRoute.value.path).toBe(`/firm/${F1}`), { timeout: 5000 });
@@ -151,7 +151,7 @@ describe("losing a client", () => {
       "/api/v1/auth/me": firmSession({ active_company_id: CLIENT }),
       "/api/v1/workspace/view": () => json(404, { error: { code: "company_missing", message: "找不到公司" } }),
       [`/api/v1/firm/${F1}`]: FIRM_READ,
-      [`/api/v1/firm/${F1}/clients`]: { clients: [], outgoing: [] },
+      [`/api/v1/firm/${F1}/clients?page=1`]: { clients: [], outgoing: [] },
     };
     stubApi(routes);
     const first = await mountApp("/m/crm");
@@ -323,7 +323,7 @@ describe("firm accounts", () => {
         return json(200, { firm: { id: F1, name: "大明記帳事務所", tax_id: null, created_at: "2026-11-01T00:00:00Z" }, role: "firm_owner" });
       },
       [`/api/v1/firm/${F1}`]: FIRM_READ,
-      [`/api/v1/firm/${F1}/clients`]: { clients: [], outgoing: [] },
+      [`/api/v1/firm/${F1}/clients?page=1`]: { clients: [], outgoing: [] },
     });
     const { wrapper, router } = await mountApp("/firm/new");
     await wrapper.get("[data-testid=firm-name]").setValue("大明記帳事務所");
@@ -341,7 +341,7 @@ describe("firm accounts", () => {
       "/api/v1/auth/me": session({ companies: [], active_company_id: null }),
       "POST /api/v1/firm/invitations/accept": { firm: { id: F1, name: "大明記帳事務所", tax_id: null, created_at: "2026-11-01T00:00:00Z" }, role: "firm_staff" },
       [`/api/v1/firm/${F1}`]: FIRM_READ,
-      [`/api/v1/firm/${F1}/clients`]: { clients: [] },
+      [`/api/v1/firm/${F1}/clients?page=1`]: { clients: [] },
     });
     const { wrapper } = await mountApp("/accept-firm-invite");
     expect(wrapper.text()).toContain("加入事務所");
