@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { useRouter } from "vue-router";
+import { RouterLink, useRouter } from "vue-router";
 import type { WorkflowStep } from "../../../../api/types";
 import StepProgress from "../../../../ui/StepProgress.vue";
+import { inAppPath as inApp } from "./links";
 
 /**
  * 工作流程卡片（月結、營業稅、年結、開帳）：上方是步驟進度，下面每一步說明「為什麼要做」、
  * 目前狀態（後端一律給的 `status_label`）與狀況說明（`summary`）；沒完成的步驟有「去處理」按鈕，導向後端給的 `fix.to`。
+ * 後端給了 `reasons`（例如月結沒通過的原因）時逐條列出，有站內連結的可以點過去處理。
  */
 const props = withDefaults(defineProps<{ title: string; steps: WorkflowStep[]; testid?: string }>(), { testid: "workflow" });
 const router = useRouter();
@@ -42,6 +44,12 @@ function go(step: WorkflowStep): void {
         </div>
         <p class="acc-wf__why" :data-testid="`${testid}-why-${s.key}`"><span class="acc-wf__why-label">為什麼要做：</span>{{ s.why }}</p>
         <p v-if="s.summary" class="acc-wf__summary">{{ s.summary }}</p>
+        <ul v-if="s.reasons?.length" class="acc-wf__reasons" :data-testid="`${testid}-reasons-${s.key}`">
+          <li v-for="(r, j) in s.reasons" :key="j">
+            <RouterLink v-if="inApp(r.link)" :to="inApp(r.link)!" class="acc-wf__link">{{ r.text }}</RouterLink>
+            <span v-else>{{ r.text }}</span>
+          </li>
+        </ul>
         <div v-if="s.fix && s.status !== 'done'" class="acc-wf__actions">
           <button
             type="button"
@@ -128,6 +136,16 @@ function go(step: WorkflowStep): void {
 }
 .acc-wf__why-label {
   color: var(--ink-faint);
+}
+.acc-wf__reasons {
+  margin: 0;
+  padding-left: 1.2em;
+  display: grid;
+  gap: 2px;
+  overflow-wrap: anywhere;
+}
+.acc-wf__link {
+  color: var(--accent);
 }
 .acc-wf__actions {
   display: flex;
