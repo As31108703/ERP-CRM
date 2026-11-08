@@ -1054,3 +1054,158 @@ export interface OpeningStatusOut {
   /** 可以做的事（後端依權限給）：`save` 儲存草稿、`post` 過帳開帳傳票、`skip` 沒有期初餘額。 */
   actions?: AccAction[];
 }
+
+/* ── 會計 SP3 Task 11：收款、付款、費用、欠款、支票 ─────────────── */
+
+/** 單據附加的原始憑證（照片、PDF）。 */
+export interface AttachmentRef {
+  id: string;
+  file_name: string;
+  mime: string;
+}
+
+/** 還沒沖完的應收或應付（`GET /api/v1/accounting/open-items`）。`open_amount` 與 `overdue` 由後端算好。 */
+export interface OpenItemOut {
+  id: string;
+  doc_kind: string | null;
+  doc_id: string | null;
+  doc_no: string | null;
+  doc_date: string;
+  due_date: string | null;
+  amount: number;
+  open_amount: number;
+  overdue: boolean;
+}
+
+/** 收款或付款要沖的一筆（送出與單據輸出共用）。 */
+export interface AllocationIn {
+  open_item_id: string;
+  amount: number;
+}
+
+export interface AllocationOut extends AllocationIn {
+  doc_no: string | null;
+  doc_kind?: string | null;
+  doc_id?: string | null;
+}
+
+/** 收款單、付款單（`/api/v1/accounting/receipts|payments/{id}`）。 */
+export interface CashDocOut extends DocOut {
+  party_kind: string | null;
+  party_id: string | null;
+  party_name: string | null;
+  method: string;
+  method_label: string;
+  bank_account_id: string | null;
+  bank_account_name?: string | null;
+  check_no: string | null;
+  check_due_date: string | null;
+  amount: number;
+  fee: number;
+  allocations: AllocationOut[];
+  /** 多收（多付）而記為預收（預付）的金額說明，後端組好。 */
+  excess_label?: string | null;
+  vouchers?: { id: string; doc_no: string | null }[];
+  attachments?: AttachmentRef[];
+}
+
+/** 費用類別（`GET /api/v1/accounting/expense-categories`），最近用過的在前面。 */
+export interface ExpenseCategory {
+  account_id: string;
+  label: string;
+  explanation: string | null;
+  recent: boolean;
+  /** 選這個類別時的說明（例如製造費用：「這筆會在月底分攤到工單成本」）。 */
+  hint?: string | null;
+}
+
+/** 費用單（`/api/v1/accounting/expenses/{id}`）。 */
+export interface ExpenseOut extends DocOut {
+  account_id: string;
+  category_label: string;
+  description: string;
+  amount: number;
+  evidence: string;
+  invoice_format: string | null;
+  invoice_format_label?: string | null;
+  invoice_no: string | null;
+  seller_tax_id: string | null;
+  paid: string;
+  pay_from: string | null;
+  bank_account_id: string | null;
+  supplier_id: string | null;
+  /** 還沒付時付給的供應商名稱（修改表單顯示目前的選擇）。 */
+  supplier_name?: string | null;
+  /** 付款方式的白話（例如「從公司帳戶付」「還沒付，付給大同茶行」），後端組好。 */
+  payment_label: string;
+  hint: string | null;
+  attachments: AttachmentRef[];
+}
+
+/** 帳齡的一列（`GET /api/v1/accounting/ar/aging`、`/ap/aging`）。 */
+export interface AgingRow {
+  party_kind: string;
+  party_id: string;
+  name: string;
+  current: number;
+  d1_30: number;
+  d31_60: number;
+  d61_90: number;
+  d90_plus: number;
+  total: number;
+}
+
+/** 帳齡欄位（分桶的鍵、欄名與是否逾期都由後端定義）。 */
+export interface AgingColumn {
+  key: "current" | "d1_30" | "d31_60" | "d61_90" | "d90_plus";
+  label: string;
+  overdue: boolean;
+}
+
+/** 欠款頁的頁籤（`GET /api/v1/accounting/balances/views`），後端依權限給。 */
+export interface BalancesView {
+  key: "ar" | "ap";
+  label: string;
+}
+
+export interface AgingOut {
+  columns: AgingColumn[];
+  rows: AgingRow[];
+  totals: Omit<AgingRow, "party_kind" | "party_id" | "name">;
+  /** 頁面上的建立按鈕（例如「新增收款」），後端依權限給。 */
+  create_actions?: AccAction[];
+}
+
+/** 對帳單（`GET /api/v1/accounting/ar/statement`、`/ap/statement`）。 */
+export interface StatementOut {
+  opening: number;
+  rows: { date: string; doc_no: string; kind: string; amount: number; balance: number }[];
+  closing: number;
+}
+
+/** 支票（`GET /api/v1/accounting/checks`）。 */
+export interface CheckOut {
+  id: string;
+  direction: string;
+  direction_label: string;
+  check_no: string;
+  due_date: string;
+  amount: number;
+  party_name: string | null;
+  status: string;
+  status_label: string;
+  receipt_id: string | null;
+  payment_id: string | null;
+  row_version: number;
+  /** 可以做的事（`clear` 兌現、`bounce` 退票），後端依狀態與權限給。 */
+  actions: AccAction[];
+}
+
+/** 往來對象的餘額（`GET /api/v1/accounting/party-balance`），整數元。 */
+export interface PartyBalance {
+  receivable: number;
+  payable: number;
+  advance: number;
+  prepaid: number;
+  overdue: number;
+}

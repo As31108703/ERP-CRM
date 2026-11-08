@@ -1,0 +1,22 @@
+/* 收款、付款、費用頁共用：760px 以下單欄，主要按鈕固定在畫面底部 */
+.money-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; align-items: start; }
+.money-form__wide { grid-column: 1 / -1; }
+.money-form__submit { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+.money-radios { display: flex; flex-wrap: wrap; gap: 8px 16px; border: 0; margin: 0; padding: 0; }
+.money-radios legend { padding: 0; margin-bottom: 4px; font-size: 0.85rem; color: var(--ink-dim); }
+.money-radios label { display: inline-flex; align-items: center; gap: 4px; }
+.money-note { margin: 0; padding: 8px 12px; border-left: 3px solid var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent); }
+.money-overdue { color: var(--danger); font-weight: 600; }
+.money-dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 16px; margin: 0; }
+.money-dl dt { color: var(--ink-dim); }
+.money-dl dd { margin: 0; overflow-wrap: anywhere; }
+.money-table-wrap { overflow-x: auto; max-width: 100%; }
+.money-table { width: 100%; border-collapse: collapse; }
+.money-table th, .money-table td { padding: 6px 8px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+.money-table th:first-child, .money-table td:first-child { text-align: left; }
+.money-table tfoot td { font-weight: 600; }
+@media (max-width: 760px) {
+  .money-form { grid-template-columns: 1fr; }
+  .money-form__submit { position: sticky; bottom: 0; z-index: 2; padding: 8px 0; background: var(--bg, var(--surface)); border-top: 1px solid var(--line); }
+  .money-form__submit .btn--primary { flex: 1; }
+}

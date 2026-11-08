@@ -3,6 +3,7 @@ import { ref } from "vue";
 import type { DocConfig } from "../../shared/production/docConfig";
 import DocWorkbench from "../../shared/production/DocWorkbench.vue";
 import EstimatedMargin from "../../shared/production/EstimatedMargin.vue";
+import PartyBalanceBadge from "../../crm/PartyBalanceBadge.vue";
 import { DATE_FIELD, NOTES_FIELD, PRICE_COLUMN, QTY_COLUMN } from "../../shared/production/docColumns";
 
 const cfg: DocConfig = {
@@ -59,6 +60,7 @@ async function setDeposit(run: (verb: string, body?: Record<string, unknown>) =>
 <template>
   <DocWorkbench :cfg="cfg" lead="客戶下的訂單。確認後會保留庫存；出貨時按「轉出貨」，會帶入還沒出的數量。">
     <template #header-extra="{ doc }">
+      <PartyBalanceBadge v-if="doc && typeof doc.customer_id === 'string' && doc.customer_id" party-kind="customer" :party-id="doc.customer_id" />
       <p v-if="doc && doc.channel_order_no" class="ppage__meta" data-testid="order-channel">通路訂單 {{ doc.channel_order_no }}</p>
       <div v-if="doc && Array.isArray(doc.shortages) && doc.shortages.length" class="erp-void" role="status" data-testid="order-shortages">
         <p>以下商品的可賣量不足，仍可確認訂單，但出貨前要先補貨：</p>

@@ -3,6 +3,7 @@ import { onMounted, ref } from "vue";
 import { ApiError, get } from "../../api/client";
 import type { TradeProfile } from "../../api/types";
 import { useWorkspaceStore } from "../../stores/workspace";
+import PartyBalanceBadge from "./PartyBalanceBadge.vue";
 import { erpErrorMessage } from "../shared/production/errors";
 import TradeProfileFields from "../shared/production/TradeProfileFields.vue";
 import { emptyProfileForm, profileBody, profileToForm } from "../shared/production/tradeProfile";
@@ -60,6 +61,7 @@ async function submit(): Promise<void> {
 <template>
   <form v-if="loaded" class="ppage__form" novalidate data-testid="profile-form" @submit.prevent="submit">
     <h3 class="ppage__section-title">交易資料</h3>
+    <PartyBalanceBadge party-kind="customer" :party-id="customerId" />
     <TradeProfileFields :form="form" prefix="profile" :disabled="!writable" bank shipping />
     <p v-if="error" class="ppage__error" role="alert" data-testid="profile-error">{{ error }}</p>
     <p v-if="saved" class="ppage__ok" data-testid="profile-saved">已儲存。</p>
