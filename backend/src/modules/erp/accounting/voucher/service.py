@@ -155,14 +155,24 @@ def require_status(row: VoucherRow, *allowed: str, verb: str) -> None:
 # --- 檢查 -------------------------------------------------------------------------------------
 
 
+def party_kind_of(db: Session, company_id: uuid.UUID, party_id: uuid.UUID) -> str | None:
+    """往來對象的種類，由紀錄本身決定：通路帳號（`sal_channel_account`）為 `channel`，其他依
+    crm 紀錄的集合（`customers` → `customer`）。不屬於這家公司或不是往來對象時 None。"""
+    if db.execute(
+        text("SELECT 1 FROM sal_channel_account WHERE company_id = :c AND id = :i"),
+        {"c": company_id, "i": party_id},
+    ).first():
+        return "channel"
+    collection = db.execute(
+        text("SELECT collection FROM crm_record WHERE workspace_id = :c AND id = :i"),
+        {"c": company_id, "i": party_id},
+    ).scalar_one_or_none()
+    kind = collection.removesuffix("s") if isinstance(collection, str) else None
+    return kind if kind in messages.PARTY_KINDS else None
+
+
 def party_exists(db: Session, company_id: uuid.UUID, kind: str, party_id: uuid.UUID) -> bool:
-    if kind == "channel":
-        sql = "SELECT 1 FROM sal_channel_account WHERE company_id = :c AND id = :i"
-        params: dict[str, Any] = {"c": company_id, "i": party_id}
-    else:
-        sql = "SELECT 1 FROM crm_record WHERE workspace_id = :c AND id = :i AND collection = :k"
-        params = {"c": company_id, "i": party_id, "k": f"{kind}s"}
-    return db.execute(text(sql), params).first() is not None
+    return party_kind_of(db, company_id, party_id) == kind
 
 
 def _check_period(db: Session, company_id: uuid.UUID, d: date, period: str | None) -> str:

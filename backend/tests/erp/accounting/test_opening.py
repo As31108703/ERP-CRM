@@ -393,6 +393,10 @@ def test_inventory_opening_after_skip(acc_owner: AccUser):
     res = acc_owner.verb(OPENINGS, ob, "post")
     assert _error(res) == (409, "opening_skipped")
     assert "取消「沒有期初餘額」" in _message(res)
+    # 空白存檔（含借貸都 0 的列）不取消「沒有期初餘額」
+    assert acc_owner.save_opening([]).status_code == 200
+    assert acc_owner.save_opening([("cash", 0, 0)]).status_code == 200
+    assert acc_owner.opening()["state"] == "skipped"
     assert acc_owner.save_opening([("3111", 0, 5000)]).status_code == 200
     assert acc_owner.opening()["state"] == "draft"
     assert acc_owner.verb(OPENINGS, ob, "post").status_code == 200

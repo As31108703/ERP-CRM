@@ -617,8 +617,9 @@ def save(
         | ({"role": line.role} if line.role is not None else {})
         for line in merged
     ]
-    # 開始輸入期初餘額就不是「沒有期初餘額」
-    _set_skipped(ctx, False)
+    # 填了任何金額就不是「沒有期初餘額」；空白存檔不改變選擇
+    if merged:
+        _set_skipped(ctx, False)
     row.row_version += 1
     row.updated_at = ctx.now
     ctx.db.add(row)
@@ -760,7 +761,7 @@ def add_open_item(
         if definition.requires_party:
             raise _invalid("請選擇客戶或供應商")
     else:
-        kind = _party_kind_of(ctx.db, company_id, party_id)
+        kind = vouchers.party_kind_of(ctx.db, company_id, party_id)
         if kind is None:
             raise vouchers.record_missing("往來對象")
         if party_kind is not None and party_kind != kind:
@@ -808,22 +809,6 @@ def add_open_item(
     return item.id
 
 
-def _party_kind_of(db: Session, company_id: uuid.UUID, party_id: uuid.UUID) -> str | None:
-    """往來對象的種類，由紀錄本身決定：通路帳號為 `channel`，客戶／供應商依 crm 集合
-    （`customers` → `customer`）。不屬於這家公司時 None。"""
-    if db.execute(
-        text("SELECT 1 FROM sal_channel_account WHERE company_id = :c AND id = :i"),
-        {"c": company_id, "i": party_id},
-    ).first():
-        return "channel"
-    collection = db.execute(
-        text("SELECT collection FROM crm_record WHERE workspace_id = :c AND id = :i"),
-        {"c": company_id, "i": party_id},
-    ).scalar_one_or_none()
-    kind = collection.removesuffix("s") if isinstance(collection, str) else None
-    return kind if kind in messages.PARTY_KINDS else None
-
-
 def open_items_side(role: str) -> str:
     return "receivable" if roles.ROLES[role].normal_side == "debit" else "payable"
 
@@ -849,7 +834,7 @@ def guard_inventory_opening(ctx: CommandContext, verb: str) -> None:
             409,
             "opening_skipped",
             f"已選擇「沒有期初餘額」，{verb}庫存期初開帳單會讓帳上的存貨和庫存對不起來。"
-            f"請先到『期初餘額』取消「沒有期初餘額」（儲存一次期初餘額即可），再{verb}",
+            f"請先到『期初餘額』取消「沒有期初餘額」（輸入並儲存期初餘額即可），再{verb}",
         )
 
 
