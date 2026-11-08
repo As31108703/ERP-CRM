@@ -370,3 +370,16 @@ def test_type_sets():
         "sales.deposit_invoiced",
     }
     assert rules.HANDLED == frozenset({"purchasing.supplier_invoice_set"})
+
+
+def test_partial_mode_skips_derived_lines():
+    partial = {"partial": True}
+    # 總額缺少：應收推不出來，不帶入（不會變成貸方應收）
+    payload = _shipment(total=None, deposit_applied={"net": 1000, "tax": 50})
+    out = RULES[rules.SHIPMENT](_inp(rules.SHIPMENT, payload, "SH-1", {}, extra=partial))
+    assert "ar" not in [role for role, _d, _c in _entries(out)]
+    # 未稅合計缺少：明細照原金額帶入，不把最大的一列歸零
+    payload = _receipt(net_by_tax=None)
+    out = RULES[rules.RECEIPT](_inp(rules.RECEIPT, payload, "GR-1", {}, extra=partial))
+    assert ("inventory_goods", 8000, 0) in _entries(out)
+    assert out.warnings == []

@@ -167,6 +167,19 @@ def _sum(inp: RuleInput, source: object, what: str) -> int:
     return sum(_amount(inp, v, what) for v in source.values())
 
 
+def _is_amount(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _has_amounts(source: object) -> bool:
+    return isinstance(source, dict) and all(_is_amount(v) for v in source.values())
+
+
+def _known(inp: RuleInput, source: dict[str, Any], key: str) -> bool:
+    """手動完成（partial）時這個金額是否真的有給；一般模式一律 True（缺少時早已拋錯）。"""
+    return not _partial(inp) or _is_amount(source.get(key))
+
+
 def _uuid(value: object) -> uuid.UUID | None:
     if not isinstance(value, str):
         return None
@@ -280,7 +293,8 @@ def _purchase_parts(inp: RuleInput) -> tuple[dict[str, int], int, list[str]]:
     ordered = {r: parts[r] for r in ITEM_TYPE_ROLES.values() if r in parts}
     warnings: list[str] = []
     diff = net - sum(ordered.values())
-    if diff:
+    # 手動完成時未稅合計缺少：不從明細推差額（否則最大的一列會被歸零）
+    if diff and not (_partial(inp) and not _has_amounts(p.get("net_by_tax"))):
         if ordered:
             biggest = max(ordered, key=lambda r: abs(ordered[r]))
             ordered[biggest] += diff
@@ -412,7 +426,8 @@ def shipment(inp: RuleInput) -> RuleOutput:
     net, tax, total, dep_net, dep_tax = _sales_totals(inp)
     party, who = _sales_party(inp)
     customer = _customer(inp, dep_net != 0 or dep_tax != 0)
-    ar = total - dep_net - dep_tax
+    # 手動完成時總額缺少：應收推不出來，不帶入（否則會變成負數改記另一邊）
+    ar = total - dep_net - dep_tax if _known(inp, p, "total") else 0
     _require(inp, ar >= 0, "訂金扣抵大於出貨總額")
     order_no = _text(p.get("channel_order_no"))
     out = _Lines(inp)
@@ -453,7 +468,7 @@ def sales_return(inp: RuleInput) -> RuleOutput:
     _require(inp, goods + allowance == net, "退貨與折讓合計不等於未稅金額")
     party, who = _sales_party(inp)
     customer = _customer(inp, dep_net != 0 or dep_tax != 0)
-    ar = total - dep_net - dep_tax
+    ar = total - dep_net - dep_tax if _known(inp, p, "total") else 0
     out = _Lines(inp)
     out.dr("sales_return", goods)
     out.dr("sales_allowance", allowance)

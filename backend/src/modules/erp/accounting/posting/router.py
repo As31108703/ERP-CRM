@@ -7,14 +7,17 @@
   `period_locked` → `first_open`（「改記在 12 月」）、`reopen_month`（連到月結頁，需要
   `accounting:reopen`）、`retry`；`account_role_missing`／`account_not_postable` → `chart`（連到
   科目表）、`retry`；`event_incomplete` → `complete_manually`（已經手動建立草稿時改為
-  `open_draft`，連到草稿）；其他 → `retry`。寫入的動作依目前身分過濾（`routes.may_run`）。
+  `open_draft`，連到草稿）；其他（含非預期錯誤 `posting_error`）→ `retry` 加上
+  `complete_manually`／`open_draft` 當備案（反向事件與沒有規則的型別沒有手動完成）。
+  寫入的動作依目前身分過濾（`routes.may_run`）。
 - `GET …/posting/log?event_id=` → `{items: [{event_id, seq, event_type, event_type_label, status,
   status_label, voucher_id, code, message, detail, attempts, created_at, updated_at}]}`（沒有
   `event_id` 時是最近 200 筆）。
 
 寫入（`accounting:write`）：
 - `POST …/posting/retry {event_id, post_to: "original"|"first_open"}`（`posting.retry`）→
-  `{result: 傳票 id | null}`；這次仍失敗時回應原錯誤（訊息與「入帳待處理」相同）；
+  `{result: 傳票 id | null}`；這次仍失敗時回應同一個錯誤碼，訊息與「入帳待處理」相同（命令
+  回滾，清單仍是上一次自動處理的結果）；
 - `POST …/posting/complete-manually {event_id}`（`posting.complete_manually`）→
   `{result: 草稿傳票 id}`。
 """
@@ -115,7 +118,10 @@ def _label(event: BusinessEventRow) -> str | None:
 
 
 def _actions(
-    ctx: CommandContext, log: PostingLogRow, draft_id: uuid.UUID | None
+    ctx: CommandContext,
+    log: PostingLogRow,
+    event: BusinessEventRow,
+    draft_id: uuid.UUID | None,
 ) -> list[dict[str, Any]]:
     write = routes.may_run(ctx, RETRY)
     retry_action = {"verb": "retry", "label": "重新入帳"}
@@ -149,19 +155,34 @@ def _actions(
         if write:
             out.append(retry_action)
     elif log.code == "event_incomplete":
-        if draft_id is not None:
-            out.append(
-                {
-                    "verb": "open_draft",
-                    "label": "打開手動完成的草稿",
-                    "to": f"/erp/accounting/vouchers/{draft_id}",
-                }
-            )
-        elif routes.may_run(ctx, COMPLETE):
-            out.append({"verb": "complete_manually", "label": "手動完成這張傳票"})
-    elif write:
-        out.append(retry_action)
+        out += _manual(ctx, event, draft_id)
+    else:
+        # 其他原因（往來對象不存在、非預期的錯誤…）：重新入帳不一定會好，另給手動完成當備案
+        if write:
+            out.append(retry_action)
+        out += _manual(ctx, event, draft_id)
     return out
+
+
+def _manual(
+    ctx: CommandContext, event: BusinessEventRow, draft_id: uuid.UUID | None
+) -> list[dict[str, Any]]:
+    """手動完成（已有草稿時改為打開草稿）；反向事件與沒有規則的型別沒有可手動完成的傳票。"""
+    if draft_id is not None:
+        return [
+            {
+                "verb": "open_draft",
+                "label": "打開手動完成的草稿",
+                "to": f"/erp/accounting/vouchers/{draft_id}",
+            }
+        ]
+    if (
+        event.reverses_event_id is None
+        and event.event_type in rules.RULES
+        and routes.may_run(ctx, COMPLETE)
+    ):
+        return [{"verb": "complete_manually", "label": "手動完成這張傳票"}]
+    return []
 
 
 def _drafts(ctx: CommandContext, event_ids: list[int]) -> dict[int, uuid.UUID]:
@@ -207,7 +228,7 @@ def pending(ctx: CommandContext = Depends(company_read("accounting:read"))) -> d
             "message": log.message,
             "attempts": log.attempts,
             "age_days": engine.age_days(ctx, log),
-            "actions": _actions(ctx, log, drafts.get(log.event_id)),
+            "actions": _actions(ctx, log, event, drafts.get(log.event_id)),
         }
         for log, event in rows
     ]

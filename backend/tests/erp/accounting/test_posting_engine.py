@@ -430,6 +430,8 @@ def test_period_locked_goes_pending_then_first_open(books: Books, prod_engine: E
     ]
     res = owner.post(f"{POSTING}/retry", {"event_id": event_id, "post_to": "original"})
     assert error(res) == (409, "period_locked")
+    # 重新入帳的回應與待處理清單同一句話
+    assert res.json()["error"]["message"] == item["message"]
     res = owner.post(f"{POSTING}/retry", {"event_id": event_id, "post_to": "first_open"})
     assert res.status_code == 200, res.text
     doc = owner.voucher(res.json()["result"])
@@ -559,6 +561,9 @@ def test_complete_manually(books: Books, prod_engine: Engine):
     res = owner.post(f"{POSTING}/complete-manually", {"event_id": event_id})
     assert res.status_code == 200, res.text
     draft = res.json()["result"]
+    # 連按兩下：同一張草稿
+    again = owner.post(f"{POSTING}/complete-manually", {"event_id": event_id})
+    assert again.status_code == 200 and again.json()["result"] == draft
     doc = owner.voucher(draft)
     assert (doc["status"], doc["kind"]) == ("draft", "auto")
     assert {(line["account"]["id"], line["credit"]) for line in doc["lines"]} == {
@@ -586,3 +591,188 @@ def test_complete_manually(books: Books, prod_engine: Engine):
     # 已入帳的事件不能再手動完成
     res = owner.post(f"{POSTING}/complete-manually", {"event_id": event_id})
     assert error(res) == (409, "posting_not_failed")
+
+
+def test_complete_manually_lists_missing_role_lines(books: Books, prod_engine: Engine):
+    owner = books.owner
+    ar = books.drop_role("ar")
+    event_id, _doc, _payload = books.ship()
+    books.consume()
+    res = owner.post(f"{POSTING}/complete-manually", {"event_id": event_id})
+    assert res.status_code == 200, res.text
+    doc = owner.voucher(res.json()["result"])
+    assert "（系統找不到科目、請補上的列：『應收帳款』借 10,500 元）" in doc["summary"]
+    assert len(doc["lines"]) == 2
+    books.restore_role("ar", ar)
+
+
+def test_unexpected_error_goes_pending_and_retry(
+    books: Books, prod_engine: Engine, monkeypatch: pytest.MonkeyPatch
+):
+    from src.modules.erp.accounting.posting import engine
+
+    owner = books.owner
+
+    def broken(_ctx: Any, _event: Any, _voucher_id: Any) -> None:
+        raise RuntimeError("秘密 payload 內容")
+
+    monkeypatch.setitem(engine._AFTER, SHIP, [broken])
+    event_id, _doc, _payload = books.ship()
+    after = books.emit("foo.bar", {})
+    books.consume()
+    assert books.vouchers(event_id) == []
+    [log] = posting_logs(prod_engine, event_id)
+    assert (log["status"], log["code"], log["attempts"]) == ("failed", "posting_error", 1)
+    assert log["detail"] == {"error_kind": "RuntimeError"}
+    # 游標照常前進；consume 另有診斷紀錄
+    assert posting_logs(prod_engine, after)[0]["status"] == "skipped"
+    assert _rows(prod_engine, "SELECT event_id FROM evt_consumer_failure") == [
+        {"event_id": event_id}
+    ]
+    [item] = owner.posting_pending()
+    assert item["code"] == "posting_error" and "秘密" not in item["message"]
+    assert [a["verb"] for a in item["actions"]] == ["retry", "complete_manually"]
+    # 修好之後重新入帳
+    monkeypatch.setitem(engine._AFTER, SHIP, [])
+    res = owner.post(f"{POSTING}/retry", {"event_id": event_id, "post_to": "original"})
+    assert res.status_code == 200, res.text
+    [voucher] = books.vouchers(event_id)
+    assert str(voucher["id"]) == res.json()["result"]
+    assert owner.posting_pending() == []
+
+
+def test_mirror_moved_to_first_open(books: Books, prod_engine: Engine):
+    owner = books.owner
+    event_id, doc_id, payload = books.ship()
+    books.consume()
+    owner.lock_period("202611")
+    void = books.void(event_id, doc_id, payload)
+    books.consume()
+    [item] = owner.posting_pending()
+    assert (item["event_id"], item["code"], item["event_type_label"]) == (
+        void,
+        "period_locked",
+        "出貨（作廢）",
+    )
+    assert "complete_manually" not in [a["verb"] for a in item["actions"]]
+    res = owner.post(f"{POSTING}/retry", {"event_id": void, "post_to": "first_open"})
+    assert res.status_code == 200, res.text
+    doc = owner.voucher(res.json()["result"])
+    assert doc["voucher_date"] == "2026-12-01"
+    assert "（原日期 11/5，因 11 月已結帳改記在 12 月）" in doc["summary"]
+    assert [w["code"] for w in doc["warnings"]] == ["posting_moved_period"]
+
+
+def _sales_return_payload(customer: str, shipment: str, order: str | None, **over: Any) -> dict:
+    values: dict[str, Any] = {
+        "order_id": order,
+        "shipment_id": shipment,
+        "net_by_tax": {"taxable": 2000, "zero_rated": 0, "exempt": 0},
+        "tax": 100,
+        "total": 2100,
+        "goods_net": 2000,
+        "allowance_net": 0,
+    }
+    return _shipment_payload(customer, **{**values, **over})
+
+
+def test_returns_settle_original_items(books: Books, prod_engine: Engine):
+    owner = books.owner
+    # 銷貨退回沖原出貨的應收
+    _event, shipment, _payload = books.ship()
+    books.emit(
+        "sales.return_posted",
+        _sales_return_payload(books.customer, shipment, None),
+        doc=("sal_return", str(uuid.uuid4()), "SR-202611-0001"),
+        occurred_on=NOV5,
+    )
+    # 進貨退出沖原進貨的應付
+    supplier = owner.supplier("大同茶行")
+    receipt = str(uuid.uuid4())
+    purchase = {
+        "supplier_id": supplier,
+        "payment_terms": {"kind": "cash", "terms_days": 0},
+        "net_by_tax": {"taxable": 1000, "zero_rated": 0, "exempt": 0},
+        "tax": 50,
+        "total": 1050,
+        "supplier_invoice_no": None,
+        "lines": [{"item_type": "goods", "net": 1000}],
+    }
+    books.emit(
+        "purchasing.receipt_posted",
+        purchase,
+        doc=("pur_receipt", receipt, "GR-202611-0001"),
+        occurred_on=NOV5,
+    )
+    books.emit(
+        "purchasing.return_posted",
+        {
+            **purchase,
+            "receipt_id": receipt,
+            "net_by_tax": {"taxable": 400, "zero_rated": 0, "exempt": 0},
+            "tax": 20,
+            "total": 420,
+            "lines": [{"item_type": "goods", "net": 400}],
+        },
+        doc=("pur_return", str(uuid.uuid4()), "PR-202611-0001"),
+        occurred_on=NOV5,
+    )
+    books.consume()
+    assert owner.posting_pending() == []
+    [ar] = books.items(doc_id=shipment)
+    assert (ar["settled_amount"], ar["status"]) == (2100, "open")
+    [ap] = books.items(doc_id=receipt)
+    assert (ap["settled_amount"], ap["status"]) == (420, "open")
+
+
+def test_returned_deposit_reapplied_on_next_shipment(books: Books, prod_engine: Engine):
+    owner = books.owner
+    order = str(uuid.uuid4())
+    books.emit(
+        "sales.deposit_invoiced",
+        {
+            "order_id": order,
+            "customer_id": books.customer,
+            "request_id": 1,
+            "invoice_no": "AB12345678",
+            "invoice_date": "2026-11-03",
+            "net": 1000,
+            "tax": 50,
+            "total": 1050,
+        },
+        doc=("sal_order", order, "SO-202611-0001"),
+        occurred_on=date(2026, 11, 3),
+    )
+    _event, shipment, _payload = books.ship(
+        payload={"order_id": order, "deposit_applied": {"net": 1000, "tax": 50}}
+    )
+    # 退回整張：扣抵的訂金回到訂單的預收
+    books.emit(
+        "sales.return_posted",
+        _sales_return_payload(
+            books.customer,
+            shipment,
+            order,
+            net_by_tax={"taxable": 10000, "zero_rated": 0, "exempt": 0},
+            tax=500,
+            total=10500,
+            goods_net=10000,
+            deposit_applied={"net": 1000, "tax": 50},
+        ),
+        doc=("sal_return", str(uuid.uuid4()), "SR-202611-0001"),
+        occurred_on=NOV5,
+    )
+    books.consume()
+    advance = owner.acc_account_id("advance_receipts")
+    returned = [i for i in books.items(account_id=advance) if i["status"] == "open"]
+    assert [(i["dc"], i["amount"], i["doc_kind"], str(i["doc_id"])) for i in returned] == [
+        ("credit", 1000, "sal_order", order)
+    ]
+    # 再出貨扣抵：自動沖掉退回的那一筆
+    books.ship(
+        no="SH-202611-0020",
+        payload={"order_id": order, "deposit_applied": {"net": 1000, "tax": 50}},
+    )
+    books.consume()
+    assert [i for i in books.items(account_id=advance) if i["status"] == "open"] == []
+    assert owner.posting_pending() == []

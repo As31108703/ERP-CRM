@@ -10,7 +10,9 @@ event.actor_account_id)` 進入命令管線（公司固定是事件所屬的公�
 入帳不能因此被擋：只在「事件有觸發者、收到 403 `permission_denied`」時，以**同一把 key、同一份
 payload**、`on_behalf_of_account_id=None` 重試一次，以純系統身分入帳（傳票仍記原操作人）。
 不在執行前先查成員資格：查與執行之間仍有競爭，「先照原樣執行、被拒再降級」與 `run_system` 的
-檢查一致。其他錯誤照原路徑（`consume` 記 `evt_consumer_failure`、游標前進）。
+檢查一致。其他錯誤（不是 Problem 的例外、管線本身的 429／403）：命令交易已回滾，另開交易把
+事件記為 `failed`（`posting_error`，`engine.record_failure`），讓它出現在入帳待處理；例外照樣
+往外丟（`consume` 記 `evt_consumer_failure`、游標前進）。
 
 命令 `posting.post_event`（`accounting:write`，transition，「自動入帳」，`allow_system=True`）；
 手動觸發：`python -m src.cli jobs run-once --kind events.consume:accounting.posting`。
@@ -83,9 +85,16 @@ def handle(db: Session, event: BusinessEventRow, settings: Settings) -> None:
         )
 
     try:
-        run(actor)
-    except Problem as exc:
-        if actor is None or exc.status != 403 or exc.code != "permission_denied":
-            raise
-        # 代表的帳號已不在公司：同一把 key、同一份 payload，以純系統身分重試一次
-        run(None)
+        try:
+            run(actor)
+        except Problem as exc:
+            if actor is None or exc.status != 403 or exc.code != "permission_denied":
+                raise
+            # 代表的帳號已不在公司：同一把 key、同一份 payload，以純系統身分重試一次
+            run(None)
+    except Exception as exc:
+        # 命令交易已整筆回滾（入帳紀錄也一起）：另開交易記為 failed，讓它出現在入帳待處理；
+        # 例外照樣往外丟，`consume` 記下 evt_consumer_failure（診斷用）並推進游標
+        kind = exc.code if isinstance(exc, Problem) else type(exc).__name__
+        engine.record_failure(db.get_bind(), event, kind)  # type: ignore[arg-type]
+        raise
