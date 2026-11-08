@@ -7,7 +7,9 @@
   它的第一列是各欄的欄位鍵。除了這兩個以外不能有其他工作表（422 `file_structure`），
   解壓後的總大小超過 `MAX_UNCOMPRESSED_BYTES` 也是 422 `file_structure`（壓縮炸彈），
   都在 openpyxl 解析之前檢查。數字儲存格的欄序記在 `Table.numeric`（Excel 日期序號只認這些）。
-- 其他副檔名 422 `file_encoding`。
+- TXT（只有種類宣告 `.txt` 時接受）：與 CSV 相同的解碼；內容有定位字元時以定位字元分欄，
+  否則以逗號分欄（網銀匯出的文字檔）。
+- 其他副檔名（或種類沒有宣告的副檔名）422 `file_encoding`。
 
 每個儲存格一律轉成字串（空白儲存格為 `""`），每列去掉結尾的空白儲存格；檔案結尾的空白列
 去掉，中間的空白列保留（列號與原檔一致）。不記錄任何檔案內容。
@@ -31,6 +33,9 @@ MAX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024
 TEMPLATE_SHEET = "_fields"
 
 Encoding = Literal["utf-8", "cp950", "xlsx"]
+# 支援的副檔名與白話名稱（匯入精靈的說明文字）
+EXTENSIONS: dict[str, str] = {".csv": "CSV", ".xlsx": "Excel（.xlsx）", ".txt": "文字檔（.txt）"}
+DEFAULT_EXTENSIONS = (".csv", ".xlsx")
 
 
 @dataclass(frozen=True)
@@ -105,12 +110,13 @@ def _decode(data: bytes) -> tuple[str, Encoding]:
     raise _encoding_problem()
 
 
-def _read_csv(data: bytes, max_rows: int | None) -> Table:
+def _read_csv(data: bytes, max_rows: int | None, *, text_file: bool = False) -> Table:
     text, encoding = _decode(data)
     rows: list[list[str]] = []
     count = 0
+    delimiter = "\t" if text_file and "\t" in text else ","
     try:
-        for record in csv.reader(io.StringIO(text, newline="")):
+        for record in csv.reader(io.StringIO(text, newline=""), delimiter=delimiter):
             cells = _trim([c.strip() for c in record])
             if cells:
                 count += 1
@@ -193,18 +199,35 @@ def _read_xlsx(data: bytes, max_rows: int | None) -> Table:
         raise _encoding_problem() from None
 
 
-def read_table(data: bytes, file_name: str, *, max_rows: int | None = None) -> Table:
-    """讀出檔案的所有列。`max_rows` 是非空白列數的上限（含表頭前的說明列），超過時 422
-    `payload_invalid`。"""
-    if len(data) > MAX_FILE_BYTES:
-        raise Problem(413, "file_too_large", "檔案太大，單一檔案最多 20 MB")
-    suffix = file_name.rsplit(".", 1)[-1].casefold() if "." in file_name else ""
-    if suffix == "csv":
-        return _read_csv(data, max_rows)
-    if suffix == "xlsx":
-        return _read_xlsx(data, max_rows)
-    raise Problem(
+def suffix_of(file_name: str) -> str:
+    """小寫、含點的副檔名（沒有時為空字串）。"""
+    return "." + file_name.rsplit(".", 1)[-1].casefold() if "." in file_name else ""
+
+
+def _unsupported(extensions: tuple[str, ...]) -> Problem:
+    names = [EXTENSIONS[e] for e in extensions]
+    accepted = names[0] if len(names) == 1 else "、".join(names[:-1]) + "或" + names[-1]
+    return Problem(
         422,
         "file_encoding",
-        "只接受 CSV 或 XLSX 檔。請在 Excel 以「另存新檔」選擇「CSV UTF-8」或 XLSX",
+        f"只接受 {accepted} 檔。請在 Excel 以「另存新檔」選擇「CSV UTF-8」或 XLSX",
     )
+
+
+def read_table(
+    data: bytes,
+    file_name: str,
+    *,
+    max_rows: int | None = None,
+    extensions: tuple[str, ...] = DEFAULT_EXTENSIONS,
+) -> Table:
+    """讀出檔案的所有列。`max_rows` 是非空白列數的上限（含表頭前的說明列），超過時 422
+    `payload_invalid`；`extensions` 是接受的副檔名（匯入種類宣告的）。"""
+    if len(data) > MAX_FILE_BYTES:
+        raise Problem(413, "file_too_large", "檔案太大，單一檔案最多 20 MB")
+    suffix = suffix_of(file_name)
+    if suffix not in extensions or suffix not in EXTENSIONS:
+        raise _unsupported(extensions)
+    if suffix == ".xlsx":
+        return _read_xlsx(data, max_rows)
+    return _read_csv(data, max_rows, text_file=suffix == ".txt")

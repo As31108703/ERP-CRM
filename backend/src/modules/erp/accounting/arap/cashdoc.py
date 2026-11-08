@@ -6,6 +6,9 @@
   產生的項目與勾選的項目逐筆配對（`open_items.match`），支票另建 `acc_check`；
 - 作廢：草稿直接作廢；已確認的先取消配對再沖回傳票（`common.undo`），還沒兌現的支票改為作廢。
   支票已兌現或退票、多收（多付）的部分已經被抵用時不能作廢（`void.reason` 說明原因）。
+- `bank_line_id`（只在建立時寫入）：建立與確認時都以 `recon.links.check` 檢查（明細還沒對上、
+  沒有被別張單據占用、匯款、同帳戶、同方向、銀行金額相同：收款 `amount`、付款 `amount + fee`）；
+  確認時把明細標為對上這張單據，作廢已確認的單據時放回「還沒對上」。
 """
 
 import uuid
@@ -20,6 +23,7 @@ from src.modules.erp import date_guard
 from src.modules.erp.accounting.arap import common
 from src.modules.erp.accounting.arap.entity import CheckRow
 from src.modules.erp.accounting.archive import attachments
+from src.modules.erp.accounting.recon import links
 from src.modules.erp.accounting.voucher import messages, open_items
 from src.modules.erp.accounting.voucher import service as voucher_service
 from src.modules.erp.accounting.voucher.entity import OpenItemRow, VoucherLineRow
@@ -92,6 +96,8 @@ class CashSpec:
     excess_label: Callable[[Any, int], str | None]
     # 原始憑證附件的擁有者種類（`archive.attachments`）
     attachment_owner: str
+    # 單據在銀行帳戶的金額（存入為正、支出為負）：(amount, fee) → 金額，對銀行明細用
+    bank_movement: Callable[[int, int], int]
 
 
 # --- 解析 -------------------------------------------------------------------------------------
@@ -209,9 +215,34 @@ def _apply(doc: Any, p: Parsed) -> None:
 # --- 命令 -------------------------------------------------------------------------------------
 
 
+def _check_line(
+    ctx: CommandContext,
+    spec: CashSpec,
+    line_id: uuid.UUID,
+    doc_id: uuid.UUID | None,
+    method: str,
+    bank_account_id: uuid.UUID | None,
+    amount: int,
+    fee: int,
+) -> Any:
+    return links.check(
+        ctx,
+        line_id,
+        kind=spec.kind,
+        doc_id=doc_id,
+        bank_method=method == common.BANK,
+        bank_account_id=bank_account_id,
+        movement=spec.bank_movement(amount, fee),
+        fee=fee,
+    )
+
+
 def create(ctx: CommandContext, spec: CashSpec, body: dict[str, Any]) -> str:
     p = parse(ctx, spec, body, None)
     check_allocs(ctx, spec, p.party_kind, p.party_id, p.allocs, spec.usable(p.amount, p.fee))
+    line_id = p.extra.get("bank_line_id")
+    if line_id is not None:
+        _check_line(ctx, spec, line_id, None, p.method, p.bank_account_id, p.amount, p.fee)
     doc = docs.new_doc(ctx, spec.model, doc_date=p.doc_date, amount=p.amount, method=p.method)
     _apply(doc, p)
     ctx.db.add(doc)
@@ -265,6 +296,18 @@ def post(
     allocs = [(r.open_item_id, r.amount) for r in rows]
     usable = spec.usable(doc.amount, doc.fee)
     items = check_allocs(ctx, spec, doc.party_kind, doc.party_id, allocs, usable)
+    line = None
+    if doc.bank_line_id is not None:
+        line = _check_line(
+            ctx,
+            spec,
+            doc.bank_line_id,
+            doc.id,
+            doc.method,
+            doc.bank_account_id,
+            doc.amount,
+            doc.fee,
+        )
     # 要沖的項目依科目合併成一列（沖帳那一邊：收款貸、付款借）
     by_account: dict[uuid.UUID, int] = {}
     for item_id, a in allocs:
@@ -314,6 +357,10 @@ def post(
         )
     if doc.method == common.CHECK:
         _new_check(ctx, spec, doc)
+    if line is not None:
+        links.mark_matched(
+            ctx, line, kind=spec.kind, doc_id=doc.id, doc_no=doc.doc_no, voucher_id=voucher_id
+        )
     docs.mark_posted(ctx, doc)
     return str(doc.id)
 
@@ -408,6 +455,7 @@ def void(
         open_items.lock_items(ctx.db, company_id, list(ids))
         docs.ensure_voidable(blockers(ctx, spec, doc))
         common.undo(ctx, spec.kind, doc, reason)
+        links.release(ctx, spec.kind, doc.id)
         check = check_of(ctx, spec, doc)
         if check is not None:
             check.status = "voided"

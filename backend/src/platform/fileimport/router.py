@@ -6,6 +6,8 @@
 - `GET /api/v1/imports/batches/{id}`（種類的 `read_permission`）→ 批次（見 `service.batch_out`）
 - `POST /api/v1/imports/batches/{id}/mapping|skip|recheck|confirm`（種類的 `permission`）
 - `GET /api/v1/imports/batches/{id}/problems`：問題清單下載
+- `GET /api/v1/imports/{kind}/info`（種類的 `read_permission`）→ `{kind, label, extensions,
+  formats_label}`：選檔前要知道的接受副檔名（匯入精靈不寫死）
 
 批次的路由先以 id 查出種類，才知道是哪個命令（`import.{kind}.{verb}`）與權限；
 查不到時 404 `import_batch_missing`，與別家公司的批次相同。
@@ -25,7 +27,7 @@ from src.platform import commands, permissions
 from src.platform.context import CommandContext
 from src.platform.fileimport import reader, service
 from src.platform.fileimport.entity import ImpBatchRow
-from src.platform.fileimport.kinds import ImportKind, action, get_kind
+from src.platform.fileimport.kinds import ImportKind, action, get_kind, info_out
 from src.platform.pipeline import (
     CommandPipeline,
     MutationResponse,
@@ -239,3 +241,22 @@ def confirm(
     return _batch_command(
         request, raw, pipeline, found, "confirm", lambda c, k, b, _body: service.confirm(c, k, b)
     )
+
+
+@router.get("/{kind}/info")
+def kind_info(
+    kind: str,
+    request: Request,
+    ctx: CommandContext = Depends(company_read("company:read")),
+) -> dict[str, Any]:
+    """種類的接受副檔名；未登記的種類 404 `not_available_in_production`。"""
+    k = get_kind(kind)
+    if k is None:
+        raise commands.not_available()
+    settings: Settings = request.app.state.settings
+    commands.require_available(settings, action(k.kind, "upload"), k.module)
+    workspace = ctx.require_workspace()
+    permissions.check(ctx, k.read_permission)
+    if k.module not in workspace.modules:
+        raise Problem(403, "module_disabled", "模組未啟用")
+    return info_out(k)

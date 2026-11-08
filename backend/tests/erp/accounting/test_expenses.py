@@ -162,7 +162,8 @@ def test_unpaid_to_supplier_and_draft_edit(acc_owner: AccUser):
         422,
         "payload_invalid",
     )
-    line = "8b0f7a3e-1c55-4d5e-9b6f-2c1d0e9f8a7b"
+    statement = acc_owner.import_statement([["2026-11-05", "付款", "1200", "", "98800"]], bank)
+    line = acc_owner.statement_line(statement, "2026-11-05", -1200)["id"]
     assert error(acc_owner.update_doc(EXPENSES, expense, {**body, "bank_line_id": line})) == (
         422,
         "payload_invalid",
@@ -179,6 +180,7 @@ def test_unpaid_to_supplier_and_draft_edit(acc_owner: AccUser):
     )
     assert acc_owner.doc(EXPENSES, from_bank)["bank_line_id"] == line
     assert acc_owner.verb(EXPENSES, from_bank, "post").status_code == 200
+    assert acc_owner.statement_line(statement, "2026-11-05", -1200)["matched"]["id"] == from_bank
     # 草稿改成付現：供應商清掉
     paid = acc_owner.expense_body("6115", 1300)
     assert acc_owner.update_doc(EXPENSES, expense, paid).status_code == 200

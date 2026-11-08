@@ -597,6 +597,33 @@ describe("bank reconciliation", () => {
     expect(wrapper.get("[data-testid=import-problem-15]").text()).toContain("第 15 列：這份對帳單有小數金額，外幣帳戶第一版不支援");
   });
 
+  it("import wizard takes accepted file types from the backend (.txt for bank statements)", async () => {
+    stubApi(
+      base({
+        "/api/v1/imports/bank_statement/info": { kind: "bank_statement", label: "銀行對帳單", extensions: [".csv", ".xlsx", ".txt"], formats_label: "CSV、Excel（.xlsx）或文字檔（.txt）（後端）" },
+        "/api/v1/imports/batches/bt1": batchOut({ id: "bt1", kind: "bank_statement" }),
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/accounting/bank");
+    await settle();
+    expect(wrapper.get("[data-testid=import-file]").attributes("accept")).toBe(".csv,.xlsx,.txt");
+    expect(wrapper.get("[data-testid=import-formats]").text()).toContain("可以匯入 CSV、Excel（.xlsx）或文字檔（.txt）（後端） 檔");
+    const xhr = await uploadFile(wrapper, "bt1", "對帳單.TXT");
+    expect(xhr.url).toBe("/api/v1/imports/bank_statement/upload");
+    expect(wrapper.find("[data-testid=import-error]").exists()).toBe(false);
+  });
+
+  it("import wizard refuses a file type the backend did not list", async () => {
+    stubApi(base({ "/api/v1/imports/bank_statement/info": { kind: "bank_statement", label: "銀行對帳單", extensions: [".csv"], formats_label: "CSV" } }));
+    const { wrapper } = await mountApp("/erp/accounting/bank");
+    await settle();
+    const input = wrapper.get("[data-testid=import-file]");
+    Object.defineProperty(input.element, "files", { value: [new File(["a"], "nov.txt", { type: "text/plain" })], configurable: true });
+    await input.trigger("change");
+    await settle();
+    expect(wrapper.get("[data-testid=import-error]").text()).toBe("只能匯入 CSV 檔，請另存成這些格式再試一次。");
+  });
+
   it("finished import links to the new statement", async () => {
     let done = false;
     const fetchMock = stubApi(
