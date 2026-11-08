@@ -121,9 +121,7 @@ def _table_exists(db: Session, name: str) -> bool:
 
 
 def has_posted_vouchers(db: Session, company_id: uuid.UUID) -> bool:
-    """公司是否已有過帳的傳票（作廢的草稿不算）。傳票表由傳票的 Task 建立，之前一律 False。"""
-    if not _table_exists(db, "acc_voucher"):
-        return False
+    """公司是否已有過帳的傳票（草稿與作廢的草稿不算）。"""
     return db.execute(
         text(
             "SELECT EXISTS (SELECT 1 FROM acc_voucher WHERE company_id = :c AND status = 'posted')"

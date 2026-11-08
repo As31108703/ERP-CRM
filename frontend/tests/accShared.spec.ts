@@ -127,6 +127,18 @@ describe("accounting shared", () => {
     const after = wrapper.findAll("[data-testid=plain-error-link]");
     expect(after.map((l) => l.attributes("href"))).toEqual(["/erp/accounting/accounts"]);
     expect(wrapper.text()).toContain("外部網站");
+    // 業務單據的連結：後端給種類與 id，網址照 DOC_PATHS 組出；沒登記的種類只顯示文字
+    await wrapper.setProps({
+      error: new ApiError(409, "auto_voucher_reverse_blocked", "這張傳票是 SH-202611-0012 自動產生的。", null, {
+        links: [
+          { label: "出貨單 SH-202611-0012", kind: "sal_shipment", id: "s-1", to: null },
+          { label: "不認得的單據", kind: "nope", id: "x-1", to: null },
+        ],
+      }),
+    });
+    const docs = wrapper.findAll("[data-testid=plain-error-link]");
+    expect(docs.map((l) => l.attributes("href"))).toEqual(["/erp/sales/shipments/s-1"]);
+    expect(wrapper.text()).toContain("不認得的單據");
     await wrapper.setProps({ error: null });
     expect(wrapper.find("[data-testid=plain-error]").exists()).toBe(false);
   });

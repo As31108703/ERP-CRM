@@ -1,7 +1,8 @@
 """會計給其他模組呼叫的介面（藍圖 #25、#68 等）。其他模組只 import 這個檔案，不碰會計的內部。
 
-- `period_locked(db, company_id, yyyymm) -> bool`：總帳期間是否已鎖定。目前一律 False；
-  傳票與期間鎖定的 Task 實作。
+- `period_locked(db, company_id, yyyymm) -> bool`：總帳期間是否已鎖定（藍圖 #25）。
+- `locked_message(db, company_id, yyyymm) -> str`：鎖定月份給子專案 2 單據的白話訊息（藍圖 #42），
+  例如「11 月已經結帳（記帳士 王小明，12/05）。要補 11 月的單據，請聯絡記帳士重新開啟 11 月」。
 - `chart(db, company_id) -> list[dict]`：科目表（含封存的科目），每列 `id, code, name,
   parent_id, level, category, category_label, normal_side, postable, system_roles,
   system_role（只有一個角色時為它，否則 None）, cost_class, requires_party, explanation,
@@ -17,12 +18,24 @@ from typing import Any
 from sqlmodel import Session
 
 from src.modules.erp.accounting.coa import service as _coa
+from src.modules.erp.accounting.voucher import messages as _messages
+from src.modules.erp.accounting.voucher import periods as _periods
+from src.modules.erp.accounting.voucher.entity import AccPeriodRow
 from src.platform.context import CommandContext
 
 
-def period_locked(_db: Session, _company_id: uuid.UUID, _yyyymm: str) -> bool:
-    """總帳期間是否已鎖定（`yyyymm`）。期間鎖定尚未實作前一律 False。"""
-    return False
+def period_locked(db: Session, company_id: uuid.UUID, yyyymm: str) -> bool:
+    """總帳期間是否已鎖定（`yyyymm`）。"""
+    return _periods.is_locked(db, company_id, yyyymm)
+
+
+def locked_message(db: Session, company_id: uuid.UUID, yyyymm: str) -> str:
+    """鎖定月份的白話訊息（給子專案 2 的單據）。期間未鎖定時是程式錯誤。"""
+    cid = company_id if isinstance(company_id, uuid.UUID) else uuid.UUID(str(company_id))
+    row = db.get(AccPeriodRow, {"company_id": cid, "period": yyyymm})
+    if row is None or row.status != _periods.LOCKED:
+        raise ValueError(f"期間 {yyyymm} 沒有鎖定")
+    return _messages.doc_locked(row)
 
 
 def chart(db: Session, company_id: uuid.UUID) -> list[dict[str, Any]]:

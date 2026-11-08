@@ -17,8 +17,10 @@
 - 正常餘額方向：依類別（`roles.CATEGORY_SIDES`）；範本對個別科目明確標記例外（備抵、累計
   折舊、銷貨退回與折讓、營業外的收益）。「加入標準科目」加入的科目先用類別的方向，在還沒有
   過帳明細前可以由使用者修改（不以名稱關鍵字猜測）。
-- 可以加入的標準科目：官方表的四級項目（記帳的層級；有下層的項目不能直接記帳）。一級 8 之下
-  只有 `82`（所得稅費用）屬於所得稅類別；其他 8 字頭是損益表的小計與其他綜合損益，不能加入。
+- 可以加入的標準科目：官方表中沒有下層項目的每一列（記帳的層級；有下層的項目不能直接記帳）。
+  通常是四級項目，但也有少數三級項目本身沒有下層（例如 112 年度版的 `218` 應付建造合約款、
+  117 年度版的 `234` 合約負債—非流動），它們也可以直接記帳。一級 8 之下只有 `82`（所得稅費用）
+  屬於所得稅類別；其他 8 字頭是損益表的小計與其他綜合損益，不能加入。
 
 匯入本模組時執行 `check()`：每個角色在兩個範本都有代碼且類別、方向相符；不同角色不在同一個
 科目；一般角色的科目可以入帳；範本代碼與名稱都在官方表；系統子科目的代碼符合子科目規則；
@@ -55,7 +57,6 @@ LABOR_GROUP = "514"
 OVERHEAD_GROUP = "515"
 # 一級 8 之下只有這個二級項目是所得稅費用（其他是小計與其他綜合損益）
 INCOME_TAX_GROUP = "82"
-POSTING_LEVEL = 4
 SUB_CODE = re.compile(r"(.+)-(\d{2})")
 
 
@@ -113,8 +114,10 @@ def official_parents(key: str) -> dict[str, str | None]:
 
 @cache
 def standard_rows(key: str) -> tuple[OfficialRow, ...]:
-    """「加入標準科目」可以加入的官方項目：四級項目（官方表記帳的層級）；8 字頭只收 `82` 之下。"""
+    """「加入標準科目」可以加入的官方項目：沒有下層項目的列（由官方表的結構推得，不依級數）；
+    8 字頭只收 `82` 之下。"""
     parents = official_parents(key)
+    has_children = {p for p in parents.values() if p is not None}
 
     def under_tax(code: str) -> bool:
         current: str | None = code
@@ -127,7 +130,7 @@ def standard_rows(key: str) -> tuple[OfficialRow, ...]:
     return tuple(
         r
         for r in official(key)
-        if r.level == POSTING_LEVEL and (not r.code.startswith("8") or under_tax(r.code))
+        if r.code not in has_children and (not r.code.startswith("8") or under_tax(r.code))
     )
 
 

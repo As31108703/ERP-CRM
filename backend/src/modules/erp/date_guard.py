@@ -1,7 +1,8 @@
 """單據日期檢查（子專案 2 §5.2，藍圖 #26）：每個會寫入庫存或會計的命令（建立、過帳、作廢）
 都呼叫 `check(ctx, doc_date, doc_kind)`。
 
-檢查依登記順序執行，第一個不通過的原因以 `Problem` 拋出。每條檢查有固定的名稱：
+檢查依下列固定順序執行（與登記的先後無關：模組依套件名稱匯入，會計比成本結算先登記），
+第一個不通過的原因以 `Problem` 拋出。每條檢查有固定的名稱：
 1. `opening_date`（`OPENING_DATE`）：單據日期早於開帳日，409 `before_opening`；
 2. `period_closed`（`PERIOD_CLOSED`）：成本已結算，409 `period_closed`（由成本結算的 Task 登記）；
 3. `gl_locked`（`GL_LOCKED`）：總帳期間已鎖定，409 `period_locked`（子專案 3 登記）。
@@ -27,13 +28,21 @@ OPENING_DATE = "opening_date"
 PERIOD_CLOSED = "period_closed"
 GL_LOCKED = "gl_locked"
 KNOWN = frozenset({OPENING_DATE, PERIOD_CLOSED, GL_LOCKED})
+# 執行順序；其他名稱排在後面，依登記順序
+ORDER = (OPENING_DATE, PERIOD_CLOSED, GL_LOCKED)
 
-# 名稱 → 檢查，依登記順序執行；同名重複登記時取代原本的設定（位置不變）
+# 名稱 → 檢查；同名重複登記時取代原本的設定
 _CHECKS: dict[str, Check] = {}
 
 
 def register(name: str, fn: Check) -> None:
     _CHECKS[name] = fn
+
+
+def _ordered() -> list[tuple[str, Check]]:
+    rank = {name: n for n, name in enumerate(ORDER)}
+    names = sorted(_CHECKS, key=lambda name: rank.get(name, len(ORDER)))
+    return [(name, _CHECKS[name]) for name in names]
 
 
 def check(
@@ -43,7 +52,7 @@ def check(
         unknown = sorted(only - KNOWN - _CHECKS.keys())
         if unknown:
             raise ValueError(f"不認得的單據日期檢查：{'、'.join(unknown)}")
-    for name, fn in _CHECKS.items():
+    for name, fn in _ordered():
         if only is not None and name not in only:
             continue
         problem = fn(ctx, doc_date, doc_kind)

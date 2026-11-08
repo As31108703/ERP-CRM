@@ -408,7 +408,7 @@ watch(
           <p v-if="panel.action.hint" class="ppage__lead" data-testid="voucher-reason-hint">{{ panel.action.hint }}</p>
           <label class="field">
             <span class="field__label">原因 *</span>
-            <textarea v-model="reason" maxlength="500" data-testid="voucher-reason-input" />
+            <textarea v-model="reason" data-testid="voucher-reason-input" />
           </label>
           <label v-if="panel.action.verb === 'reverse'" class="field">
             <span class="field__label">沖回日期</span>
@@ -431,7 +431,7 @@ watch(
           </p>
           <label class="field">
             <span class="field__label">調整原因 *</span>
-            <textarea v-model="reason" maxlength="500" data-testid="adjust-reason" />
+            <textarea v-model="reason" data-testid="adjust-reason" />
           </label>
           <VoucherEditor v-model="adjustLines" :lock-amounts="isAuto" testid="adjust-lines" />
           <PlainError :error="panelError" testid="adjust-error" />

@@ -14,6 +14,8 @@
 定義）。
 `account_roles` 是會計科目的系統角色（`accounting.coa.roles.ROLES`，依宣告順序）；
 `normal_sides` 是科目的正常餘額方向（`roles.NORMAL_SIDE_LABELS`）。
+`voucher_statuses`、`voucher_review_statuses`、`voucher_kinds` 是傳票的狀態、確認狀態與種類
+（`accounting.voucher.messages`，與傳票輸出的 `*_label` 同一份定義）。
 """
 
 from typing import Any
@@ -23,6 +25,7 @@ from fastapi import APIRouter, Depends
 from src.core.tax import TAX_TYPE_LABELS
 from src.modules.erp.accounting.coa import roles as account_roles
 from src.modules.erp.accounting.settings import VAT_CYCLE_LABELS
+from src.modules.erp.accounting.voucher import messages as voucher_messages
 from src.modules.erp.inventory import bundles, items
 from src.modules.erp.sales import channels
 from src.platform.context import CommandContext
@@ -60,4 +63,7 @@ def read_options(ctx: CommandContext = Depends(company_read("company:read"))) ->
             {"value": value, "label": label}
             for value, label in account_roles.NORMAL_SIDE_LABELS.items()
         ],
+        "voucher_statuses": voucher_messages.options(voucher_messages.STATUS_LABELS),
+        "voucher_review_statuses": voucher_messages.options(voucher_messages.REVIEW_STATUS_LABELS),
+        "voucher_kinds": voucher_messages.options(voucher_messages.KIND_LABELS),
     }
