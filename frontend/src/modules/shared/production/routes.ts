@@ -69,6 +69,17 @@ export const ERP_ROUTES: ErpRoute[] = [
   { path: "/erp/accounting/posting-pending", name: "erp-acc-posting-pending", title: "入帳待處理", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/PostingPendingPage.vue") },
   { path: "/erp/accounting/opening", name: "erp-acc-opening", title: "期初餘額", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/OpeningWizardPage.vue") },
   { path: "/erp/accounting/settings", name: "erp-acc-settings", title: "會計設定", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/AccountingSettingsPage.vue") },
+  // 收支（SP3 Task 11）：員工每天用的收款、付款、費用、欠款與支票
+  { path: "/erp/money/receipts", name: "erp-money-receipts", title: "收款", permission: "arap:read", module: "accounting", component: () => import("../../accounting/production/money/ReceiptsPage.vue") },
+  { path: "/erp/money/receipts/new", name: "erp-money-receipt-new", title: "新增收款", permission: "arap:write", module: "accounting", component: () => import("../../accounting/production/money/ReceiptPage.vue") },
+  { path: "/erp/money/receipts/:id", name: "erp-money-receipt", title: "收款", permission: "arap:read", module: "accounting", component: () => import("../../accounting/production/money/ReceiptPage.vue") },
+  { path: "/erp/money/payments", name: "erp-money-payments", title: "付款", permission: "arap:read", module: "accounting", component: () => import("../../accounting/production/money/PaymentsPage.vue") },
+  { path: "/erp/money/payments/new", name: "erp-money-payment-new", title: "新增付款", permission: "arap:write", module: "accounting", component: () => import("../../accounting/production/money/PaymentPage.vue") },
+  { path: "/erp/money/payments/:id", name: "erp-money-payment", title: "付款", permission: "arap:read", module: "accounting", component: () => import("../../accounting/production/money/PaymentPage.vue") },
+  { path: "/erp/money/expenses", name: "erp-money-expenses", title: "費用", permission: "expense:write", module: "accounting", component: () => import("../../accounting/production/money/ExpensesPage.vue") },
+  { path: "/erp/money/expenses/:id", name: "erp-money-expense", title: "費用", permission: "expense:write", module: "accounting", component: () => import("../../accounting/production/money/ExpensePage.vue") },
+  { path: "/erp/money/balances", name: "erp-money-balances", title: "欠款", permission: "arap:read", module: "accounting", component: () => import("../../accounting/production/money/BalancesPage.vue") },
+  { path: "/erp/money/checks", name: "erp-money-checks", title: "支票", permission: "arap:read", module: "accounting", component: () => import("../../accounting/production/money/ChecksPage.vue") },
 ];
 
 export const ERP_NAV: ErpNavItem[] = [
@@ -168,6 +179,9 @@ export const DOC_PATHS: Record<string, string> = {
   mfg_material_return: "/erp/manufacturing/returns",
   mfg_fg_receipt: "/erp/manufacturing/fg-receipts",
   acc_voucher: "/erp/accounting/vouchers",
+  acc_receipt: "/erp/money/receipts",
+  acc_payment: "/erp/money/payments",
+  acc_expense: "/erp/money/expenses",
 };
 
 export function docPath(kind: string, id: string): string | null {

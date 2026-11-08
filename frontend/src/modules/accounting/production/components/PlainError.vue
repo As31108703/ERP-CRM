@@ -2,9 +2,11 @@
 import { computed } from "vue";
 import { RouterLink } from "vue-router";
 import type { ApiError } from "../../../../api/client";
+import { erpErrorMessage } from "../../../shared/production/errors";
 
 /**
  * 後端錯誤原文照登：後端的 `message` 已經是「發生什麼事、為什麼、怎麼修」，前端不另寫訊息對照表。
+ * 文字經 `erpErrorMessage`：回應帶建議等待時間時補上「（約 N 秒後再試）」。
  * `detail.links: [{label, to}]` 與 `detail.reasons: [{text, link}]` 逐一列出，有網址的可以點過去處理。
  */
 const props = withDefaults(defineProps<{ error: ApiError | null; testid?: string }>(), { testid: "plain-error" });
@@ -23,6 +25,8 @@ function inApp(v: unknown): string | null {
   const s = str(v);
   return s && s.startsWith("/") && !s.startsWith("//") ? s : null;
 }
+
+const message = computed(() => (props.error ? erpErrorMessage(props.error) : ""));
 
 const items = computed<Item[]>(() => {
   const detail = props.error?.detail;
@@ -48,7 +52,7 @@ const items = computed<Item[]>(() => {
 
 <template>
   <div v-if="error" class="acc-error" role="alert" :data-testid="testid">
-    <p class="acc-error__msg" :data-testid="`${testid}-message`">{{ error.message }}</p>
+    <p class="acc-error__msg" :data-testid="`${testid}-message`">{{ message }}</p>
     <ul v-if="items.length" class="acc-error__list">
       <li v-for="(it, i) in items" :key="i">
         <RouterLink v-if="it.to" :to="it.to" class="acc-error__link" :data-testid="`${testid}-link`">{{ it.text }}</RouterLink>
