@@ -4,7 +4,10 @@
 2. `acc_balance` 等於已過帳明細依（科目、期間、往來對象）的加總；
 3. 未沖項目的 `settled_amount` 等於未取消的沖帳配對加總，且不超過 `amount`；
 4. 試算平衡：每家公司所有科目的借方合計等於貸方合計；
-5. 資產 = 負債 + 權益，權益含所有還沒結轉的損益類科目（收入、成本、費用、營業外、所得稅）。
+5. 資產 = 負債 + 權益，權益含所有還沒結轉的損益類科目（收入、成本、費用、營業外、所得稅）；
+6. 開帳傳票已過帳（且沒有沖回）時，它在統制科目（期初未沖項目所在的科目，以及目前 `ar`、`ap`、
+   `other_payable` 角色所在的科目）的明細，依（科目、往來對象）等於期初未沖項目的原始金額合計
+   （`amount`，後續沖帳之前）。
 
 測試在每個測試結束時斷言為空（`tests/erp/accounting/conftest.py`）。
 """
@@ -71,6 +74,41 @@ WHERE true {where}
 GROUP BY b.company_id, a.category
 """
 
+_OPENING_CONTROL = """
+WITH ov AS (
+    SELECT v.company_id, v.id, v.doc_no FROM acc_voucher v
+    WHERE v.kind = 'opening' AND v.source_kind = 'opening' AND v.status = 'posted'
+      AND v.reversed_by_voucher_id IS NULL {where}
+), items AS (
+    SELECT i.company_id, i.account_id, COALESCE(i.party_kind, '') AS pk, i.party_id AS pid,
+           SUM(CASE WHEN i.dc = 'debit' THEN i.amount ELSE -i.amount END) AS net
+    FROM acc_open_item i JOIN ov ON ov.company_id = i.company_id
+    WHERE i.doc_kind = 'acc_opening' AND i.origin_voucher_line_id IS NULL
+    GROUP BY 1, 2, 3, 4
+), control AS (
+    SELECT DISTINCT company_id, account_id FROM items
+    UNION
+    SELECT r.company_id, r.account_id FROM acc_account_role r
+    JOIN ov ON ov.company_id = r.company_id
+    WHERE r.role IN ('ar', 'ap', 'other_payable')
+), lines AS (
+    SELECT l.company_id, l.account_id, COALESCE(l.party_kind, '') AS pk, l.party_id AS pid,
+           SUM(l.debit - l.credit) AS net
+    FROM acc_voucher_line l
+    JOIN ov ON ov.company_id = l.company_id AND ov.id = l.voucher_id
+    JOIN control c ON c.company_id = l.company_id AND c.account_id = l.account_id
+    GROUP BY 1, 2, 3, 4
+)
+SELECT COALESCE(lines.company_id, items.company_id) AS company_id,
+       COALESCE(lines.account_id, items.account_id) AS account_id,
+       COALESCE(lines.pid, items.pid) AS party_id,
+       COALESCE(lines.net, 0) AS line_net, COALESCE(items.net, 0) AS item_net
+FROM lines FULL OUTER JOIN items
+  ON items.company_id = lines.company_id AND items.account_id = lines.account_id
+ AND items.pk = lines.pk AND items.pid IS NOT DISTINCT FROM lines.pid
+WHERE COALESCE(lines.net, 0) <> COALESCE(items.net, 0)
+"""
+
 _PL = ("revenue", "cost", "expense", "non_operating", "income_tax")
 
 
@@ -99,6 +137,13 @@ def check(db: Session, company_id: uuid.UUID | None = None) -> list[str]:
         problems.append(
             f"未沖項目 {r.id} 已沖 {r.settled_amount} 與沖帳紀錄 {r.matched} 不符"
             f"或超過金額 {r.amount}"
+        )
+
+    opening = _OPENING_CONTROL.format(where=_scope("v.company_id", company_id))
+    for r in db.execute(text(opening), params):
+        problems.append(
+            f"開帳傳票的統制科目 {r.account_id}（往來對象 {r.party_id}）是 {r.line_net}，"
+            f"期初未沖項目合計是 {r.item_net}（公司 {r.company_id}）"
         )
 
     sums: dict[Any, dict[str, int]] = {}

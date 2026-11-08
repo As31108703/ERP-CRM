@@ -467,6 +467,19 @@ def _actions(ctx: CommandContext, row: VoucherRow) -> tuple[dict | None, list[di
         or row.reversed_by_voucher_id is not None
     ):
         return None, []
+    if row.kind == messages.OPENING:
+        # 開帳傳票只能在開帳日整張沖回，不能調整；沖回後到「期初餘額」修改再重新過帳
+        slash = messages.slash_date(row.voucher_date)
+        return None, [
+            {
+                "verb": "reverse",
+                "label": "沖回",
+                "hint": (
+                    f"開帳傳票只能在開帳日（{slash}）整張沖回；沖回後期初餘額恢復成可以修改，"
+                    "改好再到『期初餘額』重新過帳。開帳月已經結帳時不能沖回。"
+                ),
+            }
+        ]
     when = corrections.default_date(ctx.db, row)
     slash = messages.slash_date(when)
     if when == row.voucher_date:
