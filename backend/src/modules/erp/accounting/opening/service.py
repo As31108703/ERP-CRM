@@ -51,6 +51,7 @@ from src.modules.erp.inventory.bundles import STOCKED_TYPES
 from src.platform import audit
 from src.platform.context import CommandContext
 
+MODULE = "accounting"
 DRAFT = "draft"
 POSTED = "posted"
 SKIPPED = "skipped"
@@ -59,8 +60,8 @@ OPEN_ITEM_DOC_KIND = "acc_opening"
 DOC_NO_MAX = 50
 LINES_MAX = 500
 
-# 期初未沖項目合計決定金額的統制角色
-OPEN_ITEM_ROLES: tuple[str, ...] = ("ar", "ap", "other_payable")
+# 期初未沖項目合計決定金額的統制角色：所有逐筆記未沖項目的角色（`RoleDef.open_items`）
+OPEN_ITEM_ROLES: tuple[str, ...] = tuple(r.key for r in roles.ROLES.values() if r.open_items)
 # 庫存期初開帳單決定金額的角色：商品種類 `t` 的存貨記在角色 `inventory_{t}`（角色鍵的命名規則）
 INVENTORY_ROLES: dict[str, str] = {f"inventory_{t}": t for t in sorted(STOCKED_TYPES)}
 for _role in (*OPEN_ITEM_ROLES, *INVENTORY_ROLES):
@@ -68,7 +69,6 @@ for _role in (*OPEN_ITEM_ROLES, *INVENTORY_ROLES):
         raise RuntimeError(f"期初餘額的統制角色 {_role} 沒有定義")
 CONTROL_ROLES: tuple[str, ...] = tuple(roles.ordered({*OPEN_ITEM_ROLES, *INVENTORY_ROLES}))
 SIDE_ROLES = {"receivable": "ar", "payable": "ap"}
-DEFAULT_PARTY_KIND = {"receivable": "customer", "payable": "supplier"}
 
 STEP_STATUS_LABELS = {"done": "完成", "todo": "還沒做", "warn": "要注意", "blocked": "還不能做"}
 
@@ -81,6 +81,8 @@ class OpeningLineIn:
     account_id: uuid.UUID
     debit: int = 0
     credit: int = 0
+    # 內部用：存檔時這一列是哪個統制角色的「使用者數字」（角色之後移到別的科目，這一列仍不入帳）
+    role: str | None = None
 
 
 # --- 錯誤 -------------------------------------------------------------------------------------
@@ -150,7 +152,12 @@ def _draft_lines(row: OpeningDraftRow | None) -> list[OpeningLineIn]:
     if row is None:
         return []
     return [
-        OpeningLineIn(uuid.UUID(item["account_id"]), int(item["debit"]), int(item["credit"]))
+        OpeningLineIn(
+            uuid.UUID(item["account_id"]),
+            int(item["debit"]),
+            int(item["credit"]),
+            item.get("role") if item.get("role") in CONTROL_ROLES else None,
+        )
         for item in row.lines
     ]
 
@@ -220,14 +227,14 @@ def _plan(db: Session, company_id: uuid.UUID, draft: list[OpeningLineIn]) -> _Pl
     """依草稿、期初未沖項目與庫存期初開帳單算出開帳傳票的明細與統制科目對照。"""
     control_accounts = _control_accounts(db, company_id)
     role_map = coa.role_map(db, company_id)
-    user_lines = [line for line in draft if line.account_id not in control_accounts]
-    user_amounts = {
-        control_accounts[line.account_id]: _net(
-            line.debit, line.credit, control_accounts[line.account_id]
-        )
-        for line in draft
-        if line.account_id in control_accounts
-    }
+    user_lines: list[OpeningLineIn] = []
+    user_amounts: dict[str, int] = {}
+    for line in draft:
+        role = line.role or control_accounts.get(line.account_id)
+        if role is None:
+            user_lines.append(line)
+        else:
+            user_amounts[role] = _net(line.debit, line.credit, role)
     lines = [LineIn(account_id=x.account_id, debit=x.debit, credit=x.credit) for x in user_lines]
 
     items = opening_items(db, company_id)
@@ -364,6 +371,7 @@ def _steps(
     state: str,
     voucher: VoucherRow | None,
     plan: _Plan,
+    totals: tuple[int, int],
     account_count: int,
 ) -> list[dict[str, Any]]:
     template = acc_settings.COA_TEMPLATE_LABELS[acc_settings.get(db, company_id).coa_template]
@@ -378,7 +386,7 @@ def _steps(
     finished = state in (POSTED, SKIPPED)
     y = messages.yuan
     if state == POSTED:
-        balances = f"借方 {y(plan.debit)}、貸方 {y(plan.credit)}"
+        balances = f"開帳傳票借方 {y(totals[0])}、貸方 {y(totals[1])}"
     elif state == SKIPPED:
         balances = "已選擇沒有期初餘額"
     elif plan.lines:
@@ -445,12 +453,18 @@ def status(db: Session, company_id: uuid.UUID | str) -> dict[str, Any]:
     """`{state, state_label, voucher_id, lines, control, debit_total, credit_total, row_version,
     steps}`。`lines` 是使用者填的非統制科目（`[{account: {id, code, name, explanation},
     debit, credit}]`）；統制科目使用者填的數字在 `control[].user_amount`。合計是開帳傳票會有的
-    金額（不含期初待確認）。"""
+    金額（不含期初待確認）；已過帳時是開帳傳票的合計（含期初待確認）。"""
     cid = _key(company_id)
     state, voucher = state_of(db, cid)
     row = _draft(db, cid)
     plan = _plan(db, cid, _draft_lines(row))
     accounts = {a.id: a for a in coa.all_accounts(db, cid)}
+    if voucher is not None:
+        # 已過帳：以開帳傳票為準（含期初待確認）
+        posted = vouchers.lines_of(db, cid, voucher.id)
+        totals = (sum(x.debit for x in posted), sum(x.credit for x in posted))
+    else:
+        totals = (plan.debit, plan.credit)
     shown = sorted(
         (line for line in plan.user_lines if line.account_id in accounts),
         key=lambda line: accounts[line.account_id].code,
@@ -468,10 +482,10 @@ def status(db: Session, company_id: uuid.UUID | str) -> dict[str, Any]:
             for line in shown
         ],
         "control": plan.control,
-        "debit_total": plan.debit,
-        "credit_total": plan.credit,
+        "debit_total": totals[0],
+        "credit_total": totals[1],
         "row_version": row.row_version if row is not None else 1,
-        "steps": _steps(db, cid, state, voucher, plan, len(accounts)),
+        "steps": _steps(db, cid, state, voucher, plan, totals, len(accounts)),
     }
 
 
@@ -555,10 +569,25 @@ def _check_lines(ctx: CommandContext, lines: list[OpeningLineIn]) -> None:
             raise Problem(
                 422,
                 "party_required",
-                f"{what}要記到每一位客戶或供應商，不能在期初餘額直接填總數；"
-                "請過帳開帳傳票後用一般傳票逐筆補記",
+                _party_account_message(ctx.db, company_id, account, what),
                 detail={"account_id": str(account.id)},
             )
+
+
+def _party_account_message(
+    db: Session, company_id: uuid.UUID, account: AccountRow, what: str
+) -> str:
+    """要帶往來對象、又不逐筆記未沖項目的科目（例如應收票據）：期初表沒有往來對象，說明完整的
+    補記路徑（先記期初待確認，過帳後用一般傳票逐筆轉回）。"""
+    suspense = roles.label("opening_suspense")
+    debit_side = account.normal_side == "debit"
+    first, second = ("借", "貸") if debit_side else ("貸", "借")
+    return (
+        f"{what}要記到每一位客戶或供應商，期初餘額表不能直接填總數。"
+        f"請先把這筆金額記到『{suspense}』（{'借' if debit_side else '貸'}方），"
+        f"開帳傳票過帳後再開一般傳票：{first}{what}（選往來對象，逐筆）、"
+        f"{second}『{suspense}』，把期初待確認沖成 0"
+    )
 
 
 def save(
@@ -578,17 +607,18 @@ def save(
     if opening_voucher(ctx.db, company_id) is not None:
         raise _posted("修改期初餘額")
     control = _control_accounts(ctx.db, company_id)
-    given = {line.account_id for line in lines}
-    kept = [
-        line
-        for line in _draft_lines(row)
-        if line.account_id in control and line.account_id not in given
-    ]
+    for line in lines:
+        line.role = control.get(line.account_id)
+    given = {line.role for line in lines if line.role is not None}
+    kept = [line for line in _draft_lines(row) if line.role is not None and line.role not in given]
     merged = kept + [line for line in lines if line.debit > 0 or line.credit > 0]
     row.lines = [
         {"account_id": str(line.account_id), "debit": line.debit, "credit": line.credit}
+        | ({"role": line.role} if line.role is not None else {})
         for line in merged
     ]
+    # 開始輸入期初餘額就不是「沒有期初餘額」
+    _set_skipped(ctx, False)
     row.row_version += 1
     row.updated_at = ctx.now
     ctx.db.add(row)
@@ -626,7 +656,11 @@ def post(ctx: CommandContext, *, suspense: bool = False) -> uuid.UUID:
     row = _lock_draft(ctx)
     if opening_voucher(ctx.db, company_id) is not None:
         raise Problem(409, "opening_posted", "開帳傳票已經過帳了；要修改期初餘額，請先沖回開帳傳票")
-    day = opening_date(ctx.db, company_id)
+    # 開帳日加共享鎖：與修改開帳日（FOR UPDATE）互斥，開帳傳票不會落在新開帳日之前
+    day = ctx.db.execute(
+        text("SELECT opening_date FROM erp_company_setting WHERE company_id = :c FOR SHARE"),
+        {"c": company_id},
+    ).scalar_one()
     _check_period(ctx, day)
     plan = _plan(ctx.db, company_id, _draft_lines(row))
     lines = plan.lines
@@ -710,8 +744,10 @@ def add_open_item(
     party_kind: str | None = None,
     role: str | None = None,
 ) -> uuid.UUID:
-    """新增期初未沖項目。`role` 預設應收 `ar`、應付 `ap`；應付也可以是 `other_payable`
-    （可以沒有往來對象）。`amount = open_amount`，`original_amount` 只供顯示。"""
+    """新增期初未沖項目。`role` 是任何逐筆記未沖項目的角色（`RoleDef.open_items`：應收、預付貨款、
+    應付、其他應付、預收貨款），預設應收 `ar`、應付 `ap`，方向要與 `side` 相符；不要求往來對象的
+    角色（其他應付）可以沒有往來對象。往來對象的種類由往來對象本身決定（客戶、供應商或通路帳號），
+    有給 `party_kind` 時要相符。`amount = open_amount`，`original_amount` 只供顯示。"""
     company_id = ctx.require_workspace().id
     if side not in SIDE_ROLES:
         raise _invalid("請選擇是應收（別人欠我們）還是應付（我們欠別人）")
@@ -719,16 +755,16 @@ def add_open_item(
     if target not in OPEN_ITEM_ROLES or open_items_side(target) != side:
         raise _invalid("這個科目不能新增這一邊的期初未沖項目")
     definition = roles.ROLES[target]
-    kind = party_kind or (DEFAULT_PARTY_KIND[side] if party_id is not None else None)
+    kind: str | None = None
     if party_id is None:
         if definition.requires_party:
             raise _invalid("請選擇客戶或供應商")
-        kind = None
     else:
-        if kind not in messages.PARTY_KINDS:
-            raise _invalid("往來對象種類不正確")
-        if not vouchers.party_exists(ctx.db, company_id, kind, party_id):
+        kind = _party_kind_of(ctx.db, company_id, party_id)
+        if kind is None:
             raise vouchers.record_missing("往來對象")
+        if party_kind is not None and party_kind != kind:
+            raise _invalid("往來對象種類不正確")
     number = _text(doc_no, "單號（只知道總額時填 OPENING）", required=True)
     invoice = _text(invoice_no, "發票號碼", required=False)
     day = opening_date(ctx.db, company_id)
@@ -772,8 +808,49 @@ def add_open_item(
     return item.id
 
 
+def _party_kind_of(db: Session, company_id: uuid.UUID, party_id: uuid.UUID) -> str | None:
+    """往來對象的種類，由紀錄本身決定：通路帳號為 `channel`，客戶／供應商依 crm 集合
+    （`customers` → `customer`）。不屬於這家公司時 None。"""
+    if db.execute(
+        text("SELECT 1 FROM sal_channel_account WHERE company_id = :c AND id = :i"),
+        {"c": company_id, "i": party_id},
+    ).first():
+        return "channel"
+    collection = db.execute(
+        text("SELECT collection FROM crm_record WHERE workspace_id = :c AND id = :i"),
+        {"c": company_id, "i": party_id},
+    ).scalar_one_or_none()
+    kind = collection.removesuffix("s") if isinstance(collection, str) else None
+    return kind if kind in messages.PARTY_KINDS else None
+
+
 def open_items_side(role: str) -> str:
     return "receivable" if roles.ROLES[role].normal_side == "debit" else "payable"
+
+
+def guard_inventory_opening(ctx: CommandContext, verb: str) -> None:
+    """庫存期初開帳單過帳或作廢前的檢查（由 `accounting.module` 登記到 `inventory.opening`）：
+    開帳傳票已過帳、或已選「沒有期初餘額」時 409，總帳的期初存貨才不會和庫存脫鉤。
+    先鎖草稿列，與過帳開帳傳票依序執行。"""
+    company = ctx.require_workspace()
+    if MODULE not in company.modules:
+        return
+    _lock_draft(ctx)
+    state, voucher = state_of(ctx.db, company.id)
+    if voucher is not None:
+        raise Problem(
+            409,
+            "opening_posted",
+            f"開帳傳票 {voucher.doc_no} 已經過帳，存貨的期初金額已經記進帳裡。要{verb}庫存期初"
+            f"開帳單，請先到『期初餘額』沖回開帳傳票，{verb}後再重新過帳開帳傳票",
+        )
+    if state == SKIPPED:
+        raise Problem(
+            409,
+            "opening_skipped",
+            f"已選擇「沒有期初餘額」，{verb}庫存期初開帳單會讓帳上的存貨和庫存對不起來。"
+            f"請先到『期初餘額』取消「沒有期初餘額」（儲存一次期初餘額即可），再{verb}",
+        )
 
 
 def skip(ctx: CommandContext) -> None:

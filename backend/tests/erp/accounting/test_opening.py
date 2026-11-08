@@ -10,7 +10,7 @@ from sqlmodel import Session
 
 from src.modules.erp.accounting import consistency
 from tests.erp.accounting.helpers import OPENING, OPENING_ITEMS, VOUCHERS, AccUser
-from tests.erp.helpers import ERP_SETTINGS, add_member
+from tests.erp.helpers import ERP_SETTINGS, OPENINGS, add_member
 from tests.prod_helpers import TAX_IDS
 
 OPENING_DAY = "2026-11-01"
@@ -68,7 +68,6 @@ def test_unbalanced_message_then_post(acc_owner: AccUser, prod_engine: Engine):
     _books(acc_owner)
     bank = acc_owner.bank_account()
     bank_code = acc_owner.bank_account_code(bank)
-    assert bank_code == "1113-01"
     customer, supplier = _items(acc_owner)
     lines = [("cash", 50000, 0), (bank_code, 300000, 0), ("3111", 0, 400000)]
     assert acc_owner.save_opening(lines).status_code == 200
@@ -100,13 +99,13 @@ def test_unbalanced_message_then_post(acc_owner: AccUser, prod_engine: Engine):
     )
     by_account = {}
     for line in voucher["lines"]:
-        by_account.setdefault(line["account"]["code"], []).append(line)
-    [ar_line] = by_account["1191"]
+        by_account.setdefault(line["account"]["id"], []).append(line)
+    [ar_line] = by_account[acc_owner.acc_account_id("ar")]
     assert (ar_line["debit"], ar_line["party"]["id"]) == (39900, customer)
     assert ar_line["party"]["name"] == "好客商行"
-    [inventory] = by_account["1231"]
+    [inventory] = by_account[acc_owner.acc_account_id("inventory_goods")]
     assert inventory["debit"] == 120000
-    [ap_line] = by_account["2171"]
+    [ap_line] = by_account[acc_owner.acc_account_id("ap")]
     assert (ap_line["credit"], ap_line["party"]["id"]) == (15750, supplier)
     assert voucher["total"] == 509900
 
@@ -158,7 +157,8 @@ def test_inventory_control_message(acc_owner: AccUser):
     assert (goods["amount"], goods["user_amount"], goods["diff"]) == (120000, 118000, -2000)
     assert goods["message"] == DIFFERENT
     # 統制科目不在一般的列裡
-    assert [line["account"]["code"] for line in status["lines"]] == ["1111", "3111"]
+    shown = [line["account"]["id"] for line in status["lines"]]
+    assert shown == [acc_owner.acc_account_id("cash"), acc_owner.acc_account_id("3111")]
     assert (status["debit_total"], status["credit_total"]) == (170000, 170000)
     # 只送一般科目時保留統制科目填的數字；送 0 清掉
     assert acc_owner.save_opening([("cash", 50000, 0), ("3111", 0, 170000)]).status_code == 200
@@ -171,7 +171,8 @@ def test_inventory_control_message(acc_owner: AccUser):
     res = acc_owner.post_opening()
     assert res.status_code == 200, res.text
     voucher = acc_owner.voucher(res.json()["result"])
-    [goods_line] = [x for x in voucher["lines"] if x["account"]["code"] == "1231"]
+    goods_id = acc_owner.acc_account_id("inventory_goods")
+    [goods_line] = [x for x in voucher["lines"] if x["account"]["id"] == goods_id]
     assert goods_line["debit"] == 120000
 
 
@@ -341,3 +342,109 @@ def test_save_validation(acc_owner: AccUser):
     )
     assert acc_owner.save_opening([]).status_code == 200
     assert _error(acc_owner.post_opening()) == (422, "opening_empty")
+
+
+def test_inventory_opening_guarded(acc_owner: AccUser, prod_engine: Engine):
+    """開帳傳票已過帳時庫存期初開帳單不能作廢；沖回後可以。"""
+    company = acc_owner.books(OPENING_DAY)
+    ob = acc_owner.stock_opening(12000000)
+    assert acc_owner.save_opening([("3111", 0, 120000)]).status_code == 200
+    assert acc_owner.post_opening().status_code == 200
+    res = acc_owner.verb(OPENINGS, ob, "void", {"reason": "數量打錯"})
+    assert _error(res) == (409, "opening_posted")
+    assert "請先到『期初餘額』沖回開帳傳票" in _message(res)
+    # 不變式：存貨科目要等於庫存期初開帳單（直接改庫存異動模擬脫鉤，之後回滾）
+    with Session(prod_engine) as db:
+        assert consistency.check(db, uuid.UUID(company)) == []
+        # 庫存異動有 trigger 擋修改；只在這個（會回滾的）交易內略過
+        db.execute(text("SET LOCAL session_replication_role = replica"))
+        db.execute(
+            text(
+                "UPDATE inv_move SET inflow_value_minor = 11800000"
+                " WHERE workspace_id = :c AND move_kind = 'opening'"
+            ),
+            {"c": company},
+        )
+        [problem] = consistency.check(db, uuid.UUID(company))
+        assert "開帳傳票的存貨科目" in problem
+        db.rollback()
+    assert acc_owner.post(f"{OPENING}/reverse", {"reason": "期初存貨要改"}).status_code == 200
+    res = acc_owner.verb(OPENINGS, ob, "void", {"reason": "數量打錯"})
+    assert res.status_code == 200, res.text
+    assert _control(acc_owner.opening(), "inventory_goods")["amount"] == 0
+
+
+def test_inventory_opening_after_skip(acc_owner: AccUser):
+    """選了「沒有期初餘額」後過帳庫存期初開帳單 409；儲存期初餘額取消後可以過帳。"""
+    acc_owner.books(OPENING_DAY)
+    assert acc_owner.post(f"{OPENING}/skip", {}).status_code == 200
+    item = acc_owner.item("期初goods", item_type="goods")
+    body = {
+        "lines": [
+            {
+                "item_id": item,
+                "warehouse_id": acc_owner.main_warehouse(),
+                "qty": "1",
+                "unit_cost_minor": 500000,
+            }
+        ]
+    }
+    ob = acc_owner.create_doc(OPENINGS, body)
+    res = acc_owner.verb(OPENINGS, ob, "post")
+    assert _error(res) == (409, "opening_skipped")
+    assert "取消「沒有期初餘額」" in _message(res)
+    assert acc_owner.save_opening([("3111", 0, 5000)]).status_code == 200
+    assert acc_owner.opening()["state"] == "draft"
+    assert acc_owner.verb(OPENINGS, ob, "post").status_code == 200
+
+
+def test_prepaid_and_advance_receipts_items(acc_owner: AccUser):
+    """預付貨款（供應商）與預收貨款（客戶）也可以是期初未沖項目，開帳傳票依往來對象各一列。"""
+    acc_owner.books(OPENING_DAY)
+    customer = acc_owner.create_customer("好客商行")
+    supplier = acc_owner.supplier("大同茶行")
+    res = acc_owner.add_opening_item("receivable", supplier, 8000, role="prepaid_purchase")
+    assert res.status_code == 200, res.text
+    res = acc_owner.add_opening_item("payable", customer, 30000, role="advance_receipts")
+    assert res.status_code == 200, res.text
+    # 方向要與角色相符；往來對象種類由紀錄本身決定
+    wrong = acc_owner.add_opening_item("payable", supplier, 1, role="prepaid_purchase")
+    assert _error(wrong) == (422, "payload_invalid")
+    mismatch = acc_owner.add_opening_item(
+        "payable", customer, 1, role="advance_receipts", party_kind="supplier"
+    )
+    assert _error(mismatch) == (422, "payload_invalid")
+    status = acc_owner.opening()
+    assert _control(status, "prepaid_purchase")["amount"] == 8000
+    assert _control(status, "advance_receipts")["amount"] == 30000
+    assert acc_owner.save_opening([("cash", 22000, 0)]).status_code == 200
+    res = acc_owner.post_opening()
+    assert res.status_code == 200, res.text
+    voucher = acc_owner.voucher(res.json()["result"])
+    lines = {x["account"]["id"]: x for x in voucher["lines"]}
+    prepaid = lines[acc_owner.acc_account_id("prepaid_purchase")]
+    assert (prepaid["debit"], prepaid["party"]["id"]) == (8000, supplier)
+    advance = lines[acc_owner.acc_account_id("advance_receipts")]
+    assert (advance["credit"], advance["party"]["id"]) == (30000, customer)
+    listed = acc_owner.ok(acc_owner.get(OPENING_ITEMS))["items"]
+    assert {(i["role"], i["party_kind"]) for i in listed} == {
+        ("prepaid_purchase", "supplier"),
+        ("advance_receipts", "customer"),
+    }
+
+
+def test_notes_receivable_message(acc_owner: AccUser):
+    acc_owner.books(OPENING_DAY)
+    res = acc_owner.save_opening([("notes_receivable", 100, 0)])
+    assert _error(res) == (422, "party_required")
+    assert "期初待確認" in _message(res) and "一般傳票" in _message(res)
+
+
+def test_opening_date_stays_locked_with_other_vouchers(acc_owner: AccUser):
+    """沖回開帳傳票後，還有其他過帳傳票時開帳日仍鎖住。"""
+    _books(acc_owner, stock=False)
+    assert acc_owner.save_opening([("cash", 30000, 0), ("3111", 0, 30000)]).status_code == 200
+    assert acc_owner.post_opening().status_code == 200
+    acc_owner.post_voucher("2026-11-05", [("cash", 100, 0), ("3111", 0, 100)])
+    assert acc_owner.post(f"{OPENING}/reverse", {"reason": "改"}).status_code == 200
+    assert acc_owner.settings()["opening_date_locked"] is True

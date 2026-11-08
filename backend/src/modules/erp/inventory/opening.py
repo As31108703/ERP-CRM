@@ -11,9 +11,13 @@
 服務函式（HTTP handler 與子專案 6 的搬遷都呼叫它們，系統身分也可以用）：
 `create_opening(ctx, body, source_kind=, source_id=)`、`update_opening`、`post_opening`、
 `void_opening`。`source_kind` 只接受 `migration_batch`（搬遷批次）。
+
+會改變期初存貨金額的動作（過帳、作廢已過帳的單）先執行其他模組以 `register_value_guard(fn)`
+登記的檢查（例如會計：開帳傳票已過帳或已選「沒有期初餘額」時 409）。庫存不知道登記者是誰。
 """
 
 import uuid
+from collections.abc import Callable
 from decimal import Decimal
 from typing import Any
 
@@ -36,6 +40,23 @@ BODY_KEYS = {"doc_date", "notes", "lines"}
 LINE_KEYS = {"item_id", "warehouse_id", "qty", "unit_cost_minor", "lot_id", "lot_no", "expiry_date"}
 
 docs.register_doc_table(KIND, OpeningRow, code="OB", label="期初開帳單", action_prefix=PREFIX)
+
+ValueGuard = Callable[[CommandContext, str], None]
+_VALUE_GUARDS: list[ValueGuard] = []
+
+
+def register_value_guard(fn: ValueGuard) -> None:
+    """登記「期初存貨金額要改變」前的檢查 `fn(ctx, verb)`（`verb` 是「過帳」或「作廢」）；
+    不允許時由 `fn` 拋出 Problem。同一個函式重複登記只算一次。"""
+    if fn not in _VALUE_GUARDS:
+        _VALUE_GUARDS.append(fn)
+
+
+def _check_value_change(ctx: CommandContext, verb: str) -> None:
+    for fn in _VALUE_GUARDS:
+        fn(ctx, verb)
+
+
 audit.register_table(KIND, ("doc_date", "status", "notes", "void_reason"))
 
 
@@ -125,6 +146,7 @@ def post_opening(ctx: CommandContext, doc_id: object, expect_version: int) -> uu
     docs.require_status(doc, docs.DRAFT, verb="過帳")
     doc.doc_date = opening_date(ctx.db, doc.workspace_id)
     date_guard.check(ctx, doc.doc_date, KIND)
+    _check_value_change(ctx, "過帳")
     moves: list[ledger.MoveIn] = []
     for line in dl.lines_of(ctx, OpeningLineRow, doc):
         item = dl.stocked_item(ctx, line.item_id)
@@ -160,6 +182,7 @@ def void_opening(
     clean = docs.void_reason(reason)
     if doc.status == docs.POSTED:
         date_guard.check(ctx, doc.doc_date, KIND)
+        _check_value_change(ctx, "作廢")
         ledger.reverse_moves(ctx, KIND, doc.id)
     docs.mark_voided(ctx, doc, clean)
     availability.emit_changed(ctx, dl.doc_ref(doc), occurred_on=doc.doc_date)

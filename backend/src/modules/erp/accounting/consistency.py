@@ -5,9 +5,10 @@
 3. 未沖項目的 `settled_amount` 等於未取消的沖帳配對加總，且不超過 `amount`；
 4. 試算平衡：每家公司所有科目的借方合計等於貸方合計；
 5. 資產 = 負債 + 權益，權益含所有還沒結轉的損益類科目（收入、成本、費用、營業外、所得稅）；
-6. 開帳傳票已過帳（且沒有沖回）時，它在統制科目（期初未沖項目所在的科目，以及目前 `ar`、`ap`、
-   `other_payable` 角色所在的科目）的明細，依（科目、往來對象）等於期初未沖項目的原始金額合計
-   （`amount`，後續沖帳之前）。
+6. 開帳傳票已過帳（且沒有沖回）時，它在統制科目（期初未沖項目所在的科目，以及目前逐筆記未沖
+   項目的角色 `RoleDef.open_items` 所在的科目）的明細，依（科目、往來對象）等於期初未沖項目的
+   原始金額合計（`amount`，後續沖帳之前）；在存貨角色科目的明細等於庫存期初開帳單依商品種類
+   合計、四捨五入到元的金額（`inventory.api.opening_value`）。
 
 測試在每個測試結束時斷言為空（`tests/erp/accounting/conftest.py`）。
 """
@@ -17,6 +18,12 @@ from typing import Any
 
 from sqlalchemy import text
 from sqlmodel import Session
+
+from src.core.twd import round_dollars
+from src.modules.erp.accounting.coa import roles
+from src.modules.erp.accounting.coa import service as coa
+from src.modules.erp.accounting.opening.service import INVENTORY_ROLES
+from src.modules.erp.inventory import api as inventory_api
 
 _UNBALANCED = """
 SELECT v.company_id, v.doc_no, COALESCE(SUM(l.debit), 0) AS d, COALESCE(SUM(l.credit), 0) AS c
@@ -90,7 +97,7 @@ WITH ov AS (
     UNION
     SELECT r.company_id, r.account_id FROM acc_account_role r
     JOIN ov ON ov.company_id = r.company_id
-    WHERE r.role IN ('ar', 'ap', 'other_payable')
+    WHERE r.role = ANY(:roles)
 ), lines AS (
     SELECT l.company_id, l.account_id, COALESCE(l.party_kind, '') AS pk, l.party_id AS pid,
            SUM(l.debit - l.credit) AS net
@@ -108,6 +115,14 @@ FROM lines FULL OUTER JOIN items
  AND items.pk = lines.pk AND items.pid IS NOT DISTINCT FROM lines.pid
 WHERE COALESCE(lines.net, 0) <> COALESCE(items.net, 0)
 """
+
+_OPENING_VOUCHERS = """
+SELECT v.company_id, v.id FROM acc_voucher v
+WHERE v.kind = 'opening' AND v.source_kind = 'opening' AND v.status = 'posted'
+  AND v.reversed_by_voucher_id IS NULL {where}
+"""
+
+_OPEN_ITEM_ROLES = [r.key for r in roles.ROLES.values() if r.open_items]
 
 _PL = ("revenue", "cost", "expense", "non_operating", "income_tax")
 
@@ -140,11 +155,13 @@ def check(db: Session, company_id: uuid.UUID | None = None) -> list[str]:
         )
 
     opening = _OPENING_CONTROL.format(where=_scope("v.company_id", company_id))
-    for r in db.execute(text(opening), params):
+    for r in db.execute(text(opening), {**params, "roles": _OPEN_ITEM_ROLES}):
         problems.append(
             f"開帳傳票的統制科目 {r.account_id}（往來對象 {r.party_id}）是 {r.line_net}，"
             f"期初未沖項目合計是 {r.item_net}（公司 {r.company_id}）"
         )
+
+    problems.extend(_opening_inventory(db, company_id, params))
 
     sums: dict[Any, dict[str, int]] = {}
     for r in db.execute(
@@ -161,3 +178,43 @@ def check(db: Session, company_id: uuid.UUID | None = None) -> list[str]:
         if assets != liabilities + equity:
             problems.append(f"資產 {assets} 不等於負債 {liabilities} 加權益 {equity}（公司 {cid}）")
     return problems
+
+
+def _opening_inventory(
+    db: Session, company_id: uuid.UUID | None, params: dict[str, Any]
+) -> list[str]:
+    """第 6 條的存貨部分：開帳傳票在存貨角色科目的淨額＝庫存期初開帳單的金額（元）。"""
+    out: list[str] = []
+    rows = db.execute(
+        text(_OPENING_VOUCHERS.format(where=_scope("v.company_id", company_id))), params
+    ).all()
+    for cid, voucher_id in rows:
+        role_map = coa.role_map(db, cid)
+        by_type = inventory_api.opening_value(db, cid)
+        expected: dict[uuid.UUID, int] = {}
+        for role, item_type in INVENTORY_ROLES.items():
+            account_id = role_map.get(role)
+            if account_id is not None:
+                expected[account_id] = expected.get(account_id, 0) + round_dollars(
+                    by_type.get(item_type, 0)
+                )
+        if not expected:
+            continue
+        posted = dict(
+            db.execute(
+                text(
+                    "SELECT account_id, SUM(debit - credit) FROM acc_voucher_line"
+                    " WHERE company_id = :c AND voucher_id = :v AND account_id = ANY(:a)"
+                    " GROUP BY account_id"
+                ),
+                {"c": cid, "v": voucher_id, "a": list(expected)},
+            ).all()
+        )
+        for account_id, amount in expected.items():
+            actual = int(posted.get(account_id, 0))
+            if actual != amount:
+                out.append(
+                    f"開帳傳票的存貨科目 {account_id} 是 {actual}，"
+                    f"庫存期初開帳單是 {amount}（公司 {cid}）"
+                )
+    return out
