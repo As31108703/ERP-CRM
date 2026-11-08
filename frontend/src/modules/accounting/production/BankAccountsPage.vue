@@ -184,7 +184,7 @@ async function archive(row: BankAccountOut): Promise<void> {
             <template v-if="confirmArchive === r.id">
               <span class="acc-confirm">封存後不能復原，確定嗎？</span>
               <button type="button" class="btn btn--sm btn--primary" :disabled="store.busy" :data-testid="`bank-archive-confirm-${r.id}`" @click="archive(r)">確定封存</button>
-              <button type="button" class="btn btn--sm btn--ghost" @click="confirmArchive = null">取消</button>
+              <button type="button" class="btn btn--sm btn--ghost" :data-testid="`bank-archive-cancel-${r.id}`" @click="confirmArchive = null">取消</button>
             </template>
             <button v-else type="button" class="btn btn--sm btn--ghost" :disabled="store.busy" :data-testid="`bank-archive-${r.id}`" @click="confirmArchive = r.id">封存</button>
           </div>

@@ -84,7 +84,8 @@ describe("erp master data pages", () => {
     code = "bank_account_taken";
     await wrapper.get("[data-testid=supplier-form]").trigger("submit");
     await settle();
-    expect(wrapper.get("[data-testid=supplier-error]").text()).toContain("銀行帳號已經登記在另一個客戶或供應商");
+    // 銀行帳號的錯誤照登後端訊息原文，前端不改寫
+    expect(wrapper.get("[data-testid=supplier-error]").text()).toBe("後端訊息");
   });
 
   it("customer profile section and duplicate hint", async () => {
