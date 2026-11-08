@@ -358,8 +358,8 @@ def test_production_templates_limited(make_prod_client):
     assert [t["id"] for t in body["items"]] == ["retail", "manufacturing"]
     modules = {t["id"]: t["modules"] for t in body["items"]}
     assert modules == {
-        "retail": ["inventory", "purchasing", "sales", "retail", "crm"],
-        "manufacturing": ["inventory", "purchasing", "sales", "manufacturing", "crm"],
+        "retail": ["inventory", "purchasing", "sales", "retail", "crm", "accounting"],
+        "manufacturing": ["inventory", "purchasing", "sales", "manufacturing", "crm", "accounting"],
     }
 
 
@@ -377,6 +377,7 @@ def test_resolve_modules_production():
         "sales",
         "retail",
         "crm",
+        "accounting",
     ]
     assert resolve_modules("manufacturing", ["crm"], production=True) == ["crm"]
     with pytest.raises(Problem) as exc:

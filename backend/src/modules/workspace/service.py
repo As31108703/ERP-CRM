@@ -146,7 +146,8 @@ def check_workspace_limit(db: Session, workspace_id: str) -> None:
 
 def production_view(ctx: CommandContext) -> dict[str, Any]:
     """正式模式的 `GET /api/v1/workspace/view`：只回傳公司基本資料、目前帳號在這家公司的
-    角色與權限、開放的模組、引導狀態與 csrf，不回傳整份快照與報表（細部設計 §9 第 4 點）。"""
+    角色與權限、預設展開的選單分組（`nav_open_groups`）、開放的模組、引導狀態與 csrf，
+    不回傳整份快照與報表（細部設計 §9 第 4 點）。"""
     company = ctx.require_workspace()
     assert ctx.auth_session is not None
     ready = set(registry.production_ready_modules())
@@ -160,6 +161,8 @@ def production_view(ctx: CommandContext) -> dict[str, Any]:
         },
         "roles": sorted(ctx.roles),
         "permissions": sorted(permissions.permissions_of(ctx.roles)),
+        # 預設展開的選單分組（依角色，見 permissions.NAV_OPEN_GROUPS）
+        "nav_open_groups": permissions.nav_open_groups(ctx.roles),
         "modules": [m for m in company.modules if m in ready],
         "guide": guide_production.view(ctx.db, company),
         "csrf": ctx.auth_session.csrf,

@@ -28,7 +28,7 @@ def _granted(*roles: str) -> set[str]:
     return set(roles)
 
 
-# 權限 → 擁有它的角色（照抄地基 §5.5 與子專案 2 §5.14 的表格，一列一個權限）
+# 權限 → 擁有它的角色（照抄地基 §5.5、子專案 2 §5.14 與子專案 3 §5.17 的表格，一列一個權限）
 _TABLE: dict[str, set[str]] = {
     "crm:read": _granted(*_ALL),
     "crm:write": _granted(OWNER, ACCOUNTANT, SALES),
@@ -53,11 +53,36 @@ _TABLE: dict[str, set[str]] = {
     "manufacturing:write": _granted(OWNER, WAREHOUSE),
     "cost:read": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
     "cost:close": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
+    # 子專案 3 §5.17：會計
+    "accounting:read": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
+    "accounting:write": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
+    "accounting:review": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
+    "accounting:settings": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
+    "accounting:close": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
+    "accounting:reopen": _granted(OWNER, BOOKKEEPER),
+    "arap:read": _granted(OWNER, ACCOUNTANT, SALES, BOOKKEEPER),
+    "arap:write": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
+    "expense:write": _granted(*_ALL),
+    "recon:write": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
+    "vat:read": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
+    "vat:prepare": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
 }
 
 ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
     role: frozenset(p for p, roles in _TABLE.items() if role in roles) for role in _ALL
 }
+
+
+# 選單分組 → 預設展開這個分組的角色（產品規則：記帳士與會計每天都在「會計」分組裡工作，
+# 其他角色預設收合）。前端依 `nav_open_groups` 決定預設展開，不另外對照角色
+NAV_OPEN_GROUPS: dict[str, frozenset[str]] = {
+    "accounting": frozenset({ACCOUNTANT, BOOKKEEPER}),
+}
+
+
+def nav_open_groups(roles: frozenset[str]) -> list[str]:
+    """有效角色預設展開的選單分組（依 `NAV_OPEN_GROUPS` 的順序）。"""
+    return [group for group, openers in NAV_OPEN_GROUPS.items() if roles & openers]
 
 
 def known_permissions() -> frozenset[str]:

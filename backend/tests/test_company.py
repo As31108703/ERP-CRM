@@ -112,7 +112,7 @@ def test_create_company_and_owner(cloud: TestClient, prod_engine: Engine):
         "industry": "retail",
     }
     # 只開放 production_ready 的模組，不含任何模擬專用模組
-    assert view["modules"] == ["inventory", "purchasing", "sales", "retail", "crm"]
+    assert view["modules"] == ["inventory", "purchasing", "sales", "retail", "crm", "accounting"]
     assert "company:manage_members" in view["permissions"]
     assert view["csrf"] == owner.csrf
     guide = view["guide"]
@@ -157,7 +157,14 @@ def test_create_company_validation(cloud: TestClient, prod_engine: Engine):
     assert res.json()["company"]["industry"] == "manufacturing"
     # 製造公司的正式模式模組含 manufacturing（子專案 2 第二段）
     owner.company_id = res.json()["company"]["id"]
-    assert owner.view()["modules"] == ["inventory", "purchasing", "sales", "manufacturing", "crm"]
+    assert owner.view()["modules"] == [
+        "inventory",
+        "purchasing",
+        "sales",
+        "manufacturing",
+        "crm",
+        "accounting",
+    ]
     # 製造公司的引導多出「建立並啟用一個 BOM」，商品步驟要同時建立原料與成品（第二段 Task 9）
     steps = owner.view()["guide"]["steps"]
     assert [s["id"] for s in steps] == [
@@ -521,6 +528,7 @@ def test_production_templates_use_twd(cloud: TestClient):
             "sales": ["inventory", "crm"],
             "retail": ["inventory", "sales"],
             "manufacturing": ["inventory", "purchasing"],
+            "accounting": ["crm"],
         }
 
 
