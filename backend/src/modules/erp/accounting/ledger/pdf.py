@@ -34,20 +34,22 @@ _log = logging.getLogger(__name__)
 
 
 def font_name(path: str | None) -> str:
-    """登記字型並回傳名稱；`path` 不存在或讀不了時用 `MSung-Light`。"""
+    """登記字型並回傳名稱；`path` 不存在或讀不了時用 `MSung-Light`。
+
+    只記住讀過的字型檔（成功或格式不支援）；檔案不存在時不記住，之後裝了字型不必重新啟動。"""
     key = path or ""
     if key in _fonts:
         return _fonts[key]
-    name = FALLBACK_FONT
-    if path and os.path.isfile(path):
-        candidate = "Report-" + hashlib.sha1(path.encode()).hexdigest()[:10]
-        try:
-            pdfmetrics.registerFont(TTFont(candidate, path, subfontIndex=0))
-            name = candidate
-        except Exception:  # 字型檔格式不支援（例如 CFF 的 OpenType）時改用內建字型
-            _log.warning("PDF 字型 %s 讀不了，改用 %s", path, FALLBACK_FONT)
-    if name == FALLBACK_FONT:
+    if not (path and os.path.isfile(path)):
         pdfmetrics.registerFont(UnicodeCIDFont(FALLBACK_FONT))
+        return FALLBACK_FONT
+    name = "Report-" + hashlib.sha1(path.encode()).hexdigest()[:10]
+    try:
+        pdfmetrics.registerFont(TTFont(name, path, subfontIndex=0))
+    except Exception:  # 字型檔格式不支援（例如 CFF 的 OpenType）時改用內建字型
+        _log.warning("PDF 字型 %s 讀不了，改用 %s", path, FALLBACK_FONT)
+        pdfmetrics.registerFont(UnicodeCIDFont(FALLBACK_FONT))
+        name = FALLBACK_FONT
     _fonts[key] = name
     return name
 

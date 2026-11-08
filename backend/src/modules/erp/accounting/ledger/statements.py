@@ -1,6 +1,7 @@
 """損益表、資產負債表、權益變動表（`accounting:read`）。
 
-一律由 `acc_balance` 依期間範圍彙總，並依科目樹向上加總（`common`）；每個數字附追查條件
+一律由 `acc_balance` 依期間範圍彙總（扣掉年結的結帳傳票，見 `_sums`），並依科目樹向上加總
+（`common`）；每個數字附追查條件
 `drill`（條件清單：一個數字可能由幾組科目與期間組成，各組加總等於該數字）。
 
 - `income_statement(db, company_id, *, period_from, period_to, compare_last_year,
@@ -45,6 +46,21 @@ _INCOME_STEPS: tuple[tuple[str, str, tuple[str, ...], str | None], ...] = (
 )
 
 
+def _sums(db: Session, company_id: uuid.UUID, periods: list[str]) -> common.Sums:
+    """財務報表一律不含年結的結帳傳票（與它們的沖回）：損益是結帳前的金額，以前年度已結轉的
+    損益由「累積盈虧＝保留盈餘科目＋以前年度損益」重新組成，金額與含結帳傳票時相同，所以資產
+    仍等於負債加權益。追查也不含結帳傳票（`common.drill`）。"""
+    return common.sums(db, company_id, periods, without_closing=True)
+
+
+def _entries(account_ids: list[uuid.UUID], segments: list[tuple[str, str]]) -> list[dict[str, Any]]:
+    """追查條件。單獨查一個決算調整期的追查會列出結帳傳票（`common.drill`），與不含結帳傳票的
+    報表數字對不上；只有起訖都是 `yyyy13` 時才會這樣（例如 `from=202613`），那時不提供追查。"""
+    if any(f == t and common.is_adjustment(f) for f, t in segments):
+        return []
+    return common.entries(account_ids, segments)
+
+
 class _Range:
     """一段報表期間：資料與追查用的區段。"""
 
@@ -61,7 +77,7 @@ class _Range:
         self.period_to = cal.end_period(period_to, include_adjustments)
         excluded = cal.excluded(period_from, period_to, include_adjustments)
         lo, hi = cal.key(period_from), cal.key(self.period_to)
-        self.data = common.sums(db, company_id, cal.periods(lo, hi, excluded))
+        self.data = _sums(db, company_id, cal.periods(lo, hi, excluded))
         self.segments = cal.segments(period_from, self.period_to, excluded)
 
 
@@ -113,7 +129,7 @@ def income_statement(
 
     def figure(ids: list[uuid.UUID]) -> dict[str, Any]:
         out: dict[str, Any] = {k: common.amount(chart, r.data, ids) for k, r in columns.items()}
-        out["drill"] = {k: common.entries(ids, r.segments) for k, r in columns.items()}
+        out["drill"] = {k: _entries(ids, r.segments) for k, r in columns.items()}
         return out
 
     sections: list[dict[str, Any]] = []
@@ -173,9 +189,9 @@ def balance_sheet(
     year_start = cal.year_start(cal.fiscal_year(as_of_period))
     first = cal.first_period()
     hi, start_key = cal.key(end), cal.key(year_start)
-    data = common.sums(db, company_id, cal.periods(None, hi, excluded))
-    prior = common.sums(db, company_id, cal.periods(None, start_key - 1))
-    current = common.sums(db, company_id, cal.periods(start_key, hi, excluded))
+    data = _sums(db, company_id, cal.periods(None, hi, excluded))
+    prior = _sums(db, company_id, cal.periods(None, start_key - 1))
+    current = _sums(db, company_id, cal.periods(start_key, hi, excluded))
     all_seg = cal.segments(min(first, end, key=cal.key), end, excluded)
     prior_seg = [(first, cal.before(year_start))] if cal.key(first) < start_key else []
     current_seg = cal.segments(year_start, end, excluded)
@@ -189,7 +205,7 @@ def balance_sheet(
         ids += [aid for aid in extra if aid not in ids and aid in chart.by_id]
         for aid in ids:
             value = common.amount(chart, data, [aid])
-            drill = common.entries([aid], all_seg)
+            drill = _entries([aid], all_seg)
             for add, add_drill in extra.get(aid, []):
                 value += add
                 drill += add_drill
@@ -204,7 +220,7 @@ def balance_sheet(
                 }
             )
         total = common.amount(chart, data, roots)
-        drill = common.entries(roots, all_seg)
+        drill = _entries(roots, all_seg)
         for adds in extra.values():
             for add, _ in adds:
                 total += add
@@ -215,8 +231,8 @@ def balance_sheet(
     extra, synthetic = _pl_lines(
         db,
         company_id,
-        (prior_pl, common.entries(pl_roots, prior_seg)),
-        (current_pl, common.entries(pl_roots, current_seg)),
+        (prior_pl, _entries(pl_roots, prior_seg)),
+        (current_pl, _entries(pl_roots, current_seg)),
     )
     assets = section(roles.ASSET, {})
     liabilities = section(roles.LIABILITY, {})
@@ -227,7 +243,7 @@ def balance_sheet(
         )
         equity["total"]["amount"] += value
     # 權益合計的追查：權益科目加上全部損益科目（到結束期間，以前年度與本年度一起）
-    equity["total"]["drill"]["amount"] += common.entries(pl_roots, all_seg)
+    equity["total"]["drill"]["amount"] += _entries(pl_roots, all_seg)
     le_roots = chart.roots(roles.LIABILITY, roles.EQUITY, *common.PL_CATEGORIES)
     le_total = liabilities["total"]["amount"] + equity["total"]["amount"]
     check = {
@@ -243,7 +259,7 @@ def balance_sheet(
         "equity": equity,
         "liabilities_equity": {
             "amount": le_total,
-            "drill": {"amount": common.entries(le_roots, all_seg)},
+            "drill": {"amount": _entries(le_roots, all_seg)},
         },
         "check": check,
     }
@@ -291,8 +307,8 @@ def equity_changes(db: Session, company_id: uuid.UUID, fiscal_year: int) -> dict
     end = f"{fiscal_year:04d}13"
     lo, hi = cal.key(start), cal.key(end)
     first = cal.first_period()
-    opening = common.sums(db, company_id, cal.periods(None, lo - 1))
-    moves = common.sums(db, company_id, cal.periods(lo, hi))
+    opening = _sums(db, company_id, cal.periods(None, lo - 1))
+    moves = _sums(db, company_id, cal.periods(lo, hi))
     open_seg = [(first, cal.before(start))] if cal.key(first) < lo else []
     move_seg = cal.segments(start, end)
     pl_roots = chart.roots(*common.PL_CATEGORIES)
@@ -303,12 +319,12 @@ def equity_changes(db: Session, company_id: uuid.UUID, fiscal_year: int) -> dict
     year_pl = common.amount(chart, moves, pl_roots)
     adds: dict[str, dict[str, Any]] = {
         "retained_earnings": {
-            "opening": (prior_pl, common.entries(pl_roots, open_seg)),
+            "opening": (prior_pl, _entries(pl_roots, open_seg)),
             "change": (0, []),
         },
         "current_pl": {
             "opening": (0, []),
-            "change": (year_pl, common.entries(pl_roots, move_seg)),
+            "change": (year_pl, _entries(pl_roots, move_seg)),
         },
     }
     role_map = coa.role_map(db, company_id)
@@ -321,8 +337,8 @@ def equity_changes(db: Session, company_id: uuid.UUID, fiscal_year: int) -> dict
         extra = by_account.get(aid, {"opening": (0, []), "change": (0, [])})
         o = common.amount(chart, opening, [aid]) + extra["opening"][0]
         c = common.amount(chart, moves, [aid]) + extra["change"][0]
-        drill_open = common.entries([aid], open_seg) + extra["opening"][1]
-        drill_change = common.entries([aid], move_seg) + extra["change"][1]
+        drill_open = _entries([aid], open_seg) + extra["opening"][1]
+        drill_change = _entries([aid], move_seg) + extra["change"][1]
         if not (o or c or any(opening.get(aid, (0, 0))) or any(moves.get(aid, (0, 0)))):
             continue
         rows.append(
@@ -361,8 +377,8 @@ def equity_changes(db: Session, company_id: uuid.UUID, fiscal_year: int) -> dict
             )
     total_open = common.amount(chart, opening, equity_roots) + prior_pl
     total_change = common.amount(chart, moves, equity_roots) + year_pl
-    drill_open = common.entries(equity_roots, open_seg) + common.entries(pl_roots, open_seg)
-    drill_change = common.entries(equity_roots, move_seg) + common.entries(pl_roots, move_seg)
+    drill_open = _entries(equity_roots, open_seg) + _entries(pl_roots, open_seg)
+    drill_change = _entries(equity_roots, move_seg) + _entries(pl_roots, move_seg)
     year_from, year_to = cal.year_range(fiscal_year)
     months = cal.range_label(cal.year_start(fiscal_year), cal.year_end_month(fiscal_year))
     return {

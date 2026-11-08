@@ -6,17 +6,22 @@
 - `revenue_month`：本月（台北時間的日曆月）營收淨額，營業收入類別貸減借（扣掉退回、折讓）；
 - `gross_margin: {amount, final}`：本月營收減營業成本；本月成本還沒結算（`costing.api.
   period_status` 不是 `closed`）時 `final = False`，句子是「成本還沒結算，毛利是暫估」；
-- `cash_and_bank`：現金與銀行存款（系統角色 `cash`、`bank` 的科目與它們的下層）到今天的餘額；
+- `cash_and_bank`：現金與銀行存款（系統角色 `cash`、`bank` 的科目與它們的下層）到今天（傳票
+  日期）的餘額；
 - `receivable: {total, overdue}`：應收帳齡（`arap.reports.aging`）的合計與已逾期部分；
-- `payable: {total, due_30}`：應付帳款與其他應付款（系統角色 `ap`、`other_payable`）的總帳餘額，
-  與 30 天內到期（含已逾期）還沒付的金額（`arap.reports.forecast`）。
+- `payable: {total, due_30}`：應付帳款與其他應付款（系統角色 `ap`、`other_payable`）到今天的總帳
+  餘額，與 30 天內到期（含已逾期）還沒付的金額（`arap.reports.forecast`）。
+
+兩張欠款卡片的算法不同（T12 review m8，刻意如此）：應收取自帳齡（逐筆未沖項目，只算有往來對象的
+客戶欠款，可以分出逾期）；應付取自總帳餘額，含沒有往來對象的「其他」應付（例如還沒付的費用），
+因為帳齡不列沒有往來對象的項目，用帳齡會少算我們真正欠的錢。
 
 哪些數字可以看由 router 依權限決定：`accounting:read` 看全部；只有 `arap:read` 的角色只有
 `receivable`，另有 `purchasing:read` 時加上 `payable`（T11-I2：業務看不到我們欠供應商的錢）。
 """
 
 import uuid
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 from sqlmodel import Session
@@ -89,6 +94,14 @@ def _role_ids(db: Session, company_id: uuid.UUID, *names: str) -> list[uuid.UUID
     return [mapping[n] for n in names if n in mapping]
 
 
+def _through(
+    db: Session, cal: common.Calendar, account_ids: list[uuid.UUID], today: date
+) -> tuple[int, int]:
+    """傳票日期到今天為止（含今天）的借貸合計；本月日期在今天之後的傳票不算。"""
+    rows = common.before_date(db, cal, account_ids, today + timedelta(days=1)).values()
+    return sum(d for d, _ in rows), sum(c for _, c in rows)
+
+
 def overview(
     db: Session, company_id: uuid.UUID, today: date, *, keys: tuple[str, ...]
 ) -> dict[str, Any]:
@@ -98,10 +111,7 @@ def overview(
     needs_ledger = {REVENUE_MONTH, GROSS_MARGIN, CASH_AND_BANK, PAYABLE} & set(keys)
     if needs_ledger:
         cal, chart = common.Calendar(db, company_id), common.Chart(db, company_id)
-        key = cal.key(month)
         this_month = common.sums(db, company_id, [month] if month in cal.data_periods else [])
-        # 到今天（含本月；本月是年度最後一個月時也含決算調整期）
-        to_date = common.sums(db, company_id, cal.periods(None, key + 1))
     if REVENUE_MONTH in keys:
         revenue = common.amount(chart, this_month, chart.roots(roles.REVENUE))
         out[REVENUE_MONTH] = revenue
@@ -112,8 +122,8 @@ def overview(
         out[GROSS_MARGIN] = {"amount": margin, "final": final}
         sentences[GROSS_MARGIN] = _margin_sentence(margin, final)
     if CASH_AND_BANK in keys:
-        ids = _role_ids(db, company_id, "cash", "bank")
-        cash = common.signed(common.DEBIT, *common.total(chart, to_date, ids))
+        ids = chart.expand(_role_ids(db, company_id, "cash", "bank"))
+        cash = common.signed(common.DEBIT, *_through(db, cal, ids, today))
         out[CASH_AND_BANK] = cash
         sentences[CASH_AND_BANK] = _cash_sentence(cash)
     if RECEIVABLE in keys:
@@ -122,8 +132,8 @@ def overview(
         out[RECEIVABLE] = {"total": total, "overdue": overdue}
         sentences[RECEIVABLE] = _receivable_sentence(total, overdue)
     if PAYABLE in keys:
-        ids = _role_ids(db, company_id, *arap_reports.SIDE_ROLES[arap_reports.AP])
-        payable = common.signed(common.CREDIT, *common.total(chart, to_date, ids))
+        ids = chart.expand(_role_ids(db, company_id, *arap_reports.SIDE_ROLES[arap_reports.AP]))
+        payable = common.signed(common.CREDIT, *_through(db, cal, ids, today))
         due = arap_reports.forecast(db, company_id, today, DUE_DAYS)["total"]
         out[PAYABLE] = {"total": payable, "due_30": due}
         sentences[PAYABLE] = _payable_sentence(payable, due)

@@ -61,8 +61,20 @@ def is_adjustment(period: str) -> bool:
     return period.endswith("13")
 
 
+# 期間年份的下限（`000012` 這類格式正確但不合理的期間一律不收）
+MIN_YEAR = 1900
+
+
 def valid_period(period: str | None) -> bool:
-    return period is not None and PERIOD_RE.fullmatch(period) is not None
+    return (
+        period is not None
+        and PERIOD_RE.fullmatch(period) is not None
+        and int(period[:4]) >= MIN_YEAR
+    )
+
+
+# 年結的結帳傳票（`kind = "closing"`）與它們的沖回（沿用原傳票的 `source_kind`）
+_CLOSING = f"(v.kind = '{messages.CLOSING}' OR v.source_kind = '{messages.CLOSING}')"
 
 
 class Calendar:
@@ -137,6 +149,28 @@ class Calendar:
             return set()
         first, last = self.fiscal_year(period_from), self.fiscal_year(period_to)
         return {f"{fy:04d}13" for fy in range(first, last + 1)}
+
+    def isolate_adjustments(self, segments: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        """把每個區段中的決算調整期 `yyyy13` 拆成單獨一段（追查只有在單獨查決算調整期時才含
+        結帳傳票，見 `drill`）。"""
+        out: list[tuple[str, str]] = []
+        for start, end in segments:
+            lo, hi = self.key(start), self.key(end)
+            first, last = self.fiscal_year(start), self.fiscal_year(end)
+            cuts = sorted(
+                k
+                for k in (self.key(f"{fy:04d}13") for fy in range(first, last + 1))
+                if lo <= k <= hi
+            )
+            k = lo
+            for cut in cuts:
+                if k <= cut - 1:
+                    out.append((self.period_at(k), self.period_at(cut - 1)))
+                out.append((self.period_at(cut), self.period_at(cut)))
+                k = cut + 1
+            if k <= hi:
+                out.append((self.period_at(k), self.period_at(hi)))
+        return out
 
     def first_period(self) -> str:
         """公司實際的第一個期間：開帳月與有過帳資料的最早期間中較早者。"""
@@ -284,8 +318,10 @@ def sums(
     *,
     party_kind: str | None = None,
     party_id: uuid.UUID | None = None,
+    without_closing: bool = False,
 ) -> Sums:
-    """各科目在這些期間的借方、貸方合計（`acc_balance`）。"""
+    """各科目在這些期間的借方、貸方合計（`acc_balance`）。`without_closing` 時扣掉年結的結帳
+    傳票（與它們的沖回）：財務報表的損益數字是結帳前的金額（`statements`）。"""
     if not periods:
         return {}
     party = ""
@@ -300,7 +336,76 @@ def sums(
         ),
         params,
     ).all()
-    return {r.account_id: (int(r.d), int(r.c)) for r in rows}
+    out = {r.account_id: (int(r.d), int(r.c)) for r in rows}
+    if without_closing:
+        closing = db.execute(
+            text(
+                "SELECT l.account_id, SUM(l.debit) AS d, SUM(l.credit) AS c"
+                " FROM acc_voucher_line l JOIN acc_voucher v"
+                " ON v.company_id = l.company_id AND v.id = l.voucher_id"
+                " WHERE l.company_id = :c AND v.status = 'posted' AND v.period = ANY(:p)"
+                f" AND {_CLOSING} {party.replace('party_', 'l.party_')} GROUP BY l.account_id"
+            ),
+            params,
+        ).all()
+        for r in closing:
+            d, c = out.get(r.account_id, (0, 0))
+            out[r.account_id] = (d - int(r.d), c - int(r.c))
+    return out
+
+
+_BEFORE_DATE = """
+SELECT l.party_kind, l.party_id, SUM(l.debit) AS d, SUM(l.credit) AS c
+FROM acc_voucher_line l
+JOIN acc_voucher v ON v.company_id = l.company_id AND v.id = l.voucher_id
+WHERE l.company_id = :c AND v.status = 'posted' AND v.period = :m AND v.voucher_date < :s
+  AND l.account_id = ANY(:a) {party}
+GROUP BY l.party_kind, l.party_id
+"""
+
+_BALANCE_BEFORE = """
+SELECT party_kind, party_id, SUM(debit_total) AS d, SUM(credit_total) AS c
+FROM acc_balance
+WHERE company_id = :c AND period = ANY(:p) AND account_id = ANY(:a) {party}
+GROUP BY party_kind, party_id
+"""
+
+PartySums = dict[tuple[str | None, uuid.UUID | None], tuple[int, int]]
+
+
+def before_date(
+    db: Session,
+    cal: Calendar,
+    account_ids: list[uuid.UUID],
+    d: date,
+    *,
+    party_kind: str | None = None,
+    party_id: uuid.UUID | None = None,
+) -> PartySums:
+    """傳票日期在 `d` 之前的借貸合計，依往來對象分組。`d` 所在月份之前的整個期間取自
+    `acc_balance`（決算調整期的傳票日期是年度最後一天，序號在它的年度最後一個月之後，也落在
+    這一段）；`d` 所在月份只讀這個月 `d` 之前的明細，不必掃全部歷史。"""
+    month = period_of(d)
+    params: dict[str, Any] = {"c": cal.company_id, "a": account_ids}
+    party = ""
+    if party_id is not None:
+        party = "AND party_kind = :pk AND party_id = :pid"
+        params |= {"pk": party_kind, "pid": party_id}
+    out: PartySums = {}
+
+    def add(rows: Iterable[Any]) -> None:
+        for r in rows:
+            key = (r.party_kind, r.party_id) if r.party_id is not None else (None, None)
+            dd, cc = out.get(key, (0, 0))
+            out[key] = (dd + int(r.d), cc + int(r.c))
+
+    whole = cal.periods(None, cal.key(month) - 1)
+    if whole and account_ids:
+        add(db.execute(text(_BALANCE_BEFORE.format(party=party)), {**params, "p": whole}))
+    if account_ids:
+        line_party = party.replace("party_", "l.party_")
+        add(db.execute(text(_BEFORE_DATE.format(party=line_party)), {**params, "m": month, "s": d}))
+    return out
 
 
 def total(chart: Chart, data: Sums, account_ids: Iterable[uuid.UUID]) -> tuple[int, int]:
@@ -355,6 +460,7 @@ FROM acc_voucher_line l
 JOIN acc_voucher v ON v.company_id = l.company_id AND v.id = l.voucher_id
 WHERE l.company_id = :c AND v.status = 'posted' AND v.period = ANY(:p)
   AND l.account_id = ANY(:a) {party}
+  {closing}
 GROUP BY v.id, v.voucher_date, v.doc_no, v.summary, v.seq
 ORDER BY v.voucher_date, v.seq
 """
@@ -369,10 +475,17 @@ def drill(
     *,
     party_kind: str | None = None,
     party_id: uuid.UUID | None = None,
+    cal: Calendar | None = None,
+    chart: Chart | None = None,
 ) -> list[dict[str, Any]]:
     """組成一個數字的傳票（每張傳票一列）：`debit`、`credit` 是這組科目在該傳票的合計，`amount`
-    是依 `side_of` 方向的淨額。"""
-    cal, chart = Calendar(db, company_id), Chart(db, company_id)
+    是依 `side_of` 方向的淨額。
+
+    年結的結帳傳票（與它們的沖回）只有在單獨查一個決算調整期（`period_from == period_to ==
+    yyyy13`）時才列出：財務報表的數字不含結帳傳票，它們的追查區段不會單獨是決算調整期；試算表含
+    結帳傳票，它的追查把每個決算調整期拆成單獨一段（`Calendar.isolate_adjustments`）。"""
+    cal = cal or Calendar(db, company_id)
+    chart = chart or Chart(db, company_id)
     periods = cal.periods(cal.key(period_from), cal.key(period_to))
     ids = chart.expand(account_ids)
     if not periods or not ids:
@@ -383,7 +496,9 @@ def drill(
     if party_id is not None:
         party = "AND l.party_kind = :pk AND l.party_id = :pid"
         params |= {"pk": party_kind, "pid": party_id}
-    rows = db.execute(text(_DRILL.format(party=party)), params).all()
+    with_closing = period_from == period_to and is_adjustment(period_from)
+    closing = "" if with_closing else f"AND NOT {_CLOSING}"
+    rows = db.execute(text(_DRILL.format(party=party, closing=closing)), params).all()
     return [
         {
             "voucher_id": str(r.id),

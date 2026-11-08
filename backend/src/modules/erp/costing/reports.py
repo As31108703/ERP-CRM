@@ -20,11 +20,12 @@ from urllib.parse import quote
 
 from fastapi import Response
 from openpyxl import Workbook
+from openpyxl.cell import WriteOnlyCell
 from sqlalchemy import text
 
 from src.core.problem import Problem
 from src.core.twd import decimal_context
-from src.modules.erp.common import docs
+from src.modules.erp.common import docs, xlsx_text
 from src.modules.erp.common.qty import format_qty
 from src.modules.erp.common.settings import opening_date
 from src.modules.erp.common.visibility import can_see_cost
@@ -325,7 +326,13 @@ def xlsx(headers: list[str], rows: list[list[Any]]) -> bytes:
     sheet = book.create_sheet()
     sheet.append(headers)
     for row in rows:
-        sheet.append(row)
+        # 商品名稱、摘要等文字以 = + - @ 開頭時存成純文字，不會被 Excel 當成公式（T12 review I3）
+        sheet.append(
+            [
+                xlsx_text.guard(WriteOnlyCell(sheet, value=v)) if xlsx_text.risky(v) else v
+                for v in row
+            ]
+        )
     buf = io.BytesIO()
     book.save(buf)
     return buf.getvalue()

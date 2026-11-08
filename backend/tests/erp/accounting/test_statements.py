@@ -1,13 +1,18 @@
 """損益表、資產負債表、權益變動表（Task 12），含會計年度不從 1 月開始與決算調整期。"""
 
 import uuid
+from datetime import date
 from typing import Any
 
+from sqlalchemy import Engine
 from sqlmodel import Session
 
 from src.modules.erp.accounting.ledger import statements
+from src.modules.erp.accounting.voucher import service
+from src.modules.erp.accounting.voucher.service import LineIn, VoucherIn
 from tests.erp.accounting.helpers import ACC_SETTINGS, AccUser
 from tests.erp.accounting.ledger_helpers import REPORTS, assert_drills_sum, drill_sum, url
+from tests.erp.helpers import erp_ctx
 
 
 def _income_data(owner: AccUser) -> str:
@@ -232,3 +237,115 @@ def test_fiscal_year_from_july_and_adjustment_period(acc_owner: AccUser):
     assert equity["period_label"] == "2026 年度（2025 年 7 月 至 2026 年 6 月）"
     current = acc_owner.role_account("current_pl")["code"]
     assert {r["account"]["code"]: r["change"] for r in equity["rows"]}[current] == 700
+
+
+def _close_year(
+    owner: AccUser, engine: Engine, settings: Any, company: str, year: int, net: dict[str, int]
+) -> None:
+    """模擬年結（Task 21）：`yyyy13` 兩張 `kind = "closing"` 傳票，損益類科目的年度淨額轉到
+    本期損益，再把本期損益轉到累積盈虧。`net` 是（角色或代碼 → 依正常餘額方向的淨額）。"""
+
+    def acc(role: str) -> uuid.UUID:
+        return uuid.UUID(owner.acc_account_id(role))
+
+    lines = []
+    profit = 0
+    for role, amount in net.items():
+        credit_normal = role in ("sales_revenue", "interest_income")
+        profit += amount if credit_normal else -amount
+        lines.append(
+            LineIn(account_id=acc(role), debit=amount, credit=0)
+            if credit_normal
+            else LineIn(account_id=acc(role), debit=0, credit=amount)
+        )
+    lines.append(LineIn(account_id=acc("current_pl"), debit=0, credit=profit))
+    with erp_ctx(engine, settings, company) as ctx:
+        ctx.actor_kind = "system"
+        for seq, voucher_lines in (
+            (1, lines),
+            (
+                2,
+                [
+                    LineIn(account_id=acc("current_pl"), debit=profit, credit=0),
+                    LineIn(account_id=acc("retained_earnings"), debit=0, credit=profit),
+                ],
+            ),
+        ):
+            service.create_and_post(
+                ctx,
+                VoucherIn(
+                    voucher_date=date(year, 12, 31),
+                    summary=f"{year} 年度結帳",
+                    lines=voucher_lines,
+                    kind="closing",
+                    source_kind="closing",
+                    source_id=str(year),
+                    source_seq=seq,
+                    period=f"{year}13",
+                ),
+            )
+
+
+def test_closing_vouchers_do_not_zero_statements(
+    acc_owner: AccUser, prod_engine: Engine, prod_settings
+):
+    """年結的結帳傳票不影響損益數字（T12 review I2）：全年度損益表仍是真正的淨利，去年同期
+    也是；資產負債表仍平衡；試算表含結帳傳票（損益科目淨額為 0），追查仍加總相符。"""
+    company = _income_data(acc_owner)
+    _close_year(acc_owner, prod_engine, prod_settings, company, 2025, {"sales_revenue": 50000})
+    _close_year(
+        acc_owner,
+        prod_engine,
+        prod_settings,
+        company,
+        2026,
+        {
+            "sales_revenue": 100000,
+            "interest_income": 500,
+            "sales_return": 2000,
+            "sales_allowance": 1000,
+            "cogs": 60000,
+            "6112": 20000,
+        },
+    )
+    income = acc_owner.ok(
+        acc_owner.get(
+            url(f"{REPORTS}/income", to="202612", compare_last_year="true", **{"from": "202601"})
+        )
+    )
+    net = _rows(income)["net_income"]["cells"]
+    assert net == {"amount": 17500, "last_year": 50000}
+    assert _rows(income)["revenue_total"]["cells"]["amount"] == 97000
+    assert assert_drills_sum(acc_owner, income) > 0
+
+    retained = acc_owner.acc_account_id("retained_earnings")
+    current_pl = acc_owner.acc_account_id("current_pl")
+    sheet = acc_owner.ok(acc_owner.get(url(f"{REPORTS}/balance-sheet", as_of="202612")))
+    assert sheet["check"]["balanced"] is True
+    rows = _rows(sheet)
+    assert rows[current_pl]["cells"]["amount"] == 17500
+    assert rows[retained]["cells"]["amount"] == 50000
+    assert assert_drills_sum(acc_owner, sheet) > 0
+    later = acc_owner.ok(acc_owner.get(url(f"{REPORTS}/balance-sheet", as_of="202701")))
+    assert later["check"]["balanced"] is True
+    assert _rows(later)[retained]["cells"]["amount"] == 67500
+
+    equity = acc_owner.ok(acc_owner.get(url(f"{REPORTS}/equity", fiscal_year="2026")))
+    by_key = _rows(equity)
+    assert by_key[current_pl]["cells"]["change"] == 17500
+    assert by_key[retained]["cells"]["opening"] == 50000
+    assert assert_drills_sum(acc_owner, equity) > 0
+
+    # 試算表是真實的帳：含結帳傳票，銷貨收入累計到 202613 淨額為 0；追查把 202613 單獨拆開
+    tb = acc_owner.ok(
+        acc_owner.get(
+            url(f"{REPORTS}/trial-balance", basis="cumulative", to="202612", **{"from": "202601"})
+        )
+    )
+    assert tb["balanced"] is True
+    revenue = _rows(tb)[acc_owner.acc_account_id("sales_revenue")]
+    assert revenue["cells"]["closing"] == 0
+    assert ("202613", "202613") in {
+        (e["period_from"], e["period_to"]) for e in revenue["drills"]["closing"]
+    }
+    assert assert_drills_sum(acc_owner, tb) > 0

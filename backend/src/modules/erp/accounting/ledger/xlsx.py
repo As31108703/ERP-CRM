@@ -7,7 +7,8 @@
   `subtotal`／`total`／`section` 時整列粗體。
 
 第一列是公司名稱與統一編號，接著報表名稱、期間、列印時間與列印者，空一列後是欄名與資料。
-金額欄是數字（千分位格式），不是文字。
+金額欄是數字（千分位格式），不是文字。工作表名稱與以 `= + - @`、Tab、CR 開頭的文字經
+`common.xlsx_text` 處理（名稱中的禁用字元換掉；文字一律存成純文字，不會被當成公式）。
 """
 
 import io
@@ -15,6 +16,8 @@ from typing import Any
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font
+
+from src.modules.erp.common import xlsx_text
 
 MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 _BOLD_KINDS = frozenset({"section", "subtotal", "total"})
@@ -35,15 +38,19 @@ def render(
 ) -> bytes:
     book = Workbook()
     sheet = book.active
-    sheet.title = (title or "報表")[:31]
+    sheet.title = xlsx_text.sheet_title(title)
     sheet.append([company_line(header)])
     sheet.append([title])
     sheet.append([f"期間：{header.get('period', '')}"])
     sheet.append([printed_line(header)])
     sheet.append([])
+    for r in range(1, 5):
+        xlsx_text.guard(sheet.cell(row=r, column=1))
     sheet.cell(row=1, column=1).font = Font(bold=True)
     sheet.cell(row=2, column=1).font = Font(bold=True, size=14)
     sheet.append([c["label"] for c in columns])
+    for i in range(1, len(columns) + 1):
+        xlsx_text.guard(sheet.cell(row=sheet.max_row, column=i))
     for i in range(1, len(columns) + 1):
         sheet.cell(row=sheet.max_row, column=i).font = Font(bold=True)
     for row in rows:
@@ -52,7 +59,7 @@ def render(
         r = sheet.max_row
         bold = row.get("kind") in _BOLD_KINDS
         for i, c in enumerate(columns, start=1):
-            cell = sheet.cell(row=r, column=i)
+            cell = xlsx_text.guard(sheet.cell(row=r, column=i))
             if c.get("numeric"):
                 cell.number_format = "#,##0"
             if bold:

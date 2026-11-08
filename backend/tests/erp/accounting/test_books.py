@@ -194,6 +194,10 @@ def test_trial_balance_balanced_and_drill(acc_owner: AccUser):
             )
         )
         assert out["balanced"] is True
+        # 累計餘額從第一個期間算起，期間說明是「截至」
+        assert out["period_label"] == (
+            "2026 年 11 月" if basis == "movement" else "截至 2026 年 11 月"
+        )
         assert out["columns"][0]["key"] == "label"
         total = out["rows"][-1]
         assert total["kind"] == "total"
@@ -232,6 +236,9 @@ def test_trial_balance_balanced_and_drill(acc_owner: AccUser):
         url(f"{REPORTS}/trial-balance", to="202610", **{"from": "202611"})
     )
     assert reversed_range.status_code == 422
+    # 格式正確但不合理的年份 422（不是 500）
+    absurd = acc_owner.get(url(f"{REPORTS}/trial-balance", to="000012", **{"from": "000012"}))
+    assert absurd.status_code == 422
 
 
 def test_trial_balance_unbalanced_logs(acc_owner: AccUser, caplog):

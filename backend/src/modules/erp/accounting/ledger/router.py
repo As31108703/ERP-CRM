@@ -500,7 +500,7 @@ def equity(
         year = int(fiscal_year)
     else:
         raise _invalid()
-    if year < 1900:
+    if year < common.MIN_YEAR:
         raise _invalid()
     data = statements.equity_changes(ctx.db, company_id, year)
     keys = ["opening", "change", "closing"]
@@ -536,11 +536,13 @@ def drill(
     company_id = _ready(ctx)
     if not account_ids:
         raise _invalid()
-    chart = common.Chart(ctx.db, company_id)
+    chart, cal = common.Chart(ctx.db, company_id), common.Calendar(ctx.db, company_id)
     ids = [_account(chart, part) for part in account_ids.split(",")]
-    p_from, p_to = _period_range(common.Calendar(ctx.db, company_id), from_, to)
+    p_from, p_to = _period_range(cal, from_, to)
     pk, pid = _party(ctx, company_id, party_kind, party_id)
-    rows = common.drill(ctx.db, company_id, ids, p_from, p_to, party_kind=pk, party_id=pid)
+    rows = common.drill(
+        ctx.db, company_id, ids, p_from, p_to, party_kind=pk, party_id=pid, cal=cal, chart=chart
+    )
     keys = ("date", "doc_no", "summary", "debit", "credit", "amount")
     return {
         "columns": [

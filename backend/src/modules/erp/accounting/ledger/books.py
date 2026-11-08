@@ -11,8 +11,13 @@
   到 `period_to` 的借貸合計與餘額。每列是一個科目，上層科目是下層的加總；合計只加每個科目
   自己的金額，不重複計算。不平衡時寫錯誤紀錄且 `balanced = False`。
 
-帳簿以傳票日期（`YYYY-MM-DD`）篩選、明細取自 `acc_voucher_line`；試算表以總帳期間（`YYYYMM`）
-篩選、取自 `acc_balance`，期間規則見 `common`。每個數字附追查條件 `drill: {欄位: [條件]}`。
+開帳傳票（`kind = "opening"`）的日期是開帳日，在開帳月份之內：開帳月份的試算表把期初餘額列在
+借貸發生額（期初 0），帳簿把它列成一筆摘要為開帳的傳票列；之後的月份它就在期初。試算表含年結的
+結帳傳票（真實的帳）；損益表等財務報表不含（`statements`）。
+
+帳簿以傳票日期（`YYYY-MM-DD`）篩選、明細取自 `acc_voucher_line`，期初取自 `common.before_date`；
+試算表以總帳期間（`YYYYMM`）篩選、取自 `acc_balance`，期間規則見 `common`。每個數字附追查條件
+`drill: {欄位: [條件]}`。
 """
 
 import logging
@@ -44,15 +49,6 @@ JOIN acc_voucher v ON v.company_id = l.company_id AND v.id = l.voucher_id
 WHERE l.company_id = :c AND v.status = 'posted'
   AND v.voucher_date >= :s AND v.voucher_date <= :e {where}
 ORDER BY v.voucher_date, v.seq, l.seq
-"""
-
-_OPENING = """
-SELECT l.party_kind, l.party_id, SUM(l.debit) AS d, SUM(l.credit) AS c
-FROM acc_voucher_line l
-JOIN acc_voucher v ON v.company_id = l.company_id AND v.id = l.voucher_id
-WHERE l.company_id = :c AND v.status = 'posted' AND v.voucher_date < :s
-  AND l.account_id = ANY(:a) {party}
-GROUP BY l.party_kind, l.party_id
 """
 
 
@@ -114,11 +110,11 @@ def _openings(
     date_from: date,
     party_kind: str | None,
     party_id: uuid.UUID | None,
-) -> list[Any]:
-    params: dict[str, Any] = {"c": company_id, "s": date_from, "a": account_ids}
-    if party_id is not None:
-        params |= {"pk": party_kind, "pid": party_id}
-    return db.execute(text(_OPENING.format(party=_party_filter(party_id))), params).all()
+) -> common.PartySums:
+    cal = common.Calendar(db, company_id)
+    return common.before_date(
+        db, cal, account_ids, date_from, party_kind=party_kind, party_id=party_id
+    )
 
 
 def _running(side: str, opening: int, lines: list[Any]) -> tuple[list[dict[str, Any]], int]:
@@ -147,8 +143,8 @@ def general_ledger(
     ids = chart.expand([account_id])
     side = chart.side_of([account_id])
     opening = sum(
-        common.signed(side, int(r.d), int(r.c))
-        for r in _openings(db, company_id, ids, date_from, None, None)
+        common.signed(side, d, c)
+        for d, c in _openings(db, company_id, ids, date_from, None, None).values()
     )
     lines = _movements(db, company_id, ids, date_from, date_to, None, None)
     rows, closing = _running(side, opening, lines)
@@ -169,9 +165,8 @@ def subsidiary_ledger(
     side = chart.side_of([account_id])
     Key = tuple[str | None, uuid.UUID | None]
     openings: dict[Key, int] = defaultdict(int)
-    for r in _openings(db, company_id, ids, date_from, party_kind, party_id):
-        key = (r.party_kind, r.party_id) if r.party_id is not None else (None, None)
-        openings[key] += common.signed(side, int(r.d), int(r.c))
+    for key, (d, c) in _openings(db, company_id, ids, date_from, party_kind, party_id).items():
+        openings[key] += common.signed(side, d, c)
     lines_by: dict[Key, list[Any]] = defaultdict(list)
     for r in _movements(db, company_id, ids, date_from, date_to, party_kind, party_id):
         key = (r.party_kind, r.party_id) if r.party_id is not None else (None, None)
@@ -223,11 +218,17 @@ def trial_balance(
         move_data = common.sums(db, company_id, cal.periods(lo, hi, excluded))
         opening_segments = [(first, cal.before(period_from))] if cal.key(first) < lo else []
         move_segments = cal.segments(period_from, end, excluded)
+        label = cal.range_label(period_from, end)
     else:
         opening_data = {}
         move_data = common.sums(db, company_id, cal.periods(None, hi, excluded))
         opening_segments = []
         move_segments = cal.segments(min(first, period_from, key=cal.key), end, excluded)
+        # 累計餘額從公司第一個期間算起，`period_from` 只決定不含決算調整時排除哪些年度
+        label = f"截至 {cal.label(end)}"
+    # 試算表含年結的結帳傳票；追查把決算調整期拆成單獨一段，才會列出它們（`common.drill`）
+    opening_segments = cal.isolate_adjustments(opening_segments)
+    move_segments = cal.isolate_adjustments(move_segments)
     closing_segments = opening_segments + move_segments
 
     rows = []
@@ -280,7 +281,7 @@ def trial_balance(
         "basis": basis,
         "period_from": period_from,
         "period_to": end,
-        "period_label": cal.range_label(period_from, end),
+        "period_label": label,
         "rows": rows,
         "totals": totals,
         "balanced": balanced,
