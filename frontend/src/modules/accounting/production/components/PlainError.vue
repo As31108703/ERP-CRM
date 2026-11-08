@@ -3,6 +3,7 @@ import { computed } from "vue";
 import { RouterLink } from "vue-router";
 import type { ApiError } from "../../../../api/client";
 import { erpErrorMessage } from "../../../shared/production/errors";
+import { inAppPath as inApp } from "./links";
 
 /**
  * 後端錯誤原文照登：後端的 `message` 已經是「發生什麼事、為什麼、怎麼修」，前端不另寫訊息對照表。
@@ -20,11 +21,6 @@ function str(v: unknown): string | null {
   return typeof v === "string" && v.trim() ? v.trim() : null;
 }
 
-/** 只接受站內路徑（後端給的連結都是 `/erp/...`），其他一律只顯示文字。 */
-function inApp(v: unknown): string | null {
-  const s = str(v);
-  return s && s.startsWith("/") && !s.startsWith("//") ? s : null;
-}
 
 const message = computed(() => (props.error ? erpErrorMessage(props.error) : ""));
 

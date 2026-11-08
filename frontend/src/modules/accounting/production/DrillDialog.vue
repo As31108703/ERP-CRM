@@ -9,10 +9,11 @@ import { cellText, fetchDrill } from "./components/ledgerApi";
 import PlainError from "./components/PlainError.vue";
 
 /**
- * 追查一個數字：列出組成它的傳票（`GET /reports/drill`）。欄名由後端給；
+ * 追查一個數字：列出組成它的傳票（`GET /reports/drill`）。一個數字可以有多組追查條件
+ * （例如累積盈虧），每組各問一次，傳票依序接在一起；欄名用第一組回應的。欄名由後端給；
  * 傳票摘要（`summary` 欄）一律排在第一欄，點下去打開那張傳票，再從傳票點到業務單據。
  */
-const props = defineProps<{ drill: ReportDrill | null; title?: string }>();
+const props = defineProps<{ drills: ReportDrill[] | null; title?: string }>();
 const emit = defineEmits<{ close: [] }>();
 
 const data = shallowRef<DrillOut | null>(null);
@@ -21,16 +22,16 @@ const loading = ref(false);
 let seq = 0;
 
 watch(
-  () => props.drill,
-  async (d) => {
+  () => props.drills,
+  async (list) => {
     const mine = ++seq;
     data.value = null;
     error.value = null;
-    if (!d) return;
+    if (!list || list.length === 0) return;
     loading.value = true;
     try {
-      const res = await fetchDrill(d);
-      if (mine === seq) data.value = res;
+      const parts = await Promise.all(list.map((d) => fetchDrill(d)));
+      if (mine === seq) data.value = { columns: parts[0]?.columns ?? [], rows: parts.flatMap((p) => p.rows) };
     } catch (err) {
       if (mine === seq) error.value = asApiError(err, "讀不到組成這個數字的傳票，請稍後再試。");
     } finally {
@@ -48,7 +49,7 @@ const columns = computed<ReportColumn[]>(() => {
 </script>
 
 <template>
-  <Dialog :open="drill !== null" :title="title || '這個數字由哪些傳票組成'" code="DRILL" wide @close="emit('close')">
+  <Dialog :open="drills !== null" :title="title || '這個數字由哪些傳票組成'" code="DRILL" wide @close="emit('close')">
     <div class="drill" data-testid="drill-dialog">
       <PlainError :error="error" testid="drill-error" />
       <p v-if="loading" class="drill__meta">讀取中…</p>

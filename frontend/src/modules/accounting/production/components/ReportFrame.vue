@@ -21,7 +21,7 @@ const data = shallowRef<ReportOut | null>(null);
 const error = ref<ApiError | null>(null);
 const loading = ref(false);
 const exportError = ref("");
-const drill = shallowRef<ReportDrill | null>(null);
+const drill = shallowRef<ReportDrill[] | null>(null);
 const drillTitle = ref("");
 let seq = 0;
 
@@ -57,7 +57,7 @@ async function exportAs(format: "xlsx" | "pdf"): Promise<void> {
 
 function openDrill(row: ReportRow, key: string, label: string): void {
   const d = row.drills?.[key];
-  if (!d) return;
+  if (!d?.length) return;
   drillTitle.value = `${row.label}（${label}）由哪些傳票組成`;
   drill.value = d;
 }
@@ -78,6 +78,9 @@ const cellId = (row: ReportRow, key: string) => `report-cell-${row.key}-${key}`;
     <p v-if="exportError" class="ppage__error" role="alert" data-testid="report-export-error">{{ exportError }}</p>
     <PlainError :error="error" testid="report-error" />
     <p v-if="data && data.balanced === false" class="rpt__unbalanced" role="alert" data-testid="report-unbalanced">試算不平衡，這是系統錯誤，請聯絡我們</p>
+    <p v-if="data && data.check && data.check.balanced === false" class="rpt__unbalanced" role="alert" data-testid="report-check-unbalanced">
+      資產（{{ cellText(data.check.assets, true) }} 元）不等於負債加權益（{{ cellText(data.check.liabilities_equity, true) }} 元），這是系統錯誤，請聯絡我們
+    </p>
     <template v-if="data">
       <h2 class="ppage__section-title" data-testid="report-title">
         {{ data.title }}<span v-if="data.period_label" class="rpt__period">{{ data.period_label }}</span>
@@ -96,7 +99,7 @@ const cellId = (row: ReportRow, key: string) => `report-cell-${row.key}-${key}`;
                 <th v-if="c.key === 'label'" scope="row" :style="{ paddingLeft: `${8 + r.level * 16}px` }">{{ r.label }}</th>
                 <td v-else :class="{ num: c.numeric }" :data-testid="cellId(r, c.key)">
                   <button
-                    v-if="r.drills?.[c.key] && r.cells[c.key] !== null && r.cells[c.key] !== undefined"
+                    v-if="r.drills?.[c.key]?.length && r.cells[c.key] !== null && r.cells[c.key] !== undefined"
                     type="button"
                     class="rpt__drill"
                     :title="`看組成「${r.label}」的傳票`"
@@ -110,7 +113,7 @@ const cellId = (row: ReportRow, key: string) => `report-cell-${row.key}-${key}`;
         </table>
       </div>
     </template>
-    <DrillDialog :drill="drill" :title="drillTitle" @close="drill = null" />
+    <DrillDialog :drills="drill" :title="drillTitle" @close="drill = null" />
   </section>
 </template>
 

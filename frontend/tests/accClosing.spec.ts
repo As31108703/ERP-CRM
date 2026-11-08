@@ -48,7 +48,7 @@ function sevenSteps(over: Record<string, Step> = {}): Step[] {
     step("documents", "單據與入帳", "warn", {
       reasons: [{ text: "還有 1 張進貨單草稿（後端）", link: "/erp/purchasing/receipts/r9" }],
       fix: { label: "看草稿（後端）", to: "/erp/purchasing/receipts" },
-      ack: { label: "本月還有 1 張進貨單草稿，日後再處理（後端）", acknowledged: false },
+      ack: { label: "本月還有 1 張進貨單草稿，日後再處理（後端）", acknowledged: false, allowed: true },
       ...over.documents,
     }),
     step("cost", "成本結算", "blocked", { fix: { label: "去成本結算（後端）", to: "/erp/costing/close" }, ...over.cost }),
@@ -118,7 +118,7 @@ describe("month close", () => {
             200,
             month({
               steps: sevenSteps({
-                documents: { ack: { label: "本月還有 1 張進貨單草稿，日後再處理（後端）", acknowledged: acked } },
+                documents: { ack: { label: "本月還有 1 張進貨單草稿，日後再處理（後端）", acknowledged: acked, allowed: true } },
                 cost: { status: "done" },
               }),
               ready: acked,
@@ -257,5 +257,37 @@ describe("month close", () => {
     expect(rows[0].text()).toContain("已結帳（後端）");
     expect(rows[0].text()).toContain("老闆 陳大文");
     expect(rows[1].get("a").attributes("href")).toBe("/erp/accounting/closing/202611");
+  });
+  it("ack follows backend allowed, failed ack stays unchecked, ready gates lock", async () => {
+    const ackStep = (allowed: boolean) => ({ ack: { label: "本月還有 1 張進貨單草稿（後端）", acknowledged: false, allowed } });
+    // 不能勾：後端說 allowed false
+    stubApi(base("owner", { [PAGE]: month({ steps: sevenSteps({ documents: ackStep(false), cost: { status: "done" } }) }) }));
+    let { wrapper } = await mountApp(`/erp/accounting/closing/${P}`);
+    expect(wrapper.get("[data-testid=close-ack-documents]").attributes("disabled")).toBeDefined();
+    wrapper.unmount();
+    document.body.innerHTML = "";
+
+    // 沒有擋住的步驟，但後端 ready false：結帳仍停用；結帳說明來自後端 hint
+    resetClient();
+    stubApi(base("owner", { [PAGE]: month({ steps: allDone(), ready: false, actions: [{ verb: "lock", label: "結帳", hint: "上個月還沒結帳（後端）" }] }) }));
+    ({ wrapper } = await mountApp(`/erp/accounting/closing/${P}`));
+    expect(wrapper.get("[data-testid=close-lock]").attributes("disabled")).toBeDefined();
+    expect(wrapper.get("[data-testid=close-lock-hint]").text()).toBe("上個月還沒結帳（後端）");
+    wrapper.unmount();
+    document.body.innerHTML = "";
+
+    // 勾選失敗：顯示後端原文，勾選框回到沒勾
+    resetClient();
+    stubApi(
+      base("owner", {
+        [PAGE]: month({ steps: sevenSteps({ documents: ackStep(true), cost: { status: "done" } }) }),
+        [`POST ${PAGE}/ack`]: () => json(403, { error: { code: "forbidden", message: "你沒有結帳的權限（後端原文）" } }),
+      }),
+    );
+    ({ wrapper } = await mountApp(`/erp/accounting/closing/${P}`));
+    await wrapper.get("[data-testid=close-ack-documents]").setValue(true);
+    await settle();
+    expect(wrapper.get("[data-testid=close-error-message]").text()).toBe("你沒有結帳的權限（後端原文）");
+    expect((wrapper.get("[data-testid=close-ack-documents]").element as HTMLInputElement).checked).toBe(false);
   });
 });

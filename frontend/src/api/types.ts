@@ -1240,10 +1240,13 @@ export interface ReportRow {
   label: string;
   level: number;
   kind: "section" | "line" | "subtotal" | "total";
-  /** 欄位鍵 → 金額（整數元）；沒有數字是 null。 */
-  cells: Record<string, number | null>;
-  /** 欄位鍵 → 這個數字的追查條件；沒有的數字不能點。 */
-  drills?: Record<string, ReportDrill>;
+  /** 欄位鍵 → 值：`numeric` 欄是整數元，其他欄是文字；沒有值是 null。 */
+  cells: Record<string, number | string | null>;
+  /**
+   * 欄位鍵 → 組成這個數字的追查條件（可以多組，例如累積盈虧＝保留盈餘科目的全部期間加上以前年度的損益科目）；
+   * 沒有的數字不能點。
+   */
+  drills?: Record<string, ReportDrill[]>;
 }
 
 /** 四張報表（試算表、損益表、資產負債表、權益變動表）共用的輸出。 */
@@ -1301,6 +1304,8 @@ export interface CloseReason {
 export interface CloseAck {
   label: string;
   acknowledged: boolean;
+  /** 這個人現在能不能勾（後端依權限與狀態決定）。 */
+  allowed: boolean;
 }
 
 /** 月份清單的一列（`GET /api/v1/accounting/closing`）。 */

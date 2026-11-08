@@ -48,7 +48,8 @@ function base(role: Parameters<typeof roleView>[0] = "owner", over: Record<strin
   };
 }
 
-const drill = (ids: string[]) => ({ account_ids: ids, period_from: M, period_to: M });
+/** 一個數字的追查條件（可以多組）。 */
+const drill = (ids: string[]) => [{ account_ids: ids, period_from: M, period_to: M }];
 
 const INCOME = {
   title: "損益表（後端）",
@@ -319,10 +320,30 @@ describe("accounting reports", () => {
     wrapper.unmount();
     document.body.innerHTML = "";
 
-    // 業務只拿到應收、應付兩張
+    // 業務（有 arap:read、沒有 purchasing:read）只拿到應收一張：供應商那邊的數字要 purchasing:read（T11 規則）
     resetClient();
     stubApi(
       base("sales", {
+        [`${API}/dashboard`]: {
+          receivable: FULL.receivable,
+          sentences: { receivable: FULL.sentences.receivable },
+          labels: { receivable: FULL.labels.receivable },
+        },
+      }),
+    );
+    ({ wrapper } = await mountApp("/erp/money/dashboard"));
+    expect(wrapper.find("[data-testid=page-dashboard]").exists()).toBe(true);
+    expect(wrapper.findAll("[data-testid^=dash-card-]").map((c) => c.attributes("data-testid"))).toEqual(["dash-card-receivable"]);
+    expect(bookkeepingWordsIn(wrapper.get("[data-testid=page-dashboard]").text())).toEqual([]);
+    wrapper.unmount();
+    document.body.innerHTML = "";
+
+    // 另有 purchasing:read（沒有 accounting:read）：應收、應付兩張
+    resetClient();
+    const salesView = roleView("sales", C1, "csrf-view", ACC_MODULES);
+    stubApi(
+      base("sales", {
+        "/api/v1/workspace/view": { ...salesView, permissions: [...salesView.permissions, "purchasing:read"] },
         [`${API}/dashboard`]: {
           receivable: FULL.receivable,
           payable: FULL.payable,
@@ -332,17 +353,14 @@ describe("accounting reports", () => {
       }),
     );
     ({ wrapper } = await mountApp("/erp/money/dashboard"));
-    expect(wrapper.find("[data-testid=page-dashboard]").exists()).toBe(true);
     expect(wrapper.findAll("[data-testid^=dash-card-]").map((c) => c.attributes("data-testid"))).toEqual(["dash-card-receivable", "dash-card-payable"]);
-    expect(bookkeepingWordsIn(wrapper.get("[data-testid=page-dashboard]").text())).toEqual([]);
   });
 
   it("home shows the dashboard summary with arap:read", async () => {
     const SALES_DASH = {
       receivable: { total: 123000, overdue: 5000 },
-      payable: { total: 45000, due_30: 21000 },
-      sentences: { receivable: "客戶還欠我們 123,000 元（後端）", payable: "我們還欠供應商 45,000 元（後端）" },
-      labels: { receivable: "客戶欠我們（後端）", payable: "我們欠別人（後端）" },
+      sentences: { receivable: "客戶還欠我們 123,000 元（後端）" },
+      labels: { receivable: "客戶欠我們（後端）" },
     };
     const fetchFn = stubApi(base("sales", { [`${API}/dashboard`]: SALES_DASH }));
     let { wrapper } = await mountApp("/overview");
@@ -360,5 +378,85 @@ describe("accounting reports", () => {
     expect(wrapper.find("[data-testid=page-production-home]").exists()).toBe(true);
     expect(wrapper.find("[data-testid=home-dashboard]").exists()).toBe(false);
     expect(callsTo(fn2, `${API}/dashboard`, "GET")).toHaveLength(0);
+  });
+  it("a number can have several drills and the balance sheet check warns", async () => {
+    const bsUrl = `${API}/reports/balance-sheet?${new URLSearchParams({ as_of: M, include_adjustments: "true" }).toString()}`;
+    const year = today().slice(0, 4);
+    const lastYearEnd = `${Number(year) - 1}12`;
+    // 累積盈虧：保留盈餘科目的全部期間，加上以前年度的損益科目
+    const retained = [
+      { account_ids: ["a-3351"], period_from: "000000", period_to: M },
+      { account_ids: ["a-4111", "a-6112"], period_from: "000000", period_to: lastYearEnd },
+    ];
+    const urlOf = (d: (typeof retained)[number]) => `${API}/reports/drill?${new URLSearchParams({ account_ids: d.account_ids.join(","), from: d.period_from, to: d.period_to }).toString()}`;
+    const part = (id: string, summary: string) => ({ columns: DRILL.columns, rows: [{ voucher_id: id, cells: { voucher_date: "2025-12-31", summary, amount: 1000 } }] });
+    const fetchFn = stubApi(
+      base("owner", {
+        [bsUrl]: {
+          ...INCOME,
+          title: "資產負債表（後端）",
+          rows: [{ key: "retained", label: "累積盈虧", level: 1, kind: "line", cells: { amount: 52000 }, drills: { amount: retained } }],
+          check: { assets: 300000, liabilities_equity: 299000, balanced: false },
+        },
+        [urlOf(retained[0])]: part("v7", "提列法定盈餘公積"),
+        [urlOf(retained[1])]: part("v8", "去年 12 月銷貨"),
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/accounting/reports/balance-sheet");
+    expect(wrapper.get("[data-testid=report-check-unbalanced]").text()).toContain("300,000");
+    expect(wrapper.get("[data-testid=report-check-unbalanced]").text()).toContain("299,000");
+    expect(wrapper.find("[data-testid=report-unbalanced]").exists()).toBe(false);
+    await wrapper.get("[data-testid=report-cell-retained-amount] button").trigger("click");
+    await settle();
+    expect(callsTo(fetchFn, urlOf(retained[0]), "GET")).toHaveLength(1);
+    expect(callsTo(fetchFn, urlOf(retained[1]), "GET")).toHaveLength(1);
+    const dialog = document.body.querySelector("[data-testid=drill-dialog]")!;
+    const summaries = Array.from(dialog.querySelectorAll("tbody tr")).map((tr) => tr.querySelector("td")?.textContent?.trim());
+    expect(summaries).toEqual(["提列法定盈餘公積", "去年 12 月銷貨"]);
+  });
+
+  it("income statement compares with last year", async () => {
+    const fetchFn = stubApi(base("owner", { [incomeUrl()]: INCOME, [incomeUrl({ compare_last_year: "true" })]: INCOME }));
+    const { wrapper } = await mountApp("/erp/accounting/reports/income");
+    await wrapper.get("[data-testid=report-compare-last-year]").setValue(true);
+    await settle();
+    expect(callsTo(fetchFn, incomeUrl({ compare_last_year: "true" }), "GET")).toHaveLength(1);
+  });
+
+  it("trial balance without basis options omits basis", async () => {
+    const url = `${API}/reports/trial-balance?${new URLSearchParams({ from: M, to: M }).toString()}`;
+    const fetchFn = stubApi(base("owner", { "/api/v1/erp/options": { item_types: [] }, [url]: trial(true) }));
+    const { wrapper } = await mountApp("/erp/accounting/reports/trial-balance");
+    expect(wrapper.find("[data-testid=tb-basis]").exists()).toBe(false);
+    expect(callsTo(fetchFn, url, "GET")).toHaveLength(1);
+    expect(wrapper.get("[data-testid=report-title]").text()).toContain("試算表（後端）");
+  });
+
+  it("subsidiary ledger by party and book export", async () => {
+    stubDownload();
+    const CHART = { items: [{ id: "a-1191", code: "1191", name: "應收帳款", parent_id: null, category: "asset", category_label: "資產", normal_side: "debit", postable: true, allows_children: true, system_roles: [], system_role: null, cost_class: null, requires_party: true, explanation: null, archived: false }] };
+    const q = { account_id: "a-1191", party_kind: "customer", party_id: "c1", from: FIRST, to: today() };
+    const url = `${API}/books/subsidiary?${new URLSearchParams(q).toString()}`;
+    const xlsx = `${API}/books/subsidiary?${new URLSearchParams({ ...q, format: "xlsx" }).toString()}`;
+    const fetchFn = stubApi(
+      base("owner", {
+        [`${API}/accounts`]: CHART,
+        "/api/v1/crm/customers?limit=20": { items: [{ id: "c1", name: "好客商行" }], next_cursor: null },
+        [url]: { title: "明細分類帳（後端）", period_label: "", columns: [], rows: [] },
+        [xlsx]: file(),
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/accounting/books/subsidiary");
+    await wrapper.get("[data-testid=book-account-opt-1191]").trigger("click");
+    await settle();
+    await wrapper.get("[data-testid=book-party-select]").setValue("c1");
+    await settle();
+    await wrapper.get("[data-testid=report-filters]").trigger("submit");
+    await settle();
+    expect(callsTo(fetchFn, url, "GET")).toHaveLength(1);
+    await wrapper.get("[data-testid=book-xlsx]").trigger("click");
+    await settle();
+    expect(callsTo(fetchFn, xlsx, "GET")).toHaveLength(1);
+    expect(wrapper.find("[data-testid=book-export-error]").exists()).toBe(false);
   });
 });

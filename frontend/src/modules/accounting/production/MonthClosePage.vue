@@ -6,13 +6,14 @@ import type { AccAction, MonthCloseOut, WorkflowStep } from "../../../api/types"
 import { useWorkspaceStore } from "../../../stores/workspace";
 import PageHead from "../../shared/PageHead.vue";
 import { asApiError } from "./components/accountingApi";
-import { fetchMonth, LEDGER_API } from "./components/ledgerApi";
+import { fetchMonth, LEDGER_API, taipeiDate } from "./components/ledgerApi";
 import PlainError from "./components/PlainError.vue";
 import WorkflowCard from "./components/WorkflowCard.vue";
 
 /**
  * 一個月份的月結（`/erp/accounting/closing/:yyyymm`）：步驟、狀態、為什麼要做、原因與「去處理」都由後端算好。
- * 業務草稿這類提醒要勾選「日後處理」（送 `period.ack`）；後端說都通過了（`ready`）且沒有擋住的步驟才能按「結帳」。
+ * 業務草稿這類提醒要勾選「日後處理」（送 `period.ack`；能不能勾看後端的 `ack.allowed`）；
+ * 後端說都通過了（`ready`）且沒有擋住的步驟才能按「結帳」。
  * 結帳、重新開啟兩個按鈕只照後端的 `actions`（依狀態與權限給）。
  * 重新開啟要填原因；後端回 409 `vat_filed_ack_required` 時把後端的提示當成勾選項，勾了再送一次。
  */
@@ -48,8 +49,11 @@ const acksDone = computed(() => steps.value.every((s) => !s.ack || s.ack.acknowl
 const canLock = computed(() => data.value?.ready === true && acksDone.value && !steps.value.some((s) => s.status === "blocked"));
 
 /* ── 日後處理 ─────────────────────────── */
-async function acknowledge(s: WorkflowStep): Promise<void> {
-  if (!s.ack || s.ack.acknowledged || store.busy) return;
+async function acknowledge(s: WorkflowStep, e: Event): Promise<void> {
+  const box = e.target as HTMLInputElement;
+  // 勾選框只反映後端的狀態：先還原，後端記下來、重新讀取之後才會打勾
+  box.checked = s.ack?.acknowledged === true;
+  if (!s.ack || s.ack.acknowledged || !s.ack.allowed || store.busy) return;
   error.value = null;
   notice.value = "";
   const res = await store.run("POST", LEDGER_API.monthAction(period.value, "ack"), { step: s.key }, { localError: true });
@@ -124,14 +128,11 @@ watch(
   { immediate: true },
 );
 
-function lockedAt(v: string | null | undefined): string {
-  return v ? v.slice(0, 10) : "";
-}
 </script>
 
 <template>
   <div class="ppage" data-testid="page-month-close">
-    <PageHead code="CLOSE" title="月結" lead="一次結一個月，照順序來。每一步都會說明為什麼要做；沒通過的按「去處理」。">
+    <PageHead code="CLOSE" title="月結" lead="每一步都會說明為什麼要做；沒通過的按「去處理」。">
       <RouterLink to="/erp/accounting/closing" class="btn">所有月份</RouterLink>
     </PageHead>
     <PlainError :error="loadError" testid="close-load-error" />
@@ -141,7 +142,7 @@ function lockedAt(v: string | null | undefined): string {
           <strong data-testid="close-period">{{ data.period_label }}</strong>
           <span class="close-status" data-testid="close-status">{{ data.status_label }}</span>
           <span v-if="data.locked_by_label" class="ppage__meta" data-testid="close-locked-by">
-            {{ data.locked_by_label }}<template v-if="data.locked_at">，{{ lockedAt(data.locked_at) }}</template>
+            {{ data.locked_by_label }}<template v-if="data.locked_at">，{{ taipeiDate(data.locked_at) }}</template>
           </span>
         </p>
         <p v-if="notice" class="ppage__ok" role="status" data-testid="close-notice">{{ notice }}</p>
@@ -157,7 +158,7 @@ function lockedAt(v: string | null | undefined): string {
           >{{ lockAction.label }}</button>
           <button v-if="reopenAction && !reopening" type="button" class="btn" data-testid="close-reopen" @click="reopening = true">{{ reopenAction.label }}</button>
         </div>
-        <p v-if="lockAction && !canLock" class="ppage__meta" data-testid="close-lock-why">還有步驟沒通過或還沒勾選「日後處理」，處理完才能結帳。</p>
+        <p v-if="lockAction?.hint" class="ppage__meta" data-testid="close-lock-hint">{{ lockAction.hint }}</p>
         <form v-if="reopening && reopenAction" class="close-reopen" novalidate data-testid="reopen-panel" @submit.prevent="reopen">
           <label class="field">
             <span class="field__label">為什麼要重新開啟（必填）</span>
@@ -180,9 +181,9 @@ function lockedAt(v: string | null | undefined): string {
             <input
               type="checkbox"
               :checked="step.ack.acknowledged"
-              :disabled="step.ack.acknowledged || !lockAction || store.busy"
+              :disabled="step.ack.acknowledged || !step.ack.allowed || store.busy"
               :data-testid="`close-ack-${step.key}`"
-              @change="acknowledge(step)"
+              @change="acknowledge(step, $event)"
             />
             <span><strong>日後處理</strong>：{{ step.ack.label }}</span>
           </label>

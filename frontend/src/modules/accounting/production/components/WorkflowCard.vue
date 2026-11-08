@@ -3,6 +3,7 @@ import { computed } from "vue";
 import { RouterLink, useRouter } from "vue-router";
 import type { WorkflowStep } from "../../../../api/types";
 import StepProgress from "../../../../ui/StepProgress.vue";
+import { inAppPath as inApp } from "./links";
 
 /**
  * 工作流程卡片（月結、營業稅、年結、開帳）：上方是步驟進度，下面每一步說明「為什麼要做」、
@@ -23,11 +24,6 @@ const failedAt = computed(() => {
   const i = props.steps.findIndex((s) => s.status === "blocked");
   return i >= 0 ? i : null;
 });
-
-/** 只接受站內路徑（後端給的連結都是 `/erp/...`），其他一律只顯示文字。 */
-function inApp(v: string | null | undefined): string | null {
-  return v && v.startsWith("/") && !v.startsWith("//") ? v : null;
-}
 
 function go(step: WorkflowStep): void {
   if (step.fix?.to) void router.push(step.fix.to);

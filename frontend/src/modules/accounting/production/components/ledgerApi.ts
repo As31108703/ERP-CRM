@@ -61,10 +61,9 @@ export function fetchDashboard(): Promise<DashboardOut> {
   return get(LEDGER_API.dashboard);
 }
 
-/** 月份清單：後端可能回陣列或 `{items}`，兩種都接受。 */
-export async function fetchClosing(): Promise<ClosingPeriodOut[]> {
-  const res = await get<ClosingPeriodOut[] | { items?: ClosingPeriodOut[] }>(LEDGER_API.closing);
-  return Array.isArray(res) ? res : (res.items ?? []);
+/** 月份清單（後端回陣列）。 */
+export function fetchClosing(): Promise<ClosingPeriodOut[]> {
+  return get(LEDGER_API.closing);
 }
 
 export function fetchMonth(yyyymm: string): Promise<MonthCloseOut> {
@@ -82,6 +81,14 @@ export function toPeriod(month: string): string {
 }
 export function toMonthInput(period: string): string {
   return /^\d{6}$/.test(period) ? `${period.slice(0, 4)}-${period.slice(4)}` : "";
+}
+
+/** ISO 時間 → 臺北的日期（`YYYY-MM-DD`）；後端用哪個時區送都一樣。讀不懂時回空字串。 */
+export function taipeiDate(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Taipei", year: "numeric", month: "2-digit", day: "2-digit" }).format(d);
 }
 
 /** 金額欄位顯示：整數元加千分位；不是數字的照原文。 */
