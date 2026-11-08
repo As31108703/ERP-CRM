@@ -912,8 +912,8 @@ export interface WorkflowStep {
   title: string;
   why: string;
   status: "done" | "todo" | "blocked" | "warn";
-  /** 狀態的白話名稱（後端給時優先顯示）。 */
-  status_label?: string | null;
+  /** 狀態的白話名稱（後端一律提供；前端不存狀態名稱表）。 */
+  status_label: string;
   required: boolean;
   summary: string;
   fix?: { label: string; to: string } | null;

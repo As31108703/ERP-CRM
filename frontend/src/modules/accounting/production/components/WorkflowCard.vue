@@ -6,7 +6,7 @@ import StepProgress from "../../../../ui/StepProgress.vue";
 
 /**
  * 工作流程卡片（月結、營業稅、年結、開帳）：上方是步驟進度，下面每一步說明「為什麼要做」、
- * 目前狀況（後端的 `summary` 與 `status_label`）；沒完成的步驟有「去處理」按鈕，導向後端給的 `fix.to`。
+ * 目前狀態（後端一律給的 `status_label`）與狀況說明（`summary`）；沒完成的步驟有「去處理」按鈕，導向後端給的 `fix.to`。
  */
 const props = withDefaults(defineProps<{ title: string; steps: WorkflowStep[]; testid?: string }>(), { testid: "workflow" });
 const router = useRouter();
@@ -38,7 +38,7 @@ function go(step: WorkflowStep): void {
           <span class="acc-wf__no num" aria-hidden="true">{{ i + 1 }}</span>
           <h3 class="acc-wf__step-title">{{ s.title }}</h3>
           <span v-if="!s.required" class="acc-wf__tag">可略過</span>
-          <span v-if="s.status_label" class="acc-wf__status" :data-testid="`${testid}-status-${s.key}`">{{ s.status_label }}</span>
+          <span class="acc-wf__status"><span class="acc-wf__why-label">目前狀態：</span><span :data-testid="`${testid}-status-${s.key}`">{{ s.status_label }}</span></span>
         </div>
         <p class="acc-wf__why" :data-testid="`${testid}-why-${s.key}`"><span class="acc-wf__why-label">為什麼要做：</span>{{ s.why }}</p>
         <p v-if="s.summary" class="acc-wf__summary">{{ s.summary }}</p>

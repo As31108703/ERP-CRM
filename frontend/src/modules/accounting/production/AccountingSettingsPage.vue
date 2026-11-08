@@ -90,7 +90,7 @@ async function submit(): Promise<void> {
       <form class="ppage__form" novalidate data-testid="accset-form" @submit.prevent="submit">
         <div class="field">
           <span class="field__label">科目表範本</span>
-          <span data-testid="accset-coa">{{ settings.coa_template_label || settings.coa_template }}</span>
+          <span data-testid="accset-coa">{{ settings.coa_template_label || "官方《商業會計項目表》" }}</span>
           <span class="field__hint">依建立公司的年度選定官方《商業會計項目表》的版本，之後不會自動變更。</span>
         </div>
         <label class="field">

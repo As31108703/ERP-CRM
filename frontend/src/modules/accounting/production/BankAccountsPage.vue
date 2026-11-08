@@ -91,7 +91,10 @@ async function submit(): Promise<void> {
   await load();
 }
 
+/** 封存不能復原，先在列上確認一次才送出。 */
+const confirmArchive = ref<string | null>(null);
 async function archive(row: BankAccountOut): Promise<void> {
+  confirmArchive.value = null;
   if (store.busy) return;
   error.value = null;
   notice.value = "";
@@ -130,15 +133,14 @@ async function archive(row: BankAccountOut): Promise<void> {
             v-model="v.bank_code"
             type="text"
             inputmode="numeric"
-            maxlength="3"
-            placeholder="3 碼，例如 012"
+            placeholder="例如 012"
             :disabled="editing !== null"
             data-testid="bank-field-bank_code"
           />
         </label>
         <label class="field">
           <span class="field__label">分行代號</span>
-          <input v-model="v.branch_code" type="text" inputmode="numeric" maxlength="4" placeholder="不知道可以不填" data-testid="bank-field-branch_code" />
+          <input v-model="v.branch_code" type="text" inputmode="numeric" placeholder="不知道可以不填" data-testid="bank-field-branch_code" />
         </label>
         <label class="field">
           <span class="field__label">帳號 *</span>
@@ -146,12 +148,11 @@ async function archive(row: BankAccountOut): Promise<void> {
             v-model="v.account_no"
             type="text"
             inputmode="numeric"
-            maxlength="40"
             autocomplete="off"
             :disabled="editing !== null"
             data-testid="bank-field-account_no"
           />
-          <span class="field__hint" data-testid="bank-account-hint">照存摺上的寫法輸入就好，橫線和空白會自動去掉，只留 6 到 16 碼數字。</span>
+          <span class="field__hint" data-testid="bank-account-hint">照存摺上的寫法輸入就好，橫線和空白會自動去掉；格式不對時系統會告訴你哪裡要改。</span>
           <span v-if="editing" class="field__hint">銀行代號與帳號建立後不能更改；換了帳戶請新增一個，舊的封存。</span>
         </label>
         <PlainError :error="error" testid="bank-error" />
@@ -180,7 +181,12 @@ async function archive(row: BankAccountOut): Promise<void> {
           </div>
           <div v-if="canEdit && !r.archived_at" class="ppage__actions">
             <button type="button" class="btn btn--sm" :data-testid="`bank-edit-${r.id}`" @click="open(r)">修改</button>
-            <button type="button" class="btn btn--sm btn--ghost" :disabled="store.busy" :data-testid="`bank-archive-${r.id}`" @click="archive(r)">封存</button>
+            <template v-if="confirmArchive === r.id">
+              <span class="acc-confirm">封存後不能復原，確定嗎？</span>
+              <button type="button" class="btn btn--sm btn--primary" :disabled="store.busy" :data-testid="`bank-archive-confirm-${r.id}`" @click="archive(r)">確定封存</button>
+              <button type="button" class="btn btn--sm btn--ghost" @click="confirmArchive = null">取消</button>
+            </template>
+            <button v-else type="button" class="btn btn--sm btn--ghost" :disabled="store.busy" :data-testid="`bank-archive-${r.id}`" @click="confirmArchive = r.id">封存</button>
           </div>
         </li>
       </ul>
@@ -190,6 +196,9 @@ async function archive(row: BankAccountOut): Promise<void> {
 
 <style scoped src="../../company/prod.css"></style>
 <style scoped>
+.acc-confirm {
+  font-size: 0.85rem;
+}
 .acc-notice {
   margin: 0;
   color: var(--ok);

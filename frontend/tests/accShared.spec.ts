@@ -143,15 +143,20 @@ describe("accounting shared", () => {
     const router = testRouter();
     await router.push("/erp/accounting/closing");
     const steps: WorkflowStep[] = [
-      { key: "posting", title: "入帳完成", why: "每筆業務單據都要變成傳票，報表才會對。", status: "blocked", required: true, summary: "還有 2 筆入帳失敗", fix: { label: "入帳待處理", to: "/erp/accounting/posting-pending" } },
-      { key: "bank", title: "銀行對帳", why: "確認帳上的錢和銀行裡的一樣。", status: "warn", required: false, summary: "有 1 筆還沒對上", fix: { label: "銀行對帳", to: "/erp/accounting/bank" } },
-      { key: "cost", title: "成本結算", why: "賣掉的貨要算出成本，才知道賺多少。", status: "done", required: true, summary: "已完成" },
+      { key: "posting", title: "入帳完成", why: "每筆業務單據都要變成傳票，報表才會對。", status: "blocked", status_label: "卡住了（後端）", required: true, summary: "還有 2 筆入帳失敗", fix: { label: "入帳待處理", to: "/erp/accounting/posting-pending" } },
+      { key: "bank", title: "銀行對帳", why: "確認帳上的錢和銀行裡的一樣。", status: "warn", status_label: "要留意（後端）", required: false, summary: "有 1 筆還沒對上", fix: { label: "銀行對帳", to: "/erp/accounting/bank" } },
+      { key: "cost", title: "成本結算", why: "賣掉的貨要算出成本，才知道賺多少。", status: "done", status_label: "完成（後端）", required: true, summary: "已完成" },
     ];
     const wrapper = mount(WorkflowCard, { props: { title: "11 月月結", steps }, global: { plugins: [router] } });
     for (const s of steps) {
       expect(wrapper.get(`[data-testid=workflow-why-${s.key}]`).text()).toContain(s.why);
       expect(wrapper.get(`[data-testid=workflow-why-${s.key}]`).text()).toContain("為什麼要做");
     }
+    // 每步都顯示後端給的目前狀態
+    expect(wrapper.get("[data-testid=workflow-status-posting]").text()).toBe("卡住了（後端）");
+    expect(wrapper.get("[data-testid=workflow-status-bank]").text()).toBe("要留意（後端）");
+    expect(wrapper.get("[data-testid=workflow-status-cost]").text()).toBe("完成（後端）");
+    expect(wrapper.get("[data-testid=workflow-step-posting]").text()).toContain("目前狀態：卡住了（後端）");
     // 上方是步驟進度
     expect(wrapper.find("nav.steps").exists()).toBe(true);
     // 完成的步驟沒有「去處理」

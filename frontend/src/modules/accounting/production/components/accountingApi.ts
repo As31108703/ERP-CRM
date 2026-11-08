@@ -9,6 +9,7 @@ export const ACC_API = {
   account: (id: string) => `/api/v1/accounting/accounts/${encodeURIComponent(id)}`,
   archiveAccount: (id: string) => `/api/v1/accounting/accounts/${encodeURIComponent(id)}/archive`,
   moveRole: (role: string) => `/api/v1/accounting/accounts/roles/${encodeURIComponent(role)}/move`,
+  roleTargets: (role: string) => `/api/v1/accounting/accounts/role-targets?role=${encodeURIComponent(role)}`,
   bankAccounts: "/api/v1/accounting/bank-accounts",
   bankAccount: (id: string) => `/api/v1/accounting/bank-accounts/${encodeURIComponent(id)}`,
   archiveBankAccount: (id: string) => `/api/v1/accounting/bank-accounts/${encodeURIComponent(id)}/archive`,
@@ -22,6 +23,18 @@ export function fetchAccounts(includeArchived = false): Promise<{ items: Account
 export function fetchStandardAccounts(q: string): Promise<{ items: StandardAccountOut[] }> {
   const text = q.trim();
   return get(text ? `${ACC_API.standard}?q=${encodeURIComponent(text)}` : ACC_API.standard);
+}
+
+/** 某個系統角色可以移過去的科目，由後端依規則算好；前端照列，不另外過濾。 */
+export interface RoleTarget {
+  id: string;
+  code: string;
+  name: string;
+}
+
+export async function fetchRoleTargets(role: string): Promise<RoleTarget[]> {
+  const res = await get<RoleTarget[] | { items: RoleTarget[] }>(ACC_API.roleTargets(role));
+  return Array.isArray(res) ? res : (res.items ?? []);
 }
 
 export function fetchBankAccounts(includeArchived = false): Promise<{ items: BankAccountOut[] }> {

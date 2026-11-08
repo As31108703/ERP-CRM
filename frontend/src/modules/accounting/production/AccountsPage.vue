@@ -12,8 +12,10 @@ import {
   asApiError,
   fetchAccOptions,
   fetchAccounts,
+  fetchRoleTargets,
   fetchStandardAccounts,
   matchesAccount,
+  type RoleTarget,
   type AccRoleOption,
 } from "./components/accountingApi";
 import PlainError from "./components/PlainError.vue";
@@ -145,7 +147,10 @@ async function submitEdit(): Promise<void> {
 }
 
 // ── 封存 ──
+/** 封存不能復原，先在列上確認一次才送出。 */
+const confirmArchive = ref<string | null>(null);
 async function archive(a: AccountOut): Promise<void> {
+  confirmArchive.value = null;
   if (await write("POST", ACC_API.archiveAccount(a.id), {}, a.row_version)) notice.value = `已封存「${accountText(a)}」。`;
 }
 
@@ -156,14 +161,25 @@ function openMove(role: string, from: AccountOut): void {
   closeAll();
   moving.value = { role, from };
   moveTo.value = "";
+  void loadTargets(role);
 }
-/** 目標科目：同一類別、未封存；母科目上的角色（例如銀行存款）只能移到另一個有細項的科目，其他角色只能移到可入帳的科目。 */
-const moveTargets = computed(() => {
-  const m = moving.value;
-  if (!m) return [];
-  const parentRole = !m.from.postable;
-  return sorted.value.filter((a) => a.id !== m.from.id && !a.archived && a.category === m.from.category && a.postable === !parentRole);
-});
+/** 可以移過去的科目由後端依規則算好（`role-targets`），這裡照列，不另外過濾。 */
+const moveTargets = shallowRef<RoleTarget[]>([]);
+const targetsLoaded = ref(false);
+let targetSeq = 0;
+async function loadTargets(role: string): Promise<void> {
+  const mine = ++targetSeq;
+  targetsLoaded.value = false;
+  moveTargets.value = [];
+  try {
+    const list = await fetchRoleTargets(role);
+    if (mine === targetSeq) moveTargets.value = list;
+  } catch (err) {
+    if (mine === targetSeq) error.value = asApiError(err, "讀不到可以移過去的科目，請稍後再試。");
+  } finally {
+    if (mine === targetSeq) targetsLoaded.value = true;
+  }
+}
 async function submitMove(): Promise<void> {
   const m = moving.value;
   if (!m) return;
@@ -171,7 +187,7 @@ async function submitMove(): Promise<void> {
     error.value = asApiError(null, "請選擇要移到哪個科目。");
     return;
   }
-  const target = byId.value.get(moveTo.value);
+  const target = moveTargets.value.find((t) => t.id === moveTo.value);
   if (await write("POST", ACC_API.moveRole(m.role), { to_account_id: moveTo.value })) {
     moving.value = null;
     notice.value = target ? `已把「${roleLabel(m.role)}」移到「${accountText(target)}」。` : "已移動角色。";
@@ -291,9 +307,9 @@ function closeAll(): void {
           <span class="field__label">移到</span>
           <select v-model="moveTo" data-testid="acc-move-target">
             <option value="">（請選擇）</option>
-            <option v-for="a in moveTargets" :key="a.id" :value="a.id">{{ accountText(a) }}</option>
+            <option v-for="t in moveTargets" :key="t.id" :value="t.id">{{ accountText(t) }}</option>
           </select>
-          <span v-if="moveTargets.length === 0" class="field__hint">沒有可以移過去的科目：要先在同一類別新增科目或細項。</span>
+          <span v-if="targetsLoaded && moveTargets.length === 0" class="field__hint">目前沒有可以放這個角色的科目，可以先新增科目或細項再回來移動。</span>
         </label>
         <div class="ppage__actions">
           <button type="submit" class="btn btn--primary" :disabled="store.busy" data-testid="acc-move-save">移動</button>
@@ -347,7 +363,12 @@ function closeAll(): void {
           <div v-if="canEdit && !a.archived" class="ppage__actions">
             <button type="button" class="btn btn--sm" :data-testid="`acc-add-child-${a.code}`" @click="openChild(a)">新增細項</button>
             <button type="button" class="btn btn--sm btn--ghost" :data-testid="`acc-edit-${a.code}`" @click="openEdit(a)">修改</button>
-            <button type="button" class="btn btn--sm btn--ghost" :disabled="store.busy" :data-testid="`acc-archive-${a.code}`" @click="archive(a)">封存</button>
+            <template v-if="confirmArchive === a.id">
+              <span class="acc-confirm">封存後不能復原，確定嗎？</span>
+              <button type="button" class="btn btn--sm btn--primary" :disabled="store.busy" :data-testid="`acc-archive-confirm-${a.code}`" @click="archive(a)">確定封存</button>
+              <button type="button" class="btn btn--sm btn--ghost" @click="confirmArchive = null">取消</button>
+            </template>
+            <button v-else type="button" class="btn btn--sm btn--ghost" :disabled="store.busy" :data-testid="`acc-archive-${a.code}`" @click="confirmArchive = a.id">封存</button>
           </div>
         </li>
       </ul>
@@ -387,6 +408,9 @@ function closeAll(): void {
   cursor: pointer;
   font: inherit;
   text-decoration: underline;
+}
+.acc-confirm {
+  font-size: 0.85rem;
 }
 .acc-balance {
   min-width: 8em;

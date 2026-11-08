@@ -2,7 +2,7 @@ import { mount } from "@vue/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AccountOut } from "../src/api/types";
 import AccountPicker from "../src/modules/accounting/production/components/AccountPicker.vue";
-import { invalidateChart } from "../src/modules/accounting/production/components/useChart";
+import { CHART_TTL_MS, invalidateChart, loadChart } from "../src/modules/accounting/production/components/useChart";
 import { bodyOf, callsTo, header, mountApp, PROD_HEALTH, resetClient, session, settle, stubApi } from "./authHarness";
 import { json } from "./overviewHarness";
 import { ACC_MODULES, C1, roleView } from "./prodHarness";
@@ -100,6 +100,18 @@ describe("chart of accounts", () => {
     expect(only.findAll("[role=option]")).toHaveLength(1);
   });
 
+  it("chart cache expires so other users' new accounts show up", async () => {
+    const fetchMock = stubApi({ [ACCOUNTS]: { items: [acc("1191", "應收帳款")] } });
+    vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+    await loadChart();
+    await loadChart();
+    expect(callsTo(fetchMock, ACCOUNTS, "GET")).toHaveLength(1);
+    vi.spyOn(Date, "now").mockReturnValue(1_000_000 + CHART_TTL_MS + 1);
+    await loadChart();
+    expect(callsTo(fetchMock, ACCOUNTS, "GET")).toHaveLength(2);
+    vi.restoreAllMocks();
+  });
+
   it("move role and add child", async () => {
     const fee = { category: "non_operating", category_label: "營業外費損（後端）", normal_side: "debit" as const };
     let state: AccountOut[] = [
@@ -128,6 +140,11 @@ describe("chart of accounts", () => {
           return json(200, { result: "a-7243-02" });
         },
         [`POST ${ACCOUNTS}/roles/bank_fee/move`]: { result: null },
+        // 可移動的目標由後端決定，前端照列（這裡刻意放一個不同類別的科目，證明前端不另外過濾）
+        [`${ACCOUNTS}/role-targets?role=bank_fee`]: [
+          { id: "a-7243-02", code: "7243-02", name: "平台手續費" },
+          { id: "a-6124", code: "6124", name: "其他費用" },
+        ],
       }),
     );
     const { wrapper } = await mountApp("/erp/accounting/accounts");
@@ -151,9 +168,10 @@ describe("chart of accounts", () => {
     await wrapper.get("[data-testid=acc-child-form]").trigger("submit");
     await settle();
     await wrapper.get("[data-testid=acc-row-7243-01] [data-testid=acc-move-role-bank_fee]").trigger("click");
-    // 只能移到同一類別、可記帳的科目（不含不可入帳的 7243 與資產類的 1191）
+    await settle();
+    // 下拉恰好是後端 role-targets 回傳的清單
     const targets = wrapper.findAll("[data-testid=acc-move-target] option").map((o) => o.text());
-    expect(targets).toEqual(["（請選擇）", "7243-02 平台手續費"]);
+    expect(targets).toEqual(["（請選擇）", "7243-02 平台手續費", "6124 其他費用"]);
     await wrapper.get("[data-testid=acc-move-target]").setValue("a-7243-02");
     await wrapper.get("[data-testid=acc-move-form]").trigger("submit");
     await settle();
@@ -179,6 +197,10 @@ describe("chart of accounts", () => {
     );
     const { wrapper } = await mountApp("/erp/accounting/accounts");
     await wrapper.get("[data-testid=acc-archive-1191]").trigger("click");
+    await settle();
+    // 先確認才送出
+    expect(callsTo(fetchMock, `${ACCOUNTS}/a-1191/archive`)).toHaveLength(0);
+    await wrapper.get("[data-testid=acc-archive-confirm-1191]").trigger("click");
     await settle();
     const [call] = callsTo(fetchMock, `${ACCOUNTS}/a-1191/archive`);
     expect(header(call, "If-Match-Record")).toBe("4");
@@ -227,6 +249,10 @@ describe("chart of accounts", () => {
     // 說明會自動建立同名科目，帳號可以照存摺寫法輸入
     expect(wrapper.get("[data-testid=bank-explain]").text()).toContain("自動建立");
     expect(wrapper.get("[data-testid=bank-account-hint]").text()).toContain("橫線和空白會自動去掉");
+    // 格式規則交給後端：前端不限制長度
+    for (const f of ["bank_code", "branch_code", "account_no"]) {
+      expect(wrapper.get(`[data-testid=bank-field-${f}]`).attributes("maxlength")).toBeUndefined();
+    }
     await wrapper.get("[data-testid=bank-field-display_name]").setValue("臺北富邦活存");
     await wrapper.get("[data-testid=bank-field-bank_code]").setValue("012");
     await wrapper.get("[data-testid=bank-field-account_no]").setValue("1234-5678-9012");
@@ -239,17 +265,26 @@ describe("chart of accounts", () => {
   });
 
   it("bank account list shows normalized number", async () => {
-    stubApi(
+    const fetchMock = stubApi(
       base("owner", {
         "/api/v1/accounting/bank-accounts": {
           items: [{ id: "b1", bank_code: "012", branch_code: null, account_no: "123456789012", display_name: "臺北富邦活存", account_id: "a-1113-01", account_code: "1113-01", opening_date: null, archived_at: null, row_version: 1 }],
         },
+        "POST /api/v1/accounting/bank-accounts/b1/archive": { result: "b1" },
       }),
     );
     const { wrapper } = await mountApp("/erp/accounting/bank-accounts");
     const row = wrapper.get("[data-testid=bank-row-b1]").text();
     expect(row).toContain("123456789012");
     expect(row).toContain("1113-01");
+    // 封存要先確認，取消就不送出
+    await wrapper.get("[data-testid=bank-archive-b1]").trigger("click");
+    expect(wrapper.find("[data-testid=bank-archive-confirm-b1]").exists()).toBe(true);
+    expect(callsTo(fetchMock, "/api/v1/accounting/bank-accounts/b1/archive")).toHaveLength(0);
+    await wrapper.get("[data-testid=bank-archive-confirm-b1]").trigger("click");
+    await settle();
+    const [call] = callsTo(fetchMock, "/api/v1/accounting/bank-accounts/b1/archive");
+    expect(header(call, "If-Match-Record")).toBe("1");
   });
 
   it("settings locks and saves with row version", async () => {
@@ -296,5 +331,7 @@ describe("chart of accounts", () => {
     expect(wrapper.find("[data-testid=accset-save]").exists()).toBe(false);
     expect((wrapper.get("[data-testid=accset-vat-cycle]").element as HTMLSelectElement).disabled).toBe(true);
     expect(wrapper.find("[data-testid=accset-opening-skipped]").exists()).toBe(true);
+    // 後端沒給名稱時不露出內部代碼
+    expect(wrapper.get("[data-testid=accset-coa]").text()).not.toContain("tw-117");
   });
 });
