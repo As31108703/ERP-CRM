@@ -37,12 +37,13 @@ function accounting(over: Obj = {}): Obj {
     posting_failed: 0,
     bank_unmatched: 0,
     last_locked: "202611",
+    last_locked_label: "11 月",
     next_period: "202612",
     close_step: 1,
     close_steps_total: 7,
     vat: { period: "11512", period_label: "11–12 月", status: "open", status_label: "尚未準備", due_date: "2027-01-15", days_left: 38 },
     overdue_entries: 0,
-    extra: {},
+    extra: [],
     ...over,
   };
 }
@@ -78,7 +79,7 @@ describe("bookkeeper client list", () => {
     stubApi(
       firmRoutes({
         [`${CLIENTS_URL}?page=1`]: {
-          clients: [client(A, "好日子商行", accounting()), client(B, "好鄰居小吃", accounting({ extra: { 發票異常: 2 } })), client(N, "沒有會計的公司", null)],
+          clients: [client(A, "好日子商行", accounting()), client(B, "好鄰居小吃", accounting({ extra: [{ key: "invoice_anomalies", label: "發票異常（後端）", count: 2 }] })), client(N, "沒有會計的公司", null)],
           outgoing: [],
           page: 1,
           pages: 1,
@@ -89,12 +90,59 @@ describe("bookkeeper client list", () => {
     );
     const { wrapper } = await mountApp(`/firm/${F1}`);
     expect(wrapper.get(`[data-testid=client-summary-${A}]`).text()).toBe("好日子商行：待確認傳票 46、銀行未對 0、11 月已結帳、401（11–12 月）尚未準備，1 月 15 日截止");
-    expect(wrapper.get(`[data-testid=client-summary-${B}]`).text()).toBe("好鄰居小吃：待確認傳票 46、銀行未對 0、11 月已結帳、401（11–12 月）尚未準備，1 月 15 日截止、發票異常 2");
+    expect(wrapper.get(`[data-testid=client-summary-${B}]`).text()).toBe("好鄰居小吃：待確認傳票 46、銀行未對 0、11 月已結帳、401（11–12 月）尚未準備，1 月 15 日截止、發票異常（後端） 2");
     // 沒有啟用會計的公司只顯示名稱
     expect(wrapper.find(`[data-testid=client-summary-${N}]`).exists()).toBe(false);
     expect(wrapper.get("[data-testid=clients-list]").text()).toContain("沒有會計的公司");
     // 只有一頁：沒有分頁
     expect(wrapper.find("[data-testid=clients-pager]").exists()).toBe(false);
+  });
+
+  it("last locked period label comes from the backend; nothing locked yet omits it", async () => {
+    const C = "77777777-7777-4777-8777-777777777777";
+    stubApi(
+      firmRoutes({
+        [`${CLIENTS_URL}?page=1`]: {
+          clients: [
+            client(A, "好日子商行", accounting({ last_locked: "202513", last_locked_label: "2025 決算調整期（後端）" })),
+            client(B, "新開的店", accounting({ last_locked: null, last_locked_label: null, vat: null })),
+            client(C, "第二家", accounting({ last_locked: "202612", last_locked_label: "12 月（後端）" })),
+          ],
+          outgoing: [],
+          page: 1,
+          pages: 1,
+          sort: "name",
+          sorts: SORTS,
+        },
+      }),
+    );
+    const { wrapper } = await mountApp(`/firm/${F1}`);
+    expect(wrapper.get(`[data-testid=client-summary-${A}]`).text()).toBe("好日子商行：待確認傳票 46、銀行未對 0、2025 決算調整期（後端）已結帳、401（11–12 月）尚未準備，1 月 15 日截止");
+    expect(wrapper.get(`[data-testid=client-summary-${B}]`).text()).toBe("新開的店：待確認傳票 46、銀行未對 0");
+    expect(wrapper.get(`[data-testid=client-summary-${C}]`).text()).toContain("、12 月（後端）已結帳、");
+  });
+
+  it("switching to another firm starts again from page 1", async () => {
+    const F2 = "88888888-8888-4888-8888-888888888888";
+    const listOf = (n: number, name: string) => ({ clients: [client(A, name, accounting())], outgoing: [], page: n, pages: 2, sort: "name", sorts: SORTS });
+    const fetchFn = stubApi(
+      firmRoutes({
+        "/api/v1/auth/me": session({ companies: [], firms: [FIRM, { ...FIRM, id: F2, name: "第二家事務所" }], active_company_id: null }),
+        [`/api/v1/firm/${F2}`]: { ...FIRM_READ, firm: { ...FIRM_READ.firm, id: F2, name: "第二家事務所" } },
+        [`${CLIENTS_URL}?page=1`]: listOf(1, "第一家第一頁"),
+        [`${CLIENTS_URL}?sort=name&page=2`]: listOf(2, "第一家第二頁"),
+        [`/api/v1/firm/${F2}/clients?page=1`]: { ...listOf(1, "第二家第一頁"), pages: 1 },
+      }),
+    );
+    const { wrapper, router } = await mountApp(`/firm/${F1}`);
+    await wrapper.get("[data-testid=clients-next]").trigger("click");
+    await settle();
+    expect(wrapper.get("[data-testid=clients-list]").text()).toContain("第一家第二頁");
+    await router.push(`/firm/${F2}`);
+    await settle();
+    expect(callsTo(fetchFn, `/api/v1/firm/${F2}/clients?page=1`, "GET").length).toBeGreaterThan(0);
+    expect(callsTo(fetchFn, `/api/v1/firm/${F2}/clients?sort=name&page=2`, "GET")).toHaveLength(0);
+    expect(wrapper.get("[data-testid=clients-list]").text()).toContain("第二家第一頁");
   });
 
   it("sort and paging", async () => {
@@ -166,7 +214,19 @@ describe("voucher review", () => {
         label: "手動（後端）",
         clean_ids: [],
         items: [],
-        warnings: [item("v9", { reasons: [{ code: "manual", label: "這是手動傳票（後端）" }, { code: "rare_account", label: "這個科目過去一年很少用（後端）" }] })],
+        warnings: [
+          item("v9", {
+            reasons: [
+              { code: "manual", label: "這是手動傳票（後端）" },
+              { code: "rare_account", label: "這個科目過去一年很少用（後端）" },
+            ],
+            actions: [
+              { verb: "review", label: "確認這張（後端）" },
+              { verb: "adjust", label: "調整（後端）", to: "/erp/accounting/vouchers/v9" },
+              { verb: "question", label: "詢問客戶（後端）" },
+            ],
+          }),
+        ],
       },
     ],
     actions: [{ verb: "review", label: "整批確認" }],
@@ -209,11 +269,46 @@ describe("voucher review", () => {
     expect(bodyOf(callsTo(fetchFn, `${API}/questions`)[0])).toEqual({ voucher_id: "v1", text: "這筆 8,000 元的支出是什麼？" });
   });
 
+  it("a warned voucher is confirmed with its own backend action", async () => {
+    const fetchFn = stubApi(companyBase("bookkeeper", { [REVIEW_URL]: REVIEW, [`POST ${API}/review`]: () => json(200, { result: null }) }));
+    const { wrapper } = await mountApp(`/erp/accounting/review?period=${P}`);
+    const one = wrapper.get("[data-testid=review-action-review-v9]");
+    expect(one.text()).toBe("確認這張（後端）");
+    await one.trigger("click");
+    await settle();
+    expect(bodyOf(callsTo(fetchFn, `${API}/review`)[0])).toEqual({ voucher_ids: ["v9"] });
+    // 不會打開詢問
+    expect(wrapper.find("[data-testid=review-ask]").exists()).toBe(false);
+  });
+
   it("no review action means no confirm buttons", async () => {
-    stubApi(companyBase("bookkeeper", { [REVIEW_URL]: { ...REVIEW, actions: [] } }));
+    const noReview = {
+      ...REVIEW,
+      actions: [],
+      groups: REVIEW.groups.map((g) => ({ ...g, warnings: g.warnings.map((w) => ({ ...w, actions: (w.actions as { verb: string }[]).filter((a) => a.verb !== "review") })) })),
+    };
+    stubApi(companyBase("bookkeeper", { [REVIEW_URL]: noReview }));
     const { wrapper } = await mountApp(`/erp/accounting/review?period=${P}`);
     expect(wrapper.find("[data-testid=review-bulk-shipment]").exists()).toBe(false);
-    expect(wrapper.find("[data-testid=review-one-v9]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=review-action-review-v9]").exists()).toBe(false);
+  });
+
+  it("period choices come from the backend (including the adjustment period)", async () => {
+    stubApi(
+      companyBase("bookkeeper", {
+        [`${API}/review`]: { ...REVIEW, periods: [{ value: "202513", label: "2025 決算調整期（後端）" }, { value: P, label: "2026 年 11 月（後端）" }] },
+        [`${API}/review?period=202513`]: { ...REVIEW, period: "202513", period_label: "2025 決算調整期（後端）", groups: [] },
+      }),
+    );
+    const { wrapper, router } = await mountApp("/erp/accounting/review");
+    const select = wrapper.get("[data-testid=review-period]");
+    expect(select.findAll("option").map((o) => o.text())).toEqual(["2025 決算調整期（後端）", "2026 年 11 月（後端）"]);
+    // 沒指定期間時用後端回的期間
+    expect((select.element as HTMLSelectElement).value).toBe(P);
+    await select.setValue("202513");
+    await settle();
+    expect(router.currentRoute.value.query.period).toBe("202513");
+    expect(wrapper.get("[data-testid=review-empty]").text()).toContain("2025 決算調整期（後端）");
   });
 });
 

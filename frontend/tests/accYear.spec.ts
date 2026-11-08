@@ -67,6 +67,7 @@ function year(over: Obj = {}): Obj {
     closed_at: null,
     retention: RETENTION,
     archive_ready: false,
+    archive_file_name: "04595257_2025_年度封存包（後端）.zip",
     steps: [
       step("months", "12 個月份都已結帳", "done"),
       step("adjustments", "決算調整都已過帳", "warn", { reasons: [{ text: "本年度還沒有記折舊（後端）", link: null }] }),
@@ -135,8 +136,8 @@ describe("year close", () => {
       base("bookkeeper", {
         [`${API}/archives`]: {
           items: [
-            { fiscal_year: 2025, fiscal_year_label: "2025 年度（後端）", status: "closed", status_label: "已年結（後端）", closed_at: "2026-02-20T02:00:00Z", retention: RETENTION, archive_ready: true },
-            { fiscal_year: 2026, fiscal_year_label: "2026 年度（後端）", status: "open", status_label: "還沒年結（後端）", closed_at: null, retention: { vouchers_until: "2031-12-31", books_until: "2036-12-31" }, archive_ready: false },
+            { fiscal_year: 2025, fiscal_year_label: "2025 年度（後端）", status: "closed", status_label: "已年結（後端）", closed_at: "2026-02-20T02:00:00Z", retention: RETENTION, archive_ready: true, archive_file_name: "2025.zip" },
+            { fiscal_year: 2026, fiscal_year_label: "2026 年度（後端）", status: "open", status_label: "還沒年結（後端）", closed_at: null, retention: { vouchers_until: "2031-12-31", books_until: "2036-12-31" }, archive_ready: false, archive_file_name: "2026.zip" },
           ],
           actions: [
             { verb: "export_all", label: "匯出全部年度封存包（後端）" },
@@ -146,12 +147,16 @@ describe("year close", () => {
         [`POST ${API}/archives/export-all`]: () => json(200, { result: "exp1" }),
         [`${API}/archives/exports/exp1`]: () => new Response(new Blob(["zip"]), { status: 200 }),
         [`${API}/archives/manual.pdf`]: () => new Response(new Blob(["%PDF"]), { status: 200 }),
+        [`${API}/years/2025/archive.zip`]: () => new Response(new Blob(["zip"]), { status: 200 }),
       }),
     );
     const second = await mountApp("/erp/accounting/archives");
     expect(second.wrapper.get("[data-testid=archive-retention-2025]").text()).toBe(RETENTION_TEXT);
     expect(second.wrapper.find("[data-testid=archive-download-2025]").exists()).toBe(true);
     expect(second.wrapper.find("[data-testid=archive-download-2026]").exists()).toBe(false);
+    await second.wrapper.get("[data-testid=archive-download-2025]").trigger("click");
+    await settle();
+    expect(callsTo(fn2, `${API}/years/2025/archive.zip`, "GET")).toHaveLength(1);
     await second.wrapper.get("[data-testid=archives-export-all]").trigger("click");
     await settle();
     expect(callsTo(fn2, `${API}/archives/export-all`)).toHaveLength(1);
@@ -175,6 +180,12 @@ describe("year close", () => {
     await wrapper.get("[data-testid=year-steps-fix-months]").trigger("click");
     await settle();
     expect(router.currentRoute.value.path).toBe("/erp/accounting/closing");
+  });
+
+  it("close stays disabled while a step is blocked even when ready", async () => {
+    stubApi(base("bookkeeper", { [PAGE]: year({ ready: true, steps: [step("months", "12 個月份都已結帳", "blocked")] }) }));
+    const { wrapper } = await mountApp(`/erp/accounting/year-close/${FY}`);
+    expect(wrapper.get("[data-testid=year-close]").attributes("disabled")).toBeDefined();
   });
 
   it("reopen needs a reason", async () => {
@@ -231,12 +242,16 @@ describe("recurring vouchers", () => {
     const { wrapper } = await mountApp("/erp/accounting/recurring?from_voucher_id=v7");
     await wrapper.get("[data-testid=recurring-name]").setValue("每月房租");
     await wrapper.get("[data-testid=recurring-day]").setValue("5");
+    // 新增與修改同時開著：修改不會改到新增的欄位
+    await wrapper.get("[data-testid=recurring-edit-rc1]").trigger("click");
+    await settle();
+    expect((wrapper.get("[data-testid=recurring-name]").element as HTMLInputElement).value).toBe("每月房租");
+    expect((wrapper.get("[data-testid=recurring-edit-name]").element as HTMLInputElement).value).toBe("每月折舊");
     await wrapper.get("[data-testid=recurring-create-submit]").trigger("click");
     await settle();
     expect(bodyOf(callsTo(fetchFn, `${API}/recurring`)[0])).toEqual({ from_voucher_id: "v7", name: "每月房租", day_of_month: 5 });
 
-    await wrapper.get("[data-testid=recurring-edit-rc1]").trigger("click");
-    await settle();
+    // 修改的面板還開著
     await wrapper.get("[data-testid=recurring-edit-day]").setValue("10");
     await wrapper.get("[data-testid=recurring-edit-submit]").trigger("click");
     await settle();
@@ -244,7 +259,11 @@ describe("recurring vouchers", () => {
     expect(bodyOf(patch)).toEqual({ name: "每月折舊", day_of_month: 10 });
     expect(header(patch, "If-Match-Record")).toBe("3");
 
+    // 停用要再確認一次
     await wrapper.get("[data-testid=recurring-archive-rc1]").trigger("click");
+    await settle();
+    expect(callsTo(fetchFn, `${API}/recurring/rc1/archive`)).toHaveLength(0);
+    await wrapper.get("[data-testid=recurring-archive-confirm-rc1]").trigger("click");
     await settle();
     expect(header(callsTo(fetchFn, `${API}/recurring/rc1/archive`)[0], "If-Match-Record")).toBe("3");
   });

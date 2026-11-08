@@ -48,8 +48,20 @@ export function useFirm(options: { clients?: boolean; clientsQuery?: Ref<string>
     }
   }
 
-  watch(firmId, () => void load(), { immediate: true });
-  if (options.clientsQuery) watch(options.clientsQuery, () => void load());
+  /** 換到另一家事務所時，排序與分頁回到一開始的條件（不沿用上一家的第 N 頁）。 */
+  const firstQuery = options.clientsQuery?.value ?? "";
+  watch(
+    [firmId, () => options.clientsQuery?.value ?? ""],
+    ([id], old) => {
+      const oldId = old?.[0];
+      if (options.clientsQuery && oldId !== undefined && id !== oldId && options.clientsQuery.value !== firstQuery) {
+        options.clientsQuery.value = firstQuery;
+        return;
+      }
+      void load();
+    },
+    { immediate: true },
+  );
 
   return { firmId, detail, clients, outgoing, paging, loadError, loading, isOwner, load };
 }

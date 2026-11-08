@@ -29,7 +29,8 @@ export const BK_API = {
   inputImport: (vatPeriod: string) => `${BASE}/vat/input-import?vat_period=${enc(vatPeriod)}`,
   /** `link_receipt {receipt_id}`、`reject {reason}`。 */
   inputImportRow: (rowId: string, verb: string) => `${BASE}/vat/input-import/rows/${enc(rowId)}/${enc(verb)}`,
-  review: (period: string) => `${BASE}/review?period=${enc(period)}`,
+  /** 沒給期間時由後端決定預設期間。 */
+  review: (period: string) => (period ? `${BASE}/review?period=${enc(period)}` : `${BASE}/review`),
   reviewConfirm: `${BASE}/review`,
   questions: `${BASE}/questions`,
   openQuestions: `${BASE}/questions?status=open`,
@@ -101,11 +102,6 @@ export function fetchRecurring(): Promise<RecurringOut> {
 export function monthDay(date: string): string {
   const m = /^\d{4}-(\d{2})-(\d{2})$/.exec(date);
   return m ? `${Number(m[1])} 月 ${Number(m[2])} 日` : date;
-}
-
-/** `YYYYMM` → 「11 月」；讀不懂時照原文。 */
-export function monthOf(period: string): string {
-  return /^\d{6}$/.test(period) ? `${Number(period.slice(4))} 月` : period;
 }
 
 /** 保存年限的一句話：「憑證保存至 2030-12-31、帳簿保存至 2035-12-31」。 */

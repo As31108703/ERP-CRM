@@ -200,6 +200,34 @@ describe("vat (401)", () => {
     expect(wrapper.get("[data-testid=vat-error]").text()).toContain("12 月還沒結帳，請先結帳（後端）");
   });
 
+  it("reopen needs a reason; notices for unknown steps go on top; past due shows only the date", async () => {
+    const fetchFn = stubApi(
+      base("bookkeeper", {
+        [PAGE]: vatPeriod({
+          status: "filed",
+          days_left: -3,
+          notices: [{ step: "somewhere_else", text: "沒有對應步驟的提醒（後端）" }],
+          actions: [{ verb: "reopen", label: "重新開啟營業稅期（後端）", hint: "會沖回結轉傳票（後端）" }],
+        }),
+        [`POST ${PAGE}/reopen`]: () => json(200, { result: null }),
+      }),
+    );
+    const { wrapper } = await mountApp(`/erp/accounting/vat/${P}`);
+    expect(wrapper.get("[data-testid=vat-notice]").text()).toBe("沒有對應步驟的提醒（後端）");
+    expect(wrapper.get("[data-testid=vat-due]").text()).toBe("截止日 2027-01-15");
+    expect(wrapper.find("[data-testid=vat-prepare]").exists()).toBe(false);
+    await wrapper.get("[data-testid=vat-reopen]").trigger("click");
+    await settle();
+    expect(wrapper.get("[data-testid=vat-reopen-panel]").text()).toContain("會沖回結轉傳票（後端）");
+    await wrapper.get("[data-testid=vat-reopen-panel]").trigger("submit");
+    await settle();
+    expect(callsTo(fetchFn, `${PAGE}/reopen`)).toHaveLength(0);
+    await wrapper.get("[data-testid=vat-reopen-reason]").setValue("發現漏了一張進項");
+    await wrapper.get("[data-testid=vat-reopen-panel]").trigger("submit");
+    await settle();
+    expect(bodyOf(callsTo(fetchFn, `${PAGE}/reopen`)[0])).toEqual({ reason: "發現漏了一張進項" });
+  });
+
   it("period list links to each period", async () => {
     stubApi(
       base("bookkeeper", {
@@ -230,7 +258,7 @@ describe("input invoices", () => {
     status_label: "系統沒有（後端）",
     explanation: null,
     actions: [
-      { verb: "expense", label: "記為費用（後端）" },
+      { verb: "expense", label: "記為費用（後端）", to: `/erp/money/expenses/new?import_row_id=${id}&date=2026-11-20&amount=8400&invoice_no=AB${id}&seller_tax_id=12345675&invoice_format=e_invoice` },
       { verb: "reject", label: "不是我們的（後端）" },
       { verb: "mystery", label: "不認得的動詞" },
     ],
@@ -254,6 +282,7 @@ describe("input invoices", () => {
     ],
     items: [{ id: "d1", status: "active", status_label: "有效", cells: { invoice_no: "XY00000001", tax: 1500 } }],
     missing_receipts: [{ receipt_id: "pr1", doc_no: "PR-202611-0003", supplier_name: "好茶供應", total: 45000 }],
+    missing_receipts_explanation: "補上後才能扣抵（後端）",
     create_actions: [{ verb: "import", label: "匯入大平台進項發票（後端）", to: `/erp/accounting/input-docs/import?vat_period=${P}` }],
   };
 
@@ -268,7 +297,7 @@ describe("input invoices", () => {
 
   it("input import actions", async () => {
     const fetchFn = stubApi(inputRoutes({ [`POST ${API}/vat/input-import/rows/r2/reject`]: () => json(200, { result: null }) }));
-    const { wrapper, router } = await mountApp(`/erp/accounting/input-docs?vat_period=${P}`);
+    const { wrapper } = await mountApp(`/erp/accounting/input-docs?vat_period=${P}`);
     // 分段名稱與說明來自後端；空的段落不顯示
     expect(wrapper.get("[data-testid=input-section-not_in_books]").text()).toContain("系統沒有的發票（後端）");
     expect(wrapper.get("[data-testid=input-section-amount_mismatch]").isVisible()).toBe(false);
@@ -279,6 +308,7 @@ describe("input invoices", () => {
     expect(wrapper.get("[data-testid=input-docs]").text()).toContain("發票號碼（後端）");
     expect(wrapper.get("[data-testid=input-docs]").text()).toContain("1,500");
     expect(wrapper.get("[data-testid=input-missing] a").attributes("href")).toBe("/erp/purchasing/receipts/pr1");
+    expect(wrapper.get("[data-testid=input-missing-explanation]").text()).toBe("補上後才能扣抵（後端）");
     expect(wrapper.get("[data-testid=input-import-link]").attributes("href")).toBe(`/erp/accounting/input-docs/import?vat_period=${P}`);
 
     // 「不是我們的」要填原因
@@ -293,12 +323,31 @@ describe("input invoices", () => {
     await settle();
     expect(bodyOf(callsTo(fetchFn, `${API}/vat/input-import/rows/r2/reject`)[0])).toEqual({ reason: "這是隔壁公司的發票" });
 
-    // 「記為費用」開預先填好的費用單
-    await wrapper.get("[data-testid=input-action-expense-r1]").trigger("click");
+    // 「記為費用」是後端組好的連結
+    expect(wrapper.get("[data-testid=input-action-expense-r1]").attributes("href")).toBe(
+      "/erp/money/expenses/new?import_row_id=r1&date=2026-11-20&amount=8400&invoice_no=ABr1&seller_tax_id=12345675&invoice_format=e_invoice",
+    );
+  });
+
+  it("link to a purchase receipt picks from the backend candidates", async () => {
+    const linkRow = row("r4", {
+      receipt_candidates: [{ id: "pr7", label: "PR-202611-0007 好茶供應 8,400 元（後端）" }],
+      actions: [{ verb: "link_receipt", label: "連到進貨單（後端）" }],
+    });
+    const fetchFn = stubApi(
+      inputRoutes({
+        [`${API}/vat/input-import?vat_period=${P}`]: { sections: [{ key: "not_in_books", label: "系統沒有的發票（後端）", rows: [linkRow] }] },
+        [`POST ${API}/vat/input-import/rows/r4/link_receipt`]: () => json(200, { result: null }),
+      }),
+    );
+    const { wrapper } = await mountApp(`/erp/accounting/input-docs?vat_period=${P}`);
+    await wrapper.get("[data-testid=input-action-link_receipt-r4]").trigger("click");
     await settle();
-    expect(router.currentRoute.value.path).toBe("/erp/money/expenses/new");
-    expect(router.currentRoute.value.query.import_row_id).toBe("r1");
-    expect(router.currentRoute.value.fullPath.startsWith("/erp/money/expenses/new?import_row_id=r1")).toBe(true);
+    // 只有一張候選時預先選好
+    expect((wrapper.get("[data-testid=input-receipt]").element as HTMLSelectElement).value).toBe("pr7");
+    await wrapper.get("[data-testid=input-panel-r4]").trigger("submit");
+    await settle();
+    expect(bodyOf(callsTo(fetchFn, `${API}/vat/input-import/rows/r4/link_receipt`)[0])).toEqual({ receipt_id: "pr7" });
   });
 
   it("expense opened from an import row is prefilled and sends import_row_id", async () => {
@@ -310,15 +359,18 @@ describe("input invoices", () => {
         [`POST ${API}/expenses`]: () => json(200, { result: "ex1" }),
       }),
     );
-    const { wrapper } = await mountApp(`/erp/money/expenses/new?import_row_id=r1&date=2026-11-20&amount=8400&invoice_no=ABr1&seller_tax_id=12345675`);
+    const { wrapper, router } = await mountApp(`/erp/accounting/input-docs?vat_period=${P}`);
+    await wrapper.get("[data-testid=input-action-expense-r1]").trigger("click");
+    await settle();
+    expect(router.currentRoute.value.path).toBe("/erp/money/expenses/new");
     const page = wrapper.get("[data-testid=page-expense]");
+    expect((page.get("[data-testid=expense-invoice-format]").element as HTMLSelectElement).value).toBe("e_invoice");
     expect((page.get("[data-testid=expense-date]").element as HTMLInputElement).value).toBe("2026-11-20");
     expect((page.get("[data-testid=expense-invoice-no]").element as HTMLInputElement).value).toBe("ABr1");
     expect((page.get("[data-testid=expense-seller-tax-id]").element as HTMLInputElement).value).toBe("12345675");
     expect((page.get("[data-testid=expense-amount]").element as HTMLInputElement).value).toBe("8,400");
     await page.get("[data-testid=expense-category]").setValue("a-6112");
     await page.get("[data-testid=expense-description]").setValue("11 月茶葉");
-    await page.get("[data-testid=expense-invoice-format]").setValue("e_invoice");
     await page.get("[data-testid=expense-paid-no]").setValue(true);
     await page.get("[data-testid=expense-form]").trigger("submit");
     await settle();

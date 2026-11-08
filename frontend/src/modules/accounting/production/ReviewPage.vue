@@ -7,7 +7,7 @@ import { useWorkspaceStore } from "../../../stores/workspace";
 import PageHead from "../../shared/PageHead.vue";
 import { asApiError } from "./components/accountingApi";
 import { actionOf, BK_API, fetchReview } from "./components/bookkeeperApi";
-import { thisMonth, toMonthInput, toPeriod } from "./components/ledgerApi";
+import { toMonthInput, toPeriod } from "./components/ledgerApi";
 import PlainError from "./components/PlainError.vue";
 import { yuan } from "./components/voucherApi";
 
@@ -21,7 +21,9 @@ const route = useRoute();
 const router = useRouter();
 const store = useWorkspaceStore();
 
-const period = computed(() => (typeof route.query.period === "string" && /^\d{6}$/.test(route.query.period) ? route.query.period : thisMonth()));
+/** 網址指定的期間；沒指定時由後端決定預設（回應的 `period`）。 */
+const queryPeriod = computed(() => (typeof route.query.period === "string" && /^\d{6}$/.test(route.query.period) ? route.query.period : ""));
+const period = computed(() => queryPeriod.value || data.value?.period || "");
 const data = shallowRef<ReviewOut | null>(null);
 const loadError = ref<ApiError | null>(null);
 const error = ref<ApiError | null>(null);
@@ -32,7 +34,7 @@ async function load(): Promise<void> {
   const mine = ++seq;
   loadError.value = null;
   try {
-    const res = await fetchReview(period.value);
+    const res = await fetchReview(queryPeriod.value);
     if (mine === seq) data.value = res;
   } catch (err) {
     if (mine === seq) {
@@ -43,7 +45,8 @@ async function load(): Promise<void> {
 }
 
 function choosePeriod(e: Event): void {
-  const v = toPeriod((e.target as HTMLInputElement).value);
+  const raw = (e.target as HTMLInputElement | HTMLSelectElement).value;
+  const v = raw.includes("-") ? toPeriod(raw) : raw;
   if (/^\d{6}$/.test(v)) void router.replace({ query: { ...route.query, period: v } });
 }
 
@@ -52,12 +55,18 @@ const reviewAction = computed(() => actionOf(data.value?.actions, "review"));
 const warned = computed(() => (data.value?.groups ?? []).flatMap((g) => g.warnings.map((w) => ({ group: g, v: w }))));
 const cleanGroups = computed(() => (data.value?.groups ?? []).filter((g) => g.clean_ids.length || g.items.length));
 const voucherPath = (id: string) => `/erp/accounting/vouchers/${encodeURIComponent(id)}`;
-/** 每張傳票的按鈕：帶 `to` 的是連結，`question` 打開詢問；其他動詞不顯示。 */
-const voucherActions = (v: ReviewVoucher): AccAction[] => (v.actions ?? []).filter((a) => a.to || a.verb === "question");
+/** 每張傳票的按鈕：帶 `to` 的是連結，`review` 確認這一張，`question` 打開詢問；其他動詞不顯示。 */
+const voucherActions = (v: ReviewVoucher): AccAction[] => (v.actions ?? []).filter((a) => a.to || a.verb === "review" || a.verb === "question");
+
+function press(v: ReviewVoucher, a: AccAction): void {
+  if (a.verb === "review") void confirm([v.voucher_id], `${v.doc_no || a.label}：已確認。`, true);
+  else if (a.verb === "question") openAsk(v);
+}
 
 /* ── 確認 ─────────────────────────── */
-async function confirm(ids: string[], done: string): Promise<void> {
-  if (!reviewAction.value || !ids.length || store.busy) return;
+/** `single` 為 true 是那一張自己的 `review` 按鈕（不看整批的按鈕有沒有給）。 */
+async function confirm(ids: string[], done: string, single = false): Promise<void> {
+  if ((!single && !reviewAction.value) || !ids.length || store.busy) return;
   error.value = null;
   notice.value = "";
   const res = await store.run("POST", BK_API.reviewConfirm, { voucher_ids: ids }, { localError: true });
@@ -97,7 +106,7 @@ async function ask(): Promise<void> {
 }
 
 watch(
-  period,
+  queryPeriod,
   () => {
     asking.id = "";
     notice.value = "";
@@ -113,7 +122,10 @@ watch(
     <PageHead code="REVIEW" title="傳票確認" lead="系統先把有警示的傳票排在最上面並說明原因；其他沒問題的可以一組一組整批確認。" />
     <label class="field review-period">
       <span class="field__label">月份</span>
-      <input type="month" :value="toMonthInput(period)" data-testid="review-period" @change="choosePeriod" />
+      <select v-if="data?.periods?.length" :value="period" data-testid="review-period" @change="choosePeriod">
+        <option v-for="o in data.periods" :key="o.value" :value="o.value">{{ o.label }}</option>
+      </select>
+      <input v-else type="month" :value="toMonthInput(period)" data-testid="review-period" @change="choosePeriod" />
     </label>
     <PlainError :error="loadError" testid="review-load-error" />
     <p v-if="notice" class="ppage__ok" role="status" data-testid="review-ok">{{ notice }}</p>
@@ -137,9 +149,8 @@ watch(
             <div class="ppage__actions">
               <template v-for="a in voucherActions(v)" :key="a.verb">
                 <RouterLink v-if="a.to" :to="a.to" class="btn btn--sm" :data-testid="`review-action-${a.verb}-${v.voucher_id}`">{{ a.label }}</RouterLink>
-                <button v-else type="button" class="btn btn--sm" :data-testid="`review-action-${a.verb}-${v.voucher_id}`" @click="openAsk(v)">{{ a.label }}</button>
+                <button v-else type="button" class="btn btn--sm" :data-testid="`review-action-${a.verb}-${v.voucher_id}`" @click="press(v, a)">{{ a.label }}</button>
               </template>
-              <button v-if="reviewAction" type="button" class="btn btn--sm" :disabled="store.busy" :data-testid="`review-one-${v.voucher_id}`" @click="confirm([v.voucher_id], `${v.doc_no || '這張傳票'}：已確認。`)">確認這張</button>
             </div>
             <form v-if="asking.id === v.voucher_id" class="review-ask" novalidate data-testid="review-ask" @submit.prevent="ask">
               <label class="field">
@@ -168,7 +179,7 @@ watch(
             <div class="ppage__actions">
               <template v-for="a in voucherActions(v)" :key="a.verb">
                 <RouterLink v-if="a.to" :to="a.to" class="btn btn--sm btn--ghost" :data-testid="`review-action-${a.verb}-${v.voucher_id}`">{{ a.label }}</RouterLink>
-                <button v-else type="button" class="btn btn--sm btn--ghost" :data-testid="`review-action-${a.verb}-${v.voucher_id}`" @click="openAsk(v)">{{ a.label }}</button>
+                <button v-else type="button" class="btn btn--sm btn--ghost" :data-testid="`review-action-${a.verb}-${v.voucher_id}`" @click="press(v, a)">{{ a.label }}</button>
               </template>
             </div>
             <form v-if="asking.id === v.voucher_id" class="review-ask" novalidate data-testid="review-ask" @submit.prevent="ask">

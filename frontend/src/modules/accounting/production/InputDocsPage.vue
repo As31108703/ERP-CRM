@@ -16,8 +16,8 @@ import "./money/money.css";
 /**
  * 進項發票（`/erp/accounting/input-docs?vat_period=`）：這一期登錄的進項憑證、還沒補供應商發票號碼的進貨單，
  * 以及大平台進項發票檔的核對結果（系統沒有的、金額不同的、平台查不到的；分段名稱與說明來自後端）。
- * 每一列的按鈕只照後端的 `actions`：`expense`「記為費用」開預先填好的費用單（帶 `import_row_id`）；
- * `link_receipt` 連到後端找好的進貨單；`reject`「不是我們的」要填原因；帶 `to` 的是站內連結；其他動詞不顯示。
+ * 每一列的按鈕只照後端的 `actions`：帶 `to` 的是站內連結（例如「記為費用」開後端組好、帶 `import_row_id` 的費用單）；
+ * `link_receipt` 連到後端找好的進貨單；`reject`「不是我們的」要填原因；其他動詞不顯示。
  */
 const route = useRoute();
 const router = useRouter();
@@ -62,7 +62,7 @@ function choosePeriod(e: Event): void {
 }
 
 /* ── 每一列的處理 ─────────────────────────── */
-const KNOWN = new Set(["expense", "link_receipt", "reject"]);
+const KNOWN = new Set(["link_receipt", "reject"]);
 const rowActions = (r: InputImportRow): AccAction[] => (r.actions ?? []).filter((a) => a.to || KNOWN.has(a.verb));
 const panel = reactive<{ rowId: string; verb: string; reason: string; receiptId: string }>({ rowId: "", verb: "", reason: "", receiptId: "" });
 const panelError = ref<ApiError | null>(null);
@@ -72,23 +72,9 @@ function closePanel(): void {
   panelError.value = null;
 }
 
-function expenseQuery(r: InputImportRow): Record<string, string> {
-  return {
-    import_row_id: r.id,
-    date: r.invoice_date,
-    amount: String(r.net + r.tax),
-    invoice_no: r.invoice_no,
-    seller_tax_id: r.seller_tax_id,
-  };
-}
-
 function press(r: InputImportRow, a: AccAction): void {
   error.value = null;
   notice.value = "";
-  if (a.verb === "expense") {
-    void router.push({ path: "/erp/money/expenses/new", query: expenseQuery(r) });
-    return;
-  }
   closePanel();
   panel.rowId = r.id;
   panel.verb = a.verb;
@@ -214,7 +200,8 @@ onMounted(async () => {
       <PlainError :error="docsError" testid="input-docs-error" />
       <template v-if="docs">
         <div v-if="docs.missing_receipts.length" class="money-note" data-testid="input-missing">
-          <p class="input-missing__lead">這些進貨單已經入帳，但還沒有補上供應商發票號碼，補上後才能扣抵：</p>
+          <p class="input-missing__lead">這些進貨單已經入帳，但還沒有補上供應商發票號碼：</p>
+          <p v-if="docs.missing_receipts_explanation" class="input-missing__lead" data-testid="input-missing-explanation">{{ docs.missing_receipts_explanation }}</p>
           <ul class="input-missing__list">
             <li v-for="m in docs.missing_receipts" :key="m.receipt_id">
               <RouterLink v-if="receiptPath(m.receipt_id)" :to="receiptPath(m.receipt_id)">{{ m.doc_no }}</RouterLink>

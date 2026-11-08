@@ -7,7 +7,7 @@ import { formatDateTime } from "../../lib/format";
 import { useAuthStore } from "../../stores/auth";
 import { useWorkspaceStore } from "../../stores/workspace";
 import PageHead from "../shared/PageHead.vue";
-import { clientExtras, clientSentence } from "./clientSummary";
+import { clientSentence } from "./clientSummary";
 import { useFirm } from "./useFirm";
 
 /**
@@ -91,7 +91,6 @@ async function enter(c: FirmClient): Promise<void> {
           <div class="ppage__main">
             <span v-if="c.accounting" class="ppage__name" :data-testid="`client-summary-${c.company_id}`">{{ clientSentence(c.name, c.accounting) }}</span>
             <span v-else class="ppage__name">{{ c.name }}</span>
-            <span v-if="c.accounting && clientExtras(c.accounting)" class="ppage__meta">{{ clientExtras(c.accounting) }}</span>
             <span class="ppage__meta">
               統一編號 <span class="num">{{ c.tax_id }}</span>
               <template v-if="c.activated_at"> · {{ formatDateTime(c.activated_at) }} 開始委任</template>

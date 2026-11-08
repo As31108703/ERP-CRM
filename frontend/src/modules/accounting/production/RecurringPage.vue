@@ -35,33 +35,37 @@ async function load(): Promise<void> {
   }
 }
 
-/** 名稱與每月幾號：新增與修改共用。 */
+/** 新增與修改各用自己的欄位（同時開著也不會互相帶入）。 */
+const createForm = reactive<{ name: string; day: string }>({ name: "", day: "" });
 const form = reactive<{ id: string; name: string; day: string }>({ id: "", name: "", day: "" });
+const createError = ref<ApiError | null>(null);
 const formError = ref<ApiError | null>(null);
+/** 等使用者再按一次確認停用的那一筆。 */
+const archiving = ref("");
 
-function formBody(): { name: string; day_of_month: number } | string {
-  const name = form.name.trim();
+function formBody(f: { name: string; day: string }): { name: string; day_of_month: number } | string {
+  const name = f.name.trim();
   if (!name) return "請取一個名稱，例如「每月折舊」。";
-  const day = Number(form.day.normalize("NFKC").trim());
+  const day = Number(f.day.normalize("NFKC").trim());
   if (!Number.isInteger(day) || day <= 0) return "請填每月幾號產生草稿（整數）。";
   return { name, day_of_month: day };
 }
 
 async function create(): Promise<void> {
   if (!createAction.value || store.busy) return;
-  formError.value = null;
-  const body = formBody();
+  createError.value = null;
+  const body = formBody(createForm);
   if (typeof body === "string") {
-    formError.value = asApiError(null, body);
+    createError.value = asApiError(null, body);
     return;
   }
   const res = await store.run("POST", BK_API.recurring, { from_voucher_id: fromVoucher.value, ...body }, { localError: true });
   if (res === null) {
-    formError.value = asApiError(store.lastError, store.error || "沒有建立成功，請再試一次。");
+    createError.value = asApiError(store.lastError, store.error || "沒有建立成功，請再試一次。");
     return;
   }
-  form.name = "";
-  form.day = "";
+  createForm.name = "";
+  createForm.day = "";
   notice.value = "定期傳票已建立。";
   await router.replace({ query: {} });
   await load();
@@ -78,7 +82,7 @@ function edit(r: RecurringItem): void {
 async function update(r: RecurringItem): Promise<void> {
   if (store.busy) return;
   formError.value = null;
-  const body = formBody();
+  const body = formBody(form);
   if (typeof body === "string") {
     formError.value = asApiError(null, body);
     return;
@@ -97,6 +101,7 @@ async function archive(r: RecurringItem): Promise<void> {
   if (store.busy) return;
   error.value = null;
   notice.value = "";
+  archiving.value = "";
   const res = await store.run("POST", BK_API.recurringAction(r.id, "archive"), {}, { localError: true, recordVersion: r.row_version });
   if (res === null) {
     error.value = asApiError(store.lastError, store.error || "沒有停用成功，請再試一次。");
@@ -123,15 +128,15 @@ onMounted(load);
       <form class="ppage__inline" novalidate @submit.prevent="create">
         <label class="field">
           <span class="field__label">名稱</span>
-          <input v-model="form.name" maxlength="80" data-testid="recurring-name" />
+          <input v-model="createForm.name" maxlength="80" data-testid="recurring-name" />
         </label>
         <label class="field">
           <span class="field__label">每月幾號產生草稿</span>
-          <input v-model="form.day" inputmode="numeric" data-testid="recurring-day" />
+          <input v-model="createForm.day" inputmode="numeric" data-testid="recurring-day" />
         </label>
         <button type="submit" class="btn btn--primary" :disabled="store.busy" data-testid="recurring-create-submit">{{ createAction.label }}</button>
       </form>
-      <PlainError :error="formError" testid="recurring-form-error" />
+      <PlainError :error="createError" testid="recurring-form-error" />
     </section>
 
     <section v-if="data" class="ppage__section">
@@ -150,9 +155,16 @@ onMounted(load);
             <button v-if="actionOf(r.actions, 'update') && form.id !== r.id" type="button" class="btn btn--sm" :data-testid="`recurring-edit-${r.id}`" @click="edit(r)">
               {{ actionOf(r.actions, "update")!.label }}
             </button>
-            <button v-if="actionOf(r.actions, 'archive')" type="button" class="btn btn--sm btn--ghost" :disabled="store.busy" :data-testid="`recurring-archive-${r.id}`" @click="archive(r)">
+            <button v-if="actionOf(r.actions, 'archive') && archiving !== r.id" type="button" class="btn btn--sm btn--ghost" :data-testid="`recurring-archive-${r.id}`" @click="archiving = r.id">
               {{ actionOf(r.actions, "archive")!.label }}
             </button>
+            <template v-if="actionOf(r.actions, 'archive') && archiving === r.id">
+              <span class="ppage__meta">停用後不會再產生草稿，確定嗎？</span>
+              <button type="button" class="btn btn--sm btn--primary" :disabled="store.busy" :data-testid="`recurring-archive-confirm-${r.id}`" @click="archive(r)">
+                {{ actionOf(r.actions, "archive")!.label }}
+              </button>
+              <button type="button" class="btn btn--sm btn--ghost" @click="archiving = ''">取消</button>
+            </template>
           </div>
           <form v-if="form.id === r.id" class="recurring-edit" novalidate @submit.prevent="update(r)">
             <div class="ppage__inline">

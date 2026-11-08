@@ -153,7 +153,7 @@ async function submit(): Promise<void> {
 const bankLine = computed(() => (isNew.value ? bankLinePrefill(route.query) : null));
 
 /**
- * 從進項發票核對開的新費用（「記為費用」，query 帶 `import_row_id`、發票日期、含稅金額、發票號碼、賣方統編）；
+ * 從進項發票核對開的新費用（「記為費用」，網址由後端組好：`import_row_id`、發票日期、含稅金額、發票號碼、賣方統編、發票種類）；
  * 不是的話是 null。費用過帳時後端以 `import_row_id` 連回那一列。
  */
 const importRow = computed(() => {
@@ -172,6 +172,7 @@ const importRow = computed(() => {
     amount: /^\d+$/.test(amount) ? Number(amount) : null,
     invoice_no: one(route.query.invoice_no),
     seller_tax_id: one(route.query.seller_tax_id),
+    invoice_format: one(route.query.invoice_format),
   };
 });
 
@@ -186,6 +187,7 @@ function resetForm(): void {
     form.has_invoice = true;
     form.invoice_no = inv.invoice_no;
     form.seller_tax_id = inv.seller_tax_id;
+    if (inv.invoice_format) form.invoice_format = inv.invoice_format;
   }
   const pre = bankLine.value;
   if (pre) {
@@ -208,7 +210,8 @@ async function reload(): Promise<void> {
 }
 
 watch(docId, () => void reload());
-watch(() => [route.query.bank_line_id, route.query.import_row_id], () => {
+// 只在預先帶入的來源換了才重設（比對字串，`route.query` 換成新物件但這兩個值沒變時不重設）
+watch(() => `${route.query.bank_line_id ?? ""}|${route.query.import_row_id ?? ""}`, () => {
   if (isNew.value) resetForm();
 });
 onMounted(() => {

@@ -98,7 +98,7 @@ async function reopen(): Promise<void> {
 
 const downloadError = ref("");
 async function downloadArchive(y: AccYearItem): Promise<void> {
-  downloadError.value = (await downloadFile(BK_API.yearArchive(y.fiscal_year), `年度封存包_${y.fiscal_year}.zip`)) ?? "";
+  downloadError.value = (await downloadFile(BK_API.yearArchive(y.fiscal_year), y.archive_file_name)) ?? "";
 }
 
 watch(
@@ -121,7 +121,7 @@ const yearPath = (y: number) => `/erp/accounting/year-close/${y}`;
 
 <template>
   <div class="ppage" data-testid="page-year-close">
-    <PageHead code="YEAR" title="年結" lead="12 月結帳後，在決算調整期補記折舊、呆帳等調整，再跟著步驟年結；年結會產生結帳分錄與年度封存包。">
+    <PageHead code="YEAR" title="年結" lead="會計年度最後一個月結帳後，可以在決算調整期補記調整，再跟著步驟年結；年結會產生結帳分錄與年度封存包。">
       <RouterLink v-if="fy" to="/erp/accounting/year-close" class="btn">所有年度</RouterLink>
       <RouterLink to="/erp/accounting/archives" class="btn btn--ghost">年度封存</RouterLink>
     </PageHead>

@@ -1538,6 +1538,8 @@ export interface InputDocsOut {
   items: { id: string; status: string; status_label: string; cells: Record<string, string | number | null> }[];
   /** 已過帳但還沒有供應商發票號碼的進貨單。 */
   missing_receipts: { receipt_id: string; doc_no: string; supplier_name: string | null; total: number }[];
+  /** 這些進貨單會影響什麼（後端給的說明，例如補上後才能扣抵）。 */
+  missing_receipts_explanation?: string | null;
   /** `import`（匯入大平台進項發票，帶 `to`），依權限給。 */
   create_actions?: AccAction[];
 }
@@ -1591,6 +1593,8 @@ export interface ReviewGroup {
 export interface ReviewOut {
   period: string;
   period_label: string;
+  /** 可以選的期間（含決算調整期），名稱由後端給；沒給時畫面用月份選擇。 */
+  periods?: { value: string; label: string }[];
   groups: ReviewGroup[];
   /** `review`（整批確認）；沒有權限時沒有。 */
   actions: AccAction[];
@@ -1631,6 +1635,8 @@ export interface AccYearItem {
   closed_at: string | null;
   retention: Retention;
   archive_ready: boolean;
+  /** 封存包的下載檔名（後端給，例如「04595257_2025_年度封存包.zip」）。 */
+  archive_file_name: string;
 }
 
 /** 一個年度的年結（`GET /api/v1/accounting/years/{fy}`）。 */
@@ -1675,11 +1681,13 @@ export interface ClientAccounting {
   posting_failed: number;
   bank_unmatched: number;
   last_locked: string | null;
+  /** 最後結帳的期間名稱（後端給，例如「11 月」「2025 決算調整期」）；還沒有結帳的期間時是 null。 */
+  last_locked_label: string | null;
   next_period: string;
   close_step: number;
   close_steps_total: number;
   vat: { period: string; period_label: string; status: string; status_label: string; due_date: string; days_left: number } | null;
   overdue_entries: number;
-  /** 其他計數來源，鍵就是顯示名稱（例如「發票異常」）。 */
-  extra: Record<string, number>;
+  /** 其他計數（`key` 是代碼，`label` 是後端給的名稱，例如「發票異常」）。 */
+  extra: { key: string; label: string; count: number }[];
 }

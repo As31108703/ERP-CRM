@@ -36,7 +36,7 @@ async function download(url: string, name: string): Promise<void> {
   downloadError.value = (await downloadFile(url, name)) ?? "";
 }
 
-const downloadYear = (y: AccYearItem) => download(BK_API.yearArchive(y.fiscal_year), `年度封存包_${y.fiscal_year}.zip`);
+const downloadYear = (y: AccYearItem) => download(BK_API.yearArchive(y.fiscal_year), y.archive_file_name);
 
 async function exportAll(): Promise<void> {
   if (!exportAction.value || store.busy) return;
