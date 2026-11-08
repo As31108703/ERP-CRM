@@ -19,7 +19,10 @@ import "./money/money.css";
 const banks = shallowRef<BankAccountOut[]>([]);
 const banksLoaded = ref(false);
 const banksError = ref<ApiError | null>(null);
+/** 這次匯入的帳戶（送給匯入精靈）。 */
 const bankId = ref("");
+/** 下方清單只看哪個帳戶（與匯入的帳戶分開，避免篩選清單時把檔案匯進錯的帳戶）。 */
+const filterId = ref("");
 const statements = shallowRef<BankStatementListItem[]>([]);
 const listError = ref<ApiError | null>(null);
 const listLoaded = ref(false);
@@ -37,7 +40,7 @@ async function loadList(): Promise<void> {
   const mine = ++seq;
   listError.value = null;
   try {
-    const list = await fetchStatements(bankId.value);
+    const list = await fetchStatements(filterId.value);
     if (mine === seq) statements.value = list;
   } catch (err) {
     if (mine === seq) listError.value = asApiError(err, "讀不到匯入過的對帳單，請稍後再試。");
@@ -56,7 +59,7 @@ function again(): void {
   wizardKey.value += 1;
 }
 
-watch(bankId, () => void loadList());
+watch(filterId, () => void loadList());
 onMounted(async () => {
   try {
     const res = await fetchBankAccounts();
@@ -67,7 +70,7 @@ onMounted(async () => {
   } finally {
     banksLoaded.value = true;
   }
-  if (!bankId.value) void loadList();
+  void loadList();
 });
 
 const period = (s: BankStatementListItem) => `${s.period_from} ～ ${s.period_to}`;
@@ -76,7 +79,7 @@ const statementPath = (id: string) => `/erp/accounting/bank/${encodeURIComponent
 
 <template>
   <div class="ppage" data-testid="page-bank">
-    <PageHead code="BK" title="銀行對帳" lead="把網路銀行匯出的對帳單檔丟進來，系統會用單號、發票號碼和對方帳號找出每一筆是誰付的、付給誰；找不到的再由你決定。" />
+    <PageHead code="BK" title="銀行對帳" lead="把網路銀行匯出的對帳單檔丟進來，系統會找出能對上的單據；對不上的再由你決定。" />
     <WorkerBanner />
     <PlainError :error="banksError" testid="bank-accounts-error" />
     <p v-if="banksLoaded && !banksError && !banks.length" class="ppage__empty" data-testid="bank-no-accounts">
@@ -106,6 +109,13 @@ const statementPath = (id: string) => `/erp/accounting/bank/${encodeURIComponent
 
     <section class="ppage__section">
       <h2 class="ppage__section-title">匯入過的對帳單</h2>
+      <label v-if="banks.length > 1" class="field">
+        <span class="field__label">只看哪個帳戶</span>
+        <select v-model="filterId" data-testid="bank-filter">
+          <option value="">全部帳戶</option>
+          <option v-for="b in banks" :key="b.id" :value="b.id">{{ b.display_name }}</option>
+        </select>
+      </label>
       <PlainError :error="listError" testid="bank-statements-error" />
       <p v-if="listLoaded && !listError && !statements.length" class="ppage__empty">還沒有匯入過對帳單。</p>
       <ul class="ppage__list" data-testid="bank-statements">

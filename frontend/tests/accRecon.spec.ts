@@ -301,12 +301,62 @@ describe("bank reconciliation", () => {
     expect((wrapper.get("[data-testid=recon-confirm-all]").element as HTMLButtonElement).disabled).toBe(true);
     await wrapper.get("[data-testid=recon-pick-s1]").setValue(true);
     await wrapper.get("[data-testid=recon-pick-s9]").setValue(true);
-    // 同一筆明細只能選一個
+    // 同一筆明細只能選一個（單選），也可以選「都不是」
+    expect(wrapper.get("[data-testid=recon-pick-s1]").attributes("type")).toBe("radio");
     expect(pick("s1")).toBe(false);
     expect(pick("s9")).toBe(true);
+    expect(wrapper.get("[data-testid=recon-exact-line-l1]").text()).toContain("貨款 AB12345678");
     await wrapper.get("[data-testid=recon-confirm-all]").trigger("click");
     await settle();
     expect(bodyOf(callsTo(fetchMock, `${API}/bank-statements/st1/confirm-matches`)[0])).toEqual({ suggestion_ids: ["s9"] });
+  });
+
+  it("unticked exact suggestion stays unticked after a reload", async () => {
+    const { fetchMock, wrapper } = await openStatement({ [`POST ${API}/bank-statements/st1/confirm-matches`]: { result: "st1" } });
+    const pick = (id: string) => (wrapper.get(`[data-testid=recon-pick-${id}]`).element as HTMLInputElement).checked;
+    await wrapper.get("[data-testid=recon-pick-s2]").setValue(false);
+    // 單獨確認另一筆「可能是」→ 頁面重新載入
+    await wrapper.get("[data-testid=recon-confirm-s3]").trigger("click");
+    await settle();
+    expect(fetchMock.mock.calls.filter((c) => c[0] === `${API}/bank-statements/st1`).length).toBeGreaterThan(1);
+    expect(pick("s1")).toBe(true);
+    expect(pick("s2")).toBe(false);
+    await wrapper.get("[data-testid=recon-confirm-all]").trigger("click");
+    await settle();
+    const calls = callsTo(fetchMock, `${API}/bank-statements/st1/confirm-matches`);
+    expect(bodyOf(calls[0])).toEqual({ suggestion_ids: ["s3"] });
+    expect(bodyOf(calls[1])).toEqual({ suggestion_ids: ["s1"] });
+  });
+
+  it("a new suggestion on a line gets the default again", async () => {
+    let round = 0;
+    const lines = () => [line("l1", { suggestions: round === 0 ? [sug("s1", "exact", "沖銷 A 的應收")] : [sug("s7", "exact", "沖銷 C 的應收")], actions: [] }), line("l3", { txn_date: "2026-11-08", amount: 8400, suggestions: [sug("s3", "possible", "沖銷 B")] })];
+    await openStatement({
+      [`${API}/bank-statements/st1`]: () => json(200, statement({ lines: lines() })),
+      [`POST ${API}/bank-statements/st1/confirm-matches`]: () => {
+        round = 1;
+        return json(200, { result: "st1" });
+      },
+    }).then(async ({ wrapper }) => {
+      await wrapper.get("[data-testid=recon-pick-s1]").setValue(false);
+      await wrapper.get("[data-testid=recon-confirm-s3]").trigger("click");
+      await settle();
+      expect((wrapper.get("[data-testid=recon-pick-s7]").element as HTMLInputElement).checked).toBe(true);
+    });
+  });
+
+  it("a line reserved by a draft only links to the draft", async () => {
+    const { wrapper } = await openStatement({
+      [`${API}/bank-statements/st1`]: statement({
+        lines: [line("l4", { amount: -30, actions: [{ verb: "open_draft", label: "開啟草稿", to: "/erp/money/expenses/e7" }] })],
+      }),
+    });
+    const box = wrapper.get("[data-testid=line-l4-actions]");
+    expect(box.findAll("button")).toHaveLength(0);
+    const link = wrapper.get("[data-testid=line-l4-open_draft]");
+    expect(link.text()).toBe("開啟草稿");
+    expect(link.attributes("href")).toBe("/erp/money/expenses/e7");
+    expect(wrapper.find("[data-testid=line-l4-receipt]").exists()).toBe(false);
   });
 
   it("line actions open prefilled docs", async () => {
@@ -357,6 +407,48 @@ describe("bank reconciliation", () => {
     await settle();
     const [call] = callsTo(fetchMock, `${API}/receipts`);
     expect(bodyOf(call)).toMatchObject({ bank_line_id: "l3", doc_date: "2026-11-08", amount: 8400, method: "bank", bank_account_id: "b1" });
+  });
+
+  it("prefilled payment and expense send the bank line id, edits never do", async () => {
+    const fetchMock = stubApi(
+      base({
+        "/api/v1/purchasing/suppliers?limit=20": { items: [{ id: "s9", name: "大同茶行" }], next_cursor: null },
+        [`${API}/open-items?side=payable&party_kind=supplier&party_id=s9&status=open`]: { items: [] },
+        [`${API}/open-items/suggest?side=payable&party_kind=supplier&party_id=s9&amount=30&fee=0`]: { items: [], usable: 30, excess_label: null },
+        [`${API}/expense-categories`]: [{ account_id: "a-6135", label: "手續費", explanation: null, recent: true, hint: null }],
+        [`POST ${API}/payments`]: { result: "pm1" },
+        [`${API}/payments/pm1`]: docOut("acc_payment", "pm1", { party_kind: "supplier", party_id: "s9", party_name: "大同茶行", method: "bank", method_label: "匯款", bank_account_id: "b1", check_no: null, check_due_date: null, amount: 30, fee: 0, allocations: [], secondary_actions: [{ verb: "update", label: "修改" }] }),
+        [`PATCH ${API}/payments/pm1`]: { result: "pm1" },
+        [`POST ${API}/expenses`]: { result: "e1" },
+      }),
+    );
+    const q = "bank_line_id=l4&date=2026-11-09&amount=30&bank_account_id=b1";
+    const { wrapper, router } = await mountApp(`/erp/money/payments/new?${q}`);
+    await wrapper.get("[data-testid=payment-party-select]").setValue("s9");
+    await settle();
+    await wrapper.get("[data-testid=payment-form]").trigger("submit");
+    await settle();
+    expect(bodyOf(callsTo(fetchMock, `${API}/payments`)[0])).toMatchObject({ bank_line_id: "l4", amount: 30, method: "bank", bank_account_id: "b1" });
+    // 存檔後到單據頁修改：PATCH 不帶 bank_line_id（後端保留原本的）
+    expect(router.currentRoute.value.path).toBe("/erp/money/payments/pm1");
+    await wrapper.get("[data-testid=payment-form]").trigger("submit");
+    await settle();
+    const [patch] = callsTo(fetchMock, `${API}/payments/pm1`, "PATCH");
+    expect(bodyOf(patch)).not.toHaveProperty("bank_line_id");
+
+    await router.push(`/erp/money/expenses/new?${q}`);
+    await settle();
+    await wrapper.get("[data-testid=expense-category]").setValue("a-6135");
+    await wrapper.get("[data-testid=expense-description]").setValue("跨行手續費");
+    await wrapper.get("[data-testid=expense-form]").trigger("submit");
+    await settle();
+    expect(bodyOf(callsTo(fetchMock, `${API}/expenses`)[0])).toMatchObject({ bank_line_id: "l4", amount: 30, paid: "paid", pay_from: "bank", bank_account_id: "b1" });
+
+    // 從帶入的新單據換到一般的新單據：清掉帶入的值
+    await router.push("/erp/money/expenses/new");
+    await settle();
+    expect(wrapper.find("[data-testid=expense-bank-line]").exists()).toBe(false);
+    expect((wrapper.get("[data-testid=expense-amount]").element as HTMLInputElement).value).toBe("");
   });
 
   it("quick options and ignore needs reason", async () => {
@@ -430,12 +522,17 @@ describe("bank reconciliation", () => {
     const rows = panel.findAll("tbody tr");
     expect(rows[rows.length - 1].text()).toContain("差額（後端）");
     expect(rows[rows.length - 1].find("[data-testid=recon-balanced]").exists()).toBe(true);
+    // 清掉月份時不留下舊的表
+    await wrapper.get("[data-testid=recon-month]").setValue("");
+    await wrapper.get("[data-testid=recon-month]").trigger("change");
+    await settle();
+    expect(wrapper.find("[data-testid=recon-table]").exists()).toBe(false);
     wrapper.unmount();
     document.body.innerHTML = "";
 
     const other = await openStatement({ [RECON_URL]: { ...RECON, rows: [...RECON.rows.slice(0, 4), { key: "difference", label: "差額（後端）", amount: -300, kind: "total" }], difference: -300 } });
     expect(other.wrapper.find("[data-testid=recon-balanced]").exists()).toBe(false);
-    expect(other.wrapper.get("[data-testid=recon-unbalanced]").text()).toContain("-300");
+    expect(other.wrapper.get("[data-testid=recon-unbalanced]").text()).toContain("差額 -300 元");
   });
 
   it("bank pages never show bookkeeping words", async () => {
@@ -521,6 +618,17 @@ describe("bank reconciliation", () => {
     expect(callsTo(fetchMock, "/api/v1/imports/batches/bt1/confirm")).toHaveLength(1);
     expect(wrapper.get("[data-testid=bank-import-open]").attributes("href")).toBe("/erp/accounting/bank/st1");
     expect(wrapper.get("[data-testid=bank-statement-st1]").attributes("href")).toBe("/erp/accounting/bank/st1");
+    expect(bookkeepingWordsIn(wrapper.get("[data-testid=page-bank]").text())).toEqual([]);
+  });
+
+  it("list filter is separate from the import account", async () => {
+    const fetchMock = stubApi(base());
+    const { wrapper } = await mountApp("/erp/accounting/bank");
+    await wrapper.get("[data-testid=bank-filter]").setValue("b1");
+    await settle();
+    expect(fetchMock.mock.calls.some((c) => c[0] === STATEMENTS_URL)).toBe(true);
+    const xhr = await uploadFile(wrapper, "bt1", "nov.csv");
+    expect((JSON.parse(xhr.body ?? "{}") as { params: unknown }).params).toEqual({});
   });
 });
 
@@ -610,6 +718,15 @@ describe("payout reconciliation", () => {
     await settle();
     expect(wrapper.find("[data-testid=payout-row-p1]").exists()).toBe(false);
     wrapper.unmount();
+    document.body.innerHTML = "";
+
+    // 後端沒給狀態選項時不顯示狀態篩選
+    resetClient();
+    stubApi(base({ "/api/v1/erp/options": { ...OPTIONS, payout_statuses: undefined }, [PAYOUTS_URL]: { items: [PAYOUT_HEAD] } }, { nav_features: ["channel_accounts"] }));
+    const noStatus = await mountApp("/erp/accounting/payouts");
+    expect(noStatus.wrapper.find("[data-testid=payouts-status]").exists()).toBe(false);
+    expect(noStatus.wrapper.find("[data-testid=payouts-channel]").exists()).toBe(true);
+    noStatus.wrapper.unmount();
     document.body.innerHTML = "";
 
     // 公司沒有未封存的通路帳號：選單沒有「撥款對帳」

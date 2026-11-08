@@ -50,7 +50,7 @@ const period = (p: PayoutListItem) => `${p.period_from} ～ ${p.period_to}`;
 
 <template>
   <div class="ppage" data-testid="page-payouts">
-    <PageHead code="PO" title="撥款對帳" lead="平台撥款報表裡的每一筆訂單，系統用平台訂單編號對到出貨時記的應收；扣掉的手續費一起記好，撥進銀行的錢再從銀行對帳沖掉。" />
+    <PageHead code="PO" title="撥款對帳" lead="平台的撥款資料：每一筆訂單對到出貨時記的應收，看過說明再確認入帳。" />
     <section class="ppage__section">
       <form class="ppage__inline" novalidate @submit.prevent="load">
         <label v-if="channels.length" class="field">

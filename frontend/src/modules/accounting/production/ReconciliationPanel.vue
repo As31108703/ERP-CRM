@@ -27,8 +27,13 @@ const fromInput = (v: string) => v.replace("-", "");
 
 async function load(): Promise<void> {
   const period = fromInput(month.value);
-  if (!props.bankAccountId || !/^\d{6}$/.test(period)) return;
   const mine = ++seq;
+  if (!props.bankAccountId || !/^\d{6}$/.test(period)) {
+    // 清掉月份時不留下前一個月的表
+    data.value = null;
+    error.value = null;
+    return;
+  }
   error.value = null;
   try {
     const out = await fetchReconciliation(props.bankAccountId, period);
@@ -86,7 +91,7 @@ const isLast = (i: number) => i === rows.value.length - 1;
         </table>
       </div>
       <p v-if="!balanced" class="ppage__error" role="status" data-testid="recon-unbalanced">
-        還差 <span class="num">{{ yuan(data.difference) }}</span> 元對不上。請處理上面還沒對上的明細；如果是銀行或帳上的錯誤，月結時要逐筆說明。
+        差額 <span class="num">{{ yuan(data.difference) }}</span> 元，還沒對上。請先處理還沒對上的明細，再看一次這張表。
       </p>
     </template>
   </section>

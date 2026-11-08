@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef } from "vue";
-import { useRouter } from "vue-router";
+import { RouterLink, useRouter } from "vue-router";
 import type { ApiError } from "../../../api/client";
 import type { AccAction, BankAccountOut, BankLineOut, ChannelAccountOut } from "../../../api/types";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import { asApiError, fetchBankAccounts } from "./components/accountingApi";
+import { inAppPath } from "./components/links";
 import PlainError from "./components/PlainError.vue";
 import { bankLineDocPath, fetchChannelAccounts, RECON_API } from "./components/reconApi";
 import "./money/money.css";
@@ -14,7 +15,8 @@ import "./money/money.css";
  * - `receipt`／`payment`／`expense`：開新的收款、付款、費用單，日期、金額、帳戶與明細 id 用 query 帶入；
  * - `bank_fee`／`interest_income`／`vat_payment`：直接記下來（先顯示後端的 `hint` 再按確認）；
  * - `transfer`：選轉到自己的哪個帳戶；`platform_payout`：選哪個通路帳號；`ignore`：原因必填。
- * 不認得的動詞不顯示。
+ * - 帶 `to` 的動作（例如已開草稿時的 `open_draft`「開啟草稿」）是站內連結。
+ * 不認得、也沒有 `to` 的動詞不顯示。
  */
 const props = defineProps<{ line: BankLineOut; bankAccountId: string }>();
 const emit = defineEmits<{ done: [message: string] }>();
@@ -24,8 +26,9 @@ const store = useWorkspaceStore();
 
 const QUICK = new Set(["bank_fee", "interest_income", "vat_payment"]);
 const PANEL = new Set([...QUICK, "transfer", "platform_payout", "ignore"]);
-const known = (verb: string) => PANEL.has(verb) || bankLineDocPath(verb, props.line, props.bankAccountId) !== null;
-const actions = computed(() => (props.line.actions ?? []).filter((a) => known(a.verb)));
+const linkOf = (a: AccAction) => inAppPath(a.to);
+const known = (a: AccAction) => linkOf(a) !== null || PANEL.has(a.verb) || bankLineDocPath(a.verb, props.line, props.bankAccountId) !== null;
+const actions = computed(() => (props.line.actions ?? []).filter(known));
 
 const panel = ref<AccAction | null>(null);
 const toBank = ref("");
@@ -96,9 +99,10 @@ async function submit(): Promise<void> {
 <template>
   <div class="line-actions">
     <div v-if="actions.length" class="ppage__actions" :data-testid="`line-${line.id}-actions`">
+      <template v-for="a in actions" :key="a.verb">
+      <RouterLink v-if="linkOf(a)" :to="linkOf(a)!" class="btn btn--sm" :data-testid="`line-${line.id}-${a.verb}`">{{ a.label }}</RouterLink>
       <button
-        v-for="a in actions"
-        :key="a.verb"
+        v-else
         type="button"
         class="btn btn--sm"
         :class="{ 'btn--ghost': a.verb === 'ignore' }"
@@ -108,6 +112,7 @@ async function submit(): Promise<void> {
       >
         {{ a.label }}
       </button>
+      </template>
     </div>
     <form v-if="panel" class="money-form line-actions__panel" novalidate :data-testid="`line-${line.id}-panel`" @submit.prevent="submit">
       <p v-if="panel.hint" class="money-note money-form__wide">{{ panel.hint }}</p>
@@ -117,7 +122,6 @@ async function submit(): Promise<void> {
           <option value="">（請選擇）</option>
           <option v-for="b in otherBanks" :key="b.id" :value="b.id">{{ b.display_name }}</option>
         </select>
-        <span class="field__hint">另一個帳戶之後匯入的對帳單裡，同一筆錢會自動對上。</span>
       </label>
       <label v-else-if="panel.verb === 'platform_payout'" class="field">
         <span class="field__label">哪個通路帳號撥的款 *</span>

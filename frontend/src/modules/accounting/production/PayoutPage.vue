@@ -160,7 +160,7 @@ onMounted(() => void load());
               </ul>
             </div>
             <label v-if="l.resolution_options.length" class="field payout-resolve">
-              <span class="field__label">差額怎麼處理</span>
+              <span class="field__label">怎麼處理</span>
               <select :value="resolutions[l.line_seq] ?? ''" :data-testid="`payout-resolve-${l.line_seq}`" @change="setResolution(l.line_seq, ($event.target as HTMLSelectElement).value)">
                 <option value="">（請選擇）</option>
                 <option v-for="o in l.resolution_options" :key="o.value" :value="o.value">{{ o.label }}</option>
