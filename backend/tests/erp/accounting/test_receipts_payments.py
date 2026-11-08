@@ -502,6 +502,9 @@ def test_adjust_matched_voucher_refused(acc_owner: AccUser):
     voucher_id = acc_owner.doc(RECEIPTS, receipt)["vouchers"][0]["id"]
     voucher = acc_owner.voucher(voucher_id)
     assert all(a["verb"] != "adjust" for a in voucher["secondary_actions"])
+    # 不提供調整時，傳票頁的提醒說明原因與替代做法
+    [warning] = [w for w in voucher["warnings"] if w["code"] == "adjust_has_matches"]
+    assert "另開一張傳票" in warning["label"] and "作廢後重開" in warning["label"]
     lines = [
         {"account_id": line["account"]["id"], "debit": line["debit"], "credit": line["credit"]}
         | (
@@ -518,7 +521,9 @@ def test_adjust_matched_voucher_refused(acc_owner: AccUser):
     )
     assert error(res) == (409, "adjust_has_matches")
     body = res.json()["error"]
-    assert "作廢" in body["message"] and body["detail"]["alternative"]["verb"] == "void"
+    assert body["message"] == warning["label"]
+    assert body["detail"]["alternative"]["verb"] == "void"
+    assert body["detail"]["alternative"]["label"].startswith("改客戶（供應商）或金額：作廢")
     query = f"side=receivable&party_kind=customer&party_id={customer}&status=open"
     items = acc_owner.ok(acc_owner.get(f"{OPEN_ITEMS}?{query}"))["items"]
     assert [(i["id"], i["open_amount"]) for i in items] == [(item, 6500)]
@@ -530,6 +535,7 @@ def test_adjust_matched_voucher_refused(acc_owner: AccUser):
         )
     )
     assert any(a["verb"] == "adjust" for a in sale["secondary_actions"])
+    assert all(w["code"] != "adjust_has_matches" for w in sale["warnings"])
 
 
 def test_suggest_ignores_fee_for_cash(acc_owner: AccUser):

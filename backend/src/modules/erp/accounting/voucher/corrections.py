@@ -107,24 +107,41 @@ def matched_items(db: Session, voucher: VoucherRow) -> bool:
     return open_items.has_active_matches(db, voucher.company_id, ids)
 
 
-ADJUST_MATCHED = "這張傳票的應收應付已經有沖帳紀錄（例如已收款、已付款或已互抵），不能調整："
+ADJUST_HAS_MATCHES = "adjust_has_matches"
+_MATCHED = "這張傳票的應收應付已經有沖帳紀錄（例如已收款、已付款或已互抵），不能直接調整。"
+_ACCOUNT_FIX = "只是收入、費用或稅額的科目記錯：另開一張傳票，把金額從記錯的科目轉到正確的科目。"
+
+
+def adjust_blocked_text(voucher: VoucherRow) -> str:
+    """有沖帳的傳票為什麼不能調整、要怎麼改（409 訊息與傳票頁的提醒共用）。"""
+    links = source_links(voucher)
+    if links:
+        party_fix = f"要改客戶（供應商）或金額：請到{links[0]['label']} 作廢後重開。"
+    else:
+        party_fix = "要改往來對象或金額：請先取消相關的沖帳，或沖回這張傳票後重開一張。"
+    return f"{_MATCHED}{_ACCOUNT_FIX}{party_fix}"
 
 
 def _no_matches(ctx: CommandContext, voucher: VoucherRow) -> None:
     """調整會沖回再重開一張傳票，原項目的沖帳不會跟到新傳票上，所以有沖帳的傳票不能調整。
-    有來源單據時請使用者作廢單據後重開；沒有時先取消相關的沖帳。"""
+    科目記錯用另一張轉帳傳票；改往來對象或金額時作廢來源單據（沒有單據時取消沖帳或沖回）。"""
     if not matched_items(ctx.db, voucher):
         return
     links = source_links(voucher)
-    if links:
-        where = links[0]["label"]
-        message = f"{ADJUST_MATCHED}請到{where} 作廢後重開"
-        alternative = {"label": f"作廢{where}", "kind": voucher.source_doc_kind, "verb": "void"}
-    else:
-        message = f"{ADJUST_MATCHED}請先取消相關的沖帳，或沖回這張傳票後重開一張"
-        alternative = None
+    alternative = (
+        {
+            "label": f"改客戶（供應商）或金額：作廢{links[0]['label']}後重開",
+            "kind": voucher.source_doc_kind,
+            "verb": "void",
+        }
+        if links
+        else None
+    )
     raise Problem(
-        409, "adjust_has_matches", message, detail={"links": links, "alternative": alternative}
+        409,
+        ADJUST_HAS_MATCHES,
+        adjust_blocked_text(voucher),
+        detail={"links": links, "alternative": alternative},
     )
 
 

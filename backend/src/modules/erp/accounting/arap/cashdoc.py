@@ -391,12 +391,18 @@ def void(
     doc = docs.load(ctx, spec.model, doc_id, expect_version=version)
     docs.require_status(doc, docs.DRAFT, docs.POSTED, verb="作廢")
     if doc.status == docs.POSTED:
-        # 先鎖住單據傳票建立的項目，再判斷「多收（多付）的部分有沒有被抵用」：並行的沖帳
-        # 要等這張作廢完成（或先完成、讓這裡看到它）
-        voucher = common.posted_voucher(ctx.db, doc.workspace_id, spec.kind, doc.id)
+        # 先把作廢會動到的項目一次依 id 排序加鎖（單據傳票建立的項目、單據每筆沖帳的兩邊，
+        # 以及它們的沖回對象），再判斷「多收（多付）的部分有沒有被抵用」：與並行的沖帳同一個
+        # 加鎖順序，之後 unmatch 再鎖這些列不會有反向等待
+        company_id = doc.workspace_id
+        ids: set[uuid.UUID] = set()
+        voucher = common.posted_voucher(ctx.db, company_id, spec.kind, doc.id)
         if voucher is not None:
-            ids = [i.id for i in common.voucher_items(ctx.db, doc.workspace_id, voucher.id)]
-            open_items.lock_items(ctx.db, doc.workspace_id, ids)
+            ids |= {i.id for i in common.voucher_items(ctx.db, company_id, voucher.id)}
+        for m in common.active_matches(ctx.db, company_id, spec.kind, doc.id):
+            ids |= {m.debit_item_id, m.credit_item_id}
+        ids |= open_items.reversal_counterparts(ctx, company_id, ids)
+        open_items.lock_items(ctx.db, company_id, list(ids))
         docs.ensure_voidable(blockers(ctx, spec, doc))
         common.undo(ctx, spec.kind, doc, reason)
         check = check_of(ctx, spec, doc)

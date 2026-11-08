@@ -19,7 +19,8 @@
   項目不寫 `reopened`（Task 4 R-M2：收款單在原單據沖回之後作廢）。項目與沖回對象一起依 id 排序
   加鎖。
 - `has_active_matches(db, company_id, item_ids)`：項目有沒有未取消的配對（調整傳票時檢查）；
-  `lock_items(db, company_id, ids)`：依 id 排序加列鎖（與沖帳同一個順序）。
+  `lock_items(db, company_id, ids)`：依 id 排序加列鎖（與沖帳同一個順序）；
+  `reversal_counterparts(ctx, company_id, ids)`：項目的沖回對象（一起加鎖用）。
 沖帳記在的總帳期間（`period`，預設沖帳日的月份；沖回決算調整期的傳票時是 `yyyy13`）不能已鎖定；
 取消沖帳時檢查原配對記在的期間（`periods.guard`）。
 """
@@ -402,6 +403,16 @@ def has_active_matches(db: Session, company_id: uuid.UUID, item_ids: list[uuid.U
         .limit(1)
     )
     return db.execute(stmt).first() is not None
+
+
+def reversal_counterparts(
+    ctx: CommandContext, company_id: uuid.UUID, item_ids: set[uuid.UUID]
+) -> set[uuid.UUID]:
+    """這些項目的沖回對象（給呼叫端一次把要動到的項目全部排序加鎖）。"""
+    out: set[uuid.UUID] = set()
+    for item_id in item_ids:
+        out |= {_counterpart(m, item_id) for m in _reversal_matches(ctx, company_id, item_id)}
+    return out
 
 
 def _counterpart(pair: ItemMatchRow, item_id: uuid.UUID) -> uuid.UUID:
