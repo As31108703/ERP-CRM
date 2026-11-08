@@ -1,16 +1,26 @@
 """月結測試的共用操作（Task 13）。"""
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
+import pytest
 from sqlalchemy import Engine, text
 
+from src.core import clock
 from src.platform.events import TAIPEI
 from tests.erp.accounting.helpers import ACC, OPENING, AccUser
 
 CLOSING = f"{ACC}/closing"
 NOV, DEC = "202611", "202612"
+JAN = "202701"
+# 月結測試固定的「現在」：2027-01-10（台北），11、12 月都已經結束，1 月還沒結束
+NOW = datetime(2027, 1, 10, 4, 0, tzinfo=UTC)
+
+
+def pin_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """固定 `clock.utcnow`（要在建立使用者之前，登入的時間也用它）。"""
+    monkeypatch.setattr(clock, "utcnow", lambda: NOW)
 
 
 def setup_books(owner: AccUser, *, opening: str = "2026-11-01", industry: str = "retail") -> str:

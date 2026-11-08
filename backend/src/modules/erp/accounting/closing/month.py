@@ -12,16 +12,19 @@
 - 6 傳票確認（`review`，設定 `require_review_before_close` 時必須）：有委任記帳士時才出現，
   本月待確認的傳票；
 - 7 數字檢查（`numbers`）：試算不平衡擋下結帳，其他是提醒（`checks.numbers`）；
-- 8 結帳（`close`）：上個月已結帳（開帳月除外）；摘要本月營收、毛利、淨利與上月比較。
+- 8 結帳（`close`）：月份已經結束、上個月已結帳（開帳月除外）；摘要本月營收、毛利、淨利與上月比較；
+  已結帳的月份每一步都顯示完成（`_as_locked`），結帳那一步附上結帳時仍有的提醒。
 
 步驟狀態：`blocked`（有必須的原因沒通過）、`warn`（只有提醒）、`done`、`todo`（第 8 步還沒結帳）。
 
 **勾選「日後處理」**（`acknowledge`）：記在 `acc_close_ack`，`note` 是勾選當下的提醒文字；
 提醒內容改變（例如又多了一張草稿）就要重新勾選。重新開啟月份時刪除該月的勾選。
 
-**結帳**（`lock`）：只有日曆月（`yyyy13` 由年結鎖定）。上個月未鎖定（開帳月除外）或任何必須的
+**結帳**（`lock`）：只有日曆月（`yyyy13` 由年結鎖定），而且月份已經結束（台北時間本月之前）。
+上個月未鎖定（開帳月除外）或任何必須的
 原因沒通過、業務草稿沒有勾選（`acknowledge_drafts=True` 時視為這次一併勾選）時 409
-`close_not_ready`：「11 月還不能結帳：還有 2 筆入帳失敗、成本還沒結算。」，`detail.reasons =
+`close_not_ready`：「11 月還不能結帳：還有 2 筆入帳失敗、成本還沒結算。」（勾選後提醒內容變了時，
+`acknowledge_drafts` 不能代替重新勾選），`detail.reasons =
 [{text, link}]`。成功時 `status = locked`、`locked_at`、`locked_by`、`locked_by_label`（「記帳士
 王小明」）、`locked_by_role`（訊息依它請使用者聯絡記帳士或老闆）、`close_note`（當時仍有的提醒），
 稽核記錄。期間列以 `FOR UPDATE` 鎖住再檢查，與過帳（`periods.guard` 的 `FOR SHARE`）互斥。
@@ -352,11 +355,30 @@ def _prior_reason(db: Session, company_id: uuid.UUID, period: str) -> Reason | N
     )
 
 
+def _not_over_reason(period: str) -> Reason | None:
+    """月份還沒結束（本月或之後，台北時間）時不能結帳：之後的單據還會記進來。"""
+    today = periods.period_of(clock.utcnow().astimezone(clock.TAIPEI).date())
+    if period < today:
+        return None
+    after = periods.next_period(period)
+    return Reason(
+        f"{_short(period)}還沒結束，"
+        f"{messages.month_label(after, base_year=int(period[:4]))} 1 日起才能結帳"
+    )
+
+
 def _close(db: Session, company_id: uuid.UUID, period: str) -> StepView:
     locked = periods.is_locked(db, company_id, period)
-    prior = None if locked else _prior_reason(db, company_id, period)
-    items = [prior] if prior is not None else []
-    status: Status = DONE if locked else BLOCKED if prior is not None else TODO
+    items = (
+        []
+        if locked
+        else [
+            r
+            for r in (_not_over_reason(period), _prior_reason(db, company_id, period))
+            if r is not None
+        ]
+    )
+    status: Status = DONE if locked else BLOCKED if items else TODO
     view = _view(
         CLOSE,
         8,
@@ -511,7 +533,13 @@ def lock(ctx: CommandContext, yyyymm: str, *, acknowledge_drafts: bool) -> None:
     for view in views:
         if view.ack is None or view.ack["acknowledged"]:
             continue
-        if acknowledge_drafts:
+        if _ack_note(ctx.db, company_id, yyyymm, view.key) is not None:
+            # 勾選之後提醒變了（例如又多了一張草稿）：畫面可能還停在舊的內容，要重新勾選，
+            # `acknowledge_drafts` 不能代替
+            reasons.append(
+                {"text": f"{view.ack['label']}（內容有變動，請重新勾選「日後處理」）", "link": None}
+            )
+        elif acknowledge_drafts:
             _write_ack(ctx, company_id, yyyymm, view.key, view.ack["label"])
             view.ack["acknowledged"] = True
         else:
@@ -543,6 +571,7 @@ def lock(ctx: CommandContext, yyyymm: str, *, acknowledge_drafts: bool) -> None:
         changes={
             "status": {"from": periods.OPEN, "to": periods.LOCKED},
             "locked_by_label": {"from": None, "to": label},
+            "close_note": {"from": None, "to": row.close_note},
         },
     )
 
@@ -641,11 +670,32 @@ def month_out(db: Session, company_id: uuid.UUID | str, yyyymm: str) -> dict[str
     cid = _key(company_id)
     if not known_period(db, cid, yyyymm):
         raise _missing()
-    data = period_out(yyyymm, _row(db, cid, yyyymm))
+    row = _row(db, cid, yyyymm)
+    data = period_out(yyyymm, row)
     views = [] if common.is_adjustment(yyyymm) else steps(db, cid, yyyymm)
+    if row is not None and row.status == periods.LOCKED:
+        views = _as_locked(views, row.close_note)
     data["views"] = views
     data["ready"] = bool(views) and data["status"] == periods.OPEN and ready(views)
     return data
+
+
+LOCKED_STEP_SUMMARY = "結帳時已檢查；之後的變動記在第一個未結帳的月份"
+
+
+def _as_locked(views: list[StepView], close_note: str | None) -> list[StepView]:
+    """已結帳的月份：步驟顯示結帳時的結果（都已完成），不再即時列出原因與勾選，結帳那一步
+    附上結帳時仍有的提醒（`close_note`）。之後才出現的事件（例如入帳失敗）在入帳待處理與
+    第一個未結帳的月份處理。"""
+    for view in views:
+        view.status = DONE
+        view.reasons, view.blocking, view.fix, view.ack = [], [], None, None
+        if view.key == CLOSE:
+            if close_note:
+                view.summary += f" 結帳時仍有的提醒：{close_note}"
+        else:
+            view.summary = LOCKED_STEP_SUMMARY
+    return views
 
 
 def close_progress(db: Session, company_id: uuid.UUID | str) -> dict[str, Any]:

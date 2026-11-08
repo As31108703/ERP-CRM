@@ -9,7 +9,8 @@
 - 已過帳傳票鎖住開帳日：`docs.register_posted_check(settings.has_posted_vouchers)`。
 - 庫存期初開帳單的檢查（`inventory.opening.register_value_guard`，登記
   `opening.service.guard_inventory_opening`）：開帳傳票已過帳或已選「沒有期初餘額」時，期初開帳單不能過帳或作廢。
-- 成本結算的掛鉤 `costing.hooks.set_period_locked(api.period_locked)`：鎖定的月份不能重新開啟成本；
+- 成本結算的掛鉤 `costing.hooks.set_period_locked(api.period_locked_for_command)`：鎖定的月份不能
+  重新開啟成本（共享鎖，與月結互斥）；`set_locked_contact(api.reopen_contact)`：訊息說要找誰重開；
   `costing.hooks.set_conversion_costs(api.conversion_costs)`：結算第 2 步「輸入工費」的預設值是
   總帳記錄的本月直接人工與製造費用（不含月底成本傳票）。
 - 傳票核心匯入時登記科目表的掛鉤（`voucher.balance` → `coa.service.register_ledger`）；這裡確認
@@ -72,7 +73,9 @@ def _gl_locked(ctx: CommandContext, doc_date: date, _doc_kind: str) -> Problem |
 date_guard.register(date_guard.GL_LOCKED, _gl_locked)
 # 已有過帳傳票時開帳日不能再改（開帳日設定只看子專案 2 的單據表，會計以掛鉤加入）
 docs.register_posted_check(settings.has_posted_vouchers)
-costing_hooks.set_period_locked(api.period_locked)
+# 成本重新開啟是寫入命令：以共享鎖讀期間列，與同時進行的月結（FOR UPDATE）互斥
+costing_hooks.set_period_locked(api.period_locked_for_command)
+costing_hooks.set_locked_contact(api.reopen_contact)
 costing_hooks.set_conversion_costs(api.conversion_costs)
 # 開帳傳票已過帳或選了「沒有期初餘額」時，庫存期初開帳單不能過帳或作廢（庫存不 import 會計）
 inventory_opening.register_value_guard(opening_service.guard_inventory_opening)

@@ -5,6 +5,7 @@
 import uuid
 from typing import Any
 
+import pytest
 from sqlalchemy import Engine, text
 from sqlmodel import Session
 
@@ -17,6 +18,7 @@ from tests.erp.accounting.closing_helpers import (
     drop_module,
     lock,
     month,
+    pin_clock,
     setup_books,
     step,
 )
@@ -25,6 +27,11 @@ from tests.erp.accounting.helpers import posting_logs as logs
 from tests.erp.accounting.test_cost_voucher import COST, NOV30, by_type, cost_payload, run
 from tests.erp.helpers import RECEIPTS as PUR_RECEIPTS
 from tests.prod_helpers import error
+
+
+@pytest.fixture(autouse=True)
+def _clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    pin_clock(monkeypatch)
 
 
 def _numbers(owner: AccUser) -> list[str]:
@@ -67,7 +74,8 @@ def test_drafts_need_ack(acc_owner: AccUser, prod_engine: Engine, prod_settings:
     data = month(owner, NOV)
     documents = step(data, "documents")
     assert documents["status"] == "warn" and documents["required"] is True
-    assert documents["reasons"] == [{"text": "1 張進貨單草稿", "link": None}]
+    # 業務草稿帶單據種類，前端連到進貨單清單
+    assert documents["reasons"] == [{"text": "1 張進貨單草稿", "link": None, "kind": "pur_receipt"}]
     label = "本月還有 1 張進貨單草稿，日後再處理"
     assert documents["ack"] == {"label": label, "acknowledged": False, "allowed": True}
     assert data["ready"] is False
@@ -87,8 +95,10 @@ def test_drafts_need_ack(acc_owner: AccUser, prod_engine: Engine, prod_settings:
     assert step(data, "documents")["ack"]["acknowledged"] is True and data["ready"] is True
     assert lock(owner, NOV).status_code == 200
     data = month(owner, NOV)
-    # 已結帳：不能再勾選
-    assert step(data, "documents")["ack"]["allowed"] is False
+    # 已結帳：步驟顯示結帳時的結果，不能再勾選；結帳時的提醒附在結帳那一步
+    assert step(data, "documents")["ack"] is None
+    assert step(data, "documents")["status"] == "done"
+    assert step(data, "close")["summary"].endswith("結帳時仍有的提醒：1 張進貨單草稿")
     assert error(owner.post(f"{CLOSING}/{NOV}/ack", {"step": "documents"})) == (
         409,
         "period_locked",
@@ -116,6 +126,10 @@ def test_drafts_ack_resets_when_reminder_changes(acc_owner: AccUser):
         "acknowledged": False,
         "allowed": True,
     }
+    # 畫面還停在舊的勾選：acknowledge_drafts 不能代替重新勾選
+    res = lock(owner, NOV, drafts=True)
+    assert error(res) == (409, "close_not_ready")
+    assert "內容有變動，請重新勾選「日後處理」" in res.json()["error"]["message"]
 
 
 def test_review_step_visibility(acc_owner: AccUser, prod_engine: Engine):

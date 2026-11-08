@@ -7,7 +7,8 @@
 - `documents(db, company_id, yyyymm)`（第 1 步）：入帳失敗（入帳待處理）、還沒被入帳讀取方
   處理的事件、本月傳票草稿、開帳月的期初餘額還沒完成（Task 5）、月結前置條件
   （`preconditions.run`）——都是必須；子專案 2 的業務單據草稿（`erp.api.draft_counts`）另外
-  回傳，是要勾選「日後處理」的提醒。事件依 `occurred_on` 算到本月月底為止（之前月份留下的
+  回傳，是要勾選「日後處理」的提醒（帶單據種類 `kind`，前端連到那種
+  單據的清單頁）。事件依 `occurred_on` 算到本月月底為止（之前月份留下的
   入帳失敗也要先處理：它們只能改記在第一個未結帳的月份）。
 - `cost(db, company_id, yyyymm)`（第 2 步）：成本結算的月份狀態。
 - `review(db, company_id, yyyymm)`（第 6 步）：本月待記帳士確認的傳票張數。
@@ -40,7 +41,7 @@ from src.modules.erp.accounting.posting import conversion
 from src.modules.erp.accounting.posting.consumer import NAME as POSTING_CONSUMER
 from src.modules.erp.accounting.posting.rules import INVENTORY_ROLES, ITEM_TYPE_ROLES
 from src.modules.erp.accounting.voucher import display, periods
-from src.modules.erp.accounting.voucher.messages import yuan
+from src.modules.erp.accounting.voucher.messages import PARTY_KIND_LABELS, yuan
 from src.modules.erp.common import docs
 from src.modules.erp.common.settings import opening_date
 from src.modules.erp.costing import api as costing_api
@@ -65,9 +66,14 @@ class Reason:
     link: str | None = None
     required: bool = True
     fix: str | None = None
+    # 單據種類（業務草稿）：沒有 `link` 時前端連到那種單據的清單頁
+    kind: str | None = None
 
     def out(self) -> dict[str, Any]:
-        return {"text": self.text, "link": self.link}
+        out: dict[str, Any] = {"text": self.text, "link": self.link}
+        if self.kind is not None:
+            out["kind"] = self.kind
+        return out
 
 
 @dataclass(frozen=True)
@@ -142,7 +148,7 @@ def documents(db: Session, company_id: uuid.UUID | str, yyyymm: str) -> Document
             )
     required += [Reason(t) for t in preconditions.run(db, cid, yyyymm)]
     business = [
-        Reason(f"{n} 張{docs.doc_table(kind).label}草稿", required=False)
+        Reason(f"{n} 張{docs.doc_table(kind).label}草稿", required=False, kind=kind)
         for kind, n in erp_api.draft_counts(db, cid, yyyymm).items()
     ]
     return Documents(required=required, drafts=business)
@@ -264,7 +270,8 @@ def _overpaid(ledger: _Ledger) -> list[Reason]:
     names = display.party_names(ledger.db, ledger.company_id, {(k, p) for k, p, _ in over})
     return [
         Reason(
-            f"客戶 {names.get((kind, pid), '')} 溢付 {yuan(amount)} 元，可轉為預收或退款",
+            f"{PARTY_KIND_LABELS.get(kind, '')} {names.get((kind, pid), '')} "
+            f"溢付 {yuan(amount)} 元，可轉為預收或退款",
             required=False,
         )
         for kind, pid, amount in sorted(over, key=lambda o: names.get((o[0], o[1]), ""))

@@ -4,29 +4,35 @@ import uuid
 from collections.abc import Callable
 from datetime import date
 
+import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine
+from sqlalchemy import Engine, text
 from sqlmodel import Session
 
 from src.config.settings import Settings
+from src.modules.erp.accounting import api as acc_api
 from src.modules.erp.accounting.closing import month as closing_month
 from src.modules.erp.accounting.closing import preconditions
 from src.modules.erp.accounting.voucher.entity import AccPeriodRow
+from src.modules.erp.costing import hooks as costing_hooks
 from tests.erp.accounting.closing_helpers import (
     CLOSING,
     DEC,
+    JAN,
     NOV,
     drop_module,
     listing,
     lock,
     locked_day,
     month,
+    pin_clock,
     rename,
     reopen,
     setup_books,
     step,
 )
 from tests.erp.accounting.helpers import (
+    ACC_SETTINGS,
     POSTING,
     AccUser,
     consume_all,
@@ -37,6 +43,13 @@ from tests.erp.helpers import SHIPMENTS, add_member
 from tests.prod_helpers import error
 
 NOV5 = date(2026, 11, 5)
+
+
+@pytest.fixture(autouse=True)
+def _clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    pin_clock(monkeypatch)
+
+
 RECEIPT_EVENT = "purchasing.receipt_posted"
 
 
@@ -227,7 +240,17 @@ def test_order_and_reopen_rules(
     assert lock(accountant, NOV).status_code == 200
     assert _period_row(prod_engine, company, NOV).locked_by_role == "accountant"
     assert lock(owner, DEC).status_code == 200
-    assert [r["period"] for r in listing(owner)][:2] == [DEC, NOV]
+    assert [r["period"] for r in listing(owner)][:3] == [JAN, DEC, NOV]
+    # 1 月還沒結束（現在是 2027-01-10）、2 月更不行
+    jan = month(owner, JAN)
+    assert jan["ready"] is False
+    assert jan["actions"][0]["hint"] == "還不能結帳：1 月還沒結束，2 月 1 日起才能結帳"
+    res = lock(owner, JAN)
+    assert error(res) == (409, "close_not_ready")
+    assert res.json()["error"]["message"] == "1 月還不能結帳：1 月還沒結束，2 月 1 日起才能結帳。"
+    res = lock(owner, "202702")
+    assert error(res) == (409, "close_not_ready")
+    assert "2 月還沒結束" in res.json()["error"]["message"]
 
     # 只能重開最近一個已結帳的月份
     assert "actions" in month(owner, NOV) and month(owner, NOV)["actions"] == []
@@ -290,7 +313,11 @@ def test_cost_reopen_blocked_when_locked(
     setup_books(owner)
     _close_cost(owner, prod_engine, prod_settings)
     assert lock(owner, NOV).status_code == 200
-    assert error(owner.reopen_month(NOV)) == (409, "period_locked")
+    # 成本重新開啟以共享鎖讀總帳期間（與月結互斥），訊息說要找誰重開
+    assert costing_hooks._period_locked is acc_api.period_locked_for_command
+    res = owner.reopen_month(NOV)
+    assert error(res) == (409, "period_locked")
+    assert res.json()["error"]["message"].endswith("要重新開啟，請先請老闆重新開啟 11 月的帳")
 
 
 def test_opening_month_needs_opening(acc_owner: AccUser, prod_engine: Engine):
@@ -318,3 +345,44 @@ def test_adjustment_period_is_year_close(acc_owner: AccUser, prod_engine: Engine
     )
     assert error(lock(owner, "202613")) == (409, "adjustment_period")
     assert error(owner.get(f"{CLOSING}/202513")) == (404, "record_missing")
+
+
+def test_fiscal_year_from_july_orders_adjustment_period(acc_owner: AccUser, prod_engine: Engine):
+    """會計年度 7 月制：2027 年度的決算調整期 202713 排在 202706 之後、202707 之前（不是字串
+    順序）。清單依期間順序排列；最近一個已結帳的期間是 202707，所以只有它能重新開啟。"""
+    owner = acc_owner
+    company = setup_books(owner)
+    drop_module(prod_engine, company, "inventory")
+    version = owner.acc_settings()["row_version"]
+    res = owner.patch(ACC_SETTINGS, {"fiscal_start_month": 7}, record_version=version)
+    assert res.status_code == 200, res.text
+    for period in ("202706", "202713", "202707"):
+        owner.lock_period(period, label="老闆 陳大文", role="owner")
+    periods_listed = [r["period"] for r in listing(owner)]
+    assert periods_listed[:3] == ["202707", "202713", "202706"]
+    with Session(prod_engine) as db:
+        assert closing_month.latest_locked(db, uuid.UUID(company)) == "202707"
+    assert month(owner, "202707")["actions"] == [{"verb": "reopen", "label": "重新開啟"}]
+    assert month(owner, "202706")["actions"] == []
+    assert error(reopen(owner, "202706")) == (409, "reopen_not_latest")
+
+
+def test_lock_audit_keeps_close_note(acc_owner: AccUser, prod_engine: Engine):
+    owner = acc_owner
+    company = setup_books(owner)
+    drop_module(prod_engine, company, "inventory")
+    owner.post_voucher("2026-11-04", [("purchase_expense", 300, 0), ("cash", 0, 300)])
+    assert lock(owner, NOV).status_code == 200
+    with prod_engine.connect() as conn:
+        changes = conn.execute(
+            text(
+                "SELECT changes FROM audit_log WHERE target_kind = 'acc_period'"
+                " AND target_id = :p ORDER BY id DESC LIMIT 1"
+            ),
+            {"p": NOV},
+        ).scalar_one()
+    assert "貸方餘額 300 元" in changes["close_note"]["to"]
+    # 已結帳的月份：步驟都顯示完成，結帳那一步附上結帳時的提醒
+    data = month(owner, NOV)
+    assert all(s["status"] == "done" and s["reasons"] == [] for s in data["steps"])
+    assert "結帳時仍有的提醒：" in step(data, "close")["summary"]
