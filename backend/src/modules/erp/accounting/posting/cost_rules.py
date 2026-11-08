@@ -29,7 +29,8 @@
 409 `cost_class_missing`（入帳待處理給「前往科目表」、重新入帳與手動完成）；手動完成時那一組分錄
 不帶入，摘要寫出請補上的分錄。
 
-摘要只列有金額的部分：銷貨成本、製造、盤點與調整、尾差說明。
+摘要只列有金額的部分：銷貨成本、製造、盤點與調整、尾差說明；全部都是 0 卻仍有分錄時（例如
+商品存貨與原料存貨之間轉列）用一句通用說明（`GENERIC_SUMMARY`）。
 """
 
 import calendar
@@ -53,6 +54,8 @@ from src.modules.erp.accounting.posting.summaries import month, yuan
 from src.modules.erp.accounting.voucher.service import LineIn
 
 COST_CLASS_MISSING = "cost_class_missing"
+# 各部分淨額都是 0、只有存貨科目之間轉列時的摘要（Task 7 R-M2）
+GENERIC_SUMMARY = "本月成本的增減互相抵銷，只在存貨科目之間轉列"
 # 減少存貨的調整原因（`count_gain` 增加；`other` 依正負號）
 _DECREASE_REASONS = ("count_loss", "scrap", "sample")
 
@@ -300,6 +303,9 @@ def cost_period_closed(inp: RuleInput) -> RuleOutput:
         parts.append(f"盤點與調整使存貨{way} {yuan(abs(round_dollars(adjusted)))} 元")
     if target is not None:
         parts.append(f"四捨五入尾差 {tail} 元已併入{_account_name(inp, target)}")
+    if not parts and lines:
+        # 各部分的淨額都是 0 卻仍有分錄（例如出貨的商品成本與銷貨退回的原料成本互相抵銷）
+        parts.append(GENERIC_SUMMARY)
     summary = f"{month(yyyymm)} 月成本結算：" + "；".join(parts)
     if cents.missing:
         what = "、".join(

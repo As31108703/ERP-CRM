@@ -31,6 +31,8 @@ class AccPeriodRow(SQLModel, table=True):
     # 鎖定者當下的角色（bookkeeper 時請使用者聯絡記帳士，其他聯絡老闆）
     locked_by_role: str | None = None
     reopen_count: int = 0
+    # 鎖定時仍然存在的提醒（以「；」連接），重新開啟時清空（Task 13）
+    close_note: str | None = None
     row_version: int = 1
     updated_at: datetime = tz(nullable=False)  # type: ignore[assignment]
 
