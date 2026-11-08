@@ -321,6 +321,19 @@ def _check_lines(ctx: CommandContext, lines: list[VoucherLineRow]) -> None:
     if len(lines) < 2:
         raise invalid("傳票至少要有兩列明細（有借方也有貸方）")
     accounts = {a.id: a for a in coa.all_accounts(ctx.db, company_id)}
+    # 用到的科目加共享鎖並重新讀取：與「分細項」「封存」（會改這些科目列）互斥，過帳不會記到
+    # 剛變成不可入帳或剛封存的科目，封存也不會漏看剛過帳的明細
+    locked = ctx.db.execute(
+        select(AccountRow)
+        .where(
+            AccountRow.company_id == company_id,
+            AccountRow.id.in_({line.account_id for line in lines}),  # type: ignore[attr-defined]
+        )
+        .order_by(AccountRow.id)
+        .with_for_update(read=True)
+        .execution_options(populate_existing=True)
+    ).scalars()
+    accounts.update({a.id: a for a in locked})
     for line in lines:
         account = accounts.get(line.account_id)
         if account is None:
@@ -419,9 +432,11 @@ def void_draft(ctx: CommandContext, voucher_id: object, reason: str, expect_vers
     voucher = load(ctx, voucher_id, expect_version=expect_version)
     require_status(voucher, messages.DRAFT, verb="作廢")
     text_reason = reason.strip() if isinstance(reason, str) else ""
-    if not text_reason or len(text_reason) > SUMMARY_MAX:
+    if not text_reason or len(text_reason) > messages.REASON_MAX:
         raise Problem(
-            422, "reason_required", f"請填寫作廢原因（{SUMMARY_MAX} 字以內），日後查閱時看得到"
+            422,
+            "reason_required",
+            f"請填寫作廢原因（{messages.REASON_MAX} 字以內），日後查閱時看得到",
         )
     voucher.status = messages.VOIDED
     voucher.reason = text_reason

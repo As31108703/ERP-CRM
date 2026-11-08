@@ -32,15 +32,15 @@ def _net(engine: Engine, code: str) -> int:
 
 def test_reverse_and_adjust_keep_trail(acc_owner: AccUser, prod_engine: Engine):
     acc_owner.books()
-    acc_owner.bank_account()
+    bank = acc_owner.bank_account_code(acc_owner.bank_account())
     original = acc_owner.post_voucher(
-        "2026-11-10", [("6112", 20000, 0), ("1113-01", 0, 20000)], summary="11 月房租"
+        "2026-11-10", [("6112", 20000, 0), (bank, 0, 20000)], summary="11 月房租"
     )
     doc = acc_owner.voucher(original)
     url = f"{VOUCHERS}/{original}/adjust"
     fixed = [
         acc_owner.voucher_line(("6117", 20000, 0)),
-        acc_owner.voucher_line(("1113-01", 0, 20000)),
+        acc_owner.voucher_line((bank, 0, 20000)),
     ]
     res = acc_owner.post(url, {"reason": "  ", "lines": fixed}, record_version=doc["row_version"])
     assert error(res) == (422, "reason_required")
@@ -73,7 +73,7 @@ def test_reverse_and_adjust_keep_trail(acc_owner: AccUser, prod_engine: Engine):
     # 帳：租金淨額 0、修繕費 20,000、銀行只扣一次
     assert _net(prod_engine, "6112") == 0
     assert _net(prod_engine, "6117") == 20000
-    assert _net(prod_engine, "1113-01") == -20000
+    assert _net(prod_engine, bank) == -20000
     # 已經調整過的傳票不能再沖回或調整
     res = acc_owner.post(
         f"{VOUCHERS}/{original}/reverse", {"reason": "再一次"}, record_version=doc["row_version"]
@@ -87,7 +87,7 @@ def test_reverse_and_adjust_keep_trail(acc_owner: AccUser, prod_engine: Engine):
     )
     assert error(res) == (409, "doc_status")
     # 一般的沖回：日期預設與原傳票相同
-    other = acc_owner.post_voucher("2026-11-12", [("1111", 300, 0), ("4111", 0, 300)])
+    other = acc_owner.post_voucher("2026-11-12", [("cash", 300, 0), ("sales_revenue", 0, 300)])
     version = acc_owner.voucher(other)["row_version"]
     res = acc_owner.post(
         f"{VOUCHERS}/{other}/reverse", {"reason": "重複入帳"}, record_version=version
@@ -95,7 +95,7 @@ def test_reverse_and_adjust_keep_trail(acc_owner: AccUser, prod_engine: Engine):
     assert res.status_code == 200, res.text
     back = acc_owner.voucher(res.json()["result"])
     assert back["voucher_date"] == "2026-11-12" and back["reverses"]["id"] == other
-    assert _net(prod_engine, "4111") == 0
+    assert _net(prod_engine, acc_owner.role_account("sales_revenue")["code"]) == 0
     # 三張傳票共用原傳票的來源，source_seq 依序
     seqs = _rows(
         prod_engine,
@@ -211,7 +211,7 @@ def test_auto_voucher_rules(acc_owner: AccUser, prod_engine: Engine, prod_settin
 
 def test_reverse_into_first_open_month(acc_owner: AccUser, prod_engine: Engine):
     acc_owner.books()
-    original = acc_owner.post_voucher("2026-10-15", [("1111", 800, 0), ("4111", 0, 800)])
+    original = acc_owner.post_voucher("2026-10-15", [("cash", 800, 0), ("sales_revenue", 0, 800)])
     doc = acc_owner.voucher(original)
     assert doc["doc_no"] == "JV-202610-0001"
     acc_owner.lock_period("202610", at=None)
@@ -233,3 +233,49 @@ def test_reverse_into_first_open_month(acc_owner: AccUser, prod_engine: Engine):
     assert reversal["voucher_date"] == "2026-11-01" and reversal["period"] == "202611"
     assert "沖回" in reversal["summary"] and "JV-202610-0001" in reversal["summary"]
     assert reversal["doc_no"] == "JV-202611-0001"
+
+
+def test_adjustment_period_voucher_reversible_after_december_locked(
+    acc_owner: AccUser, prod_engine: Engine
+):
+    """決算調整期（202613）的傳票有應收明細：12 月鎖定、13 期未鎖定時，沖回與調整都記在 13 期，
+    未沖項目的配對也檢查 13 期（不是日期所在的 12 月）。"""
+    acc_owner.books()
+    customer = acc_owner.create_customer("好客商行")
+    lines = [("ar", 5000, 0, customer), ("sales_revenue", 0, 5000)]
+    first = acc_owner.post_voucher("2026-12-31", lines, summary="年底補記應收", period="202613")
+    second = acc_owner.post_voucher("2026-12-31", lines, summary="年底補記應收", period="202613")
+    assert acc_owner.voucher(first)["period"] == "202613"
+    acc_owner.lock_period("202612")
+
+    doc = acc_owner.voucher(first)
+    res = acc_owner.post(
+        f"{VOUCHERS}/{first}/reverse", {"reason": "重複"}, record_version=doc["row_version"]
+    )
+    assert res.status_code == 200, res.text
+    reversal = acc_owner.voucher(res.json()["result"])
+    assert (reversal["voucher_date"], reversal["period"]) == ("2026-12-31", "202613")
+
+    doc = acc_owner.voucher(second)
+    fixed = [
+        acc_owner.voucher_line(("ar", 5000, 0, customer)),
+        acc_owner.voucher_line(("6117", 0, 5000)),
+    ]
+    res = acc_owner.post(
+        f"{VOUCHERS}/{second}/adjust",
+        {"reason": "科目記錯", "lines": fixed},
+        record_version=doc["row_version"],
+    )
+    assert res.status_code == 200, res.text
+    assert acc_owner.voucher(res.json()["result"])["period"] == "202613"
+    matches = _rows(prod_engine, "SELECT period, source_kind FROM acc_item_match")
+    assert matches and all(m["period"] == "202613" for m in matches)
+    # 13 期也鎖定後就不行了
+    acc_owner.lock_period("202613")
+    third = acc_owner.voucher(res.json()["result"])
+    res = acc_owner.post(
+        f"{VOUCHERS}/{third['id']}/reverse",
+        {"reason": "x", "voucher_date": "2026-12-31"},
+        record_version=third["row_version"],
+    )
+    assert error(res) == (409, "period_locked")

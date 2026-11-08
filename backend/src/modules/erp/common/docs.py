@@ -10,7 +10,7 @@
 
 import re
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
@@ -355,8 +355,21 @@ def header_out(
 # --- 跨單據的查詢 -------------------------------------------------------------------------
 
 
+# 其他模組登記的「已有過帳資料」檢查（例如會計的已過帳傳票）；它們的資料表不在單據表登記中
+PostedCheck = Callable[[Session, uuid.UUID], bool]
+_POSTED_CHECKS: list[PostedCheck] = []
+
+
+def register_posted_check(fn: PostedCheck) -> None:
+    """登記一個「公司是否已有過帳資料」的檢查，`has_posted_docs` 會一併查詢（只能新增；同一個
+    函式重複登記只算一次）。"""
+    if fn not in _POSTED_CHECKS:
+        _POSTED_CHECKS.append(fn)
+
+
 def has_posted_docs(db: Session, company_id: uuid.UUID | str) -> bool:
-    """公司是否有過帳單據（草稿與作廢的不算；`posting=False` 的單據不算）。"""
+    """公司是否有過帳單據（草稿與作廢的不算；`posting=False` 的單據不算），或登記的檢查
+    （`register_posted_check`，例如已過帳的傳票）成立。"""
     for table in _TABLES.values():
         if not table.posting:
             continue
@@ -369,7 +382,8 @@ def has_posted_docs(db: Session, company_id: uuid.UUID | str) -> bool:
         )
         if db.execute(stmt).first() is not None:
             return True
-    return False
+    key = company_id if isinstance(company_id, uuid.UUID) else uuid.UUID(str(company_id))
+    return any(check(db, key) for check in _POSTED_CHECKS)
 
 
 _YYYYMM_RE = re.compile(r"([0-9]{4})(0[1-9]|1[0-2])", re.ASCII)

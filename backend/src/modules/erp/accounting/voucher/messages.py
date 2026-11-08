@@ -44,6 +44,8 @@ KIND_LABELS: dict[str, str] = {
 }
 
 PARTY_KINDS = ("customer", "supplier", "channel")
+# 沖回、調整、作廢草稿的原因上限（字）
+REASON_MAX = 150
 
 # 提醒代碼 → 白話（由產生提醒的模組登記）
 _WARNINGS: dict[str, str] = {}

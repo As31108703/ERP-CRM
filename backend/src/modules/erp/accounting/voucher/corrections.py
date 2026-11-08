@@ -20,7 +20,7 @@ import uuid
 from datetime import date
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlmodel import Session
 
 from src.core.problem import Problem
@@ -30,7 +30,7 @@ from src.modules.erp.accounting.voucher.service import LineIn, VoucherIn
 from src.modules.erp.common import docs
 from src.platform.context import CommandContext
 
-REASON_MAX = 150
+REASON_MAX = messages.REASON_MAX
 
 
 def reason_value(reason: object) -> str:
@@ -100,6 +100,12 @@ def default_date(db: Session, voucher: VoucherRow) -> date:
 
 
 def _next_seq(db: Session, company_id: uuid.UUID, source_kind: str, source_id: str) -> int:
+    """同一個來源的下一個 `source_seq`。先以交易鎖（advisory）鎖住這個來源，同時更正同一個來源的
+    兩張傳票時第二個會等第一個完成，再取到下一號，不會撞唯一約束。"""
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"),
+        {"k": f"acc_voucher_source:{company_id}:{source_kind}:{source_id}"},
+    )
     stmt = select(func.max(VoucherRow.source_seq)).where(
         VoucherRow.company_id == company_id,
         VoucherRow.source_kind == source_kind,
@@ -122,6 +128,8 @@ def _reverse(
     when = voucher_date or default_date(ctx.db, original)
     # 同一天沖回時沿用原期間（例如決算調整期）
     period = original.period if when == original.voucher_date else None
+    if (source_kind is None) != (source_id is None):
+        raise ValueError("source_kind 與 source_id 要一起給（入帳引擎）或都不給")
     kind = source_kind or original.source_kind
     sid = source_id or original.source_id
     lines = service.lines_of(ctx.db, company_id, original.id)
@@ -179,7 +187,7 @@ def reverse(
     source_id: str | None = None,
     expect_version: int | None = None,
 ) -> uuid.UUID:
-    text = reason_value(reason)
+    why = reason_value(reason)
     original = service.load_locked(ctx, voucher_id, expect_version)
     _correctable(original, "沖回")
     if original.kind == messages.AUTO and source_kind is None:
@@ -187,7 +195,7 @@ def reverse(
     reversal_id, _when, _period = _reverse(
         ctx,
         original,
-        text,
+        why,
         voucher_date=voucher_date,
         source_kind=source_kind,
         source_id=source_id,
@@ -203,7 +211,7 @@ def adjust(
     lines: list[LineIn],
     expect_version: int | None = None,
 ) -> tuple[uuid.UUID, uuid.UUID]:
-    text = reason_value(reason)
+    why = reason_value(reason)
     original = service.load_locked(ctx, voucher_id, expect_version)
     _correctable(original, "調整")
     if original.kind == messages.AUTO:
@@ -215,7 +223,7 @@ def adjust(
         if before != after:
             raise _auto_locked(original, "auto_voucher_amount_locked")
     reversal_id, when, period = _reverse(
-        ctx, original, text, voucher_date=None, source_kind=None, source_id=None
+        ctx, original, why, voucher_date=None, source_kind=None, source_id=None
     )
     correction_id = service.create_and_post(
         ctx,

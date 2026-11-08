@@ -15,7 +15,7 @@ from tests.erp.accounting.helpers import VOUCHERS, AccUser
 from tests.erp.helpers import TRANSFERS
 from tests.prod_helpers import error
 
-LINES = [("1111", 100, 0), ("4111", 0, 100)]
+LINES = [("cash", 100, 0), ("sales_revenue", 0, 100)]
 
 
 def test_lock_blocks_and_messages(acc_owner: AccUser, prod_engine: Engine):

@@ -209,3 +209,44 @@ def test_reverse_after_partial_receipt_leaves_credit_item(
     assert reversal["status"] == "open"
     [orig] = _rows(prod_engine, "SELECT * FROM acc_open_item WHERE id = :i", i=debit["id"])
     assert (orig["settled_amount"], orig["status"]) == (10500, "settled")
+    # 沖回造成的結清不是收款：不寫 arap.open_item_settled，改寫 arap.open_item_reversed
+    # （唯一的 settled 是收款 4,000 元被用完的那一筆）
+    settled = _events(prod_engine, "arap.open_item_settled")
+    assert [e["payload"]["open_item_id"] for e in settled] == [str(receipt["id"])]
+    [event] = _events(prod_engine, "arap.open_item_reversed")
+    assert event["payload"] == {
+        "schema": 1,
+        "open_item_id": str(debit["id"]),
+        "source_doc_kind": "acc_voucher",
+        "source_doc_id": sale,
+        "voucher_id": res.json()["result"],
+    }
+    # 沖回產生的配對不能取消
+    [match] = _rows(prod_engine, "SELECT id FROM acc_item_match WHERE source_kind = 'reversal'")
+    with erp_ctx(prod_engine, prod_settings, company) as ctx:
+        with pytest.raises(Problem) as exc:
+            open_items.unmatch(ctx, match["id"])
+    assert exc.value.code == "doc_status"
+
+
+def test_settled_and_reversed_events_differ(acc_owner: AccUser, prod_engine: Engine, prod_settings):
+    """收款結清寫 settled；沖回整張未收的應收時，兩個項目都結清但只寫 reversed。"""
+    company = acc_owner.books()
+    customer = acc_owner.create_customer("好客商行")
+    paid = _item(prod_engine, _receivable(acc_owner, customer, 1000))
+    receipt = _item(prod_engine, _receipt(acc_owner, customer, 1000))
+    with erp_ctx(prod_engine, prod_settings, company) as ctx:
+        open_items.match(ctx, paid["id"], receipt["id"], 1000, source_kind="t", source_id="1")
+        with pytest.raises(ValueError):
+            open_items.match(
+                ctx, paid["id"], receipt["id"], 1, source_kind="reversal", source_id="x"
+            )
+    assert len(_events(prod_engine, "arap.open_item_settled")) == 2
+    sale = _receivable(acc_owner, customer, 2000)
+    version = acc_owner.voucher(sale)["row_version"]
+    res = acc_owner.post(f"{VOUCHERS}/{sale}/reverse", {"reason": "開錯"}, record_version=version)
+    assert res.status_code == 200, res.text
+    assert len(_events(prod_engine, "arap.open_item_settled")) == 2
+    reversed_events = _events(prod_engine, "arap.open_item_reversed")
+    assert len(reversed_events) == 2
+    assert {e["payload"]["voucher_id"] for e in reversed_events} == {res.json()["result"]}

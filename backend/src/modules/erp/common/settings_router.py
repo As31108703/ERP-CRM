@@ -61,7 +61,7 @@ def _opening_invalid() -> Problem:
 
 def update_settings(ctx: CommandContext, body: dict[str, Any], record_version: str | None) -> str:
     """依序檢查：欄位 → 開帳日格式 → `If-Match-Record`（428）→ 版本（409 record_stale）→
-    已有過帳單據（409 opening_date_locked）。"""
+    已有過帳單據或傳票（`docs.has_posted_docs`，含其他模組登記的檢查；409 opening_date_locked）。"""
     ensure(set(body) == {"opening_date"}, 422, "payload_invalid", "參數不符")
     opening = parse_date(body["opening_date"], "opening_date_invalid", _opening_invalid().message)
     if opening.day != 1:
@@ -73,7 +73,8 @@ def update_settings(ctx: CommandContext, body: dict[str, Any], record_version: s
         raise Problem(
             409,
             "opening_date_locked",
-            "已經有過帳的單據，開帳日不能再改。要更改請先作廢這些單據",
+            "已經有過帳的單據或傳票，開帳日不能再改，否則已經記的帳會落在開帳日之前。"
+            "開帳日之前的交易請以期初餘額表示",
         )
     row.opening_date = opening
     row.row_version += 1

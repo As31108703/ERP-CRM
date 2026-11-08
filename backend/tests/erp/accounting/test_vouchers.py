@@ -37,7 +37,7 @@ def _sale(owner: AccUser, customer: str | None = None) -> list:
 def test_post_balanced_updates_balance_and_number(acc_owner: AccUser, prod_engine: Engine):
     acc_owner.books()
     assert acc_owner.acc_settings()["fiscal_year_locked"] is False
-    lines = [("1111", 1050, 0), ("4111", 0, 1000), ("2204", 0, 50)]
+    lines = [("cash", 1050, 0), ("sales_revenue", 0, 1000), ("output_vat", 0, 50)]
     first = acc_owner.post_voucher(NOV, lines, summary="門市現金銷貨")
     doc = acc_owner.voucher(first)
     assert doc["doc_no"] == "JV-202611-0001"
@@ -54,19 +54,26 @@ def test_post_balanced_updates_balance_and_number(acc_owner: AccUser, prod_engin
     assert (totals["d"], totals["c"]) == (1050, 1050)
     cash = _rows(
         prod_engine,
-        "SELECT b.debit_total, b.credit_total, b.period FROM acc_balance b"
-        " JOIN acc_account a ON a.id = b.account_id WHERE a.code = '1111'",
+        "SELECT b.debit_total, b.credit_total, b.period FROM acc_balance b WHERE b.account_id = :a",
+        a=acc_owner.acc_account_id("cash"),
     )
     assert cash == [{"debit_total": 1050, "credit_total": 0, "period": "202611"}]
     second = acc_owner.post_voucher(NOV, lines)
     assert acc_owner.voucher(second)["doc_no"] == "JV-202611-0002"
     # 科目表的餘額來自傳票（依正常餘額方向）
-    assert acc_owner.account("1111")["balance"] == 2100
-    assert acc_owner.account("4111")["balance"] == 2000
-    # 已有過帳傳票：會計年度開始月份不能再改
+    assert acc_owner.role_account("cash")["balance"] == 2100
+    assert acc_owner.role_account("sales_revenue")["balance"] == 2000
+    # 已有過帳傳票：會計年度開始月份與開帳日都不能再改（還沒有任何子專案 2 的單據）
     assert acc_owner.acc_settings()["fiscal_year_locked"] is True
+    erp = acc_owner.settings()
+    assert erp["opening_date_locked"] is True
+    res = acc_owner.patch(
+        "/api/v1/erp/settings", {"opening_date": "2026-11-01"}, record_version=erp["row_version"]
+    )
+    assert error(res) == (409, "opening_date_locked")
+    assert "傳票" in _message(res) and "作廢" not in _message(res)
     # 支出：貸方是現金
-    out = acc_owner.post_voucher(NOV, [("6112", 300, 0), ("1111", 0, 300)])
+    out = acc_owner.post_voucher(NOV, [("6112", 300, 0), ("cash", 0, 300)])
     assert acc_owner.voucher(out)["display_type"] == "支出"
     # 清單：狀態名稱、總額、提醒；新增傳票的按鈕來自後端
     listing = acc_owner.ok(acc_owner.get(f"{VOUCHERS}?limit=2"))
@@ -92,26 +99,28 @@ def test_post_balanced_updates_balance_and_number(acc_owner: AccUser, prod_engin
 
 def test_unbalanced_and_not_postable_messages(acc_owner: AccUser):
     acc_owner.books()
-    res = acc_owner.try_post_voucher(NOV, [("1111", 10500, 0), ("4111", 0, 10000)])
+    res = acc_owner.try_post_voucher(NOV, [("cash", 10500, 0), ("sales_revenue", 0, 10000)])
     assert error(res) == (422, "voucher_unbalanced")
     assert _message(res) == (
         "借方 10,500、貸方 10,000，差 500 元。通常是漏了一列稅額；"
         "檢查發票上的稅額有沒有記到『銷項稅額』"
     )
     # 官方表的「現金及約當現金」代碼是 111（三級項目），底下還有細項
-    res = acc_owner.try_post_voucher(NOV, [("111", 100, 0), ("4111", 0, 100)])
+    res = acc_owner.try_post_voucher(NOV, [("111", 100, 0), ("sales_revenue", 0, 100)])
     assert error(res) == (422, "account_not_postable")
     assert _message(res).startswith("『111 現金及約當現金』底下還有細項，請改選")
-    assert "『1111 庫存現金』" in _message(res) and "或『1112 零用金／週轉金』" in _message(res)
-    res = acc_owner.try_post_voucher(NOV, [("1191", 100, 0), ("4111", 0, 100)])
+    cash = acc_owner.role_account("cash")
+    assert f"『{cash['code']} {cash['name']}』" in _message(res)
+    assert "或『1112 零用金／週轉金』" in _message(res)
+    res = acc_owner.try_post_voucher(NOV, [("ar", 100, 0), ("sales_revenue", 0, 100)])
     assert error(res) == (422, "party_required")
     assert _message(res) == "『應收帳款』要選是哪一位客戶或供應商"
     # 至少兩列、每列只能一邊有金額、金額要是整數
-    res = acc_owner.try_post_voucher(NOV, [("1111", 100, 0)])
+    res = acc_owner.try_post_voucher(NOV, [("cash", 100, 0)])
     assert error(res) == (422, "payload_invalid")
-    body = acc_owner.voucher_body(NOV, [("1111", 100, 100), ("4111", 0, 100)])
+    body = acc_owner.voucher_body(NOV, [("cash", 100, 100), ("sales_revenue", 0, 100)])
     assert error(acc_owner.post(VOUCHERS, body)) == (422, "payload_invalid")
-    body = acc_owner.voucher_body(NOV, [("1111", 100, 0), ("4111", 0, 100)])
+    body = acc_owner.voucher_body(NOV, [("cash", 100, 0), ("sales_revenue", 0, 100)])
     body["lines"][0]["debit"] = 100.5
     assert error(acc_owner.post(VOUCHERS, body)) == (422, "amount_not_integer")
     body["lines"][0]["debit"] = 100
@@ -121,7 +130,7 @@ def test_unbalanced_and_not_postable_messages(acc_owner: AccUser):
 
 def test_posted_voucher_immutable(acc_owner: AccUser, prod_engine: Engine):
     acc_owner.books()
-    voucher_id = acc_owner.post_voucher(NOV, [("1111", 500, 0), ("4111", 0, 500)])
+    voucher_id = acc_owner.post_voucher(NOV, [("cash", 500, 0), ("sales_revenue", 0, 500)])
     for sql in (
         "UPDATE acc_voucher_line SET debit = debit + 1 WHERE voucher_id = :v AND debit > 0",
         "UPDATE acc_voucher SET voucher_date = '2026-11-06' WHERE id = :v",
@@ -132,6 +141,18 @@ def test_posted_voucher_immutable(acc_owner: AccUser, prod_engine: Engine):
         with pytest.raises(DBAPIError, match="insufficient_privilege|不能"):
             with prod_engine.begin() as conn:
                 conn.execute(text(sql), {"v": voucher_id})
+    # 不能在已過帳的傳票加明細，也不能把草稿的明細搬到已過帳的傳票上
+    draft_id = acc_owner.draft_voucher(NOV, [("cash", 1, 0), ("sales_revenue", 0, 1)])
+    cash_id = acc_owner.acc_account_id("cash")
+    for sql in (
+        "INSERT INTO acc_voucher_line (company_id, id, voucher_id, seq, account_id, debit)"
+        " SELECT company_id, gen_random_uuid(), id, 9, CAST(:a AS uuid), 5000"
+        " FROM acc_voucher WHERE id = :v",
+        "UPDATE acc_voucher_line SET voucher_id = :v, seq = seq + 10 WHERE voucher_id = :d",
+    ):
+        with pytest.raises(DBAPIError, match="insufficient_privilege|不能"):
+            with prod_engine.begin() as conn:
+                conn.execute(text(sql), {"v": voucher_id, "a": cash_id, "d": draft_id})
     # 白名單欄位（確認狀態、提醒）可以改
     with prod_engine.begin() as conn:
         conn.execute(
@@ -139,7 +160,7 @@ def test_posted_voucher_immutable(acc_owner: AccUser, prod_engine: Engine):
             {"v": voucher_id},
         )
     doc = acc_owner.voucher(voucher_id)
-    body = acc_owner.voucher_body(NOV, [("1111", 600, 0), ("4111", 0, 600)])
+    body = acc_owner.voucher_body(NOV, [("cash", 600, 0), ("sales_revenue", 0, 600)])
     res = acc_owner.patch(f"{VOUCHERS}/{voucher_id}", body, record_version=doc["row_version"])
     assert error(res) == (409, "doc_status")
     assert _message(res) == "這張傳票目前是『已過帳』，不能修改"
@@ -149,13 +170,15 @@ def test_posted_voucher_immutable(acc_owner: AccUser, prod_engine: Engine):
     assert all(a["hint"] for a in doc["secondary_actions"])
 
     # 草稿的明細可以整份取代
-    draft = acc_owner.draft_voucher(NOV, [("1111", 100, 0), ("4111", 0, 100)])
+    draft = acc_owner.draft_voucher(NOV, [("cash", 100, 0), ("sales_revenue", 0, 100)])
     doc = acc_owner.voucher(draft)
     assert (doc["doc_no"], doc["status_label"], doc["review_status_label"]) == (None, "草稿", None)
     assert doc["next_action"] == {"verb": "post", "label": "過帳", "hint": None}
     assert [a["verb"] for a in doc["secondary_actions"]] == ["update", "void"]
     body = acc_owner.voucher_body(
-        "2026-11-07", [("1111", 300, 0), ("4111", 0, 200), ("2204", 0, 100)], "改過的草稿"
+        "2026-11-07",
+        [("cash", 300, 0), ("sales_revenue", 0, 200), ("output_vat", 0, 100)],
+        "改過的草稿",
     )
     res = acc_owner.patch(f"{VOUCHERS}/{draft}", body)
     assert error(res) == (428, "record_version_required")
@@ -205,7 +228,7 @@ def test_ar_line_creates_open_item_and_flow(acc_owner: AccUser, prod_engine: Eng
     }
     assert doc["display_type"] == "轉帳"
     assert doc["lines"][0]["party"] == {"kind": "customer", "id": customer, "name": "好客商行"}
-    assert doc["lines"][0]["account"]["code"] == "1191"
+    assert doc["lines"][0]["account"]["id"] == acc_owner.acc_account_id("ar")
 
 
 @pytest.fixture
@@ -217,7 +240,7 @@ def test_review_status_by_poster(
     acc_owner: AccUser, firm_boss: AccUser, prod_engine: Engine, outbox: list
 ):
     company = acc_owner.books()
-    lines = [("1111", 100, 0), ("4111", 0, 100)]
+    lines = [("cash", 100, 0), ("sales_revenue", 0, 100)]
     mine = acc_owner.post_voucher(NOV, lines)
     doc = acc_owner.voucher(mine)
     assert (doc["review_status"], doc["review_status_label"]) == ("pending", "待確認")
@@ -247,16 +270,16 @@ def test_cross_company_ids_hidden(acc_owner: AccUser, erp_app: TestClient, prod_
     other = AccUser(erp_app.app, prod_engine, "other@example.com")
     other.create_company(TAX_IDS[1], name="乙公司機密商行")
     other.set_opening("2026-10-01")
-    their_cash = other.acc_account_id("1111")
+    their_cash = other.acc_account_id("cash")
     their_customer = other.create_customer("乙的客戶")
-    their_voucher = other.post_voucher(NOV, [("1111", 100, 0), ("4111", 0, 100)])
+    their_voucher = other.post_voucher(NOV, [("cash", 100, 0), ("sales_revenue", 0, 100)])
 
     acc_owner.books()
-    body = acc_owner.voucher_body(NOV, [("1111", 100, 0), ("4111", 0, 100)])
+    body = acc_owner.voucher_body(NOV, [("cash", 100, 0), ("sales_revenue", 0, 100)])
     body["lines"][0]["account_id"] = their_cash
     res = acc_owner.post(VOUCHERS, body)
     assert error(res) == (404, "record_missing") and "乙公司" not in res.text
-    body = acc_owner.voucher_body(NOV, [("1191", 100, 0), ("4111", 0, 100)])
+    body = acc_owner.voucher_body(NOV, [("ar", 100, 0), ("sales_revenue", 0, 100)])
     body["lines"][0].update({"party_kind": "customer", "party_id": their_customer})
     res = acc_owner.post(VOUCHERS, body)
     assert error(res) == (404, "record_missing") and "乙" not in res.text
@@ -272,11 +295,11 @@ def test_permissions(acc_owner: AccUser, erp_app: TestClient, prod_engine: Engin
         user = AccUser(erp_app.app, prod_engine, email)
         add_member(prod_engine, user, company, role)
         assert error(user.get(VOUCHERS)) == (403, "permission_denied")
-        body = acc_owner.voucher_body(NOV, [("1111", 100, 0), ("4111", 0, 100)])
+        body = acc_owner.voucher_body(NOV, [("cash", 100, 0), ("sales_revenue", 0, 100)])
         assert error(user.post(VOUCHERS, body)) == (403, "permission_denied")
     accountant = AccUser(erp_app.app, prod_engine, "acct@example.com")
     add_member(prod_engine, accountant, company, "accountant")
-    voucher_id = accountant.post_voucher(NOV, [("1111", 100, 0), ("4111", 0, 100)])
+    voucher_id = accountant.post_voucher(NOV, [("cash", 100, 0), ("sales_revenue", 0, 100)])
     doc = accountant.voucher(voucher_id)
     assert doc["status"] == "posted" and doc["review_status"] == "pending"
     assert doc["prepared_by"]["kind"] == "account" and doc["prepared_by"]["name"]
@@ -353,7 +376,7 @@ def test_system_prepared_by(acc_owner: AccUser, prod_engine: Engine, prod_settin
 
 def test_ledger_hooks_with_real_vouchers(acc_owner: AccUser):
     acc_owner.books()
-    acc_owner.post_voucher(NOV, [("6112", 2000, 0), ("1111", 0, 2000)])
+    acc_owner.post_voucher(NOV, [("6112", 2000, 0), ("cash", 0, 2000)])
     rent = acc_owner.account("6112")
     assert rent["balance"] == 2000 and rent["normal_side_editable"] is False
     # 已有傳票的科目不能封存、不能再分細項
@@ -364,7 +387,7 @@ def test_ledger_hooks_with_real_vouchers(acc_owner: AccUser):
     # 加入的標準科目記過帳後，正常餘額方向不能再改
     acc_owner.ok(acc_owner.post(ACCOUNTS, {"template_code": "7232"}))
     assert acc_owner.account("7232")["normal_side_editable"] is True
-    acc_owner.post_voucher(NOV, [("1111", 50, 0), ("7232", 0, 50)])
+    acc_owner.post_voucher(NOV, [("cash", 50, 0), ("7232", 0, 50)])
     added = acc_owner.account("7232")
     assert added["normal_side_editable"] is False
     res = acc_owner.patch(
@@ -373,15 +396,16 @@ def test_ledger_hooks_with_real_vouchers(acc_owner: AccUser):
     assert error(res) == (409, "account_has_balance")
     # 銀行帳戶：有過傳票但餘額已是 0 可以封存；有餘額不行
     bank_id = acc_owner.bank_account()
-    acc_owner.post_voucher(NOV, [("1113-01", 500, 0), ("1111", 0, 500)])
+    bank = acc_owner.bank_account_code(bank_id)
+    acc_owner.post_voucher(NOV, [(bank, 500, 0), ("cash", 0, 500)])
     res = acc_owner.post(f"{BANK_ACCOUNTS}/{bank_id}/archive", {}, record_version=1)
     assert error(res) == (409, "account_has_balance")
-    acc_owner.post_voucher(NOV, [("1111", 500, 0), ("1113-01", 0, 500)])
-    assert acc_owner.account("1113-01")["balance"] == 0
+    acc_owner.post_voucher(NOV, [("cash", 500, 0), (bank, 0, 500)])
+    assert acc_owner.account(bank)["balance"] == 0
     res = acc_owner.post(f"{BANK_ACCOUNTS}/{bank_id}/archive", {}, record_version=1)
     assert res.status_code == 200, res.text
     # 封存後不能再記帳
-    res = acc_owner.try_post_voucher(NOV, [("1113-01", 1, 0), ("1111", 0, 1)])
+    res = acc_owner.try_post_voucher(NOV, [(bank, 1, 0), ("cash", 0, 1)])
     assert error(res) == (422, "account_not_postable")
     assert "已經封存" in _message(res)
 
@@ -407,7 +431,7 @@ def test_source_doc_filter(acc_owner: AccUser, prod_engine: Engine, prod_setting
                 source_doc_no="SH-202611-0001",
             ),
         )
-    acc_owner.post_voucher(NOV, [("1111", 1, 0), ("4111", 0, 1)])
+    acc_owner.post_voucher(NOV, [("cash", 1, 0), ("sales_revenue", 0, 1)])
     items = acc_owner.ok(
         acc_owner.get(f"{VOUCHERS}?source_doc_kind=sal_shipment&source_doc_id={doc_id}")
     )["items"]

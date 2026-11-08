@@ -74,6 +74,17 @@ class AccUser(ErpUser):
     def bank_accounts(self) -> list[dict[str, Any]]:
         return self.ok(self.get(f"{BANK_ACCOUNTS}?include_archived=true"))["items"]
 
+    def bank_account_code(self, bank_id: str) -> str:
+        """銀行帳戶自動建立的科目代碼（`bank` 角色母科目的細項，由系統編號）。"""
+        [row] = [b for b in self.bank_accounts() if b["id"] == bank_id]
+        return row["account_code"]
+
+    def role_account(self, role: str) -> dict[str, Any]:
+        """身上有這個系統角色的科目列（含餘額）。"""
+        account_id = self.acc_account_id(role)
+        [row] = [a for a in self.accounts() if a["id"] == account_id]
+        return row
+
     def party_kind(self, party_id: str) -> str:
         """往來對象 id 的種類：通路帳號為 `channel`，crm 紀錄依集合（customers → customer）。"""
         with self.engine.connect() as conn:

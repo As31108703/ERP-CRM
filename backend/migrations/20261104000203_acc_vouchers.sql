@@ -173,6 +173,8 @@ CREATE TABLE acc_item_match (
     source_kind TEXT NOT NULL CHECK (source_kind <> ''),
     source_id TEXT NOT NULL CHECK (source_id <> ''),
     matched_on DATE NOT NULL,
+    -- 沖帳記在哪個總帳期間（通常是沖帳日的月份；沖回決算調整期的傳票時是 yyyy13）
+    period TEXT NOT NULL CHECK (period ~ '^[0-9]{4}(0[1-9]|1[0-3])$'),
     voided_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     FOREIGN KEY (company_id, debit_item_id) REFERENCES acc_open_item (company_id, id),
@@ -214,34 +216,48 @@ CREATE TRIGGER acc_voucher_no_truncate
     BEFORE TRUNCATE ON acc_voucher
     FOR EACH STATEMENT EXECUTE FUNCTION acc_voucher_guard();
 
--- 傳票明細：草稿的明細可以修改與刪除；其他傳票的明細只能補上 open_item_id
+-- 傳票明細：只有草稿傳票的明細可以新增、修改與刪除（新增與修改看 NEW 所屬的傳票，修改與刪除
+-- 也看 OLD 所屬的傳票，草稿明細不能搬到已過帳的傳票上）；其他傳票的明細只能補上 open_item_id
 CREATE FUNCTION acc_voucher_line_guard() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE
-    voucher_status TEXT;
+    old_status TEXT;
+    new_status TEXT;
 BEGIN
     IF TG_OP = 'TRUNCATE' THEN
         RAISE EXCEPTION '傳票明細不能刪除' USING ERRCODE = 'insufficient_privilege';
     END IF;
-    SELECT status INTO voucher_status FROM acc_voucher
-        WHERE company_id = OLD.company_id AND id = OLD.voucher_id;
-    IF voucher_status = 'draft' THEN
-        IF TG_OP = 'DELETE' THEN
+    IF TG_OP IN ('UPDATE', 'DELETE') THEN
+        SELECT status INTO old_status FROM acc_voucher
+            WHERE company_id = OLD.company_id AND id = OLD.voucher_id;
+    END IF;
+    IF TG_OP IN ('INSERT', 'UPDATE') THEN
+        SELECT status INTO new_status FROM acc_voucher
+            WHERE company_id = NEW.company_id AND id = NEW.voucher_id;
+    END IF;
+    IF TG_OP = 'INSERT' THEN
+        IF new_status = 'draft' THEN
+            RETURN NEW;
+        END IF;
+    ELSIF TG_OP = 'DELETE' THEN
+        IF old_status = 'draft' THEN
             RETURN OLD;
         END IF;
-        RETURN NEW;
+    ELSE
+        IF old_status = 'draft' AND new_status = 'draft' THEN
+            RETURN NEW;
+        END IF;
+        IF (to_jsonb(NEW) - 'open_item_id') = (to_jsonb(OLD) - 'open_item_id') THEN
+            RETURN NEW;
+        END IF;
     END IF;
-    IF TG_OP = 'UPDATE'
-        AND (to_jsonb(NEW) - 'open_item_id') = (to_jsonb(OLD) - 'open_item_id') THEN
-        RETURN NEW;
-    END IF;
-    RAISE EXCEPTION '已過帳傳票的明細不能修改或刪除，請以沖回或調整更正'
+    RAISE EXCEPTION '已過帳傳票的明細不能新增、修改或刪除，請以沖回或調整更正'
         USING ERRCODE = 'insufficient_privilege';
 END;
 $$;
 
 CREATE TRIGGER acc_voucher_line_guard
-    BEFORE UPDATE OR DELETE ON acc_voucher_line
+    BEFORE INSERT OR UPDATE OR DELETE ON acc_voucher_line
     FOR EACH ROW EXECUTE FUNCTION acc_voucher_line_guard();
 
 CREATE TRIGGER acc_voucher_line_no_truncate

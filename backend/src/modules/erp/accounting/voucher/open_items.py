@@ -4,14 +4,18 @@
   方向（`dc`）同明細；應收、預付類為 `receivable`，應付、預收、其他應付為 `payable`。開帳傳票
   （`kind == "opening"`）不建立（期初項目由期初的 Task 另外建立）。沖回傳票的明細：原明細有
   未沖項目時，先建立反方向的項目，再以 `match` 沖掉原項目剩下的未沖金額，超過的部分留在新項目
-  上（例如已收一部分款的應收被沖回，多出的部分成為客戶的貸方項目）。
-- `match(ctx, debit_item_id, credit_item_id, amount, *, source_kind, source_id, matched_on=None)`：
-  兩個項目依 id 排序加列鎖；同公司、同科目、同往來對象、一借一貸，`amount > 0` 且不超過兩邊的
-  未沖金額，否則 409 `settlement_exceeds_open`（項目不相配時 422 `payload_invalid`）。項目變成
-  `settled` 時寫入事件 `arap.open_item_settled`（`occurred_on` 是沖帳日）。
+  上（例如已收一部分款的應收被沖回，多出的部分成為客戶的貸方項目）。沖回造成的結清不是收款：
+  項目變成 `settled` 時寫入 `arap.open_item_reversed {open_item_id, source_doc_kind, source_doc_id,
+  voucher_id}`（`voucher_id` 是沖回傳票），不寫 `arap.open_item_settled`。
+- `match(ctx, debit_item_id, credit_item_id, amount, *, source_kind, source_id, matched_on=None,
+  period=None)`：兩個項目依 id 排序加列鎖；同公司、同科目、同往來對象、一借一貸，`amount > 0`
+  且不超過兩邊的未沖金額，否則 409 `settlement_exceeds_open`（項目不相配時 422
+  `payload_invalid`）。項目變成 `settled`（收付款結清）時寫入事件 `arap.open_item_settled`
+  （`occurred_on` 是沖帳日）。
 - `unmatch(ctx, match_id)`：填 `voided_at`，項目變回 `open` 時寫入 `arap.open_item_reopened`
-  （`occurred_on` 是命令時間的台北日期）。
-沖帳日與取消沖帳的命令日所在的總帳期間不能已鎖定（`periods.guard`）。
+  （`occurred_on` 是命令時間的台北日期）。沖回造成的配對不能取消（要恢復請重新開傳票）。
+沖帳記在的總帳期間（`period`，預設沖帳日的月份；沖回決算調整期的傳票時是 `yyyy13`）不能已鎖定；
+取消沖帳時檢查原配對記在的期間（`periods.guard`）。
 """
 
 import uuid
@@ -42,6 +46,8 @@ SETTLED = "settled"
 # 角色 → 未沖項目的方向（應收、預付類的正常餘額在借方；應付、預收、其他應付在貸方）
 SETTLED_EVENT = "arap.open_item_settled"
 REOPENED_EVENT = "arap.open_item_reopened"
+REVERSED_EVENT = "arap.open_item_reversed"
+REVERSAL_SOURCE = "reversal"
 
 
 def side_of(role: str) -> str:
@@ -77,14 +83,16 @@ def create_for_lines(
     company_id = voucher.company_id
     sides = open_item_roles(ctx.db, company_id)
     doc_kind, doc_id, doc_no = _doc_ref(voucher)
+    # 沖回：原項目一次依 id 排序加列鎖（與收付款的沖帳同一個順序，避免死結），剩下的金額才準
+    priors = _lock(ctx.db, company_id, list(reversed_items.values())) if reversed_items else {}
     for line in lines:
         prior: OpenItemRow | None = None
         if reversed_items is not None:
             original = reversed_items.get(line.seq)
             if original is None:
                 continue
-            # 方向沿用原項目（原科目的角色之後被移走也一樣）；先加列鎖，剩下的金額才準
-            prior = _lock(ctx.db, company_id, [original])[original]
+            # 方向沿用原項目（原科目的角色之後被移走也一樣）
+            prior = priors[original]
             side = prior.side
         else:
             found = sides.get(line.account_id)
@@ -122,14 +130,16 @@ def create_for_lines(
             remaining = prior.open_amount
             if remaining > 0:
                 pair = (prior.id, item.id) if prior.dc == "debit" else (item.id, prior.id)
-                match(
+                _match(
                     ctx,
                     pair[0],
                     pair[1],
                     min(remaining, amount),
-                    source_kind="reversal",
+                    source_kind=REVERSAL_SOURCE,
                     source_id=str(voucher.id),
                     matched_on=voucher.voucher_date,
+                    period=voucher.period,
+                    reversal_voucher_id=voucher.id,
                 )
     ctx.db.flush()
 
@@ -201,13 +211,26 @@ def _event_payload(item: OpenItemRow, settled_at: date | None) -> dict[str, Any]
     }
 
 
+def _doc(item: OpenItemRow) -> events.DocRef | None:
+    if item.doc_kind is not None and item.doc_id is not None:
+        return events.DocRef(item.doc_kind, item.doc_id, item.doc_no)
+    return None
+
+
 def _emit(ctx: CommandContext, event_type: str, item: OpenItemRow, on: date, settled: bool) -> None:
-    doc = (
-        events.DocRef(item.doc_kind, item.doc_id, item.doc_no)
-        if item.doc_kind is not None and item.doc_id is not None
-        else None
-    )
-    events.emit(ctx, event_type, doc, _event_payload(item, on if settled else None), occurred_on=on)
+    payload = _event_payload(item, on if settled else None)
+    events.emit(ctx, event_type, _doc(item), payload, occurred_on=on)
+
+
+def _emit_reversed(ctx: CommandContext, item: OpenItemRow, on: date, voucher_id: uuid.UUID) -> None:
+    payload = {
+        "schema": 1,
+        "open_item_id": str(item.id),
+        "source_doc_kind": item.doc_kind,
+        "source_doc_id": str(item.doc_id) if item.doc_id is not None else None,
+        "voucher_id": str(voucher_id),
+    }
+    events.emit(ctx, REVERSED_EVENT, _doc(item), payload, occurred_on=on)
 
 
 def _today(ctx: CommandContext) -> date:
@@ -223,8 +246,36 @@ def match(
     source_kind: str,
     source_id: str,
     matched_on: date | None = None,
+    period: str | None = None,
 ) -> int:
-    """沖帳配對，回傳配對 id。"""
+    """沖帳配對（收付款、互抵），回傳配對 id。`period` 是沖帳記在的總帳期間（預設沖帳日的月份）。"""
+    if source_kind == REVERSAL_SOURCE:
+        raise ValueError("沖回的配對由過帳沖回傳票時建立，不能直接呼叫")
+    return _match(
+        ctx,
+        debit_item_id,
+        credit_item_id,
+        amount,
+        source_kind=source_kind,
+        source_id=source_id,
+        matched_on=matched_on,
+        period=period,
+        reversal_voucher_id=None,
+    )
+
+
+def _match(
+    ctx: CommandContext,
+    debit_item_id: uuid.UUID,
+    credit_item_id: uuid.UUID,
+    amount: int,
+    *,
+    source_kind: str,
+    source_id: str,
+    matched_on: date | None,
+    period: str | None,
+    reversal_voucher_id: uuid.UUID | None,
+) -> int:
     company_id = ctx.require_workspace().id
     on = matched_on or _today(ctx)
     if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
@@ -246,7 +297,8 @@ def match(
             "payload_invalid",
             "這兩筆項目不能互相沖：要是同一個科目、同一個往來對象，而且一筆在借方、一筆在貸方",
         )
-    periods.guard(ctx, on)
+    target = period or periods.period_of(on)
+    periods.guard(ctx, on, period=target)
     # 原始單據（應收是借方、應付是貸方）先檢查，訊息才會說「這張應收只剩…」
     document, other = (debit, credit) if debit.side == RECEIVABLE else (credit, debit)
     if amount > document.open_amount:
@@ -261,6 +313,7 @@ def match(
         source_kind=source_kind,
         source_id=source_id,
         matched_on=on,
+        period=target,
         created_at=ctx.now,
     )
     ctx.db.add(row)
@@ -268,7 +321,10 @@ def match(
         item.settled_amount += amount
         if item.settled_amount == item.amount:
             item.status = SETTLED
-            _emit(ctx, SETTLED_EVENT, item, on, settled=True)
+            if reversal_voucher_id is not None:
+                _emit_reversed(ctx, item, on, reversal_voucher_id)
+            else:
+                _emit(ctx, SETTLED_EVENT, item, on, settled=True)
         ctx.db.add(item)
     ctx.db.flush()
     assert row.id is not None
@@ -288,8 +344,15 @@ def unmatch(ctx: CommandContext, match_id: int) -> None:
         raise Problem(404, "record_missing", "找不到這筆沖帳紀錄")
     if row.voided_at is not None:
         raise Problem(409, "doc_status", "這筆沖帳已經取消了")
+    if row.source_kind == REVERSAL_SOURCE:
+        raise Problem(
+            409,
+            "doc_status",
+            "這筆沖帳是沖回傳票產生的，不能取消；要恢復原本的帳請重新開一張傳票",
+        )
     today = _today(ctx)
-    periods.guard(ctx, row.matched_on)
+    # 檢查原配對記在的總帳期間（不是今天的月份）
+    periods.guard(ctx, row.matched_on, period=row.period)
     locked = _lock(ctx.db, company_id, [row.debit_item_id, row.credit_item_id])
     row.voided_at = ctx.now
     ctx.db.add(row)

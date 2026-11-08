@@ -138,5 +138,7 @@ class ItemMatchRow(SQLModel, table=True):
     source_kind: str
     source_id: str
     matched_on: date = Field(sa_column=Column(Date, nullable=False))
+    # 沖帳記在哪個總帳期間（沖帳日的月份；沖回決算調整期的傳票時是 yyyy13）
+    period: str
     voided_at: datetime | None = tz(nullable=True)  # type: ignore[assignment]
     created_at: datetime = tz(nullable=False)  # type: ignore[assignment]
