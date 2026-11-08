@@ -23,9 +23,10 @@ from openpyxl import Workbook
 from openpyxl.cell import WriteOnlyCell
 from sqlalchemy import text
 
+from src.core import xlsx_text
 from src.core.problem import Problem
 from src.core.twd import decimal_context
-from src.modules.erp.common import docs, xlsx_text
+from src.modules.erp.common import docs
 from src.modules.erp.common.qty import format_qty
 from src.modules.erp.common.settings import opening_date
 from src.modules.erp.common.visibility import can_see_cost

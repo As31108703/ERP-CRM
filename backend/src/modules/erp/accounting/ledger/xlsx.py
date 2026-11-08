@@ -8,7 +8,7 @@
 
 第一列是公司名稱與統一編號，接著報表名稱、期間、列印時間與列印者，空一列後是欄名與資料。
 金額欄是數字（千分位格式），不是文字。工作表名稱與以 `= + - @`、Tab、CR 開頭的文字經
-`common.xlsx_text` 處理（名稱中的禁用字元換掉；文字一律存成純文字，不會被當成公式）。
+`core.xlsx_text` 處理（名稱中的禁用字元換掉；文字一律存成純文字，不會被當成公式）。
 """
 
 import io
@@ -17,7 +17,7 @@ from typing import Any
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font
 
-from src.modules.erp.common import xlsx_text
+from src.core import xlsx_text
 
 MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 _BOLD_KINDS = frozenset({"section", "subtotal", "total"})

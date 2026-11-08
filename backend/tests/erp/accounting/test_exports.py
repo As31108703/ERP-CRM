@@ -5,8 +5,8 @@ import io
 from openpyxl import load_workbook
 from pypdf import PdfReader
 
+from src.core import xlsx_text
 from src.modules.erp.accounting.ledger import pdf, xlsx
-from src.modules.erp.common import xlsx_text
 from src.modules.erp.costing import reports as costing_reports
 from tests.erp.accounting.helpers import ACC, AccUser
 from tests.erp.accounting.ledger_helpers import BOOKS, REPORTS, url
