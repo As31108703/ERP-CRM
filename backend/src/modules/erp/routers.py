@@ -8,6 +8,7 @@ from fastapi import APIRouter
 
 from src.modules.erp import date_guard as _date_guard  # noqa: F401
 from src.modules.erp import modules as _modules  # noqa: F401
+from src.modules.erp.accounting.coa.router import router as accounting_coa_router
 from src.modules.erp.accounting.settings_router import router as accounting_settings_router
 from src.modules.erp.common.settings_router import router as settings_router
 from src.modules.erp.costing.router import reports_router as inventory_reports_router
@@ -61,4 +62,6 @@ ROUTERS: list[APIRouter] = [
     fileimport_router,
     # 會計（子專案 3）：會計設定（科目表範本、會計年度開始月份、營業稅申報週期）
     accounting_settings_router,
+    # 會計（子專案 3）：科目表（官方範本、系統角色、子科目、標準科目）與銀行帳戶
+    accounting_coa_router,
 ]

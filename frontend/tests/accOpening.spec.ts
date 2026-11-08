@@ -27,6 +27,7 @@ function acc(code: string, name: string, over: Partial<AccountOut> = {}): Accoun
     category_label: null,
     normal_side: "debit",
     postable: true,
+    allows_children: true,
     system_roles: [],
     system_role: null,
     cost_class: null,

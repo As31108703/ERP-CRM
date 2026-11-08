@@ -57,11 +57,18 @@ export interface AccOptions {
   vat_cycles: AccOption[];
   /** 傳票狀態（草稿、已過帳、已作廢等），給傳票清單篩選用（Task 8 加入）。 */
   voucher_statuses: AccOption[];
+  /** 科目的正常餘額方向（後端 `roles.NORMAL_SIDE_LABELS`）。 */
+  normal_sides: AccOption[];
 }
 
 export async function fetchAccOptions(): Promise<AccOptions> {
   const res = await get<Partial<AccOptions>>(ACC_API.options);
-  return { account_roles: res.account_roles ?? [], vat_cycles: res.vat_cycles ?? [], voucher_statuses: res.voucher_statuses ?? [] };
+  return {
+    account_roles: res.account_roles ?? [],
+    vat_cycles: res.vat_cycles ?? [],
+    voucher_statuses: res.voucher_statuses ?? [],
+    normal_sides: res.normal_sides ?? [],
+  };
 }
 
 /** 科目顯示為「代碼 名稱」。 */
