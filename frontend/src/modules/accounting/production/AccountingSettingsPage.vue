@@ -1,0 +1,133 @@
+<script setup lang="ts">
+import { computed, onMounted, reactive, ref, shallowRef } from "vue";
+import type { ApiError } from "../../../api/client";
+import type { AccSettingsOut } from "../../../api/types";
+import { useWorkspaceStore } from "../../../stores/workspace";
+import { usePermissions } from "../../company/production";
+import PageHead from "../../shared/PageHead.vue";
+import { ACC_API, asApiError, fetchAccOptions, fetchSettings, type AccOption } from "./components/accountingApi";
+import PlainError from "./components/PlainError.vue";
+
+/**
+ * 會計設定：會計年度從幾月開始、營業稅幾個月報一次、月結前要不要先請記帳士確認。
+ * 科目表範本在建立公司時決定，這裡只顯示。修改需要 `accounting:settings`；已鎖定的欄位以後端的旗標為準。
+ */
+const store = useWorkspaceStore();
+const { can } = usePermissions();
+const canEdit = computed(() => can("accounting:settings"));
+
+const settings = shallowRef<AccSettingsOut | null>(null);
+const vatCycles = shallowRef<AccOption[]>([]);
+const loadError = ref<ApiError | null>(null);
+const error = ref<ApiError | null>(null);
+const notice = ref("");
+const v = reactive({ fiscal_start_month: 1, vat_cycle: "", require_review_before_close: false });
+const MONTHS = Array.from({ length: 12 }, (_, i) => i + 1);
+
+function fill(s: AccSettingsOut): void {
+  settings.value = s;
+  v.fiscal_start_month = s.fiscal_start_month;
+  v.vat_cycle = s.vat_cycle;
+  v.require_review_before_close = s.require_review_before_close;
+}
+
+async function load(): Promise<void> {
+  loadError.value = null;
+  try {
+    fill(await fetchSettings());
+  } catch (err) {
+    loadError.value = asApiError(err, "讀不到會計設定，請稍後再試。");
+  }
+}
+async function loadOptions(): Promise<void> {
+  try {
+    vatCycles.value = (await fetchAccOptions()).vat_cycles;
+  } catch {
+    vatCycles.value = [];
+  }
+}
+onMounted(() => {
+  void load();
+  void loadOptions();
+});
+
+/** 營業稅申報週期的選項來自後端；讀不到時仍顯示目前的值，避免下拉變成空白。 */
+const cycleOptions = computed<AccOption[]>(() => {
+  const s = settings.value;
+  if (!s || vatCycles.value.some((o) => o.value === s.vat_cycle)) return vatCycles.value;
+  return [{ value: s.vat_cycle, label: "（目前的設定）" }, ...vatCycles.value];
+});
+
+async function submit(): Promise<void> {
+  const s = settings.value;
+  if (!s || store.busy) return;
+  error.value = null;
+  notice.value = "";
+  const body: Record<string, unknown> = {};
+  if (v.fiscal_start_month !== s.fiscal_start_month) body.fiscal_start_month = v.fiscal_start_month;
+  if (v.vat_cycle !== s.vat_cycle) body.vat_cycle = v.vat_cycle;
+  if (v.require_review_before_close !== s.require_review_before_close) body.require_review_before_close = v.require_review_before_close;
+  if (Object.keys(body).length === 0) {
+    notice.value = "沒有變更。";
+    return;
+  }
+  const res = await store.run("PATCH", ACC_API.settings, body, { localError: true, recordVersion: s.row_version });
+  if (res === null) {
+    error.value = asApiError(store.lastError, store.error || "沒有儲存成功，請再試一次。");
+    await load();
+    return;
+  }
+  notice.value = "已儲存。";
+  await load();
+}
+</script>
+
+<template>
+  <div class="ppage" data-testid="page-acc-settings">
+    <PageHead code="SET" title="會計設定" lead="會計年度、營業稅申報週期與月結的確認方式。" />
+    <PlainError :error="loadError" testid="accset-load-error" />
+    <section v-if="settings" class="ppage__section">
+      <form class="ppage__form" novalidate data-testid="accset-form" @submit.prevent="submit">
+        <div class="field">
+          <span class="field__label">科目表範本</span>
+          <span data-testid="accset-coa">{{ settings.coa_template_label || settings.coa_template }}</span>
+          <span class="field__hint">依建立公司的年度選定官方《商業會計項目表》的版本，之後不會自動變更。</span>
+        </div>
+        <label class="field">
+          <span class="field__label">會計年度從幾月開始</span>
+          <select v-model.number="v.fiscal_start_month" :disabled="!canEdit || settings.fiscal_year_locked" data-testid="accset-fiscal-start">
+            <option v-for="m in MONTHS" :key="m" :value="m">{{ m }} 月</option>
+          </select>
+          <span v-if="settings.fiscal_year_locked" class="field__hint" data-testid="accset-fiscal-locked">已經有過帳的傳票，會計年度不能再改。</span>
+          <span v-else class="field__hint">大多數公司從 1 月開始；不確定請問記帳士。</span>
+        </label>
+        <label class="field">
+          <span class="field__label">營業稅申報週期</span>
+          <select v-model="v.vat_cycle" :disabled="!canEdit || settings.vat_cycle_locked" data-testid="accset-vat-cycle">
+            <option v-for="o in cycleOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+          </select>
+          <span v-if="settings.vat_cycle_locked" class="field__hint" data-testid="accset-vat-locked">申報週期已經鎖定，不能再改；需要調整請洽記帳士。</span>
+        </label>
+        <label class="ppage__check">
+          <input v-model="v.require_review_before_close" type="checkbox" :disabled="!canEdit" data-testid="accset-review" />
+          月結前要先請記帳士確認傳票
+        </label>
+        <p v-if="settings.opening_skipped" class="ppage__lead" data-testid="accset-opening-skipped">期初餘額：從開始使用那天起算，沒有輸入期初餘額。</p>
+        <PlainError :error="error" testid="accset-error" />
+        <p v-if="notice" class="acc-notice" role="status" data-testid="accset-notice">{{ notice }}</p>
+        <div v-if="canEdit" class="ppage__actions">
+          <button type="submit" class="btn btn--primary" :disabled="store.busy" data-testid="accset-save">儲存</button>
+        </div>
+        <p v-else class="ppage__lead">你的角色可以查看會計設定，但沒有修改的權限。</p>
+      </form>
+    </section>
+  </div>
+</template>
+
+<style scoped src="../../company/prod.css"></style>
+<style scoped>
+.acc-notice {
+  margin: 0;
+  color: var(--ok);
+}
+</style>

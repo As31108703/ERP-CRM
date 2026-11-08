@@ -7,7 +7,7 @@ export interface ErpRoute {
   component: () => Promise<unknown>;
 }
 
-export type ErpGroup = "inventory" | "purchasing" | "sales" | "retail" | "manufacturing" | "costing";
+export type ErpGroup = "inventory" | "purchasing" | "sales" | "retail" | "manufacturing" | "costing" | "money" | "accounting";
 
 export interface ErpNavItem {
   key: string;
@@ -16,6 +16,8 @@ export interface ErpNavItem {
   permission: string;
   module: string;
   group: ErpGroup;
+  /** 選單圖示（`ui/icons.ts` 的鍵）；沒給時用模組名稱。 */
+  icon?: string;
 }
 
 /** 正式版進銷存的頁面。後續前端任務只在這兩個陣列加項目。 */
@@ -59,6 +61,9 @@ export const ERP_ROUTES: ErpRoute[] = [
   { path: "/erp/manufacturing/wip-ledger", name: "erp-mfg-wip-ledger", title: "在製品明細帳", permission: "cost:read", module: "manufacturing", component: () => import("../../manufacturing/production/WipLedgerPage.vue") },
   { path: "/erp/manufacturing/daily-report/print", name: "erp-mfg-daily-report-print", title: "生產日報表列印", permission: "manufacturing:read", module: "manufacturing", component: () => import("../../manufacturing/production/DailyReportPrint.vue") },
   { path: "/erp/manufacturing/daily-report", name: "erp-mfg-daily-report", title: "生產日報表", permission: "manufacturing:read", module: "manufacturing", component: () => import("../../manufacturing/production/DailyReportPage.vue") },
+  { path: "/erp/accounting/accounts", name: "erp-acc-accounts", title: "科目表", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/AccountsPage.vue") },
+  { path: "/erp/accounting/bank-accounts", name: "erp-acc-bank-accounts", title: "銀行帳戶", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/BankAccountsPage.vue") },
+  { path: "/erp/accounting/settings", name: "erp-acc-settings", title: "會計設定", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/AccountingSettingsPage.vue") },
 ];
 
 export const ERP_NAV: ErpNavItem[] = [
@@ -96,15 +101,40 @@ export const ERP_NAV: ErpNavItem[] = [
   { key: "erp-mfg-mrp", label: "物料需求規劃", to: "/erp/manufacturing/mrp", permission: "manufacturing:read", module: "manufacturing", group: "manufacturing" },
   { key: "erp-mfg-daily-report", label: "生產日報表", to: "/erp/manufacturing/daily-report", permission: "manufacturing:read", module: "manufacturing", group: "manufacturing" },
   { key: "erp-mfg-wip-ledger", label: "在製品明細帳", to: "/erp/manufacturing/wip-ledger", permission: "cost:read", module: "manufacturing", group: "costing" },
+  // 員工每天用的收付款（畫面不出現記帳術語）；頁面由後續任務登記路由
+  { key: "erp-money-receipts", label: "收款", to: "/erp/money/receipts", permission: "arap:write", module: "accounting", group: "money", icon: "money" },
+  { key: "erp-money-payments", label: "付款", to: "/erp/money/payments", permission: "arap:write", module: "accounting", group: "money", icon: "money" },
+  { key: "erp-money-expenses", label: "費用", to: "/erp/money/expenses", permission: "expense:write", module: "accounting", group: "money", icon: "money" },
+  { key: "erp-money-balances", label: "欠款", to: "/erp/money/balances", permission: "arap:read", module: "accounting", group: "money", icon: "money" },
+  { key: "erp-money-dashboard", label: "老闆看板", to: "/erp/money/dashboard", permission: "accounting:read", module: "accounting", group: "money", icon: "reports" },
+  // 會計（記帳士與會計預設展開，其他角色預設收合）
+  { key: "erp-acc-vouchers", label: "傳票", to: "/erp/accounting/vouchers", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },
+  { key: "erp-acc-books", label: "帳簿", to: "/erp/accounting/books/journal", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },
+  { key: "erp-acc-reports", label: "報表", to: "/erp/accounting/reports/trial-balance", permission: "accounting:read", module: "accounting", group: "accounting", icon: "reports" },
+  { key: "erp-acc-closing", label: "月結", to: "/erp/accounting/closing", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },
+  { key: "erp-acc-vat", label: "營業稅", to: "/erp/accounting/vat", permission: "vat:read", module: "accounting", group: "accounting", icon: "accounting" },
+  { key: "erp-acc-year-close", label: "年結", to: "/erp/accounting/year-close", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },
+  { key: "erp-acc-accounts", label: "科目表", to: "/erp/accounting/accounts", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },
+  { key: "erp-acc-bank-accounts", label: "銀行帳戶", to: "/erp/accounting/bank-accounts", permission: "accounting:read", module: "accounting", group: "accounting", icon: "money" },
+  { key: "erp-acc-settings", label: "會計設定", to: "/erp/accounting/settings", permission: "accounting:read", module: "accounting", group: "accounting", icon: "settings" },
 ];
 
-export const ERP_GROUP_LABELS: Record<ErpGroup, { title: string; code: string }> = {
+export interface ErpGroupInfo {
+  title: string;
+  code: string;
+  /** 可收合的分組：`openFor` 列出的角色預設展開，其他角色預設收合（使用者的選擇記在瀏覽器）。 */
+  collapsible?: { openFor: string[] };
+}
+
+export const ERP_GROUP_LABELS: Record<ErpGroup, ErpGroupInfo> = {
   inventory: { title: "庫存", code: "INV" },
   purchasing: { title: "採購", code: "PUR" },
   sales: { title: "銷售", code: "SAL" },
   retail: { title: "零售", code: "RTL" },
   manufacturing: { title: "製造", code: "MFG" },
   costing: { title: "成本", code: "CST" },
+  money: { title: "收支", code: "MNY" },
+  accounting: { title: "會計", code: "ACC", collapsible: { openFor: ["bookkeeper", "accountant"] } },
 };
 
 /**
@@ -137,13 +167,21 @@ export function docPath(kind: string, id: string): string | null {
   return base ? `${base}/${encodeURIComponent(id)}` : null;
 }
 
+/**
+ * 可收合分組的預設：角色在 `openFor` 中就展開。使用者自己展開或收合過的，以記下的選擇為準。
+ */
+export function groupDefaultOpen(info: ErpGroupInfo, roles: readonly string[]): boolean {
+  if (!info.collapsible) return true;
+  return roles.some((r) => info.collapsible!.openFor.includes(r));
+}
+
 /** 依公司啟用的模組與角色權限，把選單項目分組；沒有任何可看項目的群組不出現。 */
 export function erpNavGroups(
   items: ErpNavItem[],
   view: { modules: string[]; permissions: string[] },
-): { group: ErpGroup; title: string; code: string; items: ErpNavItem[] }[] {
+): ({ group: ErpGroup; items: ErpNavItem[] } & ErpGroupInfo)[] {
   const perms = new Set(view.permissions);
-  const out: { group: ErpGroup; title: string; code: string; items: ErpNavItem[] }[] = [];
+  const out: ({ group: ErpGroup; items: ErpNavItem[] } & ErpGroupInfo)[] = [];
   for (const group of Object.keys(ERP_GROUP_LABELS) as ErpGroup[]) {
     const visible = items.filter((i) => i.group === group && view.modules.includes(i.module) && perms.has(i.permission));
     if (visible.length) out.push({ group, ...ERP_GROUP_LABELS[group], items: visible });
