@@ -11,11 +11,14 @@
 """
 
 import io
+import re
 import uuid
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
+from urllib.parse import quote
 
+from fastapi import Response
 from openpyxl import Workbook
 from sqlalchemy import text
 
@@ -120,7 +123,7 @@ def ledger(
         {
             **params,
             "valued": list(compute.VALUED),
-            "costed": list(compute.AVG_COSTED),
+            "costed": list(compute.COST_WRITTEN),
             "n": LEDGER_MAX + 1,
         },
     ).all()
@@ -297,6 +300,25 @@ def slow_moving(ctx: CommandContext, days: int) -> dict[str, Any]:
 
 # --- XLSX -------------------------------------------------------------------------------
 
+_FORMAT_RE = re.compile(r"json|xlsx", re.ASCII)
+
+
+def report_format(value: str | None) -> str:
+    """報表的 `format`：沒填是 `json`；不是 `json`、`xlsx` 時 422 query_invalid。"""
+    if value is None or value == "":
+        return "json"
+    if _FORMAT_RE.fullmatch(value) is None:
+        raise Problem(422, "query_invalid", "查詢條件不正確")
+    return value
+
+
+def download(content: bytes, ascii_name: str, name: str) -> Response:
+    """XLSX 下載回應（`name` 可以是中文檔名）。"""
+    disposition = f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name)}"
+    return Response(
+        content, media_type=XLSX_MEDIA_TYPE, headers={"Content-Disposition": disposition}
+    )
+
 
 def xlsx(headers: list[str], rows: list[list[Any]]) -> bytes:
     book = Workbook(write_only=True)
@@ -309,7 +331,7 @@ def xlsx(headers: list[str], rows: list[list[Any]]) -> bytes:
     return buf.getvalue()
 
 
-def _num(value: str | None) -> Any:
+def xlsx_number(value: str | None) -> Any:
     if value is None:
         return None
     d = Decimal(value)
@@ -328,9 +350,9 @@ def ledger_xlsx(data: dict[str, Any], *, with_cost: bool) -> bytes:
             r["item_name"],
             r["doc_no"],
             r["summary"],
-            _num(r["in_qty"]),
-            _num(r["out_qty"]),
-            _num(r["balance_qty"]),
+            xlsx_number(r["in_qty"]),
+            xlsx_number(r["out_qty"]),
+            xlsx_number(r["balance_qty"]),
         ]
         if with_cost:
             amount = r.get("amount_minor")
@@ -345,14 +367,14 @@ def stock_status_xlsx(data: dict[str, Any], *, with_cost: bool) -> bytes:
         headers += ["期末金額（元）", "平均成本（元）", "週轉率"]
     rows = []
     for r in data["items"]:
-        line = [r["code"], r["name"], r["item_type"], r["unit"], _num(r["on_hand"])]
+        line = [r["code"], r["name"], r["item_type"], r["unit"], xlsx_number(r["on_hand"])]
         if with_cost:
             end = r["end_value_minor"]
             avg = r["avg_unit_cost"]
             line += [
                 float(Decimal(end) / 100) if end is not None else None,
                 float(Decimal(avg) / 100) if avg is not None else None,
-                _num(r["turnover"]),
+                xlsx_number(r["turnover"]),
             ]
         rows.append(line)
     return xlsx(headers, rows)

@@ -70,13 +70,15 @@ describe("cost close wizard", () => {
   });
 
   it("labor step only with manufacturing module", async () => {
-    stubApi(page({ [`${P}/202611/checks`]: CLEAN }, ["crm", "inventory", "purchasing", "sales", "retail", "manufacturing"]));
+    // 第 2 步依後端檢查結果的 `manufacturing.enabled` 出現（細節見 erpCostingMfg.spec.ts）
+    const mfg = { enabled: true, conversion_defaults: null, wip_open: [], subcontract_fee_missing: [] };
+    stubApi(page({ [`${P}/202611/checks`]: { ...CLEAN, manufacturing: mfg } }, ["crm", "inventory", "purchasing", "sales", "retail", "manufacturing"]));
     const { wrapper } = await mountApp("/erp/costing/close");
     await wrapper.get("[data-testid=start-202611]").trigger("click");
     await settle();
     await wrapper.get("[data-testid=cost-next]").trigger("click");
     await settle();
-    expect(wrapper.find("[data-testid=labor-note]").exists()).toBe(true);
+    expect(wrapper.find("[data-testid=conversion-step]").exists()).toBe(true);
     expect(wrapper.get("[data-testid=step-why]").text()).toContain("工費");
   });
 
@@ -87,7 +89,7 @@ describe("cost close wizard", () => {
     await settle();
     await wrapper.get("[data-testid=cost-next]").trigger("click");
     await settle();
-    expect(wrapper.find("[data-testid=labor-note]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=conversion-step]").exists()).toBe(false);
     expect(wrapper.get("[data-testid=step-why]").text()).toContain("試算");
   });
 

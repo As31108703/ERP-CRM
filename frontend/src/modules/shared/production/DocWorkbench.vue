@@ -9,13 +9,14 @@ import { usePermissions } from "../../company/production";
 import PageHead from "../PageHead.vue";
 import DocList from "./DocList.vue";
 import DocPage from "./DocPage.vue";
+import ItemPicker from "./ItemPicker.vue";
 import LineEditor from "./LineEditor.vue";
 import PartyPicker from "./PartyPicker.vue";
 import VoidPanel from "./VoidPanel.vue";
-import type { ConvertSpec, DocConfig, HeaderField } from "./docConfig";
-import { getDoc, matchItems } from "./docApi";
+import { UNSUPPORTED_HINT, type ConvertSpec, type DocConfig, type FieldContext, type HeaderField } from "./docConfig";
+import { getDoc } from "./docApi";
 import { erpErrorMessage } from "./errors";
-import { blankLine as newLine } from "./lines";
+import { blankLine as newLine, resolveTypedRows } from "./lines";
 import { dollarsToMinor, fmtQty, isQty, minorToDollars } from "./qty";
 import { useErpFlags } from "./useErpFlags";
 import { type DocWarning, warningList, warningText } from "./warnings";
@@ -63,6 +64,8 @@ const voiding = ref(false);
 const voidReason = ref("");
 /** 使用者實際改過的欄位（`sendIfChanged` 的欄位沒改過就不送）。 */
 const changed = reactive(new Set<string>());
+/** `item` 欄位的顯示文字（已存單據的商品編號與名稱，或使用者這次選的商品）。 */
+const itemText = reactive<Record<string, string>>({});
 let seq = 0;
 
 /** 寫入加上重新讀取的整段期間；期間內所有按鈕停用。 */
@@ -140,13 +143,16 @@ function linesKey(): string {
 function currentSnapshot(): string {
   return JSON.stringify([form, linesKey()]);
 }
-const dirty = computed(() => snapshot.value !== currentSnapshot());
+const dirty = computed(() => snapshot.value !== currentSnapshot() || (props.cfg.extraDirty?.(form) ?? false));
 
 function fillForm(d: DocOut | null): void {
   for (const f of props.cfg.headerFields) {
     const v = d?.[f.key];
     changed.delete(f.key);
-    form[f.key] = f.type === "checkbox" ? Boolean(v ?? f.default ?? false) : v === null || v === undefined ? (f.default ?? "") : String(v);
+    if (f.type === "item") itemText[f.key] = d && f.savedText ? f.savedText(d) : "";
+    if (f.type === "money") form[f.key] = typeof v === "number" ? minorToDollars(v) : (f.default ?? "");
+    else if (f.type === "qty") form[f.key] = v === null || v === undefined ? (f.default ?? "") : fmtQty(String(v));
+    else form[f.key] = f.type === "checkbox" ? Boolean(v ?? f.default ?? false) : v === null || v === undefined ? (f.default ?? "") : String(v);
     original[f.key] = form[f.key];
   }
   defaultWarehouses();
@@ -190,6 +196,7 @@ async function load(keepError = false): Promise<void> {
     doc.value = null;
     fillForm(null);
     lines.value = [blankLine()];
+    props.cfg.onLoad?.(null);
     snapshot.value = currentSnapshot();
     lineSnapshot.value = linesKey();
     return;
@@ -201,6 +208,7 @@ async function load(keepError = false): Promise<void> {
     warnings.value = [...warningList(d.warnings), ...sticky.value];
     fillForm(d);
     lines.value = toRows(d.lines);
+    props.cfg.onLoad?.(d);
     snapshot.value = currentSnapshot();
     lineSnapshot.value = linesKey();
   } catch (err) {
@@ -224,6 +232,7 @@ function fail(): void {
   const e = store.lastError;
   errorCode.value = e instanceof ApiError ? e.code : "";
   error.value = e ? erpErrorMessage(e) : store.error;
+  if (errorCode.value && editable.value) props.cfg.onError?.(errorCode.value, setField);
 }
 
 interface WriteResult { result: string | null; warnings?: DocWarning[] }
@@ -248,6 +257,7 @@ function headerBody(creating: boolean): Record<string, unknown> | null {
   for (const f of props.cfg.headerFields) {
     if (creating === false && f.createOnly) continue;
     if (f.sendIfChanged && !changed.has(f.key)) continue;
+    if (!fieldShown(f)) continue;
     const v = form[f.key];
     if (f.type === "checkbox") out[f.key] = Boolean(v);
     else if (v === "" || v === undefined) {
@@ -260,6 +270,20 @@ function headerBody(creating: boolean): Record<string, unknown> | null {
         return null;
       }
       out[f.key] = Number(String(v).trim());
+    } else if (f.type === "money") {
+      const minor = dollarsToMinor(String(v));
+      if (minor === null) {
+        error.value = `「${f.label}」請輸入金額（元，最多兩位小數）。`;
+        return null;
+      }
+      out[f.key] = minor;
+    } else if (f.type === "qty") {
+      const q = String(v).trim();
+      if (!isQty(q, true)) {
+        error.value = `「${f.label}」要是大於 0 的數字（最多 4 位小數）。`;
+        return null;
+      }
+      out[f.key] = q;
     } else out[f.key] = v;
   }
   return out;
@@ -267,22 +291,13 @@ function headerBody(creating: boolean): Record<string, unknown> | null {
 
 /** 輸入了商品編號或條碼卻沒有選定商品的列，存檔前以完全相符比對帶入（找不到的標紅）。 */
 async function resolveTyped(): Promise<boolean> {
-  const loose = lines.value.filter((l) => !l.item_id && l.text.trim());
-  if (!loose.length) return true;
-  let hits: Awaited<ReturnType<typeof matchItems>>;
   try {
-    hits = await matchItems(loose.map((l) => l.text.trim()));
+    lines.value = await resolveTypedRows(lines.value, (hit) => ({ item_type: hit.item_type, tax_type: hit.tax_type }));
+    return true;
   } catch (err) {
     error.value = erpErrorMessage(err);
     return false;
   }
-  lines.value = lines.value.map((l) => {
-    if (l.item_id || !l.text.trim()) return l;
-    const hit = hits[l.text.trim()];
-    if (hit && !hit.archived) return { ...l, item_id: hit.item_id, item_type: hit.item_type, tax_type: hit.tax_type, invalid: false, hint: undefined };
-    return { ...l, invalid: true, hint: hit ? "這個商品已經封存" : "找不到這個編號或條碼" };
-  });
-  return true;
 }
 
 function lineBody(): Record<string, unknown>[] | null {
@@ -335,7 +350,7 @@ function lineBody(): Record<string, unknown>[] | null {
 
 function missingHeader(): string | null {
   for (const f of props.cfg.headerFields) {
-    if (f.required && (isNew.value || !f.createOnly) && (form[f.key] === "" || form[f.key] === undefined)) return `請先填寫「${f.label}」。`;
+    if (f.required && fieldShown(f) && (isNew.value || !f.createOnly) && (form[f.key] === "" || form[f.key] === undefined || form[f.key] === null)) return `請先填寫「${f.label}」。`;
   }
   return null;
 }
@@ -362,6 +377,12 @@ async function save(): Promise<boolean> {
     }
     body = { ...body, lines: rows };
   }
+  const extra = (await props.cfg.extraBody?.(isNew.value, form)) ?? {};
+  if (typeof extra === "string") {
+    error.value = extra;
+    return false;
+  }
+  body = { ...body, ...extra };
   if (isNew.value) {
     const res = await write("POST", props.cfg.base, props.cfg.buildCreate ? props.cfg.buildCreate(body, (body.lines as Record<string, unknown>[]) ?? []) : body, false);
     if (!res?.result) return false;
@@ -415,6 +436,26 @@ const doPatch = (body: unknown): Promise<boolean> => act(() => patchDoc(body), f
 const doConvert = (spec: ConvertSpec): Promise<void> => act(() => convert(spec), undefined);
 const reload = (): Promise<void> => act(() => load(), undefined);
 
+/**
+ * 建立下游單據的動作來自後端的 `create_actions`（已依目前身分過濾）；頁面設定的 `createActions`
+ * 只提供 POST 目標與頁面網址。沒有 `next_action` 時，後端清單的第一個建立動作就是主要按鈕。
+ * 頁面不認得的種類照樣顯示（按鈕停用並說明），不默默拿掉，也不讓下一個動作頂替成主要按鈕。
+ */
+type CreateAction = { kind: string; label: string; unsupported: boolean };
+const createList = computed<CreateAction[]>(() => {
+  const list = doc.value?.create_actions;
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((a) => a && typeof a.kind === "string")
+    .map((a) => ({ kind: a.kind, label: a.label, unsupported: !props.cfg.createActions?.[a.kind] }));
+});
+const primaryCreate = computed(() => (doc.value && !doc.value.next_action ? (createList.value[0] ?? null) : null));
+const otherCreates = computed(() => createList.value.filter((a) => a !== primaryCreate.value));
+function doCreate(kind: string): void {
+  const spec = props.cfg.createActions?.[kind];
+  if (spec) void doConvert(spec);
+}
+
 function onAlternative(kind: string): void {
   const alt = doc.value?.void.alternative;
   if (alt?.verb) {
@@ -445,7 +486,8 @@ function setLine(i: number, change: Record<string, unknown>): void {
 const secondary = computed(() => {
   const list = doc.value?.secondary_actions;
   if (!doc.value || !Array.isArray(list)) return [];
-  return (list as { verb: string; label: string }[]).filter((a) => a && typeof a.verb === "string" && a.verb !== doc.value!.next_action?.verb);
+  const own = new Set(props.cfg.pageVerbs ?? []);
+  return (list as { verb: string; label: string }[]).filter((a) => a && typeof a.verb === "string" && a.verb !== doc.value!.next_action?.verb && !own.has(a.verb));
 });
 const warningLines = computed(() => [...new Set(warnings.value.map(warningText))]);
 const converts = computed(() => (doc.value && canWrite.value ? (props.cfg.converts?.(doc.value) ?? []) : []));
@@ -493,9 +535,31 @@ function emptyLabel(f: HeaderField): string {
   if (f.type === "warehouse" && !f.required) return "（不指定）";
   return "（請選擇）";
 }
+function fieldContext(): FieldContext {
+  return { form, doc: doc.value, hasLotItems: flags.hasLotItems.value };
+}
+/** 欄位是否在畫面上（依表單值的條件）；不顯示的欄位不檢查必填也不送出。 */
+function fieldShown(f: HeaderField): boolean {
+  return f.visibleIf ? f.visibleIf(fieldContext()) : true;
+}
 function fieldVisible(f: HeaderField): boolean {
+  if (!fieldShown(f)) return false;
   if (f.type === "warehouse" && !f.always) return flags.multiWarehouse.value;
   return true;
+}
+function fieldBad(f: HeaderField): true | undefined {
+  return f.errorCodes?.includes(errorCode.value) ? true : undefined;
+}
+function setItem(f: HeaderField, picked: { id: string; text: string } | null): void {
+  form[f.key] = picked?.id ?? "";
+  itemText[f.key] = picked?.text ?? "";
+  changed.add(f.key);
+  void f.onPick?.(picked?.id ?? null, setField);
+}
+/** 頁面的預填（`onPick`、`onError`）：填進表單並當作使用者改過。 */
+function setField(key: string, value: unknown): void {
+  form[key] = value;
+  changed.add(key);
 }
 function setParty(f: HeaderField, value: string): void {
   form[f.key] = value;
@@ -533,18 +597,26 @@ defineExpose({ runVerb: doRun, patchDoc: doPatch, reload });
     </template>
     <template v-else>
       <p v-if="loadError" class="ppage__error" role="alert" data-testid="doc-load-error">{{ loadError }}</p>
-      <DocPage v-else-if="doc || isNew" :doc="shell" :title="cfg.title" :busy="busy" @action="doRun($event)">
+      <DocPage v-else-if="doc || isNew" :doc="shell" :title="doc && cfg.titleOf ? cfg.titleOf(doc) : cfg.title" :busy="busy" :fallback="primaryCreate" @action="doRun($event)" @fallback="primaryCreate && doCreate(primaryCreate.kind)">
         <template #header>
-          <slot name="header-extra" :doc="doc" :run="doRun" :reload="reload" :editable="editable" :error-code="errorCode" :can-write="canWrite" :busy="busy" />
+          <slot name="header-extra" :doc="doc" :form="form" :run="doRun" :reload="reload" :editable="editable" :error-code="errorCode" :can-write="canWrite" :busy="busy" />
           <ul v-if="warningLines.length" class="ppage__list" data-testid="doc-warnings">
             <li v-for="w in warningLines" :key="w" class="ppage__meta">{{ w }}</li>
           </ul>
           <form class="ppage__form" novalidate data-testid="doc-form" @submit.prevent="doSave">
             <template v-for="f in cfg.headerFields" :key="f.key">
-              <label v-if="fieldVisible(f)" class="field">
+              <label v-if="fieldVisible(f)" class="field" :class="{ 'erp-field--bad': fieldBad(f) }">
                 <span class="field__label">{{ f.label }}{{ f.required ? " *" : "" }}</span>
-                <input v-if="f.type === 'checkbox'" v-model="form[f.key]" type="checkbox" @change="changed.add(f.key)" :disabled="!editable || (f.createOnly && !isNew)" :data-testid="`hdr-${f.key}`" />
-                <textarea v-else-if="f.type === 'textarea'" v-model="form[f.key] as string" :disabled="!editable" :data-testid="`hdr-${f.key}`" />
+                <input v-if="f.type === 'checkbox'" v-model="form[f.key]" type="checkbox" @change="changed.add(f.key)" :disabled="!editable || (f.createOnly && !isNew)" :aria-invalid="fieldBad(f)" :data-testid="`hdr-${f.key}`" />
+                <textarea v-else-if="f.type === 'textarea'" v-model="form[f.key] as string" :disabled="!editable" :aria-invalid="fieldBad(f)" :data-testid="`hdr-${f.key}`" />
+                <ItemPicker
+                  v-else-if="f.type === 'item' && editable && !(f.createOnly && !isNew)"
+                  :model-value="(form[f.key] as string) || null"
+                  :text="itemText[f.key]"
+                  :label="f.label"
+                  @select="setItem(f, $event)"
+                />
+                <input v-else-if="f.type === 'item'" :value="itemText[f.key]" type="text" disabled :data-testid="`hdr-${f.key}`" />
                 <PartyPicker
                   v-else-if="f.type === 'supplier' || f.type === 'customer'"
                   :kind="f.type"
@@ -555,18 +627,26 @@ defineExpose({ runVerb: doRun, patchDoc: doPatch, reload });
                   :testid="`hdr-${f.key}`"
                   @update:model-value="setParty(f, $event)"
                 />
-                <select v-else-if="f.type === 'select' || f.type === 'warehouse'" v-model="form[f.key]" :disabled="!editable || (f.createOnly && !isNew)" :data-testid="`hdr-${f.key}`">
+                <select v-else-if="f.type === 'select' || f.type === 'warehouse'" v-model="form[f.key]" :disabled="!editable || (f.createOnly && !isNew)" :aria-invalid="fieldBad(f)" :data-testid="`hdr-${f.key}`">
                   <option value="">{{ emptyLabel(f) }}</option>
                   <option v-for="o in selectOptions(f)" :key="o.value" :value="o.value">{{ o.label }}</option>
                 </select>
-                <input v-else v-model="form[f.key] as string" :type="f.type === 'date' ? 'date' : 'text'" :inputmode="f.type === 'number' ? 'decimal' : undefined" :disabled="!editable || (f.createOnly && !isNew)" :data-testid="`hdr-${f.key}`" />
+                <input
+                  v-else
+                  v-model="form[f.key] as string"
+                  :type="f.type === 'date' ? 'date' : 'text'"
+                  :inputmode="f.type === 'number' || f.type === 'money' || f.type === 'qty' ? 'decimal' : undefined"
+                  :disabled="!editable || (f.createOnly && !isNew)"
+                  :aria-invalid="fieldBad(f)"
+                  :data-testid="`hdr-${f.key}`"
+                />
                 <span v-if="f.hint" class="field__hint">{{ f.hint }}</span>
               </label>
             </template>
           </form>
         </template>
         <template #lines>
-          <slot v-if="linesMode === 'custom'" name="lines" :doc="doc" :editable="editable" :patch="doPatch" :reload="reload" :busy="busy" :can-write="canWrite" />
+          <slot v-if="linesMode === 'custom'" name="lines" :doc="doc" :form="form" :editable="editable" :patch="doPatch" :reload="reload" :busy="busy" :can-write="canWrite" />
           <template v-else-if="linesMode === 'editor'">
             <template v-if="editable">
               <LineEditor v-model="lines" :columns="columns" :show-warehouse="showWarehouse" :warehouse-empty-label="lineWarehouseLabel" :show-lot="flags.hasLotItems.value" :warehouses="flags.warehouses.value" :allow-fraction="cfg.allowFraction" :allow-zero="cfg.allowZeroQty" />
@@ -612,8 +692,9 @@ defineExpose({ runVerb: doRun, patchDoc: doPatch, reload });
           <p v-if="error" class="ppage__error" role="alert" data-testid="doc-error">{{ error }}</p>
           <slot name="actions" :doc="doc" :run="doRun" :error-code="errorCode" :busy="busy" :can-write="canWrite" />
           <div class="ppage__actions">
-            <button v-if="editable && (linesMode !== 'custom' || isNew)" type="button" class="btn" :disabled="busy" data-testid="doc-save" @click="doSave">儲存</button>
+            <button v-if="editable && (linesMode !== 'custom' || isNew || cfg.extraBody)" type="button" class="btn" :disabled="busy" data-testid="doc-save" @click="doSave">儲存</button>
             <button v-for="a in secondary" :key="a.verb" type="button" class="btn" :disabled="busy" :data-testid="`verb-${a.verb}`" @click="doRun(a.verb)">{{ a.label }}</button>
+            <button v-for="a in otherCreates" :key="a.kind" type="button" class="btn" :disabled="busy || a.unsupported" :title="a.unsupported ? UNSUPPORTED_HINT : undefined" :data-testid="`create-${a.kind}`" @click="doCreate(a.kind)">{{ a.label }}</button>
             <button v-for="c in converts" :key="c.key" type="button" class="btn" :disabled="busy" :data-testid="`convert-${c.key}`" @click="doConvert(c)">{{ c.label }}</button>
             <button v-if="canVoid && !voiding" type="button" class="btn btn--ghost" :disabled="busy" data-testid="doc-void" @click="voiding = true">作廢</button>
           </div>

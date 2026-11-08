@@ -420,7 +420,7 @@ describe("SP2A fix wave: pages", () => {
 });
 
 describe("SP2A fix wave: master data", () => {
-  const OPTIONS = { item_types: [{ value: "goods", label: "一般商品" }, { value: "service", label: "服務或費用" }], channel_kinds: [{ value: "shopee", label: "蝦皮（後端）" }, { value: "website", label: "官網（後端）" }] };
+  const OPTIONS = { item_types: [{ value: "goods", label: "一般商品", stocked: true }, { value: "service", label: "服務或費用", stocked: false }], channel_kinds: [{ value: "shopee", label: "蝦皮（後端）" }, { value: "website", label: "官網（後端）" }] };
 
   it("item types and labels come from the backend; optional fields can be cleared", async () => {
     const item = {
@@ -454,6 +454,75 @@ describe("SP2A fix wave: master data", () => {
     const body = bodyOf(callsTo(fetchMock, "/api/v1/inventory/items/i1", "PATCH")[0]);
     expect(body).toMatchObject({ wholesale_price_minor: null, spec: null, category: null, shelf_life_days: null, safety_stock: "0", reorder_point: "10", default_supplier_id: null });
     expect(body).not.toHaveProperty("item_type");
+  });
+
+  it("stock fields follow the backend stocked flag, not hard-coded item types", async () => {
+    stubApi(
+      base("owner", {
+        "/api/v1/inventory/items?limit=50": { items: [], next_cursor: null },
+        // 「labour」不是寫死在前端的種類；沒有庫存與否完全看後端給的 stocked
+        "/api/v1/erp/options": { item_types: [{ value: "goods", label: "一般商品", stocked: true }, { value: "labour", label: "工時（後端）", stocked: false }, { value: "service", label: "服務（後端）", stocked: true }], channel_kinds: [] },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/items");
+    await settle();
+    await wrapper.get("[data-testid=item-create]").trigger("click");
+    await settle();
+    expect(wrapper.find("[data-testid=item-field-safety_stock]").exists()).toBe(true);
+    await wrapper.get("[data-testid=item-field-item_type]").setValue("labour");
+    expect(wrapper.find("[data-testid=item-field-safety_stock]").exists()).toBe(false);
+    await wrapper.get("[data-testid=item-field-item_type]").setValue("service");
+    expect(wrapper.find("[data-testid=item-field-safety_stock]").exists()).toBe(true);
+  });
+
+  it("stock fields stay hidden and unsent until the options load", async () => {
+    let release: () => void = () => undefined;
+    const pending = new Promise<void>((r) => (release = r));
+    const fetchMock = stubApi(
+      base("owner", {
+        "/api/v1/inventory/items?limit=50": { items: [], next_cursor: null },
+        "/api/v1/erp/options": async () => {
+          await pending;
+          return json(200, { item_types: [{ value: "goods", label: "一般商品", stocked: true }], channel_kinds: [] });
+        },
+        "POST /api/v1/inventory/items": { result: "i9" },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/items");
+    await settle();
+    await wrapper.get("[data-testid=item-create]").trigger("click");
+    await settle();
+    expect(wrapper.find("[data-testid=item-field-safety_stock]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=item-field-replenish]").exists()).toBe(false);
+    await wrapper.get("[data-testid=item-field-name]").setValue("鋼料");
+    await wrapper.get("[data-testid=item-form]").trigger("submit");
+    await settle();
+    const sent = bodyOf(callsTo(fetchMock, "/api/v1/inventory/items")[0]);
+    for (const k of ["lot_tracked", "safety_stock", "reorder_point", "replenish", "shelf_life_days"]) expect(sent).not.toHaveProperty(k);
+    release();
+    await settle();
+  });
+
+  it("stock fields appear once the options load", async () => {
+    let release: () => void = () => undefined;
+    const pending = new Promise<void>((r) => (release = r));
+    stubApi(
+      base("owner", {
+        "/api/v1/inventory/items?limit=50": { items: [], next_cursor: null },
+        "/api/v1/erp/options": async () => {
+          await pending;
+          return json(200, { item_types: [{ value: "goods", label: "一般商品", stocked: true }], channel_kinds: [] });
+        },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/items");
+    await settle();
+    await wrapper.get("[data-testid=item-create]").trigger("click");
+    await settle();
+    expect(wrapper.find("[data-testid=item-field-safety_stock]").exists()).toBe(false);
+    release();
+    await settle();
+    expect(wrapper.find("[data-testid=item-field-safety_stock]").exists()).toBe(true);
   });
 
   it("channel kinds come from the backend and the default warehouse is saved", async () => {

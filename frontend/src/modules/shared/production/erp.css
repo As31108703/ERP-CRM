@@ -17,3 +17,10 @@
 .erp-picker__list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); background: var(--surface); }
 .erp-picker__list button { width: 100%; text-align: left; background: none; border: 0; padding: 6px 8px; color: inherit; cursor: pointer; }
 .erp-void { padding: 10px 12px; border-left: 3px solid var(--warn, var(--danger)); display: grid; gap: 8px; }
+.erp-field--bad input, .erp-field--bad textarea, .erp-field--bad select { border-color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
+/* 窄螢幕（手機）時明細表橫向捲動，輸入框保留可讀的寬度，不擠成一兩個字寬 */
+.erp-scroll { overflow-x: auto; max-width: 100%; }
+@media (max-width: 760px) {
+  .erp-scroll .erp-lines input:not([type="checkbox"]), .erp-scroll .erp-lines select { min-width: 7em; }
+  .erp-scroll .erp-lines th, .erp-scroll .erp-lines td { white-space: nowrap; }
+}

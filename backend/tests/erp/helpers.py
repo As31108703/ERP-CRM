@@ -41,6 +41,12 @@ PRICE_RULES = "/api/v1/retail/price-rules"
 STORE_SALES = "/api/v1/retail/store-sales"
 IMPORTS = "/api/v1/imports"
 PERIODS = "/api/v1/costing/periods"
+BOMS = "/api/v1/manufacturing/boms"
+WORK_ORDERS = "/api/v1/manufacturing/work-orders"
+ISSUES = "/api/v1/manufacturing/issues"
+MAT_RETURNS = "/api/v1/manufacturing/returns"
+FG_RECEIPTS = "/api/v1/manufacturing/fg-receipts"
+DAILY_REPORT = "/api/v1/manufacturing/daily-report"
 
 
 class ErpUser(User):
@@ -269,6 +275,55 @@ class ErpUser(User):
         res = self.verb(SALES_RETURNS, rid, "post")
         assert res.status_code == 200, res.text
         return rid
+
+    # --- 製造（第二段 Task 1） ----------------------------------------------------------
+
+    def bom(
+        self,
+        item_id: str,
+        lines: list[dict[str, Any]],
+        *,
+        base_qty: str = "1",
+        activate: bool = True,
+    ) -> str:
+        """建立 BOM（`lines` 是 `{component_item_id, qty, …}`），預設一併啟用；回傳 BOM id。"""
+        bom_id = self.create_doc(BOMS, {"item_id": item_id, "base_qty": base_qty, "lines": lines})
+        if activate:
+            res = self.verb(BOMS, bom_id, "activate")
+            assert res.status_code == 200, res.text
+        return bom_id
+
+    # --- 工單與領料（第二段 Task 3） ----------------------------------------------------
+
+    def work_order(self, item_id: str, qty: str, *, release: bool = True, **fields: Any) -> str:
+        """建立工單（`fields` 是其他表頭欄位，例如 `materials`），預設一併下達；回傳工單 id。"""
+        wo = self.create_doc(WORK_ORDERS, {"item_id": item_id, "planned_qty": qty, **fields})
+        if release:
+            res = self.verb(WORK_ORDERS, wo, "release")
+            assert res.status_code == 200, res.text
+        return wo
+
+    def issue(self, wo_id: str, lines: list[dict[str, Any]] | None = None) -> str:
+        """由工單建立領料單並過帳；`lines` 為 None 時用工單帶入的數量。回傳領料單 id。"""
+        body: dict[str, Any] = {"source_kind": "mfg_work_order", "source_id": wo_id}
+        if lines is not None:
+            body["lines"] = lines
+        doc_id = self.create_doc(ISSUES, body)
+        res = self.verb(ISSUES, doc_id, "post")
+        assert res.status_code == 200, res.text
+        return doc_id
+
+    # --- 完工入庫（第二段 Task 5） ------------------------------------------------------
+
+    def fg_receipt(self, wo_id: str, qty: str, *, hours: str | None = None, **fields: Any) -> str:
+        """由工單建立完工入庫單並過帳（`fields` 是其他表頭欄位，例如 `lot_no`）；回傳單據 id。"""
+        body: dict[str, Any] = {"source_kind": "mfg_work_order", "source_id": wo_id, "qty": qty}
+        if hours is not None:
+            body["labor_hours"] = hours
+        doc_id = self.create_doc(FG_RECEIPTS, {**body, **fields})
+        res = self.verb(FG_RECEIPTS, doc_id, "post")
+        assert res.status_code == 200, res.text
+        return doc_id
 
 
 @contextmanager

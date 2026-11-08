@@ -3,7 +3,7 @@ import { computed, nextTick, ref } from "vue";
 import type { EditableLine, LineColumn, WarehouseOut } from "../../../api/types";
 import { authErrorMessage } from "../../../lib/authErrors";
 import { matchItems } from "./docApi";
-import { blankLine } from "./lines";
+import { applyMatch, blankLine, enterToNextCell, pastedRows } from "./lines";
 import { isQty } from "./qty";
 import "./erp.css";
 
@@ -43,25 +43,14 @@ function onItemInput(i: number, text: string): void {
 }
 
 function onKeydown(e: KeyboardEvent): void {
-  if (e.key !== "Enter") return;
-  e.preventDefault();
-  const cells = Array.from(root.value?.querySelectorAll<HTMLElement>("[data-cell]") ?? []);
-  const at = cells.indexOf(e.target as HTMLElement);
-  const next = cells[at + 1];
-  if (next) return next.focus();
-  emit("update:modelValue", [...lines.value, blankLine()]);
-  void nextTick(() => {
-    const all = Array.from(root.value?.querySelectorAll<HTMLElement>("[data-cell]") ?? []);
-    all[at + 1]?.focus();
-  });
+  enterToNextCell(e, root.value, () => emit("update:modelValue", [...lines.value, blankLine()]), nextTick);
 }
 
 async function onPaste(e: ClipboardEvent, start: number): Promise<void> {
-  const text = e.clipboardData?.getData("text") ?? "";
-  if (!/[\t\n]/.test(text)) return;
+  const rows = pastedRows(e.clipboardData?.getData("text") ?? "");
+  if (rows === null) return;
   e.preventDefault();
   error.value = "";
-  const rows = text.split(/\r?\n/).filter((r) => r.trim() !== "").map((r) => r.split("\t").map((c) => c.trim()));
   if (!rows.length) return;
   let matches: Awaited<ReturnType<typeof matchItems>> = {};
   try {
@@ -74,15 +63,9 @@ async function onPaste(e: ClipboardEvent, start: number): Promise<void> {
   rows.forEach((cols, k) => {
     const idx = start + k;
     const line: EditableLine = { ...(next[idx] ?? blankLine()), text: cols[0] ?? "", item_id: null, invalid: false, hint: undefined };
-    const hit = matches[cols[0]];
-    if (hit && !hit.archived) {
-      line.item_id = hit.item_id;
-      line.item_type = hit.item_type;
-      line.tax_type = hit.tax_type;
-    } else {
-      line.invalid = true;
-      line.hint = hit ? "這個商品已經封存" : "找不到這個編號或條碼";
-    }
+    const m = applyMatch(matches[cols[0]]);
+    Object.assign(line, { item_id: m.item_id, invalid: m.invalid, hint: m.hint });
+    if (m.match) Object.assign(line, { item_type: m.match.item_type, tax_type: m.match.tax_type });
     props.columns.forEach((c, ci) => {
       const v = cols[ci + 1];
       if (v !== undefined) (line as unknown as Record<string, string>)[c.key] = v;

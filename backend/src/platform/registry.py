@@ -35,7 +35,7 @@ PRODUCTION_MODULE_DEPENDENCIES: dict[str, list[str]] = {
     "purchasing": ["inventory", "crm"],
     "sales": ["inventory", "crm"],
     "retail": ["inventory", "sales"],
-    "manufacturing": ["inventory"],
+    "manufacturing": ["inventory", "purchasing"],
 }
 
 

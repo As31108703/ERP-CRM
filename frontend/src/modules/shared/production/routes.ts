@@ -7,7 +7,7 @@ export interface ErpRoute {
   component: () => Promise<unknown>;
 }
 
-export type ErpGroup = "inventory" | "purchasing" | "sales" | "retail" | "costing";
+export type ErpGroup = "inventory" | "purchasing" | "sales" | "retail" | "manufacturing" | "costing";
 
 export interface ErpNavItem {
   key: string;
@@ -47,6 +47,18 @@ export const ERP_ROUTES: ErpRoute[] = [
   { path: "/erp/inventory/ledger/print", name: "erp-inv-ledger-print", title: "存貨明細帳列印", permission: "inventory:read", module: "inventory", component: () => import("../../costing/production/LedgerPrint.vue") },
   { path: "/erp/inventory/ledger", name: "erp-inv-ledger", title: "存貨明細帳", permission: "inventory:read", module: "inventory", component: () => import("../../costing/production/InventoryLedgerPage.vue") },
   { path: "/erp/events", name: "erp-events", title: "會計事件", permission: "cost:read", module: "inventory", component: () => import("../../company/EventsPage.vue") },
+  { path: "/erp/manufacturing/boms", name: "erp-mfg-boms", title: "BOM", permission: "manufacturing:read", module: "manufacturing", component: () => import("../../manufacturing/production/BomListPage.vue") },
+  { path: "/erp/manufacturing/boms/:id", name: "erp-mfg-bom", title: "BOM", permission: "manufacturing:read", module: "manufacturing", component: () => import("../../manufacturing/production/BomPage.vue") },
+  { path: "/erp/manufacturing/explode", name: "erp-mfg-explode", title: "BOM 展開", permission: "manufacturing:read", module: "manufacturing", component: () => import("../../manufacturing/production/BomExplodePage.vue") },
+  { path: "/erp/manufacturing/work-orders/:id?", name: "erp-mfg-work-orders", title: "工單", permission: "manufacturing:read", module: "manufacturing", component: () => import("../../manufacturing/production/WorkOrderPage.vue") },
+  { path: "/erp/manufacturing/issues/:id?", name: "erp-mfg-issues", title: "領料單", permission: "manufacturing:read", module: "manufacturing", component: () => import("../../manufacturing/production/IssuePage.vue") },
+  { path: "/erp/manufacturing/returns/:id?", name: "erp-mfg-returns", title: "退料單", permission: "manufacturing:read", module: "manufacturing", component: () => import("../../manufacturing/production/MaterialReturnPage.vue") },
+  { path: "/erp/manufacturing/fg-receipts/:id?", name: "erp-mfg-fg-receipts", title: "完工入庫", permission: "manufacturing:read", module: "manufacturing", component: () => import("../../manufacturing/production/FgReceiptPage.vue") },
+  { path: "/erp/manufacturing/mrp", name: "erp-mfg-mrp", title: "物料需求規劃", permission: "manufacturing:read", module: "manufacturing", component: () => import("../../manufacturing/production/MrpPage.vue") },
+  { path: "/erp/manufacturing/wip-ledger/print", name: "erp-mfg-wip-ledger-print", title: "在製品明細帳列印", permission: "cost:read", module: "manufacturing", component: () => import("../../manufacturing/production/WipLedgerPrint.vue") },
+  { path: "/erp/manufacturing/wip-ledger", name: "erp-mfg-wip-ledger", title: "在製品明細帳", permission: "cost:read", module: "manufacturing", component: () => import("../../manufacturing/production/WipLedgerPage.vue") },
+  { path: "/erp/manufacturing/daily-report/print", name: "erp-mfg-daily-report-print", title: "生產日報表列印", permission: "manufacturing:read", module: "manufacturing", component: () => import("../../manufacturing/production/DailyReportPrint.vue") },
+  { path: "/erp/manufacturing/daily-report", name: "erp-mfg-daily-report", title: "生產日報表", permission: "manufacturing:read", module: "manufacturing", component: () => import("../../manufacturing/production/DailyReportPage.vue") },
 ];
 
 export const ERP_NAV: ErpNavItem[] = [
@@ -75,6 +87,15 @@ export const ERP_NAV: ErpNavItem[] = [
   { key: "erp-cst-close", label: "成本結算", to: "/erp/costing/close", permission: "cost:read", module: "inventory", group: "costing" },
   { key: "erp-inv-ledger", label: "存貨明細帳", to: "/erp/inventory/ledger", permission: "inventory:read", module: "inventory", group: "costing" },
   { key: "erp-events", label: "會計事件", to: "/erp/events", permission: "cost:read", module: "inventory", group: "costing" },
+  { key: "erp-mfg-boms", label: "BOM", to: "/erp/manufacturing/boms", permission: "manufacturing:read", module: "manufacturing", group: "manufacturing" },
+  { key: "erp-mfg-explode", label: "BOM 展開", to: "/erp/manufacturing/explode", permission: "manufacturing:read", module: "manufacturing", group: "manufacturing" },
+  { key: "erp-mfg-work-orders", label: "工單", to: "/erp/manufacturing/work-orders", permission: "manufacturing:read", module: "manufacturing", group: "manufacturing" },
+  { key: "erp-mfg-issues", label: "領料單", to: "/erp/manufacturing/issues", permission: "manufacturing:read", module: "manufacturing", group: "manufacturing" },
+  { key: "erp-mfg-returns", label: "退料單", to: "/erp/manufacturing/returns", permission: "manufacturing:read", module: "manufacturing", group: "manufacturing" },
+  { key: "erp-mfg-fg-receipts", label: "完工入庫", to: "/erp/manufacturing/fg-receipts", permission: "manufacturing:read", module: "manufacturing", group: "manufacturing" },
+  { key: "erp-mfg-mrp", label: "物料需求規劃", to: "/erp/manufacturing/mrp", permission: "manufacturing:read", module: "manufacturing", group: "manufacturing" },
+  { key: "erp-mfg-daily-report", label: "生產日報表", to: "/erp/manufacturing/daily-report", permission: "manufacturing:read", module: "manufacturing", group: "manufacturing" },
+  { key: "erp-mfg-wip-ledger", label: "在製品明細帳", to: "/erp/manufacturing/wip-ledger", permission: "cost:read", module: "manufacturing", group: "costing" },
 ];
 
 export const ERP_GROUP_LABELS: Record<ErpGroup, { title: string; code: string }> = {
@@ -82,6 +103,7 @@ export const ERP_GROUP_LABELS: Record<ErpGroup, { title: string; code: string }>
   purchasing: { title: "採購", code: "PUR" },
   sales: { title: "銷售", code: "SAL" },
   retail: { title: "零售", code: "RTL" },
+  manufacturing: { title: "製造", code: "MFG" },
   costing: { title: "成本", code: "CST" },
 };
 
@@ -103,6 +125,11 @@ export const DOC_PATHS: Record<string, string> = {
   sal_shipment: "/erp/sales/shipments",
   sal_return: "/erp/sales/returns",
   rtl_store_sale: "/erp/retail/store-sales",
+  mfg_bom: "/erp/manufacturing/boms",
+  mfg_work_order: "/erp/manufacturing/work-orders",
+  mfg_issue: "/erp/manufacturing/issues",
+  mfg_material_return: "/erp/manufacturing/returns",
+  mfg_fg_receipt: "/erp/manufacturing/fg-receipts",
 };
 
 export function docPath(kind: string, id: string): string | null {

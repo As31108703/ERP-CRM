@@ -39,6 +39,18 @@ import "../src/modules/costing/production/CostClosePage.vue";
 import "../src/modules/costing/production/InventoryLedgerPage.vue";
 import "../src/modules/costing/production/LedgerPrint.vue";
 import "../src/modules/company/EventsPage.vue";
+import "../src/modules/manufacturing/production/BomListPage.vue";
+import "../src/modules/manufacturing/production/BomPage.vue";
+import "../src/modules/manufacturing/production/BomExplodePage.vue";
+import "../src/modules/manufacturing/production/WorkOrderPage.vue";
+import "../src/modules/manufacturing/production/IssuePage.vue";
+import "../src/modules/manufacturing/production/MaterialReturnPage.vue";
+import "../src/modules/manufacturing/production/FgReceiptPage.vue";
+import "../src/modules/manufacturing/production/MrpPage.vue";
+import "../src/modules/manufacturing/production/WipLedgerPage.vue";
+import "../src/modules/manufacturing/production/WipLedgerPrint.vue";
+import "../src/modules/manufacturing/production/DailyReportPage.vue";
+import "../src/modules/manufacturing/production/DailyReportPrint.vue";
 
 export { C1, C2 };
 export const F1 = "33333333-3333-4333-8333-333333333333";
@@ -48,11 +60,14 @@ export const ME = "a1";
 const ERP_ALL = ["inventory:read", "purchasing:read", "sales:read", "retail:read"];
 const PERMS: Record<string, string[]> = {
   owner: ["audit:read", "company:manage", "company:manage_engagements", "company:manage_members", "company:read", "crm:read", "crm:write", "guide:write", ...ERP_ALL, "inventory:write", "inventory:manage", "purchasing:write", "sales:write", "sales:ship", "retail:write", "manufacturing:read", "manufacturing:write", "cost:read", "cost:close"],
-  accountant: ["audit:read", "company:manage_engagements", "company:read", "crm:read", "crm:write", "guide:write", ...ERP_ALL, "inventory:manage", "purchasing:write", "sales:write", "retail:write", "cost:read", "cost:close"],
+  accountant: ["audit:read", "company:manage_engagements", "company:read", "crm:read", "crm:write", "guide:write", ...ERP_ALL, "inventory:manage", "purchasing:write", "sales:write", "retail:write", "manufacturing:read", "cost:read", "cost:close"],
   sales: ["company:read", "crm:read", "crm:write", "guide:write", ...ERP_ALL.filter((p) => p !== "purchasing:read"), "sales:write", "sales:ship", "retail:write"],
-  warehouse: ["company:read", "crm:read", "guide:write", ...ERP_ALL, "inventory:write", "purchasing:write", "sales:ship"],
-  bookkeeper: ["audit:read", "company:read", "crm:read", ...ERP_ALL, "cost:read", "cost:close"],
+  warehouse: ["company:read", "crm:read", "guide:write", ...ERP_ALL, "inventory:write", "purchasing:write", "sales:ship", "manufacturing:read", "manufacturing:write"],
+  bookkeeper: ["audit:read", "company:read", "crm:read", ...ERP_ALL, "manufacturing:read", "cost:read", "cost:close"],
 };
+
+/** 啟用製造模組的公司（製造依賴庫存與採購）。 */
+export const MFG_MODULES = ["crm", "inventory", "purchasing", "sales", "manufacturing"];
 
 export function roleView(role: keyof typeof PERMS, companyId = C1, csrf = "csrf-view", modules: string[] = ["crm"]) {
   return {

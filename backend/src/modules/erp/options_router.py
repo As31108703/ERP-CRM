@@ -1,16 +1,21 @@
 """選項清單（`GET /api/v1/erp/options`，`company:read`），只在正式模式掛上。
 
 前端的下拉選單與顯示名稱都取自後端自己的定義，不在前端另存對照表：
-`{"item_types": [{value, label}], "ledger_item_types": [{value, label}],
-"channel_kinds": [{value, label}]}`。
+`{"item_types": [{value, label, stocked}], "ledger_item_types": [{value, label, stocked}],
+"channel_kinds": [{value, label}], "tax_types": [{value, label}],
+"replenish_kinds": [{value, label}]}`。
+`stocked` 表示該種類有庫存（`bundles.STOCKED_TYPES`；勞務、組合商品沒有）。
 商品種類的半成品、製成品只有啟用製造模組的公司才列出。`ledger_item_types` 是存貨明細帳
 可篩選的商品種類：只有有庫存的種類（`bundles.STOCKED_TYPES`，與明細帳的檢查同一份定義）。
+`tax_types` 是稅別（`core.tax.TAX_TYPE_LABELS`，與單據、商品接受的稅別同一份定義）。
+`replenish_kinds` 是補貨方式（`items.REPLENISH_LABELS`，與商品接受的補貨方式同一份定義）。
 """
 
 from typing import Any
 
 from fastapi import APIRouter, Depends
 
+from src.core.tax import TAX_TYPE_LABELS
 from src.modules.erp.inventory import bundles, items
 from src.modules.erp.sales import channels
 from src.platform.context import CommandContext
@@ -26,7 +31,7 @@ def read_options(ctx: CommandContext = Depends(company_read("company:read"))) ->
     company = ctx.require_workspace()
     making = MANUFACTURING in company.modules
     item_types = [
-        {"value": value, "label": label}
+        {"value": value, "label": label, "stocked": value in bundles.STOCKED_TYPES}
         for value, label in items.ITEM_TYPE_LABELS.items()
         if making or value not in items.MANUFACTURING_TYPES
     ]
@@ -35,5 +40,9 @@ def read_options(ctx: CommandContext = Depends(company_read("company:read"))) ->
         "ledger_item_types": [t for t in item_types if t["value"] in bundles.STOCKED_TYPES],
         "channel_kinds": [
             {"value": value, "label": label} for value, label in channels.KIND_LABELS.items()
+        ],
+        "tax_types": [{"value": value, "label": label} for value, label in TAX_TYPE_LABELS.items()],
+        "replenish_kinds": [
+            {"value": value, "label": label} for value, label in items.REPLENISH_LABELS.items()
         ],
     }

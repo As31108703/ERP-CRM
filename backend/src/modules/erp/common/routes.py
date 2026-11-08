@@ -190,9 +190,13 @@ def _alternative_action(prefix: str, alternative: dict[str, Any]) -> str | None:
     return None
 
 
-def gate_actions(ctx: CommandContext, res: DocResource, data: dict[str, Any]) -> dict[str, Any]:
-    """只留下目前身分能執行的動作（前端只依有沒有動作顯示按鈕，不另外對照權限）。"""
-    prefix = res.action_prefix
+def gate_actions(
+    ctx: CommandContext, res: DocResource | str, data: dict[str, Any]
+) -> dict[str, Any]:
+    """只留下目前身分能執行的動作（前端只依有沒有動作顯示按鈕，不另外對照權限）。
+
+    `res` 是單據資源，或不是單據的資料（例如 BOM）的命令前綴。"""
+    prefix = res if isinstance(res, str) else res.action_prefix
     action = data.get("next_action")
     if action is not None and not may_run(ctx, f"{prefix}.{action['verb']}"):
         data["next_action"] = None

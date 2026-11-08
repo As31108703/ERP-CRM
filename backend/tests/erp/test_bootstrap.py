@@ -86,6 +86,7 @@ def test_bootstrap_registers_everything():
         "purchasing",
         "sales",
         "retail",
+        "manufacturing",
         "crm",
     ]
 

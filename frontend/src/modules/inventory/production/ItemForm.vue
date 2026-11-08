@@ -40,7 +40,7 @@ const f = reactive({
   default_supplier_id: props.item?.default_supplier_id ?? "",
 });
 const supplierName = ref<string | null>(null);
-const { options } = useErpOptions();
+const { options, loaded: optionsLoaded, failed: optionsFailed } = useErpOptions();
 /** 商品種類選項：後端給的清單；修改既有商品時一定包含它目前的種類（以輸出的名稱顯示）。 */
 const typeOptions = computed(() => {
   const list = [...options.value.item_types];
@@ -73,7 +73,13 @@ const bundle = ref<{ key: number; id: string | null; text: string; qty: string }
 );
 let nextKey = 100;
 const error = ref("");
-const stocked = computed(() => f.item_type !== "service" && f.item_type !== "bundle");
+/**
+ * 有沒有庫存取自後端選項的 `stocked`。選項還沒讀到或讀取失敗時（`stockKnown` 為 false）不顯示庫存相關欄位，
+ * 儲存時也不送這些欄位（不會把既有商品的批號管理等設定改掉，也不會替勞務商品送出安全存量）。
+ * 讀到之後清單沒有這個種類時（例如停用製造模組後的半成品）當作有庫存。
+ */
+const stockKnown = computed(() => optionsLoaded.value && !optionsFailed.value);
+const stocked = computed(() => stockKnown.value && options.value.item_types.find((o) => o.value === f.item_type)?.stocked !== false);
 
 function addLine(): void {
   bundle.value.push({ key: nextKey++, id: null, text: "", qty: "1" });
@@ -82,7 +88,7 @@ if (f.item_type === "bundle" && bundle.value.length === 0) addLine();
 
 function onType(): void {
   if (f.item_type === "bundle" && bundle.value.length === 0) addLine();
-  if (!stocked.value) f.lot_tracked = false;
+  if (stockKnown.value && !stocked.value) f.lot_tracked = false;
 }
 
 function body(): Record<string, unknown> | string {
@@ -91,8 +97,8 @@ function body(): Record<string, unknown> | string {
     tax_type: f.tax_type,
     barcode: f.barcode.trim() || null,
     allow_fraction: f.allow_fraction,
-    lot_tracked: stocked.value && f.lot_tracked,
   };
+  if (stockKnown.value) b.lot_tracked = stocked.value && f.lot_tracked;
   if (!b.name) return "請填寫商品名稱。";
   if (f.code.trim()) b.code = f.code.trim();
   if (f.stock_unit.trim()) b.stock_unit = f.stock_unit.trim();
@@ -124,7 +130,7 @@ function body(): Record<string, unknown> | string {
   if (stocked.value && f.lot_tracked) {
     if (days !== "" && (!/^\d+$/.test(days) || Number(days) < 1 || Number(days) > 36500)) return "保存期限請填 1 到 36500 的整數天數。";
     b.shelf_life_days = days === "" ? null : Number(days);
-  } else if (props.item?.shelf_life_days != null) b.shelf_life_days = null;
+  } else if (stockKnown.value && props.item?.shelf_life_days != null) b.shelf_life_days = null;
   if (f.item_type === "bundle") {
     const lines = bundle.value.filter((l) => l.id || l.text);
     if (lines.length === 0 || lines.some((l) => !l.id)) return "組合商品要選好每一個組成商品。";
@@ -165,6 +171,7 @@ async function submit(): Promise<void> {
         <option v-for="o in typeOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
       </select>
       <span v-if="item" class="field__hint">商品種類建立後不能更改。</span>
+      <span v-if="optionsFailed" class="field__hint" data-testid="item-options-failed">讀不到商品種類的設定，庫存相關欄位暫時不顯示，也不會變更；請重新整理後再試。</span>
     </label>
     <label class="field">
       <span class="field__label">單位</span>
@@ -199,18 +206,14 @@ async function submit(): Promise<void> {
       <label class="field">
         <span class="field__label">稅別</span>
         <select v-model="f.tax_type" data-testid="item-field-tax_type">
-          <option value="taxable">應稅</option>
-          <option value="zero_rated">零稅率</option>
-          <option value="exempt">免稅</option>
+          <option v-for="t in options.tax_types" :key="t.value" :value="t.value">{{ t.label }}</option>
         </select>
       </label>
       <label v-if="stocked" class="field">
         <span class="field__label">補貨方式</span>
         <select v-model="f.replenish" data-testid="item-field-replenish">
           <option value="">（依商品種類預設）</option>
-          <option value="buy">外購</option>
-          <option value="make">自製</option>
-          <option value="subcontract">委外加工</option>
+          <option v-for="k in options.replenish_kinds" :key="k.value" :value="k.value">{{ k.label }}</option>
         </select>
       </label>
       <label class="field">

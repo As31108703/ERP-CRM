@@ -4,14 +4,18 @@ import re
 from datetime import timedelta
 
 import pytest
+from fastapi.routing import APIRoute
 from sqlalchemy import Engine, create_engine, text
+from starlette.routing import Match
 
+from src.app import ROUTERS as SIMULATION_ROUTERS
 from src.config.settings import MailConfig, Settings
 from src.core import clock
 from src.core.problem import Problem
 from src.modules.administration import router as administration_router
 from src.modules.catalog.templates import resolve_modules
 from src.modules.crm import router as crm_router
+from src.modules.erp.routers import ROUTERS as ERP_ROUTERS
 from src.modules.inventory import router as inventory_router
 from src.modules.learning.service import _ACTIONS as LEARNING_ACTIONS
 from src.modules.manufacturing import router as manufacturing_router
@@ -166,7 +170,7 @@ HIDDEN_ROUTES = [
     ("POST", "/api/v1/sales/orders"),
     ("POST", "/api/v1/inventory/products"),
     ("POST", "/api/v1/services"),
-    ("POST", "/api/v1/manufacturing/boms"),
+    ("POST", "/api/v1/manufacturing/work-orders/x/reserve"),
     ("POST", "/api/v1/projects/tasks"),
 ]
 # 子專案 2 起正式模式開放商機（§5.8）：不再屬於正式模式隱藏的路由，模擬模式的行為照舊
@@ -175,6 +179,80 @@ DEAL_ROUTES = [
     ("PATCH", "/api/v1/crm/deals/x"),
     ("POST", "/api/v1/crm/deals/x/followups"),
 ]
+# 子專案 2 第二段起正式模式開放製造（§5.9）：BOM 與模擬版同路徑，由正式版處理；模擬模式照舊
+MFG_ROUTES = [
+    ("POST", "/api/v1/manufacturing/boms"),
+    ("POST", "/api/v1/manufacturing/work-orders"),
+    ("POST", "/api/v1/manufacturing/work-orders/x/complete"),
+]
+# 正式模式下正式版與模擬版方法相同、路徑重疊的路由（正式版先掛，由正式版處理）。
+# 這是測試的斷言值：新增重疊時這裡會失敗，提醒確認正式版仍然先掛
+INTENDED_OVERLAPS = {
+    ("POST", "/api/v1/manufacturing/boms"),
+    ("POST", "/api/v1/manufacturing/work-orders"),
+    ("POST", "/api/v1/manufacturing/work-orders/{doc_id}/complete"),
+}
+
+
+def _flatten(routes) -> list[APIRoute]:
+    """依比對順序展開的 APIRoute；FastAPI 把 `include_router` 掛上的 router 包成一個項目
+    （`original_router`，本 app 都沒有另加 prefix），依掛上的順序比對。"""
+    out: list[APIRoute] = []
+    for route in routes:
+        inner = getattr(route, "original_router", None)
+        if inner is not None:
+            assert route.include_context.prefix == ""
+            out.extend(_flatten(inner.routes))
+        elif isinstance(route, APIRoute):
+            out.append(route)
+    return out
+
+
+def _api_routes(app) -> list[APIRoute]:
+    return _flatten(app.router.routes)
+
+
+def _first_match(routes: list[APIRoute], method: str, path: str) -> APIRoute | None:
+    scope = {"type": "http", "method": method, "path": path, "root_path": ""}
+    for route in routes:
+        if route.matches(scope)[0] == Match.FULL:
+            return route
+    return None
+
+
+def _sample_path(path: str) -> str:
+    """路徑參數換成一段固定文字，得到這條路由會處理的實際網址。"""
+    return re.sub(r"\{[^}]+\}", "x", path)
+
+
+def test_production_routes_not_shadowed(make_prod_client, client):
+    """正式模式：每條正式版路由的網址都由正式版自己處理（不被先掛的模擬版遮住），
+    重疊的只有 `INTENDED_OVERLAPS`；模擬模式完全沒有掛正式版的路由。"""
+    erp = [r for router in ERP_ROUTERS for r in router.routes if isinstance(r, APIRoute)]
+    erp_endpoints = {r.endpoint for r in erp}
+    prod_routes = _api_routes(make_prod_client().app)
+    simulation = [r for r in prod_routes if r.endpoint not in erp_endpoints]
+    overlaps: set[tuple[str, str]] = set()
+    for route in erp:
+        for method in route.methods:
+            sample = _sample_path(route.path)
+            found = _first_match(prod_routes, method, sample)
+            assert found is not None and found.endpoint is route.endpoint, (method, route.path)
+            if _first_match(simulation, method, sample) is not None:
+                overlaps.add((method, route.path))
+    assert overlaps == INTENDED_OVERLAPS
+
+    sim_routes = _api_routes(client.app)
+    assert not any(r.endpoint in erp_endpoints for r in sim_routes)
+    expected = [
+        (r.path, sorted(r.methods))
+        for router in SIMULATION_ROUTERS
+        for r in router.routes
+        if isinstance(r, APIRoute)
+    ]
+    mounted = [(r.path, sorted(r.methods)) for r in sim_routes]
+    # 測試用的 app 另外在最後掛了測試專用的 router
+    assert mounted[: len(expected)] == expected
 
 
 @pytest.mark.parametrize(("method", "path"), HIDDEN_ROUTES)
@@ -195,6 +273,7 @@ def test_simulation_only_routes_hidden_in_production(make_prod_client, method: s
         ("PATCH", "/api/v1/crm/contacts/x"),
         ("POST", "/api/v1/guide/skip"),
         *DEAL_ROUTES,
+        *MFG_ROUTES,
     ],
 )
 def test_production_routes_reach_pipeline(
@@ -224,7 +303,11 @@ def test_production_routes_reach_pipeline(
 @pytest.mark.parametrize(
     ("method", "path", "status", "code"),
     [
-        *((m, p, 403, "origin_invalid") for m, p in (*HIDDEN_ROUTES, *DEAL_ROUTES) if m != "GET"),
+        *(
+            (m, p, 403, "origin_invalid")
+            for m, p in (*HIDDEN_ROUTES, *DEAL_ROUTES, *MFG_ROUTES)
+            if m != "GET"
+        ),
         ("GET", "/api/v1/backup/export", 409, "workspace_missing"),
         ("GET", "/api/v1/reports", 409, "workspace_missing"),
         ("GET", "/api/v1/workbench", 409, "workspace_missing"),
@@ -276,7 +359,7 @@ def test_production_templates_limited(make_prod_client):
     modules = {t["id"]: t["modules"] for t in body["items"]}
     assert modules == {
         "retail": ["inventory", "purchasing", "sales", "retail", "crm"],
-        "manufacturing": ["inventory", "purchasing", "sales", "crm"],
+        "manufacturing": ["inventory", "purchasing", "sales", "manufacturing", "crm"],
     }
 
 

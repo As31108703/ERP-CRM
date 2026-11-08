@@ -495,6 +495,8 @@ export interface DocOut {
   next_action: { verb: string; label: string } | null;
   /** 主要動作以外、目前身分可以執行的動作（後端已過濾）。 */
   secondary_actions?: { verb: string; label: string }[];
+  /** 由這張單據建立下游單據（例如工單的領料、完工入庫；後端已過濾）。 */
+  create_actions?: CreateAction[];
   /** 狀態名稱（後端自己的狀態定義）。 */
   status_label?: string | null;
   [field: string]: unknown;
@@ -627,4 +629,216 @@ export interface LineColumn {
   key: "qty" | "unit_price" | "note" | "allowance";
   label: string;
   kind?: "qty" | "money" | "text";
+}
+
+// ── 正式版製造（子專案 2B） ──
+
+/** 由工單建立下游單據的動作（後端已依目前身分過濾）。`kind` 是新單據的種類，例如 `mfg_fg_receipt`。 */
+export interface CreateAction {
+  kind: string;
+  label: string;
+}
+
+export interface BomLineOut {
+  id?: string;
+  line_no?: number;
+  component_item_id: string;
+  code?: string | null;
+  name?: string | null;
+  unit?: string | null;
+  qty: string;
+  scrap_pct: string;
+  backflush: boolean;
+  notes: string | null;
+}
+
+/** `GET /api/v1/manufacturing/boms/{id}`；清單列是同樣的表頭（沒有 `lines`）。 */
+export interface BomOut {
+  id: string;
+  item_id: string;
+  item_code?: string | null;
+  item_name?: string | null;
+  item_unit?: string | null;
+  version: number;
+  base_qty: string;
+  status: string;
+  status_label?: string | null;
+  notes: string | null;
+  activated_at?: string | null;
+  row_version: number;
+  lines?: BomLineOut[];
+  next_action?: { verb: string; label: string } | null;
+  secondary_actions?: { verb: string; label: string }[];
+}
+
+export interface BomListRow {
+  id: string;
+  item_id: string;
+  item_code?: string | null;
+  item_name?: string | null;
+  version: number;
+  status: string;
+  status_label?: string | null;
+}
+
+/** BOM 展開的節點；`estimated_*` 只在有 `cost:read` 時出現。 */
+export interface ExplodeNode {
+  item_id: string;
+  code: string;
+  name: string;
+  unit: string;
+  qty: string;
+  level: number;
+  bom_id: string | null;
+  bom_version: number | null;
+  children: ExplodeNode[];
+  estimated_unit_cost_minor?: number | null;
+  estimated_source?: string | null;
+}
+
+export interface ExplodeTotal {
+  item_id: string;
+  code: string;
+  name: string;
+  unit: string;
+  qty: string;
+  estimated_minor?: number | null;
+}
+
+export interface ExplodeResult {
+  root: ExplodeNode;
+  totals: ExplodeTotal[];
+}
+
+/** 工單用料（`mfg_wo_material`）。 */
+export interface WoMaterialOut {
+  id: string;
+  line_no?: number;
+  item_id: string;
+  item_code?: string | null;
+  item_name?: string | null;
+  unit?: string | null;
+  line_qty: string;
+  base_qty: string;
+  scrap_pct: string;
+  backflush: boolean;
+  required_qty: string;
+  issued_qty: string;
+  returned_qty: string;
+  sent_qty: string;
+  notes?: string | null;
+  /** 這張工單領出、還沒退回的批號與可退量（不是批號商品或委外工單時是空清單）。 */
+  returnable_lots?: ReturnableLot[];
+}
+
+export interface ReturnableLot { lot_no: string | null; qty: string }
+
+/** MRP 建議的一列（`GET /api/v1/manufacturing/mrp/runs/latest`）。`kind` 是補貨方式：`buy`、`make`、`subcontract`。 */
+export interface MrpLine {
+  id: string;
+  kind: string;
+  /** 種類的白話名稱（後端的補貨方式名稱） */
+  kind_label?: string | null;
+  item_id: string;
+  code?: string | null;
+  name?: string | null;
+  unit?: string | null;
+  qty: string;
+  due_date: string | null;
+  release_date: string | null;
+  late: boolean;
+  supplier_id?: string | null;
+  supplier_name?: string | null;
+  reason: string;
+  /** 還沒下達或確認的草稿（不計入供給），只提示。 */
+  drafts: { kind: string; doc_no: string }[];
+  /** 已轉成的單據；`kind` 是單據種類（例如 `pur_order`、`mfg_work_order`）。 */
+  converted: { kind: string; id: string; doc_no: string } | null;
+}
+
+export interface MrpRun {
+  id: string;
+  run_at: string;
+  run_by_name?: string | null;
+  /** 計算後公司又有新的異動（庫存或訂單變了）。 */
+  stale: boolean;
+  lines: MrpLine[];
+}
+
+/** 工單成本的四欄（金額皆為分）。 */
+export interface CostColumns {
+  material: number;
+  labor: number;
+  overhead: number;
+  subcontract: number;
+}
+
+/** 成本結算預覽的工單成本列（`preview.work_orders`）。 */
+export interface WoCostRow {
+  work_order_id: string;
+  doc_no: string;
+  item_id?: string;
+  item_name?: string | null;
+  open: CostColumns;
+  in: CostColumns;
+  out: CostColumns;
+  loss_minor: number;
+  end: CostColumns;
+  fg_qty?: string;
+  hours?: string;
+  /** 本月沒有完工入庫而轉為生產損失時的說明（後端文字）。 */
+  notice?: string | null;
+}
+
+export interface CostAllocation {
+  basis: "hours" | "material" | null;
+  notice: string | null;
+}
+
+/** 成本結算檢查的製造部分（`checks.manufacturing`）。 */
+export interface CostChecksManufacturing {
+  enabled: boolean;
+  conversion_defaults: { labor_minor: number; overhead_minor: number } | null;
+  wip_open: { work_order_id: string; doc_no: string; item_name?: string | null }[];
+  subcontract_fee_missing: { fg_receipt_id: string; doc_no: string; work_order_no?: string | null }[];
+}
+
+/** 在製品明細帳的一列（`GET /api/v1/manufacturing/wip-ledger`，只列已結算月份）。`open`、`out`、`end` 可能是四欄或合計。 */
+export interface WipLedgerRow {
+  yyyymm: string;
+  work_order_id: string;
+  doc_no: string;
+  item_name?: string | null;
+  open: CostColumns;
+  in: CostColumns;
+  out: CostColumns;
+  loss_minor: number;
+  end: CostColumns;
+}
+
+/** 生產日報表（`GET /api/v1/manufacturing/daily-report`）。 */
+export interface DailyMaterial {
+  item_id: string;
+  name: string;
+  qty: string;
+  unit?: string | null;
+}
+
+export interface DailyReportRow {
+  work_order_id: string;
+  doc_no: string;
+  item_id: string;
+  item_name: string;
+  issued: DailyMaterial[];
+  /** 委外工單發料到協力廠（`subcontract_out`）。 */
+  sent: DailyMaterial[];
+  returned: DailyMaterial[];
+  fg_qty: string;
+  labor_hours: string | null;
+}
+
+export interface DailyReport {
+  days: { date: string; rows: DailyReportRow[] }[];
+  /** 報表的欄位說明（後端 `daily_report.FOOTNOTE`，XLSX 最後一列同一句）。 */
+  footnote: string | null;
 }

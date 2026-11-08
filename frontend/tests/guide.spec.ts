@@ -647,6 +647,53 @@ describe("production guide", () => {
     }
   });
 
+  /** 製造範本走「完成一張工單」：已下達工單、已進貨原料，目前在完工入庫。 */
+  function manufacturingGuide(): Guide {
+    return {
+      mode: "guided",
+      stage: "flow",
+      flow: "work-order",
+      available_flows: [
+        { id: "customer-order", title: "完成一張公司客戶訂單", modules: ["inventory", "sales"] },
+        { id: "work-order", title: "完成一張工單", modules: ["inventory", "purchasing", "manufacturing"] },
+      ],
+      steps: [
+        step("workspace", "setup", null, null, true),
+        step("item", "setup", "inventory", "erp-items", true),
+        step("bom", "setup", "manufacturing", "erp-mfg-boms", true),
+        step("wo", "flow", "manufacturing", "erp-mfg-work-orders", true),
+        step("material-receipt", "flow", "purchasing", "erp-pur-receipts", true),
+        step("fg", "flow", "manufacturing", "erp-mfg-fg-receipts", false),
+      ],
+      current: "fg",
+      setup_total: 3,
+      setup_done: 3,
+      flow_total: 3,
+      flow_done: 2,
+      cost_close_hint: false,
+    };
+  }
+
+  it("manufacturing flow step links to work orders", async () => {
+    const { wrapper } = await mountProduction(ProductionHomePage, "/overview");
+    useGuideStore().guide = manufacturingGuide();
+    await flush();
+    const link = (id: string) => wrapper.get(`[data-testid=guide-step-${id}] [data-testid=guide-step-link]`).attributes("href");
+    expect(link("bom")).toBe("/erp/manufacturing/boms");
+    expect(link("wo")).toBe("/erp/manufacturing/work-orders");
+    expect(link("material-receipt")).toBe("/erp/purchasing/receipts");
+    expect(link("fg")).toBe("/erp/manufacturing/fg-receipts");
+    expect(wrapper.get("[data-testid=guide-step-fg]").attributes("aria-current")).toBe("step");
+  });
+
+  it("manufacturing guide bar treats an fg receipt page as the step page", async () => {
+    const { wrapper } = await mountProduction(GuideBar, "/erp/manufacturing/fg-receipts/abc");
+    useGuideStore().guide = manufacturingGuide();
+    await flush();
+    expect(wrapper.get("[data-testid=guide-bar]").text()).toContain("第 3 步／共 3 步：步驟標題-fg");
+    expect(wrapper.find("[data-testid=guide-return]").exists()).toBe(false);
+  });
+
   it("production choose stage lists flows", async () => {
     const { wrapper } = await mountProduction(ProductionHomePage, "/overview");
     useGuideStore().guide = { ...retailGuide(), stage: "choose", flow: null, current: null, cost_close_hint: false };

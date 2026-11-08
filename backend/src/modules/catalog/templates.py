@@ -76,9 +76,9 @@ _CRAFT = ["inventory", "sales", "wallets", "crm", "manufacturing"]
 _SERVICE = ["services", "wallets", "crm", "projects"]
 
 
-# 正式模式的範本模組（manufacturing 模組在第二段加入）
+# 正式模式的範本模組
 _PRODUCTION_RETAIL = ["inventory", "purchasing", "sales", "retail", "crm"]
-_PRODUCTION_MANUFACTURING = ["inventory", "purchasing", "sales", "crm"]
+_PRODUCTION_MANUFACTURING = ["inventory", "purchasing", "sales", "manufacturing", "crm"]
 
 
 def _t(

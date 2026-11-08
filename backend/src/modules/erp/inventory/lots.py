@@ -151,7 +151,7 @@ def resolve_lot(
     return row.id
 
 
-_FEFO = text(
+FEFO = text(
     "SELECT l.id, b.qty FROM inv_balance b "
     "JOIN inv_lot l ON l.workspace_id = b.workspace_id AND l.id::text = b.lot_key "
     "WHERE b.workspace_id = :c AND b.item_id = :i AND b.warehouse_id = :w AND b.qty > 0 "
@@ -162,7 +162,7 @@ _FEFO = text(
 def pick_fefo(
     db: Session, company_id: uuid.UUID, item_id: uuid.UUID, warehouse_id: uuid.UUID, qty: Decimal
 ) -> list[tuple[uuid.UUID, Decimal]]:
-    rows = db.execute(_FEFO, {"c": company_id, "i": item_id, "w": warehouse_id}).all()
+    rows = db.execute(FEFO, {"c": company_id, "i": item_id, "w": warehouse_id}).all()
     out: list[tuple[uuid.UUID, Decimal]] = []
     left = qty
     for lot_id, have in rows:

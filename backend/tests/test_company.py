@@ -155,6 +155,21 @@ def test_create_company_validation(cloud: TestClient, prod_engine: Engine):
     res = create(base | {"industry": "manufacturing"})
     assert res.status_code == 200, res.text
     assert res.json()["company"]["industry"] == "manufacturing"
+    # 製造公司的正式模式模組含 manufacturing（子專案 2 第二段）
+    owner.company_id = res.json()["company"]["id"]
+    assert owner.view()["modules"] == ["inventory", "purchasing", "sales", "manufacturing", "crm"]
+    # 製造公司的引導多出「建立並啟用一個 BOM」，商品步驟要同時建立原料與成品（第二段 Task 9）
+    steps = owner.view()["guide"]["steps"]
+    assert [s["id"] for s in steps] == [
+        "workspace",
+        "company-profile",
+        "invite",
+        "customer",
+        "item",
+        "supplier",
+        "bom",
+    ]
+    assert next(s["title"] for s in steps if s["id"] == "item") == "建立原料與成品"
     # 需要 Origin 與 CSRF
     res = owner.client.post(COMPANY, json=base | {"tax_id": TAX_IDS[1]}, headers={"Origin": ORIGIN})
     assert error(res) == (403, "csrf_invalid")
@@ -505,6 +520,7 @@ def test_production_templates_use_twd(cloud: TestClient):
             "purchasing": ["inventory", "crm"],
             "sales": ["inventory", "crm"],
             "retail": ["inventory", "sales"],
+            "manufacturing": ["inventory", "purchasing"],
         }
 
 

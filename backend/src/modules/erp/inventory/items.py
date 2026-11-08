@@ -41,7 +41,9 @@ ITEM_TYPE_LABELS: dict[str, str] = {
 ITEM_TYPES = tuple(ITEM_TYPE_LABELS)
 # 只有啟用製造模組的公司才用得到的種類
 MANUFACTURING_TYPES = frozenset({"semi", "finished"})
-REPLENISH = ("buy", "make", "subcontract")
+# 補貨方式與白話名稱（`GET /erp/options` 的 `replenish_kinds`、MRP 建議的種類都取自這裡）
+REPLENISH_LABELS: dict[str, str] = {"buy": "外購", "make": "自製", "subcontract": "委外加工"}
+REPLENISH = tuple(REPLENISH_LABELS)
 NO_STOCK_TYPES = frozenset({"service", "bundle"})
 CODE_MAX = 40
 BARCODE_MAX = 32
