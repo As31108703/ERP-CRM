@@ -7,6 +7,11 @@
   parent_id, level, category, category_label, normal_side, postable, system_roles,
   system_role（只有一個角色時為它，否則 None）, cost_class, requires_party, explanation,
   template_code, channel_account_id, archived, row_version`。
+- `conversion_costs(db, company_id, yyyymm) -> {"labor_minor", "overhead_minor"} | None`（藍圖
+  #27）：總帳記錄的本月直接人工與製造費用（分），不含月底成本傳票；兩者都是 0 時 None。成本
+  結算第 2 步「輸入工費」的預設值（`module.py` 以 `costing.hooks.set_conversion_costs` 登記）。
+- `unallocated_conversion(db, company_id, yyyymm) -> {"labor", "overhead"}`（元）：本月直接人工
+  與製造費用發生額減月底成本傳票沖轉的金額，給月結第 7 步。
 - `create_account(ctx, code, name, parent_code) -> uuid.UUID`：搬遷精靈用，只新增子科目，
   代碼由呼叫端給，公司內唯一否則 409 `code_taken`；母科目第一次有子科目時的規則與
   `account.create` 相同。
@@ -18,6 +23,7 @@ from typing import Any
 from sqlmodel import Session
 
 from src.modules.erp.accounting.coa import service as _coa
+from src.modules.erp.accounting.posting import conversion as _conversion
 from src.modules.erp.accounting.voucher import messages as _messages
 from src.modules.erp.accounting.voucher import periods as _periods
 from src.modules.erp.accounting.voucher.entity import AccPeriodRow
@@ -44,3 +50,11 @@ def chart(db: Session, company_id: uuid.UUID) -> list[dict[str, Any]]:
 
 def create_account(ctx: CommandContext, code: str, name: str, parent_code: str) -> uuid.UUID:
     return _coa.create_coded_child(ctx, code, name, parent_code)
+
+
+def conversion_costs(db: Session, company_id: uuid.UUID, yyyymm: str) -> dict[str, int] | None:
+    return _conversion.conversion_costs(db, company_id, yyyymm)
+
+
+def unallocated_conversion(db: Session, company_id: uuid.UUID, yyyymm: str) -> dict[str, int]:
+    return _conversion.unallocated(db, company_id, yyyymm)

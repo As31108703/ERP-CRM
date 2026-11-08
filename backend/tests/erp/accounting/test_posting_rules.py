@@ -368,6 +368,8 @@ def test_type_sets():
         "sales.return_posted",
         "retail.store_sale_posted",
         "sales.deposit_invoiced",
+        # Task 7：月底成本傳票
+        "cost.period_closed",
     }
     assert rules.HANDLED == frozenset({"purchasing.supplier_invoice_set"})
 

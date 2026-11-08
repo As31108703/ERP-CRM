@@ -776,3 +776,56 @@ def test_returned_deposit_reapplied_on_next_shipment(books: Books, prod_engine: 
     books.consume()
     assert [i for i in books.items(account_id=advance) if i["status"] == "open"] == []
     assert owner.posting_pending() == []
+
+
+def test_manual_completion_auto_matches_deposit(books: Books, prod_engine: Engine):
+    """（Task 6 審查 R-M1）有訂金扣抵的出貨事件不完整 → 手動完成並過帳 → 過帳掛鉤照規則的
+    `auto_match` 把訂單的預收項目沖掉。"""
+    owner = books.owner
+    order = str(uuid.uuid4())
+    books.emit(
+        "sales.deposit_invoiced",
+        {
+            "order_id": order,
+            "customer_id": books.customer,
+            "request_id": 1,
+            "invoice_no": "AB12345679",
+            "invoice_date": "2026-11-03",
+            "net": 1000,
+            "tax": 50,
+            "total": 1050,
+        },
+        doc=("sal_order", order, "SO-202611-0002"),
+        occurred_on=date(2026, 11, 3),
+    )
+    books.consume()
+    event_id, _doc, _payload = books.ship(
+        payload={"order_id": order, "deposit_applied": {"net": 1000, "tax": 50}, "total": None}
+    )
+    books.consume()
+    [item] = owner.posting_pending()
+    assert (item["event_id"], item["code"]) == (event_id, "event_incomplete")
+    res = owner.post(f"{POSTING}/complete-manually", {"event_id": event_id})
+    assert res.status_code == 200, res.text
+    draft = res.json()["result"]
+    doc = owner.voucher(draft)
+    # 補上應收（10,500 − 訂金 1,050）再過帳
+    lines = [
+        owner.voucher_line(("ar", 9450, 0, books.customer)),
+        owner.voucher_line(("advance_receipts", 1000, 0, books.customer)),
+        owner.voucher_line(("output_vat", 50, 0)),
+        owner.voucher_line(("sales_revenue", 0, 10000)),
+        owner.voucher_line(("output_vat", 0, 500)),
+    ]
+    res = owner.update_doc(
+        VOUCHERS, draft, {"voucher_date": "2026-11-05", "summary": doc["summary"], "lines": lines}
+    )
+    assert res.status_code == 200, res.text
+    assert owner.verb(VOUCHERS, draft, "post").status_code == 200
+    [log] = posting_logs(prod_engine, event_id)
+    assert log["status"] == "posted"
+    advance_items = books.items(account_id=owner.acc_account_id("advance_receipts"))
+    assert [(i["dc"], i["doc_kind"], i["status"]) for i in advance_items] == [
+        ("credit", "sal_order", "settled"),
+        ("debit", "sal_shipment", "settled"),
+    ]

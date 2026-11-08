@@ -7,7 +7,7 @@
 
 `RuleInput.extra["partial"]` 為 True 時（手動完成）不檢查合計、缺少的金額當 0，只帶入能確定的列。
 
-- `RULES`：有傳票的事件型別 → 規則（`cost.period_closed` 由月底成本傳票的 Task 加入）；
+- `RULES`：有傳票的事件型別 → 規則（`cost.period_closed` 是 `cost_rules.cost_period_closed`）；
 - `HANDLED`：沒有傳票、由 `engine.register_after` 的處理完成的事件型別（記為 `handled`）；
 - 其他所有型別（`invoice.*`、`allowance.*`、`channel_order.*`、`arap.*`、`sales.order_voided`、
   `inventory.*`、不認得的型別）記為 `skipped`；
@@ -35,6 +35,8 @@ SALES_RETURN = "sales.return_posted"
 STORE_SALE = "retail.store_sale_posted"
 DEPOSIT_INVOICED = "sales.deposit_invoiced"
 DEPOSIT_VOIDED = "sales.deposit_invoice_voided"
+COST_CLOSED = "cost.period_closed"
+COST_REOPENED = "cost.period_reopened"
 
 # 事件型別的白話名稱（入帳待處理的 `event_type_label`；沒有名稱時為 None）
 EVENT_LABELS: dict[str, str] = {
@@ -47,8 +49,8 @@ EVENT_LABELS: dict[str, str] = {
     STORE_SALE: "門市銷售",
     DEPOSIT_INVOICED: "訂金發票",
     DEPOSIT_VOIDED: "訂金發票作廢",
-    "cost.period_closed": "月底成本結算",
-    "cost.period_reopened": "重新開啟成本結算",
+    COST_CLOSED: "月底成本結算",
+    COST_REOPENED: "重新開啟成本結算",
 }
 
 HANDLED = frozenset({SUPPLIER_INVOICE})
@@ -552,6 +554,13 @@ def deposit_invoiced(inp: RuleInput) -> RuleOutput:
     return RuleOutput(out.lines, summary, inp.occurred_on)
 
 
+def _cost_period_closed(inp: RuleInput) -> RuleOutput:
+    # cost_rules 使用本檔的型別，在呼叫時才載入（避免循環 import）
+    from src.modules.erp.accounting.posting import cost_rules
+
+    return cost_rules.cost_period_closed(inp)
+
+
 RULES: dict[str, Rule] = {
     RECEIPT: receipt,
     PURCHASE_RETURN: purchase_return,
@@ -560,6 +569,7 @@ RULES: dict[str, Rule] = {
     SALES_RETURN: sales_return,
     STORE_SALE: store_sale,
     DEPOSIT_INVOICED: deposit_invoiced,
+    COST_CLOSED: _cost_period_closed,
 }
 
 

@@ -5,8 +5,9 @@
   event_type_label, doc_kind, doc_id, doc_no, occurred_on, code, message, attempts, age_days,
   actions: [{verb, label, to?}]}]}`（入帳失敗的事件，依事件順序）。`actions` 依 `code`：
   `period_locked` → `first_open`（「改記在 12 月」）、`reopen_month`（連到月結頁，需要
-  `accounting:reopen`）、`retry`；`account_role_missing`／`account_not_postable` → `chart`（連到
-  科目表）、`retry`；`event_incomplete` → `complete_manually`（已經手動建立草稿時改為
+  `accounting:reopen`）、`retry`；`account_role_missing`／`account_not_postable`／
+  `cost_class_missing`（月底成本傳票找不到直接人工或製造費用科目）→ `chart`（連到科目表）、
+  `retry`；`event_incomplete` → `complete_manually`（已經手動建立草稿時改為
   `open_draft`，連到草稿）；其他（含非預期錯誤 `posting_error`）→ `retry` 加上
   `complete_manually`／`open_draft` 當備案（反向事件與沒有規則的型別沒有手動完成）。
   寫入的動作依目前身分過濾（`routes.may_run`）。
@@ -32,6 +33,7 @@ from sqlalchemy import select
 from src.core import clock
 from src.core.problem import Problem
 from src.modules.erp.accounting.posting import engine, rules
+from src.modules.erp.accounting.posting.cost_rules import COST_CLASS_MISSING
 from src.modules.erp.accounting.posting.entity import FAILED, STATUS_LABELS, PostingLogRow
 from src.modules.erp.accounting.voucher import messages
 from src.modules.erp.accounting.voucher.entity import VoucherRow
@@ -150,7 +152,7 @@ def _actions(
             )
         if write:
             out.append(retry_action)
-    elif log.code in ("account_role_missing", "account_not_postable"):
+    elif log.code in ("account_role_missing", "account_not_postable", COST_CLASS_MISSING):
         out.append({"verb": "chart", "label": "前往科目表", "to": CHART_PATH})
         if write:
             out.append(retry_action)

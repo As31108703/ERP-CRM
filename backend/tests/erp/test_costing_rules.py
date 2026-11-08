@@ -287,13 +287,15 @@ def test_reopen(owner: ErpUser, prod_engine: Engine):
     # 只能重開最近一個月
     assert _reasons(owner.reopen_month(prior)) == ["只能重新開啟最近一個已結算的月份"]
     # 總帳已鎖定
+    # 暫時改成「已鎖定」，結束後還原成原本登記的掛鉤（會計模組的 period_locked），不是 None
+    previous = hooks._period_locked
     hooks.set_period_locked(lambda db, c, m: True)
     try:
         res = owner.reopen_month(this)
         assert error(res) == (409, "period_locked")
         assert "鎖定" in res.json()["error"]["message"]
     finally:
-        hooks.set_period_locked(None)
+        hooks.set_period_locked(previous)
     res = owner.reopen_month(this)
     assert res.status_code == 200, res.text
     cost = "SELECT cost_minor FROM inv_move WHERE doc_id = CAST(:d AS uuid)"

@@ -3,8 +3,10 @@
 - `resolve(db, company_id, event) -> dict[str, str]`：摘要用的名稱。鍵：`supplier`、`customer`
   （`crm_record.name`）、`channel`（通路帳號的顯示名稱）、`warehouse`（門市／倉庫名稱）、
   `shipment_no`（銷貨退回的原出貨單號）、`order_no`（訂單單號）。查不到的鍵不放。
-- `extra(db, company_id, event) -> dict[str, Any]`：規則需要的其他資料。目前只有官網已收款的
-  出貨要顯示的 `payment_note`（訂單上的收款備註）。
+- `extra(db, company_id, event) -> dict[str, Any]`：規則需要的其他資料：官網已收款的出貨要顯示的
+  `payment_note`（訂單上的收款備註）；月底成本結算（`cost.period_closed`）的 `labor_weights`、
+  `overhead_weights`、`account_names`（`conversion.rule_extra`，該月直接人工與製造費用各科目的
+  發生額與科目名稱）。
 """
 
 import uuid
@@ -13,6 +15,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlmodel import Session
 
+from src.modules.erp.accounting.posting import conversion
 from src.platform.events import BusinessEventRow
 
 _LOOKUPS: tuple[tuple[str, str, str], ...] = (
@@ -70,4 +73,7 @@ def extra(db: Session, company_id: uuid.UUID, event: BusinessEventRow) -> dict[s
         ).scalar()
         if isinstance(note, str) and note:
             out["payment_note"] = note
+    yyyymm = payload.get("yyyymm")
+    if event.event_type == conversion.COST_CLOSED and isinstance(yyyymm, str):
+        out.update(conversion.rule_extra(db, company_id, yyyymm))
     return out

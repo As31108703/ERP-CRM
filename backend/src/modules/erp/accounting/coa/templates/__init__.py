@@ -55,6 +55,10 @@ _CATEGORY_BY_DIGIT = {
 }
 LABOR_GROUP = "514"
 OVERHEAD_GROUP = "515"
+# 工費類別（科目的 `cost_class`）與白話名稱
+LABOR = "mfg_labor"
+OVERHEAD = "mfg_overhead"
+COST_CLASS_LABELS: dict[str, str] = {LABOR: "直接人工", OVERHEAD: "製造費用"}
 # 一級 8 之下只有這個二級項目是所得稅費用（其他是小計與其他綜合損益）
 INCOME_TAX_GROUP = "82"
 SUB_CODE = re.compile(r"(.+)-(\d{2})")
@@ -152,9 +156,9 @@ def cost_class_of(key: str, code: str) -> str | None:
     current: str | None = code
     while current is not None:
         if _covers(current, LABOR_GROUP):
-            return "mfg_labor"
+            return LABOR
         if _covers(current, OVERHEAD_GROUP):
-            return "mfg_overhead"
+            return OVERHEAD
         current = parents.get(current)
     return None
 
