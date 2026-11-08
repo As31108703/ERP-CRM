@@ -9,6 +9,7 @@ import DocPage from "../../../shared/production/DocPage.vue";
 import { type AccOption, asApiError, fetchBankAccounts } from "../components/accountingApi";
 import PartyPicker from "../components/PartyPicker.vue";
 import PlainError from "../components/PlainError.vue";
+import { bankLinePrefill } from "../components/reconApi";
 import { parseAmount, todayTaipei, yuan } from "../components/voucherApi";
 import AttachmentInput from "./AttachmentInput.vue";
 import MoneyDocActions from "./MoneyDocActions.vue";
@@ -92,6 +93,7 @@ function buildBody(): Record<string, unknown> | string {
     paid: form.paid ? "paid" : "unpaid",
     attachment_ids: form.attachment_ids,
   };
+  if (isNew.value && bankLine.value) body.bank_line_id = bankLine.value.bank_line_id;
   if (form.has_invoice) {
     if (!form.invoice_no.trim()) return "請填發票號碼。";
     if (!form.seller_tax_id.trim()) return "請填賣方統一編號（發票上「賣方」的 8 碼）。";
@@ -146,10 +148,22 @@ async function submit(): Promise<void> {
   if (doc.value) fillFrom(doc.value);
 }
 
-/** 開新單據時清空表單（從另一張單據頁換到 `/new` 時元件會被重用）。 */
+/** 從銀行對帳明細開的新費用（query 帶 `bank_line_id`、日期、金額、帳戶）；不是的話是 null。 */
+const bankLine = computed(() => (isNew.value ? bankLinePrefill(route.query) : null));
+
+/** 開新單據時清空表單（從另一張單據頁換到 `/new` 時元件會被重用）；從銀行明細開的帶入日期、金額與付款帳戶。 */
 function resetForm(): void {
   Object.assign(form, blankForm());
   formError.value = null;
+  const pre = bankLine.value;
+  if (pre) {
+    if (pre.date) form.doc_date = pre.date;
+    if (pre.amount !== null) form.amount = yuan(pre.amount);
+    if (pre.bank_account_id) {
+      form.paid = true;
+      form.pay_from = pre.bank_account_id;
+    }
+  }
 }
 
 async function reload(): Promise<void> {
@@ -162,6 +176,9 @@ async function reload(): Promise<void> {
 }
 
 watch(docId, () => void reload());
+watch(() => route.query.bank_line_id, () => {
+  if (isNew.value) resetForm();
+});
 onMounted(() => {
   void reload();
   fetchCategories()
@@ -224,6 +241,7 @@ const optionText = (c: ExpenseCategory) => (c.explanation ? `${c.label}：${c.ex
 
     <section v-if="showForm && (isNew || doc)" class="ppage__section">
       <h2 v-if="!isNew" class="ppage__section-title">修改</h2>
+      <p v-if="bankLine" class="money-note" role="note" data-testid="expense-bank-line">這筆費用是從銀行對帳的明細開的：日期、金額和付款帳戶已經帶入。存檔並確認之後，那筆明細就算對上了。</p>
       <form class="money-form" novalidate data-testid="expense-form" @submit.prevent="submit">
         <label class="field">
           <span class="field__label">日期 *</span>
