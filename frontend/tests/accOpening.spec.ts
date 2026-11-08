@@ -1,0 +1,161 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AccountOut } from "../src/api/types";
+import { invalidateChart } from "../src/modules/accounting/production/components/useChart";
+import { bodyOf, callsTo, header, mountApp, PROD_HEALTH, resetClient, session, settle, stubApi } from "./authHarness";
+import { json } from "./overviewHarness";
+import { ACC_MODULES, C1, roleView } from "./prodHarness";
+
+beforeEach(() => {
+  resetClient();
+  invalidateChart();
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+  document.body.innerHTML = "";
+});
+
+const API = "/api/v1/accounting";
+const OPENING = `${API}/opening`;
+
+function acc(code: string, name: string, over: Partial<AccountOut> = {}): AccountOut {
+  return {
+    id: `a-${code}`,
+    code,
+    name,
+    parent_id: null,
+    category: "asset",
+    category_label: null,
+    normal_side: "debit",
+    postable: true,
+    system_roles: [],
+    system_role: null,
+    cost_class: null,
+    requires_party: false,
+    explanation: null,
+    archived: false,
+    template_code: code,
+    balance: 0,
+    row_version: 1,
+    ...over,
+  };
+}
+
+const CHART = {
+  items: [
+    acc("1111", "庫存現金", { system_roles: ["cash"] }),
+    acc("1231", "商品存貨", { system_roles: ["inventory_goods"] }),
+    acc("3110", "普通股股本", { category: "equity", normal_side: "credit", explanation: "老闆投入公司的資本" }),
+    acc("3351", "累積盈虧", { category: "equity", normal_side: "credit" }),
+  ],
+};
+
+const MATCH = "存貨期初金額 120,000 元與庫存期初開帳單的 120,000 元相符";
+
+const STEPS = [
+  { key: "chart", title: "確認科目表", why: "期初餘額要記在正確的科目", status: "done", status_label: "完成（後端）", required: true, summary: "", fix: { label: "打開科目表", to: "/erp/accounting/accounts" } },
+  { key: "bank_accounts", title: "新增銀行帳戶", why: "銀行裡的錢要分帳戶記", status: "done", status_label: "完成（後端）", required: false, summary: "已有 1 個銀行帳戶", fix: { label: "新增銀行帳戶", to: "/erp/accounting/bank-accounts" } },
+  { key: "balances", title: "輸入期初餘額", why: "帳要從正確的起點開始", status: "todo", status_label: "還沒做（後端）", required: true, summary: "", fix: null },
+  { key: "done", title: "完成", why: "過帳後才能開始記帳", status: "todo", status_label: "還沒做（後端）", required: true, summary: "", fix: null },
+];
+
+function status(over: Record<string, unknown> = {}) {
+  return {
+    state: "draft",
+    voucher_id: null,
+    lines: [
+      { account: { id: "a-1111", code: "1111", name: "庫存現金" }, debit: 30000, credit: 0 },
+      { account: { id: "a-3110", code: "3110", name: "普通股股本" }, debit: 0, credit: 100000 },
+    ],
+    control: [{ role: "inventory_goods", label: "商品存貨", amount: 120000, user_amount: 120000, diff: 0, message: MATCH }],
+    debit_total: 150000,
+    credit_total: 100000,
+    row_version: 2,
+    steps: STEPS,
+    ...over,
+  };
+}
+
+function base(role: Parameters<typeof roleView>[0] = "owner", over: Record<string, unknown> = {}) {
+  return {
+    "/api/health": PROD_HEALTH,
+    "/api/v1/auth/me": session(),
+    "/api/v1/workspace/view": roleView(role, C1, "csrf-view", ACC_MODULES),
+    "/api/v1/erp/options": { item_types: [] },
+    [`${API}/accounts`]: CHART,
+    [OPENING]: status(),
+    ...over,
+  };
+}
+
+const err = (status: number, code: string, message: string) => () => json(status, { error: { code, message } });
+
+describe("opening wizard", () => {
+  it("control lines readonly with inventory message", async () => {
+    stubApi(base());
+    const { wrapper } = await mountApp("/erp/accounting/opening");
+    const wf = wrapper.get("[data-testid=opening-wf]");
+    expect(wf.get("[data-testid=opening-wf-step-chart]").text()).toContain("確認科目表");
+    expect(wf.get("[data-testid=opening-wf-step-bank_accounts]").text()).toContain("新增銀行帳戶");
+    expect(wf.get("[data-testid=opening-wf-step-balances]").text()).toContain("輸入期初餘額");
+    expect(wf.get("[data-testid=opening-wf-step-done]").text()).toContain("完成");
+    const ctl = wrapper.get("[data-testid=opening-control-inventory_goods]");
+    expect(ctl.get("input").attributes("disabled")).toBeDefined();
+    expect((ctl.get("input").element as HTMLInputElement).value).toBe("120,000");
+    expect(ctl.text()).toContain(MATCH);
+    // 統制科目不能在一般列再選一次
+    await wrapper.get("[data-testid=opening-add]").trigger("click");
+    expect(wrapper.find("[data-testid=opening-picker-opt-1231]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=opening-picker-opt-3351]").exists()).toBe(true);
+  });
+
+  it("unbalanced offers suspense", async () => {
+    const message = "期初餘額借方 150,000、貸方 100,000，差 50,000 元。常見原因是漏填股本或累積盈虧；不確定時可以先把差額記到『期初待確認』，之後請記帳士調整。";
+    let posts = 0;
+    const fetchMock = stubApi(
+      base("owner", {
+        [`PATCH ${OPENING}`]: { result: null },
+        [`POST ${OPENING}/post`]: () => (++posts === 1 ? err(422, "opening_unbalanced", message)() : json(200, { result: "v-open" })),
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/accounting/opening");
+    expect(wrapper.find("[data-testid=opening-suspense]").exists()).toBe(false);
+    // 改一下股本金額
+    await wrapper.get("[data-testid=opening-amount-a-3110]").setValue("100,000");
+    await wrapper.get("[data-testid=opening-post]").trigger("click");
+    await settle();
+    const [put] = callsTo(fetchMock, OPENING, "PATCH");
+    expect(bodyOf(put)).toEqual({
+      lines: [
+        { account_id: "a-1111", debit: 30000, credit: 0 },
+        { account_id: "a-3110", debit: 0, credit: 100000 },
+      ],
+    });
+    expect(header(put, "If-Match-Record")).toBe("2");
+    expect(bodyOf(callsTo(fetchMock, `${OPENING}/post`)[0])).toEqual({ suspense: false });
+    expect(wrapper.get("[data-testid=opening-error-message]").text()).toBe(message);
+    const box = wrapper.get("[data-testid=opening-suspense]");
+    expect(wrapper.get("[data-testid=opening-suspense-label]").text()).toContain("把差額記到期初待確認");
+    await box.setValue(true);
+    await wrapper.get("[data-testid=opening-post]").trigger("click");
+    await settle();
+    expect(bodyOf(callsTo(fetchMock, `${OPENING}/post`)[1])).toEqual({ suspense: true });
+  });
+
+  it("start without opening balances shows backend message", async () => {
+    const message = "庫存期初開帳單有 120,000 元的存貨，要先輸入期初餘額，帳才平衡";
+    const fetchMock = stubApi(base("owner", { [`POST ${OPENING}/skip`]: err(409, "opening_required", message) }));
+    const { wrapper } = await mountApp("/erp/accounting/opening");
+    await wrapper.get("[data-testid=opening-skip]").trigger("click");
+    await settle();
+    expect(callsTo(fetchMock, `${OPENING}/skip`)).toHaveLength(1);
+    expect(wrapper.get("[data-testid=opening-error-message]").text()).toBe(message);
+  });
+
+  it("posted opening links to the voucher and hides write buttons", async () => {
+    stubApi(base("owner", { [OPENING]: status({ state: "posted", voucher_id: "v-open" }) }));
+    const { wrapper } = await mountApp("/erp/accounting/opening");
+    expect(wrapper.find("[data-testid=opening-post]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=opening-skip]").exists()).toBe(false);
+    expect(wrapper.get("[data-testid=opening-posted]").get("a").attributes("href")).toBe("/erp/accounting/vouchers/v-open");
+  });
+});

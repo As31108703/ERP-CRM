@@ -54,6 +54,10 @@ import "../src/modules/manufacturing/production/DailyReportPrint.vue";
 import "../src/modules/accounting/production/AccountsPage.vue";
 import "../src/modules/accounting/production/BankAccountsPage.vue";
 import "../src/modules/accounting/production/AccountingSettingsPage.vue";
+import "../src/modules/accounting/production/VouchersPage.vue";
+import "../src/modules/accounting/production/VoucherPage.vue";
+import "../src/modules/accounting/production/PostingPendingPage.vue";
+import "../src/modules/accounting/production/OpeningWizardPage.vue";
 
 export { C1, C2 };
 export const F1 = "33333333-3333-4333-8333-333333333333";
