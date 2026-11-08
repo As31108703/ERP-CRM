@@ -57,7 +57,7 @@ const blankForm = () => ({
 const form = reactive(blankForm());
 const formError = ref<ApiError | null>(null);
 /** 讀進來的單據附件（修改時顯示已上傳的檔案）。 */
-const savedAttachments = computed(() => doc.value?.attachments ?? []);
+const savedAttachments = computed(() => (isNew.value ? [] : (doc.value?.attachments ?? [])));
 
 const category = computed(() => categories.value.find((c) => c.account_id === form.account_id) ?? null);
 
@@ -286,7 +286,7 @@ const optionText = (c: ExpenseCategory) => (c.explanation ? `${c.label}：${c.ex
           <PartyPicker v-model="form.supplier_id" kind="supplier" :kinds="['supplier']" :saved-label="form.supplier_name" testid="expense-supplier" />
           <span class="field__hint">不是供應商（例如房東、臨時工）可以不選。</span>
         </div>
-        <AttachmentInput :key="doc?.id ?? 'new'" v-model="form.attachment_ids" :saved="savedAttachments" />
+        <AttachmentInput :key="isNew ? 'new' : (doc?.id ?? 'new')" v-model="form.attachment_ids" :saved="savedAttachments" />
         <div class="money-form__wide">
           <PlainError :error="formError" testid="expense-form-error" />
         </div>
