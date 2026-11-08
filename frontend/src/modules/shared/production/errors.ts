@@ -1,13 +1,11 @@
 import { ApiError } from "../../../api/client";
 import { authErrorMessage } from "../../../lib/authErrors";
 
-/** 進銷存錯誤的白話說明：沒有特別說明的一律顯示後端的 `message`（後端已是白話）。 */
+/**
+ * 進銷存錯誤的說明：後端的 `message` 已是白話，一律照登原文，前端不另寫訊息對照表
+ * （包括 `tax_id_invalid`、`bank_account_*`）。沒有訊息或不是後端錯誤時才用共用的通用說明。
+ */
 export function erpErrorMessage(err: unknown): string {
-  if (err instanceof ApiError) {
-    switch (err.code) {
-      case "tax_id_invalid":
-        return "統一編號要是 8 位數字，請對照登記資料再核對一次。";
-    }
-  }
+  if (err instanceof ApiError && err.message.trim()) return err.message;
   return authErrorMessage(err);
 }
