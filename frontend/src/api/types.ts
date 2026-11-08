@@ -855,7 +855,13 @@ export interface AccountOut {
   /** 類別的白話名稱（後端定義；前端不另存對照表）。 */
   category_label?: string | null;
   normal_side: "debit" | "credit";
+  /** 方向的白話名稱（後端定義）。 */
+  normal_side_label?: string | null;
+  /** 這個科目的正常餘額方向能不能改（加入的標準科目、還沒有傳票；後端判斷）。 */
+  normal_side_editable?: boolean;
   postable: boolean;
+  /** 能不能在這個科目底下新增細項（銀行帳戶、通路帳號專用的科目不行；後端判斷）。 */
+  allows_children: boolean;
   system_roles: string[];
   system_role: string | null;
   cost_class: string | null;

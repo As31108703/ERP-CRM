@@ -19,19 +19,25 @@ ACCOUNTS: tuple[TemplateAccount, ...] = (
         "1113", "銀行存款", "存在銀行的錢；每個銀行帳戶各有一個細項，新增銀行帳戶時自動建立。"
     ),
     TemplateAccount(
-        "1114", "在途現金", "已經收款、還沒進到銀行帳戶的錢，例如客人刷卡等收單銀行撥款。"
+        "1114",
+        "在途現金",
+        "已經收款、還沒進到銀行帳戶的錢，例如客人刷卡等收單銀行撥款（刷卡款若要列為應收款，可以把『信用卡待撥款』角色移到其他應收款的科目）。",
     ),
     TemplateAccount("118", "應收票據淨額"),
     TemplateAccount("1181", "應收票據", "客戶開給我們、還沒到期兌現的支票。"),
     TemplateAccount("119", "應收帳款淨額"),
     TemplateAccount("1191", "應收帳款", "賣了貨還沒收到的錢。"),
-    TemplateAccount("1199", "備抵損失—應收帳款及分期帳款", "預估收不回來的應收帳款。"),
+    TemplateAccount(
+        "1199", "備抵損失—應收帳款及分期帳款", "預估收不回來的應收帳款。", normal_side="credit"
+    ),
     TemplateAccount("121", "其他應收款"),
     TemplateAccount("1211", "應收收益", "已經賺到、還沒收到的收入，例如存款利息。"),
     TemplateAccount(
         "1213", "其他應收款—其他", "應收帳款以外的應收款；電商平台還沒撥款的錢記在這裡的細項。"
     ),
-    TemplateAccount("1214", "備抵損失—其他應收款", "預估收不回來的其他應收款。"),
+    TemplateAccount(
+        "1214", "備抵損失—其他應收款", "預估收不回來的其他應收款。", normal_side="credit"
+    ),
     TemplateAccount("123-124", "存貨"),
     TemplateAccount("1231", "商品存貨", "買進來準備直接賣的商品。"),
     TemplateAccount("1235", "製成品", "自己生產完成、可以出售的成品。"),
@@ -53,16 +59,26 @@ ACCOUNTS: tuple[TemplateAccount, ...] = (
     TemplateAccount("139-146", "不動產、廠房及設備"),
     TemplateAccount("1391", "土地—成本", "公司買的土地。"),
     TemplateAccount("1411", "房屋及建築—成本", "公司買的房屋。"),
-    TemplateAccount("1413", "累計折舊—房屋及建築", "房屋到目前累計提列的折舊。"),
+    TemplateAccount(
+        "1413", "累計折舊—房屋及建築", "房屋到目前累計提列的折舊。", normal_side="credit"
+    ),
     TemplateAccount("1421", "機器設備—成本", "生產用的機器。"),
-    TemplateAccount("1422", "累計折舊—機器設備", "機器設備到目前累計提列的折舊。"),
+    TemplateAccount(
+        "1422", "累計折舊—機器設備", "機器設備到目前累計提列的折舊。", normal_side="credit"
+    ),
     TemplateAccount("1431", "辦公設備—成本", "電腦、辦公家具等設備。"),
-    TemplateAccount("1432", "累計折舊—辦公設備", "辦公設備到目前累計提列的折舊。"),
+    TemplateAccount(
+        "1432", "累計折舊—辦公設備", "辦公設備到目前累計提列的折舊。", normal_side="credit"
+    ),
     TemplateAccount("1461", "租賃權益改良—成本", "租來的店面或辦公室的裝修。"),
-    TemplateAccount("1462", "累計折舊—租賃權益改良", "裝修到目前累計提列的折舊。"),
+    TemplateAccount(
+        "1462", "累計折舊—租賃權益改良", "裝修到目前累計提列的折舊。", normal_side="credit"
+    ),
     TemplateAccount("149-155", "無形資產"),
     TemplateAccount("1531", "電腦軟體—成本", "買來的軟體。"),
-    TemplateAccount("1533", "累計攤銷—電腦軟體", "軟體到目前累計攤銷的金額。"),
+    TemplateAccount(
+        "1533", "累計攤銷—電腦軟體", "軟體到目前累計攤銷的金額。", normal_side="credit"
+    ),
     TemplateAccount("157-158", "其他非流動資產"),
     TemplateAccount("1583", "存出保證金", "押金，例如租房子付給房東的押金。"),
     TemplateAccount("2", "負債"),
@@ -88,7 +104,9 @@ ACCOUNTS: tuple[TemplateAccount, ...] = (
     TemplateAccount("2211", "本期所得稅負債", "今年度應繳、還沒繳的所得稅。"),
     TemplateAccount("225", "其他流動負債"),
     TemplateAccount(
-        "2251", "暫收款", "先收進來、用途還沒確定的錢；期初餘額的差額也可以先記在這裡待確認。"
+        "2251",
+        "暫收款",
+        "先收進來、用途還沒確定的錢；期初餘額的差額也記在這裡待確認（月結會提醒這個科目有餘額，其他暫收款建議另開細項）。",
     ),
     TemplateAccount("2252", "代收款", "替別人代收、之後要轉交的錢。"),
     TemplateAccount("23", "非流動負債"),
@@ -174,27 +192,54 @@ ACCOUNTS: tuple[TemplateAccount, ...] = (
     TemplateAccount("6131", "佣金支出", "付給別人的佣金。"),
     TemplateAccount("6132", "訓練費", "員工訓練的費用。"),
     TemplateAccount("6133", "勞務費", "會計師、記帳士、律師等專業服務費用。"),
-    TemplateAccount("6134", "其他營業費用", "不屬於其他類別的營業費用；四捨五入的尾差也記在這裡。"),
+    TemplateAccount(
+        "6134", "其他營業費用", "不屬於其他類別的營業費用；系統的其他費用與尾差各有一個細項。"
+    ),
     TemplateAccount("7", "營業外收益及費損"),
     TemplateAccount("71-72", "營業外收益及費損"),
-    TemplateAccount("711", "利息收入"),
-    TemplateAccount("7111", "利息收入", "銀行存款等的利息。"),
-    TemplateAccount("712", "租金收入"),
-    TemplateAccount("7121", "租金收入", "出租的租金收入。"),
+    TemplateAccount("711", "利息收入", normal_side="credit"),
+    TemplateAccount("7111", "利息收入", "銀行存款等的利息。", normal_side="credit"),
+    TemplateAccount("712", "租金收入", normal_side="credit"),
+    TemplateAccount("7121", "租金收入", "出租的租金收入。", normal_side="credit"),
     TemplateAccount("715", "利息費用"),
     TemplateAccount("7151", "利息費用", "借款的利息。"),
     TemplateAccount("718", "兌換損益"),
-    TemplateAccount("7181", "兌換利益", "外幣兌換的利益。"),
+    TemplateAccount("7181", "兌換利益", "外幣兌換的利益。", normal_side="credit"),
     TemplateAccount("7182", "兌換損失", "外幣兌換的損失。"),
     TemplateAccount("723-724", "其他營業外收益及費損"),
-    TemplateAccount("7234", "出售下腳及廢料收入", "賣下腳料、廢料的收入。"),
-    TemplateAccount("7235", "呆帳轉回利益", "已經認列呆帳、後來又收回來的錢。"),
-    TemplateAccount("7236", "手續費收入", "向別人收的手續費。"),
-    TemplateAccount("7243", "手續費支出", "銀行匯款手續費、電商平台手續費等。"),
+    TemplateAccount("7234", "出售下腳及廢料收入", "賣下腳料、廢料的收入。", normal_side="credit"),
+    TemplateAccount(
+        "7235", "呆帳轉回利益", "已經認列呆帳、後來又收回來的錢。", normal_side="credit"
+    ),
+    TemplateAccount("7236", "手續費收入", "向別人收的手續費。", normal_side="credit"),
+    TemplateAccount(
+        "7243",
+        "手續費支出",
+        "銀行匯款手續費、電商平台手續費等；系統的銀行與平台手續費各有一個細項。",
+    ),
     TemplateAccount("8", "綜合損益總額"),
     TemplateAccount("82", "所得稅費用(或利益)"),
     TemplateAccount("821", "所得稅費用(或利益)"),
     TemplateAccount("8211", "所得稅費用(或利益)", "今年度的所得稅費用。"),
+)
+
+# 系統子科目：官方表沒有讓每個角色各有一個科目時，在最接近的官方科目下預先建立
+# （代碼依子科目規則 `{母科目代碼}-{n:02d}`；名稱可改）
+SUB_ACCOUNTS: tuple[TemplateAccount, ...] = (
+    TemplateAccount("1237-01", "在製品", "已經投入生產、還沒完工的料工費。"),
+    TemplateAccount(
+        "1237-02",
+        "半成品存貨",
+        "生產到一半、之後還要再加工的半成品（官方表沒有半成品科目，放在在製品之下）。",
+    ),
+    TemplateAccount("4114-01", "銷貨折讓", "賣出後給客人的折讓或平台補貼。"),
+    TemplateAccount("4114-02", "銷貨折扣", "收款時給客人的折扣或尾數優惠。"),
+    TemplateAccount("5911-01", "存貨盤盈虧", "盤點、報廢、樣品等存貨數量差異的金額。"),
+    TemplateAccount("5911-02", "生產損失", "成本結算時無法轉入成品的生產損失。"),
+    TemplateAccount("6134-01", "其他費用", "不屬於其他類別的營業費用，例如平台罰款。"),
+    TemplateAccount("6134-02", "尾差", "分換算成元、四捨五入產生的差額。"),
+    TemplateAccount("7243-01", "銀行手續費", "匯款、轉帳時銀行收的手續費。"),
+    TemplateAccount("7243-02", "平台手續費", "電商平台收的成交、金流等手續費。"),
 )
 
 # 系統角色預設落在的代碼（角色定義見 `coa.roles`）
@@ -208,9 +253,9 @@ ROLE_CODES: dict[str, str] = {
     "platform_clearing": "1213",
     "inventory_goods": "1231",
     "inventory_material": "1239",
-    "inventory_semi": "1237",
+    "inventory_semi": "1237-02",
     "inventory_finished": "1235",
-    "wip": "1237",
+    "wip": "1237-01",
     "subcontract_wip": "1238",
     "prepaid_purchase": "1266",
     "input_vat": "1268",
@@ -226,19 +271,19 @@ ROLE_CODES: dict[str, str] = {
     "current_pl": "3353",
     "sales_revenue": "4111",
     "sales_return": "4113",
-    "sales_allowance": "4114",
-    "sales_discount": "4114",
+    "sales_allowance": "4114-01",
+    "sales_discount": "4114-02",
     "cogs": "5111",
     "purchase_expense": "5122",
-    "inventory_gain_loss": "5911",
-    "production_loss": "5911",
-    "bank_fee": "7243",
-    "platform_fee": "7243",
+    "inventory_gain_loss": "5911-01",
+    "production_loss": "5911-02",
+    "bank_fee": "7243-01",
+    "platform_fee": "7243-02",
     "shipping_expense": "6115",
     "ad_expense": "6118",
-    "other_expense": "6134",
+    "other_expense": "6134-01",
     "bad_debt_expense": "6124",
     "bad_debt_recovery": "7235",
     "interest_income": "7111",
-    "rounding": "6134",
+    "rounding": "6134-02",
 }

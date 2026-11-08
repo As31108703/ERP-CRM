@@ -50,8 +50,13 @@ def test_template_matches_official():
             "1113",
             "1181",
         )
-        assert codes["sales_allowance"] == codes["sales_discount"] == "4114"
-        assert codes["bank_fee"] == codes["platform_fee"] == "7243"
+        # 每個角色各在一個科目上：官方表沒有各自的科目時用預先建立的系統子科目
+        assert (codes["sales_allowance"], codes["sales_discount"]) == ("4114-01", "4114-02")
+        assert (codes["bank_fee"], codes["platform_fee"]) == ("7243-01", "7243-02")
+        assert (codes["wip"], codes["inventory_semi"]) == ("1237-01", "1237-02")
+        assert (codes["other_expense"], codes["rounding"]) == ("6134-01", "6134-02")
+        assert len(set(codes.values())) == len(codes)
+        assert [a.code for a in module.SUB_ACCOUNTS][:2] == ["1237-01", "1237-02"]
         assert (codes["input_vat"], codes["output_vat"], codes["vat_payable"]) == (
             "1268",
             "2204",
@@ -70,10 +75,18 @@ def test_rules_from_official_table():
     assert templates.cost_class_of("tw-117", "5169") == "mfg_overhead"
     assert templates.cost_class_of("tw-112", "6111") is None
     assert templates.category_of("7243") == "non_operating"
-    assert templates.normal_side_of("asset", "備抵損失—應收帳款及分期帳款") == "credit"
-    assert templates.normal_side_of("asset", "累計折舊—機器設備") == "credit"
-    assert templates.normal_side_of("non_operating", "利息收入") == "credit"
-    assert templates.normal_side_of("non_operating", "手續費支出") == "debit"
+    # 方向：範本明確標記的優先，否則依類別（不以名稱猜測）
+    assert templates.normal_side_of("asset") == "debit"
+    assert templates.normal_side_of("asset", "credit") == "credit"
+    assert templates.template_side("tw-112", "1199") == "credit"
+    assert templates.template_side("tw-112", "4114-02") == "debit"
+    assert templates.template_side("tw-117", "7111") == "credit"
+    # 可以加入的標準科目：四級項目；8 字頭只有 82（所得稅費用）之下
+    for key in ("tw-112", "tw-117"):
+        addable = {r.code for r in templates.standard_rows(key)}
+        assert "8211" in addable and "7232" in addable
+        assert not {"86", "811", "831", "8411", "8412", "8711", "8761", "111", "234"} & addable
+        assert all(r.level == 4 for r in templates.standard_rows(key))
     parents = templates.official_parents("tw-112")
     assert (parents["1111"], parents["111"], parents["11-12"], parents["1"]) == (
         "111",
@@ -104,9 +117,21 @@ def test_new_company_chart_and_roles(acc_owner: AccUser):
     assert by_code["1111"]["parent_id"] == by_code["111"]["id"]
     assert by_code["5141"]["cost_class"] == "mfg_labor"
     assert by_code["5161"]["cost_class"] == "mfg_overhead"
-    assert by_code["4114"]["system_roles"] == ["sales_allowance", "sales_discount"]
-    assert by_code["4114"]["system_role"] is None
-    assert by_code["4114"]["normal_side"] == "debit"
+    assert by_code["4114"]["system_roles"] == [] and by_code["4114"]["postable"] is False
+    assert by_code["4114-01"]["system_roles"] == ["sales_allowance"]
+    assert by_code["4114-02"]["system_role"] == "sales_discount"
+    assert by_code["4114-02"]["normal_side"] == "debit"
+    assert by_code["4114-02"]["parent_id"] == by_code["4114"]["id"]
+    assert by_code["4114-02"]["template_code"] is None and by_code["4114-02"]["level"] == 5
+    assert by_code["1237-01"]["system_roles"] == ["wip"]
+    assert by_code["1237-02"]["system_roles"] == ["inventory_semi"]
+    assert by_code["6134-02"]["system_roles"] == ["rounding"]
+    assert by_code["5911-02"]["system_roles"] == ["production_loss"]
+    assert by_code["5161"]["cost_class"] == "mfg_overhead"
+    # 範本的科目方向固定；可以分細項（銀行、通路專用的科目除外）
+    assert by_code["1191"]["normal_side_editable"] is False
+    assert by_code["6112"]["normal_side_editable"] is False
+    assert by_code["6112"]["allows_children"] is True
     assert by_code["1199"]["normal_side"] == "credit"
     assert by_code["7111"]["normal_side"] == "credit"
     assert by_code["7243"]["category"] == "non_operating"
@@ -118,6 +143,9 @@ def test_new_company_chart_and_roles(acc_owner: AccUser):
     options = acc_owner.ok(acc_owner.get("/api/v1/erp/options"))["account_roles"]
     assert [o["value"] for o in options] == list(ROLES)
     assert {"value": "ar", "label": "應收帳款"} in options
+    sides = acc_owner.ok(acc_owner.get("/api/v1/erp/options"))["normal_sides"]
+    assert sides == [{"value": "debit", "label": "借方"}, {"value": "credit", "label": "貸方"}]
+    assert by_code["1199"]["normal_side_label"] == "貸方"
 
 
 def test_tw117_company_uses_new_codes(
@@ -135,41 +163,55 @@ def test_tw117_company_uses_new_codes(
 
 def test_child_account_rules(acc_owner: AccUser, monkeypatch: pytest.MonkeyPatch):
     acc_owner.ready_books()
-    res = acc_owner.add_child("7243", "銀行手續費", explanation="匯款手續費")
-    assert res["moved_roles"] == ["bank_fee", "platform_fee"]
-    parent, child = acc_owner.account("7243"), acc_owner.account("7243-01")
+    # 系統子科目已經預先建立：7243 不可入帳，再新增細項不移動角色
+    parent = acc_owner.account("7243")
+    assert parent["postable"] is False and parent["system_roles"] == []
+    assert acc_owner.account("7243-01")["system_roles"] == ["bank_fee"]
+    assert acc_owner.account("7243-02")["system_roles"] == ["platform_fee"]
+    res = acc_owner.add_child("7243", "信用卡手續費")
+    assert res["moved_roles"] == []
+    assert acc_owner.account("7243-03")["id"] == res["result"]
+
+    # 可入帳的角色科目第一次分細項：角色移到細項
+    res = acc_owner.add_child("6115", "宅配運費", explanation="黑貓與郵局")
+    assert res["moved_roles"] == ["shipping_expense"]
+    parent, child = acc_owner.account("6115"), acc_owner.account("6115-01")
     assert res["result"] == child["id"]
     assert parent["postable"] is False and parent["system_roles"] == []
-    assert child["postable"] is True and child["name"] == "銀行手續費"
-    assert child["category"] == "non_operating" and child["parent_id"] == parent["id"]
+    assert child["postable"] is True and child["name"] == "宅配運費"
+    assert child["category"] == "expense" and child["parent_id"] == parent["id"]
     assert child["normal_side"] == "debit" and child["level"] == 5
-    assert child["system_roles"] == ["bank_fee", "platform_fee"]
-    assert child["template_code"] is None and child["explanation"] == "匯款手續費"
+    assert child["system_roles"] == ["shipping_expense"]
+    assert child["template_code"] is None and child["explanation"] == "黑貓與郵局"
+    assert child["normal_side_editable"] is False  # 身上有角色
 
-    second = acc_owner.add_child("7243", "平台手續費")
+    second = acc_owner.add_child("6115", "海運運費")
     assert second["moved_roles"] == []
-    assert acc_owner.account("7243-02")["explanation"] == acc_owner.account("7243")["explanation"]
-    # 角色可以移過去的科目由後端算好：同類別、可入帳、不含目前所在的科目
-    targets = acc_owner.ok(acc_owner.get(f"{ACCOUNTS}/role-targets?role=platform_fee"))
+    assert acc_owner.account("6115-02")["explanation"] == acc_owner.account("6115")["explanation"]
+    assert acc_owner.account("6115-02")["normal_side_editable"] is True
+    # 角色可以移過去的科目由後端算好：同類別、同方向、可入帳、沒有其他角色、不含目前所在的科目
+    targets = acc_owner.ok(acc_owner.get(f"{ACCOUNTS}/role-targets?role=shipping_expense"))
     codes = [t["code"] for t in targets]
-    assert "7243-02" in codes and "7243-01" not in codes and "7243" not in codes
+    assert "6115-02" in codes and "6115-01" not in codes and "6115" not in codes
+    assert "6111" in codes and "6118" not in codes  # 6118 有廣告費角色
     assert all(set(t) == {"id", "code", "name"} for t in targets)
-    assert "6111" not in codes  # 類別不同
-    res = _move(acc_owner, "platform_fee", "7243-02")
+    assert "7243-03" not in codes  # 類別不同
+    res = _move(acc_owner, "shipping_expense", "6115-02")
     assert res.status_code == 200, res.text
-    assert acc_owner.account("7243-02")["system_roles"] == ["platform_fee"]
-    assert acc_owner.account("7243-01")["system_roles"] == ["bank_fee"]
-    # 移到不可入帳的母科目、不同類別的科目或不認得的角色 → 422
-    assert error(_move(acc_owner, "bank_fee", "7243")) == (422, "payload_invalid")
-    assert error(_move(acc_owner, "bank_fee", "6111")) == (422, "payload_invalid")
+    assert acc_owner.account("6115-02")["system_roles"] == ["shipping_expense"]
+    assert acc_owner.account("6115-01")["system_roles"] == []
+    # 移到不可入帳的母科目、不同類別、已有其他角色的科目或不認得的角色 → 422
+    assert error(_move(acc_owner, "shipping_expense", "6115")) == (422, "payload_invalid")
+    assert error(_move(acc_owner, "shipping_expense", "7243-03")) == (422, "payload_invalid")
+    assert error(_move(acc_owner, "shipping_expense", "6118")) == (422, "payload_invalid")
     res = acc_owner.post(f"{ACCOUNTS}/roles/nope/move", {"to_account_id": child["id"]})
     assert error(res) == (422, "payload_invalid")
     assert error(acc_owner.get(f"{ACCOUNTS}/role-targets?role=nope")) == (422, "payload_invalid")
     # 移動角色寫入稽核紀錄
     items = acc_owner.ok(acc_owner.get("/api/v1/company/audit?event=account.move_role"))["items"]
-    assert items[0]["changes"]["platform_fee"] == {
-        "from": "7243-01 銀行手續費",
-        "to": "7243-02 平台手續費",
+    assert items[0]["changes"]["shipping_expense"] == {
+        "from": "6115-01 宅配運費",
+        "to": "6115-02 海運運費",
     }
 
     # 已有傳票的科目不能再分細項
@@ -223,11 +265,11 @@ def test_role_missing_message(acc_owner: AccUser, prod_engine: Engine):
 
 def test_archive_and_role_missing(acc_owner: AccUser, monkeypatch: pytest.MonkeyPatch):
     acc_owner.ready_books()
-    fee = acc_owner.account("7243")
+    fee = acc_owner.account("7243-01")
     res = acc_owner.post(f"{ACCOUNTS}/{fee['id']}/archive", {}, record_version=fee["row_version"])
     assert error(res) == (409, "account_role_missing")
     assert "銀行手續費" in res.json()["error"]["message"]
-    assert res.json()["error"]["detail"] == {"roles": ["bank_fee", "platform_fee"]}
+    assert res.json()["error"]["detail"] == {"roles": ["bank_fee"]}
 
     # 加入官方表沒有預建的科目，名稱照官方
     res = acc_owner.post(ACCOUNTS, {"template_code": "7232"})
@@ -236,7 +278,27 @@ def test_archive_and_role_missing(acc_owner: AccUser, monkeypatch: pytest.Monkey
     assert res.json()["result"] == added["id"] and res.json()["moved_roles"] == []
     assert added["name"] == "佣金收入" and added["template_code"] == "7232"
     assert added["parent_id"] == acc_owner.account("723-724")["id"]
-    assert added["normal_side"] == "credit" and added["postable"]
+    # 加入的標準科目先用類別的方向（營業外為借方），沒有傳票前可以改
+    assert added["normal_side"] == "debit" and added["postable"]
+    assert added["normal_side_editable"] is True and added["allows_children"] is True
+    url = f"{ACCOUNTS}/{added['id']}"
+    res = acc_owner.patch(url, {"normal_side": "sideways"}, record_version=added["row_version"])
+    assert error(res) == (422, "payload_invalid")
+    res = acc_owner.patch(url, {"normal_side": "credit"}, record_version=added["row_version"])
+    assert res.status_code == 200, res.text
+    assert acc_owner.account("7232")["normal_side"] == "credit"
+    added = acc_owner.account("7232")
+    monkeypatch.setitem(service._ledger, "has_entries", lambda _db, _c, a: str(a) == added["id"])
+    assert acc_owner.account("7232")["normal_side_editable"] is False
+    res = acc_owner.patch(url, {"normal_side": "debit"}, record_version=added["row_version"])
+    assert error(res) == (409, "account_has_balance")
+    monkeypatch.setitem(service._ledger, "has_entries", lambda *_: False)
+    # 範本科目的方向不能改
+    cash = acc_owner.account("1111")
+    res = acc_owner.patch(
+        f"{ACCOUNTS}/{cash['id']}", {"normal_side": "credit"}, record_version=cash["row_version"]
+    )
+    assert error(res) == (422, "payload_invalid")
     # 上一級還不在科目表時一併加入（官方表的層級）
     res = acc_owner.post(ACCOUNTS, {"template_code": "7141"})
     assert res.status_code == 200, res.text
@@ -249,10 +311,16 @@ def test_archive_and_role_missing(acc_owner: AccUser, monkeypatch: pytest.Monkey
     assert acc_owner.account("2116")["parent_id"] == acc_owner.account("211")["id"]
     res = acc_owner.post(ACCOUNTS, {"template_code": "1185"})
     assert res.status_code == 200, res.text
-    assert acc_owner.account("1185")["normal_side"] == "credit"
+    assert (
+        acc_owner.account("1185")["normal_side"] == "debit"
+    )  # 預設依類別，備抵科目由使用者改為貸方
     # 官方表沒有、已經有、或不是可以直接記帳的層級 → 422／409
     assert error(acc_owner.post(ACCOUNTS, {"template_code": "9999"})) == (422, "payload_invalid")
     assert error(acc_owner.post(ACCOUNTS, {"template_code": "111"})) == (422, "payload_invalid")
+    # 損益表的小計與其他綜合損益不能加入
+    for code in ("86", "811", "8411", "8711"):
+        res = acc_owner.post(ACCOUNTS, {"template_code": code})
+        assert error(res) == (422, "payload_invalid"), code
     assert error(acc_owner.post(ACCOUNTS, {"template_code": "7232"})) == (409, "code_taken")
     assert error(acc_owner.post(ACCOUNTS, {"template_code": "1111", "name": "x"})) == (
         422,
@@ -264,12 +332,13 @@ def test_archive_and_role_missing(acc_owner: AccUser, monkeypatch: pytest.Monkey
     standard = acc_owner.ok(acc_owner.get(f"{ACCOUNTS}/standard?q=%EF%BC%97%EF%BC%92%EF%BC%93"))
     assert {"code": "7231", "name": "捐贈收入", "level": 4} in standard["items"]
     assert all(s["code"] != "7243" for s in standard["items"])
+    standard = acc_owner.ok(acc_owner.get(f"{ACCOUNTS}/standard?q=8"))["items"]
+
+    assert all(s["code"] not in ("86", "8411") for s in standard)
 
     # 角色移走、沒有餘額後可以封存；封存後不能再改
-    acc_owner.add_child("7243", "銀行手續費")
-    acc_owner.add_child("7243", "平台手續費")
-    assert _move(acc_owner, "bank_fee", "7243-02").status_code == 200
-    assert _move(acc_owner, "platform_fee", "7243-02").status_code == 200
+    acc_owner.add_child("7243", "銀行手續費（新）")
+    assert _move(acc_owner, "bank_fee", "7243-03").status_code == 200
     fee = acc_owner.account("7243-01")
     res = acc_owner.post(f"{ACCOUNTS}/{fee['id']}/archive", {}, record_version=fee["row_version"])
     assert res.status_code == 200, res.text
@@ -388,3 +457,19 @@ def test_role_labels_are_unique():
     labels = [r.label for r in ROLES.values()]
     assert len(labels) == len(set(labels))
     assert set(roles.CATEGORY_LABELS) == {r.category for r in ROLES.values()} | {"income_tax"}
+
+
+def test_startup_check_rejects_shared_role_account(monkeypatch: pytest.MonkeyPatch):
+    """不同角色不能預設在同一個科目（月結的尾差、存貨檢查讀角色科目的餘額）。"""
+    codes = dict(tw112.ROLE_CODES, rounding=tw112.ROLE_CODES["other_expense"])
+    monkeypatch.setattr(tw112, "ROLE_CODES", codes)
+    with pytest.raises(RuntimeError, match="同一個科目"):
+        templates.check()
+
+
+@pytest.mark.xfail(reason="T4 registers ledger", strict=True)
+def test_ledger_registered():
+    """TODO(T4)：傳票核心登記 `service.register_ledger` 之後這個測試會通過，屆時拿掉 xfail。"""
+    from src.modules.erp import routers  # noqa: F401  (匯入全部正式版模組)
+
+    assert service.ledger_registered()

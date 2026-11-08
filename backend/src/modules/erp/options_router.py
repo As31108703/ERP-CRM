@@ -4,7 +4,7 @@
 `{"item_types": [{value, label, stocked}], "ledger_item_types": [{value, label, stocked}],
 "channel_kinds": [{value, label}], "tax_types": [{value, label}],
 "replenish_kinds": [{value, label}], "vat_cycles": [{value, label}],
-"account_roles": [{value, label}]}`。
+"account_roles": [{value, label}], "normal_sides": [{value, label}]}`。
 `stocked` 表示該種類有庫存（`bundles.STOCKED_TYPES`；勞務、組合商品沒有）。
 商品種類的半成品、製成品只有啟用製造模組的公司才列出。`ledger_item_types` 是存貨明細帳
 可篩選的商品種類：只有有庫存的種類（`bundles.STOCKED_TYPES`，與明細帳的檢查同一份定義）。
@@ -12,7 +12,8 @@
 `replenish_kinds` 是補貨方式（`items.REPLENISH_LABELS`，與商品接受的補貨方式同一份定義）。
 `vat_cycles` 是營業稅申報週期（`accounting.settings.VAT_CYCLE_LABELS`，與會計設定接受的值同一份
 定義）。
-`account_roles` 是會計科目的系統角色（`accounting.coa.roles.ROLES`，依宣告順序）。
+`account_roles` 是會計科目的系統角色（`accounting.coa.roles.ROLES`，依宣告順序）；
+`normal_sides` 是科目的正常餘額方向（`roles.NORMAL_SIDE_LABELS`）。
 """
 
 from typing import Any
@@ -55,4 +56,8 @@ def read_options(ctx: CommandContext = Depends(company_read("company:read"))) ->
             {"value": value, "label": label} for value, label in VAT_CYCLE_LABELS.items()
         ],
         "account_roles": account_roles.options(),
+        "normal_sides": [
+            {"value": value, "label": label}
+            for value, label in account_roles.NORMAL_SIDE_LABELS.items()
+        ],
     }

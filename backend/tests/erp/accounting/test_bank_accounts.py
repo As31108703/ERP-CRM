@@ -82,14 +82,23 @@ def test_update_and_archive_bank_account(acc_owner: AccUser, monkeypatch: pytest
     )
     assert error(res) == (422, "payload_invalid")
 
-    # 有傳票或餘額時不能封存
+    # 銀行帳戶的科目不能分細項（否則收付款記不進去）；科目表也不顯示「新增細項」
+    assert account["allows_children"] is False
+    res = acc_owner.post(ACCOUNTS, {"parent_id": account["id"], "name": "定存"})
+    assert error(res) == (409, "account_linked")
+    assert "銀行帳戶" in res.json()["error"]["message"]
+    assert acc_owner.account("1113")["allows_children"] is True
+
+    # 只有餘額不為 0 時不能封存
     account_id = uuid.UUID(account["id"])
-    monkeypatch.setitem(service._ledger, "has_entries", lambda _db, _c, a: a == account_id)
+    monkeypatch.setitem(service._ledger, "balances", lambda _db, _c: {account_id: 1200})
     assert error(acc_owner.post(f"{url}/archive", {}, record_version=2)) == (
         409,
         "account_has_balance",
     )
-    monkeypatch.setitem(service._ledger, "has_entries", lambda *_: False)
+    # 有過往傳票但已結清（餘額 0）可以封存
+    monkeypatch.setitem(service._ledger, "balances", lambda _db, _c: {account_id: 0})
+    monkeypatch.setitem(service._ledger, "has_entries", lambda _db, _c, a: a == account_id)
     res = acc_owner.post(f"{url}/archive", {}, record_version=2)
     assert res.status_code == 200, res.text
     [row] = acc_owner.bank_accounts()

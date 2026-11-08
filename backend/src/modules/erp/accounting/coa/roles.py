@@ -50,6 +50,9 @@ CATEGORY_SIDES: dict[str, Side] = {
     INCOME_TAX: "debit",
 }
 
+# 正常餘額方向的白話名稱（科目表的 `normal_side_label`、`GET /erp/options` 的 `normal_sides`）
+NORMAL_SIDE_LABELS: dict[str, str] = {"debit": "借方", "credit": "貸方"}
+
 # 沒有角色的科目使用的通用句型（依類別）
 CATEGORY_PHRASES: dict[str, tuple[str, str]] = {
     ASSET: ("{account}增加 {amount} 元", "{account}減少 {amount} 元"),
@@ -154,7 +157,7 @@ _ALL = (
         "card_receivable",
         "信用卡待撥款",
         ASSET,
-        "客人刷卡、收單銀行還沒撥進帳戶的錢。",
+        "客人刷卡、收單銀行還沒撥進帳戶的錢。預設放在「在途現金」（約當現金）；要列為應收款時可以把角色移到其他應收款的細項。",
         "刷卡收款、等銀行撥款 {amount} 元",
         "銀行撥入刷卡款 {amount} 元",
     ),
@@ -299,7 +302,7 @@ _ALL = (
         "opening_suspense",
         "期初待確認",
         LIABILITY,
-        "期初餘額借貸不平衡、使用者選擇先記下來待確認的差額。",
+        "期初餘額借貸不平衡、使用者選擇先記下來待確認的差額。月結會提醒這個科目有餘額，所以其他暫收款請另開細項，不要記在這裡。",
         "期初差額待確認 {amount} 元",
         "期初差額待確認 {amount} 元",
     ),
@@ -456,7 +459,7 @@ _ALL = (
         "rounding",
         "尾差",
         EXPENSE,
-        "分換算成元、四捨五入產生的差額。",
+        "分換算成元、四捨五入產生的差額。屬於營業費用類，只能移到同類的科目。",
         "四捨五入尾差 {amount} 元",
         "四捨五入尾差 {amount} 元",
     ),

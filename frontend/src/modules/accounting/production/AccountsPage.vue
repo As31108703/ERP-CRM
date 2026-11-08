@@ -16,6 +16,7 @@ import {
   fetchStandardAccounts,
   matchesAccount,
   type RoleTarget,
+  type AccOption,
   type AccRoleOption,
 } from "./components/accountingApi";
 import PlainError from "./components/PlainError.vue";
@@ -32,6 +33,7 @@ const canEdit = computed(() => can("accounting:settings"));
 
 const items = shallowRef<AccountOut[]>([]);
 const roles = shallowRef<AccRoleOption[]>([]);
+const normalSides = shallowRef<AccOption[]>([]);
 const loading = ref(false);
 const loadError = ref<ApiError | null>(null);
 const error = ref<ApiError | null>(null);
@@ -53,9 +55,12 @@ async function load(): Promise<void> {
 }
 async function loadOptions(): Promise<void> {
   try {
-    roles.value = (await fetchAccOptions()).account_roles;
+    const options = await fetchAccOptions();
+    roles.value = options.account_roles;
+    normalSides.value = options.normal_sides;
   } catch {
     roles.value = [];
+    normalSides.value = [];
   }
 }
 onMounted(() => {
@@ -126,12 +131,13 @@ async function submitChild(): Promise<void> {
 
 // ── 修改 ──
 const editing = ref<AccountOut | null>(null);
-const edit = reactive({ name: "", explanation: "" });
+const edit = reactive({ name: "", explanation: "", normal_side: "" });
 function openEdit(a: AccountOut): void {
   closeAll();
   editing.value = a;
   edit.name = a.name;
   edit.explanation = a.explanation ?? "";
+  edit.normal_side = a.normal_side;
 }
 async function submitEdit(): Promise<void> {
   const a = editing.value;
@@ -139,6 +145,7 @@ async function submitEdit(): Promise<void> {
   const body: Record<string, unknown> = {};
   if (!a.template_code && edit.name.trim() && edit.name.trim() !== a.name) body.name = edit.name.trim();
   if (edit.explanation.trim() !== (a.explanation ?? "")) body.explanation = edit.explanation.trim();
+  if (a.normal_side_editable && edit.normal_side && edit.normal_side !== a.normal_side) body.normal_side = edit.normal_side;
   if (Object.keys(body).length === 0) {
     editing.value = null;
     return;
@@ -290,6 +297,13 @@ function closeAll(): void {
           <span class="field__label">白話說明</span>
           <input v-model="edit.explanation" type="text" maxlength="200" data-testid="acc-edit-explanation" />
         </label>
+        <label v-if="editing.normal_side_editable && normalSides.length" class="field">
+          <span class="field__label">正常餘額方向</span>
+          <select v-model="edit.normal_side" data-testid="acc-edit-normal-side">
+            <option v-for="o in normalSides" :key="o.value" :value="o.value">{{ o.label }}</option>
+          </select>
+          <span class="field__hint">還沒有傳票前可以修改，例如備抵、累計折舊類的科目改為貸方。</span>
+        </label>
         <div class="ppage__actions">
           <button type="submit" class="btn btn--primary" :disabled="store.busy" data-testid="acc-edit-save">儲存</button>
           <button type="button" class="btn btn--ghost" :disabled="store.busy" @click="editing = null">取消</button>
@@ -361,7 +375,7 @@ function closeAll(): void {
           </div>
           <span v-if="typeof a.balance === 'number'" class="acc-balance num">{{ formatTwd(a.balance) }}</span>
           <div v-if="canEdit && !a.archived" class="ppage__actions">
-            <button type="button" class="btn btn--sm" :data-testid="`acc-add-child-${a.code}`" @click="openChild(a)">新增細項</button>
+            <button v-if="a.allows_children" type="button" class="btn btn--sm" :data-testid="`acc-add-child-${a.code}`" @click="openChild(a)">新增細項</button>
             <button type="button" class="btn btn--sm btn--ghost" :data-testid="`acc-edit-${a.code}`" @click="openEdit(a)">修改</button>
             <template v-if="confirmArchive === a.id">
               <span class="acc-confirm">封存後不能復原，確定嗎？</span>

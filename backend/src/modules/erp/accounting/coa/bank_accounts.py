@@ -2,7 +2,8 @@
 
 - 權威鍵是 `(bank_code, account_no)`：帳號只留數字（6–16 碼），公司內唯一（已封存的也算）。
 - 新增時在 `bank` 角色的母科目下自動建立子科目（例如 `1113-01`），名稱是 `display_name`；
-  改顯示名稱時子科目名稱一起改；封存時子科目一起封存（有餘額或有傳票時不能封存）。
+  改顯示名稱時子科目名稱一起改；封存時子科目一起封存（餘額不為 0 時不能封存）。這個子科目
+  不能再分細項（`service.add_child` 回 409 `account_linked`）。
 - 現金帳戶（庫存現金、零用金）不用這張表，直接用 `cash` 角色的科目。
 """
 
@@ -185,14 +186,12 @@ def archive_bank(
         raise Problem(409, "record_archived", "這個銀行帳戶已經封存")
     account = _sub_account(ctx, row)
     company_id = row.company_id
-    if service.has_entries(ctx.db, company_id, account.id) or service.balances(
-        ctx.db, company_id
-    ).get(account.id, 0):
+    # 只有餘額不為 0 時不能封存（帳戶結清後即使有過往傳票也可以封存）
+    if service.balances(ctx.db, company_id).get(account.id, 0):
         raise Problem(
             409,
             "account_has_balance",
-            f"「{row.display_name}」還有餘額或已經有傳票，不能封存。請先把錢轉到其他帳戶，"
-            "餘額為 0 且沒有新的收付後再封存",
+            f"「{row.display_name}」還有餘額，不能封存。請先把錢轉到其他帳戶，餘額為 0 後再封存",
         )
     row.archived_at = ctx.now
     row.row_version += 1

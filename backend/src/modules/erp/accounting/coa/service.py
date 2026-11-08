@@ -6,7 +6,7 @@
 - 命令：`account.create`（新增子科目）、`account.add_standard`（加入標準科目）、
   `account.update`、`account.archive`、`account.move_role`。
 - 傳票的掛鉤：科目是否已有過帳明細、各科目目前餘額，由傳票的 Task 以 `register_ledger`
-  登記；登記之前一律視為沒有明細、餘額 0。
+  登記；登記之前一律視為沒有明細、餘額 0（見 `register_ledger` 的 TODO(T4)）。
 """
 
 import re
@@ -56,9 +56,19 @@ _ledger: dict[str, Any] = {"has_entries": _no_entries, "balances": _no_balances}
 
 def register_ledger(*, has_entries: HasEntries, balances: Balances) -> None:
     """傳票的 Task 登記：`has_entries(db, company_id, account_id)` 科目是否已有過帳明細；
-    `balances(db, company_id)` 各科目目前餘額（依科目正常餘額方向，整數元）。"""
+    `balances(db, company_id)` 各科目目前餘額（依科目正常餘額方向，整數元）。
+
+    TODO(T4)：傳票核心（Task 4）必須在匯入時呼叫這個函式，並以真的過帳傳票測試「已有傳票的
+    科目不能分細項、有餘額的科目與銀行帳戶不能封存、科目表的 balance」，再加上啟動時確認
+    已登記（`ledger_registered()`）。沒有登記之前預設值會讓這些檢查一律放行（fail open），
+    `tests/erp/accounting/test_coa.py::test_ledger_registered` 以 xfail 標記這件事。"""
     _ledger["has_entries"] = has_entries
     _ledger["balances"] = balances
+
+
+def ledger_registered() -> bool:
+    """傳票的 Task 是否已經登記掛鉤（TODO(T4)）。"""
+    return _ledger["has_entries"] is not _no_entries and _ledger["balances"] is not _no_balances
 
 
 def has_entries(db: Session, company_id: uuid.UUID, account_id: uuid.UUID) -> bool:
@@ -85,6 +95,7 @@ def archived() -> Problem:
 
 
 def role_missing(role: str) -> Problem:
+    assert role in roles.ROLES, f"不認得的系統角色 {role}"
     name = roles.label(role)
     return Problem(
         409,
@@ -100,6 +111,16 @@ def has_balance_for_child(row: AccountRow) -> Problem:
         "account_has_balance",
         f"『{row.code} {row.name}』已經有傳票，不能再分細項；請改在同一層新增科目，"
         "或把角色移到新科目",
+    )
+
+
+def linked(row: AccountRow) -> Problem:
+    where = "銀行帳戶" if row.channel_account_id is None else "通路帳號"
+    return Problem(
+        409,
+        "account_linked",
+        f"『{row.code} {row.name}』是{where}專用的科目，不能再分細項，否則收付款會記不進去。"
+        f"要分開記錄請到「{where}」另外新增一個",
     )
 
 
@@ -131,11 +152,13 @@ def roles_by_account(db: Session, company_id: uuid.UUID) -> dict[uuid.UUID, list
     return {k: roles.ordered(v) for k, v in out.items()}
 
 
-def _has_children(db: Session, company_id: uuid.UUID, account_id: uuid.UUID) -> bool:
-    stmt = select(AccountRow.id).where(
-        AccountRow.company_id == company_id, AccountRow.parent_id == account_id
+def _linked_ids(db: Session, company_id: uuid.UUID) -> set[uuid.UUID]:
+    """銀行帳戶與通路帳號專用的科目（不能分細項）。"""
+    banks = select(AccBankAccountRow.account_id).where(AccBankAccountRow.company_id == company_id)
+    channels = select(AccountRow.id).where(
+        AccountRow.company_id == company_id, AccountRow.channel_account_id.is_not(None)
     )
-    return db.execute(stmt.limit(1)).first() is not None
+    return set(db.execute(banks).scalars()) | set(db.execute(channels).scalars())
 
 
 def _bank_of(db: Session, company_id: uuid.UUID, account_id: uuid.UUID) -> AccBankAccountRow | None:
@@ -148,6 +171,7 @@ def _bank_of(db: Session, company_id: uuid.UUID, account_id: uuid.UUID) -> AccBa
 def role_account(db: Session, company_id: uuid.UUID | str, role: str) -> uuid.UUID:
     """角色所在的科目 id。角色不在未封存、可入帳（parent 角色不需可入帳）的科目上時
     409 `account_role_missing`。"""
+    assert role in roles.ROLES, f"不認得的系統角色 {role}"
     cid = _key(company_id)
     row = db.get(AccountRoleRow, {"company_id": cid, "role": role})
     account = (
@@ -240,10 +264,13 @@ def add_child(
 
     子科目繼承母科目的類別、正常餘額方向、是否需要往來對象、工費類別與說明。母科目原本
     可以入帳時：已有過帳明細 409 `account_has_balance`；否則變成不可入帳，身上的非 parent
-    角色移到這個子科目。"""
+    角色移到這個子科目。銀行帳戶或通路帳號的科目不能分細項（409 `account_linked`），
+    否則它會變成不可入帳，收付款都記不進去。"""
     company_id = ctx.require_workspace().id
     if parent.archived_at is not None:
         raise archived()
+    if parent.channel_account_id is not None or _bank_of(ctx.db, company_id, parent.id):
+        raise linked(parent)
     if _code_exists(ctx.db, company_id, code):
         raise code_taken(code)
     moved: list[str] = []
@@ -320,14 +347,14 @@ def _template_key(ctx: CommandContext) -> str:
 
 
 def add_standard(ctx: CommandContext, body: dict[str, Any]) -> tuple[str, list[str]]:
-    """`account.add_standard {template_code}`：加入官方表的科目（名稱照官方）。官方的上一級
-    還不在科目表時一併加入。"""
+    """`account.add_standard {template_code}`：加入官方表的四級科目（名稱照官方）。官方的上一級
+    還不在科目表時一併加入。正常餘額方向先依類別，沒有過帳明細前可以在「修改科目」調整。"""
     if set(body) != {"template_code"} or not isinstance(body["template_code"], str):
         raise invalid("加入標準科目只要選一個官方科目表的代碼")
     key = _template_key(ctx)
     code = unicodedata.normalize("NFKC", body["template_code"]).strip().upper()
-    leaves = {r.code for r in templates.official_leaves(key)}
-    if code not in leaves:
+    addable = {r.code for r in templates.standard_rows(key)}
+    if code not in addable:
         raise invalid(f"官方科目表沒有可以加入的代碼 {code}；請從「加入標準科目」的清單選擇")
     company_id = ctx.require_workspace().id
     by_code = {r.code: r for r in all_accounts(ctx.db, company_id)}
@@ -353,7 +380,7 @@ def add_standard(ctx: CommandContext, body: dict[str, Any]) -> tuple[str, list[s
                 name=entry.name,
                 level=entry.level,
                 category=category,
-                normal_side=templates.normal_side_of(category, entry.name),
+                normal_side=templates.normal_side_of(category),
                 postable=True,
                 cost_class=templates.cost_class_of(key, current),
                 template_code=current,
@@ -370,7 +397,8 @@ def add_standard(ctx: CommandContext, body: dict[str, Any]) -> tuple[str, list[s
         # 官方科目的屬性依官方表，不繼承上一級的說明與方向
         row.level = entry.level
         row.explanation = None
-        row.normal_side = templates.normal_side_of(row.category, entry.name)
+        row.normal_side = templates.normal_side_of(row.category)
+        row.requires_party = False
         row.cost_class = templates.cost_class_of(key, current)
         ctx.db.add(row)
     assert row is not None
@@ -396,13 +424,18 @@ def create_coded_child(ctx: CommandContext, code: str, name: str, parent_code: s
 def update_account(
     ctx: CommandContext, body: dict[str, Any], rid: str | None, version: int | None
 ) -> str:
-    """`account.update {name?, explanation?}`。官方科目（`template_code`）與銀行帳戶的科目
-    不能在這裡改名稱。"""
-    if not body or not set(body) <= {"name", "explanation"}:
-        raise invalid("只能修改科目名稱與說明")
+    """`account.update {name?, explanation?, normal_side?}`。官方科目（`template_code`）與銀行
+    帳戶的科目不能在這裡改名稱；正常餘額方向只有 `normal_side_editable` 的科目可以改。"""
+    if not body or not set(body) <= {"name", "explanation", "normal_side"}:
+        raise invalid("只能修改科目名稱、說明與正常餘額方向")
     row = get_account(ctx, rid, expect_version=version)
     if row.archived_at is not None:
         raise archived()
+    if "normal_side" in body and body["normal_side"] != row.normal_side:
+        if body["normal_side"] not in ("debit", "credit"):
+            raise invalid("正常餘額方向只能是借方或貸方")
+        _check_side_editable(ctx.db, row)
+        row.normal_side = body["normal_side"]
     if "name" in body:
         name = _name(body["name"])
         if name != row.name:
@@ -415,6 +448,44 @@ def update_account(
         row.explanation = _explanation(body["explanation"])
     _touch(ctx, row)
     return str(row.id)
+
+
+def _preset_codes(db: Session, company_id: uuid.UUID) -> set[str]:
+    """建立公司時依範本預先建立的科目代碼（方向由範本決定）。"""
+    key = acc_settings.get(db, company_id).coa_template
+    return {a.code for a in templates.template_accounts(key)}
+
+
+def _side_editable(
+    db: Session, row: AccountRow, held: list[str], preset: set[str], linked_ids: set[uuid.UUID]
+) -> bool:
+    """正常餘額方向可以改：加入的標準科目或自己建的科目、未封存、身上沒有角色（角色決定
+    方向）、不是銀行或通路專用、還沒有過帳明細。"""
+    return (
+        row.archived_at is None
+        and not held
+        and row.code not in preset
+        and row.id not in linked_ids
+        and not has_entries(db, row.company_id, row.id)
+    )
+
+
+def _check_side_editable(db: Session, row: AccountRow) -> None:
+    company_id = row.company_id
+    held = [r for r, a in role_map(db, company_id).items() if a == row.id]
+    if has_entries(db, company_id, row.id):
+        raise Problem(
+            409,
+            "account_has_balance",
+            f"『{row.code} {row.name}』已經有傳票，正常餘額方向不能再改",
+        )
+    if not _side_editable(
+        db, row, held, _preset_codes(db, company_id), _linked_ids(db, company_id)
+    ):
+        raise invalid(
+            "這個科目的正常餘額方向由範本或系統角色決定，不能修改；"
+            "只有自己加入的標準科目或細項在還沒有傳票前可以改"
+        )
 
 
 def archive_account(
@@ -462,11 +533,24 @@ def archive_account(
     return str(row.id)
 
 
-def _eligible(db: Session, role: str, account: AccountRow) -> bool:
-    """`account` 能不能放這個角色：同類別、未封存；一般角色要可入帳，parent 角色要是母科目
+def _eligible(
+    db: Session,
+    role: str,
+    account: AccountRow,
+    holders: dict[uuid.UUID, str],
+    linked_ids: set[uuid.UUID],
+) -> bool:
+    """`account` 能不能放這個角色：同類別、同正常餘額方向、未封存、沒有其他角色（每個角色
+    各在一個科目上）、不是銀行或通路專用的科目；一般角色要可入帳，parent 角色要是母科目
     （已有子科目，或還沒有過帳明細、之後可以分細項）。"""
     definition = roles.ROLES[role]
-    if account.archived_at is not None or account.category != definition.category:
+    if (
+        account.archived_at is not None
+        or account.category != definition.category
+        or account.normal_side != definition.normal_side
+        or holders.get(account.id, role) != role
+        or account.id in linked_ids
+    ):
         return False
     if not definition.parent:
         return account.postable
@@ -477,17 +561,20 @@ def role_targets(db: Session, company_id: uuid.UUID, role: str) -> list[dict[str
     """角色可以移過去的科目 `[{id, code, name}]`（不含目前所在的科目）。"""
     if role not in roles.ROLES:
         raise invalid("沒有這個系統角色")
-    current = role_map(db, company_id).get(role)
+    mapping = role_map(db, company_id)
+    current = mapping.get(role)
+    holders = {a: r for r, a in mapping.items()}
+    linked_ids = _linked_ids(db, company_id)
     return [
         {"id": str(a.id), "code": a.code, "name": a.name}
         for a in all_accounts(db, company_id)
-        if a.id != current and _eligible(db, role, a)
+        if a.id != current and _eligible(db, role, a, holders, linked_ids)
     ]
 
 
 def move_role(ctx: CommandContext, body: dict[str, Any], role: str) -> str:
-    """`account.move_role {to_account_id}`（路徑上的角色）。目標必須同類別且可入帳（parent
-    角色必須是母科目），否則 422 `payload_invalid`。"""
+    """`account.move_role {to_account_id}`（路徑上的角色）。目標必須符合 `_eligible`（同類別、
+    同方向、沒有其他角色、可入帳或 parent 角色的母科目），否則 422 `payload_invalid`。"""
     if role not in roles.ROLES:
         raise invalid("沒有這個系統角色")
     if set(body) != {"to_account_id"}:
@@ -497,11 +584,13 @@ def move_role(ctx: CommandContext, body: dict[str, Any], role: str) -> str:
         raise invalid("請選要把角色移到哪個科目")
     target = get_account(ctx, target_id)
     definition = roles.ROLES[role]
-    if not _eligible(ctx.db, role, target):
+    mapping = role_map(ctx.db, target.company_id)
+    holders = {a: r for r, a in mapping.items()}
+    if not _eligible(ctx.db, role, target, holders, _linked_ids(ctx.db, target.company_id)):
         need = "母科目" if definition.parent else "可以入帳的科目"
         category = roles.CATEGORY_LABELS[definition.category]
         raise invalid(
-            f"『{definition.label}』只能放在{category}類、未封存的{need}上；"
+            f"『{definition.label}』只能放在{category}類、未封存、沒有其他系統角色的{need}上；"
             f"『{target.code} {target.name}』不符合"
         )
     company_id = target.company_id
@@ -525,7 +614,9 @@ def move_role(ctx: CommandContext, body: dict[str, Any], role: str) -> str:
 # --- 輸出 -----------------------------------------------------------------------------------
 
 
-def account_out(row: AccountRow, held: list[str]) -> dict[str, Any]:
+def account_out(
+    row: AccountRow, held: list[str], *, allows_children: bool, side_editable: bool
+) -> dict[str, Any]:
     return {
         "id": str(row.id),
         "code": row.code,
@@ -535,7 +626,10 @@ def account_out(row: AccountRow, held: list[str]) -> dict[str, Any]:
         "category": row.category,
         "category_label": roles.CATEGORY_LABELS[row.category],
         "normal_side": row.normal_side,
+        "normal_side_label": roles.NORMAL_SIDE_LABELS[row.normal_side],
+        "normal_side_editable": side_editable,
         "postable": row.postable,
+        "allows_children": allows_children,
         "system_roles": held,
         "system_role": held[0] if len(held) == 1 else None,
         "cost_class": row.cost_class,
@@ -555,11 +649,22 @@ def chart(
 ) -> list[dict[str, Any]]:
     cid = _key(company_id)
     held = roles_by_account(db, cid)
-    return [
-        account_out(a, held.get(a.id, []))
-        for a in all_accounts(db, cid)
-        if include_archived or a.archived_at is None
-    ]
+    preset = _preset_codes(db, cid)
+    linked_ids = _linked_ids(db, cid)
+    out = []
+    for a in all_accounts(db, cid):
+        if not include_archived and a.archived_at is not None:
+            continue
+        roles_here = held.get(a.id, [])
+        out.append(
+            account_out(
+                a,
+                roles_here,
+                allows_children=a.archived_at is None and a.id not in linked_ids,
+                side_editable=_side_editable(db, a, roles_here, preset, linked_ids),
+            )
+        )
+    return out
 
 
 def standard_accounts(db: Session, company_id: uuid.UUID, q: str | None) -> list[dict[str, Any]]:
@@ -577,6 +682,6 @@ def standard_accounts(db: Session, company_id: uuid.UUID, q: str | None) -> list
 
     return [
         {"code": r.code, "name": r.name, "level": r.level}
-        for r in templates.official_leaves(key)
+        for r in templates.standard_rows(key)
         if r.code not in taken and (not needle or hit(r.code) or hit(r.name))
     ]

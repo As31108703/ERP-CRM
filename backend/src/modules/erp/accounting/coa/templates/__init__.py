@@ -2,8 +2,10 @@
 
 - 官方表：`official/tw112.csv`、`official/tw117.csv`（`code,name,level`），由
   `scripts/extract_coa.py` 從經濟部官方 PDF 抽取（來源見 `official/README.md`）。
-- 範本：`tw112.py`、`tw117.py` 的 `ACCOUNTS`（建立公司時預先建立的科目，含上層的一至三級
-  項目）與 `ROLE_CODES`（每個系統角色預設落在哪個代碼）。代碼與名稱完全照官方表。
+- 範本：`tw112.py`、`tw117.py` 的 `ACCOUNTS`（建立公司時預先建立的官方科目，含上層的一至三級
+  項目）、`SUB_ACCOUNTS`（系統子科目：官方表沒有讓每個角色各有一個科目時，在最接近的官方
+  科目下預先建立，代碼依子科目規則 `{母科目代碼}-{n:02d}`）與 `ROLE_CODES`（每個系統角色預設
+  落在哪個代碼；每個角色各在一個科目上，月結的尾差、存貨檢查才能讀各自的餘額）。
 
 規則（都由官方表本身推得，沒有另外維護的清單）：
 - 上一級：官方表中排在前面、級數較小的最近一列（官方表的二、三級有時是範圍，例如
@@ -12,15 +14,19 @@
   7 營業外收益及費損、8 所得稅）。
 - 工費類別：三級項目 `514`（直接人工）之下為 `mfg_labor`，`515-516`（製造費用）之下為
   `mfg_overhead`。
-- 正常餘額方向：依類別；官方名稱以「備抵」「累計」開頭的是抵銷科目（方向相反）；
-  營業外收益及費損中名稱含「收入」或「利益」的在貸方。範本可對個別科目另外標記
-  （例如銷貨退回、銷貨折讓在借方）。
+- 正常餘額方向：依類別（`roles.CATEGORY_SIDES`）；範本對個別科目明確標記例外（備抵、累計
+  折舊、銷貨退回與折讓、營業外的收益）。「加入標準科目」加入的科目先用類別的方向，在還沒有
+  過帳明細前可以由使用者修改（不以名稱關鍵字猜測）。
+- 可以加入的標準科目：官方表的四級項目（記帳的層級；有下層的項目不能直接記帳）。一級 8 之下
+  只有 `82`（所得稅費用）屬於所得稅類別；其他 8 字頭是損益表的小計與其他綜合損益，不能加入。
 
-匯入本模組時執行 `check()`：每個角色在兩個範本都有代碼且類別相符、範本代碼與名稱都在官方表、
+匯入本模組時執行 `check()`：每個角色在兩個範本都有代碼且類別、方向相符；不同角色不在同一個
+科目；一般角色的科目可以入帳；範本代碼與名稱都在官方表；系統子科目的代碼符合子科目規則；
 每個範本科目的上一級也在範本中。不符時拒絕啟動。
 """
 
 import csv
+import re
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -47,8 +53,10 @@ _CATEGORY_BY_DIGIT = {
 }
 LABOR_GROUP = "514"
 OVERHEAD_GROUP = "515"
-CONTRA_PREFIXES = ("備抵", "累計")
-GAIN_WORDS = ("收入", "利益")
+# 一級 8 之下只有這個二級項目是所得稅費用（其他是小計與其他綜合損益）
+INCOME_TAX_GROUP = "82"
+POSTING_LEVEL = 4
+SUB_CODE = re.compile(r"(.+)-(\d{2})")
 
 
 @dataclass(frozen=True)
@@ -104,10 +112,23 @@ def official_parents(key: str) -> dict[str, str | None]:
 
 
 @cache
-def official_leaves(key: str) -> tuple[OfficialRow, ...]:
-    """官方表中底下沒有其他項目的項目（可以直接記帳的層級）。"""
-    parents = set(p for p in official_parents(key).values() if p is not None)
-    return tuple(r for r in official(key) if r.code not in parents)
+def standard_rows(key: str) -> tuple[OfficialRow, ...]:
+    """「加入標準科目」可以加入的官方項目：四級項目（官方表記帳的層級）；8 字頭只收 `82` 之下。"""
+    parents = official_parents(key)
+
+    def under_tax(code: str) -> bool:
+        current: str | None = code
+        while current is not None:
+            if current == INCOME_TAX_GROUP:
+                return True
+            current = parents.get(current)
+        return False
+
+    return tuple(
+        r
+        for r in official(key)
+        if r.level == POSTING_LEVEL and (not r.code.startswith("8") or under_tax(r.code))
+    )
 
 
 def _covers(code: str, group: str) -> bool:
@@ -135,21 +156,45 @@ def cost_class_of(key: str, code: str) -> str | None:
     return None
 
 
-def normal_side_of(category: str, name: str, override: Side | None = None) -> Side:
-    if override is not None:
-        return override
-    side = roles.CATEGORY_SIDES[category]
-    if category == roles.NON_OPERATING and any(w in name for w in GAIN_WORDS):
-        side = "credit"
-    if name.startswith(CONTRA_PREFIXES):
-        side = "credit" if side == "debit" else "debit"
-    return side
+def normal_side_of(category: str, override: Side | None = None) -> Side:
+    """正常餘額方向：範本明確標記的優先，否則依類別。"""
+    return override if override is not None else roles.CATEGORY_SIDES[category]
+
+
+def sub_parent(code: str) -> str | None:
+    """系統子科目（`1237-01`）的母科目代碼；不是子科目代碼時為 None。"""
+    match = SUB_CODE.fullmatch(code)
+    return match.group(1) if match else None
+
+
+def template_accounts(key: str) -> tuple[TemplateAccount, ...]:
+    """範本的全部科目：官方科目在前，系統子科目在後（上一級一定排在前面）。"""
+    module = template(key)
+    return tuple(module.ACCOUNTS) + tuple(module.SUB_ACCOUNTS)
 
 
 def template_parents(key: str) -> dict[str, str | None]:
-    """範本科目的上一級（官方表的上一級；範本一定包含它，見 `check`）。"""
+    """範本科目的上一級：官方科目依官方表，系統子科目是代碼中的母科目。"""
     parents = official_parents(key)
-    return {a.code: parents[a.code] for a in template(key).ACCOUNTS}
+    out: dict[str, str | None] = {a.code: parents[a.code] for a in template(key).ACCOUNTS}
+    for sub in template(key).SUB_ACCOUNTS:
+        out[sub.code] = sub_parent(sub.code)
+    return out
+
+
+def _check_subs(key: str, problems: list[str]) -> None:
+    module = template(key)
+    official_codes = {a.code for a in module.ACCOUNTS}
+    numbers: dict[str, list[int]] = {}
+    for sub in module.SUB_ACCOUNTS:
+        match = SUB_CODE.fullmatch(sub.code)
+        if match is None or match.group(1) not in official_codes:
+            problems.append(f"{key} 系統子科目 {sub.code} 的代碼不符合子科目規則")
+            continue
+        numbers.setdefault(match.group(1), []).append(int(match.group(2)))
+    for parent, used in numbers.items():
+        if used != list(range(1, len(used) + 1)):
+            problems.append(f"{key} {parent} 的系統子科目要從 01 依序編號")
 
 
 def check() -> None:
@@ -157,24 +202,58 @@ def check() -> None:
     problems: list[str] = []
     for key, module in _modules().items():
         by_code = official_by_code(key)
-        accounts = {a.code: a for a in module.ACCOUNTS}
-        if len(accounts) != len(module.ACCOUNTS):
+        everything = template_accounts(key)
+        accounts = {a.code: a for a in everything}
+        if len(accounts) != len(everything):
             problems.append(f"{key} 範本代碼重複")
         for account in module.ACCOUNTS:
             row = by_code.get(account.code)
             if row is None or row.name != account.name:
                 problems.append(f"{key} 範本 {account.code} {account.name} 與官方表不符")
-        for code, parent in template_parents(key).items():
+        _check_subs(key, problems)
+        parents = template_parents(key)
+        for code, parent in parents.items():
             if parent is not None and parent not in accounts:
                 problems.append(f"{key} 範本 {code} 的上一級 {parent} 不在範本中")
+        has_children = {p for p in parents.values() if p is not None}
+        seen: dict[str, str] = {}
         for role, definition in roles.ROLES.items():
             code = module.ROLE_CODES.get(role)
             if code is None or code not in accounts:
                 problems.append(f"{key} 範本沒有角色 {role} 的代碼")
                 continue
-            if category_of(code) != definition.category:
+            if code in seen:
+                problems.append(f"{key} 角色 {seen[code]} 與 {role} 在同一個科目 {code}")
+            seen[code] = role
+            category = category_of(code)
+            if category != definition.category:
                 problems.append(f"{key} 角色 {role} 的類別與 {code} 不符")
+            side = normal_side_of(category, _side(accounts, parents, code))
+            if side != definition.normal_side:
+                problems.append(f"{key} 角色 {role} 的正常餘額方向與 {code} 不符")
+            if not definition.parent and code in has_children:
+                problems.append(f"{key} 角色 {role} 的科目 {code} 有細項，不能入帳")
         if set(module.ROLE_CODES) - set(roles.ROLES):
             problems.append(f"{key} 範本有不認得的角色")
     if problems:
         raise RuntimeError("科目表範本檢查失敗：" + "；".join(problems))
+
+
+def _side(
+    accounts: dict[str, TemplateAccount], parents: dict[str, str | None], code: str
+) -> Side | None:
+    """範本科目標記的方向；系統子科目沿用母科目的標記。"""
+    current: str | None = code
+    while current is not None:
+        if accounts[current].normal_side is not None:
+            return accounts[current].normal_side
+        if sub_parent(current) is None:
+            return None
+        current = parents[current]
+    return None
+
+
+def template_side(key: str, code: str) -> Side:
+    """範本科目（含系統子科目）的正常餘額方向。"""
+    accounts = {a.code: a for a in template_accounts(key)}
+    return normal_side_of(category_of(code), _side(accounts, template_parents(key), code))

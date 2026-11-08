@@ -28,6 +28,7 @@ function acc(code: string, name: string, over: Partial<AccountOut> = {}): Accoun
     category_label: "資產（後端）",
     normal_side: "debit",
     postable: true,
+    allows_children: true,
     system_roles: [],
     system_role: null,
     cost_class: null,
@@ -51,6 +52,10 @@ const OPTIONS = {
   vat_cycles: [
     { value: "bimonthly", label: "每兩個月（後端）" },
     { value: "monthly", label: "每個月（後端）" },
+  ],
+  normal_sides: [
+    { value: "debit", label: "借方（後端）" },
+    { value: "credit", label: "貸方（後端）" },
   ],
 };
 
@@ -184,6 +189,51 @@ describe("chart of accounts", () => {
     await wrapper.get("[data-testid=acc-child-form]").trigger("submit");
     await settle();
     expect(wrapper.get("[data-testid=acc-error-message]").text()).toBe("『1191 應收帳款』已經有傳票，不能再分細項；請改在同一層新增科目，或把角色移到新科目");
+  });
+
+  it("add child only where the backend allows it", async () => {
+    stubApi(
+      base("owner", {
+        [ACCOUNTS]: {
+          items: [
+            acc("1113", "銀行存款", { postable: false, system_roles: ["bank"] }),
+            acc("1113-01", "台北富邦活存", { parent_id: "a-1113", template_code: null, allows_children: false }),
+          ],
+        },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/accounting/accounts");
+    // 銀行帳戶專用的科目不能分細項：後端給 allows_children=false，前端就不顯示按鈕
+    expect(wrapper.find("[data-testid=acc-add-child-1113]").exists()).toBe(true);
+    expect(wrapper.find("[data-testid=acc-add-child-1113-01]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=acc-edit-1113-01]").exists()).toBe(true);
+  });
+
+  it("normal side editable only when the backend says so", async () => {
+    const fetchMock = stubApi(
+      base("owner", {
+        [ACCOUNTS]: {
+          items: [
+            acc("1111", "庫存現金"),
+            acc("1185", "備抵損失—應收票據", { normal_side_editable: true, row_version: 2 }),
+          ],
+        },
+        [`PATCH ${ACCOUNTS}/a-1185`]: { result: "a-1185" },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/accounting/accounts");
+    await wrapper.get("[data-testid=acc-edit-1111]").trigger("click");
+    expect(wrapper.find("[data-testid=acc-edit-normal-side]").exists()).toBe(false);
+    await wrapper.get("[data-testid=acc-edit-1185]").trigger("click");
+    const select = wrapper.get("[data-testid=acc-edit-normal-side]");
+    // 選項名稱來自後端
+    expect(select.findAll("option").map((o) => o.text())).toEqual(["借方（後端）", "貸方（後端）"]);
+    await select.setValue("credit");
+    await wrapper.get("[data-testid=acc-edit-form]").trigger("submit");
+    await settle();
+    const [patch] = callsTo(fetchMock, `${ACCOUNTS}/a-1185`, "PATCH");
+    expect(bodyOf(patch)).toEqual({ normal_side: "credit" });
+    expect(header(patch, "If-Match-Record")).toBe("2");
   });
 
   it("archive sends row version and shows backend message", async () => {
