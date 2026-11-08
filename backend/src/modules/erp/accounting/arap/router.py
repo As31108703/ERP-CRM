@@ -14,7 +14,7 @@
   &party_id=&amount=&fee=[&allocated=][&method=]`（`party_kind=none` 是沒有往來對象的項目）；
 - `GET /ar/aging?as_of=&group=party`、`/ap/aging`、`/ap/forecast?days=30`、
   `/ar/statement?party_kind=&party_id=&from=&to=`、`/ap/statement`（沒有 `from`／`to` 時
-  從開帳日到今天）；
+  從開帳日到今天；加 `format=xlsx|pdf` 下載對帳單檔案）；
 - `GET /balances/views` → `[{key, label}]`：這個人可以看的欠款頁籤；
 - `GET /party-balance?party_kind=&party_id=` → `{receivable, payable, advance, prepaid, overdue}`。
 """
@@ -40,6 +40,8 @@ from src.modules.erp.accounting.arap import (
     suggest,
 )
 from src.modules.erp.accounting.arap import common as arap_common
+from src.modules.erp.accounting.ledger import export as ledger_export
+from src.modules.erp.accounting.voucher import display
 from src.modules.erp.accounting.voucher import open_items as core
 from src.modules.erp.accounting.voucher import service as voucher_service
 from src.modules.erp.common import docs, master, routes
@@ -564,6 +566,35 @@ def _statement(
     return reports.statement(ctx.db, company_id, side, str(party_kind), pid, since, until)
 
 
+_STATEMENT_TITLES = {reports.AR: "應收對帳單", reports.AP: "應付對帳單"}
+
+
+def _statement_file(
+    ctx: CommandContext, side: str, party_id: str, data: dict[str, Any], fmt: str
+) -> Any:
+    """對帳單的 Excel／PDF（`format=xlsx|pdf`）：期初、每筆異動、期末。"""
+    company_id = ctx.require_workspace().id
+    pid = uuid.UUID(party_id)
+    kind = voucher_service.party_kind_of(ctx.db, company_id, pid)
+    name = display.party_names(ctx.db, company_id, {(kind, pid)}).get((kind, pid), "")
+    rows: list[dict[str, Any]] = [{"cells": {"kind": "期初餘額", "balance": data["opening"]}}]
+    rows += [{"cells": dict(r)} for r in data["rows"]]
+    rows.append({"cells": {"kind": "期末餘額", "balance": data["closing"]}})
+    out = {
+        "title": f"{_STATEMENT_TITLES[side]}—{name}",
+        "period_label": f"{data['from']} 至 {data['to']}",
+        "columns": [
+            {"key": "date", "label": "日期", "numeric": False},
+            {"key": "doc_no", "label": "單號", "numeric": False},
+            {"key": "kind", "label": "種類", "numeric": False},
+            {"key": "amount", "label": "金額", "numeric": True},
+            {"key": "balance", "label": "餘額", "numeric": True},
+        ],
+        "rows": rows,
+    }
+    return ledger_export.respond(ctx, f"{side}-statement", out, fmt)
+
+
 @router.get("/ar/statement", dependencies=[Gate])
 def ar_statement(
     ctx: CommandContext = Read,
@@ -571,8 +602,13 @@ def ar_statement(
     party_id: str | None = None,
     from_: str | None = Query(None, alias="from"),
     to: str | None = None,
-) -> dict[str, Any]:
-    return _statement(ctx, reports.AR, party_kind, party_id, from_, to)
+    fmt: str | None = Query(None, alias="format"),
+) -> Any:
+    kind = ledger_export.parse_format(fmt)
+    data = _statement(ctx, reports.AR, party_kind, party_id, from_, to)
+    if kind == ledger_export.JSON:
+        return data
+    return _statement_file(ctx, reports.AR, str(party_id), data, kind)
 
 
 @router.get("/ap/statement", dependencies=[Gate])
@@ -582,9 +618,14 @@ def ap_statement(
     party_id: str | None = None,
     from_: str | None = Query(None, alias="from"),
     to: str | None = None,
-) -> dict[str, Any]:
+    fmt: str | None = Query(None, alias="format"),
+) -> Any:
     require_suppliers(ctx)
-    return _statement(ctx, reports.AP, party_kind, party_id, from_, to)
+    kind = ledger_export.parse_format(fmt)
+    data = _statement(ctx, reports.AP, party_kind, party_id, from_, to)
+    if kind == ledger_export.JSON:
+        return data
+    return _statement_file(ctx, reports.AP, str(party_id), data, kind)
 
 
 @router.get("/balances/views", dependencies=[Gate])

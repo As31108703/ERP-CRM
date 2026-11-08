@@ -38,6 +38,7 @@ from typing import Any
 from sqlalchemy import delete, insert, update
 from sqlmodel import Session, col, select
 
+from src.core import xlsx_text
 from src.core.problem import Problem, ensure
 from src.modules.auth.entity import AccountRow
 from src.platform import audit
@@ -819,7 +820,8 @@ def _problems_xlsx(
         mark = column if column is not None else width if row_no in notes else None
         out = []
         for i, text in enumerate([*cells, *[""] * (width - len(cells)), note]):
-            cell = WriteOnlyCell(ws, value=_cell_value(text, i in numeric))
+            # 使用者上傳的文字原樣寫回；以 = + - @ 開頭的存成純文字，不會被當成公式
+            cell = xlsx_text.guard(WriteOnlyCell(ws, value=_cell_value(text, i in numeric)))
             if i == mark:
                 cell.fill = fill
             out.append(cell)
