@@ -863,3 +863,104 @@ def test_switch_into_client_company_audits_firm(
     assert by_actor[str(owner.account_id)]["firm"] is None
     assign_item = next(i for i in items if i["event"] == "firm.engagement_assign")
     assert assign_item["firm"] == {"id": firm_id, "name": "大明記帳事務所"}
+
+
+# --- 子專案 3 交接：記帳士可以寫入之後的公司列鎖與事務所身分 -------------------------------
+
+
+def test_remove_member_locks_client_companies_in_id_order(
+    cloud: TestClient, prod_engine: Engine, outbox: list
+):
+    """移除同仁時，先依 id 排序鎖住他被指派的客戶公司列，才改 firm_member 的狀態
+    （鎖的順序：公司列 → 事務所列，與結束委任相同）。"""
+    from sqlalchemy import event
+
+    owner, boss, staff, firm_id = setup_parties(cloud, prod_engine, outbox)
+    other = User(cloud.app, prod_engine, "other@example.com")
+    other.create_company(TAX_IDS[1], name="乙公司")
+    for company_owner in (owner, other):
+        eid = engage_by_company(company_owner, boss, firm_id)
+        assert assign(boss, firm_id, eid, staff).status_code == 200
+    expected = sorted([uuid.UUID(owner.company_id), uuid.UUID(other.company_id)])
+
+    statements: list[tuple[str, object]] = []
+
+    def collect(_conn, _cursor, statement, parameters, _context, _many):
+        statements.append((statement, parameters))
+
+    engine = cloud.app.state.engine
+    event.listen(engine, "before_cursor_execute", collect)
+    try:
+        res = boss.send("DELETE", f"{FIRM}/{firm_id}/members/{staff.account_id}", company=None)
+    finally:
+        event.remove(engine, "before_cursor_execute", collect)
+    assert res.status_code == 200, res.text
+
+    def uuids(parameters: object) -> list[uuid.UUID]:
+        values = parameters.values() if isinstance(parameters, dict) else parameters or ()
+        return [v if isinstance(v, uuid.UUID) else uuid.UUID(str(v)) for v in values]
+
+    locks = [
+        i
+        for i, (sql, _p) in enumerate(statements)
+        if "FROM workspace" in sql and "FOR UPDATE" in sql
+    ]
+    updates = [
+        i for i, (sql, _p) in enumerate(statements) if sql.lstrip().startswith("UPDATE firm_member")
+    ]
+    assert locks and updates
+    first_lock = locks[0]
+    assert uuids(statements[first_lock][1]) == expected
+    assert first_lock < updates[0]
+    # 事務所列在公司列之後才鎖
+    firm_locks = [
+        i for i, (sql, _p) in enumerate(statements) if "FROM firm " in sql and "FOR UPDATE" in sql
+    ]
+    assert firm_locks and first_lock < firm_locks[0]
+
+
+def test_two_firms_same_company_uses_earliest_engagement(
+    cloud: TestClient, prod_engine: Engine, outbox: list
+):
+    """同一人是兩家事務所的負責人、都受同一家公司委任：以記帳士身分寫入時，稽核紀錄的
+    firm_id 是較早生效的委任；結束那份委任後，下一個請求改為另一家。"""
+    owner = User(cloud.app, prod_engine, "owner@example.com")
+    owner.create_company(TAX_IDS[0], name="好客商行")
+    boss = User(cloud.app, prod_engine, "boss@firm.example.com")
+    firm_a = create_firm(boss, name="甲記帳事務所")
+    firm_b = create_firm(boss, name="乙記帳事務所")
+    engagement_of: dict[str, str] = {}
+    for firm_id in (firm_a, firm_b):
+        res = boss.post(
+            f"{FIRM}/{firm_id}/engagements/invite", {"email": owner.email}, company=None
+        )
+        assert res.status_code == 202, res.text
+        [eng] = [e for e in company_engagements(owner) if e["firm"]["id"] == firm_id]
+        res = owner.post(f"{ENGAGEMENTS}/{eng['id']}/accept")
+        assert res.status_code == 200, res.text
+        engagement_of[firm_id] = eng["id"]
+
+    boss.company_id = owner.company_id
+    settings_path = "/api/v1/accounting/settings"
+
+    def write_as_bookkeeper(value: bool) -> uuid.UUID:
+        version = boss.get(settings_path).json()["row_version"]
+        res = boss.patch(
+            settings_path, {"require_review_before_close": value}, record_version=version
+        )
+        assert res.status_code == 200, res.text
+        with prod_engine.connect() as conn:
+            return conn.execute(
+                text(
+                    "SELECT firm_id FROM audit_log WHERE event = 'accounting_setting.update'"
+                    " AND account_id = :a ORDER BY id DESC LIMIT 1"
+                ),
+                {"a": boss.account_id},
+            ).scalar_one()
+
+    view = boss.view()
+    assert view["roles"] == ["bookkeeper"] and view["nav_open_groups"] == ["accounting"]
+    assert write_as_bookkeeper(True) == uuid.UUID(firm_a)
+    res = owner.post(f"{ENGAGEMENTS}/{engagement_of[firm_a]}/end")
+    assert res.status_code == 200, res.text
+    assert write_as_bookkeeper(False) == uuid.UUID(firm_b)

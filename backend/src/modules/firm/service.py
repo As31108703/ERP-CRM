@@ -650,25 +650,49 @@ def _inviter_valid(db: Session, invitation: FirmInvitationRow) -> bool:
     return member is not None and member.role == FIRM_OWNER
 
 
+def _assigned_companies(db: Session, firm_id: uuid.UUID, account_id: uuid.UUID) -> set[uuid.UUID]:
+    """這位同仁在本事務所被指派的委任所屬的客戶公司（不論委任狀態）。"""
+    return set(
+        db.exec(
+            select(EngagementRow.company_id)
+            .join(
+                EngagementAssignmentRow,
+                EngagementAssignmentRow.engagement_id == EngagementRow.id,  # type: ignore[arg-type]
+            )
+            .where(
+                EngagementRow.firm_id == firm_id,
+                EngagementAssignmentRow.account_id == account_id,
+            )
+        ).all()
+    )
+
+
 def remove_member(
     ctx: auth_service.AuthContext, body: dict[str, Any], raw_firm_id: str, raw_account_id: str
 ) -> dict[str, Any]:
     """`DELETE /{firm_id}/members/{account_id}`（firm_owner）：狀態改為 removed（紀錄保留），
     並清除這位同仁在本事務所所有委任的指派；下一個請求就失去所有客戶公司的存取權。
-    firm_owner 不能被移除（409 last_owner）。"""
+    firm_owner 不能被移除（409 last_owner）。
+
+    記帳士可以寫入客戶公司的資料（子專案 3），所以改狀態之前先依 id 排序鎖住這位同仁在本
+    事務所被指派的所有客戶公司列，再鎖事務所列（鎖的順序：公司列 → 事務所列，與結束委任相同）：
+    已在公司列鎖內、以記帳士身分算過角色的命令先完成，之後的命令就看不到這位同仁的委任。"""
     account, _session = ctx.require()
     _only_keys(body, set())
     firm_id, _me = _require_member(ctx.db, raw_firm_id, account.id, owner=True)
-    _relock_member(ctx.db, firm_id, account.id, owner=True)
     target_id = _parse_uuid(raw_account_id)
+    locked = _assigned_companies(ctx.db, firm_id, target_id) if target_id else set()
+    _lock_companies(ctx.db, list(locked))
+    _relock_member(ctx.db, firm_id, account.id, owner=True)
+    if target_id is not None:
+        # 指派要先鎖事務所列，取得事務所列鎖之後清單不再變動；讀清單與加鎖之間剛提交的指派
+        # 在這裡補鎖（極少見，與同時進行的指派互等時由資料庫偵測死結）
+        _lock_companies(ctx.db, list(_assigned_companies(ctx.db, firm_id, target_id) - locked))
     target = _active_member(ctx.db, firm_id, target_id, fresh=True) if target_id else None
     if target is None:
         raise Problem(404, "member_missing", "找不到這位成員")
     if target.role == FIRM_OWNER:
         raise Problem(409, "last_owner", "事務所至少要有一位負責人")
-    # TODO(SP3): 子專案 3 讓記帳士可以寫入之前，這裡要依 id 排序鎖住這位同仁所有客戶公司的
-    # 公司列（與結束委任相同），讓已在公司列鎖內、算過角色的命令先完成；SP1 的 bookkeeper
-    # 沒有寫入權限，只鎖事務所列即可
     target.status, target.removed_at = REMOVED, ctx.now
     ctx.db.add(target)
     ctx.db.execute(

@@ -77,8 +77,15 @@ _SERVICE = ["services", "wallets", "crm", "projects"]
 
 
 # 正式模式的範本模組
-_PRODUCTION_RETAIL = ["inventory", "purchasing", "sales", "retail", "crm"]
-_PRODUCTION_MANUFACTURING = ["inventory", "purchasing", "sales", "manufacturing", "crm"]
+_PRODUCTION_RETAIL = ["inventory", "purchasing", "sales", "retail", "crm", "accounting"]
+_PRODUCTION_MANUFACTURING = [
+    "inventory",
+    "purchasing",
+    "sales",
+    "manufacturing",
+    "crm",
+    "accounting",
+]
 
 
 def _t(
