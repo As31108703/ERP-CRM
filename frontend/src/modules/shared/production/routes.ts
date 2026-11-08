@@ -68,6 +68,10 @@ export const ERP_ROUTES: ErpRoute[] = [
   { path: "/erp/accounting/vouchers/:id", name: "erp-acc-voucher", title: "傳票", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/VoucherPage.vue") },
   { path: "/erp/accounting/posting-pending", name: "erp-acc-posting-pending", title: "入帳待處理", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/PostingPendingPage.vue") },
   { path: "/erp/accounting/opening", name: "erp-acc-opening", title: "期初餘額", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/OpeningWizardPage.vue") },
+  { path: "/erp/accounting/books/:kind(journal|general|subsidiary)", name: "erp-acc-books", title: "帳簿", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/BooksPage.vue") },
+  { path: "/erp/accounting/reports/:kind(trial-balance|income|balance-sheet|equity)", name: "erp-acc-reports", title: "報表", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/ReportsPage.vue") },
+  { path: "/erp/accounting/closing", name: "erp-acc-closing", title: "月結", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/ClosingListPage.vue") },
+  { path: "/erp/accounting/closing/:yyyymm(\\d{6})", name: "erp-acc-month-close", title: "月結", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/MonthClosePage.vue") },
   { path: "/erp/accounting/settings", name: "erp-acc-settings", title: "會計設定", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/AccountingSettingsPage.vue") },
   // 收支（SP3 Task 11）：員工每天用的收款、付款、費用、欠款與支票
   { path: "/erp/money/receipts", name: "erp-money-receipts", title: "收款", permission: "arap:read", module: "accounting", component: () => import("../../accounting/production/money/ReceiptsPage.vue") },
@@ -80,6 +84,8 @@ export const ERP_ROUTES: ErpRoute[] = [
   { path: "/erp/money/expenses/:id", name: "erp-money-expense", title: "費用", permission: "expense:write", module: "accounting", component: () => import("../../accounting/production/money/ExpensePage.vue") },
   { path: "/erp/money/balances", name: "erp-money-balances", title: "欠款", permission: "arap:read", module: "accounting", component: () => import("../../accounting/production/money/BalancesPage.vue") },
   { path: "/erp/money/checks", name: "erp-money-checks", title: "支票", permission: "arap:read", module: "accounting", component: () => import("../../accounting/production/money/ChecksPage.vue") },
+  // 老闆看板：有 arap:read 就能看（業務也看得到應收、應付兩張；其他數字由後端依 accounting:read 決定給不給）
+  { path: "/erp/money/dashboard", name: "erp-money-dashboard", title: "老闆看板", permission: "arap:read", module: "accounting", component: () => import("../../accounting/production/money/DashboardPage.vue") },
 ];
 
 export const ERP_NAV: ErpNavItem[] = [
@@ -122,7 +128,7 @@ export const ERP_NAV: ErpNavItem[] = [
   { key: "erp-money-payments", label: "付款", to: "/erp/money/payments", permission: "arap:write", module: "accounting", group: "money", icon: "money" },
   { key: "erp-money-expenses", label: "費用", to: "/erp/money/expenses", permission: "expense:write", module: "accounting", group: "money", icon: "money" },
   { key: "erp-money-balances", label: "欠款", to: "/erp/money/balances", permission: "arap:read", module: "accounting", group: "money", icon: "money" },
-  { key: "erp-money-dashboard", label: "老闆看板", to: "/erp/money/dashboard", permission: "accounting:read", module: "accounting", group: "money", icon: "reports" },
+  { key: "erp-money-dashboard", label: "老闆看板", to: "/erp/money/dashboard", permission: "arap:read", module: "accounting", group: "money", icon: "reports" },
   // 會計（記帳士與會計預設展開，其他角色預設收合）
   { key: "erp-acc-vouchers", label: "傳票", to: "/erp/accounting/vouchers", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },
   { key: "erp-acc-posting-pending", label: "入帳待處理", to: "/erp/accounting/posting-pending", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },

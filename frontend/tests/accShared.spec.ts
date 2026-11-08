@@ -73,10 +73,10 @@ describe("accounting shared", () => {
     nav.wrapper.unmount();
     document.body.innerHTML = "";
 
-    // 業務只看到「欠款」「費用」，沒有會計分組
+    // 業務只看到「費用」「欠款」「老闆看板」（看板只有應收、應付兩張，由後端決定），沒有會計分組
     resetClient();
     nav = await navOf("sales");
-    expect(nav.labels("money")).toEqual(["費用", "欠款"]);
+    expect(nav.labels("money")).toEqual(["費用", "欠款", "老闆看板"]);
     expect(nav.group("accounting").exists()).toBe(false);
     nav.wrapper.unmount();
     document.body.innerHTML = "";

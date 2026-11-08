@@ -925,6 +925,10 @@ export interface WorkflowStep {
   required: boolean;
   summary: string;
   fix?: { label: string; to: string } | null;
+  /** 這一步沒通過或要提醒的原因（月結），有 `link` 的可以點過去處理。 */
+  reasons?: CloseReason[];
+  /** 需要勾選「日後處理」的提醒（月結第 1 步的業務草稿）；沒有就是 null。 */
+  ack?: CloseAck | null;
 }
 
 /* ── 會計 SP3 Task 8：傳票、入帳待處理、期初餘額 ─────────────── */
@@ -1208,4 +1212,118 @@ export interface PartyBalance {
   advance: number;
   prepaid: number;
   overdue: number;
+}
+
+/* ── 會計 SP3 Task 14：帳簿、報表、追查、老闆看板、月結 ─────────────── */
+
+/** 帳簿、報表、追查清單的一欄：欄名、是否為金額（靠右、千分位）由後端給。 */
+export interface ReportColumn {
+  key: string;
+  label: string;
+  numeric: boolean;
+  /** 這一欄的文字可以點到該列的傳票（例如傳票號碼）。 */
+  link?: boolean;
+}
+
+/** 追查一個數字：組成它的科目與期間（`GET /reports/drill`）。 */
+export interface ReportDrill {
+  account_ids: string[];
+  period_from: string;
+  period_to: string;
+  party_kind?: string | null;
+  party_id?: string | null;
+}
+
+/** 報表的一列：第一欄文字是 `label`（欄位鍵 `label`）；`kind` 決定樣式（段落、明細、小計、合計）。 */
+export interface ReportRow {
+  key: string;
+  label: string;
+  level: number;
+  kind: "section" | "line" | "subtotal" | "total";
+  /** 欄位鍵 → 金額（整數元）；沒有數字是 null。 */
+  cells: Record<string, number | null>;
+  /** 欄位鍵 → 這個數字的追查條件；沒有的數字不能點。 */
+  drills?: Record<string, ReportDrill>;
+}
+
+/** 四張報表（試算表、損益表、資產負債表、權益變動表）共用的輸出。 */
+export interface ReportOut {
+  title: string;
+  period_label: string;
+  columns: ReportColumn[];
+  rows: ReportRow[];
+  /** 試算表：借貸合計是否相等（false 代表程式錯誤）。 */
+  balanced?: boolean;
+  /** 資產負債表：資產與負債加權益是否相等。 */
+  check?: { assets: number; liabilities_equity: number; balanced: boolean } | null;
+}
+
+/** 帳簿或追查清單的一列：`voucher_id` 有值時可以點到傳票。 */
+export interface LedgerTableRow {
+  voucher_id: string | null;
+  cells: Record<string, string | number | null>;
+}
+
+/** 日記簿、總分類帳、明細分類帳（`GET /books/journal|general|subsidiary`）。期初、期末也是後端給的列。 */
+export interface BookOut {
+  title: string;
+  period_label: string;
+  columns: ReportColumn[];
+  rows: LedgerTableRow[];
+}
+
+/** 組成一個數字的傳票（`GET /reports/drill`）：`summary` 欄排第一欄。 */
+export interface DrillOut {
+  columns: ReportColumn[];
+  rows: LedgerTableRow[];
+}
+
+/** 老闆看板（`GET /api/v1/accounting/dashboard`）：沒有權限看的數字不會出現。 */
+export interface DashboardOut {
+  revenue_month?: number;
+  gross_margin?: { amount: number; final: boolean };
+  cash_and_bank?: number;
+  receivable?: { total: number; overdue: number };
+  payable?: { total: number; due_30: number };
+  /** 每個數字的白話一句（後端組好）。 */
+  sentences: Record<string, string>;
+  /** 每張卡片的標題（後端定義）。 */
+  labels: Record<string, string>;
+}
+
+/** 月結步驟中可以點過去處理的原因。 */
+export interface CloseReason {
+  text: string;
+  link?: string | null;
+}
+
+/** 月結步驟的「日後處理」勾選：`label` 是要勾選確認的事。 */
+export interface CloseAck {
+  label: string;
+  acknowledged: boolean;
+}
+
+/** 月份清單的一列（`GET /api/v1/accounting/closing`）。 */
+export interface ClosingPeriodOut {
+  period: string;
+  period_label: string;
+  status: string;
+  status_label: string;
+  locked_at: string | null;
+  locked_by_label: string | null;
+}
+
+/** 一個月份的月結（`GET /api/v1/accounting/closing/{yyyymm}`）。 */
+export interface MonthCloseOut {
+  period: string;
+  period_label: string;
+  status: string;
+  status_label: string;
+  locked_at?: string | null;
+  locked_by_label?: string | null;
+  steps: WorkflowStep[];
+  /** 必須完成的步驟都通過、需要勾選的也都勾了（後端算好）。 */
+  ready: boolean;
+  /** 可以按的按鈕（後端依狀態與權限給）：`lock` 結帳、`reopen` 重新開啟。 */
+  actions: AccAction[];
 }
