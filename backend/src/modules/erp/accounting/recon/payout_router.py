@@ -77,6 +77,9 @@ COLUMNS: tuple[tuple[str, str, bool], ...] = (
 NO_KEY_LABEL = "這份報表沒有撥款編號"
 REDO_PENDING_LABEL = "舊版已入帳：按「重做撥款入帳」後才會重新比對這一版"
 SETTLEMENT_OUTDATED_LABEL = "這個月的彙總發票請求是依舊版撥款資料產生的，金額可能需要更正"
+SETTLEMENT_FROM_SHIPMENTS_LABEL = (
+    "這個月的彙總發票請求是依出貨資料產生的，與這份撥款資料的金額不同，可能需要更正"
+)
 
 router = APIRouter(prefix="/api/v1/accounting")
 Gate = Depends(commands.available(MODULE))
@@ -264,8 +267,16 @@ def read_payout(statement_id: str, ctx: CommandContext = Read) -> dict[str, Any]
     if pending:
         warnings.append({"code": "redo_pending", "label": REDO_PENDING_LABEL})
     older = {v.id for v in versions if v.version < row.version}
-    if row.kind == "monthly_settlement" and channel_settlement.outdated(ctx.db, row, lines, older):
-        warnings.append({"code": "settlement_outdated", "label": SETTLEMENT_OUTDATED_LABEL})
+    stale = (
+        channel_settlement.outdated(ctx.db, row, lines, older)
+        if row.kind == "monthly_settlement"
+        else None
+    )
+    if stale is not None:
+        label = (
+            SETTLEMENT_FROM_SHIPMENTS_LABEL if stale == "shipments" else SETTLEMENT_OUTDATED_LABEL
+        )
+        warnings.append({"code": "settlement_outdated", "label": label})
     if payouts.no_key(row):
         warnings.append({"code": "no_statement_key", "label": NO_KEY_LABEL})
     for seq in row.mismatched_lines:

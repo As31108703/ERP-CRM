@@ -124,6 +124,13 @@ CREATE TABLE acc_payout_bank_clear (
 );
 CREATE INDEX acc_payout_bank_clear_statement_idx
     ON acc_payout_bank_clear (company_id, statement_id);
+-- 只能新增（與其他撥款資料表相同）
+CREATE TRIGGER acc_payout_bank_clear_append_only
+    BEFORE UPDATE OR DELETE ON acc_payout_bank_clear
+    FOR EACH ROW EXECUTE FUNCTION acc_payout_append_only();
+CREATE TRIGGER acc_payout_bank_clear_no_truncate
+    BEFORE TRUNCATE ON acc_payout_bank_clear
+    FOR EACH STATEMENT EXECUTE FUNCTION acc_payout_append_only();
 
 -- 通路結算單據（藍圖 #41）：月結對帳單確認後，或「產生上月彙總發票請求」時建立，
 -- 寫入 platform_periodic 發票請求（request_id）。statement_key 是撥款資料的對帳號碼
@@ -171,6 +178,8 @@ CREATE INDEX acc_fee_input_pending_open_idx
 -- +goose StatementBegin
 DROP TABLE IF EXISTS acc_fee_input_pending;
 DROP TABLE IF EXISTS acc_channel_settlement;
+DROP TRIGGER IF EXISTS acc_payout_bank_clear_no_truncate ON acc_payout_bank_clear;
+DROP TRIGGER IF EXISTS acc_payout_bank_clear_append_only ON acc_payout_bank_clear;
 DROP TABLE IF EXISTS acc_payout_bank_clear;
 DROP TRIGGER IF EXISTS acc_payout_match_guard ON acc_payout_match;
 DROP TABLE IF EXISTS acc_payout_match;

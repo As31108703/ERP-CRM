@@ -613,10 +613,16 @@ def redo(ctx: CommandContext, statement_id: str, body: dict[str, Any]) -> str:
         carried.update(_carried(ctx.db, company_id, version, match))
         _undo(ctx, version, match)
     results = match_lines(ctx.db, company_id, newest, lines)
+    # 新版裡同一個鍵出現好幾列時也無法分辨（例如兩筆沒有訂單編號的平台調整），不沿用
+    counts: dict[tuple[str, str | None], int] = {}
+    for line in lines:
+        key = (line.line_kind, line.channel_order_no)
+        counts[key] = counts.get(key, 0) + 1
     usable: dict[int, str] = {}
     for r in results:
-        prior = carried.get((r.line.line_kind, r.line.channel_order_no))
-        if prior is None:
+        key = (r.line.line_kind, r.line.channel_order_no)
+        prior = carried.get(key)
+        if prior is None or counts[key] != 1:
             continue
         resolution, kind, sign = prior
         if kind == r.match and sign == _sign(r.role_amount) and resolution in r.options:

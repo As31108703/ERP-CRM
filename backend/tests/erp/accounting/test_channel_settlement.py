@@ -245,3 +245,23 @@ def test_settlement_outdated_after_redo(acc_owner: AccUser, prod_engine: Engine)
     # 發票請求不重寫（更正交給子專案 4）
     [request] = _requests(prod_engine)
     assert request["content"]["total"] == 1000
+
+
+def test_settlement_from_shipments_differs(
+    acc_owner: AccUser, prod_engine: Engine, prod_settings: Settings
+):
+    owner = acc_owner
+    company = setup_books(owner)
+    momo = _channel(owner, "momo_store", "momo 好客店")
+    channel_shipments(prod_engine, prod_settings, company, momo, [("M-1", 1000)], NOV10)
+    owner.create_doc(CHANNEL_SETTLEMENTS, {"channel_account_id": momo, "yyyymm": NOV})
+    statement = owner.ingest_payout(
+        _monthly(momo, "H101-202611", [], [("代收金額", 1200, "system")])
+    )
+    assert owner.payout_verb(statement, "confirm", {}).status_code == 200
+    warnings = owner.payout(statement)["warnings"]
+    assert {
+        "code": "settlement_outdated",
+        "label": "這個月的彙總發票請求是依出貨資料產生的，與這份撥款資料的金額不同，可能需要更正",
+    } in warnings
+    assert len(_requests(prod_engine)) == 1

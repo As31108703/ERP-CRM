@@ -192,20 +192,23 @@ def outdated(
     statement: PayoutStatementRow,
     lines: list[PayoutLineRow],
     older_ids: set[uuid.UUID],
-) -> bool:
+) -> str | None:
     """這個月已有的結算單據不是依這一版產生、而且是依舊版產生或內容和這一版不同（只提醒；
-    更正發票請求由子專案 4 處理）。"""
+    更正發票請求由子專案 4 處理）。回傳 `older`（依舊版產生）、`shipments`（依「產生上月彙總
+    發票請求」的出貨應收產生，和這一版不同）、`differs`（其他撥款資料產生、內容不同）或 None。"""
     found = find(db, statement.company_id, statement.channel_account_id, month_of(statement))
     if found is None or found.payout_statement_id == statement.id:
-        return False
+        return None
     if found.payout_statement_id in older_ids:
-        return True
+        return "older"
     total, splits = expected(statement, lines)
-    return (found.total, found.invoice_split, found.statement_key) != (
+    if (found.total, found.invoice_split, found.statement_key) == (
         total,
         splits,
         statement.statement_key,
-    )
+    ):
+        return None
+    return "shipments" if found.payout_statement_id is None else "differs"
 
 
 def from_statement(

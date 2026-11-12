@@ -460,3 +460,27 @@ def test_rule20_downgraded_when_cleared_or_not_enough(
     [late] = owner.statement_line(third, "2026-11-30", 500)["suggestions"]
     assert late["confidence"] == "possible"
     assert "目前只有 0 元" in late["reason"]
+
+
+def test_redo_does_not_carry_ambiguous_new_lines(
+    acc_owner: AccUser, prod_engine: Engine, prod_settings: Settings
+):
+    owner = acc_owner
+    setup_books(owner)
+    shopee = _shopee(owner)
+    key = "SP-ADJ"
+    one = [_line(1, None, 300, [], 300, line_kind="adjustment")]
+    v1 = owner.ingest_payout(_body(shopee, one, key=key))
+    chosen = {"resolutions": [{"line_seq": 1, "as": "other_income"}]}
+    assert owner.payout_verb(v1, "confirm", chosen).status_code == 200
+    # 新版有兩筆同樣（沒有訂單編號的平台調整、差額同號）：分不出舊的選擇屬於哪一筆，不沿用
+    two = [
+        _line(1, None, 300, [], 300, line_kind="adjustment"),
+        _line(2, None, 200, [], 200, line_kind="adjustment"),
+    ]
+    v2 = owner.ingest_payout(_body(shopee, two, key=key))
+    assert owner.payout_verb(v2, "redo", {}).status_code == 200
+    detail = owner.payout(v2)
+    assert detail["statement"]["status"] == "unconfirmed"
+    assert [line["resolution"] for line in detail["lines"]] == [None, None]
+    assert all(line["resolution_options"] for line in detail["lines"])
