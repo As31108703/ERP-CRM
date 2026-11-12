@@ -788,13 +788,21 @@ def problems_file(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> tup
         for index, cells in enumerate(table.rows):
             row_no = index + 1
             note = PROBLEM_COLUMN if row_no == header_no else notes.get(row_no, ("", None))[0]
-            writer.writerow([*cells, *[""] * (width - len(cells)), note])
+            safe = [_csv_cell(c) for c in cells]
+            writer.writerow([*safe, *[""] * (width - len(cells)), note])
         return buf.getvalue().encode("utf-8-sig"), "text/csv; charset=utf-8", name
     return (
         _problems_xlsx(table, header_no, notes),
         XLSX_MEDIA_TYPE,
         _download_name(batch.file_name, "xlsx"),
     )
+
+
+def _csv_cell(text: str) -> str:
+    """CSV 防公式注入：以 `= + - @`、Tab、CR 開頭又不是數字（例如 `-500`）的格子前面加 `'`。"""
+    if xlsx_text.risky(text) and parse_number(text) is None:
+        return f"'{text}"
+    return text
 
 
 def _cell_value(text: str, numeric: bool) -> Any:

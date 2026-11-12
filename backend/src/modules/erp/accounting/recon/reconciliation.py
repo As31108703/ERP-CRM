@@ -397,6 +397,22 @@ def _unmatched(db: Session, company_id: uuid.UUID, bank_id: uuid.UUID, end: date
     )
 
 
+def _ignored(
+    db: Session, company_id: uuid.UUID, bank_id: uuid.UUID, start: date, end: date
+) -> tuple[int, int]:
+    """這個月忽略的明細筆數與合計（整數元）。忽略的錢不會入帳，合計不是零就要有人看過。"""
+    count, total = db.execute(
+        select(func.count(), func.coalesce(func.sum(BankLineRow.amount), 0)).where(
+            BankLineRow.company_id == company_id,
+            BankLineRow.bank_account_id == bank_id,
+            BankLineRow.status == IGNORED,
+            BankLineRow.txn_date >= start,
+            BankLineRow.txn_date <= end,
+        )
+    ).one()
+    return int(count), int(total)
+
+
 def _step(db: Session, company_id: uuid.UUID, period: str) -> month.StepView | None:
     if ledger_common.is_adjustment(period):
         return None
@@ -421,6 +437,12 @@ def _step(db: Session, company_id: uuid.UUID, period: str) -> month.StepView | N
         n = _unmatched(db, company_id, bank.id, end)
         if n:
             problems.append(f"「{bank.display_name}」還有 {n} 筆銀行明細沒對上")
+        count, total = _ignored(db, company_id, bank.id, end.replace(day=1), end)
+        if total:
+            problems.append(
+                f"「{bank.display_name}」這個月忽略了 {count} 筆銀行明細，"
+                f"合計 {yuan(total)} 元沒有入帳"
+            )
         if _last_line(db, company_id, bank.id, end) is None:
             continue
         diff = reconcile(db, company_id, bank.id, period).difference

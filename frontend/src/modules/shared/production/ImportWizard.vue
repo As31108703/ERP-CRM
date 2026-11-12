@@ -56,7 +56,7 @@ const itemForm = ref<{ row: number; prefill: { code?: string; barcode?: string }
 interface KindInfo { extensions: string[]; formats_label: string }
 const kindInfo = ref<KindInfo | null>(null);
 const accept = computed(() => (kindInfo.value?.extensions ?? []).join(","));
-const formatsText = computed(() => (kindInfo.value ? `可以匯入 ${kindInfo.value.formats_label} 檔` : "可以匯入試算表匯出的檔案"));
+const formatsText = computed(() => (kindInfo.value ? `可以匯入 ${kindInfo.value.formats_label}` : "可以匯入試算表匯出的檔案"));
 function acceptedName(name: string): boolean {
   const exts = kindInfo.value?.extensions ?? [];
   const lower = name.toLowerCase();
@@ -121,7 +121,7 @@ async function pick(file: File | undefined): Promise<void> {
   notice.value = "";
   if (!file) return;
   if (!acceptedName(file.name)) {
-    error.value = `只能匯入 ${kindInfo.value?.formats_label ?? ""} 檔，請另存成這些格式再試一次。`;
+    error.value = `只能匯入 ${kindInfo.value?.formats_label ?? ""}，請另存成這種格式再試一次。`;
     return;
   }
   if (file.size > MAX_BYTES) {

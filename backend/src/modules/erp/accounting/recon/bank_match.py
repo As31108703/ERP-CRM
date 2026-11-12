@@ -28,7 +28,7 @@ import unicodedata
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Literal
 
 from sqlalchemy import delete, select
@@ -354,15 +354,19 @@ def clear(db: Session, company_id: uuid.UUID, line_ids: list[uuid.UUID]) -> None
 
 def run(ctx: CommandContext, lines: list[BankLineRow]) -> int:
     """重新計算這些明細的建議（整批取代），回傳建議筆數。被草稿占用或已經處理的明細清空。"""
-    company_id = ctx.require_workspace().id
-    clear(ctx.db, company_id, [line.id for line in lines])
-    reserved = links.reserved_by(ctx.db, company_id, [line.id for line in lines])
+    return run_db(ctx.db, ctx.require_workspace().id, ctx.now, lines)
+
+
+def run_db(db: Session, company_id: uuid.UUID, now: datetime, lines: list[BankLineRow]) -> int:
+    """`run` 不經命令環境的版本（確認建議過時、命令退回之後，路由用新的交易重算整份對帳單）。"""
+    clear(db, company_id, [line.id for line in lines])
+    reserved = links.reserved_by(db, company_id, [line.id for line in lines])
     total = 0
     for line in lines:
         if line.status != UNMATCHED or line.id in reserved:
             continue
-        for order, s in suggest(ctx.db, company_id, line):
-            ctx.db.add(
+        for order, s in suggest(db, company_id, line):
+            db.add(
                 BankSuggestionRow(
                     company_id=company_id,
                     id=uuid.uuid4(),
@@ -376,12 +380,45 @@ def run(ctx: CommandContext, lines: list[BankLineRow]) -> int:
                     statement_id=s.statement_id,
                     label=s.label or s.reason,
                     reason=s.reason,
-                    created_at=ctx.now,
+                    created_at=now,
                 )
             )
             total += 1
-    ctx.db.flush()
+    db.flush()
     return total
+
+
+def targets(row: BankSuggestionRow) -> set[str]:
+    """建議確認後會用掉的對象（未沖項目、已登錄的單據、撥款資料）；兩個建議的對象有交集時，
+    確認其中一個就會讓另一個失效。"""
+    out = {f"item:{i}" for i in row.open_item_ids}
+    if row.doc_id is not None:
+        out.add(f"doc:{row.doc_kind}:{row.doc_id}")
+    if row.statement_id is not None:
+        out.add(f"payout:{row.statement_id}")
+    return out
+
+
+def preselected(rows: list[BankSuggestionRow], order: dict[uuid.UUID, int]) -> set[uuid.UUID]:
+    """可以預設勾選的建議：它的每個對象，都是在同一份對帳單（`order` 是明細 → 先後）裡最早
+    指到這個對象的那一筆明細。例如兩筆存入都對到同一張發票時，只有前一筆預設勾選，整批確認
+    不會因為第二筆過時而失敗。"""
+    first: dict[str, tuple[int, uuid.UUID]] = {}
+    for row in rows:
+        key = (order.get(row.line_id, 0), row.line_id)
+        for target in targets(row):
+            if target not in first or key < first[target]:
+                first[target] = key
+    return {r.id for r in rows if all(first[t][1] == r.line_id for t in targets(r))}
+
+
+def shared_targets(rows: list[BankSuggestionRow]) -> set[str]:
+    """同一份對帳單裡，被兩筆以上明細的建議指到的對象。"""
+    owners: dict[str, set[uuid.UUID]] = {}
+    for row in rows:
+        for target in targets(row):
+            owners.setdefault(target, set()).add(row.line_id)
+    return {t for t, lines in owners.items() if len(lines) > 1}
 
 
 def _rerun_one(ctx: CommandContext, line: BankLineRow) -> None:

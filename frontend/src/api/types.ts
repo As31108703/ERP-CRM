@@ -1380,6 +1380,8 @@ export interface BankSuggestion {
   confidence_label: string;
   label: string;
   reason: string;
+  /** 前端是否預設勾選：同一份對帳單裡沒有更早的明細指到同樣的帳款或單據（沒給時視為 true）。 */
+  preselected?: boolean;
 }
 
 /** 銀行明細（`GET /bank-statements/{id}` 的 `lines`）。顯示用的欄位值在 `cells`，欄名在 `columns`。 */
@@ -1407,6 +1409,8 @@ export interface BankStatementOut {
   statement: BankStatementHead;
   columns: ReportColumn[];
   lines: BankLineOut[];
+  /** 整份對帳單的按鈕（例如還有沒對上的明細時的「重新比對」）；後端依權限給。 */
+  actions?: AccAction[];
 }
 
 /** 銀行調節表的一列：照順序顯示；`kind` 決定樣式。 */

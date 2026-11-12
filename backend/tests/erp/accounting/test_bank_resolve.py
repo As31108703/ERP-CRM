@@ -127,7 +127,8 @@ def test_quick_options_and_transfer(acc_owner: AccUser):
     assert res.status_code == 200, res.text
     ignored = owner.statement_line(extra, "2026-11-20", -1)
     assert (ignored["status"], ignored["status_label"]) == ("ignored", "已忽略")
-    assert ignored["note"] == "沖正交易，和隔天那筆成對" and ignored["actions"] == []
+    assert ignored["note"] == "沖正交易，和隔天那筆成對"
+    assert [a["verb"] for a in ignored["actions"]] == ["unresolve"]
     listed = owner.ok(owner.get(f"{BANK_LINES}?status=unmatched"))["items"]
     assert listed == []
 

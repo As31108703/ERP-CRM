@@ -195,9 +195,10 @@ def get_kind(kind: str) -> ImportKind | None:
 
 
 def info_out(k: ImportKind) -> dict[str, Any]:
-    """匯入精靈選檔前要知道的：接受的副檔名與白話說明（例如「CSV、Excel（.xlsx）或文字檔（.txt）」）。"""
+    """匯入精靈選檔前要知道的：接受的副檔名與白話說明
+    （例如「CSV、Excel（.xlsx） 或 文字檔（.txt）」）。"""
     names = [reader.EXTENSIONS[ext] for ext in k.extensions]
-    text = names[0] if len(names) == 1 else "、".join(names[:-1]) + "或" + names[-1]
+    text = names[0] if len(names) == 1 else "、".join(names[:-1]) + " 或 " + names[-1]
     return {
         "kind": k.kind,
         "label": k.label,

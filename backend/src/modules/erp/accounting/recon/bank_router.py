@@ -18,9 +18,14 @@
 `vat_payment`、`transfer`（公司還有另一個未封存的銀行帳戶）、`ignore`。被單據草稿占用的明細
 只有 `{verb: "open_draft", label: "開啟草稿", to}`，也沒有建議。
 
+已處理或已忽略的明細：可以取消時（`bank_resolve.unresolve_action`，權限
+`bank_statement.unresolve_line`）只有 `{verb: "unresolve", label: "取消處理", hint}`。
+對帳單明細另帶 `actions`：還有沒對上的明細時 `{verb: "rematch", label: "重新比對", hint}`。
+建議帶 `preselected`（同一份對帳單裡沒有更早的明細指到同樣的對象時為 true，前端只預設勾選它）。
+
 寫入（沒有 `If-Match-Record`）：`POST /bank-statements/{id}/confirm-matches {suggestion_ids}`、
 `POST /bank-statements/{id}/rematch {}`、`POST /bank-lines/{id}/resolve {action, …}`、
-`POST /bank-lines/{id}/ignore {reason}`。
+`POST /bank-lines/{id}/ignore {reason}`、`POST /bank-lines/{id}/unresolve {reason}`。
 """
 
 import uuid
@@ -67,6 +72,9 @@ CONFIRM = "bank_statement.confirm_matches"
 RESOLVE = "bank_statement.resolve_line"
 IGNORE = "bank_statement.ignore_line"
 REMATCH = "bank_statement.rematch"
+UNRESOLVE = "bank_statement.unresolve_line"
+REMATCH_LABEL = "重新比對"
+REMATCH_HINT = "重新找一次能對上的帳款與單據（例如剛補登了收款單、付款單，或帳款在別處沖掉之後）"
 
 commands.register_production(
     MODULE,
@@ -74,6 +82,7 @@ commands.register_production(
     Command(RESOLVE, PERMISSION, "transition", label="處理銀行明細"),
     Command(IGNORE, PERMISSION, "transition", label="忽略銀行明細"),
     Command(REMATCH, PERMISSION, "transition", label="重新比對銀行明細"),
+    Command(UNRESOLVE, PERMISSION, "transition", label="取消處理銀行明細"),
 )
 
 STATUS_LABELS: dict[str, str] = {UNMATCHED: "還沒對上", MATCHED: "已對上", IGNORED: "已忽略"}
@@ -214,11 +223,18 @@ class _LineContext:
             "expense": routes.may_run(ctx, "expense.create"),
             "resolve": routes.may_run(ctx, RESOLVE),
             "ignore": routes.may_run(ctx, IGNORE),
+            "unresolve": routes.may_run(ctx, UNRESOLVE),
         }
+        rows = [s for group in self.suggestions.values() for s in group]
+        order = {line.id: line.line_no for line in lines}
+        self.preselected = bank_match.preselected(rows, order)
 
     def actions(self, line: BankLineRow) -> list[dict[str, Any]]:
         if line.status != UNMATCHED:
-            return []
+            if not self.may["unresolve"]:
+                return []
+            undo = bank_resolve.unresolve_action(self.ctx.db, line)
+            return [undo] if undo is not None else []
         found = self.reserved.get(line.id)
         if found is not None:
             return [{"verb": "open_draft", "label": OPEN_DRAFT_LABEL, "to": found.to}]
@@ -261,6 +277,8 @@ class _LineContext:
                 "confidence_label": bank_match.CONFIDENCE_LABELS[s.confidence],
                 "label": s.label,
                 "reason": s.reason,
+                # 預設勾選：同一份對帳單裡沒有更早的明細指到同樣的帳款或單據
+                "preselected": s.id in self.preselected,
             }
             for s in self.suggestions.get(line.id, [])
         ]
@@ -338,7 +356,15 @@ def read_statement(statement_id: str, ctx: CommandContext = Read) -> dict[str, A
         ).scalars()
     )
     [head] = _statement_rows(ctx, company_id, [statement])
-    return {"statement": head, "columns": _columns(), "lines": lines_out(ctx, company_id, lines)}
+    actions: list[dict[str, Any]] = []
+    if head["unmatched_count"] and routes.may_run(ctx, REMATCH):
+        actions.append({"verb": "rematch", "label": REMATCH_LABEL, "hint": REMATCH_HINT})
+    return {
+        "statement": head,
+        "columns": _columns(),
+        "lines": lines_out(ctx, company_id, lines),
+        "actions": actions,
+    }
 
 
 @router.get("/bank-lines", dependencies=[Gate])
@@ -387,7 +413,12 @@ def _add(path: str, action: str, fn: Any) -> None:
             master.require_module(ctx, MODULE)
             return fn(ctx, item_id, body)
 
-        return pipeline.mutate(request, raw, action=action, handler=handler, module=MODULE)
+        try:
+            return pipeline.mutate(request, raw, action=action, handler=handler, module=MODULE)
+        except Problem as exc:
+            # 命令交易已經退回、連線已經放開：這時才另開交易重算過時的建議
+            bank_resolve.refresh_after_stale(request.app.state.engine, exc)
+            raise
 
     router.add_api_route(path, endpoint, methods=["POST"], name=action)
 
@@ -396,3 +427,4 @@ _add("/bank-statements/{item_id}/confirm-matches", CONFIRM, bank_resolve.confirm
 _add("/bank-statements/{item_id}/rematch", REMATCH, bank_resolve.rematch)
 _add("/bank-lines/{item_id}/resolve", RESOLVE, bank_resolve.resolve_line)
 _add("/bank-lines/{item_id}/ignore", IGNORE, bank_resolve.ignore_line)
+_add("/bank-lines/{item_id}/unresolve", UNRESOLVE, bank_resolve.unresolve_line)

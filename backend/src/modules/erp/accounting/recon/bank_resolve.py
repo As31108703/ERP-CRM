@@ -24,7 +24,9 @@ from datetime import timedelta
 from typing import Any
 
 from sqlalchemy import select
+from sqlmodel import Session
 
+from src.core import clock
 from src.core.problem import Problem
 from src.modules.erp.accounting.arap import cashdoc, payments, receipts
 from src.modules.erp.accounting.arap import common as arap_common
@@ -39,7 +41,7 @@ from src.modules.erp.accounting.recon.entity import (
     BankStatementRow,
     BankSuggestionRow,
 )
-from src.modules.erp.accounting.voucher import messages, open_items
+from src.modules.erp.accounting.voucher import corrections, messages, open_items, periods
 from src.modules.erp.accounting.voucher import service as voucher_service
 from src.modules.erp.accounting.voucher.entity import OpenItemRow, VoucherRow
 from src.modules.erp.accounting.voucher.messages import slash_date, yuan
@@ -75,13 +77,24 @@ DEPOSIT_ACTIONS = ("interest_income",)
 WITHDRAWAL_ACTIONS = ("bank_fee", "vat_payment", "transfer")
 
 ConfirmFn = Callable[[CommandContext, BankLineRow, BankSuggestionRow], None]
+UnresolveFn = Callable[[CommandContext, BankLineRow, str], None]
 ResolveFn = Callable[[CommandContext, BankLineRow, dict[str, Any]], None]
-_CONFIRM: dict[str, ConfirmFn] = {}
+# 種類 → (確認, 只檢查不寫入)；檢查在任何寫入之前跑完，過時時以 `stale()` 表示
+_CONFIRM: dict[str, tuple[ConfirmFn, ConfirmFn]] = {}
+# 對上的種類（`matched_kind`）→ 取消處理（例如 Task 16 的平台撥款）
+_UNRESOLVERS: dict[str, UnresolveFn] = {}
 _RESOLVERS: dict[str, ResolveFn] = {}
 
 
-def register_confirm(kind: str, fn: ConfirmFn) -> None:
-    _CONFIRM[kind] = fn
+def register_confirm(kind: str, fn: ConfirmFn, check: ConfirmFn | None = None) -> None:
+    """登記建議種類的確認；`check` 只檢查建議是否還成立（不成立時拋 `stale()`），在任何寫入
+    之前執行，讓過時的建議可以重算後回 409。"""
+    _CONFIRM[kind] = (fn, check or (lambda _ctx, _line, _row: None))
+
+
+def register_unresolver(kind: str, fn: UnresolveFn) -> None:
+    """登記對上種類（`matched_kind`）的取消處理；沒有登記的種類不提供「取消處理」。"""
+    _UNRESOLVERS[kind] = fn
 
 
 def register_resolver(action: str, fn: ResolveFn) -> None:
@@ -97,11 +110,15 @@ def invalid(message: str) -> Problem:
     return Problem(422, "payload_invalid", message)
 
 
+STALE = "suggestion_stale"
+
+
 def stale() -> Problem:
     return Problem(
         409,
-        "suggestion_stale",
-        "對帳建議已經更新（明細可能已經處理過，或帳款有變動），請重新整理後再確認",
+        STALE,
+        "有對帳建議已經過時（明細可能已經處理過，或帳款已經沖掉），系統已經重新比對；"
+        "請看重新整理後的建議再確認。之後帳款有變動時，也可以按「重新比對」",
     )
 
 
@@ -142,64 +159,164 @@ def _lock_lines(ctx: CommandContext, ids: list[uuid.UUID]) -> dict[uuid.UUID, Ba
 # --- 確認建議 ---------------------------------------------------------------------------------
 
 
+def _stale(statement: BankStatementRow) -> Problem:
+    """建議已經過時：409，並記下要重算哪份對帳單。重算不在這個命令裡做（命令交易還持有
+    列鎖，另開交易寫建議表會和自己互相等待）；路由在命令整個退回之後呼叫 `refresh_after_stale`。"""
+    exc = stale()
+    exc.refresh_statement = (statement.company_id, statement.id)  # type: ignore[attr-defined]
+    return exc
+
+
+def refresh_after_stale(engine: Any, exc: BaseException) -> None:
+    """命令已經退回、連線已經放開之後，用新的交易重算那份對帳單的建議並提交，
+    使用者重新整理就看到新的建議。不是過時的錯誤時什麼都不做。"""
+    target = getattr(exc, "refresh_statement", None)
+    if target is None:
+        return
+    company_id, statement_id = target
+    with Session(engine, expire_on_commit=False) as db:
+        lines = list(
+            db.execute(
+                select(BankLineRow)
+                .where(
+                    BankLineRow.company_id == company_id,
+                    BankLineRow.statement_id == statement_id,
+                    BankLineRow.status == UNMATCHED,
+                )
+                .order_by(BankLineRow.id)  # type: ignore[arg-type]
+            ).scalars()
+        )
+        bank_match.run_db(db, company_id, clock.utcnow(), lines)
+        db.commit()
+
+
+def _lock_docs(ctx: CommandContext, rows: list[BankSuggestionRow]) -> None:
+    """已登錄單據的建議：先依（種類, id）排序鎖住單據列，再鎖明細（作廢單據也是先鎖單據、
+    再放回明細，加鎖順序相同）。"""
+    wanted = sorted({(r.doc_kind or "", r.doc_id) for r in rows if r.doc_id is not None}, key=str)
+    for kind, doc_id in wanted:
+        linked = links.linked_doc(kind)
+        if linked is None:
+            continue
+        m = linked.model
+        ctx.db.execute(
+            select(m)
+            .where(m.workspace_id == ctx.require_workspace().id, m.id == doc_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+
 def confirm_matches(ctx: CommandContext, statement_id: str, body: dict[str, Any]) -> str:
     if set(body) != {"suggestion_ids"}:
         raise invalid("參數不符：請送出要確認的對帳建議")
     ids = _ids(body["suggestion_ids"])
     statement = load_statement(ctx, statement_id)
     company_id = statement.company_id
-    rows = list(
-        ctx.db.execute(
-            select(BankSuggestionRow).where(
-                BankSuggestionRow.company_id == company_id,
-                BankSuggestionRow.id.in_(ids),  # type: ignore[attr-defined]
-            )
-        ).scalars()
-    )
+
+    def load() -> list[BankSuggestionRow]:
+        return list(
+            ctx.db.execute(
+                select(BankSuggestionRow).where(
+                    BankSuggestionRow.company_id == company_id,
+                    BankSuggestionRow.id.in_(ids),  # type: ignore[attr-defined]
+                )
+            ).scalars()
+        )
+
+    rows = load()
     if len(rows) != len(ids):
-        raise stale()
+        raise _stale(statement)
     if len({r.line_id for r in rows}) != len(rows):
         raise invalid("同一筆明細只能選一個對帳建議")
+    if bank_match.shared_targets(rows):
+        raise invalid("選的建議中有兩筆明細要沖同一筆帳款或對上同一張單據，請只選其中一筆")
+    _lock_docs(ctx, rows)
     lines = _lock_lines(ctx, [r.line_id for r in rows])
     for line in lines.values():
         if line.statement_id != statement.id:
-            raise stale()
+            raise _stale(statement)
         links.ensure_free(ctx, line)
     # 鎖住明細之後再讀一次：建議可能在等鎖的時候被重新比對換掉
-    still = {
-        r.id
-        for r in ctx.db.execute(
-            select(BankSuggestionRow).where(
-                BankSuggestionRow.company_id == company_id,
-                BankSuggestionRow.id.in_(ids),  # type: ignore[attr-defined]
+    if {r.id for r in load()} != set(ids):
+        raise _stale(statement)
+    ordered = sorted(rows, key=lambda r: lines[r.line_id].line_no)
+    # 先全部檢查（還沒寫入任何東西）；過時的建議回 409，由路由在命令退回之後重算
+    for row in ordered:
+        entry = _CONFIRM.get(row.kind)
+        if entry is None:
+            raise _stale(statement)
+        try:
+            entry[1](ctx, lines[row.line_id], row)
+        except Problem as exc:
+            if exc.code == STALE:
+                raise _stale(statement) from None
+            raise
+    for row in ordered:
+        _CONFIRM[row.kind][0](ctx, lines[row.line_id], row)
+    _rerun_related(ctx, statement, rows)
+    return str(statement.id)
+
+
+def _rerun_related(
+    ctx: CommandContext, statement: BankStatementRow, confirmed: list[BankSuggestionRow]
+) -> None:
+    """確認後，同一份對帳單其他明細指到同樣對象的建議已經不成立：重算那些明細。"""
+    used = set().union(*(bank_match.targets(r) for r in confirmed))
+    others = list(
+        ctx.db.execute(
+            select(BankSuggestionRow)
+            .join(
+                BankLineRow,
+                (BankLineRow.company_id == BankSuggestionRow.company_id)
+                & (BankLineRow.id == BankSuggestionRow.line_id),
+            )
+            .where(
+                BankSuggestionRow.company_id == statement.company_id,
+                BankLineRow.statement_id == statement.id,
+                BankLineRow.status == UNMATCHED,
+            )
+        ).scalars()
+    )
+    line_ids = sorted({r.line_id for r in others if bank_match.targets(r) & used})
+    if line_ids:
+        bank_match.run(ctx, [links.lock_line(ctx, i) for i in line_ids])
+
+
+def _settle_items(
+    ctx: CommandContext, line: BankLineRow, s: BankSuggestionRow
+) -> list[OpenItemRow]:
+    company_id = line.company_id
+    item_ids = [uuid.UUID(str(i)) for i in s.open_item_ids]
+    found = {
+        i.id: i
+        for i in ctx.db.execute(
+            select(OpenItemRow).where(
+                OpenItemRow.company_id == company_id,
+                OpenItemRow.id.in_(item_ids),  # type: ignore[attr-defined]
             )
         ).scalars()
     }
-    if still != set(ids):
+    items = [found[i] for i in item_ids if i in found]
+    if len(items) != len(item_ids) or any(i.status != open_items.OPEN for i in items):
         raise stale()
-    for row in sorted(rows, key=lambda r: lines[r.line_id].line_no):
-        fn = _CONFIRM.get(row.kind)
-        if fn is None:
-            raise stale()
-        fn(ctx, lines[row.line_id], row)
-    return str(statement.id)
+    if sum(i.amount - i.settled_amount for i in items) != abs(line.amount):
+        raise stale()
+    if len({(i.party_kind, i.party_id) for i in items}) != 1:
+        raise stale()
+    return items
+
+
+def _check_settle(ctx: CommandContext, line: BankLineRow, s: BankSuggestionRow) -> None:
+    _settle_items(ctx, line, s)
 
 
 def _confirm_settle(ctx: CommandContext, line: BankLineRow, s: BankSuggestionRow) -> None:
     """沖帳款的建議：建立並確認收款單（存入）或付款單（支出）。"""
-    company_id = line.company_id
     item_ids = [uuid.UUID(str(i)) for i in s.open_item_ids]
-    locked = open_items.lock_items(ctx.db, company_id, item_ids)
-    items: list[OpenItemRow] = [locked[i] for i in item_ids if i in locked]
-    if len(items) != len(item_ids) or any(i.status != open_items.OPEN for i in items):
-        raise stale()
-    amount = abs(line.amount)
-    if sum(i.amount - i.settled_amount for i in items) != amount:
-        raise stale()
-    parties = {(i.party_kind, i.party_id) for i in items}
-    if len(parties) != 1:
-        raise stale()
-    party_kind, party_id = parties.pop()
+    open_items.lock_items(ctx.db, line.company_id, item_ids)
+    items = _settle_items(ctx, line, s)
+    party_kind, party_id = items[0].party_kind, items[0].party_id
     incoming = line.amount > 0
     spec = receipts.SPEC if incoming else payments.SPEC
     body = {
@@ -207,7 +324,7 @@ def _confirm_settle(ctx: CommandContext, line: BankLineRow, s: BankSuggestionRow
         "party_id": str(party_id) if party_id is not None else None,
         "doc_date": line.txn_date.isoformat(),
         "method": arap_common.BANK,
-        "amount": amount,
+        "amount": abs(line.amount),
         "fee": 0,
         "allocations": [
             {"open_item_id": str(i.id), "amount": i.amount - i.settled_amount} for i in items
@@ -232,8 +349,9 @@ def _movement(kind: str, doc: Any) -> int | None:
     return None
 
 
-def _confirm_clear(ctx: CommandContext, line: BankLineRow, s: BankSuggestionRow) -> None:
-    """已登錄的單據：只把明細標為對上它（單據確認時已經產生傳票）。"""
+def _clear_target(ctx: CommandContext, line: BankLineRow, s: BankSuggestionRow) -> tuple[Any, Any]:
+    """已登錄單據的建議還成立：單據已確認、同帳戶、金額相同、沒有被別的明細對上。單據列已經
+    在 `_lock_docs` 鎖住。"""
     linked = links.linked_doc(s.doc_kind or "")
     if linked is None or s.doc_id is None:
         raise stale()
@@ -245,12 +363,23 @@ def _confirm_clear(ctx: CommandContext, line: BankLineRow, s: BankSuggestionRow)
     taken = ctx.db.execute(
         select(BankLineRow.id).where(
             BankLineRow.company_id == line.company_id,
+            BankLineRow.status == MATCHED,
             BankLineRow.matched_kind == linked.kind,
             BankLineRow.matched_id == doc.id,
         )
     ).first()
     if taken is not None:
         raise stale()
+    return linked, doc
+
+
+def _check_clear(ctx: CommandContext, line: BankLineRow, s: BankSuggestionRow) -> None:
+    _clear_target(ctx, line, s)
+
+
+def _confirm_clear(ctx: CommandContext, line: BankLineRow, s: BankSuggestionRow) -> None:
+    """已登錄的單據：只把明細標為對上它（單據確認時已經產生傳票）。"""
+    linked, doc = _clear_target(ctx, line, s)
     voucher = arap_common.posted_voucher(ctx.db, line.company_id, linked.kind, doc.id)
     links.mark_matched(
         ctx,
@@ -262,9 +391,9 @@ def _confirm_clear(ctx: CommandContext, line: BankLineRow, s: BankSuggestionRow)
     )
 
 
-register_confirm("receipt", _confirm_settle)
-register_confirm("payment", _confirm_settle)
-register_confirm("clear_payment", _confirm_clear)
+register_confirm("receipt", _confirm_settle, _check_settle)
+register_confirm("payment", _confirm_settle, _check_settle)
+register_confirm("clear_payment", _confirm_clear, _check_clear)
 
 
 # --- 直接處理 ---------------------------------------------------------------------------------
@@ -295,6 +424,8 @@ def _post(ctx: CommandContext, line: BankLineRow, summary: str, lines: list[Line
             kind=messages.AUTO,
             source_kind=SOURCE_KIND,
             source_id=str(line.id),
+            # 取消處理後可以再處理一次：同一筆明細的第幾張傳票
+            source_seq=corrections.next_seq(ctx.db, line.company_id, SOURCE_KIND, str(line.id)),
         ),
     )
     voucher = voucher_service.load(ctx, voucher_id)
@@ -451,6 +582,9 @@ def _pair(ctx: CommandContext, line: BankLineRow, source: BankLineRow, from_name
     locked = links.lock_line(ctx, line.id)
     if locked.status != UNMATCHED:
         return
+    # 選定之後才加鎖：中間可能有人開了單據草稿占用它
+    if links.reserved_by(ctx.db, locked.company_id, [locked.id]):
+        return
     links.mark_matched(
         ctx,
         locked,
@@ -539,3 +673,143 @@ def rematch(ctx: CommandContext, statement_id: str, body: dict[str, Any]) -> str
     lines = list(ctx.db.execute(stmt).scalars())
     bank_match.run(ctx, lines)
     return str(statement.id)
+
+
+# --- 取消處理 ---------------------------------------------------------------------------------
+
+UNRESOLVE_LABEL = "取消處理"
+IGNORED_WAY = "ignored"
+VOUCHER_WAY = "voucher"
+CLEAR_WAY = "clear"
+CUSTOM_WAY = "custom"
+
+
+def _way(db: Any, line: BankLineRow) -> tuple[str, Any] | None:
+    """這筆明細怎麼取消處理：（方式, 傳票或單據）；不能取消（還沒處理、或是單據帶著
+    `bank_line_id` 對上的，要作廢那張單據）時 None。"""
+    if line.status == IGNORED:
+        return IGNORED_WAY, None
+    if line.status != MATCHED or line.matched_kind is None or line.matched_id is None:
+        return None
+    if line.matched_kind in _UNRESOLVERS:
+        return CUSTOM_WAY, None
+    if line.matched_kind == VOUCHER_KIND:
+        voucher = db.get(VoucherRow, {"company_id": line.company_id, "id": line.matched_id})
+        if voucher is None or voucher.source_kind != SOURCE_KIND:
+            return None
+        return VOUCHER_WAY, voucher
+    linked = links.linked_doc(line.matched_kind)
+    if linked is None:
+        return None
+    doc = db.get(linked.model, {"workspace_id": line.company_id, "id": line.matched_id})
+    if doc is None or doc.bank_line_id == line.id:
+        return None
+    return CLEAR_WAY, doc
+
+
+def unresolve_action(db: Any, line: BankLineRow) -> dict[str, Any] | None:
+    """已處理或已忽略的明細的「取消處理」動作（不含權限）；傳票所在月份已結帳時沒有。"""
+    found = _way(db, line)
+    if found is None:
+        return None
+    way, target = found
+    if way == VOUCHER_WAY:
+        if periods.is_locked(db, line.company_id, target.period):
+            return None
+        hint = f"會沖回當時產生的傳票 {target.doc_no}，這筆明細回到還沒對上"
+        if line.transfer_to_bank_account_id is not None or _paired(db, line, target.id):
+            hint += "（轉帳另一個帳戶的那一筆也一起回到還沒對上）"
+    elif way == CLEAR_WAY:
+        hint = f"只取消對上 {target.doc_no}，那張單據本身不變"
+    elif way == IGNORED_WAY:
+        hint = "這筆明細回到還沒對上，再決定要怎麼處理"
+    else:
+        hint = "這筆明細回到還沒對上"
+    return {"verb": "unresolve", "label": UNRESOLVE_LABEL, "hint": hint}
+
+
+def _paired(db: Any, line: BankLineRow, voucher_id: uuid.UUID) -> bool:
+    return (
+        db.execute(
+            select(BankLineRow.id).where(
+                BankLineRow.company_id == line.company_id,
+                BankLineRow.voucher_id == voucher_id,
+                BankLineRow.id != line.id,
+            )
+        ).first()
+        is not None
+    )
+
+
+def reset_line(ctx: CommandContext, line: BankLineRow) -> None:
+    line.status = UNMATCHED
+    line.matched_kind = None
+    line.matched_id = None
+    line.matched_doc_no = None
+    line.voucher_id = None
+    line.transfer_to_bank_account_id = None
+    line.note = None
+    line.row_version += 1
+    line.updated_at = ctx.now
+    ctx.db.add(line)
+    ctx.db.flush()
+
+
+def unresolve_line(ctx: CommandContext, line_id: str, body: dict[str, Any]) -> str:
+    """`bank_statement.unresolve_line {reason}`：處理過或忽略的明細回到還沒對上。處理產生的傳票
+    以原日期沖回（月份已結帳時 409 `period_locked`），轉帳的兩筆明細一起放回；對上已登錄
+    單據的只取消對上；單據帶著 `bank_line_id` 對上的要作廢那張單據（409）。"""
+    if not set(body) <= {"reason"}:
+        raise invalid("參數不符")
+    reason = body.get("reason")
+    text = reason.strip() if isinstance(reason, str) else ""
+    if not text:
+        raise Problem(
+            422, "reason_required", "請填寫取消處理的原因（例如：其實是付給供應商的貨款）"
+        )
+    line = links.lock_line(ctx, line_id)
+    found = _way(ctx.db, line)
+    if found is None:
+        if line.status == UNMATCHED:
+            raise Problem(409, "bank_line_unresolve", "這筆明細還沒處理，不用取消")
+        linked = links.linked_doc(line.matched_kind or "")
+        noun = linked.noun if linked is not None else "單據"
+        raise Problem(
+            409,
+            "bank_line_unresolve",
+            f"這筆明細是{noun} {line.matched_doc_no or ''} 對上的；要取消，請作廢那張{noun}",
+        )
+    way, target = found
+    if way == CUSTOM_WAY:
+        _UNRESOLVERS[line.matched_kind or ""](ctx, line, text)
+        return str(line.id)
+    released = [line]
+    if way == VOUCHER_WAY:
+        if periods.is_locked(ctx.db, line.company_id, target.period):
+            month = messages.month_label(target.period)
+            raise Problem(
+                409,
+                "period_locked",
+                f"{month}已經結帳，不能取消這筆處理；要更正請先重新開啟 {month}，"
+                "或在還沒結帳的月份開傳票更正",
+            )
+        others = ctx.db.execute(
+            select(BankLineRow.id).where(
+                BankLineRow.company_id == line.company_id,
+                BankLineRow.voucher_id == target.id,
+                BankLineRow.id != line.id,
+            )
+        ).scalars()
+        released += [links.lock_line(ctx, i) for i in sorted(others)]
+        corrections.reverse(
+            ctx,
+            target.id,
+            reason=f"取消銀行明細的處理：{text}"[: messages.REASON_MAX],
+            voucher_date=target.voucher_date,
+            source_kind=SOURCE_KIND,
+            source_id=target.source_id,
+        )
+    for item in released:
+        reset_line(ctx, item)
+    bank_match.run(ctx, released)
+    return str(line.id)

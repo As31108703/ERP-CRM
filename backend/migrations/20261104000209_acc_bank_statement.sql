@@ -71,6 +71,13 @@ CREATE INDEX acc_bank_line_statement_idx ON acc_bank_line (company_id, statement
 CREATE INDEX acc_bank_line_account_idx ON acc_bank_line (company_id, bank_account_id, txn_date);
 CREATE INDEX acc_bank_line_status_idx ON acc_bank_line (company_id, status);
 CREATE INDEX acc_bank_line_matched_idx ON acc_bank_line (company_id, matched_kind, matched_id);
+-- 一張單據最多對到一筆還在對上的明細（傳票可以同時對到兩個帳戶的轉帳明細，另以下一個索引
+-- 限制同一個帳戶內只對一次）
+CREATE UNIQUE INDEX acc_bank_line_matched_doc_key ON acc_bank_line (company_id, matched_kind, matched_id)
+    WHERE status = 'matched' AND matched_kind <> 'acc_voucher';
+CREATE UNIQUE INDEX acc_bank_line_account_voucher_key
+    ON acc_bank_line (company_id, bank_account_id, voucher_id)
+    WHERE status = 'matched' AND voucher_id IS NOT NULL;
 CREATE INDEX acc_bank_line_voucher_idx ON acc_bank_line (company_id, voucher_id);
 
 -- 銀行明細不能刪除（與傳票相同）

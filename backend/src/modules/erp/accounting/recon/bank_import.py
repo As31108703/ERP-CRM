@@ -16,8 +16,8 @@
 後一列的餘額要等於前一列的餘額加這一列的金額，否則 warning `balance_gap`（`{row_no, expected,
 actual}`）；檔案的第一筆接不上上次匯入的最後餘額時 warning `balance_not_continuous`。
 
-**身分**（`line_key`）：有交易序號時是它；否則是 `sha256(帳戶|交易日|金額|交易後餘額|摘要|同組重複
-序號)`（同一份檔案內這五項都相同的列依序編號，所以同日同額同摘要的兩筆都保留）。帳戶內已經
+**身分**（`line_key`）：有交易序號時是 `txn:交易日:序號`；否則是
+`sha256(帳戶|交易日|金額|交易後餘額|摘要|同組重複序號)`（同一份檔案內這五項都相同的列依序編號，所以同日同額同摘要的兩筆都保留）。帳戶內已經
 匯入過的列是 `existing`（確認時略過）。
 
 **確認**：同一份檔案（`file_sha256`）已匯入過 409 `statement_duplicate`；沒有任何新的交易 409
@@ -243,7 +243,8 @@ def _chronological(rows: list[_Row]) -> list[_Row]:
 
 def line_key(bank_id: uuid.UUID, row: _Row, dup: int) -> str:
     if row.txn_no:
-        return f"txn:{row.txn_no}"[:200]
+        # 銀行的交易序號常常每天重新編，帶上交易日才不會把不同天的同號交易當成同一筆
+        return f"txn:{row.txn_date.isoformat()}:{row.txn_no}"[:200]
     parts = [
         str(bank_id),
         row.txn_date.isoformat(),

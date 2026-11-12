@@ -83,6 +83,14 @@ def _recreate_database(url: str) -> Engine:
         ident = sql.Identifier(parts.path.lstrip("/"))
         conn.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(ident))
         conn.execute(sql.SQL("CREATE DATABASE {}").format(ident))
+        # 防卡死：等鎖超過 30 秒、單一語句超過 120 秒就報錯（例如同一個程序的兩條連線互等，
+        # Postgres 偵測不到這種死結），測試會在幾十秒內失敗，而不是無限期掛著
+        for setting, value in (("lock_timeout", "30s"), ("statement_timeout", "120s")):
+            conn.execute(
+                sql.SQL("ALTER DATABASE {} SET {} = {}").format(
+                    ident, sql.Identifier(setting), sql.Literal(value)
+                )
+            )
 
     subprocess.run(
         ["goose", "-dir", "migrations", "postgres", url, "up"],

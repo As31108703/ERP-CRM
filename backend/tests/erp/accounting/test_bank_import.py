@@ -246,7 +246,7 @@ def test_txt_file_and_kind_info(acc_owner: AccUser, prod_engine: Engine):
     owner.bank_account()
     info = owner.ok(owner.get(f"/api/v1/imports/{KIND}/info"))
     assert info["extensions"] == [".csv", ".xlsx", ".txt"]
-    assert info["formats_label"] == "CSV、Excel（.xlsx）或文字檔（.txt）"
+    assert info["formats_label"] == "CSV、Excel（.xlsx） 或 文字檔（.txt）"
     store = owner.ok(owner.get("/api/v1/imports/inventory_count/info"))
     assert store["extensions"] == [".csv", ".xlsx"]
     tsv = "交易日\t摘要\t支出\t存入\t餘額\n2026/11/01\t存入\t\t1,000\t1,000\n".encode("cp950")

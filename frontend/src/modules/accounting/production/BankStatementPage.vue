@@ -19,7 +19,8 @@ import "./money/money.css";
  * 1. 系統對到的建議（`exact`）在上面，可以整批勾選確認；
  * 2. 「可能是」的建議（`possible`）在下面，每筆都要自己按確認；
  * 3. 還沒對上的明細，每筆一組按鈕（後端給的 `actions`）；
- * 4. 全部明細（欄名來自後端 `columns`）與銀行調節表。
+ * 4. 全部明細（欄名來自後端 `columns`）與銀行調節表；已處理的明細有後端給的按鈕時（「取消處理」）放在最後一欄。
+ * 整份對帳單的按鈕（`actions`，例如「重新比對」）放在表頭下面。
  * 建議的文字（`label`、`reason`、`confidence_label`）與明細狀態都照後端原文；畫面不出現記帳術語。
  */
 const route = useRoute();
@@ -58,7 +59,10 @@ const possible = computed<Pending[]>(() => open.value.flatMap((line) => line.sug
 /** 還沒對上、後端給了處理按鈕的明細。 */
 const todo = computed(() => open.value.filter((l) => (l.actions ?? []).length > 0));
 
-/** 一筆明細只有一個 `exact` 建議時預設勾選；有好幾個時讓使用者自己挑一個。沿用前一次的選擇（見 `Choice`）。 */
+/**
+ * 一筆明細只有一個 `exact` 建議、而且後端標了 `preselected`（同一筆帳款沒有更早的明細也要用）時預設勾選；
+ * 有好幾個時讓使用者自己挑一個。沿用前一次的選擇（見 `Choice`）。
+ */
 function mergeChoices(out: BankStatementOut, prev: Map<string, Choice>): Map<string, Choice> {
   const next = new Map<string, Choice>();
   for (const l of out.lines) {
@@ -67,7 +71,10 @@ function mergeChoices(out: BankStatementOut, prev: Map<string, Choice>): Map<str
     if (!ids.length) continue;
     const old = prev.get(l.id);
     if (old && ids.every((id) => old.seen.has(id)) && (old.pick === null || ids.includes(old.pick))) next.set(l.id, old);
-    else next.set(l.id, { pick: ids.length === 1 ? ids[0] : null, seen: new Set(ids) });
+    else {
+      const only = ids.length === 1 ? exactOf(l)[0] : null;
+      next.set(l.id, { pick: only && only.preselected !== false ? only.id : null, seen: new Set(ids) });
+    }
   }
   return next;
 }
@@ -108,6 +115,28 @@ async function confirm(ids: string[]): Promise<void> {
   notice.value = `已確認 ${ids.length} 筆。`;
   await load();
 }
+
+/** 整份對帳單的按鈕：目前只有 `rematch`（重新比對），不認得的動詞不顯示。 */
+const STATEMENT_VERBS: Record<string, (statementId: string) => string> = { rematch: RECON_API.rematch };
+const statementActions = computed(() => (data.value?.actions ?? []).filter((a) => a.verb in STATEMENT_VERBS));
+
+async function runStatement(verb: string, label: string): Promise<void> {
+  const url = STATEMENT_VERBS[verb];
+  if (!url || store.busy) return;
+  error.value = null;
+  notice.value = "";
+  const res = await store.run("POST", url(id.value), {}, { localError: true });
+  if (res === null) {
+    error.value = asApiError(store.lastError, store.error || "沒有成功，請再試一次。");
+    return;
+  }
+  notice.value = `已完成：${label}。`;
+  await load();
+}
+
+/** 已處理的明細有後端給的按鈕時（例如「取消處理」）在全部明細裡顯示。 */
+const doneActions = (l: BankLineOut) => l.status !== "unmatched" && (l.actions ?? []).length > 0;
+const anyDoneActions = computed(() => lines.value.some(doneActions));
 
 function lineDone(message: string): void {
   notice.value = message;
@@ -156,6 +185,20 @@ const period = computed(() => (head.value ? periodOf(head.value.period_to) : "")
           <dt>期末餘額</dt>
           <dd><span class="num">{{ yuan(head.closing_balance) }}</span> 元</dd>
         </dl>
+        <div v-if="statementActions.length" class="ppage__actions" data-testid="bank-statement-actions">
+          <button
+            v-for="a in statementActions"
+            :key="a.verb"
+            type="button"
+            class="btn btn--sm"
+            :title="a.hint ?? undefined"
+            :disabled="store.busy"
+            :data-testid="`bank-statement-${a.verb}`"
+            @click="runStatement(a.verb, a.label)"
+          >
+            {{ a.label }}
+          </button>
+        </div>
         <p v-if="notice" class="ppage__ok" role="status">{{ notice }}</p>
         <PlainError :error="error" testid="bank-statement-error" />
       </section>
@@ -236,6 +279,7 @@ const period = computed(() => (head.value ? periodOf(head.value.period_to) : "")
               <tr>
                 <th v-for="c in columns" :key="c.key">{{ c.label }}</th>
                 <th>對上的單據</th>
+                <th v-if="anyDoneActions">處理</th>
               </tr>
             </thead>
             <tbody>
@@ -245,6 +289,9 @@ const period = computed(() => (head.value ? periodOf(head.value.period_to) : "")
                   <RouterLink v-if="matchedLink(l)" :to="matchedLink(l)!">{{ l.matched?.doc_no ?? "看單據" }}</RouterLink>
                   <template v-else-if="l.matched">{{ l.matched.doc_no ?? "" }}</template>
                   <template v-if="l.note"> {{ l.note }}</template>
+                </td>
+                <td v-if="anyDoneActions">
+                  <BankLineActions v-if="doneActions(l)" :line="l" :bank-account-id="head.bank_account_id" @done="lineDone" />
                 </td>
               </tr>
             </tbody>

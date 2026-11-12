@@ -11,10 +11,11 @@ import { bankLineDocPath, fetchChannelAccounts, RECON_API } from "./components/r
 import "./money/money.css";
 
 /**
- * 一筆還沒對上的銀行明細可以怎麼處理。按鈕只照後端給的 `line.actions`（文字是後端的 `label`），前端只認得動詞：
+ * 一筆銀行明細可以怎麼處理。按鈕只照後端給的 `line.actions`（文字是後端的 `label`），前端只認得動詞：
  * - `receipt`／`payment`／`expense`：開新的收款、付款、費用單，日期、金額、帳戶與明細 id 用 query 帶入；
  * - `bank_fee`／`interest_income`／`vat_payment`：直接記下來（先顯示後端的 `hint` 再按確認）；
  * - `transfer`：選轉到自己的哪個帳戶；`platform_payout`：選哪個通路帳號；`ignore`：原因必填。
+ * - `unresolve`（已處理或已忽略的明細）：先顯示後端的 `hint`（會沖回哪張傳票等），原因必填。
  * - 帶 `to` 的動作（例如已開草稿時的 `open_draft`「開啟草稿」）是站內連結。
  * 不認得、也沒有 `to` 的動詞不顯示。
  */
@@ -25,7 +26,13 @@ const router = useRouter();
 const store = useWorkspaceStore();
 
 const QUICK = new Set(["bank_fee", "interest_income", "vat_payment"]);
-const PANEL = new Set([...QUICK, "transfer", "platform_payout", "ignore"]);
+const PANEL = new Set([...QUICK, "transfer", "platform_payout", "ignore", "unresolve"]);
+/** 要填原因的動作與欄位文字。 */
+const REASON: Record<string, { label: string; placeholder: string; missing: string }> = {
+  ignore: { label: "為什麼忽略 *", placeholder: "例如：沖正交易，和 11/10 那筆成對", missing: "請填寫忽略的原因（例如：沖正交易，和另一筆成對）。" },
+  unresolve: { label: "為什麼取消 *", placeholder: "例如：對錯單據了", missing: "請填寫取消的原因（例如：對錯單據了）。" },
+};
+const reasonOf = computed(() => (panel.value ? REASON[panel.value.verb] ?? null : null));
 const linkOf = (a: AccAction) => inAppPath(a.to);
 const known = (a: AccAction) => linkOf(a) !== null || PANEL.has(a.verb) || bankLineDocPath(a.verb, props.line, props.bankAccountId) !== null;
 const actions = computed(() => (props.line.actions ?? []).filter(known));
@@ -61,9 +68,11 @@ async function open(a: AccAction): Promise<void> {
 }
 
 function request(a: AccAction): { url: string; body: Record<string, unknown> } | string {
-  if (a.verb === "ignore") {
-    if (!reason.value.trim()) return "請填寫忽略的原因（例如：沖正交易，和另一筆成對）。";
-    return { url: RECON_API.ignoreLine(props.line.id), body: { reason: reason.value.trim() } };
+  const asks = REASON[a.verb];
+  if (asks) {
+    if (!reason.value.trim()) return asks.missing;
+    const url = a.verb === "ignore" ? RECON_API.ignoreLine(props.line.id) : RECON_API.unresolveLine(props.line.id);
+    return { url, body: { reason: reason.value.trim() } };
   }
   const body: Record<string, unknown> = { action: a.verb };
   if (a.verb === "transfer") {
@@ -105,7 +114,7 @@ async function submit(): Promise<void> {
         v-else
         type="button"
         class="btn btn--sm"
-        :class="{ 'btn--ghost': a.verb === 'ignore' }"
+        :class="{ 'btn--ghost': a.verb === 'ignore' || a.verb === 'unresolve' }"
         :disabled="store.busy"
         :data-testid="`line-${line.id}-${a.verb}`"
         @click="open(a)"
@@ -130,9 +139,9 @@ async function submit(): Promise<void> {
           <option v-for="c in channels" :key="c.id" :value="c.id">{{ c.display_name }}</option>
         </select>
       </label>
-      <label v-else-if="panel.verb === 'ignore'" class="field money-form__wide">
-        <span class="field__label">為什麼忽略 *</span>
-        <input v-model="reason" type="text" maxlength="200" placeholder="例如：沖正交易，和 11/10 那筆成對" :data-testid="`line-${line.id}-reason`" />
+      <label v-else-if="reasonOf" class="field money-form__wide">
+        <span class="field__label">{{ reasonOf.label }}</span>
+        <input v-model="reason" type="text" maxlength="200" :placeholder="reasonOf.placeholder" :data-testid="`line-${line.id}-reason`" />
       </label>
       <div class="money-form__wide">
         <PlainError :error="error" :testid="`line-${line.id}-error`" />

@@ -219,6 +219,12 @@ def test_confirm_is_all_or_nothing(acc_owner: AccUser):
     assert error(_confirm(owner, statement, [first["id"], ghost])) == (409, "suggestion_stale")
     assert owner.statement_line(statement, "2026-11-08", 8400)["status"] == "unmatched"
     assert error(_confirm(owner, statement, [])) == (422, "payload_invalid")
+    # 過時之後系統已經重算建議：要用重新整理後的建議確認
+    [fresh] = owner.statement_line(statement, "2026-11-08", 8400)["suggestions"]
+    assert fresh["id"] != first["id"] and fresh["label"] == first["label"]
+    assert error(_confirm(owner, statement, [first["id"]])) == (409, "suggestion_stale")
+    [first] = owner.statement_line(statement, "2026-11-08", 8400)["suggestions"]
+    [second] = owner.statement_line(statement, "2026-11-09", -3000)["suggestions"]
     res = _confirm(owner, statement, [first["id"], second["id"]])
     assert res.status_code == 200, res.text
     lines = owner.statement(statement)["lines"]

@@ -87,7 +87,8 @@ def line_missing() -> Problem:
 
 
 def lock_line(ctx: CommandContext, line_id: object) -> BankLineRow:
-    """本公司的銀行明細，加 `FOR UPDATE`；找不到 404 `record_missing`。"""
+    """本公司的銀行明細，加 `FOR NO KEY UPDATE`（明細的主鍵不會改，不必擋別的交易寫建議表時的
+    外鍵檢查）；找不到 404 `record_missing`。"""
     try:
         key = line_id if isinstance(line_id, uuid.UUID) else uuid.UUID(str(line_id))
     except ValueError:
@@ -96,7 +97,7 @@ def lock_line(ctx: CommandContext, line_id: object) -> BankLineRow:
     stmt = (
         select(BankLineRow)
         .where(BankLineRow.company_id == company_id, BankLineRow.id == key)
-        .with_for_update()
+        .with_for_update(key_share=True)
         .execution_options(populate_existing=True)
     )
     line = ctx.db.execute(stmt).scalars().first()
@@ -246,7 +247,7 @@ def release(ctx: CommandContext, kind: str, doc_id: uuid.UUID) -> None:
             BankLineRow.matched_kind == kind,
             BankLineRow.matched_id == doc_id,
         )
-        .with_for_update()
+        .with_for_update(key_share=True)
         .execution_options(populate_existing=True)
     )
     for line in list(ctx.db.execute(stmt).scalars()):
