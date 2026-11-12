@@ -617,7 +617,7 @@ def test_purge_expired_after_7_days(owner: ErpUser, test_kind: None, prod_engine
 
 def test_problems_download_has_explanation_column(owner: ErpUser, test_kind: None):
     owner.ready()
-    rows = [*LABELED, ["A3", "-1", "cash"], ["A4", "x", "cash"]]
+    rows = [*LABELED, ["A3", "-1", "cash"], ["A4", "x", "cash"], ["=1+1", "-2", "@cash"]]
     batch_id = _upload(owner, _csv(rows, "cp950"))
     res = owner.get(f"{BATCHES}/{batch_id}/problems")
     assert res.status_code == 200, res.text
@@ -627,6 +627,9 @@ def test_problems_download_has_explanation_column(owner: ErpUser, test_kind: Non
     assert got[1][3] == ""
     assert got[3][3] == "數量不能是負數"
     assert "數量" in got[4][3]
+    # 防公式注入：像公式的文字前面加 `'`，負數照原樣
+    assert got[3][1] == "-1"
+    assert got[5][:3] == ["'=1+1", "-2", "'@cash"]
 
     xlsx_rows: list[list[Any]] = [
         ["商品編號", "數量", "付款方式"],

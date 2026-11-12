@@ -3,7 +3,8 @@
 **步驟**（`steps`）：依登記的順序列出這家公司本月的步驟，每次依資料即時計算（`checks`），
 不存快照；結帳命令用同一組檢查。本模組內建第 1、2、6、7、8 步；其他模組以
 `register_step(key, order, fn)` 加入（Task 15、16 的第 3、4、5 步），`fn` 回傳 None 表示這家
-公司沒有這一步。
+公司沒有這一步。登記的步驟以 `step_view(...)` 組出 `StepView`、以 `ack_note(...)` 讀
+「日後處理」勾選當下的文字（與內建步驟相同的規則）。
 
 - 1 單據與入帳（`documents`，必須）：入帳失敗、等待入帳的事件、傳票草稿、開帳月的期初餘額、
   月結前置條件；業務單據草稿是提醒，要勾選「日後處理」（`ack`）；
@@ -242,6 +243,26 @@ def _view(
         fix=_fix(blocking) or _fix(items),
         blocking=_reasons(blocking),
     )
+
+
+def step_view(
+    key: str,
+    order: int,
+    title: str,
+    why: str,
+    items: list[Reason],
+    *,
+    required: bool,
+    summaries: dict[str, str],
+) -> StepView:
+    """給登記的步驟用：與內建步驟相同的狀態規則（有必須的原因是 `blocked`，只有提醒是
+    `warn`，都沒有是 `done`）。"""
+    return _view(key, order, title, why, items, required=required, summaries=summaries)
+
+
+def ack_note(db: Session, company_id: uuid.UUID, period: str, step: str) -> str | None:
+    """這一步勾選「日後處理」當下的提醒文字；沒有勾選時 None。"""
+    return _ack_note(db, company_id, period, step)
 
 
 def _ack_note(db: Session, company_id: uuid.UUID, period: str, step: str) -> str | None:

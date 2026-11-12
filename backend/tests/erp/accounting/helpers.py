@@ -34,6 +34,10 @@ EXPENSES = f"{ACC}/expenses"
 EXPENSE_CATEGORIES = f"{ACC}/expense-categories"
 INPUT_DOCS = f"{ACC}/input-docs"
 ATTACHMENTS = f"{ACC}/attachments"
+BANK_STATEMENTS = f"{ACC}/bank-statements"
+BANK_LINES = f"{ACC}/bank-lines"
+# 銀行對帳單測試檔的表頭（與匯入種類的欄位名稱完全相同，上傳後直接辨識）
+STATEMENT_HEADER = ["交易日", "摘要", "支出", "存入", "餘額", "備註", "對方帳號"]
 
 # 每列為（角色或代碼, 借, 貸），第 4 項可選往來對象 id
 VoucherLine = tuple[str, int, int] | tuple[str, int, int, str]
@@ -381,6 +385,44 @@ class AccUser(ErpUser):
 
     def input_docs(self, vat_period: str = "11512") -> dict[str, Any]:
         return self.ok(self.get(f"{INPUT_DOCS}?vat_period={vat_period}"))
+
+    # --- 銀行對帳（Task 15） ----------------------------------------------------------------
+
+    def statement_csv(
+        self, rows: list[list[Any]], header: list[str] | None = None, encoding: str = "utf-8-sig"
+    ) -> bytes:
+        """對帳單 CSV：每列（交易日, 摘要, 支出, 存入, 餘額[, 備註[, 對方帳號]]）。"""
+        lines = [header or STATEMENT_HEADER, *[[str(c) for c in r] for r in rows]]
+        return "\n".join(",".join(cells) for cells in lines).encode(encoding)
+
+    def import_statement(
+        self,
+        rows: list[list[Any]],
+        bank_id: str | None = None,
+        *,
+        file_name: str = "對帳單.csv",
+    ) -> str:
+        """上傳並確認一份對帳單（表頭用 `STATEMENT_HEADER`），回傳對帳單 id。"""
+        params = {"bank_account_id": bank_id} if bank_id else {}
+        batch = self.upload_import(
+            "bank_statement", self.statement_csv(rows), params, file_name=file_name
+        )
+        res = self.import_verb(batch, "confirm")
+        assert res.status_code == 200, res.text
+        return self.import_batch(batch)["result"]["statement_id"]
+
+    def statement(self, statement_id: str) -> dict[str, Any]:
+        return self.ok(self.get(f"{BANK_STATEMENTS}/{statement_id}"))
+
+    def statement_line(self, statement_id: str, txn_date: str, amount: int) -> dict[str, Any]:
+        """對帳單上交易日與金額相符的那一筆明細（要恰好一筆）。"""
+        found = [
+            line
+            for line in self.statement(statement_id)["lines"]
+            if line["txn_date"] == txn_date and line["amount"] == amount
+        ]
+        assert len(found) == 1, found
+        return found[0]
 
 
 # --- 自動入帳（Task 6） -----------------------------------------------------------------------

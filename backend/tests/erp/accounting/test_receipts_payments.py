@@ -374,7 +374,8 @@ def test_draft_edit_bank_line_and_supplier_visibility(erp_app: TestClient, prod_
     bank = owner.bank_account()
     customer = owner.create_customer("好客商行")
     item = owner.receivable(customer, 3000)
-    line_id = "2b0c7f0e-8d3e-4a7e-9f8c-5d6c1a2b3c4d"
+    statement = owner.import_statement([["2026-11-12", "匯入", "", "3000", "103000"]], bank)
+    line_id = owner.statement_line(statement, "2026-11-12", 3000)["id"]
     receipt = _receipt(
         owner,
         customer,

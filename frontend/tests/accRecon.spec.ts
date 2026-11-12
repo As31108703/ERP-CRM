@@ -503,6 +503,83 @@ describe("bank reconciliation", () => {
     expect(bodyOf(ignored[0])).toEqual({ reason: "沖正交易，和 11/10 那筆成對" });
   });
 
+  it("only the preselected suggestion is ticked when two lines pay the same invoice", async () => {
+    const { fetchMock, wrapper } = await openStatement({
+      [`${API}/bank-statements/st1`]: statement({
+        lines: [
+          line("l1", { suggestions: [{ ...sug("s1", "exact", "沖銷 A 的應收"), preselected: true }], actions: [] }),
+          line("l2", { suggestions: [{ ...sug("s2", "exact", "沖銷 A 的應收"), preselected: false }], actions: [] }),
+          line("l6", { suggestions: [sug("s6", "exact", "沖銷 C 的應收")], actions: [] }),
+        ],
+      }),
+      [`POST ${API}/bank-statements/st1/confirm-matches`]: { result: "st1" },
+    });
+    const pick = (id: string) => (wrapper.get(`[data-testid=recon-pick-${id}]`).element as HTMLInputElement).checked;
+    expect(pick("s1")).toBe(true);
+    expect(pick("s2")).toBe(false);
+    // 後端沒給 preselected 時照舊預設勾選
+    expect(pick("s6")).toBe(true);
+    await wrapper.get("[data-testid=recon-confirm-all]").trigger("click");
+    await settle();
+    expect(bodyOf(callsTo(fetchMock, `${API}/bank-statements/st1/confirm-matches`)[0])).toEqual({ suggestion_ids: ["s1", "s6"] });
+  });
+
+  it("rematch comes from the statement actions", async () => {
+    const rematch = { verb: "rematch", label: "重新比對（後端）", hint: "重新找一次（後端）" };
+    const { fetchMock, wrapper } = await openStatement({
+      [`${API}/bank-statements/st1`]: statement({ actions: [rematch, { verb: "unknown_verb", label: "不認得" }] }),
+      [`POST ${API}/bank-statements/st1/rematch`]: { result: "st1" },
+    });
+    const bar = wrapper.get("[data-testid=bank-statement-actions]");
+    expect(bar.text()).toContain("重新比對（後端）");
+    expect(bar.text()).not.toContain("不認得");
+    const loads = () => fetchMock.mock.calls.filter((c) => c[0] === `${API}/bank-statements/st1`).length;
+    const before = loads();
+    await wrapper.get("[data-testid=bank-statement-rematch]").trigger("click");
+    await settle();
+    const calls = callsTo(fetchMock, `${API}/bank-statements/st1/rematch`);
+    expect(calls).toHaveLength(1);
+    expect(bodyOf(calls[0])).toEqual({});
+    expect(loads()).toBeGreaterThan(before);
+  });
+
+  it("no rematch button without statement actions", async () => {
+    const { wrapper } = await openStatement();
+    expect(wrapper.find("[data-testid=bank-statement-actions]").exists()).toBe(false);
+  });
+
+  it("a resolved line can be unresolved with a reason", async () => {
+    const undo = { verb: "unresolve", label: "取消處理（後端）", hint: "會沖回當時產生的傳票 V-1（後端）" };
+    const { fetchMock, wrapper } = await openStatement({
+      [`${API}/bank-statements/st1`]: statement({
+        lines: [
+          line("l4", { actions: [] }),
+          line("l5", { status: "matched", status_label: "已對上（後端）", actions: [undo], matched: { kind: "acc_voucher", id: "v1", doc_no: "V-1" } }),
+          line("l7", { status: "ignored", status_label: "已忽略（後端）", actions: [] }),
+        ],
+      }),
+      [`POST ${API}/bank-lines/l5/unresolve`]: { result: "l5" },
+    });
+    // 已處理的明細不在「還沒對上」裡，按鈕在全部明細的最後一欄
+    expect(wrapper.get("[data-testid=recon-todo]").text()).not.toContain("取消處理");
+    const row = wrapper.get("[data-testid=bank-line-l5]");
+    expect(row.text()).toContain("取消處理（後端）");
+    expect(wrapper.find("[data-testid=line-l7-actions]").exists()).toBe(false);
+    await openPanel(wrapper, "unresolve", "l5");
+    expect(wrapper.get("[data-testid=line-l5-panel]").text()).toContain("會沖回當時產生的傳票 V-1（後端）");
+    // 沒填原因不送出
+    await wrapper.get("[data-testid=line-l5-confirm]").trigger("click");
+    await settle();
+    expect(callsTo(fetchMock, `${API}/bank-lines/l5/unresolve`)).toHaveLength(0);
+    expect(wrapper.get("[data-testid=line-l5-error]").text()).toContain("原因");
+    await wrapper.get("[data-testid=line-l5-reason]").setValue("對錯了");
+    await wrapper.get("[data-testid=line-l5-confirm]").trigger("click");
+    await settle();
+    const calls = callsTo(fetchMock, `${API}/bank-lines/l5/unresolve`);
+    expect(calls).toHaveLength(1);
+    expect(bodyOf(calls[0])).toEqual({ reason: "對錯了" });
+  });
+
   it("backend errors are shown verbatim", async () => {
     const { wrapper } = await openStatement({
       [`POST ${API}/bank-lines/l4/resolve`]: () => json(409, { error: { code: "period_locked", message: "11 月已經結帳，不能再記這筆（後端原文）" } }),
@@ -595,6 +672,33 @@ describe("bank reconciliation", () => {
     await settle();
     expect(wrapper.get("[data-testid=import-warnings]").text()).toContain("第 12 列：餘額接不上前一列（應為 152,300，檔案是 150,300），這裡可能少了交易，請確認匯出期間");
     expect(wrapper.get("[data-testid=import-problem-15]").text()).toContain("第 15 列：這份對帳單有小數金額，外幣帳戶第一版不支援");
+  });
+
+  it("import wizard takes accepted file types from the backend (.txt for bank statements)", async () => {
+    stubApi(
+      base({
+        "/api/v1/imports/bank_statement/info": { kind: "bank_statement", label: "銀行對帳單", extensions: [".csv", ".xlsx", ".txt"], formats_label: "CSV、Excel（.xlsx） 或 文字檔（.txt）（後端）" },
+        "/api/v1/imports/batches/bt1": batchOut({ id: "bt1", kind: "bank_statement" }),
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/accounting/bank");
+    await settle();
+    expect(wrapper.get("[data-testid=import-file]").attributes("accept")).toBe(".csv,.xlsx,.txt");
+    expect(wrapper.get("[data-testid=import-formats]").text()).toContain("可以匯入 CSV、Excel（.xlsx） 或 文字檔（.txt）（後端）");
+    const xhr = await uploadFile(wrapper, "bt1", "對帳單.TXT");
+    expect(xhr.url).toBe("/api/v1/imports/bank_statement/upload");
+    expect(wrapper.find("[data-testid=import-error]").exists()).toBe(false);
+  });
+
+  it("import wizard refuses a file type the backend did not list", async () => {
+    stubApi(base({ "/api/v1/imports/bank_statement/info": { kind: "bank_statement", label: "銀行對帳單", extensions: [".csv"], formats_label: "CSV" } }));
+    const { wrapper } = await mountApp("/erp/accounting/bank");
+    await settle();
+    const input = wrapper.get("[data-testid=import-file]");
+    Object.defineProperty(input.element, "files", { value: [new File(["a"], "nov.txt", { type: "text/plain" })], configurable: true });
+    await input.trigger("change");
+    await settle();
+    expect(wrapper.get("[data-testid=import-error]").text()).toBe("只能匯入 CSV，請另存成這種格式再試一次。");
   });
 
   it("finished import links to the new statement", async () => {

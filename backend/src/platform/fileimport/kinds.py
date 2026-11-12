@@ -27,6 +27,9 @@ register_kind(ImportKind(
   批次輸出的 `notices`。
 - `field_labels(params) -> {欄位鍵: 名稱}`（選用）：依上傳參數改變欄位名稱（例如依比對方式
   顯示「條碼」或「商品編號」）；表頭的完全相符辨識、問題說明與批次輸出的 `fields` 都用它。
+- `extensions`：接受的副檔名（小寫、含點），預設 `.csv`、`.xlsx`；`.txt` 是定位字元或逗號分隔的
+  文字檔（例如網銀匯出的對帳單）。其他副檔名上傳時 422 `file_encoding`。前端的匯入精靈以
+  `GET /api/v1/imports/{kind}/info` 讀這份清單，不自己寫死。
 
 列舉欄位以 `enum_labels` 宣告各選項的白話名稱（與 `enum_values` 一一對應），批次輸出的
 `fields[].options` 帶 `{value, label}`，前端不另外維護欄位或選項名稱。
@@ -41,6 +44,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from src.platform import audit, commands
 from src.platform.commands import Command
 from src.platform.context import CommandContext
+from src.platform.fileimport import reader
 
 if TYPE_CHECKING:
     from src.platform.fileimport.entity import ImpBatchRow, ImpRowRow
@@ -128,6 +132,7 @@ class ImportKind:
     messages: Mapping[str, str] = field(default_factory=dict)
     notices: Callable[[CommandContext, "ImpBatchRow", list["ImpRowRow"]], list[str]] | None = None
     field_labels: Callable[[Mapping[str, Any]], Mapping[str, str]] | None = None
+    extensions: tuple[str, ...] = (".csv", ".xlsx")
 
     def field_def(self, key: str) -> FieldDef | None:
         return next((f for f in self.fields if f.key == key), None)
@@ -165,6 +170,9 @@ def register_kind(k: ImportKind) -> None:
     keys = [f.key for f in k.fields]
     if len(set(keys)) != len(keys):
         raise ValueError(f"匯入種類 {k.kind} 的欄位鍵重複")
+    for ext in k.extensions:
+        if ext not in reader.EXTENSIONS:
+            raise ValueError(f"匯入種類 {k.kind} 的副檔名 {ext} 不支援")
     for f in k.fields:
         if (f.type == "enum") != bool(f.enum_values):
             raise ValueError(f"匯入種類 {k.kind} 的欄位 {f.key}：只有列舉欄位要宣告 enum_values")
@@ -184,6 +192,18 @@ def register_kind(k: ImportKind) -> None:
 
 def get_kind(kind: str) -> ImportKind | None:
     return _KINDS.get(kind)
+
+
+def info_out(k: ImportKind) -> dict[str, Any]:
+    """匯入精靈選檔前要知道的：接受的副檔名與白話說明
+    （例如「CSV、Excel（.xlsx） 或 文字檔（.txt）」）。"""
+    text = reader.formats_label(k.extensions)
+    return {
+        "kind": k.kind,
+        "label": k.label,
+        "extensions": list(k.extensions),
+        "formats_label": text,
+    }
 
 
 def message(k: ImportKind, code: str | None, params: Mapping[str, Any]) -> str:

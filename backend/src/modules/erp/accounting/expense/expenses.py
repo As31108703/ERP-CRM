@@ -17,8 +17,9 @@
 - 作廢：草稿直接作廢；已確認的沖回傳票並作廢進項憑證（匯入的那一列回到「還沒入帳」）。未付款
   的應付已經被付款單沖掉、或進項憑證所屬期別已申報時不能作廢（`void.reason` 說明）。
 - `bank_line_id`：只有「已付款、從銀行帳戶付」的費用可以對到銀行明細（否則 409
-  `bank_line_mismatch`，建立與確認時都檢查）；明細本身的檢查（未對帳、同帳戶、同方向、金額
-  相同）由銀行對帳的 Task 負責。
+  `bank_line_mismatch`，建立與確認時都檢查）；明細本身的檢查（還沒對上、沒有被別張單據占用、
+  同帳戶、同方向、金額 `amount` 相同）在建立與確認時由 `recon.links.check` 做；確認時把明細
+  標為對上這張費用單，作廢已確認的費用單時放回「還沒對上」。
 """
 
 import uuid
@@ -40,6 +41,7 @@ from src.modules.erp.accounting.archive import attachments
 from src.modules.erp.accounting.coa import roles, templates
 from src.modules.erp.accounting.coa.entity import AccountRow
 from src.modules.erp.accounting.coa.service import RoleAccounts
+from src.modules.erp.accounting.recon import links
 from src.modules.erp.accounting.vat import input_docs, periods
 from src.modules.erp.accounting.voucher import messages, open_items
 from src.modules.erp.accounting.voucher import service as voucher_service
@@ -87,6 +89,7 @@ class ExpenseRow(DocHeader, table=True):
 
 
 docs.register_doc_table(KIND, ExpenseRow, code="EX", label="費用單", action_prefix=PREFIX)
+links.register_doc(KIND, ExpenseRow, "/erp/money/expenses", "費用單")
 audit.register_table(
     KIND,
     (
@@ -362,6 +365,7 @@ def _parse(ctx: CommandContext, body: dict[str, Any], creating: bool) -> Parsed:
                 fields[key] = master.id_value(body.get(key), key, code="payload_invalid")
         if fields.get("bank_line_id") is not None:
             _check_bank_line(fields["paid"], fields["pay_from"])
+            _check_line(ctx, fields["bank_line_id"], None, fields["bank_account_id"], total)
         if fields.get("import_row_id") is not None:
             if evidence != INVOICE:
                 raise _import_mismatch(IMPORT_NEEDS_INVOICE)
@@ -406,6 +410,25 @@ def _check_bank_line(paid: str, pay_from: str | None) -> None:
             "bank_line_mismatch",
             "這筆銀行明細是從銀行帳戶付出的錢，費用要選「已經付款、從銀行帳戶付」",
         )
+
+
+def _check_line(
+    ctx: CommandContext,
+    line_id: uuid.UUID,
+    doc_id: uuid.UUID | None,
+    bank_account_id: uuid.UUID | None,
+    amount: int,
+) -> Any:
+    """銀行明細本身的檢查（費用的銀行金額是付出的 `amount`）。"""
+    return links.check(
+        ctx,
+        line_id,
+        kind=KIND,
+        doc_id=doc_id,
+        bank_method=True,
+        bank_account_id=bank_account_id,
+        movement=-amount,
+    )
 
 
 def _import_mismatch(message: str) -> Problem:
@@ -487,8 +510,10 @@ def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
         voucher_service.party_kind_of(ctx.db, company_id, doc.supplier_id) != "supplier"
     ):
         raise common.record_missing("供應商")
+    line = None
     if doc.bank_line_id is not None:
         _check_bank_line(doc.paid, doc.pay_from)
+        line = _check_line(ctx, doc.bank_line_id, doc.id, doc.bank_account_id, doc.amount)
     net, tax, imported = _split(ctx, doc)
     memo = f"費用 {doc.doc_no} {doc.description}"[: voucher_service.MEMO_MAX]
     if doc.deduction_code == NON_DEDUCTIBLE:
@@ -500,7 +525,7 @@ def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
         input_vat = RoleAccounts(ctx.db, company_id).get("input_vat")
         lines.append(LineIn(account_id=input_vat, debit=tax, memo=memo))
     lines.append(_money_line(ctx, doc, memo))
-    voucher_service.create_and_post(
+    voucher_id = voucher_service.create_and_post(
         ctx,
         VoucherIn(
             voucher_date=doc.doc_date,
@@ -532,6 +557,10 @@ def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
         )
         if imported is not None and doc.import_row_id is not None:
             _import_hooks().link(ctx, doc.import_row_id, row.id)
+    if line is not None:
+        links.mark_matched(
+            ctx, line, kind=KIND, doc_id=doc.id, doc_no=doc.doc_no, voucher_id=voucher_id
+        )
     docs.mark_posted(ctx, doc)
     return str(doc.id)
 
@@ -596,6 +625,7 @@ def void(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
             open_items.lock_items(ctx.db, company_id, ids)
         docs.ensure_voidable(blockers(ctx, doc))
         common.undo(ctx, KIND, doc, reason)
+        links.release(ctx, KIND, doc.id)
         input_docs.void_for_source(ctx, KIND, doc.id, f"費用單 {doc.doc_no} 作廢：{reason}")
         if doc.import_row_id is not None and doc.evidence == INVOICE and _IMPORT_ROWS:
             _IMPORT_ROWS[0].unlink(ctx, doc.import_row_id)

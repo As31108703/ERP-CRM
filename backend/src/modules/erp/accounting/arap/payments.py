@@ -15,6 +15,7 @@ from typing import Any
 from src.modules.erp.accounting.arap import cashdoc, common
 from src.modules.erp.accounting.arap.entity import PaymentAllocRow, PaymentRow
 from src.modules.erp.accounting.coa.service import RoleAccounts
+from src.modules.erp.accounting.recon import links
 from src.modules.erp.accounting.voucher import open_items
 from src.modules.erp.accounting.voucher.service import LineIn
 from src.modules.erp.common import docs
@@ -116,7 +117,9 @@ SPEC = cashdoc.CashSpec(
     money_lines=_money_lines,
     excess_label=_excess_label,
     attachment_owner="payment",
+    bank_movement=lambda amount, fee: -(amount + fee),
 )
+links.register_doc(KIND, PaymentRow, "/erp/money/payments", "付款單")
 
 
 def create(ctx: CommandContext, body: dict[str, Any]) -> str:

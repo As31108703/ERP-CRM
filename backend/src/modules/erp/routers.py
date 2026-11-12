@@ -18,6 +18,7 @@ from src.modules.erp.accounting.expense.router import router as accounting_expen
 from src.modules.erp.accounting.ledger.router import router as accounting_ledger_router
 from src.modules.erp.accounting.opening.router import router as accounting_opening_router
 from src.modules.erp.accounting.posting.router import router as accounting_posting_router
+from src.modules.erp.accounting.recon.bank_router import router as accounting_bank_router
 from src.modules.erp.accounting.settings_router import router as accounting_settings_router
 from src.modules.erp.accounting.vat.input_router import router as accounting_input_docs_router
 from src.modules.erp.accounting.voucher.router import router as accounting_voucher_router
@@ -91,4 +92,6 @@ ROUTERS: list[APIRouter] = [
     accounting_attachments_router,
     # 會計（子專案 3）：月結（步驟、結帳鎖定、重新開啟、勾選日後處理）
     accounting_closing_router,
+    # 會計（子專案 3）：銀行對帳（對帳單匯入、自動比對、人工處理、銀行調節表、月結第 3 步）
+    accounting_bank_router,
 ]
