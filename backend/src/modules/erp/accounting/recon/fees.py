@@ -160,6 +160,12 @@ def clearing_account(ctx: CommandContext, channel: ChannelAccountRow) -> Account
     parent_id = coa.role_account(ctx.db, company_id, "platform_clearing")
     parent = ctx.db.get(AccountRow, {"company_id": company_id, "id": parent_id})
     assert parent is not None
+    # 先鎖母科目再查一次、再取代碼：兩個交易同時第一次需要細項時，第二個等第一個建好後
+    # 直接用它（不會拿到過時的代碼或撞到 channel_account_id 的唯一索引）
+    ctx.db.refresh(parent, with_for_update=True)
+    found = find_clearing(ctx.db, company_id, channel.id)
+    if found is not None:
+        return found
     code = coa.child_code(ctx.db, company_id, parent)
     child, _moved = coa.add_child(
         ctx,

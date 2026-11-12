@@ -324,6 +324,12 @@ def test_redo_superseded_confirmed(
     assert old["secondary_actions"][0]["label"] == "重做撥款入帳"
     new = owner.payout(second)
     assert new["next_action"] is None
+    # 舊版還在入帳中：即時比對看不到被舊版沖掉的應收，不讓人選處理方式，並說明要先重做
+    assert all(line["resolution_options"] == [] for line in new["lines"])
+    assert {
+        "code": "redo_pending",
+        "label": "舊版已入帳：按「重做撥款入帳」後才會重新比對這一版",
+    } in new["warnings"]
     assert [a["verb"] for a in new["secondary_actions"]] == ["redo"]
     assert error(owner.payout_verb(second, "confirm", {})) == (409, "payout_redo_required")
     assert error(owner.payout_verb(first, "confirm", {})) == (409, "payout_superseded")
@@ -352,3 +358,105 @@ def test_redo_superseded_confirmed(
     assert [str(p["voucher_id"]) for p in pending] == [voucher["id"]]
     assert error(owner.payout_verb(second, "redo", {})) == (409, "payout_redo_not_needed")
     assert owner.get(f"{VOUCHERS}/{voucher['id']}").status_code == 200
+
+
+def test_redo_carries_choices_by_order_no(
+    acc_owner: AccUser, prod_engine: Engine, prod_settings: Settings
+):
+    owner = acc_owner
+    company = setup_books(owner)
+    shopee = _shopee(owner)
+    channel_shipments(
+        prod_engine, prod_settings, company, shopee, [("A-1", 1000), ("B-1", 1000)], NOV10
+    )
+    key = "SP-REORDER"
+    v1 = owner.ingest_payout(
+        _body(shopee, [_line(1, "A-1", 950, [], 950), _line(2, "B-1", 1000, [], 1000)], key=key)
+    )
+    choose_a = {"resolutions": [{"line_seq": 1, "as": "platform_fee"}]}
+    assert owner.payout_verb(v1, "confirm", choose_a).status_code == 200
+    # 平台重排了報表、B 也被分攤折價券：A 的選擇不能套到第 1 列（現在是 B）
+    v2 = owner.ingest_payout(
+        _body(shopee, [_line(1, "B-1", 970, [], 970), _line(2, "A-1", 950, [], 950)], key=key)
+    )
+    assert owner.payout_verb(v2, "redo", {}).status_code == 200
+    assert owner.payout(v2)["statement"]["status"] == "unconfirmed"
+    detail = owner.payout(v2)
+    assert all(line["resolution_options"] for line in detail["lines"])
+    both = {
+        "resolutions": [
+            {"line_seq": 1, "as": "sales_allowance"},
+            {"line_seq": 2, "as": "platform_fee"},
+        ]
+    }
+    assert owner.payout_verb(v2, "confirm", both).status_code == 200
+    # 再重排一次：兩列都以（種類, 平台訂單編號）沿用，差額正負沒變 → 自動入帳
+    v3 = owner.ingest_payout(
+        _body(
+            shopee,
+            [_line(1, "A-1", 950, [], 950), _line(2, "B-1", 970, [("commission", 10)], 960)],
+            key=key,
+        )
+    )
+    assert owner.payout_verb(v3, "redo", {}).status_code == 200
+    assert owner.payout(v3)["statement"]["status"] == "confirmed"
+    sides = _sides(owner, _payout_voucher(owner, prod_engine, v3))
+    assert sides[(owner.acc_account_id("sales_allowance"), "debit")] == 30
+    assert sides[(owner.acc_account_id("platform_fee"), "debit")] == 60
+    # 差額正負改變（A 多撥了）：不沿用，留給使用者
+    v4 = owner.ingest_payout(
+        _body(
+            shopee,
+            [_line(1, "A-1", 1050, [], 1050), _line(2, "B-1", 970, [("commission", 10)], 960)],
+            key=key,
+        )
+    )
+    assert owner.payout_verb(v4, "redo", {}).status_code == 200
+    assert owner.payout(v4)["statement"]["status"] == "unconfirmed"
+
+
+def test_payout_mismatched(acc_owner: AccUser, prod_engine: Engine, prod_settings: Settings):
+    owner = acc_owner
+    company = setup_books(owner)
+    shopee = _shopee(owner)
+    channel_shipments(prod_engine, prod_settings, company, shopee, [("A-1", 1000)], NOV10)
+    body = _body(shopee, [_line(1, "A-1", 1000, [], 1000)])
+    body["net_amount"] = 990
+    statement = owner.ingest_payout(body)
+    detail = owner.payout(statement)
+    assert "net_mismatch" in [w["code"] for w in detail["warnings"]]
+    assert error(owner.payout_verb(statement, "confirm", {})) == (409, "payout_mismatched")
+    assert _rows(prod_engine, "SELECT id FROM acc_payout_match") == []
+
+
+def test_rule20_downgraded_when_cleared_or_not_enough(
+    acc_owner: AccUser, prod_engine: Engine, prod_settings: Settings
+):
+    owner = acc_owner
+    _company, shopee, _statement = _cleared_payout(owner, prod_engine, prod_settings)
+    bank = owner.bank_account()
+    first = owner.import_statement(
+        [["2026-11-16", "蝦皮撥款 SPX2611150099", "", "2850", "2850"]], bank
+    )
+    [suggestion] = owner.statement_line(first, "2026-11-16", 2850)["suggestions"]
+    assert suggestion["confidence"] == "exact"
+    res = owner.post(
+        f"{BANK_STATEMENTS}/{first}/confirm-matches", {"suggestion_ids": [suggestion["id"]]}
+    )
+    assert res.status_code == 200, res.text
+    # 另一筆帶同一個撥款編號的存入：已經沖過 → 只列「可能是」，不預設勾選
+    second = owner.import_statement(
+        [["2026-11-25", "蝦皮撥款 SPX2611150099", "", "2850", "5700"]], bank
+    )
+    [again] = owner.statement_line(second, "2026-11-25", 2850)["suggestions"]
+    assert again["confidence"] == "possible"
+    assert "這份撥款資料已經有銀行明細沖過" in again["reason"]
+    # 還沒入帳的撥款資料：待撥款餘額不夠 → 「可能是」
+    lines = [_line(1, None, 0, [("ad_fee", -500)], 500, line_kind="adjustment")]
+    owner.ingest_payout(_body(shopee, lines, key="SPX2611300001"))
+    third = owner.import_statement(
+        [["2026-11-30", "蝦皮撥款 SPX2611300001", "", "500", "6200"]], bank
+    )
+    [late] = owner.statement_line(third, "2026-11-30", 500)["suggestions"]
+    assert late["confidence"] == "possible"
+    assert "目前只有 0 元" in late["reason"]

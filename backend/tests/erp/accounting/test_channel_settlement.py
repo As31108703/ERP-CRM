@@ -215,7 +215,9 @@ def test_close_steps_4_5(acc_owner: AccUser, prod_engine: Engine, prod_settings:
     }
     statement = owner.ingest_payout(body)
     data = month(owner, NOV)
-    assert any("還有 1 份撥款資料還沒入帳" in r["text"] for r in step(data, "payout")["reasons"])
+    # 有涵蓋本月的撥款資料就完成；待撥款與未撥款只列在摘要，不互相比較
+    assert step(data, "payout")["status"] == "done"
+    assert "已出貨未撥款 1,000 元" in step(data, "payout")["summary"]
     assert owner.payout_verb(statement, "confirm", {}).status_code == 200
     data = month(owner, NOV)
     input_step = step(data, "input_docs")
@@ -223,3 +225,23 @@ def test_close_steps_4_5(acc_owner: AccUser, prod_engine: Engine, prod_settings:
     assert any("平台手續費" in r["text"] for r in input_step["reasons"])
     payout = step(data, "payout")
     assert "「蝦皮待撥款」月底 950 元" in payout["summary"]
+
+
+def test_settlement_outdated_after_redo(acc_owner: AccUser, prod_engine: Engine):
+    owner = acc_owner
+    setup_books(owner)
+    momo = _channel(owner, "momo_store", "momo 好客店")
+    v1 = owner.ingest_payout(_monthly(momo, "H101-202611", [], [("代收金額", 1000, "system")]))
+    assert owner.payout_verb(v1, "confirm", {}).status_code == 200
+    assert "settlement_outdated" not in [w["code"] for w in owner.payout(v1)["warnings"]]
+    v2 = owner.ingest_payout(_monthly(momo, "H101-202611", [], [("代收金額", 1200, "system")]))
+    assert owner.payout_verb(v2, "redo", {}).status_code == 200
+    detail = owner.payout(v2)
+    assert detail["statement"]["status"] == "confirmed"
+    assert {
+        "code": "settlement_outdated",
+        "label": "這個月的彙總發票請求是依舊版撥款資料產生的，金額可能需要更正",
+    } in detail["warnings"]
+    # 發票請求不重寫（更正交給子專案 4）
+    [request] = _requests(prod_engine)
+    assert request["content"]["total"] == 1000

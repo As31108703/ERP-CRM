@@ -22,6 +22,8 @@ import uuid
 from typing import Any
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlmodel import Session
 
 from src.core import clock
 from src.core.problem import Problem
@@ -86,13 +88,40 @@ def content(
     }
 
 
-def _exists(ctx: CommandContext, channel_id: uuid.UUID, yyyymm: str) -> bool:
-    stmt = select(ChannelSettlementRow.id).where(
-        ChannelSettlementRow.company_id == ctx.require_workspace().id,
+def _lock_channel(ctx: CommandContext, channel: ChannelAccountRow) -> None:
+    """鎖住通路帳號列（`FOR NO KEY UPDATE`）：同一個通路帳號的「有沒有這個月的結算單據」檢查與
+    建立依序進行（其他表指到它的外鍵只要 KEY SHARE，不會被擋）。"""
+    ctx.db.execute(
+        select(ChannelAccountRow.id)
+        .where(
+            ChannelAccountRow.company_id == channel.company_id,
+            ChannelAccountRow.id == channel.id,
+        )
+        .with_for_update(key_share=True)
+    )
+
+
+def find(
+    db: Session, company_id: uuid.UUID, channel_id: uuid.UUID, yyyymm: str
+) -> ChannelSettlementRow | None:
+    stmt = select(ChannelSettlementRow).where(
+        ChannelSettlementRow.company_id == company_id,
         ChannelSettlementRow.channel_account_id == channel_id,
         ChannelSettlementRow.yyyymm == yyyymm,
     )
-    return ctx.db.execute(stmt).first() is not None
+    return db.execute(stmt).scalars().first()
+
+
+def _exists(ctx: CommandContext, channel_id: uuid.UUID, yyyymm: str) -> bool:
+    return find(ctx.db, ctx.require_workspace().id, channel_id, yyyymm) is not None
+
+
+def _taken(channel: ChannelAccountRow, yyyymm: str) -> Problem:
+    return Problem(
+        409,
+        "settlement_exists",
+        f"{channel.display_name} {yyyymm[:4]} 年 {int(yyyymm[4:])} 月的彙總發票請求已經產生過了",
+    )
 
 
 def _create(
@@ -116,8 +145,12 @@ def _create(
         created_by=ctx.account.id if ctx.account is not None else None,
         created_at=ctx.now,
     )
-    ctx.db.add(row)
-    ctx.db.flush()
+    try:
+        with ctx.db.begin_nested():
+            ctx.db.add(row)
+            ctx.db.flush()
+    except IntegrityError:
+        raise _taken(channel, yyyymm) from None
     request = invoice_requests.create(
         ctx,
         kind="platform_periodic",
@@ -136,24 +169,58 @@ def _single(total: int) -> list[dict[str, Any]]:
     return [{"label": COLLECTED_LABEL, "amount": total, "issue_via": SYSTEM}]
 
 
+def month_of(statement: PayoutStatementRow) -> str:
+    return statement.period_to.strftime("%Y%m")
+
+
+def expected(
+    statement: PayoutStatementRow, lines: list[PayoutLineRow]
+) -> tuple[int, list[dict[str, Any]]]:
+    """這份月結對帳單應該產生的（合計, 發票拆分）。"""
+    splits = [
+        {"label": s["label"], "amount": int(s["amount"]), "issue_via": s["issue_via"]}
+        for s in statement.invoice_split
+    ]
+    if splits:
+        return sum(s["amount"] for s in splits), splits
+    total = sum(line.gross for line in lines if line.line_kind in ("order", "refund"))
+    return total, _single(total)
+
+
+def outdated(
+    db: Session,
+    statement: PayoutStatementRow,
+    lines: list[PayoutLineRow],
+    older_ids: set[uuid.UUID],
+) -> bool:
+    """這個月已有的結算單據不是依這一版產生、而且是依舊版產生或內容和這一版不同（只提醒；
+    更正發票請求由子專案 4 處理）。"""
+    found = find(db, statement.company_id, statement.channel_account_id, month_of(statement))
+    if found is None or found.payout_statement_id == statement.id:
+        return False
+    if found.payout_statement_id in older_ids:
+        return True
+    total, splits = expected(statement, lines)
+    return (found.total, found.invoice_split, found.statement_key) != (
+        total,
+        splits,
+        statement.statement_key,
+    )
+
+
 def from_statement(
     ctx: CommandContext,
     statement: PayoutStatementRow,
     channel: ChannelAccountRow,
     lines: list[PayoutLineRow],
 ) -> ChannelSettlementRow | None:
-    yyyymm = statement.period_to.strftime("%Y%m")
+    """這個月已經有結算單據（例如重做入帳、或先產生過上月彙總發票請求）時不再建立；撥款明細頁
+    以 `outdated` 提醒。"""
+    yyyymm = month_of(statement)
+    _lock_channel(ctx, channel)
     if _exists(ctx, channel.id, yyyymm):
         return None
-    splits = [
-        {"label": s["label"], "amount": int(s["amount"]), "issue_via": s["issue_via"]}
-        for s in statement.invoice_split
-    ]
-    if splits:
-        total = sum(s["amount"] for s in splits)
-    else:
-        total = sum(line.gross for line in lines if line.line_kind in ("order", "refund"))
-        splits = _single(total)
+    total, splits = expected(statement, lines)
     return _create(ctx, channel, yyyymm, total, splits, statement.statement_key, statement.id)
 
 
@@ -188,13 +255,9 @@ def request_monthly(ctx: CommandContext, body: dict[str, Any]) -> str:
         raise payouts.invalid("這個月還沒結束，月底過後才能產生彙總發票請求")
     company_id = ctx.require_workspace().id
     channel = payouts.channel_of(ctx.db, company_id, body["channel_account_id"])
+    _lock_channel(ctx, channel)
     if _exists(ctx, channel.id, yyyymm):
-        raise Problem(
-            409,
-            "settlement_exists",
-            f"{channel.display_name} {yyyymm[:4]} 年 {int(yyyymm[4:])} 月的"
-            "彙總發票請求已經產生過了",
-        )
+        raise _taken(channel, yyyymm)
     total = shipped_total(ctx, channel.id, yyyymm)
     row = _create(
         ctx, channel, yyyymm, total, _single(total), f"monthly:{channel.id}:{yyyymm}", None

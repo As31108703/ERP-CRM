@@ -52,9 +52,11 @@ from src.modules.erp.accounting.recon import (
     payouts,
 )
 from src.modules.erp.accounting.recon.entity import (
+    MATCHED,
     BankLineRow,
     BankSuggestionRow,
     FeeInputPendingRow,
+    PayoutBankClearRow,
     PayoutLineRow,
     PayoutMatchRow,
     PayoutStatementRow,
@@ -500,6 +502,7 @@ def _snapshot(r: LineResult, resolution: str | None) -> dict[str, Any]:
         "open_item_ids": [str(i) for i, _ in r.allocations],
         "open_item_id": str(r.open_item_id) if r.open_item_id is not None else None,
         "diff": r.diff,
+        "role_amount": r.role_amount,
         "explanation": r.explanation,
         "resolution": resolution,
     }
@@ -537,18 +540,27 @@ def confirm(ctx: CommandContext, statement_id: str, body: dict[str, Any]) -> str
     return str(statement.id)
 
 
+def _undo_items(
+    ctx: CommandContext, statement: PayoutStatementRow, match: PayoutMatchRow
+) -> set[uuid.UUID]:
+    """取消入帳會動到的未沖項目（傳票建立的項目、每筆沖帳的兩邊與它們的沖回對象）。"""
+    if match.voucher_id is None:
+        return set()
+    company_id = statement.company_id
+    ids = {i.id for i in arap_common.voucher_items(ctx.db, company_id, match.voucher_id)}
+    for m in arap_common.active_matches(ctx.db, company_id, SOURCE_KIND, statement.id):
+        ids |= {m.debit_item_id, m.credit_item_id}
+    return ids | open_items.reversal_counterparts(ctx, company_id, ids)
+
+
 def _undo(ctx: CommandContext, statement: PayoutStatementRow, match: PayoutMatchRow) -> None:
-    """取消一份已入帳的撥款資料：取消沖帳、沖回傳票、刪除手續費進項待對應。"""
+    """取消一份已入帳的撥款資料：取消沖帳、沖回傳票、刪除手續費進項待對應。項目已經由呼叫端
+    （`redo`）一次依 id 排序加鎖。"""
     company_id = statement.company_id
     source_id = str(statement.id)
     reversal_id: uuid.UUID | None = None
     if match.voucher_id is not None:
-        ids = {i.id for i in arap_common.voucher_items(ctx.db, company_id, match.voucher_id)}
         matches = arap_common.active_matches(ctx.db, company_id, SOURCE_KIND, statement.id)
-        for m in matches:
-            ids |= {m.debit_item_id, m.credit_item_id}
-        ids |= open_items.reversal_counterparts(ctx, company_id, ids)
-        open_items.lock_items(ctx.db, company_id, list(ids))
         for m in matches:
             open_items.unmatch(ctx, m.id)  # type: ignore[arg-type]
         reversal_id = corrections.reverse(
@@ -587,17 +599,28 @@ def redo(ctx: CommandContext, statement_id: str, body: dict[str, Any]) -> str:
             "payout_redo_not_needed",
             "這份撥款資料沒有已入帳的舊版本，不用重做；請直接確認入帳",
         )
-    carried: dict[int, str] = {}
-    for version, match in old:
-        carried.update({int(r["line_seq"]): str(r["as"]) for r in match.resolutions})
-        _undo(ctx, version, match)
     lines = payouts.lines_of(ctx.db, company_id, newest.id)
+    # 舊版要動到的項目與新版可能沖到的項目，一次依 id 排序加鎖（不分兩批，避免和並行的確認
+    # 反向等待）
+    ids: set[uuid.UUID] = set()
+    for version, match in old:
+        ids |= _undo_items(ctx, version, match)
+    ids |= _order_items(ctx.db, company_id, newest, lines)
+    if ids:
+        open_items.lock_items(ctx.db, company_id, list(ids))
+    carried: dict[tuple[str, str | None], tuple[str, str, int]] = {}
+    for version, match in old:
+        carried.update(_carried(ctx.db, company_id, version, match))
+        _undo(ctx, version, match)
     results = match_lines(ctx.db, company_id, newest, lines)
-    usable = {
-        r.line.line_seq: carried[r.line.line_seq]
-        for r in results
-        if r.line.line_seq in carried and carried[r.line.line_seq] in r.options
-    }
+    usable: dict[int, str] = {}
+    for r in results:
+        prior = carried.get((r.line.line_kind, r.line.channel_order_no))
+        if prior is None:
+            continue
+        resolution, kind, sign = prior
+        if kind == r.match and sign == _sign(r.role_amount) and resolution in r.options:
+            usable[r.line.line_seq] = resolution
     try:
         plan = _plan(ctx, newest, usable)
     except Problem as exc:
@@ -607,6 +630,62 @@ def redo(ctx: CommandContext, statement_id: str, body: dict[str, Any]) -> str:
         raise
     _write(ctx, plan)
     return str(newest.id)
+
+
+def _sign(n: int) -> int:
+    return (n > 0) - (n < 0)
+
+
+def _carried(
+    db: Session, company_id: uuid.UUID, version: PayoutStatementRow, match: PayoutMatchRow
+) -> dict[tuple[str, str | None], tuple[str, str, int]]:
+    """舊版選過的處理方式，以（列的種類, 平台訂單編號）為鍵 →（處理方式, 比對結果, 差額正負）。
+    同一個鍵在舊版有好幾列時無法分辨，不沿用。"""
+    by_seq = {line.line_seq: line for line in payouts.lines_of(db, company_id, version.id)}
+    snapshot = {int(entry["line_seq"]): entry for entry in match.lines}
+    out: dict[tuple[str, str | None], tuple[str, str, int]] = {}
+    seen: dict[tuple[str, str | None], int] = {}
+    for line in by_seq.values():
+        key = (line.line_kind, line.channel_order_no)
+        seen[key] = seen.get(key, 0) + 1
+    for chosen in match.resolutions:
+        seq = int(chosen["line_seq"])
+        line, entry = by_seq.get(seq), snapshot.get(seq)
+        if line is None or entry is None:
+            continue
+        key = (line.line_kind, line.channel_order_no)
+        if seen[key] != 1:
+            continue
+        role = int(entry.get("role_amount", entry.get("diff", 0)))
+        out[key] = (str(chosen["as"]), str(entry["match"]), _sign(role))
+    return out
+
+
+def _order_items(
+    db: Session, company_id: uuid.UUID, statement: PayoutStatementRow, lines: list[PayoutLineRow]
+) -> set[uuid.UUID]:
+    """這份撥款資料的訂單編號在通路應收上的所有項目（不論是否已沖），重做時先一起加鎖。"""
+    nos = sorted({line.channel_order_no for line in lines if line.channel_order_no})
+    if not nos:
+        return set()
+    stmt = select(OpenItemRow.id).where(
+        OpenItemRow.company_id == company_id,
+        OpenItemRow.side == open_items.RECEIVABLE,
+        OpenItemRow.party_kind == "channel",
+        OpenItemRow.party_id == statement.channel_account_id,
+        OpenItemRow.channel_order_no.in_(nos),  # type: ignore[union-attr]
+    )
+    return set(db.execute(stmt).scalars())
+
+
+def redo_pending(
+    db: Session, company_id: uuid.UUID, versions: list[PayoutStatementRow], row: PayoutStatementRow
+) -> bool:
+    """這一版還沒入帳、但更舊的版本還在入帳中：要先重做，這一版的比對結果還不準。"""
+    if payouts.active_match(db, company_id, row.id) is not None:
+        return False
+    older = [v for v in versions if v.version < row.version]
+    return any(payouts.active_match(db, company_id, v.id) is not None for v in older)
 
 
 # --- 輸出 -------------------------------------------------------------------------------------
@@ -680,10 +759,13 @@ def rule_statement_key(
             f"{yuan(row.net_amount)} 元）"
         )
         reason += "，金額相同" if same else "；金額和撥款淨額不同，請確認是不是分批提領"
+        doubt = _doubt(db, company_id, row, channel, line)
+        if doubt:
+            reason += f"；{doubt}"
         out.append(
             bank_match.Suggestion(
                 kind="platform_payout",
-                confidence=bank_match.EXACT if same else bank_match.POSSIBLE,
+                confidence=bank_match.EXACT if same and not doubt else bank_match.POSSIBLE,
                 open_item_ids=[],
                 payment_id=None,
                 statement_id=row.id,
@@ -694,8 +776,53 @@ def rule_statement_key(
     return out
 
 
+CLEARED_TEXT = "這份撥款資料已經有銀行明細沖過"
+
+
+def _already_cleared(db: Session, company_id: uuid.UUID, statement_id: uuid.UUID) -> bool:
+    """這份撥款資料（含同一撥款編號的各版本）已經有銀行明細確認沖過，而且那筆明細還對上
+    當時的傳票（取消處理後不算）。"""
+    stmt = (
+        select(PayoutBankClearRow.id)
+        .join(
+            BankLineRow,
+            (BankLineRow.company_id == PayoutBankClearRow.company_id)
+            & (BankLineRow.id == PayoutBankClearRow.bank_line_id),
+        )
+        .where(
+            PayoutBankClearRow.company_id == company_id,
+            PayoutBankClearRow.statement_id == statement_id,
+            BankLineRow.status == MATCHED,
+            BankLineRow.voucher_id == PayoutBankClearRow.voucher_id,
+        )
+    )
+    return db.execute(stmt).first() is not None
+
+
+def _doubt(
+    db: Session,
+    company_id: uuid.UUID,
+    row: PayoutStatementRow,
+    channel: ChannelAccountRow,
+    line: BankLineRow,
+) -> str | None:
+    """建議只能列為「可能是」的原因：已經沖過、或待撥款餘額不夠這筆。"""
+    versions = payouts.chain(db, company_id, row)
+    if any(_already_cleared(db, company_id, v.id) for v in versions):
+        return CLEARED_TEXT
+    account = fees.find_clearing(db, company_id, channel.id)
+    held = fees.balance(db, company_id, account.id) if account is not None else 0
+    if held < line.amount:
+        return f"「{fees.clearing_name(channel)}」目前只有 {yuan(held)} 元，比這筆少，請確認"
+    return None
+
+
 def _clear(
-    ctx: CommandContext, line: BankLineRow, channel: ChannelAccountRow, key: str | None
+    ctx: CommandContext,
+    line: BankLineRow,
+    channel: ChannelAccountRow,
+    key: str | None,
+    statement_id: uuid.UUID | None = None,
 ) -> None:
     """平台撥進銀行：借銀行、貸該通路待撥款，明細對上這張傳票。"""
     clearing = fees.clearing_account(ctx, channel)
@@ -722,6 +849,18 @@ def _clear(
         voucher_id=voucher.id,
         note=note[:200],
     )
+    if statement_id is not None:
+        ctx.db.add(
+            PayoutBankClearRow(
+                company_id=line.company_id,
+                id=uuid.uuid4(),
+                statement_id=statement_id,
+                bank_line_id=line.id,
+                voucher_id=voucher.id,
+                created_at=ctx.now,
+            )
+        )
+        ctx.db.flush()
 
 
 def _payout_of(
@@ -746,7 +885,7 @@ def _check_payout(ctx: CommandContext, line: BankLineRow, s: BankSuggestionRow) 
 
 def _confirm_payout(ctx: CommandContext, line: BankLineRow, s: BankSuggestionRow) -> None:
     row, channel = _payout_of(ctx, line, s)
-    _clear(ctx, line, channel, row.statement_key)
+    _clear(ctx, line, channel, row.statement_key, row.id)
 
 
 def _resolve_payout(ctx: CommandContext, line: BankLineRow, body: dict[str, Any]) -> None:

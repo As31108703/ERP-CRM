@@ -182,3 +182,16 @@ class FeeInputPendingRow(SQLModel, table=True):
     tax: int = Field(sa_type=BigInteger)
     input_doc_id: uuid.UUID | None = None
     created_at: datetime = tz(nullable=False)  # type: ignore[assignment]
+
+
+class PayoutBankClearRow(SQLModel, table=True):
+    """銀行明細確認「平台撥款」建議時沖的撥款資料（明細仍對上 `voucher_id` 才算數）。"""
+
+    __tablename__ = "acc_payout_bank_clear"
+
+    company_id: uuid.UUID = Field(primary_key=True)
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    statement_id: uuid.UUID
+    bank_line_id: uuid.UUID
+    voucher_id: uuid.UUID
+    created_at: datetime = tz(nullable=False)  # type: ignore[assignment]

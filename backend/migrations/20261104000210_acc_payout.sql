@@ -5,8 +5,8 @@
 -- 一份撥款資料（平台撥款報表或月結對帳單）的一個版本。(company_id, channel_account_id,
 -- statement_key) 的每個版本一列：內容雜湊相同不再寫入，不同時新增 version + 1、supersedes_id
 -- 指向前一版（不改舊版）。只能新增（trigger 拒絕 UPDATE、DELETE、TRUNCATE）。
--- mismatched_lines 是寫入時 gross − Σ fees 不等於 net（或各列 net 合計不等於 net_amount 時的 0）
--- 的列號，只供顯示。
+-- mismatched_lines 是寫入時 gross − Σ fees 不等於 net 的列號（只供顯示；各列 net 合計不等於
+-- net_amount 時不在這裡，撥款明細另以提醒顯示，並擋下確認入帳）。
 CREATE TABLE acc_payout_statement (
     company_id UUID NOT NULL REFERENCES workspace (id) ON DELETE CASCADE,
     id UUID NOT NULL,
@@ -109,6 +109,22 @@ CREATE TRIGGER acc_payout_match_guard
     BEFORE DELETE ON acc_payout_match
     FOR EACH ROW EXECUTE FUNCTION acc_payout_match_guard();
 
+-- 銀行明細確認「平台撥款」建議時記下沖的是哪一份撥款資料（比對規則 20 用來看這份撥款資料
+-- 是否已經有銀行明細沖過：明細仍對上 voucher_id 這張傳票才算數，取消處理後自然失效）。
+CREATE TABLE acc_payout_bank_clear (
+    company_id UUID NOT NULL REFERENCES workspace (id) ON DELETE CASCADE,
+    id UUID NOT NULL,
+    statement_id UUID NOT NULL,
+    bank_line_id UUID NOT NULL,
+    voucher_id UUID NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (company_id, id),
+    FOREIGN KEY (company_id, statement_id) REFERENCES acc_payout_statement (company_id, id),
+    FOREIGN KEY (company_id, bank_line_id) REFERENCES acc_bank_line (company_id, id)
+);
+CREATE INDEX acc_payout_bank_clear_statement_idx
+    ON acc_payout_bank_clear (company_id, statement_id);
+
 -- 通路結算單據（藍圖 #41）：月結對帳單確認後，或「產生上月彙總發票請求」時建立，
 -- 寫入 platform_periodic 發票請求（request_id）。statement_key 是撥款資料的對帳號碼
 -- （沒有撥款資料時是 monthly:{channel_account_id}:{yyyymm}）。同一個通路帳號每月一份。
@@ -155,6 +171,7 @@ CREATE INDEX acc_fee_input_pending_open_idx
 -- +goose StatementBegin
 DROP TABLE IF EXISTS acc_fee_input_pending;
 DROP TABLE IF EXISTS acc_channel_settlement;
+DROP TABLE IF EXISTS acc_payout_bank_clear;
 DROP TRIGGER IF EXISTS acc_payout_match_guard ON acc_payout_match;
 DROP TABLE IF EXISTS acc_payout_match;
 DROP FUNCTION IF EXISTS acc_payout_match_guard();
