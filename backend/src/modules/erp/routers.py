@@ -19,6 +19,7 @@ from src.modules.erp.accounting.ledger.router import router as accounting_ledger
 from src.modules.erp.accounting.opening.router import router as accounting_opening_router
 from src.modules.erp.accounting.posting.router import router as accounting_posting_router
 from src.modules.erp.accounting.recon.bank_router import router as accounting_bank_router
+from src.modules.erp.accounting.recon.payout_router import router as accounting_payout_router
 from src.modules.erp.accounting.settings_router import router as accounting_settings_router
 from src.modules.erp.accounting.vat.input_router import router as accounting_input_docs_router
 from src.modules.erp.accounting.voucher.router import router as accounting_voucher_router
@@ -94,4 +95,7 @@ ROUTERS: list[APIRouter] = [
     accounting_closing_router,
     # 會計（子專案 3）：銀行對帳（對帳單匯入、自動比對、人工處理、銀行調節表、月結第 3 步）
     accounting_bank_router,
+    # 會計（子專案 3）：平台撥款對帳（撥款資料契約、比對入帳、重做）、通路結算發票請求、
+    # 銀行明細的平台撥款、月結第 4、5 步
+    accounting_payout_router,
 ]

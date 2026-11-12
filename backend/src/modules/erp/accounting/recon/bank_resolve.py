@@ -12,7 +12,8 @@
   對上這張傳票。`bank_fee` 借 `bank_fee`／貸銀行；`interest_income` 借銀行／貸 `interest_income`；
   `vat_payment` 借 `vat_payable`／貸銀行；`transfer` 借另一個帳戶、貸本帳戶，另一個帳戶已經
   匯入（或之後匯入）的同額相反、交易日相差 3 天內的明細自動對上同一張傳票
-  （`pair_transfers`）。方向不對 409 `bank_line_mismatch`。其他動作由 `register_resolver` 登記。
+  （`pair_transfers`）。方向不對 409 `bank_line_mismatch`。其他動作由 `register_resolver` 登記
+  （Task 16 的 `platform_payout {channel_account_id}`：借銀行、貸該通路待撥款，見 `payout_match`）。
 - `ignore_line(ctx, line_id, {reason})`（`bank_statement.ignore_line`）：原因必填（422
   `reason_required`）。
 - `rematch(ctx, statement_id)`（`bank_statement.rematch`）：重新計算還沒對上的明細的建議。
@@ -69,6 +70,7 @@ ACTION_HINTS: dict[str, str] = {
     "interest_income": "會記成利息收入，這筆明細就對上了",
     "vat_payment": "會記成繳納營業稅（沖掉應付營業稅），這筆明細就對上了",
     "transfer": "錢還是公司的，只是換一個帳戶放；另一個帳戶匯入對帳單時，那邊的存入會自動對上",
+    "platform_payout": "電商平台把錢撥進銀行：沖掉那個通路帳號的待撥款，這筆明細就對上了",
     "ignore": "這筆明細不記帳，也不算在對不上的筆數裡；請寫下原因",
 }
 DEPOSIT_ACTIONS = ("interest_income",)
@@ -504,6 +506,12 @@ def _transfer(ctx: CommandContext, line: BankLineRow, body: dict[str, Any]) -> N
     counterpart = _counterpart(ctx, line, voucher.id)
     if counterpart is not None:
         _pair(ctx, counterpart, line, source.display_name)
+
+
+# 給其他處理方式（Task 16 的平台撥款）用：銀行帳戶、明細的 memo、記下傳票
+bank_of = _bank
+line_memo = _memo
+post_line_voucher = _post
 
 
 def resolve_line(ctx: CommandContext, line_id: str, body: dict[str, Any]) -> str:

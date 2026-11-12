@@ -36,6 +36,9 @@ INPUT_DOCS = f"{ACC}/input-docs"
 ATTACHMENTS = f"{ACC}/attachments"
 BANK_STATEMENTS = f"{ACC}/bank-statements"
 BANK_LINES = f"{ACC}/bank-lines"
+PAYOUTS = f"{ACC}/payouts"
+PAYOUTS_STATEMENTS = f"{PAYOUTS}/statements"
+CHANNEL_SETTLEMENTS = f"{ACC}/channel-settlements"
 # 銀行對帳單測試檔的表頭（與匯入種類的欄位名稱完全相同，上傳後直接辨識）
 STATEMENT_HEADER = ["交易日", "摘要", "支出", "存入", "餘額", "備註", "對方帳號"]
 
@@ -424,6 +427,26 @@ class AccUser(ErpUser):
         assert len(found) == 1, found
         return found[0]
 
+    # --- 平台撥款（Task 16） ----------------------------------------------------------------
+
+    def ingest_payout(self, body: dict[str, Any]) -> str:
+        """以 `POST /payouts/statements`（`payout.ingest`）寫入撥款資料，回傳撥款資料 id。"""
+        return self.create_doc(PAYOUTS_STATEMENTS, body)
+
+    def payout(self, statement_id: str) -> dict[str, Any]:
+        return self.ok(self.get(f"{PAYOUTS}/{statement_id}"))
+
+    def payout_verb(
+        self, statement_id: str, verb: str, body: dict[str, Any] | None = None
+    ) -> httpx.Response:
+        return self.post(f"{PAYOUTS}/{statement_id}/{verb}", body if body is not None else {})
+
+    def clearing_account(self, name: str) -> dict[str, Any]:
+        """通路待撥款細項（科目名稱「{通路名稱}待撥款」）的科目列（含餘額）。"""
+        found = [a for a in self.accounts() if a["name"] == name]
+        assert len(found) == 1, found
+        return found[0]
+
 
 # --- 自動入帳（Task 6） -----------------------------------------------------------------------
 
@@ -477,3 +500,43 @@ def posting_logs(engine: Engine, event_id: int | None = None) -> list[dict[str, 
         params["e"] = event_id
     with engine.connect() as conn:
         return [dict(r._mapping) for r in conn.execute(text(sql + " ORDER BY seq"), params)]
+
+
+# --- 平台撥款（Task 16） ----------------------------------------------------------------------
+
+
+def channel_shipments(
+    engine: Engine,
+    settings: Settings,
+    company_id: str,
+    channel_id: str,
+    orders: list[tuple[str, int]],
+    occurred_on: date,
+) -> None:
+    """直接寫入通路出貨事件（每筆（平台訂單編號, 含稅總額），應稅 5%）並入帳：每筆在
+    （通路帳號, 平台訂單編號）產生一筆應收。"""
+    for no, total in orders:
+        net = round(total / 1.05)
+        payload = {
+            "order_id": str(uuid.uuid4()),
+            "customer_id": None,
+            "channel_account_id": channel_id,
+            "channel_order_no": no,
+            "payment_status": "unpaid",
+            "due_date": occurred_on.isoformat(),
+            "net_by_tax": {"taxable": net, "zero_rated": 0, "exempt": 0},
+            "tax": total - net,
+            "total": total,
+            "deposit_applied": {"net": 0, "tax": 0},
+        }
+        doc = ("sal_shipment", str(uuid.uuid4()), f"SH-{no}")
+        emit_test_event(
+            engine,
+            settings,
+            company_id,
+            "sales.shipment_posted",
+            payload,
+            doc=doc,
+            occurred_on=occurred_on,
+        )
+    consume_all(engine, settings)

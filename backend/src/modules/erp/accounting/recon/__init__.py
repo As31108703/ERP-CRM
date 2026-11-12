@@ -7,4 +7,13 @@
 - `bank_resolve`：確認建議、處理與忽略明細；`reconciliation`：銀行調節表與月結第 3 步；
 - `sources`：子專案 2 的資料（出貨單發票號碼、往來對象的銀行帳號）；
 - `bank_router`：HTTP（由 `erp.routers` 掛上，同時完成上面各項的登記）。
+
+平台撥款對帳（Task 16）：
+- `api`：撥款資料契約（`PayoutStatementIn`、`ingest_payout_statement`、`payout_status`，
+  子專案 5 引用）；
+- `payouts`：寫入、版本與狀態；`payout_match`：比對、確認入帳、重做，以及銀行比對規則 20 與
+  `platform_payout` 處理方式；`fees`：費用種類 → 角色、通路待撥款細項；
+- `channel_settlement`：通路結算單據與 `platform_periodic` 發票請求；
+  `payout_close`：月結第 4、5 步；
+- `payout_router`：HTTP（由 `erp.routers` 掛上，同時完成上面各項的登記）。
 """

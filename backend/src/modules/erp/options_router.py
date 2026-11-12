@@ -21,6 +21,8 @@
 `deduction_codes` 是費用發票能不能扣抵的選項（`accounting.expense.expenses.DEDUCTION_LABELS`）。
 `money_methods` 是收付款方式（`accounting.arap.common.METHOD_LABELS`，與收款單、付款單接受的
 值同一份定義）；`check_statuses` 是支票狀態（`accounting.arap.checks.STATUS_LABELS`）。
+`payout_statuses` 是撥款資料的狀態（`accounting.recon.payouts.STATUS_LABELS`，與撥款清單的
+`status_label` 同一份定義）。
 `trial_balance_bases` 是試算表的計算方式（`accounting.ledger.books.BASIS_LABELS`，第一個是預設，
 與試算表接受的 `basis` 同一份定義）。
 """
@@ -35,6 +37,7 @@ from src.modules.erp.accounting.arap import common as arap_common
 from src.modules.erp.accounting.coa import roles as account_roles
 from src.modules.erp.accounting.expense import expenses
 from src.modules.erp.accounting.ledger import books as ledger_books
+from src.modules.erp.accounting.recon import payouts
 from src.modules.erp.accounting.settings import VAT_CYCLE_LABELS
 from src.modules.erp.accounting.vat import input_docs
 from src.modules.erp.accounting.voucher import messages as voucher_messages
@@ -84,4 +87,5 @@ def read_options(ctx: CommandContext = Depends(company_read("company:read"))) ->
         "invoice_formats": voucher_messages.options(input_docs.INVOICE_FORMAT_LABELS),
         "input_deduction_codes": voucher_messages.options(input_docs.DEDUCTION_LABELS),
         "deduction_codes": voucher_messages.options(expenses.DEDUCTION_LABELS),
+        "payout_statuses": voucher_messages.options(payouts.STATUS_LABELS),
     }
