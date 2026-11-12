@@ -271,6 +271,7 @@ ROLE_CODES: dict[str, str] = {
     "sales_return": "4113",
     "sales_allowance": "4114-01",
     "sales_discount": "4114-02",
+    "other_income": "4141",
     "cogs": "5111",
     "purchase_expense": "5122",
     "inventory_gain_loss": "5911-01",

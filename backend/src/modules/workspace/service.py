@@ -5,7 +5,7 @@ import uuid
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import delete
+from sqlalchemy import delete, text
 from sqlmodel import Session, select
 
 from src.core import clock
@@ -144,10 +144,27 @@ def check_workspace_limit(db: Session, workspace_id: str) -> None:
     )
 
 
+def nav_features(db: Session, company_id: uuid.UUID) -> list[str]:
+    """依公司資料決定要出現的選單項目（`nav_features`）：有未封存的通路帳號時含
+    `channel_accounts`（撥款對帳）。只在讀 view 時計算，新增第一個通路帳號後重新讀 view 才出現。"""
+    out: list[str] = []
+    has_channel = db.execute(
+        text(
+            "SELECT EXISTS (SELECT 1 FROM sal_channel_account"
+            " WHERE company_id = :c AND archived_at IS NULL)"
+        ),
+        {"c": company_id},
+    ).scalar_one()
+    if has_channel:
+        out.append("channel_accounts")
+    return out
+
+
 def production_view(ctx: CommandContext) -> dict[str, Any]:
     """正式模式的 `GET /api/v1/workspace/view`：只回傳公司基本資料、目前帳號在這家公司的
-    角色與權限、預設展開的選單分組（`nav_open_groups`）、開放的模組、引導狀態與 csrf，
-    不回傳整份快照與報表（細部設計 §9 第 4 點）。"""
+    角色與權限、預設展開的選單分組（`nav_open_groups`）、依公司資料出現的選單項目
+    （`nav_features`）、開放的模組、引導狀態與 csrf，不回傳整份快照與報表
+    （細部設計 §9 第 4 點）。"""
     company = ctx.require_workspace()
     assert ctx.auth_session is not None
     ready = set(registry.production_ready_modules())
@@ -163,6 +180,7 @@ def production_view(ctx: CommandContext) -> dict[str, Any]:
         "permissions": sorted(permissions.permissions_of(ctx.roles)),
         # 預設展開的選單分組（依角色，見 permissions.NAV_OPEN_GROUPS）
         "nav_open_groups": permissions.nav_open_groups(ctx.roles),
+        "nav_features": nav_features(ctx.db, company.id),
         "modules": [m for m in company.modules if m in ready],
         "guide": guide_production.view(ctx.db, company),
         "csrf": ctx.auth_session.csrf,
