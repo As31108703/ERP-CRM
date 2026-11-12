@@ -358,7 +358,7 @@ def run(ctx: CommandContext, lines: list[BankLineRow]) -> int:
 
 
 def run_db(db: Session, company_id: uuid.UUID, now: datetime, lines: list[BankLineRow]) -> int:
-    """`run` 不經命令環境的版本（確認建議過時、命令退回之後，路由用新的交易重算整份對帳單）。"""
+    """`run` 不經命令環境的版本。"""
     clear(db, company_id, [line.id for line in lines])
     reserved = links.reserved_by(db, company_id, [line.id for line in lines])
     total = 0

@@ -8,7 +8,7 @@ import sqlalchemy.exc
 from sqlalchemy import Engine, text
 
 from src.config.settings import Settings
-from src.modules.erp.accounting.recon import reconciliation
+from src.modules.erp.accounting.recon import bank_router, reconciliation
 from tests.erp.accounting.closing_helpers import pin_clock
 from tests.erp.accounting.helpers import BANK_LINES, BANK_STATEMENTS, PAYMENTS, RECEIPTS, AccUser
 from tests.erp.helpers import erp_ctx
@@ -310,3 +310,23 @@ def test_one_payment_cannot_match_two_lines(acc_owner: AccUser, prod_engine: Eng
             ),
             {"p": payment, "l": second["id"]},
         )
+
+
+def test_failed_refresh_keeps_the_stale_409(acc_owner: AccUser, monkeypatch: pytest.MonkeyPatch):
+    """重算失敗只記日誌，使用者照樣拿到原本的 409（不是 500）。"""
+    owner = acc_owner
+    owner.books()
+    owner.bank_account()
+    customer = owner.create_customer("好客商行")
+    owner.receivable(customer, 8400, "2026-11-01")
+    statement = owner.import_statement([["2026-11-08", "匯款", "", "8400", "108400"]])
+    [old] = owner.statement_line(statement, "2026-11-08", 8400)["suggestions"]
+
+    def boom(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("重算失敗")
+
+    monkeypatch.setattr(bank_router, "pipeline_run_system", boom)
+    ghost = "6f1f0c4e-0000-4000-8000-000000000000"
+    assert error(_confirm(owner, statement, [old["id"], ghost])) == (409, "suggestion_stale")
+    # 沒有重算：舊的建議還在，照樣可以確認
+    assert _confirm(owner, statement, [old["id"]]).status_code == 200

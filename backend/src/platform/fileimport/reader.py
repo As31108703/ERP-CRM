@@ -9,6 +9,8 @@
   都在 openpyxl 解析之前檢查。數字儲存格的欄序記在 `Table.numeric`（Excel 日期序號只認這些）。
 - TXT（只有種類宣告 `.txt` 時接受）：與 CSV 相同的解碼；內容有定位字元時以定位字元分欄，
   否則以逗號分欄（網銀匯出的文字檔）。
+- CSV／TXT 的格子以 `'` 開頭、後面像公式時去掉 `'`（問題清單 CSV 的防公式注入加的，
+  見 `csv_guard`），改好再上傳的值與原檔相同。
 - 其他副檔名（或種類沒有宣告的副檔名）422 `file_encoding`。
 
 每個儲存格一律轉成字串（空白儲存格為 `""`），每列去掉結尾的空白儲存格；檔案結尾的空白列
@@ -23,7 +25,9 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any, Literal
 
+from src.core import xlsx_text
 from src.core.problem import Problem
+from src.platform.fileimport.values import parse_number
 
 MAX_FILE_BYTES = 20 * 1024 * 1024
 # 每列最多讀幾欄；超過時 422（避免格式異常的檔案撐爆記憶體）
@@ -110,6 +114,23 @@ def _decode(data: bytes) -> tuple[str, Encoding]:
     raise _encoding_problem()
 
 
+def _formula_like(text: str) -> bool:
+    return xlsx_text.risky(text) and parse_number(text) is None
+
+
+def csv_guard(text: str) -> str:
+    """問題清單 CSV 防公式注入：以 `= + - @`、Tab、CR 開頭又不是數字（例如 `-500`）的格子
+    前面加 `'`。改好再上傳時 `csv_unguard` 去掉，值與原檔相同。"""
+    return f"'{text}" if _formula_like(text) else text
+
+
+def csv_unguard(text: str) -> str:
+    """`csv_guard` 的反向：`'` 後面是像公式的文字時去掉 `'`（其他以 `'` 開頭的值不動）。"""
+    if text.startswith("'") and _formula_like(text[1:]):
+        return text[1:].strip()
+    return text
+
+
 def _read_csv(data: bytes, max_rows: int | None, *, text_file: bool = False) -> Table:
     text, encoding = _decode(data)
     rows: list[list[str]] = []
@@ -117,7 +138,7 @@ def _read_csv(data: bytes, max_rows: int | None, *, text_file: bool = False) -> 
     delimiter = "\t" if text_file and "\t" in text else ","
     try:
         for record in csv.reader(io.StringIO(text, newline=""), delimiter=delimiter):
-            cells = _trim([c.strip() for c in record])
+            cells = _trim([csv_unguard(c.strip()) for c in record])
             if cells:
                 count += 1
             _check_row(cells, count, max_rows)
@@ -204,13 +225,17 @@ def suffix_of(file_name: str) -> str:
     return "." + file_name.rsplit(".", 1)[-1].casefold() if "." in file_name else ""
 
 
-def _unsupported(extensions: tuple[str, ...]) -> Problem:
+def formats_label(extensions: tuple[str, ...]) -> str:
+    """接受格式的白話（例如「CSV、Excel（.xlsx） 或 文字檔（.txt）」），匯入精靈與錯誤訊息共用。"""
     names = [EXTENSIONS[e] for e in extensions]
-    accepted = names[0] if len(names) == 1 else "、".join(names[:-1]) + "或" + names[-1]
+    return names[0] if len(names) == 1 else "、".join(names[:-1]) + " 或 " + names[-1]
+
+
+def _unsupported(extensions: tuple[str, ...]) -> Problem:
     return Problem(
         422,
         "file_encoding",
-        f"只接受 {accepted} 檔。請在 Excel 以「另存新檔」選擇「CSV UTF-8」或 XLSX",
+        f"只接受 {formats_label(extensions)}。請在 Excel 以「另存新檔」選擇「CSV UTF-8」或 XLSX",
     )
 
 

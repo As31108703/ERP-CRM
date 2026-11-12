@@ -24,9 +24,7 @@ from datetime import timedelta
 from typing import Any
 
 from sqlalchemy import select
-from sqlmodel import Session
 
-from src.core import clock
 from src.core.problem import Problem
 from src.modules.erp.accounting.arap import cashdoc, payments, receipts
 from src.modules.erp.accounting.arap import common as arap_common
@@ -161,33 +159,15 @@ def _lock_lines(ctx: CommandContext, ids: list[uuid.UUID]) -> dict[uuid.UUID, Ba
 
 def _stale(statement: BankStatementRow) -> Problem:
     """建議已經過時：409，並記下要重算哪份對帳單。重算不在這個命令裡做（命令交易還持有
-    列鎖，另開交易寫建議表會和自己互相等待）；路由在命令整個退回之後呼叫 `refresh_after_stale`。"""
+    列鎖，另開交易寫建議表會和自己互相等待）；路由在命令整個退回之後以系統命令重算。"""
     exc = stale()
     exc.refresh_statement = (statement.company_id, statement.id)  # type: ignore[attr-defined]
     return exc
 
 
-def refresh_after_stale(engine: Any, exc: BaseException) -> None:
-    """命令已經退回、連線已經放開之後，用新的交易重算那份對帳單的建議並提交，
-    使用者重新整理就看到新的建議。不是過時的錯誤時什麼都不做。"""
-    target = getattr(exc, "refresh_statement", None)
-    if target is None:
-        return
-    company_id, statement_id = target
-    with Session(engine, expire_on_commit=False) as db:
-        lines = list(
-            db.execute(
-                select(BankLineRow)
-                .where(
-                    BankLineRow.company_id == company_id,
-                    BankLineRow.statement_id == statement_id,
-                    BankLineRow.status == UNMATCHED,
-                )
-                .order_by(BankLineRow.id)  # type: ignore[arg-type]
-            ).scalars()
-        )
-        bank_match.run_db(db, company_id, clock.utcnow(), lines)
-        db.commit()
+def stale_target(exc: BaseException) -> tuple[uuid.UUID, uuid.UUID] | None:
+    """`_stale` 記下的（公司, 對帳單）；不是確認建議的過時錯誤時 None。"""
+    return getattr(exc, "refresh_statement", None)
 
 
 def _lock_docs(ctx: CommandContext, rows: list[BankSuggestionRow]) -> None:
@@ -253,7 +233,13 @@ def confirm_matches(ctx: CommandContext, statement_id: str, body: dict[str, Any]
                 raise _stale(statement) from None
             raise
     for row in ordered:
-        _CONFIRM[row.kind][0](ctx, lines[row.line_id], row)
+        try:
+            _CONFIRM[row.kind][0](ctx, lines[row.line_id], row)
+        except Problem as exc:
+            # 檢查之後才發現過時（例如鎖住帳款後重新檢查）：一樣在命令退回後重算
+            if exc.code == STALE and stale_target(exc) is None:
+                raise _stale(statement) from None
+            raise
     _rerun_related(ctx, statement, rows)
     return str(statement.id)
 
@@ -668,7 +654,7 @@ def rematch(ctx: CommandContext, statement_id: str, body: dict[str, Any]) -> str
             BankLineRow.status == UNMATCHED,
         )
         .order_by(BankLineRow.id)
-        .with_for_update()
+        .with_for_update(key_share=True)
     )
     lines = list(ctx.db.execute(stmt).scalars())
     bank_match.run(ctx, lines)

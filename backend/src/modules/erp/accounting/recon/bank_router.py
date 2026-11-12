@@ -32,6 +32,7 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
+from loguru import logger
 from sqlalchemy import func, select
 
 from src.core import clock
@@ -65,6 +66,7 @@ from src.platform.pipeline import (
     get_pipeline,
     raw_body,
 )
+from src.platform.pipeline import run_system as pipeline_run_system
 
 MODULE = "accounting"
 PERMISSION = bank_import.PERMISSION
@@ -73,6 +75,8 @@ RESOLVE = "bank_statement.resolve_line"
 IGNORE = "bank_statement.ignore_line"
 REMATCH = "bank_statement.rematch"
 UNRESOLVE = "bank_statement.unresolve_line"
+# 確認建議過時、命令退回之後，以系統身分重算那份對帳單的建議（沒有 HTTP 路由）
+REFRESH = "bank_statement.refresh_suggestions"
 REMATCH_LABEL = "重新比對"
 REMATCH_HINT = "重新找一次能對上的帳款與單據（例如剛補登了收款單、付款單，或帳款在別處沖掉之後）"
 
@@ -83,6 +87,7 @@ commands.register_production(
     Command(IGNORE, PERMISSION, "transition", label="忽略銀行明細"),
     Command(REMATCH, PERMISSION, "transition", label="重新比對銀行明細"),
     Command(UNRESOLVE, PERMISSION, "transition", label="取消處理銀行明細"),
+    Command(REFRESH, PERMISSION, "transition", label="重算銀行對帳建議", allow_system=True),
 )
 
 STATUS_LABELS: dict[str, str] = {UNMATCHED: "還沒對上", MATCHED: "已對上", IGNORED: "已忽略"}
@@ -416,11 +421,39 @@ def _add(path: str, action: str, fn: Any) -> None:
         try:
             return pipeline.mutate(request, raw, action=action, handler=handler, module=MODULE)
         except Problem as exc:
-            # 命令交易已經退回、連線已經放開：這時才另開交易重算過時的建議
-            bank_resolve.refresh_after_stale(request.app.state.engine, exc)
+            # 命令交易已經退回、連線已經放開：這時才重算過時的建議
+            _refresh_after_stale(request, exc)
             raise
 
     router.add_api_route(path, endpoint, methods=["POST"], name=action)
+
+
+def _refresh_after_stale(request: Request, exc: Problem) -> None:
+    """確認建議過時（`bank_resolve.stale_target` 有對帳單）時，以系統命令 `REFRESH` 重算那份
+    對帳單的建議：走一般的系統命令管線（鎖公司列，和其他寫入排隊），所以不會和同時進行的
+    確認互相蓋掉。重算失敗只記日誌（不含使用者資料），使用者照樣拿到原本的 409。"""
+    target = bank_resolve.stale_target(exc)
+    if target is None:
+        return
+    company_id, statement_id = target
+
+    def handler(ctx: CommandContext, body: dict[str, Any]) -> str:
+        return bank_resolve.rematch(ctx, body["statement_id"], {})
+
+    try:
+        pipeline_run_system(
+            request.app.state.engine,
+            request.app.state.settings,
+            company_id=company_id,
+            action=REFRESH,
+            handler=handler,
+            payload={"statement_id": str(statement_id)},
+            key=f"bank-refresh:{statement_id}:{uuid.uuid4().hex}",
+        )
+    except Exception as err:  # noqa: BLE001 — 重算只是方便，失敗不能蓋掉原本的 409
+        logger.warning(
+            "重算過時的銀行對帳建議失敗：statement={} error={}", statement_id, type(err).__name__
+        )
 
 
 _add("/bank-statements/{item_id}/confirm-matches", CONFIRM, bank_resolve.confirm_matches)

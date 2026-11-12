@@ -260,11 +260,33 @@ def test_txt_file_and_kind_info(acc_owner: AccUser, prod_engine: Engine):
         "content_base64": base64.b64encode(tsv).decode(),
         "params": {"count_id": "x", "key_type": "code"},
     }
-    assert error(owner.post("/api/v1/imports/inventory_count/upload", body)) == (
-        422,
-        "file_encoding",
-    )
+    res = owner.post("/api/v1/imports/inventory_count/upload", body)
+    assert error(res) == (422, "file_encoding")
+    assert "只接受 CSV 或 Excel（.xlsx）。" in res.json()["error"]["message"]
     # 銀行明細不能刪除
     with prod_engine.connect() as conn:
         with pytest.raises(Exception, match="銀行明細不能刪除"):
             conn.execute(text("DELETE FROM acc_bank_line"))
+
+
+def test_guarded_problems_csv_round_trips(acc_owner: AccUser):
+    """問題清單 CSV 把像公式的摘要加上 `'`；改好再上傳時去掉，已匯入的列仍認得出來。"""
+    owner = acc_owner
+    owner.books()
+    owner.bank_account()
+    rows = [["2026-11-05", "-ATM 轉出", "500", "", "99500"]]
+    owner.import_statement(rows)
+    bad = [*rows, ["2026-13-01", "存入", "", "100", "99600"]]
+    batch_id = owner.upload_import(KIND, owner.statement_csv(bad), {})
+    batch = owner.import_batch(batch_id)
+    assert batch["summary"]["existing"] == 1 and batch["summary"]["error"] == 1
+    res = owner.get(f"/api/v1/imports/batches/{batch_id}/problems")
+    assert res.status_code == 200, res.text
+    content = res.content.decode("utf-8-sig")
+    assert "'-ATM 轉出" in content
+    fixed = content.replace("2026-13-01", "2026-11-06").encode("utf-8-sig")
+    again = owner.upload_import(KIND, fixed, {})
+    batch = owner.import_batch(again)
+    assert batch["summary"]["existing"] == 1 and batch["summary"]["ok"] == 1
+    [existing] = [r for r in batch["rows"] if r["level"] == "existing"]
+    assert existing["row_no"] == 2
