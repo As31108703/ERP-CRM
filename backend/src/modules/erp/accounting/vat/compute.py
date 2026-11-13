@@ -124,7 +124,7 @@ def _row(key: str, label: str, net: int, tax: int = 0) -> dict[str, Any]:
 
 
 def duplicate_tax(inclusive: int) -> int:
-    """二聯式（含稅）銷售額內含的稅額。"""
+    """二聯式含稅總額內含的稅額（＝含稅總額×5／105 四捨五入；整數元時不會剛好是 0.5）。"""
     return inclusive - round(inclusive * (TAX_RATE_DEN - TAX_RATE_NUM) / TAX_RATE_DEN)
 
 
@@ -142,7 +142,10 @@ def output_rows(summary: output_sources.VatPeriodSummary) -> tuple[list[dict[str
     returns = _ret(summary, "taxable")
     zero_returns = _ret(summary, "zero_rated")
     exempt_returns = _ret(summary, "exempt")
-    taxable_net = summary.triplicate_net + e_net + dup - returns["net"]
+    # 二聯式的含稅總額在申報書上拆成銷售額與稅額（作業要點第十八點（十五）1（1）：
+    # 銷項稅額＝含稅總額÷（1＋徵收率）×徵收率（四捨五入），銷售額＝含稅總額－銷項稅額）
+    dup_net = dup - dup_tax
+    taxable_net = summary.triplicate_net + e_net + dup_net - returns["net"]
     total_tax = summary.triplicate_tax + e_tax + dup_tax - returns["tax"]
     zero = summary.zero_rated_non_customs + summary.zero_rated_customs - zero_returns["net"]
     exempt = summary.exempt - exempt_returns["net"]
@@ -154,7 +157,7 @@ def output_rows(summary: output_sources.VatPeriodSummary) -> tuple[list[dict[str
             summary.triplicate_tax,
         ),
         _row("einvoice", "收銀機發票（三聯式）及電子發票", e_net, e_tax),
-        _row("duplicate", "二聯式發票、收銀機發票（二聯式）（含稅）", dup, dup_tax),
+        _row("duplicate", "二聯式發票、收銀機發票（二聯式）", dup_net, dup_tax),
         _row("returns", "減：退回及折讓", returns["net"], returns["tax"]),
         _row("taxable_total", "應稅銷售額合計", taxable_net, total_tax),
         _row(

@@ -6,8 +6,8 @@
 
 **一期**（`detail_out`）：`steps`（WorkflowStep，key 依序 `months`、`output`、`input`、
 `differences`、`compute`、`files`、`filing`）、`notices`（`VatResult.notices` 依步驟）、
-`tables`（`output`、`input`、`compute` 三步的數字表）、`differences`、`files`（申報檔，
-Task 19 提供）、`needs_carry_forward_in`（只有第一期）、`actions`（依狀態與權限）、
+`tables`（`output`、`input`、`compute` 三步的數字表）、`differences`、`files`（準備完成後的
+四個下載檔，`vat.files`）、`needs_carry_forward_in`（只有第一期）、`actions`（依狀態與權限）、
 `result: {source_registered, mixed_exempt}`。
 `open` 的期別即時試算；`prepared`／`filed` 顯示準備當時的結果快照。
 
@@ -37,6 +37,7 @@ from src.core.problem import Problem
 from src.modules.erp.accounting.closing import month as closing_month
 from src.modules.erp.accounting.vat import compute as vat_compute
 from src.modules.erp.accounting.vat import differences as vat_differences
+from src.modules.erp.accounting.vat import files as vat_files
 from src.modules.erp.accounting.vat import input_docs, input_import, periods
 from src.modules.erp.accounting.vat.compute import VatResult
 from src.modules.erp.accounting.voucher import periods as gl_periods
@@ -489,8 +490,10 @@ def _actions(
 
 
 def files_out(ctx: CommandContext, period: str, row: VatPeriodRow | None) -> list[dict[str, Any]]:
-    """申報檔的下載（Task 19 提供；這裡先回空清單）。"""
-    return []
+    """申報檔的下載（準備完成或已申報的期別才有；`vat_files.entries`）。"""
+    if status_of(row) == OPEN:
+        return []
+    return vat_files.entries(ctx.require_workspace().tax_id or "", period)
 
 
 def detail_out(ctx: CommandContext, period: str) -> dict[str, Any]:
@@ -520,7 +523,8 @@ def detail_out(ctx: CommandContext, period: str) -> dict[str, Any]:
         {
             "cycle": cycle,
             "steps": steps,
-            "notices": result.tagged_notices(),
+            "notices": result.tagged_notices()
+            + ([{"step": "files", "text": vat_files.BLANK_NOTICE}] if status != OPEN else []),
             "tables": _tables(result),
             "differences": [
                 {**i, "kind_label": vat_differences.KIND_LABELS[i["kind"]]} for i in items

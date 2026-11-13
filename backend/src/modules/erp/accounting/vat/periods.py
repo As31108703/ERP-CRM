@@ -10,6 +10,7 @@
 - `next_period(period, cycle)`、`parse(value, cycle)`、`label(period, cycle)`；
 - `is_filed(db, company_id, period)`：期別是否已申報（`acc_vat_period.status = 'filed'`）；
 - `first_period(db, company_id, cycle)`：公司的第一個營業稅期（開帳日所屬的期別）；
+- `open_from(db, company_id, period, cycle)`：`period` 起第一個還沒申報的期別；
 - `default_period(db, company_id, d, cycle)`：憑證預設的所屬期別：日期所屬期別已申報時順延到
   第一個還沒申報的期別（營業稅法施行細則第 29 條：當期未申報的進項憑證可延到以後期別扣抵）；
   早於公司第一個營業稅期的日期（開帳前的發票）放在第一期。
@@ -146,7 +147,13 @@ def filed_problem(period: str, cycle: str) -> Problem:
 
 
 def default_period(db: Session, company_id: uuid.UUID, d: date, cycle: str) -> str:
-    period = max(period_of(d, cycle), first_period(db, company_id, cycle))
+    return open_from(
+        db, company_id, max(period_of(d, cycle), first_period(db, company_id, cycle)), cycle
+    )
+
+
+def open_from(db: Session, company_id: uuid.UUID, period: str, cycle: str) -> str:
+    """`period` 起第一個還沒申報的期別。"""
     # 已申報的期別不再放進新的憑證；最多順延 10 年（施行細則第 29 條的扣抵年限）
     for _ in range(12 * 10):
         if not is_filed(db, company_id, period):
