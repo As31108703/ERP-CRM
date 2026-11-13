@@ -425,18 +425,22 @@ def _write(ctx: CommandContext, plan: _Plan) -> PayoutMatchRow:
         _settle(ctx, plan, voucher_id, items, when)
         if totals.tax:
             cycle = acc_settings.get(ctx.db, company_id).vat_cycle
+            fee_period = vat_periods.default_period(ctx.db, company_id, when, cycle)
             ctx.db.add(
                 FeeInputPendingRow(
                     company_id=company_id,
                     id=uuid.uuid4(),
                     voucher_id=voucher_id,
                     channel_account_id=channel.id,
-                    vat_period=vat_periods.default_period(ctx.db, company_id, when, cycle),
+                    vat_period=fee_period,
                     net=totals.net,
                     tax=totals.tax,
                     created_at=ctx.now,
                 )
             )
+            ctx.db.flush()
+            # 平台的發票可能已經先匯入：在同一個交易重新比對（Task 18 I3）
+            fees.pending_added(ctx, channel, fee_period)
     match = PayoutMatchRow(
         company_id=company_id,
         id=uuid.uuid4(),

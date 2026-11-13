@@ -21,7 +21,7 @@
 - `purchasing.supplier_invoice_set`：進貨單已過帳後補填號碼。金額取這張進貨單已入帳傳票的
   `input_vat`（稅額）與其他借方（存貨／費用）合計；傳票還沒產生時取進貨事件的金額。同一張進貨單
   改號碼時：憑證只有它一張來源就直接改號碼，否則從原憑證拿掉再掛到新號碼。進貨單有了憑證時，之前
-  已過帳的進貨退出單一併建立退出折讓（`_pending_allowances`）。供應商沒有合法統編時這筆事件入帳
+  已過帳的進貨退出單一併建立退出折讓（`pending_allowances`）。供應商沒有合法統編時這筆事件入帳
   失敗（422 `input_doc_seller_missing`，列在入帳待處理），補上統編後重新入帳；
 - `purchasing.subcontract_fee_posted` 有發票號碼時（格式預設 25）；
 - `purchasing.return_posted`：原進貨單有進項憑證時建立格式 23／24 的退出折讓（號碼是退出單號，
@@ -60,7 +60,7 @@ from src.modules.erp.common import docs, master, routes
 from src.modules.erp.parties import service as parties
 from src.modules.erp.purchasing.entity import ReceiptRow, ReturnRow
 from src.modules.erp.purchasing.receipts import invoice_no
-from src.platform import audit, permissions
+from src.platform import audit
 from src.platform.context import CommandContext
 from src.platform.events import BusinessEventRow
 
@@ -199,10 +199,16 @@ def cycle_of(db: Session, company_id: uuid.UUID) -> str:
     return acc_settings.get(db, company_id).vat_cycle
 
 
+# 平台手續費的發票（大平台進項發票匯入時與撥款扣的手續費相符，自動建立；來源是匯入的那一列）
+PLATFORM_FEE_SOURCE = "platform_fee"
+
+
 def source_label(kind: str, doc_no: str | None) -> str:
     """「費用單 EX-202611-0001」；手動登錄的是「手動登錄的進項憑證」。"""
     if kind == MANUAL:
         return "手動登錄的進項憑證"
+    if kind == PLATFORM_FEE_SOURCE:
+        return "平台手續費的發票"
     try:
         noun = docs.doc_table(kind).label
     except KeyError:
@@ -627,7 +633,7 @@ def _allowance(
     )
 
 
-def _pending_allowances(ctx: CommandContext, receipt_id: uuid.UUID, original: InputDocRow) -> None:
+def pending_allowances(ctx: CommandContext, receipt_id: uuid.UUID, original: InputDocRow) -> None:
     """進貨單（較晚）有了進項憑證：之前已過帳、還沒有退出折讓的進貨退出單，這時一併建立。"""
     company_id = ctx.require_workspace().id
     returns = ctx.db.execute(
@@ -682,7 +688,7 @@ def on_subcontract_fee_posted(
     on_receipt_posted(ctx, event, voucher_id)
 
 
-def _receipt_amounts(ctx: CommandContext, receipt_id: uuid.UUID) -> tuple[int, int] | None:
+def receipt_amounts(ctx: CommandContext, receipt_id: uuid.UUID) -> tuple[int, int] | None:
     """進貨單已入帳傳票的（存貨＋費用, 進項稅額）；還沒入帳時取進貨事件的金額。"""
     company_id = ctx.require_workspace().id
     voucher = (
@@ -733,7 +739,7 @@ def on_supplier_invoice_set(
     receipt = ctx.db.get(ReceiptRow, {"workspace_id": company_id, "id": event.doc_id})
     if receipt is None or receipt.status != docs.POSTED:
         return
-    amounts = _receipt_amounts(ctx, receipt.id)
+    amounts = receipt_amounts(ctx, receipt.id)
     if amounts is None:
         return
     p = _payload(event)
@@ -756,7 +762,7 @@ def on_supplier_invoice_set(
         source_doc_no=receipt.doc_no,
     )
     if row is not None:
-        _pending_allowances(ctx, receipt.id, row)
+        pending_allowances(ctx, receipt.id, row)
 
 
 def on_return_posted(
@@ -772,7 +778,7 @@ def on_return_posted(
     company_id = ctx.require_workspace().id
     original = for_source(ctx.db, company_id, ReceiptRow.__tablename__, receipt_id)
     if original is None:
-        # 原進貨單還沒有進項憑證：等補填供應商發票時一併建立（`_pending_allowances`）
+        # 原進貨單還沒有進項憑證：等補填供應商發票時一併建立（`pending_allowances`）
         return
     _allowance(
         ctx,
@@ -1126,7 +1132,12 @@ def missing_supplier_invoices(
             "SELECT r.id, r.doc_no, r.supplier_id, r.supplier_invoice_no,"
             " (SELECT (e.payload->>'total')::bigint FROM evt_business_event e"
             "   WHERE e.company_id = r.workspace_id AND e.event_type = :t AND e.doc_id = r.id"
-            "   AND e.reverses_event_id IS NULL ORDER BY e.id DESC LIMIT 1) AS total"
+            "   AND e.reverses_event_id IS NULL ORDER BY e.id DESC LIMIT 1) AS total,"
+            " (SELECT p.tax_id FROM party_trade_profile p WHERE p.company_id = r.workspace_id"
+            "   AND p.party_id = r.supplier_id) AS supplier_tax_id,"
+            " EXISTS (SELECT 1 FROM acc_input_doc_source s WHERE s.company_id = r.workspace_id"
+            "   AND s.source_kind = 'pur_receipt' AND s.source_id = r.id"
+            "   AND s.status = 'voided') AS had_doc"
             " FROM pur_receipt r"
             " WHERE r.workspace_id = :c AND r.status = 'posted'"
             " AND r.doc_date >= :s AND r.doc_date < :e"
@@ -1144,19 +1155,27 @@ def missing_supplier_invoices(
             "doc_no": r.doc_no,
             "supplier_name": names.get(("supplier", r.supplier_id)),
             "total": int(r.total or 0),
-            "reason": _missing_reason(r.supplier_invoice_no),
+            "reason": _missing_reason(r.supplier_invoice_no, r.supplier_tax_id, r.had_doc),
         }
         for r in rows
     ]
 
 
-def _missing_reason(invoice_no: str | None) -> str:
-    if invoice_no:
+def _missing_reason(invoice_no: str | None, supplier_tax_id: str | None, had_doc: bool) -> str:
+    """為什麼這張進貨單還沒有進項憑證（Task 10 R1-m2：原本掛的憑證作廢了，不是統編的問題）。"""
+    if not invoice_no:
+        return "還沒有補上供應商發票號碼"
+    if _valid_tax_id(supplier_tax_id) is None:
         return (
             f"已填發票號碼 {invoice_no}，但供應商資料沒有合法的統一編號；補上統一編號後到入帳待處理"
             "重新入帳，或再補填一次發票"
         )
-    return "還沒有補上供應商發票號碼"
+    if had_doc:
+        return (
+            f"已填發票號碼 {invoice_no}，但原本連到的進項憑證已經作廢（例如費用單或手動登錄的憑證"
+            "作廢了）；請到進貨單再補填一次供應商發票，系統會重新建立進項憑證"
+        )
+    return f"已填發票號碼 {invoice_no}，進項憑證還沒建立；請到入帳待處理確認這張進貨單的入帳"
 
 
 def list_out(
@@ -1184,7 +1203,7 @@ def list_out(
             "進項稅額才能在這一期的營業稅申報扣抵"
         )
     create_actions = []
-    if permissions.has(ctx.roles, "vat:prepare"):
+    if routes.may_run(ctx, "import.input_invoice.upload"):
         create_actions.append(
             {
                 "verb": "import",

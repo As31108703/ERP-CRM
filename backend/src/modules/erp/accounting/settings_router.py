@@ -3,12 +3,13 @@
 - `GET /api/v1/accounting/settings`（`accounting:read`）→ `{coa_template, coa_template_label,
   fiscal_start_month, vat_cycle, vat_cycle_label, require_review_before_close, opening_skipped,
   row_version, fiscal_year_locked, vat_cycle_locked}`。`fiscal_year_locked`：已有過帳傳票，
-  會計年度開始月份不能再改；`vat_cycle_locked`：已有準備完成或已申報的營業稅期別。
+  會計年度開始月份不能再改；`vat_cycle_locked`：已有申報過的營業稅期別。
 - `PATCH /api/v1/accounting/settings {fiscal_start_month?, vat_cycle?,
   require_review_before_close?}`（`accounting_setting.update`，`accounting:settings`，需要
   `If-Match-Record`）。檢查順序：欄位（`coa_template`、`opening_skipped` 或其他欄位 422
   `payload_invalid`）→ 值 → 428 → 409 `record_stale` → 改開始月份而已有過帳傳票 409
-  `fiscal_year_locked` → 改申報週期而已有準備或申報的期別 409 `vat_period_filed`。
+  `fiscal_year_locked` → 改申報週期而已有申報過的期別 409 `vat_period_filed`。改申報週期時，
+  還沒申報、已準備完成的期別依舊週期計算，一併刪除（之後依新週期重新準備）。
 """
 
 import uuid
@@ -21,6 +22,7 @@ from src.core.problem import Problem
 from src.modules.erp.accounting import module as _module  # noqa: F401
 from src.modules.erp.accounting import settings
 from src.modules.erp.accounting.settings import AccSettingRow
+from src.modules.erp.accounting.vat import periods as vat_periods
 from src.modules.erp.common import master
 from src.platform import commands
 from src.platform.commands import Command
@@ -59,7 +61,7 @@ def settings_out(db: Session, company_id: uuid.UUID) -> dict[str, Any]:
         "opening_skipped": row.opening_skipped,
         "row_version": row.row_version,
         "fiscal_year_locked": settings.has_posted_vouchers(db, company_id),
-        "vat_cycle_locked": settings.has_vat_period_started(db, company_id),
+        "vat_cycle_locked": settings.has_filed_vat_period(db, company_id),
     }
 
 
@@ -118,13 +120,17 @@ def update_settings(ctx: CommandContext, body: dict[str, Any], record_version: s
             "如果年度真的要改，請洽記帳士協助處理",
         )
     cycle = body.get("vat_cycle", row.vat_cycle)
-    if cycle != row.vat_cycle and settings.has_vat_period_started(ctx.db, company.id):
-        raise Problem(
-            409,
-            "vat_period_filed",
-            "已經有準備完成或申報過的營業稅期別，申報週期不能再改。"
-            "國稅局核准改變申報週期時，請洽記帳士協助處理",
-        )
+    if cycle != row.vat_cycle:
+        if settings.has_filed_vat_period(ctx.db, company.id):
+            raise Problem(
+                409,
+                "vat_period_filed",
+                "已經有申報過的營業稅期別，申報週期不能再改。"
+                "國稅局核准改變申報週期時，請洽記帳士協助處理",
+            )
+        settings.discard_unfiled_vat_periods(ctx.db, company.id)
+        # 存起來的申報期別依新週期換算（Task 18 I1）
+        vat_periods.rebase_periods(ctx.db, company.id, cycle)
     row.fiscal_start_month = month
     row.vat_cycle = cycle
     row.require_review_before_close = body.get(

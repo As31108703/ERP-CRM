@@ -183,6 +183,25 @@ describe("vat (401)", () => {
     expect(bodyOf(callsTo(fetchFn, `${PAGE}/mark_filed`)[1])).toEqual({ filed_on: "2027-01-11", filing_ref: "A123" });
   });
 
+  it("re-preparing the first period starts from the stored carry-forward", async () => {
+    const fetchFn = stubApi(
+      base("bookkeeper", {
+        [PAGE]: vatPeriod({
+          status: "prepared",
+          needs_carry_forward_in: true,
+          carry_forward_in: 3000,
+          actions: [{ verb: "prepare", label: "重新準備（後端）" }],
+        }),
+        [`POST ${PAGE}/prepare`]: () => json(200, { result: P }),
+      }),
+    );
+    const { wrapper } = await mountApp(`/erp/accounting/vat/${P}`);
+    expect((wrapper.get("[data-testid=vat-carry-in]").element as HTMLInputElement).value).toBe("3000");
+    await wrapper.get("[data-testid=vat-prepare-form]").trigger("submit");
+    await settle();
+    expect(bodyOf(callsTo(fetchFn, `${PAGE}/prepare`)[0])).toEqual({ carry_forward_in: 3000 });
+  });
+
   it("buttons only from backend actions; first period asks carry-forward; errors verbatim", async () => {
     const fetchFn = stubApi(
       base("bookkeeper", {
@@ -266,7 +285,7 @@ describe("input invoices", () => {
   });
   const IMPORT = {
     sections: [
-      { key: "not_in_books", label: "系統沒有的發票（後端）", rows: [row("r1"), row("r2")] },
+      { key: "not_in_books", label: "系統沒有的發票（後端）", rows: [row("r1"), row("r2", { actions: [{ verb: "expense", label: "記為費用（後端）", to: "/erp/money/expenses/new?import_row_id=r2", hint: "只有另外付款的才記為費用（後端）" }, { verb: "reject", label: "不是我們的（後端）" }] })] },
       { key: "amount_mismatch", label: "金額不同（後端）", rows: [] },
       {
         key: "missing_on_platform",
@@ -302,7 +321,9 @@ describe("input invoices", () => {
     expect(wrapper.get("[data-testid=input-section-not_in_books]").text()).toContain("系統沒有的發票（後端）");
     expect(wrapper.get("[data-testid=input-section-amount_mismatch]").isVisible()).toBe(false);
     expect(wrapper.get("[data-testid=input-section-missing_on_platform]").text()).toContain("這張發票在財政部平台查不到，可能是對方作廢或還沒上傳");
-    // 不認得的動詞不顯示
+    // 不認得的動詞不顯示；連結動詞的提醒照後端顯示
+    expect(wrapper.get("[data-testid=input-action-hint-expense-r2]").text()).toBe("只有另外付款的才記為費用（後端）");
+    expect(wrapper.find("[data-testid=input-action-hint-expense-r1]").exists()).toBe(false);
     expect(wrapper.find("[data-testid=input-action-mystery-r1]").exists()).toBe(false);
     // 憑證清單與還沒補發票號碼的進貨單
     expect(wrapper.get("[data-testid=input-docs]").text()).toContain("發票號碼（後端）");

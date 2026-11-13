@@ -329,7 +329,16 @@ def _parse(ctx: CommandContext, body: dict[str, Any], creating: bool) -> Parsed:
             raise common.invalid("請選擇這張發票能不能扣抵")
         fields["deduction_code"] = code
         if not _blank(body.get("invoice_date")):
-            fields["invoice_date"] = common.date_value(body.get("invoice_date"), "發票日期")
+            day = common.date_value(body.get("invoice_date"), "發票日期")
+            cycle = input_docs.cycle_of(ctx.db, ctx.require_workspace().id)
+            if periods.period_of(day, cycle) > periods.period_of(when, cycle):
+                # 發票日期決定進項憑證的申報期別：打錯成很久以後，扣抵會延到錯的期別
+                # （Task 10 R1-m4）
+                raise common.invalid(
+                    "發票日期不能晚於費用日期所在的營業稅期；先付款、之後才拿到發票的話，"
+                    "請在拿到發票後再登錄這筆費用"
+                )
+            fields["invoice_date"] = day
     elif not all(
         _blank(body.get(k))
         for k in ("invoice_format", "invoice_no", "seller_tax_id", "invoice_date")

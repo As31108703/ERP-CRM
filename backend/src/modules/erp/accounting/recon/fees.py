@@ -6,12 +6,17 @@
 - `fee_lines(roles, fees, memo)`：依角色合計；`tax_included` 的費用以 `split_inclusive` 拆出
   未稅與稅額（稅額借 `input_vat`），回傳（傳票明細, 拆出的未稅合計, 稅額合計）；負數（平台補貼）
   成為貸方。
+- `fee_pending(db, company_id, channel_ids, vat_period, lock=)`、
+  `mark_linked(ctx, rows, input_doc_id)`：
+  撥款傳票拆出的手續費進項稅額等平台的發票（`acc_fee_input_pending`）；大平台進項發票匯入時，同統編、
+  同期的發票合計與待對應合計相同就連結（`vat.input_import`）。
 - `clearing_account(ctx, channel)`：通路帳號在 `platform_clearing` 母科目下的「{通路名稱}待撥款」
   細項，第一次需要時建立（`acc_account.channel_account_id` 唯一，代碼 `child_code`）；
   `find_clearing(db, company_id, channel_id)` 只查不建。
 """
 
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -22,6 +27,7 @@ from src.core.tax import split_inclusive
 from src.modules.erp.accounting.coa import service as coa
 from src.modules.erp.accounting.coa.entity import AccountRow
 from src.modules.erp.accounting.coa.service import RoleAccounts
+from src.modules.erp.accounting.recon.entity import FeeInputPendingRow
 from src.modules.erp.accounting.voucher import messages
 from src.modules.erp.accounting.voucher.service import MEMO_MAX, LineIn
 from src.modules.erp.sales.channel_entity import ChannelAccountRow
@@ -135,6 +141,58 @@ def signed_line(
     for key, value in kw.items():
         setattr(line, key, value)
     return line
+
+
+# --- 手續費的進項憑證待對應 -------------------------------------------------------------------
+
+
+def fee_pending(
+    db: Session,
+    company_id: uuid.UUID,
+    channel_ids: list[uuid.UUID],
+    vat_period: str,
+    *,
+    lock: bool = False,
+) -> list[FeeInputPendingRow]:
+    """這些通路帳號在這一期的手續費進項稅額（含已連結的；`lock` 時依 id 順序加列鎖）。"""
+    stmt = (
+        select(FeeInputPendingRow)
+        .where(
+            FeeInputPendingRow.company_id == company_id,
+            FeeInputPendingRow.channel_account_id.in_(channel_ids),  # type: ignore[attr-defined]
+            FeeInputPendingRow.vat_period == vat_period,
+        )
+        .order_by(FeeInputPendingRow.id)
+    )
+    if lock:
+        stmt = stmt.with_for_update()
+    return list(db.execute(stmt).scalars())
+
+
+# 手續費待對應新增後的重新比對（大平台進項發票匯入登記；撥款資料不 import 營業稅）
+_PENDING_HOOKS: list[Callable[[CommandContext, str, str], None]] = []
+
+
+def register_pending_hook(fn: Callable[[CommandContext, str, str], None]) -> None:
+    _PENDING_HOOKS[:] = [fn]
+
+
+def pending_added(ctx: CommandContext, channel: ChannelAccountRow, vat_period: str) -> None:
+    """撥款入帳（確認或重做）新增了手續費待對應：在同一個命令交易裡，讓已經匯入的平台發票
+    重新比對（`fn(ctx, channel.kind, vat_period)`）。"""
+    for fn in _PENDING_HOOKS:
+        fn(ctx, channel.kind, vat_period)
+
+
+def mark_linked(
+    ctx: CommandContext, rows: list[FeeInputPendingRow], input_doc_id: uuid.UUID
+) -> None:
+    """還沒連結的待對應手續費連到平台發票建立的進項憑證。"""
+    for row in rows:
+        if row.input_doc_id is None:
+            row.input_doc_id = input_doc_id
+            ctx.db.add(row)
+    ctx.db.flush()
 
 
 # --- 通路的待撥款細項 -------------------------------------------------------------------------

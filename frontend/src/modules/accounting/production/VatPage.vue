@@ -53,7 +53,11 @@ async function load(): Promise<void> {
   loadError.value = null;
   try {
     const res = await fetchVatPeriod(period.value);
-    if (mine === seq) data.value = res;
+    if (mine === seq) {
+      data.value = res;
+      // 第一期的上期累積留抵從後端已存的值開始，重新準備時不會變回 0
+      if (res.needs_carry_forward_in && carryIn.value === "" && res.carry_forward_in != null) carryIn.value = String(res.carry_forward_in);
+    }
   } catch (err) {
     if (mine === seq) {
       data.value = null;

@@ -116,10 +116,6 @@ def year_range(db: Session, company_id: uuid.UUID | str, fiscal_year: int) -> tu
     return _year_range(get(db, company_id).fiscal_start_month, fiscal_year)
 
 
-def _table_exists(db: Session, name: str) -> bool:
-    return db.execute(text("SELECT to_regclass(:n) IS NOT NULL"), {"n": name}).scalar_one()
-
-
 def has_posted_vouchers(db: Session, company_id: uuid.UUID) -> bool:
     """公司是否已有過帳的傳票（草稿與作廢的草稿不算）。
 
@@ -136,15 +132,21 @@ def has_posted_vouchers(db: Session, company_id: uuid.UUID) -> bool:
     ).scalar_one()
 
 
-def has_vat_period_started(db: Session, company_id: uuid.UUID) -> bool:
-    """公司是否已有準備完成或已申報的營業稅期別；有的話申報週期不能再改。
-    期別表由營業稅的 Task 建立，之前一律 False。"""
-    if not _table_exists(db, "acc_vat_period"):
-        return False
+def has_filed_vat_period(db: Session, company_id: uuid.UUID) -> bool:
+    """公司是否已有申報過的營業稅期（`acc_vat_period.status = 'filed'`）；有的話申報週期不能再改
+    （`vat_cycle_locked`）。"""
     return db.execute(
         text(
             "SELECT EXISTS (SELECT 1 FROM acc_vat_period"
-            " WHERE company_id = :c AND status <> 'open')"
+            " WHERE company_id = :c AND status = 'filed')"
         ),
         {"c": company_id},
     ).scalar_one()
+
+
+def discard_unfiled_vat_periods(db: Session, company_id: uuid.UUID) -> None:
+    """申報週期改了：還沒申報的期別（準備完成的計算結果）依舊週期計算，刪掉後依新週期重新準備。"""
+    db.execute(
+        text("DELETE FROM acc_vat_period WHERE company_id = :c AND status <> 'filed'"),
+        {"c": company_id},
+    )
