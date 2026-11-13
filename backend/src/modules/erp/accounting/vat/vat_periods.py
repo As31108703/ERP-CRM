@@ -119,13 +119,21 @@ def resolve(db: Session, company_id: uuid.UUID, value: object) -> str:
 
 
 def row_of(
-    db: Session, company_id: uuid.UUID, period: str, *, lock: bool = False
+    db: Session,
+    company_id: uuid.UUID,
+    period: str,
+    *,
+    lock: bool = False,
+    share: bool = False,
 ) -> VatPeriodRow | None:
+    """`lock`：FOR UPDATE；`share`：FOR SHARE（只要它在這個交易期間不被改）。"""
     stmt = select(VatPeriodRow).where(
         VatPeriodRow.company_id == company_id, VatPeriodRow.period == period
     )
     if lock:
         stmt = stmt.with_for_update()
+    elif share:
+        stmt = stmt.with_for_update(read=True)
     return db.execute(stmt.execution_options(populate_existing=True)).scalars().first()
 
 

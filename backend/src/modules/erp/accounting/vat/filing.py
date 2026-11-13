@@ -18,7 +18,7 @@
 下一期已申報時 409 `vat_period_filed`（要先重開下一期）；沖回這一期還沒沖回的營業稅結轉傳票
 （含調整過的更正傳票），狀態回 `prepared`，清掉申報資料。
 
-加鎖順序依期別由小到大（上一期 → 這一期 → 下一期），與「準備完成」相同；傳票在同一個交易、
+加鎖順序依期別由小到大（上一期共享鎖 → 這一期 → 下一期），與「準備完成」相同；傳票在同一個交易、
 同一個 session 內產生，不另開連線。
 """
 
@@ -123,7 +123,9 @@ def mark_filed(
     label = periods.label(period, cycle)
     first = period == periods.first_period(ctx.db, company_id, cycle)
     previous = periods.previous_period(period, cycle)
-    before = None if first else vat_periods.row_of(ctx.db, company_id, previous, lock=True)
+    # 上一期只要確認已申報、而且在這個交易期間不被重新開啟：共享鎖就夠（Task 19 R1-m1）。
+    # 用 FOR UPDATE 會和「持有這一期共享鎖、再要上一期共享鎖」的進項憑證寫入互相等待
+    before = None if first else vat_periods.row_of(ctx.db, company_id, previous, share=True)
     row = vat_periods.row_of(ctx.db, company_id, period, lock=True)
     status = vat_periods.status_of(row)
     if status == FILED:

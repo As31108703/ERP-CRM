@@ -376,6 +376,11 @@ def test_filer_settings_validation(acc_owner: AccUser):
         ({"vat_filer_name": "王" * 13}, "姓名請填 12 個字以內"),
         ({"vat_filer_phone": "02-2345"}, "電話要是 11 位以內的數字"),
         ({"vat_filer_phone_area": 2}, "格式不正確"),
+        # 換行、定位字元與「|」不能寫進申報書檔（Task 19 複審 1 的 N2）
+        ({"vat_filer_name": "王\t小明"}, "不能有換行、定位字元"),
+        ({"vat_filer_name": "王\n小明"}, "不能有換行、定位字元"),
+        ({"vat_agent_registration_no": "AB\r12"}, "不能有換行、定位字元"),
+        ({"vat_agent_registration_no": "AB|12"}, "不能有換行、定位字元"),
     ]
     for body, message in bad:
         version = acc_owner.acc_settings()["row_version"]

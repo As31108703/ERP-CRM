@@ -67,11 +67,14 @@ _FILER_RULES: dict[str, tuple[str, str]] = {
         "稅籍編號要是 9 位數字（營業稅稅籍編號，可以在國稅局的稅籍資料或之前的申報書上找到）",
     ),
     "vat_filer_id": ("filer_id", "申報人身分證統一編號要是 10 位英數字"),
-    "vat_filer_name": ("text12", "申報人姓名請填 12 個字以內"),
+    "vat_filer_name": ("text12", "申報人姓名請填 12 個字以內，不能有換行、定位字元或「|」"),
     "vat_filer_phone_area": ("digits4", "電話區域碼要是 4 位以內的數字，例如 02"),
     "vat_filer_phone": ("digits11", "電話要是 11 位以內的數字，不要加「-」"),
     "vat_filer_phone_ext": ("digits5", "分機要是 5 位以內的數字"),
-    "vat_agent_registration_no": ("text50", "代理申報人登錄（文）字號請填 50 個字以內"),
+    "vat_agent_registration_no": (
+        "text50",
+        "代理申報人登錄（文）字號請填 50 個字以內，不能有換行、定位字元或「|」",
+    ),
 }
 
 
@@ -153,7 +156,10 @@ def _filer_value(key: str, value: object) -> str | None:
             len(text) == width if key == "vat_tax_registration_no" else len(text) <= width
         )
     else:
-        ok = len(text) <= int(rule.removeprefix("text")) and "|" not in text
+        # 401 申報書檔以「|」分隔、欄位內容不可含換行（附件六說明），定位字元也擋
+        ok = len(text) <= int(rule.removeprefix("text")) and not any(
+            ch in text for ch in ("|", "\t", "\r", "\n")
+        )
     if not ok:
         raise _invalid(message)
     return text
