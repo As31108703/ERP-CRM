@@ -39,6 +39,8 @@ from src.modules.auth import service as auth_service
 from src.modules.auth import throttle, tokens
 from src.modules.auth.entity import AccountRow
 from src.modules.company import tax_id as tax_ids
+from src.modules.firm import client_hooks
+from src.modules.firm.client_hooks import NAME_SORT
 from src.modules.firm.entity import (
     ACTIVE,
     BY_COMPANY,
@@ -65,6 +67,8 @@ INVITE_TTL = tokens.TTL["invite"]
 # 前端「接受事務所邀請」頁；權杖放在 URL 片段（與其他信件連結相同，見 auth.tokens）
 INVITE_PATH = "/accept-firm-invite"
 ASSIGNEES_MAX = 200
+# 客戶清單帶 `page` 時每頁的 active 公司數
+CLIENTS_PER_PAGE = 20
 _HEX64_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 # 邀請的回應：不論對方是否存在、是不是公司老闆或事務所負責人，內容都相同
 SENT: dict[str, str] = {"status": "sent"}
@@ -459,16 +463,43 @@ _CLIENTS = text(
 )
 
 
-def clients(db: Session, account: AccountRow, raw_firm_id: str) -> dict[str, Any]:
-    """`GET /api/v1/firm/{firm_id}/clients`：客戶公司清單（記帳士登入後的首頁）。
+def _sorted_active(active: list[dict[str, Any]], sort: str) -> list[dict[str, Any]]:
+    """依排序方式排好 active 的客戶。排序值相同時（與「依名稱」）沿用查詢的順序（公司名稱、
+    委任建立時間；Python 的排序是穩定的）；排序值是 None 的排在最後。"""
+    key = client_hooks.sort_key(sort)
+    if key is None:
+        return active
+    values = [(key(item), item) for item in active]
+    known = sorted((v for v in values if v[0] is not None), key=lambda v: v[0])
+    return [item for _value, item in known] + [item for value, item in values if value is None]
+
+
+def clients(
+    db: Session,
+    account: AccountRow,
+    raw_firm_id: str,
+    *,
+    sort: str | None = None,
+    page: int | None = None,
+) -> dict[str, Any]:
+    """`GET /api/v1/firm/{firm_id}/clients?sort=&page=`：客戶公司清單（記帳士登入後的首頁）。
 
     firm_owner 看到全部 active 的委任、公司發起的 pending 委任（收件匣），並看到指派的同仁，
     另有 `outgoing`（事務所寄出的邀請紀錄；對方接受之前不透露對方是誰）；firm_staff 只看到
-    被指派且 active 的公司。"""
+    被指派且 active 的公司。
+
+    active 的每家公司加上其他模組登記的摘要（`client_hooks.extras`，例如會計的 `accounting`），
+    逐家即時計算（不快取）；全部算完再依 `sort` 排序（`client_hooks.sorts()`；沒給或不認得的值
+    用「依名稱」）。回應的 `sort` 是實際使用的排序、`sorts` 是可選的排序方式。帶 `page` 時 active
+    的公司每頁 `CLIENTS_PER_PAGE` 家（超過最後一頁時給最後一頁），回應加 `page`、`pages`；
+    收件匣（pending）與 `outgoing` 每一頁都完整列出（接在 active 之後）。沒帶 `page` 時列出全部
+    （指派同仁的頁面要用）。"""
     firm_id, me = _require_member(db, raw_firm_id, account.id)
     owner = me.role == FIRM_OWNER
     rows = db.execute(_CLIENTS, {"firm": firm_id, "owner": owner, "account": account.id})
-    out = []
+    used_sort = sort if sort is not None and client_hooks.sort_key(sort) is not None else NAME_SORT
+    active: list[dict[str, Any]] = []
+    inbox: list[dict[str, Any]] = []
     for r in rows:
         item: dict[str, Any] = {
             "engagement_id": str(r.id),
@@ -482,10 +513,23 @@ def clients(db: Session, account: AccountRow, raw_firm_id: str) -> dict[str, Any
         }
         if owner:
             item["assignees"] = list(r.assignees)
-        out.append(item)
+        if r.status == ACTIVE:
+            item.update(client_hooks.extras(db, r.company_id))
+            active.append(item)
+        else:
+            inbox.append(item)
+    active = _sorted_active(active, used_sort)
+    result: dict[str, Any] = {"sort": used_sort, "sorts": client_hooks.sorts()}
+    if page is not None:
+        pages = max(1, -(-len(active) // CLIENTS_PER_PAGE))
+        current = min(max(page, 1), pages)
+        start = (current - 1) * CLIENTS_PER_PAGE
+        active = active[start : start + CLIENTS_PER_PAGE]
+        result.update(page=current, pages=pages)
+    result["clients"] = active + inbox
     if owner:
-        return {"clients": out, "outgoing": _outgoing(db, BY_FIRM, firm_id)}
-    return {"clients": out}
+        result["outgoing"] = _outgoing(db, BY_FIRM, firm_id)
+    return result
 
 
 # --- 同仁 ----------------------------------------------------------------------------

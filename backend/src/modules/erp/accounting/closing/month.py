@@ -36,7 +36,8 @@
 `reopen_count + 1`、清除鎖定欄位與勾選，稽核記錄原因。
 
 - `close_progress(db, company_id)` → `{last_locked, next, step, steps_total}`（Task 20 待辦摘要）：
-  `next` 是第一個未結帳的月份，`step` 是它目前停在第幾步（1 起算）。
+  `next` 是第一個未結帳的月份，`step` 是它目前停在第幾步（1 起算）；`close_progress_light`
+  是記帳士客戶清單用的輕量版（停在第一個擋下結帳的步驟，`step` 相同）。
 - `period_label(period)`：「2026 年 11 月」、「2025 年決算調整期」。
 """
 
@@ -719,17 +720,38 @@ def _as_locked(views: list[StepView], close_note: str | None) -> list[StepView]:
     return views
 
 
+def _stops(view: StepView) -> bool:
+    """這一步擋下結帳：有必須的原因沒通過，或有還沒勾選的「日後處理」。"""
+    return bool(view.blocking) or (view.ack is not None and not view.ack["acknowledged"])
+
+
 def close_progress(db: Session, company_id: uuid.UUID | str) -> dict[str, Any]:
     cid = _key(company_id)
     latest = latest_locked(db, cid)
     nxt = periods.first_open_period(db, cid)
     views = steps(db, cid, nxt)
-    step = next(
-        (
-            i
-            for i, v in enumerate(views, start=1)
-            if v.blocking or (v.ack is not None and not v.ack["acknowledged"])
-        ),
-        len(views),
-    )
+    step = next((i for i, v in enumerate(views, start=1) if _stops(v)), len(views))
     return {"last_locked": latest, "next": nxt, "step": step, "steps_total": len(views)}
+
+
+def close_progress_light(db: Session, company_id: uuid.UUID | str) -> dict[str, Any]:
+    """`close_progress` 的輕量版（記帳士客戶清單逐家計算，Task 13 m10）：依序計算步驟，停在第一個
+    擋下結帳的步驟，之後的步驟不計算（數字檢查、結帳摘要要算試算表與損益表，最貴）。
+
+    `step` 與 `close_progress` 相同（之前的步驟都已計算，公司沒有的步驟一樣不算）。
+    `steps_total` 是已計算而且公司有的步驟數，加上還沒計算的登記步驟數：沒有停下來時（全部都算過）
+    與 `close_progress` 相同；停下來時是上限（之後的步驟有些公司可能沒有）。"""
+    cid = _key(company_id)
+    latest = latest_locked(db, cid)
+    nxt = periods.first_open_period(db, cid)
+    ordered = sorted(_STEPS.values(), key=lambda e: e[0])
+    shown = 0
+    for index, (_order, fn) in enumerate(ordered):
+        view = fn(db, cid, nxt)
+        if view is None:
+            continue
+        shown += 1
+        if _stops(view):
+            rest = len(ordered) - index - 1
+            return {"last_locked": latest, "next": nxt, "step": shown, "steps_total": shown + rest}
+    return {"last_locked": latest, "next": nxt, "step": shown, "steps_total": shown}

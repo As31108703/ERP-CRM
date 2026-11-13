@@ -22,9 +22,13 @@
 - `party_balance(db, company_id, party_kind, party_id) -> {receivable, payable, advance, prepaid,
   overdue}`（藍圖 #28，元）：`receivable` 是 `ar` 的未沖淨額，`overdue` 是其中已過到期日（今天，
   台北時間）的部分；`payable` 是 `ap` 與 `other_payable`；`advance` 是預收、`prepaid` 是預付。
+- `pending_summary(db, company_id) -> PendingSummary`（藍圖 #15）：一家公司的會計待辦摘要
+  （待確認傳票、詢問、入帳失敗、銀行未對、結帳進度、營業稅期、逾期未處理、`extra`），見
+  `workspace.pending_summary`；`extra` 的計數以 `register_pending_extra(key, label, fn)` 登記。
 """
 
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 from sqlmodel import Session
@@ -36,6 +40,8 @@ from src.modules.erp.accounting.posting import conversion as _conversion
 from src.modules.erp.accounting.voucher import messages as _messages
 from src.modules.erp.accounting.voucher import periods as _periods
 from src.modules.erp.accounting.voucher.entity import AccPeriodRow
+from src.modules.erp.accounting.workspace import pending_summary as _pending
+from src.modules.erp.accounting.workspace.pending_summary import PendingSummary
 from src.platform.context import CommandContext
 
 
@@ -88,3 +94,12 @@ def party_balance(
     pid = party_id if isinstance(party_id, uuid.UUID) else uuid.UUID(str(party_id))
     today = clock.utcnow().astimezone(clock.TAIPEI).date()
     return _arap_reports.party_balance(db, cid, party_kind, pid, today)
+
+
+def pending_summary(db: Session, company_id: uuid.UUID) -> PendingSummary:
+    return _pending.summary(db, company_id)
+
+
+def register_pending_extra(key: str, label: str, fn: Callable[[Session, uuid.UUID], int]) -> None:
+    """其他模組（例如子專案 4 的「發票異常」）在待辦摘要的 `extra` 加一項計數。"""
+    _pending.register(key, label, fn)

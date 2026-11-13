@@ -2,12 +2,14 @@
 not_available_in_production（在任何身分檢查與資料庫動作之前）。
 
 - `/api/v1/firm`：事務所端，不帶 `X-Company-Id`，以路徑的 `{firm_id}` 指定事務所並檢查呼叫者
-  是不是成員。寫入走 `CommandPipeline.auth_write`（Origin、帳號速率、CSRF，提交後才寄信）；
-  讀取只需登入（計入帳號速率）。
+  是不是成員（客戶清單 `GET /{firm_id}/clients?sort=&page=` 見 `service.clients`）。寫入走
+  `CommandPipeline.auth_write`（Origin、帳號速率、CSRF，提交後才寄信）；讀取只需登入
+  （計入帳號速率）。
 - `/api/v1/company/engagements`：公司端，在 `X-Company-Id` 的公司範圍內，需要
   `company:manage_engagements`；寫入走 `CommandPipeline.mutate`。
 """
 
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -171,9 +173,24 @@ def read_firm(firm_id: str, account: AccountRow = Reader, db: Session = Db) -> d
     return service.read(db, account, firm_id, clock.utcnow())
 
 
+_PAGE_RE = re.compile(r"[1-9][0-9]{0,5}", re.ASCII)
+
+
 @router.get(f"{FIRM}/{{firm_id}}/clients")
-def list_clients(firm_id: str, account: AccountRow = Reader, db: Session = Db) -> dict[str, Any]:
-    return service.clients(db, account, firm_id)
+def list_clients(
+    firm_id: str,
+    account: AccountRow = Reader,
+    db: Session = Db,
+    sort: str | None = None,
+    page: str | None = None,
+) -> dict[str, Any]:
+    """`?sort=` 不認得的值用「依名稱」；`page` 不是正整數時 422 `query_invalid`。"""
+    number = None
+    if page is not None:
+        if _PAGE_RE.fullmatch(page) is None:
+            raise Problem(422, "query_invalid", "查詢條件不正確")
+        number = int(page)
+    return service.clients(db, account, firm_id, sort=sort, page=number)
 
 
 # --- 公司端 --------------------------------------------------------------------------
