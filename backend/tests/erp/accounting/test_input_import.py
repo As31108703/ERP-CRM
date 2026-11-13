@@ -330,6 +330,32 @@ def test_expense_from_import_row(acc_owner: AccUser, prod_engine: Engine):
     assert res.status_code == 200, res.text
     [back] = _check(owner)["not_in_books"]
     assert back["id"] == row["id"]
+    # 匯入列已經不在（改申報週期去除重複的舊資料）：費用單作廢照常（Task 18 R1-m2）
+    again = owner.create_doc(EXPENSES, body)
+    assert owner.verb(EXPENSES, again, "post").status_code == 200
+    with prod_engine.begin() as conn:
+        conn.execute(text("DELETE FROM acc_input_import_row"))
+    res = owner.verb(EXPENSES, again, "void", {"reason": "記錯了"})
+    assert res.status_code == 200, res.text
+
+
+def test_platform_invoice_without_payouts(
+    erp_app: TestClient, prod_engine: Engine, monkeypatch: pytest.MonkeyPatch
+):
+    """平台的發票、這一期沒有撥款資料（例如刷卡儲值廣告費）：給「記為費用」並提醒（R1-m1）。"""
+    from tests.erp.accounting.closing_helpers import setup_books
+
+    owner = _owner_at(erp_app, prod_engine, monkeypatch)
+    setup_books(owner)
+    body = {"kind": "shopee", "display_name": "蝦皮", "external_shop_id": "SHOP-1"}
+    owner.create_doc(CHANNELS, body)
+    _import(owner, [[SHOPEE_TAX_ID, "AB40000009", "2026-11-20", 2_000, 100]])
+    [row] = _check(owner)["not_in_books"]
+    assert row["explanation"] == (
+        PLATFORM_UNMATCHED_NOTE + "（這一期平台發票的稅額合計 100 元、撥款扣的手續費稅額 0 元）"
+    )
+    [expense] = [a for a in row["actions"] if a["verb"] == "expense"]
+    assert expense["hint"] == PLATFORM_EXPENSE_HINT
 
 
 def test_invoice_date_after_expense_period(acc_owner: AccUser):
@@ -397,6 +423,14 @@ def _pending(engine: Engine) -> list[dict[str, Any]]:
 
 
 PLATFORM_NOTE = "這是平台手續費的發票，撥款入帳時已經記了費用，不要再記為費用；確認撥款後會自動對上"
+PLATFORM_UNMATCHED_NOTE = (
+    "這是平台開的發票，但對不上這一期已確認撥款扣的手續費；請核對撥款資料，"
+    "如果是另外付款的費用（例如刷卡儲值廣告費）再記為費用"
+)
+PLATFORM_EXPENSE_HINT = (
+    "如果這張是撥款已經扣掉的手續費，記為費用會重複記帳；"
+    "只有另外付款的（例如刷卡儲值廣告費）才記為費用"
+)
 
 
 def test_platform_fee_pending_linked(
@@ -453,6 +487,16 @@ def test_platform_fee_pending_linked(
     vat = owner.ok(owner.get(f"{ACC}/vat-periods/11512"))
     assert vat["tables"]["compute"]["rows"][1]["cells"]["amount"] == 152
     assert not [d for d in vat["differences"] if d["kind"] == "input"]
+    # 撥款都確認、手續費都對上了，平台又開一張（刷卡儲值廣告費）：說對不上撥款，給「記為費用」
+    # 並提醒（Task 18 R1-m1）
+    _import(owner, [[SHOPEE_TAX_ID, "AB40000003", "2026-12-02", 1_000, 50]])
+    [extra] = _check(owner)["not_in_books"]
+    assert extra["explanation"] == (
+        PLATFORM_UNMATCHED_NOTE + "（這一期平台發票的稅額合計 202 元、撥款扣的手續費稅額 152 元）"
+    )
+    [expense] = [a for a in extra["actions"] if a["verb"] == "expense"]
+    assert expense["hint"] == PLATFORM_EXPENSE_HINT
+    assert [a["verb"] for a in extra["actions"]] == ["expense", "reject"]
 
 
 def test_missing_reason_after_doc_voided(

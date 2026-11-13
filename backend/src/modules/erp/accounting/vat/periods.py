@@ -17,7 +17,7 @@
 
 import re
 import uuid
-from datetime import date
+from datetime import date, timedelta
 
 from sqlalchemy import text
 from sqlmodel import Session
@@ -54,6 +54,14 @@ def months_of(period: str, cycle: str) -> list[str]:
     if cycle == MONTHLY:
         return [f"{year:04d}{month:02d}"]
     return [f"{year:04d}{month - 1:02d}", f"{year:04d}{month:02d}"]
+
+
+def bounds(period: str, cycle: str) -> tuple[date, date]:
+    """期別的第一天與最後一天。"""
+    year, month = _split(period)
+    first = month if cycle == MONTHLY else month - 1
+    end = date(year + 1, 1, 1) if month == 12 else date(year, month + 1, 1)
+    return date(year, first, 1), end - timedelta(days=1)
 
 
 def next_period(period: str, cycle: str) -> str:
@@ -189,7 +197,7 @@ def rebase_periods(db: Session, company_id: uuid.UUID, cycle: str) -> None:
             f"SELECT id, seller_tax_id, invoice_no, status, GREATEST({inv}, :f) AS target"
             " FROM acc_input_import_row WHERE company_id = :c"
             " ORDER BY seller_tax_id, invoice_no,"
-            " CASE WHEN status IN ('linked', 'rejected') THEN 0 ELSE 1 END, created_at, id"
+            " CASE status WHEN 'linked' THEN 0 WHEN 'rejected' THEN 1 ELSE 2 END, created_at, id"
         ),
         {"c": company_id, "f": first},
     ).all()

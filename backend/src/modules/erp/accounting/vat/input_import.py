@@ -42,12 +42,13 @@ from decimal import Decimal
 from typing import Any
 from urllib.parse import urlencode
 
-from sqlalchemy import BigInteger, Column, Date, select, text, tuple_
+from sqlalchemy import BigInteger, Column, Date, func, select, text, tuple_
 from sqlmodel import Field, Session, SQLModel
 
 from src.core.problem import Problem
 from src.modules.erp.accounting.expense import expenses
-from src.modules.erp.accounting.recon import channel_settlement, fees
+from src.modules.erp.accounting.recon import channel_settlement, fees, payouts
+from src.modules.erp.accounting.recon.entity import PayoutStatementRow
 from src.modules.erp.accounting.vat import input_docs, periods
 from src.modules.erp.accounting.vat.input_docs import InputDocRow
 from src.modules.erp.common import docs, master, routes
@@ -619,15 +620,21 @@ def _row_out(
     status: str,
     doc: InputDocRow | None,
     candidates: list[dict[str, str]],
-    platform_note: str | None = None,
+    platform: "PlatformNote | None" = None,
 ) -> dict[str, Any]:
     actions: list[dict[str, Any]] = []
     explanation = None
     if status == NOT_IN_BOOKS:
-        # 平台手續費的發票：撥款入帳時已經記了費用，「記為費用」會重複入帳（Task 18 I3）
-        explanation = platform_note
-        if platform_note is None and routes.may_run(ctx, f"{expenses.PREFIX}.create"):
-            actions.append({"verb": "expense", "label": "記為費用", "to": _expense_link(row)})
+        # 平台手續費的發票：撥款還會對上時不給「記為費用」（會重複入帳）；對不上撥款的
+        # （例如刷卡儲值的廣告費）才給，並提醒（Task 18 I3、R1-m1）
+        explanation = platform.text if platform is not None else None
+        if (platform is None or not platform.awaiting) and routes.may_run(
+            ctx, f"{expenses.PREFIX}.create"
+        ):
+            action = {"verb": "expense", "label": "記為費用", "to": _expense_link(row)}
+            if platform is not None:
+                action["hint"] = PLATFORM_EXPENSE_HINT
+            actions.append(action)
         if candidates and routes.may_run(ctx, LINK_RECEIPT):
             actions.append({"verb": "link_receipt", "label": "這是進貨"})
         if routes.may_run(ctx, REJECT):
@@ -724,25 +731,75 @@ def _missing_on_platform(
     ]
 
 
+@dataclass(frozen=True)
+class PlatformNote:
+    text: str
+    awaiting: bool  # 還有撥款會對上（不給「記為費用」）
+
+
+PLATFORM_EXPENSE_HINT = (
+    "如果這張是撥款已經扣掉的手續費，記為費用會重複記帳；"
+    "只有另外付款的（例如刷卡儲值廣告費）才記為費用"
+)
+
+
+def _unconfirmed_payouts(
+    db: Session, company_id: uuid.UUID, channel_ids: list[uuid.UUID], period: str
+) -> bool:
+    """這些通路帳號有撥款日落在這一期、還沒確認入帳（或有新版本要重做）的撥款資料。"""
+    cycle = input_docs.cycle_of(db, company_id)
+    start, end = periods.bounds(period, cycle)
+    when = func.coalesce(PayoutStatementRow.payout_date, PayoutStatementRow.period_to)
+    stmt = select(PayoutStatementRow).where(
+        PayoutStatementRow.company_id == company_id,
+        PayoutStatementRow.channel_account_id.in_(channel_ids),  # type: ignore[attr-defined]
+        when <= end,
+    )
+    if period != periods.first_period(db, company_id, cycle):
+        stmt = stmt.where(when >= start)
+    rows = list(db.execute(stmt).scalars())
+    states = payouts.states(db, company_id, rows)
+    return any(
+        states[r.id][0] in (payouts.UNCONFIRMED, payouts.NEEDS_REDO)
+        and periods.default_period(db, company_id, r.payout_date or r.period_to, cycle) == period
+        for r in rows
+    )
+
+
 def _platform_notes(
     db: Session,
     company_id: uuid.UUID,
     period: str,
     rows: list[InputImportRow],
     sellers: set[str],
-) -> dict[str, str]:
-    """平台的統編（公司有那個平台的通路帳號）→ 這一期還沒對上的說明
-    （發票與撥款手續費的稅額合計）。"""
-    out: dict[str, str] = {}
+) -> dict[str, PlatformNote]:
+    """平台的統編（公司有那個平台的通路帳號）→ 這一期還沒對上的說明（發票與撥款手續費的稅額
+    合計）。還有沒連結的手續費或還沒確認的撥款時，說確認撥款後會自動對上；都沒有了還對不上，
+    說對不上撥款的手續費、可能是另外付款的費用（Task 18 R1-m1）。"""
+    out: dict[str, PlatformNote] = {}
     for seller, channel_ids in _platform_sellers(db, company_id).items():
         if seller not in sellers:
             continue
         invoices = sum(r.tax for r in rows if r.seller_tax_id == seller and r.status != REJECTED)
-        pending = sum(p.tax for p in fees.fee_pending(db, company_id, channel_ids, period))
-        out[seller] = (
-            "這是平台手續費的發票，撥款入帳時已經記了費用，不要再記為費用；確認撥款後會自動對上"
-            f"（這一期平台發票的稅額合計 {invoices:,} 元、撥款扣的手續費稅額 {pending:,} 元）"
+        pending = fees.fee_pending(db, company_id, channel_ids, period)
+        totals = (
+            f"（這一期平台發票的稅額合計 {invoices:,} 元、"
+            f"撥款扣的手續費稅額 {sum(p.tax for p in pending):,} 元）"
         )
+        awaiting = any(p.input_doc_id is None for p in pending) or _unconfirmed_payouts(
+            db, company_id, channel_ids, period
+        )
+        if awaiting:
+            text_ = (
+                "這是平台手續費的發票，撥款入帳時已經記了費用，不要再記為費用；確認撥款後會自動對上"
+                + totals
+            )
+        else:
+            text_ = (
+                "這是平台開的發票，但對不上這一期已確認撥款扣的手續費；請核對撥款資料，"
+                "如果是另外付款的費用（例如刷卡儲值廣告費）再記為費用" + totals
+            )
+        out[seller] = PlatformNote(text=text_, awaiting=awaiting)
     return out
 
 
@@ -932,8 +989,12 @@ def _hook_link(ctx: CommandContext, row_id: uuid.UUID, input_doc_id: uuid.UUID) 
 
 
 def _hook_unlink(ctx: CommandContext, row_id: uuid.UUID) -> None:
-    row = _load(ctx, row_id, lock=True)
-    if row.status == LINKED:
+    # 匯入列可能已經不在了（改申報週期時去除重複的舊資料）：費用單作廢照常進行（R1-m2）
+    stmt = select(InputImportRow).where(
+        InputImportRow.company_id == ctx.require_workspace().id, InputImportRow.id == row_id
+    )
+    row = ctx.db.execute(stmt.with_for_update()).scalars().first()
+    if row is not None and row.status == LINKED:
         _set(ctx, row, NOT_IN_BOOKS, None)
 
 

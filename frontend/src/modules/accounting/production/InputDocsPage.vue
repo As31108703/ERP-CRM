@@ -163,6 +163,7 @@ onMounted(async () => {
                   {{ r.invoice_date }} · 未稅 <span class="num">{{ yuan(r.net) }}</span> 元 · 稅額 <span class="num">{{ yuan(r.tax) }}</span> 元 · {{ r.status_label }}
                 </span>
                 <span v-if="r.explanation" class="ppage__meta">{{ r.explanation }}</span>
+                <span v-for="a in rowActions(r).filter((x) => x.to && x.hint)" :key="`hint-${a.verb}`" class="ppage__meta" :data-testid="`input-action-hint-${a.verb}-${r.id}`">{{ a.hint }}</span>
               </div>
               <div class="ppage__actions">
                 <template v-for="a in rowActions(r)" :key="a.verb">

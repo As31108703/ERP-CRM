@@ -642,7 +642,33 @@ def test_cycle_change_rebases_stored_periods(acc_owner: AccUser, prod_engine: En
         s["key"]
         for s in owner.ok(owner.get(f"{ACC}/vat/input-import?vat_period=11511"))["sections"]
     ]
+    # 舊資料裡同一張發票在兩期各有一列（一列不是我們的、較晚的一列已連結）：換回雙月期時
+    # 撞在同一期，留下已連結的那一列（Task 18 R1-m2）
+    with prod_engine.begin() as conn:
+        doc_id = conn.execute(
+            text("SELECT id FROM acc_input_doc WHERE doc_no = 'AB90000001'")
+        ).scalar_one()
+        for period, status, doc, reason, at in (
+            ("11511", "rejected", None, "不是我們的", "2027-01-01T00:00:00Z"),
+            ("11512", "linked", doc_id, None, "2027-01-02T00:00:00Z"),
+        ):
+            conn.execute(
+                text(
+                    "INSERT INTO acc_input_import_row (company_id, id, batch_id, vat_period,"
+                    " seller_tax_id, invoice_no, invoice_date, net, tax, status, input_doc_id,"
+                    " reject_reason, created_at, updated_at)"
+                    " SELECT company_id, gen_random_uuid(), batch_id, :p, seller_tax_id,"
+                    " 'AB90000004', invoice_date, 10, 0, :s, :d, :r, :at, :at"
+                    " FROM acc_input_import_row WHERE invoice_no = 'AB90000003'"
+                ),
+                {"p": period, "s": status, "d": doc, "r": reason, "at": at},
+            )
     # 每個月 → 每兩個月：單月的期別換成雙月期，不會漏算
     _set_cycle(owner, "bimonthly")
-    assert _stored_periods(prod_engine) == (["11512", "11512"], ["11512"])
+    assert _stored_periods(prod_engine) == (["11512", "11512"], ["11512", "11512"])
+    with prod_engine.connect() as conn:
+        kept = conn.execute(
+            text("SELECT status FROM acc_input_import_row WHERE invoice_no = 'AB90000004'")
+        ).all()
+    assert [r[0] for r in kept] == ["linked"]
     assert _compute(prod_engine, company, "11512").input["deductible_tax"] == 150
