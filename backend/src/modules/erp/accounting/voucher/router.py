@@ -468,6 +468,9 @@ def _actions(ctx: CommandContext, row: VoucherRow) -> tuple[dict | None, list[di
         or row.reversed_by_voucher_id is not None
     ):
         return None, []
+    if row.kind == messages.VAT_SETTLEMENT:
+        # 營業稅結轉傳票只能由重新開啟營業稅期沖回（warnings 說明）
+        return None, []
     if row.kind == messages.OPENING:
         # 開帳傳票只能在開帳日整張沖回，不能調整；沖回後到「期初餘額」修改再重新過帳
         slash = messages.slash_date(row.voucher_date)
@@ -517,7 +520,16 @@ def _actions(ctx: CommandContext, row: VoucherRow) -> tuple[dict | None, list[di
 
 
 def _adjust_warning(ctx: CommandContext, row: VoucherRow) -> list[dict[str, str]]:
-    """已過帳、還沒沖回、不是沖回或開帳傳票，卻因為有沖帳而不能調整時的提醒。"""
+    """已過帳、還沒沖回、不是沖回或開帳傳票，卻因為有沖帳而不能調整時的提醒；營業稅結轉傳票
+    說明要到營業稅期重新開啟。"""
+    if (
+        row.status == messages.POSTED
+        and row.kind == messages.VAT_SETTLEMENT
+        and row.reversed_by_voucher_id is None
+    ):
+        return [
+            {"code": corrections.VAT_SETTLEMENT_LOCKED, "label": corrections.VAT_SETTLEMENT_TEXT}
+        ]
     if (
         row.status != messages.POSTED
         or row.kind in (messages.REVERSAL, messages.OPENING)

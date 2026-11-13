@@ -323,6 +323,7 @@ def link_source(
     tax: int,
 ) -> None:
     """把另一張來源單據掛到既有的憑證：自動建立的憑證加上它的金額，其他的只記連結。"""
+    hold_period(ctx.db, row)
     _add_link(ctx, row, source_kind, source_id, source_doc_no, net, tax)
     if merges(row):
         row.net += net
@@ -364,7 +365,13 @@ def create(
         net=net,
         tax=tax,
         deduction_code=deduction_code,
-        vat_period=vat_period or periods.default_period(ctx.db, company_id, doc_date, cycle),
+        # 指定的期別已申報時順延到之後第一個還沒申報的期別（例如撥款晚確認、平台手續費的發票
+        # 所屬期別已申報；施行細則第 29 條：當期未申報的進項憑證可延到以後期別扣抵）
+        vat_period=(
+            periods.open_from(ctx.db, company_id, vat_period, cycle, lock=True)
+            if vat_period
+            else periods.default_period(ctx.db, company_id, doc_date, cycle, lock=True)
+        ),
         source_kind=source_kind,
         source_id=source_id,
         source_doc_no=source_doc_no,
@@ -408,6 +415,7 @@ def _detach(ctx: CommandContext, link: InputDocSourceRow, reason: str) -> InputD
     row = ctx.db.get(InputDocRow, {"company_id": link.company_id, "id": link.input_doc_id})
     if row is None or row.status != ACTIVE:
         return None
+    hold_period(ctx.db, row)
     own = (row.source_kind, row.source_id) == (link.source_kind, link.source_id)
     if not merges(row):
         if own:
@@ -442,8 +450,14 @@ def void_for_source(
     return out
 
 
+def hold_period(db: Session, row: InputDocRow) -> None:
+    """不擋、但以共享鎖讀憑證所屬期別列：來源單據作廢等一定要完成的寫入（Task 10 偏差 4、5）
+    也和標記已申報排隊，標記已申報才看得到這筆變動（準備後的變動檢查擋下，Task 19 I1）。"""
+    periods.is_filed(db, row.company_id, row.vat_period, lock=True)
+
+
 def require_period_open(db: Session, company_id: uuid.UUID, row: InputDocRow) -> None:
-    if periods.is_filed(db, company_id, row.vat_period):
+    if periods.is_filed(db, company_id, row.vat_period, lock=True):
         raise periods.filed_problem(row.vat_period, cycle_of(db, company_id))
 
 
@@ -501,7 +515,7 @@ def _redate(ctx: CommandContext, row: InputDocRow, doc_date: date) -> None:
     row.doc_date = doc_date
     cycle = cycle_of(ctx.db, row.company_id)
     if row.vat_period < periods.period_of(doc_date, cycle):
-        row.vat_period = periods.default_period(ctx.db, row.company_id, doc_date, cycle)
+        row.vat_period = periods.default_period(ctx.db, row.company_id, doc_date, cycle, lock=True)
 
 
 def _auto(
@@ -518,9 +532,22 @@ def _auto(
     source_doc_no: str | None,
     format_code: str = AUTO_FORMAT,
     original_doc_id: uuid.UUID | None = None,
+    strict: bool = False,
 ) -> InputDocRow | None:
     """事件自動建立進項憑證，或掛到同一張發票（同賣方、同號碼）已有的憑證。賣方沒有合法統編時
-    不建立：有傳票時在傳票加提醒，回傳 None。"""
+    不建立：有傳票時在傳票加提醒，回傳 None。
+
+    `strict`（補填供應商發票，事件沒有傳票）：會改到所屬期別已申報的憑證（再補填改了號碼、日期或
+    金額，或掛到已申報期別的同一張發票）時 409 `vat_period_filed`，事件列在入帳待處理（Task 10
+    M8）；重新開啟那一期後再按「重新入帳」。有傳票的事件（進貨入帳等）不在這裡擋，入帳不能因此
+    失敗（Task 10 偏差 4、5），差異在營業稅第 4 步說明。"""
+
+    def guard(row: InputDocRow) -> None:
+        if strict:
+            require_period_open(ctx.db, row.company_id, row)
+        else:
+            hold_period(ctx.db, row)
+
     if doc_no is None or net < 0 or tax < 0:
         return None
     seller_tax_id = _valid_tax_id(seller)
@@ -535,16 +562,20 @@ def _auto(
         assert mine is not None
         if existing is not None and existing.id == mine.id:
             # 同一張發票再補填一次（例如改日期）：更新這張來源的金額
+            single = len(links_of(ctx.db, mine)) == 1
+            if (link.net, link.tax) != (net, tax) or (single and mine.doc_date != doc_date):
+                guard(mine)
             if merges(mine):
                 mine.net += net - link.net
                 mine.tax += tax - link.tax
             link.net, link.tax = net, tax
             ctx.db.add(link)
-            if len(links_of(ctx.db, mine)) == 1:
+            if single:
                 _redate(ctx, mine, doc_date)
             _touch(ctx, mine)
             ctx.db.flush()
             return mine
+        guard(mine)
         if existing is None and merges(mine) and len(links_of(ctx.db, mine)) == 1:
             # 改號碼、這張憑證只有這一張來源：直接改號碼，不另建
             mine.doc_no, mine.seller_tax_id = doc_no, seller_tax_id
@@ -557,6 +588,7 @@ def _auto(
             return mine
         _detach(ctx, link, f"{source_label(source_kind, source_doc_no)} 改了發票號碼")
     if existing is not None:
+        guard(existing)
         link_source(ctx, existing, source_kind, source_id, source_doc_no, net, tax)
         return existing
     return create(
@@ -760,6 +792,7 @@ def on_supplier_invoice_set(
         source_kind=ReceiptRow.__tablename__,
         source_id=receipt.id,
         source_doc_no=receipt.doc_no,
+        strict=True,
     )
     if row is not None:
         pending_allowances(ctx, receipt.id, row)
@@ -843,7 +876,7 @@ def _period(db: Session, company_id: uuid.UUID, value: object, doc_date: date) -
         raise _invalid("申報期別的格式不正確，例如 11512（115 年 11–12 月）")
     if period < periods.period_of(doc_date, cycle):
         raise _invalid("申報期別不能早於憑證日期所在的期別（只能延後扣抵）")
-    if periods.is_filed(db, company_id, period):
+    if periods.is_filed(db, company_id, period, lock=True):
         raise periods.filed_problem(period, cycle)
     return period
 
@@ -948,7 +981,7 @@ def create_command(
         deduction_code=deduction,
         vat_period=vat_period,
     )
-    if periods.is_filed(ctx.db, company_id, row.vat_period):
+    if periods.is_filed(ctx.db, company_id, row.vat_period, lock=True):
         raise periods.filed_problem(row.vat_period, cycle_of(ctx.db, company_id))
     return str(row.id)
 

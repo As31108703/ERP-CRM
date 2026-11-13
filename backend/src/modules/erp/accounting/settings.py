@@ -8,6 +8,8 @@
 - `vat_cycle`：營業稅申報週期，`bimonthly`（每兩個月一期）或 `monthly`（零稅率營業人申請按月）。
 - `require_review_before_close`：月結前傳票必須經記帳士確認。
 - `opening_skipped`：期初餘額選擇「從今天開始，沒有期初餘額」（由期初的命令設定）。
+- 營業稅申報人資料（`VAT_FILER_FIELDS`，Task 19）：稅籍編號、縣市別、自行或委任申報、申報人
+  身分證統一編號、姓名、電話、代理申報人登錄字號；401 申報書檔與進銷項媒體檔的表頭用。
 
 設定列由 `module` 登記的建立公司掛鉤寫入（`create_for_company`），與建立公司同一個交易。
 """
@@ -40,6 +42,28 @@ VAT_CYCLE_LABELS = {
 }
 
 
+# 401 的「自行或委任申報註記」（作業要點第十九點：1 本事業或關係企業職員申報、2 依法得執行
+# 報稅業務者申報）
+FILER_SELF = "1"
+FILER_AGENT = "2"
+VAT_FILER_MODE_LABELS = {
+    FILER_SELF: "自行申報（公司或關係企業的職員）",
+    FILER_AGENT: "委任申報（會計師、記帳士等）",
+}
+# 營業稅申報人資料的欄位（401 申報書檔與媒體檔的表頭；都可以空白）
+VAT_FILER_FIELDS = (
+    "vat_tax_registration_no",
+    "vat_county_code",
+    "vat_filer_mode",
+    "vat_filer_id",
+    "vat_filer_name",
+    "vat_filer_phone_area",
+    "vat_filer_phone",
+    "vat_filer_phone_ext",
+    "vat_agent_registration_no",
+)
+
+
 class AccSettingRow(SQLModel, table=True):
     __tablename__ = "acc_company_setting"
 
@@ -49,6 +73,15 @@ class AccSettingRow(SQLModel, table=True):
     vat_cycle: str = BIMONTHLY
     require_review_before_close: bool = False
     opening_skipped: bool = False
+    vat_tax_registration_no: str | None = None
+    vat_county_code: str | None = None
+    vat_filer_mode: str | None = None
+    vat_filer_id: str | None = None
+    vat_filer_name: str | None = None
+    vat_filer_phone_area: str | None = None
+    vat_filer_phone: str | None = None
+    vat_filer_phone_ext: str | None = None
+    vat_agent_registration_no: str | None = None
     row_version: int = 1
     updated_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
 
@@ -56,7 +89,16 @@ class AccSettingRow(SQLModel, table=True):
 # 稽核紀錄記錄這些欄位的前後值；目標名詞給「操作紀錄」的句子用
 audit.register_table(
     AccSettingRow.__tablename__,
-    ("fiscal_start_month", "vat_cycle", "require_review_before_close", "opening_skipped"),
+    # 申報人的身分證統一編號與電話不記前後值（個人資料）
+    (
+        "fiscal_start_month",
+        "vat_cycle",
+        "require_review_before_close",
+        "opening_skipped",
+        "vat_tax_registration_no",
+        "vat_county_code",
+        "vat_filer_mode",
+    ),
 )
 audit.register_target("accounting_setting", "會計設定")
 

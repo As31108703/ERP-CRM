@@ -150,7 +150,10 @@ def test_refund_case(acc_owner: AccUser, prod_engine: Engine):
     _doc(acc_owner, "AB00000001", 1_200_000, 60_000)
     result = _compute(prod_engine, company, carry_forward_in=3_000)
     assert (result.output["total_tax"], result.input["deductible_tax"]) == (49_000, 60_000)
-    assert (result.payable, result.refundable, result.carry_forward_out) == (0, 14_000, 14_000)
+    # 112 = 14,000；113 = 零稅率 200,000 × 5% = 10,000；114 = min(112, 113)；115 = 112 − 114
+    # （Task 19 修正波次 1：申報留抵不再全數累積留抵）
+    assert (result.payable, result.refundable) == (0, 14_000)
+    assert (result.refund_limit, result.refund, result.carry_forward_out) == (10_000, 10_000, 4_000)
 
 
 def test_no_source_registered(acc_owner: AccUser, prod_engine: Engine):
@@ -441,7 +444,8 @@ def test_prepare_requires_locked_months_and_reopen_check(
     data = _vat(owner, "11512")
     assert (data["status"], data["status_label"]) == ("prepared", "準備完成")
     assert _step(data, "compute")["status"] == "done"
-    assert [a["verb"] for a in data["actions"]] == ["prepare"]
+    # Task 19 登記了標記已申報：準備完成後多了這個動作
+    assert [a["verb"] for a in data["actions"]] == ["prepare", "mark_filed"]
     # 準備後月份又重開：期別仍是準備完成，但第 5 步提醒再準備一次
     assert reopen(owner, DEC).status_code == 200
     compute_step = _step(_vat(owner, "11512"), "compute")
@@ -478,7 +482,7 @@ def test_prepare_requires_locked_months_and_reopen_check(
     res = owner.patch(ACC_SETTINGS, {"vat_cycle": "monthly"}, record_version=version)
     assert error(res) == (409, "vat_period_filed")
     assert error(_prepare(owner, "11512", {"carry_forward_in": 0})) == (409, "vat_period_filed")
-    assert _vat(owner, "11512")["actions"] == []
+    assert [a["verb"] for a in _vat(owner, "11512")["actions"]] == ["reopen"]
     assert _step(_vat(owner, "11512"), "filing")["status"] == "done"
     prompt = "這個月份的 401 已經申報，重開後的變動可能需要更正申報"
     assert reopen(owner, DEC, ack=True).status_code == 200

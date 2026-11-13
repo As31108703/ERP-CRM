@@ -924,6 +924,18 @@ export interface AccSettingsOut {
   row_version: number;
   fiscal_year_locked: boolean;
   vat_cycle_locked: boolean;
+  /** 營業稅申報人資料（401 申報書檔與媒體檔的表頭；沒填是 null）。 */
+  vat_tax_registration_no?: string | null;
+  vat_county_code?: string | null;
+  vat_county_label?: string | null;
+  vat_filer_mode?: string | null;
+  vat_filer_mode_label?: string | null;
+  vat_filer_id?: string | null;
+  vat_filer_name?: string | null;
+  vat_filer_phone_area?: string | null;
+  vat_filer_phone?: string | null;
+  vat_filer_phone_ext?: string | null;
+  vat_agent_registration_no?: string | null;
 }
 
 /** 工作流程卡片的一步（月結、營業稅、年結、開帳）。 */

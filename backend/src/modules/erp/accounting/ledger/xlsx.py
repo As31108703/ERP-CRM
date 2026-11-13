@@ -1,6 +1,6 @@
 """帳簿與報表的 Excel 匯出（openpyxl）。
 
-`render(title, header, columns, rows) -> bytes`：
+`render(title, header, columns, rows) -> bytes`（多個工作表用 `render_sheets(header, sheets)`）：
 - `header`：`{company, tax_id, period, printed_at, printed_by}`（白話文字）；
 - `columns`：`[{key, label, numeric}]`；
 - `rows`：`[{cells: {欄位鍵: 值}, level?, kind?}]`；`level` 是第一欄的縮排，`kind` 為
@@ -33,11 +33,13 @@ def printed_line(header: dict[str, Any]) -> str:
     return f"列印時間：{header.get('printed_at', '')}　列印者：{header.get('printed_by', '')}"
 
 
-def render(
-    title: str, header: dict[str, Any], columns: list[dict[str, Any]], rows: list[dict[str, Any]]
-) -> bytes:
-    book = Workbook()
-    sheet = book.active
+def _write(
+    sheet: Any,
+    title: str,
+    header: dict[str, Any],
+    columns: list[dict[str, Any]],
+    rows: list[dict[str, Any]],
+) -> None:
     sheet.title = xlsx_text.sheet_title(title)
     sheet.append([company_line(header)])
     sheet.append([title])
@@ -70,6 +72,23 @@ def render(
     for i, c in enumerate(columns, start=1):
         letter = sheet.cell(row=6, column=i).column_letter
         sheet.column_dimensions[letter].width = 16 if c.get("numeric") else 24
+
+
+def render(
+    title: str, header: dict[str, Any], columns: list[dict[str, Any]], rows: list[dict[str, Any]]
+) -> bytes:
+    return render_sheets(header, [(title, columns, rows)])
+
+
+def render_sheets(
+    header: dict[str, Any],
+    sheets: list[tuple[str, list[dict[str, Any]], list[dict[str, Any]]]],
+) -> bytes:
+    """多個工作表（每個 `(名稱, columns, rows)`，版面與 `render` 相同）。"""
+    book = Workbook()
+    for i, (title, columns, rows) in enumerate(sheets):
+        sheet = book.active if i == 0 else book.create_sheet()
+        _write(sheet, title, header, columns, rows)
     buf = io.BytesIO()
     book.save(buf)
     return buf.getvalue()

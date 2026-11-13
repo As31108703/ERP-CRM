@@ -245,6 +245,14 @@ _ALL = (
         "用留抵稅額抵繳 {amount} 元",
     ),
     _role(
+        "vat_refund_receivable",
+        "應收退稅款",
+        ASSET,
+        "營業稅申報後國稅局要退還的稅款（零稅率銷售或買固定資產溢付的稅額）。",
+        "營業稅應退稅款 {amount} 元",
+        "收到營業稅退稅 {amount} 元",
+    ),
+    _role(
         "notes_payable",
         "應付票據",
         LIABILITY,

@@ -56,7 +56,9 @@ def test_template_matches_official():
         assert (codes["wip"], codes["inventory_semi"]) == ("1237-01", "1237-02")
         assert (codes["other_expense"], codes["rounding"]) == ("6134-01", "6134-02")
         assert len(set(codes.values())) == len(codes)
-        assert [a.code for a in module.SUB_ACCOUNTS][:2] == ["1237-01", "1237-02"]
+        assert [a.code for a in module.SUB_ACCOUNTS][:3] == ["1213-01", "1237-01", "1237-02"]
+        # 營業稅應退稅款（Task 19 修正波次 1）：官方表沒有，放在其他應收款—其他之下
+        assert codes["vat_refund_receivable"] == "1213-01"
         assert (codes["input_vat"], codes["output_vat"], codes["vat_payable"]) == (
             "1268",
             "2204",

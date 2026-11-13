@@ -11,7 +11,8 @@
 `tax_types` 是稅別（`core.tax.TAX_TYPE_LABELS`，與單據、商品接受的稅別同一份定義）。
 `replenish_kinds` 是補貨方式（`items.REPLENISH_LABELS`，與商品接受的補貨方式同一份定義）。
 `vat_cycles` 是營業稅申報週期（`accounting.settings.VAT_CYCLE_LABELS`，與會計設定接受的值同一份
-定義）。
+定義）。`vat_counties` 是營業稅申報書的縣市別代號（`accounting.vat.counties.COUNTY_LABELS`，作業要點
+附件七的法規列舉）；`vat_filer_modes` 是自行或委任申報（`settings.VAT_FILER_MODE_LABELS`）。
 `account_roles` 是會計科目的系統角色（`accounting.coa.roles.ROLES`，依宣告順序）；
 `normal_sides` 是科目的正常餘額方向（`roles.NORMAL_SIDE_LABELS`）。
 `voucher_statuses`、`voucher_review_statuses`、`voucher_kinds` 是傳票的狀態、確認狀態與種類
@@ -38,8 +39,9 @@ from src.modules.erp.accounting.coa import roles as account_roles
 from src.modules.erp.accounting.expense import expenses
 from src.modules.erp.accounting.ledger import books as ledger_books
 from src.modules.erp.accounting.recon import payouts
-from src.modules.erp.accounting.settings import VAT_CYCLE_LABELS
+from src.modules.erp.accounting.settings import VAT_CYCLE_LABELS, VAT_FILER_MODE_LABELS
 from src.modules.erp.accounting.vat import input_docs
+from src.modules.erp.accounting.vat.counties import COUNTY_LABELS
 from src.modules.erp.accounting.voucher import messages as voucher_messages
 from src.modules.erp.inventory import bundles, items
 from src.modules.erp.sales import channels
@@ -73,6 +75,8 @@ def read_options(ctx: CommandContext = Depends(company_read("company:read"))) ->
         "vat_cycles": [
             {"value": value, "label": label} for value, label in VAT_CYCLE_LABELS.items()
         ],
+        "vat_counties": voucher_messages.options(COUNTY_LABELS),
+        "vat_filer_modes": voucher_messages.options(VAT_FILER_MODE_LABELS),
         "account_roles": account_roles.options(),
         "normal_sides": [
             {"value": value, "label": label}

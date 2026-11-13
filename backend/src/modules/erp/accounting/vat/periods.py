@@ -8,8 +8,10 @@
 - `months_of(period, cycle)`：期別包含的月份 `["YYYYMM", …]`；
 - `due_date(period, cycle)`：申報期限（次期開始的 15 日）；
 - `next_period(period, cycle)`、`parse(value, cycle)`、`label(period, cycle)`；
-- `is_filed(db, company_id, period)`：期別是否已申報（`acc_vat_period.status = 'filed'`）；
+- `is_filed(db, company_id, period, *, lock)`：期別是否已申報（`acc_vat_period.status = 'filed'`；
+  寫入路徑用 `lock=True` 加共享鎖）；
 - `first_period(db, company_id, cycle)`：公司的第一個營業稅期（開帳日所屬的期別）；
+- `open_from(db, company_id, period, cycle)`：`period` 起第一個還沒申報的期別；
 - `default_period(db, company_id, d, cycle)`：憑證預設的所屬期別：日期所屬期別已申報時順延到
   第一個還沒申報的期別（營業稅法施行細則第 29 條：當期未申報的進項憑證可延到以後期別扣抵）；
   早於公司第一個營業稅期的日期（開帳前的發票）放在第一期。
@@ -123,16 +125,15 @@ def first_period(db: Session, company_id: uuid.UUID, cycle: str) -> str:
 # --- 已申報的期別（acc_vat_period） ----------------------------------------------------------
 
 
-def is_filed(db: Session, company_id: uuid.UUID, period: str) -> bool:
-    return bool(
-        db.execute(
-            text(
-                "SELECT EXISTS (SELECT 1 FROM acc_vat_period"
-                " WHERE company_id = :c AND period = :p AND status = 'filed')"
-            ),
-            {"c": company_id, "p": period},
-        ).scalar_one()
-    )
+def is_filed(db: Session, company_id: uuid.UUID, period: str, *, lock: bool = False) -> bool:
+    """期別是否已申報。`lock=True`（進項憑證的寫入路徑）時以共享鎖（FOR SHARE）讀期別列：
+    標記已申報（FOR UPDATE）會等這筆寫入結束，再看到它的變動（Task 19 I1）。期別還沒有資料列時
+    不鎖（那一期要先準備完成才能申報，準備之後的變動由準備後的變動檢查擋下）。"""
+    sql = "SELECT status FROM acc_vat_period WHERE company_id = :c AND period = :p"
+    if lock:
+        sql += " FOR SHARE"
+    status = db.execute(text(sql), {"c": company_id, "p": period}).scalar()
+    return status == "filed"
 
 
 def filed_problem(period: str, cycle: str) -> Problem:
@@ -145,11 +146,20 @@ def filed_problem(period: str, cycle: str) -> Problem:
     )
 
 
-def default_period(db: Session, company_id: uuid.UUID, d: date, cycle: str) -> str:
-    period = max(period_of(d, cycle), first_period(db, company_id, cycle))
+def default_period(
+    db: Session, company_id: uuid.UUID, d: date, cycle: str, *, lock: bool = False
+) -> str:
+    start = max(period_of(d, cycle), first_period(db, company_id, cycle))
+    return open_from(db, company_id, start, cycle, lock=lock)
+
+
+def open_from(
+    db: Session, company_id: uuid.UUID, period: str, cycle: str, *, lock: bool = False
+) -> str:
+    """`period` 起第一個還沒申報的期別（`lock` 見 `is_filed`）。"""
     # 已申報的期別不再放進新的憑證；最多順延 10 年（施行細則第 29 條的扣抵年限）
     for _ in range(12 * 10):
-        if not is_filed(db, company_id, period):
+        if not is_filed(db, company_id, period, lock=lock):
             return period
         period = next_period(period, cycle)
     return period

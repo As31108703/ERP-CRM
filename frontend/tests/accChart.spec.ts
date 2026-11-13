@@ -53,6 +53,14 @@ const OPTIONS = {
     { value: "bimonthly", label: "每兩個月（後端）" },
     { value: "monthly", label: "每個月（後端）" },
   ],
+  vat_counties: [
+    { value: "A", label: "臺北市（後端）" },
+    { value: "F", label: "新北市（後端）" },
+  ],
+  vat_filer_modes: [
+    { value: "1", label: "自行申報（後端）" },
+    { value: "2", label: "委任申報（後端）" },
+  ],
   normal_sides: [
     { value: "debit", label: "借方（後端）" },
     { value: "credit", label: "貸方（後端）" },
@@ -376,6 +384,56 @@ describe("chart of accounts", () => {
     expect(header(patch, "If-Match-Record")).toBe("3");
   });
 
+  it("settings edits the VAT filer data and sends only changes", async () => {
+    const fetchMock = stubApi(
+      base("owner", {
+        "/api/v1/accounting/settings": {
+          coa_template: "tw-112",
+          fiscal_start_month: 1,
+          vat_cycle: "bimonthly",
+          require_review_before_close: false,
+          opening_skipped: false,
+          row_version: 4,
+          fiscal_year_locked: false,
+          vat_cycle_locked: false,
+          vat_tax_registration_no: null,
+          vat_county_code: null,
+          vat_filer_mode: "1",
+          vat_filer_mode_label: "自行申報（後端）",
+          vat_filer_id: null,
+          vat_filer_name: "王小明",
+          vat_filer_phone_area: null,
+          vat_filer_phone: null,
+          vat_filer_phone_ext: null,
+          vat_agent_registration_no: null,
+        },
+        "PATCH /api/v1/accounting/settings": { result: null },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/accounting/settings");
+    // 縣市別與申報方式的選項來自後端
+    expect(wrapper.findAll("[data-testid=accset-county] option").map((o) => o.text())).toEqual(["（還沒選）", "臺北市（後端）", "新北市（後端）"]);
+    expect((wrapper.get("[data-testid=accset-filer-name]").element as HTMLInputElement).value).toBe("王小明");
+    // 自行申報不用填代理申報人登錄字號；改成委任才出現
+    expect(wrapper.find("[data-testid=accset-agent-no]").exists()).toBe(false);
+    await wrapper.get("[data-testid=accset-tax-reg]").setValue(" 123456789 ");
+    await wrapper.get("[data-testid=accset-county]").setValue("F");
+    await wrapper.get("[data-testid=accset-filer-mode]").setValue("2");
+    await wrapper.get("[data-testid=accset-agent-no]").setValue("(99)台財稅登字第 1 號");
+    await wrapper.get("[data-testid=accset-filer-name]").setValue("");
+    await wrapper.get("[data-testid=accset-form]").trigger("submit");
+    await settle();
+    const [patch] = callsTo(fetchMock, "/api/v1/accounting/settings", "PATCH");
+    expect(bodyOf(patch)).toEqual({
+      vat_tax_registration_no: "123456789",
+      vat_county_code: "F",
+      vat_filer_mode: "2",
+      vat_filer_name: null,
+      vat_agent_registration_no: "(99)台財稅登字第 1 號",
+    });
+    expect(header(patch, "If-Match-Record")).toBe("4");
+  });
+
   it("settings read-only for roles without accounting:settings", async () => {
     const view = { ...roleView("bookkeeper", C1, "csrf-view", ACC_MODULES), permissions: ["accounting:read", "company:read"] };
     stubApi(
@@ -387,6 +445,7 @@ describe("chart of accounts", () => {
     const { wrapper } = await mountApp("/erp/accounting/settings");
     expect(wrapper.find("[data-testid=accset-save]").exists()).toBe(false);
     expect((wrapper.get("[data-testid=accset-vat-cycle]").element as HTMLSelectElement).disabled).toBe(true);
+    expect((wrapper.get("[data-testid=accset-tax-reg]").element as HTMLInputElement).disabled).toBe(true);
     expect(wrapper.find("[data-testid=accset-opening-skipped]").exists()).toBe(true);
     // 後端沒給名稱時不露出內部代碼
     expect(wrapper.get("[data-testid=accset-coa]").text()).not.toContain("tw-117");

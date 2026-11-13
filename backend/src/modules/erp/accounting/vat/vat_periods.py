@@ -6,8 +6,8 @@
 
 **一期**（`detail_out`）：`steps`（WorkflowStep，key 依序 `months`、`output`、`input`、
 `differences`、`compute`、`files`、`filing`）、`notices`（`VatResult.notices` 依步驟）、
-`tables`（`output`、`input`、`compute` 三步的數字表）、`differences`、`files`（申報檔，
-Task 19 提供）、`needs_carry_forward_in`（只有第一期）、`actions`（依狀態與權限）、
+`tables`（`output`、`input`、`compute` 三步的數字表）、`differences`、`files`（準備完成後的
+四個下載檔，`vat.files`）、`needs_carry_forward_in`（只有第一期）、`actions`（依狀態與權限）、
 `result: {source_registered, mixed_exempt}`。
 `open` 的期別即時試算；`prepared`／`filed` 顯示準備當時的結果快照。
 
@@ -28,7 +28,7 @@ import uuid
 from datetime import date, datetime
 from typing import Any
 
-from sqlalchemy import BigInteger, Column, Date, select
+from sqlalchemy import BigInteger, Column, Date, LargeBinary, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlmodel import Field, Session, SQLModel
 
@@ -37,6 +37,7 @@ from src.core.problem import Problem
 from src.modules.erp.accounting.closing import month as closing_month
 from src.modules.erp.accounting.vat import compute as vat_compute
 from src.modules.erp.accounting.vat import differences as vat_differences
+from src.modules.erp.accounting.vat import files as vat_files
 from src.modules.erp.accounting.vat import input_docs, input_import, periods
 from src.modules.erp.accounting.vat.compute import VatResult
 from src.modules.erp.accounting.voucher import periods as gl_periods
@@ -86,6 +87,8 @@ class VatPeriodRow(SQLModel, table=True):
     filed_by: uuid.UUID | None = None
     filing_ref: str | None = None
     settlement_voucher_id: uuid.UUID | None = None
+    # 標記已申報時的進銷項媒體檔（Task 19 m2）
+    media_snapshot: bytes | None = Field(default=None, sa_column=Column(LargeBinary))
     row_version: int = 1
     created_at: datetime = master.tz(nullable=False)  # type: ignore[assignment]
     updated_at: datetime = master.tz(nullable=False)  # type: ignore[assignment]
@@ -116,13 +119,21 @@ def resolve(db: Session, company_id: uuid.UUID, value: object) -> str:
 
 
 def row_of(
-    db: Session, company_id: uuid.UUID, period: str, *, lock: bool = False
+    db: Session,
+    company_id: uuid.UUID,
+    period: str,
+    *,
+    lock: bool = False,
+    share: bool = False,
 ) -> VatPeriodRow | None:
+    """`lock`：FOR UPDATE；`share`：FOR SHARE（只要它在這個交易期間不被改）。"""
     stmt = select(VatPeriodRow).where(
         VatPeriodRow.company_id == company_id, VatPeriodRow.period == period
     )
     if lock:
         stmt = stmt.with_for_update()
+    elif share:
+        stmt = stmt.with_for_update(read=True)
     return db.execute(stmt.execution_options(populate_existing=True)).scalars().first()
 
 
@@ -351,6 +362,10 @@ def _compute_step(status: str, result: VatResult, stale: list[str]) -> dict[str,
     why = "銷項稅額減掉進項稅額與上期留抵，算出這一期要繳或留抵的稅"
     if result.payable:
         summary = f"本期應繳 {_yuan(result.payable)} 元"
+    elif result.refund:
+        summary = f"本期應退 {_yuan(result.refund)} 元"
+        if result.carry_forward_out:
+            summary += f"，累積留抵 {_yuan(result.carry_forward_out)} 元"
     elif result.refundable:
         summary = f"本期留抵 {_yuan(result.refundable)} 元"
     else:
@@ -446,6 +461,8 @@ def _tables(result: VatResult) -> dict[str, Any]:
         ("108", "上期累積留抵稅額", result.carry_forward_in),
         ("111", "本期應實繳稅額", result.payable),
         ("112", "本期申報留抵稅額", result.refundable),
+        ("113", "得退稅限額合計", result.refund_limit),
+        ("114", "本期應退稅額", result.refund),
         ("115", "本期累積留抵稅額", result.carry_forward_out),
     ]
     compute = {
@@ -488,9 +505,31 @@ def _actions(
     return out
 
 
-def files_out(ctx: CommandContext, period: str, row: VatPeriodRow | None) -> list[dict[str, Any]]:
-    """申報檔的下載（Task 19 提供；這裡先回空清單）。"""
-    return []
+def files_out(
+    ctx: CommandContext, period: str, row: VatPeriodRow | None, result: VatResult
+) -> list[dict[str, Any]]:
+    """申報檔的下載（準備完成或已申報的期別才有；兼營時沒有 401 申報書檔，`vat_files.entries`）。"""
+    if status_of(row) == OPEN:
+        return []
+    return vat_files.entries(
+        ctx.require_workspace().tax_id or "", period, mixed_exempt=result.mixed_exempt
+    )
+
+
+def _files_notices(ctx: CommandContext, status: str, result: VatResult) -> list[dict[str, str]]:
+    """第 6 步的提醒：申報人資料還沒填、兼營要用 403、申報書有負數欄位。"""
+    if status == OPEN:
+        return []
+    out: list[dict[str, str]] = []
+    company_id = ctx.require_workspace().id
+    missing = vat_files.missing_filer(ctx.db, company_id)
+    if missing:
+        out.append({"step": "files", "text": vat_files.missing_notice(missing)})
+    if result.mixed_exempt:
+        out.append({"step": "files", "text": vat_files.MIXED_EXEMPT_NOTICE})
+    elif vat_files.negative_codes(result):
+        out.append({"step": "files", "text": vat_files.NEGATIVE_NOTICE})
+    return out
 
 
 def detail_out(ctx: CommandContext, period: str) -> dict[str, Any]:
@@ -520,12 +559,12 @@ def detail_out(ctx: CommandContext, period: str) -> dict[str, Any]:
         {
             "cycle": cycle,
             "steps": steps,
-            "notices": result.tagged_notices(),
+            "notices": result.tagged_notices() + _files_notices(ctx, status, result),
             "tables": _tables(result),
             "differences": [
                 {**i, "kind_label": vat_differences.KIND_LABELS[i["kind"]]} for i in items
             ],
-            "files": files_out(ctx, period, row),
+            "files": files_out(ctx, period, row, result),
             "needs_carry_forward_in": period == periods.first_period(ctx.db, company_id, cycle),
             "carry_forward_in": result.carry_forward_in,
             "actions": _actions(ctx, row, result, months["status"] == "done"),
