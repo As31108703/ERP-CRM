@@ -162,7 +162,7 @@ MESSAGES = {
     "duplicate_in_file": "發票 {value} 在這份檔案裡出現了不只一次，請略過重複的列",
     "date_other_period": "發票日期 {value} 不在這一期（{period_label}），請確認匯入時選的期別",
     "buyer_not_us": "買方統一編號是 {value}，不是本公司的統一編號，可能不是我們的發票",
-    "row_existing": "這張發票之前已經匯入過，這次會更新它的資料",
+    "row_existing": "這張發票之前已經匯入在 {period_label}，{action}",
     "row_handled": "這張發票之前已經處理過（{status_label}），這次不會改它",
 }
 
@@ -261,6 +261,24 @@ def _existing_rows(
     return {(r.seller_tax_id, r.invoice_no): r for r in db.execute(stmt).scalars()}
 
 
+def _other_periods(
+    db: Session, company_id: uuid.UUID, period: str, keys: set[tuple[str, str]]
+) -> dict[tuple[str, str], InputImportRow]:
+    """同一張發票（賣方統編, 號碼）已經匯入在其他期別的列。"""
+    if not keys:
+        return {}
+    stmt = select(InputImportRow).where(
+        InputImportRow.company_id == company_id,
+        InputImportRow.vat_period != period,
+        tuple_(InputImportRow.seller_tax_id, InputImportRow.invoice_no).in_(sorted(keys)),
+    )
+    return {(r.seller_tax_id, r.invoice_no): r for r in db.execute(stmt).scalars()}
+
+
+UPDATE_ACTION = "這次會更新它的資料"
+OTHER_PERIOD_ACTION = "這次不會在這一期重複匯入；要處理請到那一期"
+
+
 def _precheck(
     ctx: CommandContext, batch: ImpBatchRow, rows: list[NormalizedRow]
 ) -> list[RowResult]:
@@ -269,10 +287,16 @@ def _precheck(
     cycle = input_docs.cycle_of(ctx.db, company.id)
     label = periods.label(period, cycle)
     existing = _existing_rows(ctx.db, company.id, period)
+    parsed_all = [_parse(row.values) for row in rows]
+    others = _other_periods(
+        ctx.db,
+        company.id,
+        period,
+        {(p.seller_tax_id, p.invoice_no) for p, _e in parsed_all if p is not None},
+    )
     seen: set[tuple[str, str]] = set()
     out: list[RowResult] = []
-    for row in rows:
-        parsed, problem = _parse(row.values)
+    for row, (parsed, problem) in zip(rows, parsed_all, strict=True):
         if parsed is None:
             assert problem is not None
             code, field, value = problem
@@ -292,7 +316,16 @@ def _precheck(
                 params = {"status_label": STATUS_LABELS[found.status]}
                 out.append(RowResult(row.row_no, "existing", "row_handled", params))
             else:
-                out.append(RowResult(row.row_no, "existing", "row_existing", {}))
+                params = {"period_label": label, "action": UPDATE_ACTION}
+                out.append(RowResult(row.row_no, "existing", "row_existing", params))
+            continue
+        other = others.get(key)
+        if other is not None:
+            params = {
+                "period_label": periods.label(other.vat_period, cycle),
+                "action": OTHER_PERIOD_ACTION,
+            }
+            out.append(RowResult(row.row_no, "existing", "row_existing", params))
             continue
         if periods.period_of(parsed.invoice_date, cycle) != period:
             params = {"value": parsed.invoice_date.isoformat(), "period_label": label}
@@ -409,6 +442,18 @@ def _link_platform_fees(
     return linked
 
 
+def _rematch(ctx: CommandContext, platform_kind: str, period: str) -> None:
+    """撥款入帳新增了手續費待對應（確認或重做）：這一期已經匯入的平台發票重新比對（同一個命令
+    交易；Task 18 I3）。"""
+    if channel_settlement.PLATFORM_TAX_IDS.get(platform_kind) is None:
+        return
+    company_id = ctx.require_workspace().id
+    _link_platform_fees(ctx, period, _existing_rows(ctx.db, company_id, period, lock=True))
+
+
+fees.register_pending_hook(_rematch)
+
+
 def _set(ctx: CommandContext, row: InputImportRow, status: str, doc_id: uuid.UUID | None) -> None:
     row.status = status
     row.input_doc_id = doc_id
@@ -431,9 +476,14 @@ def _commit(ctx: CommandContext, batch: ImpBatchRow, rows: list[ImpRowRow]) -> C
         if parsed is None:
             raise RuntimeError("確認時的資料與預檢不同")
         parsed_rows.append(parsed)
-    found = _docs_for(ctx.db, company_id, {(p.seller_tax_id, p.invoice_no) for p in parsed_rows})
+    keys = {(p.seller_tax_id, p.invoice_no) for p in parsed_rows}
+    found = _docs_for(ctx.db, company_id, keys)
+    others = _other_periods(ctx.db, company_id, period, keys)
     for p in parsed_rows:
         key = (p.seller_tax_id, p.invoice_no)
+        if key in others:
+            # 同一張發票已經匯入在其他期別：不重複記錄（預檢已提示）
+            continue
         row = existing.get(key)
         if row is not None and row.status in (REJECTED, LINKED):
             continue
@@ -569,11 +619,14 @@ def _row_out(
     status: str,
     doc: InputDocRow | None,
     candidates: list[dict[str, str]],
+    platform_note: str | None = None,
 ) -> dict[str, Any]:
     actions: list[dict[str, Any]] = []
     explanation = None
     if status == NOT_IN_BOOKS:
-        if routes.may_run(ctx, f"{expenses.PREFIX}.create"):
+        # 平台手續費的發票：撥款入帳時已經記了費用，「記為費用」會重複入帳（Task 18 I3）
+        explanation = platform_note
+        if platform_note is None and routes.may_run(ctx, f"{expenses.PREFIX}.create"):
             actions.append({"verb": "expense", "label": "記為費用", "to": _expense_link(row)})
         if candidates and routes.may_run(ctx, LINK_RECEIPT):
             actions.append({"verb": "link_receipt", "label": "這是進貨"})
@@ -603,19 +656,55 @@ def _row_out(
     return out
 
 
+def _all_keys(db: Session, company_id: uuid.UUID) -> set[tuple[str, str]]:
+    """公司所有期別匯入過的發票（賣方統編, 號碼）。"""
+    rows = db.execute(
+        select(InputImportRow.seller_tax_id, InputImportRow.invoice_no).where(
+            InputImportRow.company_id == company_id
+        )
+    ).all()
+    return {(r[0], r[1]) for r in rows}
+
+
 def _missing_on_platform(
     db: Session, company_id: uuid.UUID, period: str, keys: set[tuple[str, str]]
 ) -> list[dict[str, Any]]:
-    stmt = (
+    """帳上有、財政部平台檔（任何一期）沒有的電子發票。只列資料說得出是電子發票的憑證：手動登錄
+    的格式 25、選了電子發票的費用單、平台手續費的發票。進貨或委外加工自動建立的憑證格式預設 25
+    （Task 10 M1，單據沒有記發票種類），分不出是電子發票還是三聯式收銀機發票，不列。"""
+    stmt = text(
+        "SELECT d.id FROM acc_input_doc d"
+        " LEFT JOIN acc_expense x ON d.source_kind = :expense"
+        "   AND x.workspace_id = d.company_id AND x.id = d.source_id"
+        " WHERE d.company_id = :c AND d.vat_period = :p AND d.status = 'active'"
+        " AND d.format_code = :fmt"
+        " AND (d.source_kind IN (:manual, :fee) OR x.invoice_format = :einv)"
+    )
+    ids = [
+        r[0]
+        for r in db.execute(
+            stmt,
+            {
+                "expense": input_docs.EXPENSE_SOURCE,
+                "c": company_id,
+                "p": period,
+                "fmt": input_docs.AUTO_FORMAT,
+                "manual": input_docs.MANUAL,
+                "fee": PLATFORM_FEE,
+                "einv": E_INVOICE,
+            },
+        ).all()
+    ]
+    if not ids:
+        return []
+    docs_ = db.execute(
         select(InputDocRow)
         .where(
             InputDocRow.company_id == company_id,
-            InputDocRow.vat_period == period,
-            InputDocRow.status == input_docs.ACTIVE,
-            InputDocRow.format_code == input_docs.AUTO_FORMAT,
+            InputDocRow.id.in_(ids),  # type: ignore[attr-defined]
         )
         .order_by(InputDocRow.doc_date, InputDocRow.doc_no)
-    )
+    ).scalars()
     return [
         {
             "id": str(d.id),
@@ -630,9 +719,31 @@ def _missing_on_platform(
             "explanation": MISSING_EXPLANATION,
             "actions": [],
         }
-        for d in db.execute(stmt).scalars()
+        for d in docs_
         if (d.seller_tax_id, d.doc_no) not in keys
     ]
+
+
+def _platform_notes(
+    db: Session,
+    company_id: uuid.UUID,
+    period: str,
+    rows: list[InputImportRow],
+    sellers: set[str],
+) -> dict[str, str]:
+    """平台的統編（公司有那個平台的通路帳號）→ 這一期還沒對上的說明
+    （發票與撥款手續費的稅額合計）。"""
+    out: dict[str, str] = {}
+    for seller, channel_ids in _platform_sellers(db, company_id).items():
+        if seller not in sellers:
+            continue
+        invoices = sum(r.tax for r in rows if r.seller_tax_id == seller and r.status != REJECTED)
+        pending = sum(p.tax for p in fees.fee_pending(db, company_id, channel_ids, period))
+        out[seller] = (
+            "這是平台手續費的發票，撥款入帳時已經記了費用，不要再記為費用；確認撥款後會自動對上"
+            f"（這一期平台發票的稅額合計 {invoices:,} 元、撥款扣的手續費稅額 {pending:,} 元）"
+        )
+    return out
 
 
 def check_out(ctx: CommandContext, period: str) -> dict[str, Any]:
@@ -642,15 +753,24 @@ def check_out(ctx: CommandContext, period: str) -> dict[str, Any]:
     states = effective(ctx.db, rows)
     open_sellers = {r.seller_tax_id for r, s, _d in states if s == NOT_IN_BOOKS}
     candidates = _candidates(ctx.db, company_id, open_sellers)
+    notes = _platform_notes(ctx.db, company_id, period, rows, open_sellers)
     grouped: dict[str, list[dict[str, Any]]] = {NOT_IN_BOOKS: [], AMOUNT_MISMATCH: []}
     for row, status, doc in states:
         if status in grouped:
             grouped[status].append(
-                _row_out(ctx, row, status, doc, candidates.get(row.seller_tax_id, []))
+                _row_out(
+                    ctx,
+                    row,
+                    status,
+                    doc,
+                    candidates.get(row.seller_tax_id, []),
+                    notes.get(row.seller_tax_id),
+                )
             )
-    keys = {(r.seller_tax_id, r.invoice_no) for r in rows}
     grouped[MISSING_ON_PLATFORM] = (
-        _missing_on_platform(ctx.db, company_id, period, keys) if rows else []
+        _missing_on_platform(ctx.db, company_id, period, _all_keys(ctx.db, company_id))
+        if rows
+        else []
     )
     sections = []
     for key, (label, explanation) in SECTIONS.items():

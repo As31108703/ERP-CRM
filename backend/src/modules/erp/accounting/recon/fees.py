@@ -16,6 +16,7 @@
 """
 
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -166,6 +167,21 @@ def fee_pending(
     if lock:
         stmt = stmt.with_for_update()
     return list(db.execute(stmt).scalars())
+
+
+# 手續費待對應新增後的重新比對（大平台進項發票匯入登記；撥款資料不 import 營業稅）
+_PENDING_HOOKS: list[Callable[[CommandContext, str, str], None]] = []
+
+
+def register_pending_hook(fn: Callable[[CommandContext, str, str], None]) -> None:
+    _PENDING_HOOKS[:] = [fn]
+
+
+def pending_added(ctx: CommandContext, channel: ChannelAccountRow, vat_period: str) -> None:
+    """撥款入帳（確認或重做）新增了手續費待對應：在同一個命令交易裡，讓已經匯入的平台發票
+    重新比對（`fn(ctx, channel.kind, vat_period)`）。"""
+    for fn in _PENDING_HOOKS:
+        fn(ctx, channel.kind, vat_period)
 
 
 def mark_linked(

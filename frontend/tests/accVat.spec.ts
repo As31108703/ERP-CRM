@@ -183,6 +183,25 @@ describe("vat (401)", () => {
     expect(bodyOf(callsTo(fetchFn, `${PAGE}/mark_filed`)[1])).toEqual({ filed_on: "2027-01-11", filing_ref: "A123" });
   });
 
+  it("re-preparing the first period starts from the stored carry-forward", async () => {
+    const fetchFn = stubApi(
+      base("bookkeeper", {
+        [PAGE]: vatPeriod({
+          status: "prepared",
+          needs_carry_forward_in: true,
+          carry_forward_in: 3000,
+          actions: [{ verb: "prepare", label: "重新準備（後端）" }],
+        }),
+        [`POST ${PAGE}/prepare`]: () => json(200, { result: P }),
+      }),
+    );
+    const { wrapper } = await mountApp(`/erp/accounting/vat/${P}`);
+    expect((wrapper.get("[data-testid=vat-carry-in]").element as HTMLInputElement).value).toBe("3000");
+    await wrapper.get("[data-testid=vat-prepare-form]").trigger("submit");
+    await settle();
+    expect(bodyOf(callsTo(fetchFn, `${PAGE}/prepare`)[0])).toEqual({ carry_forward_in: 3000 });
+  });
+
   it("buttons only from backend actions; first period asks carry-forward; errors verbatim", async () => {
     const fetchFn = stubApi(
       base("bookkeeper", {

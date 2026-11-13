@@ -450,6 +450,18 @@ def test_prepare_requires_locked_months_and_reopen_check(
     assert lock(owner, DEC).status_code == 200
     assert _prepare(owner, "11512", {"carry_forward_in": 3_000}).status_code == 200
     assert _step(_vat(owner, "11512"), "compute")["reasons"] == []
+    # 準備後才登錄的發票（日期在這一期）：提醒再準備一次，再準備後消失（Task 18 I2）
+    late = _doc(owner, "AB80000001", 2_000, 100, doc_date="2026-12-28")
+    assert _step(_vat(owner, "11512"), "compute")["reasons"] == [
+        {"text": "進項憑證在準備後有變動，請重新準備", "link": None}
+    ]
+    assert _prepare(owner, "11512", {"carry_forward_in": 3_000}).status_code == 200
+    assert _step(_vat(owner, "11512"), "compute")["reasons"] == []
+    assert _vat(owner, "11512")["tables"]["compute"]["rows"][1]["cells"]["amount"] == 100
+    version = next(i for i in owner.input_docs()["items"] if i["id"] == late)["row_version"]
+    res = owner.post(f"{INPUT_DOCS}/{late}/void", {"reason": "重複"}, record_version=version)
+    assert res.status_code == 200, res.text
+    assert _prepare(owner, "11512", {"carry_forward_in": 3_000}).status_code == 200
     # 申報週期在申報前還可以改（T1-M3：申報過才鎖）；改了之後準備完成的期別要依新週期重新準備
     assert owner.acc_settings()["vat_cycle_locked"] is False
     for cycle in ("monthly", "bimonthly"):
@@ -585,3 +597,52 @@ def test_non_deductible_receipt_doc_explained(
     assert (amount, review) == (50, False)
     assert explanation.startswith("發票 AB50000002（進貨單 ")
     assert "設為不得扣抵，但進貨時稅額記在進項稅額，差 50 元" in explanation
+
+
+# --- 申報週期改變（Task 18 I1） ----------------------------------------------------------------
+
+
+def _set_cycle(owner: AccUser, cycle: str) -> None:
+    version = owner.acc_settings()["row_version"]
+    res = owner.patch(ACC_SETTINGS, {"vat_cycle": cycle}, record_version=version)
+    assert res.status_code == 200, res.text
+
+
+def _stored_periods(engine: Engine) -> tuple[list[str], list[str]]:
+    with engine.connect() as conn:
+        docs = [
+            r[0] for r in conn.execute(text("SELECT vat_period FROM acc_input_doc ORDER BY doc_no"))
+        ]
+        rows = [
+            r[0]
+            for r in conn.execute(
+                text("SELECT vat_period FROM acc_input_import_row ORDER BY invoice_no")
+            )
+        ]
+    return docs, rows
+
+
+def test_cycle_change_rebases_stored_periods(acc_owner: AccUser, prod_engine: Engine):
+    owner = acc_owner
+    company = owner.books()
+    _doc(owner, "AB90000001", 1_000, 50)
+    _doc(owner, "AB90000002", 2_000, 100, doc_date="2026-12-05")
+    csv = "賣方統一編號,發票號碼,發票日期,未稅金額,稅額\n" + f"{SELLER},AB90000003,2026-11-12,10,0"
+    batch = owner.upload_import(
+        "input_invoice", csv.encode("utf-8-sig"), {"vat_period": "11512"}, file_name="a.csv"
+    )
+    assert owner.import_verb(batch, "confirm").status_code == 200
+    assert _stored_periods(prod_engine) == (["11512", "11512"], ["11512"])
+    # 每兩個月 → 每個月：11 月的憑證回到 11 月那一期
+    _set_cycle(owner, "monthly")
+    assert _stored_periods(prod_engine) == (["11511", "11512"], ["11511"])
+    assert _compute(prod_engine, company, "11511").input["deductible_tax"] == 50
+    assert _compute(prod_engine, company, "11512").input["deductible_tax"] == 100
+    assert [
+        s["key"]
+        for s in owner.ok(owner.get(f"{ACC}/vat/input-import?vat_period=11511"))["sections"]
+    ]
+    # 每個月 → 每兩個月：單月的期別換成雙月期，不會漏算
+    _set_cycle(owner, "bimonthly")
+    assert _stored_periods(prod_engine) == (["11512", "11512"], ["11512"])
+    assert _compute(prod_engine, company, "11512").input["deductible_tax"] == 150

@@ -145,3 +145,72 @@ def default_period(db: Session, company_id: uuid.UUID, d: date, cycle: str) -> s
             return period
         period = next_period(period, cycle)
     return period
+
+
+# --- 申報週期改變（Task 18 I1） ----------------------------------------------------------------
+
+
+def _period_sql(column: str, cycle: str) -> str:
+    """日期欄位所屬期別的 SQL（與 `period_of` 相同的規則）。"""
+    year = f"lpad((extract(year from {column})::int - {ROC_OFFSET})::text, 3, '0')"
+    month = f"extract(month from {column})::int"
+    if cycle == BIMONTHLY:
+        month = f"({month} + {month} % 2)"
+    return f"({year} || lpad(({month})::text, 2, '0'))"
+
+
+def rebase_periods(db: Session, company_id: uuid.UUID, cycle: str) -> None:
+    """申報週期改了（還沒有任何申報過的期別）：存起來的申報期別依新週期重新計算——進項憑證依
+    憑證日期、匯入的大平台進項發票依發票日期、手續費待對應依撥款傳票日期，以
+    `period_of(日期, 新週期)` 計算，不早於公司的第一期。同一張發票在兩期各有一列、換算後落在
+    同一期時，留下已處理（已連結、不是我們的）或較早匯入的那一列。"""
+    first = first_period(db, company_id, cycle)
+    doc = _period_sql("doc_date", cycle)
+    db.execute(
+        text(
+            f"UPDATE acc_input_doc SET vat_period = GREATEST({doc}, :f),"
+            f" row_version = row_version + CASE WHEN vat_period = GREATEST({doc}, :f)"
+            " THEN 0 ELSE 1 END WHERE company_id = :c"
+        ),
+        {"c": company_id, "f": first},
+    )
+    fee = _period_sql("v.voucher_date", cycle)
+    db.execute(
+        text(
+            f"UPDATE acc_fee_input_pending p SET vat_period = GREATEST({fee}, :f)"
+            " FROM acc_voucher v WHERE v.company_id = p.company_id AND v.id = p.voucher_id"
+            " AND p.company_id = :c"
+        ),
+        {"c": company_id, "f": first},
+    )
+    inv = _period_sql("invoice_date", cycle)
+    rows = db.execute(
+        text(
+            f"SELECT id, seller_tax_id, invoice_no, status, GREATEST({inv}, :f) AS target"
+            " FROM acc_input_import_row WHERE company_id = :c"
+            " ORDER BY seller_tax_id, invoice_no,"
+            " CASE WHEN status IN ('linked', 'rejected') THEN 0 ELSE 1 END, created_at, id"
+        ),
+        {"c": company_id, "f": first},
+    ).all()
+    kept: set[tuple[str, str, str]] = set()
+    drop: list[uuid.UUID] = []
+    for r in rows:
+        key = (r.target, r.seller_tax_id, r.invoice_no)
+        if key in kept:
+            drop.append(r.id)
+        kept.add(key)
+    if drop:
+        db.execute(
+            text("DELETE FROM acc_input_import_row WHERE company_id = :c AND id = ANY(:ids)"),
+            {"c": company_id, "ids": drop},
+        )
+    # （期別, 賣方, 號碼）唯一鍵在整批更新途中可能暫時互撞：延到交易結束才檢查
+    db.execute(text("SET CONSTRAINTS acc_input_import_row_key DEFERRED"))
+    db.execute(
+        text(
+            f"UPDATE acc_input_import_row SET vat_period = GREATEST({inv}, :f),"
+            " row_version = row_version + 1 WHERE company_id = :c"
+        ),
+        {"c": company_id, "f": first},
+    )

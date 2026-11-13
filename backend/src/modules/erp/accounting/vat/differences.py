@@ -186,7 +186,7 @@ def _output_explained(
         else:
             text_ = (
                 f"{name}代收轉付的訂單之前出貨時已經記了銷項稅額，發票在這一期才開給{name}，"
-                f"差 {_yuan(amount)} 元"
+                f"差 {_yuan(abs(amount))} 元"
             )
         out.append(_item(OUTPUT, amount, text_, False))
     store = [
@@ -256,10 +256,13 @@ def _missing_receipts_tax(
 
 
 def _non_deductible_receipts(
-    db: Session, company_id: uuid.UUID, period: str
+    db: Session, company_id: uuid.UUID, period: str, result: VatResult
 ) -> tuple[list[str], int]:
-    """事件自動建立（進貨、委外加工費）但扣抵代號設為 3、4 的憑證：進貨傳票的稅額仍在進項稅額。"""
-    counted, _excluded = vat_compute.counted_input_docs(db, company_id, period)
+    """事件自動建立（進貨、委外加工費）但扣抵代號設為 3、4 的憑證：進貨傳票的稅額仍在進項稅額。
+    沿用 `compute` 剛算好的計入憑證；讀回的快照沒有時再查一次。"""
+    counted = result.counted
+    if counted is None:
+        counted, _excluded = vat_compute.counted_input_docs(db, company_id, period)
     labels: list[str] = []
     tax = 0
     for c in counted:
@@ -306,7 +309,7 @@ def _input_explained(
                 False,
             )
         )
-    labels, tax = _non_deductible_receipts(db, company_id, period)
+    labels, tax = _non_deductible_receipts(db, company_id, period, result)
     if tax:
         out.append(
             _item(

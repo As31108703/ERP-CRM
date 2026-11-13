@@ -22,6 +22,7 @@ from src.core.problem import Problem
 from src.modules.erp.accounting import module as _module  # noqa: F401
 from src.modules.erp.accounting import settings
 from src.modules.erp.accounting.settings import AccSettingRow
+from src.modules.erp.accounting.vat import periods as vat_periods
 from src.modules.erp.common import master
 from src.platform import commands
 from src.platform.commands import Command
@@ -128,6 +129,8 @@ def update_settings(ctx: CommandContext, body: dict[str, Any], record_version: s
                 "國稅局核准改變申報週期時，請洽記帳士協助處理",
             )
         settings.discard_unfiled_vat_periods(ctx.db, company.id)
+        # 存起來的申報期別依新週期換算（Task 18 I1）
+        vat_periods.rebase_periods(ctx.db, company.id, cycle)
     row.fiscal_start_month = month
     row.vat_cycle = cycle
     row.require_review_before_close = body.get(

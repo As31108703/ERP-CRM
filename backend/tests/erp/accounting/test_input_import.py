@@ -355,20 +355,12 @@ def _owner_at(app: TestClient, engine: Engine, monkeypatch: pytest.MonkeyPatch) 
     return AccUser(app.app, engine, "owner@example.com")
 
 
-def test_platform_fee_pending_linked(
-    erp_app: TestClient,
-    prod_engine: Engine,
-    prod_settings: Settings,
-    monkeypatch: pytest.MonkeyPatch,
-):
-    from tests.erp.accounting.closing_helpers import setup_books
-
-    owner = _owner_at(erp_app, prod_engine, monkeypatch)
-    company = setup_books(owner)
+def _shopee_payout(owner: AccUser, engine: Engine, settings: Settings, company: str) -> str:
+    """蝦皮 38 筆訂單的撥款資料（手續費合計未稅 3,040、稅額 152），回傳撥款資料 id（還沒入帳）。"""
     body = {"kind": "shopee", "display_name": "蝦皮", "external_shop_id": "SHOP-1"}
     shopee = owner.create_doc(CHANNELS, body)
     orders = [(f"26111000{i:02d}", 1200) for i in range(1, 39)]
-    channel_shipments(prod_engine, prod_settings, company, shopee, orders, date(2026, 11, 10))
+    channel_shipments(engine, settings, company, shopee, orders, date(2026, 11, 10))
     lines = [
         {
             "line_seq": i,
@@ -383,7 +375,7 @@ def test_platform_fee_pending_linked(
         }
         for i, (no, _total) in enumerate(orders, start=1)
     ]
-    statement = owner.ingest_payout(
+    return owner.ingest_payout(
         {
             "channel_account_id": shopee,
             "kind": "payout",
@@ -396,13 +388,33 @@ def test_platform_fee_pending_linked(
             "source": "api",
         }
     )
+
+
+def _pending(engine: Engine) -> list[dict[str, Any]]:
+    with engine.connect() as conn:
+        rows = conn.execute(text("SELECT net, tax, input_doc_id FROM acc_fee_input_pending"))
+        return [dict(r._mapping) for r in rows]
+
+
+PLATFORM_NOTE = "這是平台手續費的發票，撥款入帳時已經記了費用，不要再記為費用；確認撥款後會自動對上"
+
+
+def test_platform_fee_pending_linked(
+    erp_app: TestClient,
+    prod_engine: Engine,
+    prod_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from tests.erp.accounting.closing_helpers import setup_books
+
+    owner = _owner_at(erp_app, prod_engine, monkeypatch)
+    company = setup_books(owner)
+    statement = _shopee_payout(owner, prod_engine, prod_settings, company)
     res = owner.payout_verb(statement, "confirm", {"resolutions": []})
     assert res.status_code == 200, res.text
 
     def pending() -> list[dict[str, Any]]:
-        with prod_engine.connect() as conn:
-            rows = conn.execute(text("SELECT net, tax, input_doc_id FROM acc_fee_input_pending"))
-            return [dict(r._mapping) for r in rows]
+        return _pending(prod_engine)
 
     assert [(p["net"], p["tax"], p["input_doc_id"]) for p in pending()] == [(3_040, 152, None)]
     vat = owner.ok(owner.get(f"{ACC}/vat-periods/11512"))
@@ -412,6 +424,12 @@ def test_platform_fee_pending_linked(
     batch = _import(owner, [[SHOPEE_TAX_ID, "AB40000001", "2026-11-15", 1_520, 76]])
     assert batch["result"]["platform_fee_linked"] == 0
     assert pending()[0]["input_doc_id"] is None
+    # 平台手續費的發票不給「記為費用」（撥款時已經記了費用），說明合計對不上
+    [row] = _check(owner)["not_in_books"]
+    assert [a["verb"] for a in row["actions"]] == ["reject"]
+    assert row["explanation"] == (
+        PLATFORM_NOTE + "（這一期平台發票的稅額合計 76 元、撥款扣的手續費稅額 152 元）"
+    )
     # 補上另一張後合計相同 → 每張發票建立進項憑證並連結
     batch = _import(owner, [[SHOPEE_TAX_ID, "AB40000002", "2026-11-30", 1_520, 76]])
     assert batch["result"]["platform_fee_linked"] == 2
@@ -468,3 +486,90 @@ def test_missing_reason_after_doc_voided(
         "（例如費用單或手動登錄的憑證作廢了）；"
         "請到進貨單再補填一次供應商發票，系統會重新建立進項憑證"
     )
+
+
+def test_platform_invoices_imported_before_payout(
+    erp_app: TestClient,
+    prod_engine: Engine,
+    prod_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """平台的發票先匯入、撥款之後才入帳：確認撥款時在同一個交易重新比對並連結（Task 18 I3）。"""
+    from tests.erp.accounting.closing_helpers import setup_books
+
+    owner = _owner_at(erp_app, prod_engine, monkeypatch)
+    company = setup_books(owner)
+    statement = _shopee_payout(owner, prod_engine, prod_settings, company)
+    batch = _import(
+        owner,
+        [
+            [SHOPEE_TAX_ID, "AB40000001", "2026-11-15", 1_520, 76],
+            [SHOPEE_TAX_ID, "AB40000002", "2026-11-30", 1_520, 76],
+        ],
+    )
+    assert batch["result"]["platform_fee_linked"] == 0
+    rows = _check(owner)["not_in_books"]
+    assert [r["invoice_no"] for r in rows] == ["AB40000001", "AB40000002"]
+    assert all("expense" not in [a["verb"] for a in r["actions"]] for r in rows)
+    assert rows[0]["explanation"] == (
+        PLATFORM_NOTE + "（這一期平台發票的稅額合計 152 元、撥款扣的手續費稅額 0 元）"
+    )
+    res = owner.payout_verb(statement, "confirm", {"resolutions": []})
+    assert res.status_code == 200, res.text
+    [linked] = _pending(prod_engine)
+    assert linked["input_doc_id"] is not None
+    assert _check(owner)["not_in_books"] == []
+    docs = {i["cells"]["doc_no"]: i for i in owner.input_docs()["items"]}
+    assert {k: v["source_kind"] for k, v in docs.items()} == {
+        "AB40000001": "platform_fee",
+        "AB40000002": "platform_fee",
+    }
+
+
+def test_same_invoice_other_period_and_missing_on_platform(
+    acc_owner: AccUser, prod_engine: Engine, prod_settings: Settings
+):
+    """同一張發票已匯入在別的期別：提示、不重複記錄；平台查不到的只列看得出是電子發票的憑證
+    （Task 18 m3、m5）。"""
+    owner = acc_owner
+    owner.books()
+    _doc(owner, "AB70000001", 1_000, 50)
+    absent = _doc(owner, "AB70000002", 2_000, 100)
+    supplier = owner.supplier("供應商甲", tax_id=SELLER)
+    item = owner.item("醬油")
+    body = {
+        "supplier_id": supplier,
+        "doc_date": "2026-11-05",
+        "price_includes_tax": False,
+        "lines": [{"item_id": item, "qty": "10", "unit_price_minor": 10000}],
+    }
+    receipt = owner.create_doc(RECEIPTS, body)
+    invoice = {"invoice_no": "AB70000003", "invoice_date": "2026-11-05"}
+    assert owner.verb(RECEIPTS, receipt, "set_supplier_invoice", invoice).status_code == 200
+    assert owner.verb(RECEIPTS, receipt, "post").status_code == 200
+    consume_all(prod_engine, prod_settings)
+    # AB70000001 匯入在 11602 的檔案
+    _import(owner, [[SELLER, "AB70000001", "2026-11-10", 1_000, 50]], period="11602")
+    rows = [
+        [SELLER, "AB70000001", "2026-11-10", 1_000, 50],
+        [OTHER, "AB70000009", "2026-11-11", 10, 0],
+    ]
+    batch_id = owner.upload_import("input_invoice", _csv(rows), {"vat_period": "11512"})
+    problems = {
+        r["row_no"]: (r["level"], r["code"], r["message"])
+        for r in owner.import_batch(batch_id)["rows"]
+    }
+    assert problems[2] == (
+        "existing",
+        "row_existing",
+        "這張發票之前已經匯入在 116 年 1–2 月，這次不會在這一期重複匯入；要處理請到那一期",
+    )
+    assert owner.import_verb(batch_id, "confirm").status_code == 200
+    with prod_engine.connect() as conn:
+        counted = conn.execute(
+            text("SELECT vat_period FROM acc_input_import_row WHERE invoice_no = 'AB70000001'")
+        )
+        assert [r[0] for r in counted] == ["11602"]
+    # 平台查不到：AB70000001 在別期的檔案裡；進貨單自動建立的 AB70000003 看不出是不是電子發票
+    missing = _check(owner)["missing_on_platform"]
+    assert [(r["id"], r["invoice_no"]) for r in missing] == [(absent, "AB70000002")]

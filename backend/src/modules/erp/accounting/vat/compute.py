@@ -83,6 +83,9 @@ class VatResult:
     invoices_used: int = 0
     voided_count: int = 0
 
+    # `compute` 計入的憑證（不存進快照；`differences` 沿用，免得再查一次）
+    counted: "list[CountedDoc] | None" = field(default=None, repr=False, compare=False)
+
     def notice(self, step: str, text_: str) -> None:
         self.notices.append(text_)
         self.notice_steps.append(step)
@@ -94,11 +97,18 @@ class VatResult:
         ]
 
     def to_json(self) -> dict[str, Any]:
-        return asdict(self)
+        counted, self.counted = self.counted, None
+        try:
+            data = asdict(self)
+            data.pop("counted")
+            return data
+        finally:
+            self.counted = counted
 
 
 def from_json(data: dict[str, Any]) -> VatResult:
-    return VatResult(**data)
+    keys = set(VatResult.__dataclass_fields__) - {"counted"}
+    return VatResult(**{k: v for k, v in data.items() if k in keys})
 
 
 # --- 銷項 -------------------------------------------------------------------------------------
@@ -367,6 +377,14 @@ def _carry_in(db: Session, company_id: uuid.UUID, period: str, given: int | None
     return previous or 0
 
 
+def live_output_tax(db: Session, company_id: uuid.UUID, period: str) -> int | None:
+    """已註冊來源時即時的 101（準備後的變動檢查）；沒有來源時 None。"""
+    source = output_sources.current()
+    if source is None:
+        return None
+    return output_rows(source.period_summary(db, company_id, period))[1]
+
+
 # --- 計算 -------------------------------------------------------------------------------------
 
 
@@ -399,6 +417,7 @@ def compute(
         excluded_inputs=excluded,
         invoices_used=summary.invoices_used,
         voided_count=summary.voided_count,
+        counted=counted,
     )
     if source is None:
         result.notice("output", NO_SOURCE_NOTICE)

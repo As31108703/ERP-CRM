@@ -1536,6 +1536,8 @@ export interface VatPeriodOut extends VatPeriodListItem {
   files: VatFile[];
   /** 第一期要由使用者填上期累積留抵。 */
   needs_carry_forward_in: boolean;
+  /** 這一期目前用的上期累積留抵（第一期的表單以它為預設值）。 */
+  carry_forward_in?: number | null;
   /** `prepare`、`mark_filed`、`reopen`（依狀態與權限給）。 */
   actions: AccAction[];
   result: { source_registered: boolean; mixed_exempt: boolean } | null;

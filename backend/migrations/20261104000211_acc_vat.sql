@@ -55,7 +55,9 @@ CREATE TABLE acc_input_import_row (
     created_at TIMESTAMPTZ NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (company_id, id),
-    UNIQUE (company_id, vat_period, seller_tax_id, invoice_no),
+    -- 申報週期改變時整批換算期別（vat.periods.rebase_periods），唯一鍵延到交易結束才檢查
+    CONSTRAINT acc_input_import_row_key UNIQUE (company_id, vat_period, seller_tax_id, invoice_no)
+        DEFERRABLE INITIALLY IMMEDIATE,
     CHECK ((status = 'rejected') = (reject_reason IS NOT NULL)),
     FOREIGN KEY (company_id, input_doc_id) REFERENCES acc_input_doc (company_id, id)
 );

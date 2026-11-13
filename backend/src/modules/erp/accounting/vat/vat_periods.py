@@ -64,6 +64,8 @@ STEP_STATUS_LABELS: dict[str, str] = {
 REOPEN_PROMPT = "這個月份的 401 已經申報，重開後的變動可能需要更正申報"
 STALE_MONTH = "月份重新開啟過，請再按一次準備完成"
 STALE_CARRY = "上一期重新準備過，上期累積留抵稅額變了，請再按一次準備完成"
+STALE_INPUT = "進項憑證在準備後有變動，請重新準備"
+STALE_OUTPUT = "銷項發票在準備後有變動，請重新準備"
 MIXED_EXEMPT_HINT = "不會產生結轉傳票，請以手動傳票記錄"
 REOPEN_COUNTS = "month_reopen_counts"
 
@@ -132,10 +134,20 @@ def _today(ctx: CommandContext) -> date:
     return ctx.now.astimezone(clock.TAIPEI).date()
 
 
-def head(db: Session, company_id: uuid.UUID, period: str, today: date) -> dict[str, Any]:
-    cycle = cycle_of(db, company_id)
-    row = row_of(db, company_id, period)
-    status = status_of(row)
+def head(
+    db: Session,
+    company_id: uuid.UUID,
+    period: str,
+    today: date,
+    *,
+    cycle: str | None = None,
+    row: VatPeriodRow | None | bool = False,
+) -> dict[str, Any]:
+    """清單的一列；`cycle`、`row`（False 表示還沒讀）由呼叫端先讀好時不再查。"""
+    cycle = cycle or cycle_of(db, company_id)
+    if row is False:
+        row = row_of(db, company_id, period)
+    status = status_of(row if isinstance(row, VatPeriodRow) else None)
     due = periods.due_date(period, cycle)
     return {
         "period": period,
@@ -153,7 +165,7 @@ def list_out(ctx: CommandContext) -> list[dict[str, Any]]:
     today = _today(ctx)
     first = periods.first_period(ctx.db, company_id, cycle)
     stored = {
-        r.period
+        r.period: r
         for r in ctx.db.execute(
             select(VatPeriodRow).where(VatPeriodRow.company_id == company_id)
         ).scalars()
@@ -165,7 +177,9 @@ def list_out(ctx: CommandContext) -> list[dict[str, Any]]:
     while current <= last:
         out.append(current)
         current = periods.next_period(current, cycle)
-    return [head(ctx.db, company_id, p, today) for p in reversed(out)]
+    return [
+        head(ctx.db, company_id, p, today, cycle=cycle, row=stored.get(p)) for p in reversed(out)
+    ]
 
 
 def months_needed(db: Session, company_id: uuid.UUID, period: str) -> list[str]:
@@ -205,6 +219,13 @@ def stale_reasons(db: Session, company_id: uuid.UUID, period: str) -> list[str]:
         previous = vat_compute.previous_carry_forward(db, company_id, period)
         if previous is not None and previous != row.carry_forward_in:
             out.append(STALE_CARRY)
+    # 準備之後才登錄或改動的憑證（例如補上供應商發票、費用的發票日期在這一期）：即時重算比對
+    counted, _excluded = vat_compute.counted_input_docs(db, company_id, period)
+    if vat_compute.input_totals(db, company_id, counted) != row.result_json.get("input"):
+        out.append(STALE_INPUT)
+    live_tax = vat_compute.live_output_tax(db, company_id, period)
+    if live_tax is not None and live_tax != row.result_json["output"]["total_tax"]:
+        out.append(STALE_OUTPUT)
     return out
 
 
