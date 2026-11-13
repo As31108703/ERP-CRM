@@ -11,8 +11,7 @@
 零稅率非經海關 → 7、經海關 → 15、零稅率退回 → 19、免稅 → 8（未查證：彙總沒有分免稅銷售的發票
 種類，第一版都填「收銀機發票（三聯式）及電子發票」）、免稅退回 → 20。
 
-**留抵與退稅**：113（得退稅限額）與 114（應退稅額）填 0、115 等於 112（與 `compute` 相同：申報留抵
-全數累積留抵）。零稅率銷售或購買固定資產的退稅限額第一版沒有計算（未查證，列在待查證）。
+**留抵與退稅**：113（得退稅限額）、114（應退稅額）、115（累積留抵 ＝ 112 − 114）取自 `compute`。
 """
 
 from dataclasses import dataclass
@@ -28,12 +27,19 @@ ENCODING = "utf-8"
 
 @dataclass(frozen=True)
 class Filer:
-    """申報的營業人：統一編號、申報週期；稅籍編號與縣市別系統沒有時是空字串。"""
+    """申報的營業人：統一編號、申報週期與會計設定的申報人資料（沒有填的是空字串）。"""
 
     tax_id: str
     cycle: str
     tax_registration_no: str = ""
     county_code: str = ""
+    filer_mode: str = ""
+    filer_id: str = ""
+    filer_name: str = ""
+    phone_area: str = ""
+    phone: str = ""
+    phone_ext: str = ""
+    agent_registration_no: str = ""
 
 
 def _sum(codes: dict[str, int], plus: tuple[str, ...], minus: tuple[str, ...] = ()) -> int:
@@ -102,6 +108,8 @@ def amounts(result: VatResult) -> dict[str, int]:
     out["110"] = _sum(out, ("107", "108", "109"))
     out["111"] = int(result.payable)
     out["112"] = int(result.refundable)
+    out["113"] = int(result.refund_limit)
+    out["114"] = int(result.refund)
     out["115"] = int(result.carry_forward_out)
     return out
 
@@ -142,6 +150,14 @@ def values(filer: Filer, period: str, result: VatResult) -> list[str]:
         layout.INVOICES_USED: int(result.invoices_used),
         layout.FILING_KIND: "2" if filer.cycle == MONTHLY else "1",
         layout.COUNTY: filer.county_code,
+        layout.SELF_OR_AGENT: filer.filer_mode,
+        layout.FILER_ID: filer.filer_id,
+        layout.FILER_NAME: filer.filer_name,
+        layout.PHONE_AREA: filer.phone_area,
+        layout.PHONE: filer.phone,
+        layout.PHONE_EXT: filer.phone_ext,
+        # 自行申報者留空白（作業要點第十九點）
+        layout.AGENT_NO: filer.agent_registration_no if filer.filer_mode == "2" else "",
     }
     out: list[str] = []
     for spec in layout.FIELDS:

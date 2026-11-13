@@ -94,6 +94,17 @@ VOIDED = "F"
 CUSTOMS_MARKS = ("1", "2")
 # 銷售額已含營業稅、稅額欄填 0 的格式（第十八點（十五）1（3）、（十七））：二聯式收銀機發票
 INCLUSIVE_FORMATS = frozenset({"32"})
+# 銷貨退回或折讓證明單（第十八點（十五）1（4）：含稅者自行計算未稅銷售額，所以照未稅與稅額寫）
+ALLOWANCE_FORMATS = frozenset({"33", "34"})
+
+
+def inclusive(format_code: str, tax_category: str, buyer_tax_id: str | None) -> bool:
+    """銷項記錄的銷售額是否含稅、稅額填 0：二聯式（32），或買受人不是營業人（沒有統編）的應稅
+    發票（第十八點（十五）1（1）：「銷項統一發票之買受人為非營業人者，其發票所載金額應含營業
+    稅額」，（十七）：「銷售額欄項已依規定含營業稅額…本欄項應以零表示」）；退回折讓除外。"""
+    if format_code in INCLUSIVE_FORMATS:
+        return True
+    return tax_category == "1" and not buyer_tax_id and format_code not in ALLOWANCE_FORMATS
 
 
 def _check() -> None:

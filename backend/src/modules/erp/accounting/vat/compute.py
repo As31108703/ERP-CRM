@@ -15,7 +15,10 @@
   來源單據已作廢、但沖回傳票還沒入帳（入帳失敗）的憑證不計入（Task 10 M7）：只看來源單據本身的
   狀態，扣掉作廢來源的金額（使用者登錄的憑證，建立它的費用單作廢時整張不計），並加提醒。
 - `108` 上期累積留抵：參數 `carry_forward_in`；沒有給時取這一期已存的值，再沒有時取上一期結果的
-  `115`，都沒有時 0。`x = 101 − 107 − 108`；`x ≥ 0` 時 `111 = x`，否則 `112 = 115 = −x`。
+  `115`，都沒有時 0。`x = 101 − 107 − 108`；`x ≥ 0` 時 `111 = x`，否則 `112 = −x`。
+- 退稅（401 申報書的計算式，Task 19 修正波次 1）：`113` 得退稅限額 ＝ 零稅率銷售額合計（代號 23）
+  × 5%（四捨五入到元）＋ 固定資產進項稅額合計（代號 47，扣掉退出折讓）；`114` 本期應退稅額 ＝
+  `min(112, 113)`；`115` 累積留抵 ＝ `112 − 114`。**未查證**：113 的四捨五入方式（列在待查證 2）。
 - 有免稅銷售額且有進項稅額時 `mixed_exempt = True`（兼營營業人的不得扣抵比例第一版請記帳士處理）。
 
 `notices` 與 `notice_steps` 一一對應（提醒放在營業稅的哪一步：`output`、`input`、`compute`）。
@@ -82,6 +85,9 @@ class VatResult:
     # 銷項彙總的使用份數與作廢張數（第 2 步顯示）
     invoices_used: int = 0
     voided_count: int = 0
+    # 113 得退稅限額、114 本期應退稅額（`carry_forward_out` 是 115 ＝ 112 − 114）
+    refund_limit: int = 0
+    refund: int = 0
 
     # `compute` 計入的憑證（不存進快照；`differences` 沿用，免得再查一次）
     counted: "list[CountedDoc] | None" = field(default=None, repr=False, compare=False)
@@ -388,6 +394,27 @@ def live_output_tax(db: Session, company_id: uuid.UUID, period: str) -> int | No
     return output_rows(source.period_summary(db, company_id, period))[1]
 
 
+# --- 退稅限額 ---------------------------------------------------------------------------------
+
+
+def _half_up(numerator: int, denominator: int) -> int:
+    """非負數的四捨五入到整數。"""
+    return (2 * numerator + denominator) // (2 * denominator)
+
+
+def refund_limit(rows: list[dict[str, Any]], inputs: dict[str, Any]) -> int:
+    """401 代號 113：零稅率銷售額合計（代號 23）× 5% ＋ 固定資產進項稅額合計（代號 47）。"""
+    by_key = {r["key"]: r for r in rows}
+    zero = (
+        by_key["zero_rated_non_customs"]["net"]
+        + by_key["zero_rated_customs"]["net"]
+        - by_key["zero_rated_returns"]["net"]
+    )
+    fixed_tax = inputs[FIXED_ASSETS]["tax"] - inputs["by_category"]["returns"][FIXED_ASSETS]["tax"]
+    zero_part = _half_up(zero * TAX_RATE_NUM, 100) if zero > 0 else 0
+    return max(zero_part + fixed_tax, 0)
+
+
 # --- 計算 -------------------------------------------------------------------------------------
 
 
@@ -406,13 +433,15 @@ def compute(
     carry_in = _carry_in(db, company_id, period, carry_forward_in)
     x = total_tax - inputs["deductible_tax"] - carry_in
     payable, refundable = (x, 0) if x >= 0 else (0, -x)
+    limit = refund_limit(rows, inputs)
+    refund = min(refundable, limit)
     result = VatResult(
         output={"rows": rows, "total_tax": total_tax},
         input=inputs,
         carry_forward_in=carry_in,
         payable=payable,
         refundable=refundable,
-        carry_forward_out=refundable,
+        carry_forward_out=refundable - refund,
         mixed_exempt=summary.exempt > 0
         and inputs[PURCHASES]["tax"] + inputs[FIXED_ASSETS]["tax"] > 0,
         notices=[],
@@ -420,6 +449,8 @@ def compute(
         excluded_inputs=excluded,
         invoices_used=summary.invoices_used,
         voided_count=summary.voided_count,
+        refund_limit=limit,
+        refund=refund,
         counted=counted,
     )
     if source is None:

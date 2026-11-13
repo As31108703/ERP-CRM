@@ -150,7 +150,10 @@ def test_refund_case(acc_owner: AccUser, prod_engine: Engine):
     _doc(acc_owner, "AB00000001", 1_200_000, 60_000)
     result = _compute(prod_engine, company, carry_forward_in=3_000)
     assert (result.output["total_tax"], result.input["deductible_tax"]) == (49_000, 60_000)
-    assert (result.payable, result.refundable, result.carry_forward_out) == (0, 14_000, 14_000)
+    # 112 = 14,000；113 = 零稅率 200,000 × 5% = 10,000；114 = min(112, 113)；115 = 112 − 114
+    # （Task 19 修正波次 1：申報留抵不再全數累積留抵）
+    assert (result.payable, result.refundable) == (0, 14_000)
+    assert (result.refund_limit, result.refund, result.carry_forward_out) == (10_000, 10_000, 4_000)
 
 
 def test_no_source_registered(acc_owner: AccUser, prod_engine: Engine):

@@ -18,17 +18,37 @@ const canEdit = computed(() => can("accounting:settings"));
 
 const settings = shallowRef<AccSettingsOut | null>(null);
 const vatCycles = shallowRef<AccOption[]>([]);
+const counties = shallowRef<AccOption[]>([]);
+const filerModes = shallowRef<AccOption[]>([]);
 const loadError = ref<ApiError | null>(null);
 const error = ref<ApiError | null>(null);
 const notice = ref("");
 const v = reactive({ fiscal_start_month: 1, vat_cycle: "", require_review_before_close: false });
 const MONTHS = Array.from({ length: 12 }, (_, i) => i + 1);
 
+/** 營業稅申報人資料（401 申報書檔與媒體檔的表頭）；格式由後端檢查，錯誤訊息照登。 */
+const FILER_KEYS = [
+  "vat_tax_registration_no",
+  "vat_county_code",
+  "vat_filer_mode",
+  "vat_filer_id",
+  "vat_filer_name",
+  "vat_filer_phone_area",
+  "vat_filer_phone",
+  "vat_filer_phone_ext",
+  "vat_agent_registration_no",
+] as const;
+type FilerKey = (typeof FILER_KEYS)[number];
+const filer = reactive<Record<FilerKey, string>>(Object.fromEntries(FILER_KEYS.map((k) => [k, ""])) as Record<FilerKey, string>);
+/** 委任申報（代號 2）才需要代理申報人登錄字號。 */
+const AGENT_MODE = "2";
+
 function fill(s: AccSettingsOut): void {
   settings.value = s;
   v.fiscal_start_month = s.fiscal_start_month;
   v.vat_cycle = s.vat_cycle;
   v.require_review_before_close = s.require_review_before_close;
+  for (const k of FILER_KEYS) filer[k] = s[k] ?? "";
 }
 
 async function load(): Promise<void> {
@@ -41,7 +61,10 @@ async function load(): Promise<void> {
 }
 async function loadOptions(): Promise<void> {
   try {
-    vatCycles.value = (await fetchAccOptions()).vat_cycles;
+    const options = await fetchAccOptions();
+    vatCycles.value = options.vat_cycles;
+    counties.value = options.vat_counties;
+    filerModes.value = options.vat_filer_modes;
   } catch {
     vatCycles.value = [];
   }
@@ -50,6 +73,14 @@ onMounted(() => {
   void load();
   void loadOptions();
 });
+
+/** 選項讀不到時仍顯示目前的值（後端給的名稱），避免下拉變成空白。 */
+function withCurrent(options: AccOption[], value: string, label: string | null | undefined): AccOption[] {
+  if (!value || options.some((o) => o.value === value)) return options;
+  return [{ value, label: label || "（目前的設定）" }, ...options];
+}
+const countyOptions = computed(() => withCurrent(counties.value, settings.value?.vat_county_code ?? "", settings.value?.vat_county_label));
+const filerModeOptions = computed(() => withCurrent(filerModes.value, settings.value?.vat_filer_mode ?? "", settings.value?.vat_filer_mode_label));
 
 /** 營業稅申報週期的選項來自後端；讀不到時仍顯示目前的值，避免下拉變成空白。 */
 const cycleOptions = computed<AccOption[]>(() => {
@@ -67,6 +98,10 @@ async function submit(): Promise<void> {
   if (v.fiscal_start_month !== s.fiscal_start_month) body.fiscal_start_month = v.fiscal_start_month;
   if (v.vat_cycle !== s.vat_cycle) body.vat_cycle = v.vat_cycle;
   if (v.require_review_before_close !== s.require_review_before_close) body.require_review_before_close = v.require_review_before_close;
+  for (const k of FILER_KEYS) {
+    const now = filer[k].trim();
+    if (now !== (s[k] ?? "")) body[k] = now === "" ? null : now;
+  }
   if (Object.keys(body).length === 0) {
     notice.value = "沒有變更。";
     return;
@@ -84,7 +119,7 @@ async function submit(): Promise<void> {
 
 <template>
   <div class="ppage" data-testid="page-acc-settings">
-    <PageHead code="SET" title="會計設定" lead="會計年度、營業稅申報週期與月結的確認方式。" />
+    <PageHead code="SET" title="會計設定" lead="會計年度、營業稅申報週期與申報人資料、月結的確認方式。" />
     <PlainError :error="loadError" testid="accset-load-error" />
     <section v-if="settings" class="ppage__section">
       <form class="ppage__form" novalidate data-testid="accset-form" @submit.prevent="submit">
@@ -112,6 +147,54 @@ async function submit(): Promise<void> {
           <input v-model="v.require_review_before_close" type="checkbox" :disabled="!canEdit" data-testid="accset-review" />
           月結前要先請記帳士確認傳票
         </label>
+        <fieldset class="accset-filer" data-testid="accset-filer">
+          <legend class="field__label">營業稅申報人資料</legend>
+          <p class="field__hint">下載的 401 申報書檔與進銷項媒體檔會用到；沒填的欄位在檔案裡是空白，要在財政部的申報系統補上。</p>
+          <label class="field">
+            <span class="field__label">稅籍編號（9 位數字）</span>
+            <input v-model="filer.vat_tax_registration_no" inputmode="numeric" maxlength="9" :disabled="!canEdit" data-testid="accset-tax-reg" />
+          </label>
+          <label class="field">
+            <span class="field__label">縣市別</span>
+            <select v-model="filer.vat_county_code" :disabled="!canEdit" data-testid="accset-county">
+              <option value="">（還沒選）</option>
+              <option v-for="o in countyOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="field__label">申報方式</span>
+            <select v-model="filer.vat_filer_mode" :disabled="!canEdit" data-testid="accset-filer-mode">
+              <option value="">（還沒選）</option>
+              <option v-for="o in filerModeOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="field__label">申報人身分證統一編號</span>
+            <input v-model="filer.vat_filer_id" maxlength="10" autocomplete="off" :disabled="!canEdit" data-testid="accset-filer-id" />
+          </label>
+          <label class="field">
+            <span class="field__label">申報人姓名</span>
+            <input v-model="filer.vat_filer_name" maxlength="12" :disabled="!canEdit" data-testid="accset-filer-name" />
+          </label>
+          <div class="ppage__inline">
+            <label class="field">
+              <span class="field__label">電話區域碼</span>
+              <input v-model="filer.vat_filer_phone_area" inputmode="numeric" maxlength="4" :disabled="!canEdit" data-testid="accset-phone-area" />
+            </label>
+            <label class="field">
+              <span class="field__label">電話</span>
+              <input v-model="filer.vat_filer_phone" inputmode="numeric" maxlength="11" :disabled="!canEdit" data-testid="accset-phone" />
+            </label>
+            <label class="field">
+              <span class="field__label">分機</span>
+              <input v-model="filer.vat_filer_phone_ext" inputmode="numeric" maxlength="5" :disabled="!canEdit" data-testid="accset-phone-ext" />
+            </label>
+          </div>
+          <label v-if="filer.vat_filer_mode === AGENT_MODE" class="field">
+            <span class="field__label">代理申報人登錄（文）字號</span>
+            <input v-model="filer.vat_agent_registration_no" maxlength="50" :disabled="!canEdit" data-testid="accset-agent-no" />
+          </label>
+        </fieldset>
         <p v-if="settings.opening_skipped" class="ppage__lead" data-testid="accset-opening-skipped">期初餘額：從開始使用那天起算，沒有輸入期初餘額。</p>
         <PlainError :error="error" testid="accset-error" />
         <p v-if="notice" class="acc-notice" role="status" data-testid="accset-notice">{{ notice }}</p>
@@ -126,6 +209,14 @@ async function submit(): Promise<void> {
 
 <style scoped src="../../company/prod.css"></style>
 <style scoped>
+.accset-filer {
+  display: grid;
+  gap: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 12px 12px;
+  margin: 0;
+}
 .acc-notice {
   margin: 0;
   color: var(--ok);

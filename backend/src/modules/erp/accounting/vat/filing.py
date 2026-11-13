@@ -7,11 +7,12 @@
   除外）要已申報；
 - 申報日不能早於期末的次日、不能是未來的日期；
 - 寫 `filed`、申報日、收執編號；之後這一期的進項憑證不能再改（`input_docs` 各寫入路徑檢查）；
-- `mixed_exempt` 為 false 時產生 `kind = "vat_settlement"` 的傳票（日期＝申報日，以 401 的數字）：
-  借 `output_vat` 101、貸 `input_vat` 107；101 ≥ 107 時貸 `vat_carryforward` 實際用掉的上期留抵
-  `min(108, 101 − 107)`，還有餘額時貸 `vat_payable`（＝111）；101 < 107 時借 `vat_carryforward`
-  `107 − 101`（本期新增的留抵；結轉後留抵稅額科目餘額＝115）。金額是 0 的列不寫；整張都是 0 時
-  不產生傳票。`mixed_exempt` 為 true 時不產生傳票、回 None（畫面提示請以手動傳票記錄）。
+- `mixed_exempt` 為 false 時產生 `kind = "vat_settlement"` 的傳票（日期＝申報日，以 401 的數字，
+  見 `settlement_lines`）：借 `output_vat` 101、貸 `input_vat` 107、借 `vat_refund_receivable`
+  114（應退稅額）、`vat_carryforward` 依 115 − 108 增減（結轉後留抵稅額科目餘額＝115）、貸
+  `vat_payable` 111。金額是 0 的列不寫；整張都是 0 時不產生傳票。`mixed_exempt` 為 true 時不產生
+  傳票、回 None（畫面提示請以手動傳票記錄）。
+- 同一個交易存下進銷項媒體檔（`media_snapshot`；資料寫不進格式時 409 `vat_file_invalid`）。
 
 **`reopen(ctx, period, reason)`**（`vat_period.reopen`，`accounting:reopen`）：狀態要是 `filed`；
 下一期已申報時 409 `vat_period_filed`（要先重開下一期）；沖回這一期還沒沖回的營業稅結轉傳票
@@ -30,6 +31,7 @@ from sqlalchemy import select
 from src.core import clock
 from src.core.problem import Problem
 from src.modules.erp.accounting.coa.service import RoleAccounts
+from src.modules.erp.accounting.vat import files as vat_files
 from src.modules.erp.accounting.vat import periods, vat_periods
 from src.modules.erp.accounting.vat.vat_periods import FILED, OPEN, PREPARED
 from src.modules.erp.accounting.voucher import corrections, messages
@@ -49,30 +51,40 @@ def _yuan(n: int) -> str:
 
 
 def settlement_lines(roles: RoleAccounts, result: Any) -> list[LineIn]:
-    """營業稅結轉傳票的分錄（401 的 101、107、108）。"""
+    """營業稅結轉傳票的分錄（401 的 101、107、108、111、114、115）。
+
+    借 `output_vat` 101、貸 `input_vat` 107、借 `vat_refund_receivable` 114（應退稅額）、
+    `vat_carryforward` 的變動 ＝ 115 − 108（增加借、減少貸）、貸 `vat_payable` 111。
+    401 的 `111 − 112 = 101 − 107 − 108`、`115 = 112 − 114`，所以借貸一定相等。"""
     output, deductible = int(result.output["total_tax"]), int(result.input["deductible_tax"])
-    carry_in = int(result.carry_forward_in)
-    diff = output - deductible
+    change = int(result.carry_forward_out) - int(result.carry_forward_in)
+    refund = int(getattr(result, "refund", 0))
     lines: list[tuple[str, int, int, str]] = [
         ("output_vat", output, 0, "本期銷項稅額"),
         ("input_vat", 0, deductible, "本期得扣抵進項稅額"),
+        ("vat_refund_receivable", refund, 0, "本期應退稅額"),
+        (
+            "vat_carryforward",
+            max(change, 0),
+            max(-change, 0),
+            "本期新增留抵稅額" if change > 0 else "扣抵上期累積留抵稅額",
+        ),
+        ("vat_payable", 0, int(result.payable), "本期應繳營業稅"),
     ]
-    if diff >= 0:
-        used = min(carry_in, diff)
-        lines.append(("vat_carryforward", 0, used, "扣抵上期累積留抵稅額"))
-        lines.append(("vat_payable", 0, diff - used, "本期應繳營業稅"))
-    else:
-        lines.append(("vat_carryforward", -diff, 0, "本期新增留抵稅額"))
-    return [
+    out = [
         LineIn(account_id=roles.get(role), debit=debit, credit=credit, memo=memo)
         for role, debit, credit, memo in lines
         if debit or credit
     ]
+    assert sum(x.debit for x in out) == sum(x.credit for x in out), "營業稅結轉傳票借貸不平"
+    return out
 
 
 def _summary(label: str, result: Any) -> str:
     if result.payable:
         tail = f"本期應繳 {_yuan(result.payable)} 元"
+    elif result.refund:
+        tail = f"本期應退 {_yuan(result.refund)} 元"
     elif result.carry_forward_out:
         tail = f"累積留抵 {_yuan(result.carry_forward_out)} 元"
     else:
@@ -138,6 +150,11 @@ def mark_filed(
     if filed_on > ctx.now.astimezone(clock.TAIPEI).date():
         raise Problem(422, "payload_invalid", "申報日不能是未來的日期")
     result = vat_periods.result_of(row)
+    # 申報的媒體檔存下來（已申報的期別下載這一份）；資料寫不進格式時不能標記已申報
+    try:
+        snapshot = vat_files.media_content(ctx, period, cycle)
+    except ValueError as exc:
+        raise Problem(409, "vat_file_invalid", str(exc)) from None
     voucher_id: uuid.UUID | None = None
     if not result.mixed_exempt:
         lines = settlement_lines(RoleAccounts(ctx.db, company_id), result)
@@ -160,6 +177,7 @@ def mark_filed(
     row.filed_by = ctx.account.id if ctx.account is not None else None
     row.filing_ref = filing_ref
     row.settlement_voucher_id = voucher_id
+    row.media_snapshot = snapshot
     row.row_version += 1
     row.updated_at = ctx.now
     ctx.db.add(row)
@@ -236,6 +254,7 @@ def reopen(ctx: CommandContext, period: str, reason: object) -> None:
     row.filed_by = None
     row.filing_ref = None
     row.settlement_voucher_id = None
+    row.media_snapshot = None
     row.row_version += 1
     row.updated_at = ctx.now
     ctx.db.add(row)

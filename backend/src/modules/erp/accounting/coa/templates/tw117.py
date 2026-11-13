@@ -33,7 +33,9 @@ ACCOUNTS: tuple[TemplateAccount, ...] = (
     TemplateAccount("121", "其他應收款"),
     TemplateAccount("1211", "應收收益", "已經賺到、還沒收到的收入，例如存款利息。"),
     TemplateAccount(
-        "1213", "其他應收款—其他", "應收帳款以外的應收款；電商平台還沒撥款的錢記在這裡的細項。"
+        "1213",
+        "其他應收款—其他",
+        "應收帳款以外的應收款；電商平台還沒撥款的錢與營業稅應退稅款記在這裡的細項。",
     ),
     TemplateAccount(
         "1214", "備抵損失—其他應收款", "預估收不回來的其他應收款。", normal_side="credit"
@@ -226,6 +228,11 @@ ACCOUNTS: tuple[TemplateAccount, ...] = (
 # 系統子科目：官方表沒有讓每個角色各有一個科目時，在最接近的官方科目下預先建立
 # （代碼依子科目規則 `{母科目代碼}-{n:02d}`；名稱可改）
 SUB_ACCOUNTS: tuple[TemplateAccount, ...] = (
+    TemplateAccount(
+        "1213-01",
+        "應收退稅款",
+        "營業稅申報後國稅局要退還的稅款（官方表沒有營業稅退稅款科目，放在其他應收款之下）。",
+    ),
     TemplateAccount("1237-01", "在製品", "已經投入生產、還沒完工的料工費。"),
     TemplateAccount(
         "1237-02",
@@ -260,6 +267,7 @@ ROLE_CODES: dict[str, str] = {
     "prepaid_purchase": "1266",
     "input_vat": "1268",
     "vat_carryforward": "1269",
+    "vat_refund_receivable": "1213-01",
     "notes_payable": "2171",
     "ap": "2181",
     "other_payable": "2197",

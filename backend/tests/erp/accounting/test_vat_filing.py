@@ -1,5 +1,7 @@
 """標記 401 已申報、營業稅結轉傳票與重新開啟（Task 19），以及已申報期別的進項憑證（Task 10 M8）。"""
 
+import threading
+import time
 from collections.abc import Iterator
 from typing import Any
 
@@ -8,10 +10,13 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
 
 from src.config.settings import Settings
-from src.modules.erp.accounting.vat import output_sources
+from src.modules.erp.accounting.vat import form401, input_docs, media, output_sources
+from src.modules.erp.accounting.vat import form401_layout as layout
 from tests.erp.accounting.helpers import (
+    ACC_SETTINGS,
     BANK_LINES,
     INPUT_DOCS,
+    VOUCHERS,
     AccUser,
     consume_all,
     posting_logs,
@@ -29,11 +34,11 @@ from tests.erp.accounting.vat_helpers import (
     summary,
     vat,
 )
-from tests.erp.helpers import RECEIPTS
+from tests.erp.helpers import RECEIPTS, erp_ctx
 from tests.prod_helpers import error
 
 MIXED_HINT = "不會產生結轉傳票，請以手動傳票記錄"
-ROLES = ("output_vat", "input_vat", "vat_carryforward", "vat_payable")
+ROLES = ("output_vat", "input_vat", "vat_carryforward", "vat_payable", "vat_refund_receivable")
 
 
 @pytest.fixture(autouse=True)
@@ -118,6 +123,21 @@ def test_mark_filed_settlement_voucher(
     # 結轉傳票不算帳與發票的差異
     assert data["differences"] == differences
     assert error(_mark(owner, {"filed_on": "2027-01-10"})) == (409, "vat_period_filed")
+    # 結轉傳票不能直接沖回或調整（要到營業稅期重新開啟）
+    assert voucher["secondary_actions"] == [] and voucher["next_action"] is None
+    assert [w["code"] for w in voucher["warnings"]] == ["vat_settlement_locked"]
+    assert "重新開啟營業稅期" in voucher["warnings"][0]["label"]
+    vid = voucher["id"]
+    version = voucher["row_version"]
+    res = owner.post(f"{VOUCHERS}/{vid}/reverse", {"reason": "x"}, record_version=version)
+    assert error(res) == (409, "vat_settlement_locked")
+    lines = [owner.voucher_line(("output_vat", 1, 0)), owner.voucher_line(("input_vat", 0, 1))]
+    res = owner.post(
+        f"{VOUCHERS}/{vid}/adjust",
+        {"reason": "x", "lines": lines},
+        record_version=voucher["row_version"],
+    )
+    assert error(res) == (409, "vat_settlement_locked")
 
     # 已申報期別的進項憑證不能再改期別
     item = next(i for i in owner.input_docs()["items"] if i["id"] == first)
@@ -148,14 +168,32 @@ def test_refund_settlement(
     lock_and_prepare(owner)
     assert _mark(owner, {"filed_on": "2027-01-08"}).status_code == 200
     row = _row(prod_engine)
+    # 修正波次 1（裁示 C2）：112 = 14,000 之中 113 = 零稅率 200,000 × 5% = 10,000 可以退，
+    # 114 = 10,000 記應收退稅款，115 = 4,000 才是累積留抵（原本 brief 的 1269 = 14,000 是把 112
+    # 全數留抵，零稅率營業人的退稅會漏報）
     assert _lines(owner, str(row.settlement_voucher_id)) == {
         ("output_vat", "debit"): 49_000,
-        ("vat_carryforward", "debit"): 11_000,
+        ("vat_refund_receivable", "debit"): 10_000,
+        ("vat_carryforward", "debit"): 1_000,
         ("input_vat", "credit"): 60_000,
     }
     compute = {r["key"]: r["cells"]["amount"] for r in vat(owner)["tables"]["compute"]["rows"]}
-    assert compute["115"] == 14_000
-    assert owner.role_account("vat_carryforward")["balance"] == 14_000
+    assert (compute["112"], compute["113"], compute["114"], compute["115"]) == (
+        14_000,
+        10_000,
+        10_000,
+        4_000,
+    )
+    assert owner.role_account("vat_carryforward")["balance"] == 4_000
+    assert owner.role_account("vat_refund_receivable")["balance"] == 10_000
+    assert step(vat(owner), "compute")["summary"] == "本期應退 10,000 元，累積留抵 4,000 元"
+    fields = form401.parse(owner.get(f"{VAT}/11512/files/401").content)
+    assert [int(fields[layout.field_index(c)]) for c in ("112", "113", "114", "115")] == [
+        14_000,
+        10_000,
+        10_000,
+        4_000,
+    ]
 
 
 def test_mixed_exempt_no_voucher(
@@ -285,3 +323,68 @@ def test_supplier_invoice_reentry_in_filed_period(
     consume_all(prod_engine, prod_settings)
     assert posting_logs(prod_engine)[-1]["code"] == "vat_period_filed"
     assert [i["cells"]["doc_no"] for i in owner.input_docs()["items"]] == ["AB50000001"]
+
+
+def test_media_snapshot_at_filing(
+    erp_app: TestClient, prod_engine: Engine, monkeypatch: pytest.MonkeyPatch
+):
+    """已申報的期別下載標記已申報時存下的媒體檔（m2）；重新開啟時清掉。"""
+    owner = owner_at(erp_app, prod_engine, monkeypatch)
+    output_sources.register(FakeSource(HAND))
+    hand_docs(owner)
+    lock_and_prepare(owner)
+    assert _mark(owner, {"filed_on": "2027-01-10"}).status_code == 200
+    stored = bytes(_row(prod_engine).media_snapshot)
+    assert len(media.parse_media(stored)) == 3
+    # 之後才填稅籍編號：即時產生的會不同，但已申報的期別仍給申報當時的那一份
+    version = owner.acc_settings()["row_version"]
+    body = {"vat_tax_registration_no": "123456789"}
+    assert owner.patch(ACC_SETTINGS, body, record_version=version).status_code == 200
+    assert owner.get(f"{VAT}/11512/files/media").content == stored
+    assert owner.post(f"{VAT}/11512/reopen", {"reason": "更正"}).status_code == 200
+    assert _row(prod_engine).media_snapshot is None
+    live = media.parse_media(owner.get(f"{VAT}/11512/files/media").content)
+    assert {r["tax_registration_no"] for r in live} == {"123456789"}
+
+
+def test_doc_write_serializes_with_mark_filed(
+    erp_app: TestClient,
+    prod_engine: Engine,
+    prod_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """進項憑證的修改還沒提交時標記已申報：等它提交後看到變動，回 409 要先重新準備（I1）。"""
+    owner = owner_at(erp_app, prod_engine, monkeypatch)
+    output_sources.register(FakeSource(HAND))
+    first = hand_docs(owner)
+    lock_and_prepare(owner)
+    item = next(i for i in owner.input_docs()["items"] if i["id"] == first)
+    outcome: list[Any] = []
+
+    def mark() -> None:
+        outcome.append(_mark(owner, {"filed_on": "2027-01-10"}))
+
+    company = owner.company_id
+    assert company is not None
+    with erp_ctx(prod_engine, prod_settings, company, commit=False) as ctx:
+        body = {"deduction_code": "2"}
+        input_docs.update_command(ctx, body, first, item["row_version"])
+        ctx.db.flush()
+        thread = threading.Thread(target=mark)
+        thread.start()
+        # 等標記已申報卡在期別列的鎖上（這筆修改以共享鎖讀了期別列）
+        deadline = time.monotonic() + 20
+        waiting = 0
+        while time.monotonic() < deadline and not waiting:
+            with prod_engine.connect() as conn:
+                waiting = conn.execute(
+                    text("SELECT count(*) FROM pg_locks WHERE NOT granted")
+                ).scalar_one()
+            time.sleep(0.05)
+        assert waiting, "標記已申報應該等進項憑證的修改提交"
+        ctx.db.commit()
+    thread.join(timeout=60)
+    [res] = outcome
+    assert error(res) == (409, "vat_not_ready")
+    assert "進項憑證在準備後有變動" in res.json()["error"]["message"]
+    assert _row(prod_engine).status == "prepared"

@@ -10,7 +10,8 @@
   （`input_import.check_out`；`vat_period` 預設今天所屬的期別）；
 - `GET /api/v1/accounting/vat-periods/{period}/files/401|media|worksheet.pdf|details.xlsx`：
   四個下載檔（`vat.files`）。還沒準備完成、或準備之後有變動時 409 `vat_not_ready`；資料寫不進
-  申報檔格式時 409 `vat_file_invalid`（白話訊息）。
+  申報檔格式、或兼營的期別要 401 申報書檔時 409 `vat_file_invalid`（白話訊息）。已申報的期別的
+  媒體檔是標記已申報時存下的那一份。
 
 寫入（沒有 `If-Match-Record`，動詞是路徑的最後一段）：
 - `POST /vat-periods/{period}/prepare {carry_forward_in?}`（`vat_period.prepare`，`vat:prepare`）；
@@ -126,8 +127,13 @@ def download_vat_file(period: str, name: str, ctx: CommandContext = Read) -> Res
             detail={"reasons": [{"text": s, "link": None} for s in stale]},
         )
     result = vat_periods.result_of(row)
+    if key == vat_files.FORM401 and result.mixed_exempt:
+        raise Problem(409, "vat_file_invalid", vat_files.MIXED_EXEMPT_NOTICE)
+    snapshot = row.media_snapshot if row.status == vat_periods.FILED else None
     try:
-        content, media_type, file_name = vat_files.build(ctx, key, period, result, cycle)
+        content, media_type, file_name = vat_files.build(
+            ctx, key, period, result, cycle, media_snapshot=snapshot
+        )
     except ValueError as exc:
         # 資料寫不進申報檔的固定格式（media.MediaError 與 form401 的位數檢查，訊息是白話）
         raise Problem(409, "vat_file_invalid", str(exc)) from None

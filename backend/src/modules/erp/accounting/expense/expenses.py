@@ -609,7 +609,7 @@ def blockers(ctx: CommandContext, doc: ExpenseRow) -> list[docs.VoidBlocker]:
             )
         )
     row = _input_doc(ctx, doc)
-    if row is not None and periods.is_filed(ctx.db, doc.workspace_id, row.vat_period):
+    if row is not None and periods.is_filed(ctx.db, doc.workspace_id, row.vat_period, lock=True):
         cycle = input_docs.cycle_of(ctx.db, doc.workspace_id)
         out.append(
             docs.VoidBlocker(

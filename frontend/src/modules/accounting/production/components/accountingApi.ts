@@ -55,6 +55,9 @@ export type AccRoleOption = AccOption;
 export interface AccOptions {
   account_roles: AccRoleOption[];
   vat_cycles: AccOption[];
+  /** 營業稅申報書的縣市別代號（法規列舉）與自行或委任申報（Task 19）。 */
+  vat_counties: AccOption[];
+  vat_filer_modes: AccOption[];
   /** 傳票狀態（草稿、已過帳、已作廢等），給傳票清單篩選用（Task 8 加入）。 */
   voucher_statuses: AccOption[];
   /** 科目的正常餘額方向（後端 `roles.NORMAL_SIDE_LABELS`）。 */
@@ -66,6 +69,8 @@ export async function fetchAccOptions(): Promise<AccOptions> {
   return {
     account_roles: res.account_roles ?? [],
     vat_cycles: res.vat_cycles ?? [],
+    vat_counties: res.vat_counties ?? [],
+    vat_filer_modes: res.vat_filer_modes ?? [],
     voucher_statuses: res.voucher_statuses ?? [],
     normal_sides: res.normal_sides ?? [],
   };

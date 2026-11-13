@@ -85,6 +85,17 @@ def _auto_locked(voucher: VoucherRow, code: str) -> Problem:
     )
 
 
+VAT_SETTLEMENT_LOCKED = "vat_settlement_locked"
+VAT_SETTLEMENT_TEXT = (
+    "這張是營業稅結轉傳票，不能直接沖回或調整；要更正請到營業稅期按「重新開啟營業稅期」，"
+    "系統會一併沖回這張傳票"
+)
+
+
+def _vat_settlement_locked() -> Problem:
+    return Problem(409, VAT_SETTLEMENT_LOCKED, VAT_SETTLEMENT_TEXT)
+
+
 def _correctable(voucher: VoucherRow, verb: str) -> None:
     service.require_status(voucher, messages.POSTED, verb=verb)
     if voucher.kind == messages.REVERSAL:
@@ -271,6 +282,9 @@ def reverse(
     _correctable(original, "沖回")
     if original.kind == messages.AUTO and source_kind is None:
         raise _auto_locked(original, "auto_voucher_reverse_blocked")
+    if original.kind == messages.VAT_SETTLEMENT and source_kind is None:
+        # 只有重新開啟營業稅期（帶來源）可以沖回
+        raise _vat_settlement_locked()
     if original.kind == messages.OPENING:
         voucher_date = _opening_reversal_date(ctx, original, voucher_date)
     reversal_id, _when, _period = _reverse(
@@ -295,6 +309,8 @@ def adjust(
     why = reason_value(reason)
     original = service.load_locked(ctx, voucher_id, expect_version)
     _correctable(original, "調整")
+    if original.kind == messages.VAT_SETTLEMENT:
+        raise _vat_settlement_locked()
     if original.kind == messages.OPENING:
         raise Problem(
             409,

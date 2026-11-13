@@ -468,7 +468,7 @@ def _commit(ctx: CommandContext, batch: ImpBatchRow, rows: list[ImpRowRow]) -> C
     company_id = ctx.require_workspace().id
     period = batch.params["vat_period"]
     cycle = input_docs.cycle_of(ctx.db, company_id)
-    if periods.is_filed(ctx.db, company_id, period):
+    if periods.is_filed(ctx.db, company_id, period, lock=True):
         raise periods.filed_problem(period, cycle)
     existing = _existing_rows(ctx.db, company_id, period, lock=True)
     parsed_rows: list[Parsed] = []
@@ -883,7 +883,7 @@ def link_receipt(
     row = _load(ctx, rid, lock=True)
     _require_open(ctx, row)
     cycle = input_docs.cycle_of(ctx.db, company_id)
-    if periods.is_filed(ctx.db, company_id, row.vat_period):
+    if periods.is_filed(ctx.db, company_id, row.vat_period, lock=True):
         raise periods.filed_problem(row.vat_period, cycle)
     receipt_id = master.id_value(body.get("receipt_id"), "receipt_id", code="payload_invalid")
     try:

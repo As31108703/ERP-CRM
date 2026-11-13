@@ -73,6 +73,18 @@ def test_setting_defaults_and_lock(
         "row_version": 1,
         "fiscal_year_locked": False,
         "vat_cycle_locked": False,
+        # 營業稅申報人資料（Task 19 修正波次 1）：還沒填
+        "vat_tax_registration_no": None,
+        "vat_county_code": None,
+        "vat_county_label": None,
+        "vat_filer_mode": None,
+        "vat_filer_mode_label": None,
+        "vat_filer_id": None,
+        "vat_filer_name": None,
+        "vat_filer_phone_area": None,
+        "vat_filer_phone": None,
+        "vat_filer_phone_ext": None,
+        "vat_agent_registration_no": None,
     }
     # 科目表範本與「沒有期初餘額」不能經 API 改；其他欄位與值也要檢查
     for body in (

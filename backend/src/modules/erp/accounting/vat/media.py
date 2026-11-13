@@ -9,7 +9,8 @@
     扣抵代號依憑證。
   - 銷項：格式代號依 `OUTPUT_FORMAT_CODE` 由發票種類轉換，不在表內時 `MediaError`（不靜默略過）；
     買受人＝買方統編（沒有時空白）、銷售人＝本公司統編；作廢的發票課稅別 `F`，買受人、金額、稅額為
-    空白或 0；二聯式收銀機發票（32）銷售額含稅、稅額填 0；零稅率寫通關方式註記。混合稅別的發票
+    空白或 0；二聯式收銀機發票（32）與買受人不是營業人（沒有統編）的應稅發票銷售額含稅、稅額
+    填 0（`media_layout.inclusive`）；零稅率寫通關方式註記。混合稅別的發票
     由來源拆成多列（號碼相同），每列各寫一筆。
   - 資料所屬年月是憑證開立的年月（第十八點（四）），不是申報期別。
 - `parse_media(data) -> list[dict[欄位鍵, 原始文字]]`（測試用）。
@@ -197,7 +198,7 @@ def _output_record(
     if buyer is not None:
         _tax_id(buyer, what, "買方")
     amount, tax = row.net, row.tax
-    if code in layout.INCLUSIVE_FORMATS:
+    if layout.inclusive(code, row.tax_category, buyer):
         amount, tax = row.net + row.tax, 0
     customs = None
     if row.tax_category == "2" and row.customs is not None:
