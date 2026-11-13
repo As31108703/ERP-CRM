@@ -8,9 +8,11 @@
 - `months_of(period, cycle)`：期別包含的月份 `["YYYYMM", …]`；
 - `due_date(period, cycle)`：申報期限（次期開始的 15 日）；
 - `next_period(period, cycle)`、`parse(value, cycle)`、`label(period, cycle)`；
-- `is_filed(db, company_id, period)`：期別是否已申報（期別表由營業稅的 Task 建立，之前一律 False）；
+- `is_filed(db, company_id, period)`：期別是否已申報（`acc_vat_period.status = 'filed'`）；
+- `first_period(db, company_id, cycle)`：公司的第一個營業稅期（開帳日所屬的期別）；
 - `default_period(db, company_id, d, cycle)`：憑證預設的所屬期別：日期所屬期別已申報時順延到
-  第一個還沒申報的期別（營業稅法施行細則第 29 條：當期未申報的進項憑證可延到以後期別扣抵）。
+  第一個還沒申報的期別（營業稅法施行細則第 29 條：當期未申報的進項憑證可延到以後期別扣抵）；
+  早於公司第一個營業稅期的日期（開帳前的發票）放在第一期。
 """
 
 import re
@@ -22,6 +24,7 @@ from sqlmodel import Session
 
 from src.core.problem import Problem
 from src.modules.erp.accounting.settings import BIMONTHLY, MONTHLY
+from src.modules.erp.common.settings import opening_date
 
 ROC_OFFSET = 1911
 CYCLES = (BIMONTHLY, MONTHLY)
@@ -88,16 +91,31 @@ def label(period: str, cycle: str) -> str:
     return f"{roc} 年 {month - 1}–{month} 月"
 
 
-# --- 已申報的期別（營業稅的 Task 建立 acc_vat_period） -----------------------------------------
+def previous_period(period: str, cycle: str) -> str:
+    year, month = _split(period)
+    month -= 1 if cycle == MONTHLY else 2
+    if month < 1:
+        year, month = year - 1, month + 12
+    return _fmt(year, month)
 
 
-def _has_period_table(db: Session) -> bool:
-    return bool(db.execute(text("SELECT to_regclass('acc_vat_period') IS NOT NULL")).scalar_one())
+def short_label(period: str, cycle: str) -> str:
+    """「11–12 月」或「11 月」。"""
+    _year, month = _split(period)
+    if cycle == MONTHLY:
+        return f"{month} 月"
+    return f"{month - 1}–{month} 月"
+
+
+def first_period(db: Session, company_id: uuid.UUID, cycle: str) -> str:
+    """公司的第一個營業稅期：開帳日所屬的期別。"""
+    return period_of(opening_date(db, company_id), cycle)
+
+
+# --- 已申報的期別（acc_vat_period） ----------------------------------------------------------
 
 
 def is_filed(db: Session, company_id: uuid.UUID, period: str) -> bool:
-    if not _has_period_table(db):
-        return False
     return bool(
         db.execute(
             text(
@@ -120,7 +138,7 @@ def filed_problem(period: str, cycle: str) -> Problem:
 
 
 def default_period(db: Session, company_id: uuid.UUID, d: date, cycle: str) -> str:
-    period = period_of(d, cycle)
+    period = max(period_of(d, cycle), first_period(db, company_id, cycle))
     # 已申報的期別不再放進新的憑證；最多順延 10 年（施行細則第 29 條的扣抵年限）
     for _ in range(12 * 10):
         if not is_filed(db, company_id, period):
