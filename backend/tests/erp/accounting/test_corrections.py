@@ -56,17 +56,12 @@ def test_reverse_and_adjust_keep_trail(acc_owner: AccUser, prod_engine: Engine):
     doc = acc_owner.voucher(original)
     assert doc["reversed_by"] is not None
     assert doc["adjusted"]["reason"] == reason and doc["adjusted"]["by_name"]
-    assert [a for a in doc["secondary_actions"] if a["verb"] != "recurring"] == [] and doc[
-        "next_action"
-    ] is None
+    assert doc["secondary_actions"] == [] and doc["next_action"] is None
     reversal = acc_owner.voucher(doc["reversed_by"]["id"])
     assert (reversal["kind"], reversal["kind_label"]) == ("reversal", "沖回傳票")
     assert reversal["reverses"] == {"id": original, "doc_no": doc["doc_no"]}
     assert reversal["summary"] == f"沖回 {doc['doc_no']}（2026/11/10）：{reason}"
-    assert (
-        reversal["voucher_date"] == "2026-11-10"
-        and [a for a in reversal["secondary_actions"] if a["verb"] != "recurring"] == []
-    )
+    assert reversal["voucher_date"] == "2026-11-10" and reversal["secondary_actions"] == []
     assert [(line["debit"], line["credit"]) for line in reversal["lines"]] == [
         (0, 20000),
         (20000, 0),
@@ -149,7 +144,7 @@ def test_auto_voucher_rules(acc_owner: AccUser, prod_engine: Engine, prod_settin
     voucher_id = _auto(acc_owner, prod_engine, prod_settings, company, customer, "11")
     doc = acc_owner.voucher(voucher_id)
     # 自動傳票不提供沖回；調整的說明告訴使用者金額要到單據處理
-    assert [a["verb"] for a in doc["secondary_actions"]] == ["adjust", "recurring"]
+    assert [a["verb"] for a in doc["secondary_actions"]] == ["adjust"]
     assert "出貨單 SH-202611-0012" in doc["secondary_actions"][0]["hint"]
     version = doc["row_version"]
     res = acc_owner.post(

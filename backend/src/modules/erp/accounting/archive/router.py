@@ -9,9 +9,12 @@
   （404 `record_missing`）。
 
 寫入：`POST /archives/export-all {}`（`archive.export_all`，`accounting:read`，create）→
-`{result: export id}`：同步把已年結年度的封存包合成一個 zip（不重新產生），完成後才回應。
+`{result: export id}`：同步把已年結年度的封存包合成一個 zip（不重新產生），完成後才回應。合成在
+取得公司寫入鎖之前（`before_lock`）做，命令只把檔案改名到建立者的資料夾。
 """
 
+import uuid
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -47,20 +50,40 @@ Gate = Depends(commands.available(MODULE))
 Read = Depends(company_read("accounting:read"))
 
 
-def _export_all(ctx: CommandContext, body: dict[str, Any]) -> str:
-    master.require_module(ctx, MODULE)
-    if body:
-        raise Problem(422, "payload_invalid", "欄位不正確")
-    return package.export_all(ctx)
-
-
 @router.post("/export-all", name=EXPORT_ALL)
 def export_all(
     request: Request,
     raw: bytes = Depends(raw_body),
     pipeline: CommandPipeline = Depends(get_pipeline),
 ) -> MutationResponse:
-    return pipeline.mutate(request, raw, action=EXPORT_ALL, handler=_export_all, module=MODULE)
+    """匯出檔在取得公司寫入鎖之前合成（`before_lock`，只讀年度列與封存包檔案），命令只把它改名到
+    建立者的資料夾，不佔著公司的寫入鎖複製檔案。請求結束時清掉沒用到的暫存檔（命令沒有執行或
+    回滾時）；提交後它已經改名，清除不會動到。"""
+    prepared: dict[str, Path] = {}
+
+    def before_lock(company_id: uuid.UUID) -> None:
+        prepared["tmp"] = package.prepare_export(
+            request.app.state.engine, request.app.state.settings, company_id
+        )
+
+    def handler(ctx: CommandContext, body: dict[str, Any]) -> str:
+        master.require_module(ctx, MODULE)
+        if body:
+            raise Problem(422, "payload_invalid", "欄位不正確")
+        return package.export_all(ctx, prepared.get("tmp"))
+
+    try:
+        return pipeline.mutate(
+            request,
+            raw,
+            action=EXPORT_ALL,
+            handler=handler,
+            module=MODULE,
+            before_lock=before_lock,
+        )
+    finally:
+        if "tmp" in prepared:
+            package.discard(prepared["tmp"])
 
 
 @router.get("", dependencies=[Gate])
@@ -73,7 +96,8 @@ def list_archives(ctx: CommandContext = Read) -> dict[str, Any]:
     actions.append({"verb": "manual", "label": MANUAL_LABEL})
     return {
         "items": [
-            year.year_out(ctx.db, company_id, fy) for fy in year.list_years(ctx.db, company_id)
+            year.year_out(ctx.db, company_id, fy, root=Path(ctx.settings.app.storage_dir))
+            for fy in year.list_years(ctx.db, company_id)
         ],
         "actions": actions,
     }

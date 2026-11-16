@@ -624,7 +624,7 @@ def reopen(ctx: CommandContext, yyyymm: str, *, reason: object, acknowledge: boo
         raise Problem(422, "reason_required", "請填寫重新開啟的原因")
     text_ = reason.strip()
     if len(text_) > REASON_MAX:
-        raise Problem(422, "payload_invalid", f"原因最多 {REASON_MAX} 個字")
+        raise Problem(422, "reason_required", f"原因最多 {REASON_MAX} 個字")
     company_id = _require_month(ctx, yyyymm)
     row = _lock_row(ctx, company_id, yyyymm)
     if row.status != periods.LOCKED:

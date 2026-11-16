@@ -1,5 +1,6 @@
 """定期傳票（Task 21，細部設計 §5.3）：從已過帳的傳票建立，每月到期日由每日工作產生草稿。"""
 
+import json
 from datetime import UTC, datetime, time
 
 import pytest
@@ -167,3 +168,68 @@ def test_accounting_consistency_job(
     assert "300" not in (last_error or "")
     with prod_engine.begin() as conn:
         conn.execute(text(bump.format(n=-1)))
+
+
+def test_sources_and_failures(
+    acc_owner: AccUser,
+    prod_engine: Engine,
+    prod_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """只有使用者自己記、還沒沖回的傳票能設成定期傳票（I-2）；每日工作某一張失敗時記下白話原因、
+    繼續處理其他的（M-4）。"""
+    owner = acc_owner
+    company = owner.books("2026-10-01")
+    lines = [("depreciation", 1000, 0), ("1432", 0, 1000)]
+    # 沖回後原傳票與沖回傳票都不行
+    reversed_id = owner.post_voucher("2026-11-03", lines, "打錯的折舊")
+    res = owner.verb(VOUCHERS, reversed_id, "reverse", {"reason": "打錯了"})
+    assert res.status_code == 200, res.text
+    reversal = owner.voucher(reversed_id)["reversed_by"]["id"]
+    for voucher_id in (reversed_id, reversal):
+        doc = owner.voucher(voucher_id)
+        assert all(a["verb"] != "recurring" for a in doc["secondary_actions"])
+        body = {"from_voucher_id": voucher_id, "name": "不行", "day_of_month": 5}
+        res = owner.post(RECURRING, body)
+        assert error(res) == (422, "voucher_not_recurring")
+        assert "系統產生的傳票" in res.json()["error"]["message"]
+
+    good = owner.post_voucher("2026-11-05", lines, "每月提列折舊")
+    bad = owner.post_voucher("2026-11-06", lines, "每月提列折舊（壞掉）")
+    ids = {
+        name: owner.ok(
+            owner.post(RECURRING, {"from_voucher_id": src, "name": name, "day_of_month": 5})
+        )["result"]
+        for name, src in (("好的", good), ("壞的", bad))
+    }
+    # 明細壞掉（不是命令的錯誤）：只有這一張失敗，另一張照常產生，工作本身完成
+    with prod_engine.begin() as conn:
+        saved = conn.execute(
+            text("SELECT lines FROM acc_recurring WHERE id = :i"), {"i": ids["壞的"]}
+        ).scalar_one()
+        conn.execute(
+            text("UPDATE acc_recurring SET lines = '[{\"x\": 1}]' WHERE id = :i"),
+            {"i": ids["壞的"]},
+        )
+    pin(monkeypatch, DEC5)
+    assert _run(prod_engine, prod_settings) == ("done", None)
+    assert len(_drafts(prod_engine, company)) == 1
+    pin(monkeypatch, NOV20)
+    items = {i["name"]: i for i in owner.ok(owner.get(RECURRING))["items"]}
+    assert items["好的"]["warnings"] == []
+    assert items["壞的"]["warnings"] == [
+        {"code": "recurring_failed", "label": "上次產生草稿失敗：系統發生錯誤，請聯絡系統管理員"}
+    ]
+    assert items["壞的"]["next_run_on"] == "2026-12-05"
+    # 修好後下次執行就產生，警告消失
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE acc_recurring SET lines = CAST(:l AS jsonb) WHERE id = :i"),
+            {"i": ids["壞的"], "l": json.dumps(saved)},
+        )
+    pin(monkeypatch, DEC5)
+    assert _run(prod_engine, prod_settings) == ("done", None)
+    assert len(_drafts(prod_engine, company)) == 2
+    pin(monkeypatch, NOV20)
+    items = {i["name"]: i for i in owner.ok(owner.get(RECURRING))["items"]}
+    assert items["壞的"]["warnings"] == [] and items["壞的"]["next_run_on"] == "2027-01-05"

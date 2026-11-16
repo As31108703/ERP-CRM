@@ -6,7 +6,8 @@
 - `imports.purge`（03:30）：清除過期的匯入批次（`fileimport.service.purge_expired`）。匯入批次是
   平台的暫存資料（不是業務資料、不經過命令），與排程器清除已完成的工作相同，直接在工作的交易內刪除。
   同一個每日清理也刪除超過 24 小時的「匯出全部年度封存包」檔案與封存包的暫存檔
-  （`accounting.archive.package.purge_exports`，只動檔案儲存區，不碰資料庫）。
+  （`accounting.archive.package.purge_exports`，只動檔案儲存區；先讀出已年結年度的 manifest 雜湊，
+  雜湊相符的封存包暫存檔是提交後沒改名成功的封存包，不刪）。
 
 會計（子專案 3 Task 21）：
 - `accounting.consistency_check`（03:15）：會計不變式（`accounting.consistency.check`：傳票借貸
@@ -55,7 +56,8 @@ def run_purge(ctx: jobs.JobContext) -> None:
     with Session(ctx.engine) as db:
         fileimport_service.purge_expired(db, ctx.now)
         db.commit()
-    archive_package.purge_exports(ctx.settings.app.storage_dir, ctx.now)
+        keep = archive_package.closed_manifest_hashes(db)
+    archive_package.purge_exports(ctx.settings.app.storage_dir, ctx.now, keep)
 
 
 jobs.register_kind(CONSISTENCY_KIND, run_consistency_check)

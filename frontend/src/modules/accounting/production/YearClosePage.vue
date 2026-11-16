@@ -14,8 +14,9 @@ import WorkflowCard from "./components/WorkflowCard.vue";
 
 /**
  * 年結（`/erp/accounting/year-close/:fy?`）：沒有年度時列出各年度；有年度時是四步的工作流程卡片
- * （月份都結帳、決算調整都過帳、預覽結帳分錄、確認）。步驟、預覽表格與按鈕（年結、重新開啟年度）全部來自後端；
- * 後端說可以了（`ready`）且沒有擋住的步驟才能按年結。年結後顯示封存包下載與保存年限。
+ * （月份都結帳、決算調整都過帳、預覽結帳傳票、確認）。步驟、預覽表格與按鈕（年結、重新開啟年度、重新產生封存包）
+ * 全部來自後端；後端說可以了（`ready`）且沒有擋住的步驟才能按年結。年結後顯示封存包下載與保存年限；封存包檔案
+ * 不見或與紀錄不符時後端改給「重新產生封存包」。
  */
 const route = useRoute();
 const store = useWorkspaceStore();
@@ -59,6 +60,7 @@ async function load(): Promise<void> {
 const steps = computed<WorkflowStep[]>(() => data.value?.steps ?? []);
 const closeAction = computed(() => actionOf(data.value?.actions, "close"));
 const reopenAction = computed(() => actionOf(data.value?.actions, "reopen"));
+const rebuildAction = computed(() => actionOf(data.value?.actions, "rebuild_archive"));
 const canClose = computed(() => data.value?.ready === true && !steps.value.some((s) => s.status === "blocked"));
 
 async function close(): Promise<void> {
@@ -72,6 +74,19 @@ async function close(): Promise<void> {
     return;
   }
   notice.value = "這個年度已經年結，年度封存包也產生好了。";
+  await load();
+}
+
+async function rebuild(): Promise<void> {
+  if (!rebuildAction.value || store.busy) return;
+  error.value = null;
+  notice.value = "";
+  const res = await store.run("POST", BK_API.yearAction(fy.value, "rebuild_archive"), {}, { localError: true });
+  if (res === null) {
+    error.value = asApiError(store.lastError, store.error || "沒有重新產生封存包，請再試一次。");
+    return;
+  }
+  notice.value = "年度封存包已經重新產生。";
   await load();
 }
 
@@ -121,7 +136,7 @@ const yearPath = (y: number) => `/erp/accounting/year-close/${y}`;
 
 <template>
   <div class="ppage" data-testid="page-year-close">
-    <PageHead code="YEAR" title="年結" lead="會計年度最後一個月結帳後，可以在決算調整期補記調整，再跟著步驟年結；年結會產生結帳分錄與年度封存包。">
+    <PageHead code="YEAR" title="年結" lead="會計年度最後一個月結帳後，可以在決算調整期補記調整，再跟著步驟年結；年結會產生結帳傳票與年度封存包。">
       <RouterLink v-if="fy" to="/erp/accounting/year-close" class="btn">所有年度</RouterLink>
       <RouterLink to="/erp/accounting/archives" class="btn btn--ghost">年度封存</RouterLink>
     </PageHead>
@@ -157,13 +172,15 @@ const yearPath = (y: number) => `/erp/accounting/year-close/${y}`;
           <div class="ppage__actions">
             <button v-if="closeAction" type="button" class="btn btn--primary" :disabled="!canClose || store.busy" data-testid="year-close" @click="close">{{ closeAction.label }}</button>
             <button v-if="reopenAction && !reopening" type="button" class="btn" data-testid="year-reopen" @click="reopening = true">{{ reopenAction.label }}</button>
+            <button v-if="rebuildAction" type="button" class="btn" :disabled="store.busy" data-testid="year-rebuild-archive" @click="rebuild">{{ rebuildAction.label }}</button>
           </div>
+          <p v-if="rebuildAction?.hint" class="ppage__meta" data-testid="year-rebuild-hint">{{ rebuildAction.hint }}</p>
           <p v-if="closeAction?.hint" class="ppage__meta" data-testid="year-close-hint">{{ closeAction.hint }}</p>
           <form v-if="reopening && reopenAction" class="year-form" novalidate data-testid="year-reopen-panel" @submit.prevent="reopen">
             <p v-if="reopenAction.hint" class="ppage__meta">{{ reopenAction.hint }}</p>
             <label class="field">
               <span class="field__label">為什麼要重新開啟（必填）</span>
-              <textarea v-model="reason" rows="2" maxlength="500" data-testid="year-reopen-reason" />
+              <textarea v-model="reason" rows="2" maxlength="150" data-testid="year-reopen-reason" />
             </label>
             <div class="ppage__actions">
               <button type="submit" class="btn btn--primary" :disabled="store.busy" data-testid="year-reopen-submit">{{ reopenAction.label }}</button>

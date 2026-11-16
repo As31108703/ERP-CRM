@@ -35,6 +35,9 @@ CREATE TABLE acc_recurring (
     next_run_on DATE,
     source_voucher_id UUID,
     archived_at TIMESTAMPTZ,
+    -- 每日工作上次產生草稿失敗的白話原因（不含金額）與時間；下次成功時清掉
+    last_failure TEXT CHECK (char_length(last_failure) <= 300),
+    last_failed_at TIMESTAMPTZ,
     created_by UUID,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -60,10 +63,11 @@ CREATE INDEX acc_recurring_run_voucher_idx ON acc_recurring_run (company_id, vou
 
 -- 新的系統角色「折舊」（年結第 2 步提醒有沒有記折舊）：已建立的公司依科目表範本放到 6125
 -- （兩個範本都是 6125 折舊，與 `templates.*.ROLE_CODES` 相同；新公司由建立公司時放上）。
+-- 只放在仍是營業費用、沒有封存、可以入帳的 6125 上。
 INSERT INTO acc_account_role (company_id, role, account_id, updated_at)
 SELECT a.company_id, 'depreciation', a.id, now()
 FROM acc_account a
-WHERE a.code = '6125'
+WHERE a.code = '6125' AND a.category = 'expense' AND a.archived_at IS NULL AND a.postable
 ON CONFLICT (company_id, role) DO NOTHING;
 -- +goose StatementEnd
 

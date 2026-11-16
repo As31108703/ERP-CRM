@@ -7,7 +7,8 @@
 命令（`accounting:write`）：
 - `recurring.create {from_voucher_id, name, day_of_month}`（create，「建立定期傳票」）
   → 定期傳票 id；
-  來源要是這家公司已過帳的傳票（草稿或已作廢 422 `voucher_not_posted`；找不到 404）；
+  來源要是這家公司已過帳的傳票（草稿或已作廢 422 `voucher_not_posted`；找不到 404），而且是
+  使用者自己記的傳票（`can_source`：手動或定期傳票、還沒沖回；其他 422 `voucher_not_recurring`）；
 - `recurring.update {name, day_of_month}`（update，「修改定期傳票」，`If-Match-Record`）；
 - `recurring.archive {}`（transition，「停用定期傳票」，`If-Match-Record`）：之後不再產生；
 - `recurring.generate`（create，「產生定期傳票草稿」，`allow_system=True`，沒有 HTTP 路由）：
@@ -20,7 +21,8 @@
 
 HTTP（`/api/v1/accounting/recurring`）：
 - `GET` → `{items: [{id, name, summary, day_of_month, next_run_on, row_version, source_voucher:
-  {id, doc_no} | null, actions: [{verb: "update"|"archive", label}]}], create_actions: [{verb:
+  {id, doc_no} | null, actions: [{verb: "update"|"archive", label}], warnings: [{code, label}]}],
+  create_actions: [{verb:
   "create", label: "建立定期傳票"}]}`（停用的不列出；動作依身分過濾）；
 - `POST {from_voucher_id, name, day_of_month}` → `{result: id}`；
 - `PATCH /{id} {name, day_of_month}`、`POST /{id}/archive {}`（`If-Match-Record`）。
@@ -92,6 +94,8 @@ class RecurringRow(SQLModel, table=True):
     next_run_on: date | None = None
     source_voucher_id: uuid.UUID | None = None
     archived_at: datetime | None = tz(nullable=True)  # type: ignore[assignment]
+    last_failure: str | None = None
+    last_failed_at: datetime | None = tz(nullable=True)  # type: ignore[assignment]
     created_by: uuid.UUID | None = None
     created_at: datetime = tz(nullable=False)  # type: ignore[assignment]
     updated_at: datetime = tz(nullable=False)  # type: ignore[assignment]
@@ -207,6 +211,20 @@ def _archived() -> Problem:
 
 # --- 命令 -------------------------------------------------------------------------------------
 
+# 可以當定期傳票範本的傳票種類：使用者自己記的傳票（調整產生的更正傳票沿用原種類）
+SOURCE_KINDS = frozenset({messages.MANUAL, messages.RECURRING})
+
+
+def can_source(voucher: VoucherRow) -> bool:
+    """這張傳票能不能設成定期傳票（傳票頁的「建立定期傳票」與 `recurring.create` 用同一個規則）：
+    已過帳、還沒沖回、是手動傳票或定期傳票產生的傳票。結帳、營業稅結轉、開帳、沖回與業務單據的
+    自動傳票由系統產生，複製成每月草稿會繞過它們的保護，也會產生沒有單據的應收應付。"""
+    return (
+        voucher.status == messages.POSTED
+        and voucher.kind in SOURCE_KINDS
+        and voucher.reversed_by_voucher_id is None
+    )
+
 
 def create(ctx: CommandContext, body: dict[str, Any]) -> str:
     if not set(body) <= {"from_voucher_id", "name", "day_of_month"}:
@@ -220,6 +238,13 @@ def create(ctx: CommandContext, body: dict[str, Any]) -> str:
             "voucher_not_posted",
             "定期傳票要從已過帳的傳票建立；這張傳票是"
             f"『{messages.STATUS_LABELS[voucher.status]}』，請先過帳",
+        )
+    if not can_source(voucher):
+        raise Problem(
+            422,
+            "voucher_not_recurring",
+            "只有自己記的傳票（手動傳票或定期傳票產生的傳票）可以設成定期傳票；系統產生的傳票"
+            "（結帳、營業稅結轉、開帳、沖回、單據自動產生）與已經沖回的傳票不行",
         )
     lines = service.lines_of(ctx.db, voucher.company_id, voucher.id)
     row = RecurringRow(
@@ -306,6 +331,8 @@ def generate(ctx: CommandContext, body: dict[str, Any]) -> str:
         )
     )
     row.next_run_on = date(*_month_after(due), row.day_of_month)
+    row.last_failure = None
+    row.last_failed_at = None
     docs.touch(ctx, row)
     ctx.db.flush()
     return str(voucher_id)
@@ -319,16 +346,29 @@ _DUE = text(
     " ORDER BY r.company_id, r.id"
 )
 _NEXT = text("SELECT next_run_on FROM acc_recurring WHERE company_id = :c AND id = :i")
+_FAILED = text(
+    "UPDATE acc_recurring SET last_failure = :f, last_failed_at = :at"
+    " WHERE company_id = :c AND id = :i"
+)
+UNEXPECTED = "系統發生錯誤，請聯絡系統管理員"
+FAILURE_MAX = 200
+
+
+def _failure_text(exc: Exception) -> str:
+    """失敗的白話原因：命令的錯誤訊息（例如往來對象已刪除），其他錯誤只說系統發生錯誤。"""
+    if isinstance(exc, Problem):
+        return exc.message[:FAILURE_MAX]
+    return UNEXPECTED
 
 
 def run_job(ctx: jobs.JobContext) -> None:
     """每日 06:00：到期的定期傳票各自以系統命令產生草稿（每個月份一個命令、一個交易）。先讀出到期
-    清單再關掉讀取的 session，執行命令時不同時開著其他交易。某一張失敗（例如明細的科目已封存不影響
-    草稿，但往來對象已刪除）時記日誌、繼續其他的，最後工作標為失敗。"""
+    清單再關掉讀取的 session，執行命令時不同時開著其他交易。某一張失敗（任何錯誤，例如往來對象已
+    刪除）時只記錯誤種類到日誌（不含金額），把白話原因記在那張定期傳票上（`last_failure`，定期傳票頁
+    顯示），繼續處理其他的；工作本身照常完成。"""
     today = ctx.now.astimezone(clock.TAIPEI).date()
     with Session(ctx.engine) as db:
         due = db.execute(_DUE, {"t": today, "m": MODULE}).all()
-    failed = 0
     for company_id, rid in due:
         previous: date | None = None
         while True:
@@ -346,12 +386,21 @@ def run_job(ctx: jobs.JobContext) -> None:
                     payload={"recurring_id": str(rid), "yyyymm": yyyymm},
                     key=f"recurring:{rid}:{yyyymm}",
                 )
-            except Problem as exc:
-                failed += 1
-                logger.warning("定期傳票產生失敗：recurring={} code={}", rid, exc.code)
+            except Exception as exc:  # noqa: BLE001 — 一張失敗不能擋住其他公司的定期傳票
+                code = exc.code if isinstance(exc, Problem) else type(exc).__name__
+                logger.warning("定期傳票產生失敗：recurring={} error={}", rid, code)
+                try:
+                    with Session(ctx.engine) as db:
+                        db.execute(
+                            _FAILED,
+                            {"c": company_id, "i": rid, "f": _failure_text(exc), "at": ctx.now},
+                        )
+                        db.commit()
+                except Exception as err:  # noqa: BLE001
+                    logger.warning(
+                        "記錄定期傳票失敗原因失敗：recurring={} error={}", rid, type(err).__name__
+                    )
                 break
-    if failed:
-        raise RuntimeError(f"定期傳票有 {failed} 張沒有產生草稿，請看工作程序的日誌")
 
 
 # --- HTTP -------------------------------------------------------------------------------------
@@ -383,6 +432,11 @@ def _item(ctx: CommandContext, row: RecurringRow, refs: dict[uuid.UUID, str | No
         "row_version": row.row_version,
         "source_voucher": source,
         "actions": actions,
+        "warnings": (
+            [{"code": "recurring_failed", "label": f"上次產生草稿失敗：{row.last_failure}"}]
+            if row.last_failure
+            else []
+        ),
     }
 
 

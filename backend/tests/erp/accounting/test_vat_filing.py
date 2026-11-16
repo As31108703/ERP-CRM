@@ -124,9 +124,7 @@ def test_mark_filed_settlement_voucher(
     assert data["differences"] == differences
     assert error(_mark(owner, {"filed_on": "2027-01-10"})) == (409, "vat_period_filed")
     # 結轉傳票不能直接沖回或調整（要到營業稅期重新開啟）
-    assert [a for a in voucher["secondary_actions"] if a["verb"] != "recurring"] == [] and voucher[
-        "next_action"
-    ] is None
+    assert voucher["secondary_actions"] == [] and voucher["next_action"] is None
     assert [w["code"] for w in voucher["warnings"]] == ["vat_settlement_locked"]
     assert "重新開啟營業稅期" in voucher["warnings"][0]["label"]
     vid = voucher["id"]

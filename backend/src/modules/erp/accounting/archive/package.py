@@ -43,9 +43,10 @@ from pathlib import Path
 from typing import Any
 
 from fastapi.responses import FileResponse
-from sqlalchemy import event, text
+from sqlalchemy import Engine, event, text
 from sqlmodel import Session
 
+from src.config.settings import Settings
 from src.core import clock
 from src.core.problem import Problem
 from src.modules.erp.accounting import settings as acc_settings
@@ -138,29 +139,40 @@ def _discard(tmp: Path) -> None:
         _log.warning("刪不掉封存包的暫存檔 %s", tmp.name)
 
 
-def publish_on_commit(db: Session, tmp: Path, target: Path) -> None:
-    """交易提交後把暫存檔改名為 `target`；交易沒有提交就結束（回滾、關閉）時刪掉暫存檔。
-    掛在這個 session 上，只處理目前這個最外層交易。"""
+def publish_on_commit(
+    db: Session, tmp: Path, target: Path, *, discard_on_rollback: bool = True
+) -> None:
+    """交易提交後把暫存檔改名為 `target`；最外層交易沒有提交就結束（回滾、關閉）時刪掉暫存檔
+    （`discard_on_rollback`）。savepoint 結束不算。
+
+    監聽不會留著累積：`after_commit` 是一次性的（`once=True`），觸發時拿掉另一個監聽；
+    `after_transaction_end` 在最外層交易結束時拿掉 `after_commit`，自己則以旗標變成不再動作
+    （SQLAlchemy 不能在同一個事件分派中途移除正在執行的監聽）。
+
+    提交後改名失敗只記日誌：暫存檔留著，它的 manifest 雜湊就是年度列記的雜湊，下載或年度清單時
+    會被放回原位（`archive_ok`），每日清理也不刪它。"""
     state = {"finished": False}
 
     def after_commit(_session: Session) -> None:
         if state["finished"]:
             return
         state["finished"] = True
+        event.remove(db, "after_transaction_end", after_transaction_end)
         try:
             os.replace(tmp, target)
         except OSError:
-            # 資料庫已經提交，不能再讓命令失敗；下載時會發現檔案不見（`download`）
+            # 資料庫已經提交，不能再讓命令失敗；暫存檔保留，之後由 `archive_ok` 放回原位
             _log.error("封存包提交後改名失敗：%s", target.name)
-            _discard(tmp)
 
     def after_transaction_end(_session: Session, transaction: Any) -> None:
         if transaction.parent is not None or state["finished"]:
             return
         state["finished"] = True
-        _discard(tmp)
+        event.remove(db, "after_commit", after_commit)
+        if discard_on_rollback:
+            _discard(tmp)
 
-    event.listen(db, "after_commit", after_commit)
+    event.listen(db, "after_commit", after_commit, once=True)
     event.listen(db, "after_transaction_end", after_transaction_end)
 
 
@@ -410,17 +422,10 @@ def _documents(ctx: CommandContext, fiscal_year: int) -> list[tuple[str, bytes]]
     ]
 
 
-def _sha256_file(path: Path) -> tuple[str, int]:
-    digest = hashlib.sha256()
-    size = 0
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            digest.update(chunk)
-            size += len(chunk)
-    return digest.hexdigest(), size
-
-
 def build(ctx: CommandContext, fiscal_year: int) -> ArchiveInfo:
+    """產生封存包到暫存檔（提交後才改名，見模組說明）。帳簿與報表 PDF、CSV 壓縮；原始憑證本來就是
+    壓縮過的照片或 PDF，不再壓縮（`ZIP_STORED`），而且每個檔案只讀一次（寫進 zip 的同時算雜湊）。"""
+    started = time.monotonic()
     db = ctx.db
     company = ctx.require_workspace()
     company_id = company.id
@@ -431,27 +436,6 @@ def build(ctx: CommandContext, fiscal_year: int) -> ArchiveInfo:
         {"path": path, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
         for path, data in documents
     ]
-    for path, source in attachments:
-        digest, size = _sha256_file(source)
-        files.append({"path": path, "sha256": digest, "size": size})
-    files.sort(key=lambda f: f["path"])
-    _role, actor = closing_month.actor(ctx)
-    start, end = acc_settings.year_range(db, company_id, fiscal_year)
-    manifest: dict[str, Any] = {
-        "company": {"name": company.company_name, "tax_id": company.tax_id},
-        "fiscal_year": fiscal_year,
-        "date_from": start.isoformat(),
-        "date_to": end.isoformat(),
-        "files": files,
-        "generated_at": clock.iso(ctx.now),
-        "generated_by": actor,
-        "coa_template": acc_settings.get(db, company_id).coa_template,
-        "retention": {k: v.isoformat() for k, v in retention(end).items()},
-    }
-    if missing:
-        manifest["missing_attachments"] = missing
-    manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
-    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
     target = archive_path(_root(ctx), company_id, fiscal_year)
     tmp = _temp_for(target)
     try:
@@ -459,14 +443,51 @@ def build(ctx: CommandContext, fiscal_year: int) -> ArchiveInfo:
             for path, data in documents:
                 zf.writestr(path, data)
             for path, source in attachments:
-                zf.write(source, path)
+                info = zipfile.ZipInfo(path, date_time=time.localtime(source.stat().st_mtime)[:6])
+                info.compress_type = zipfile.ZIP_STORED
+                digest = hashlib.sha256()
+                size = 0
+                with source.open("rb") as src, zf.open(info, "w", force_zip64=True) as dst:
+                    for chunk in iter(lambda: src.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                        dst.write(chunk)
+                        size += len(chunk)
+                files.append({"path": path, "sha256": digest.hexdigest(), "size": size})
+            files.sort(key=lambda f: f["path"])
+            _role, actor = closing_month.actor(ctx)
+            start, end = acc_settings.year_range(db, company_id, fiscal_year)
+            manifest: dict[str, Any] = {
+                "company": {"name": company.company_name, "tax_id": company.tax_id},
+                "fiscal_year": fiscal_year,
+                "date_from": start.isoformat(),
+                "date_to": end.isoformat(),
+                "files": files,
+                "generated_at": clock.iso(ctx.now),
+                "generated_by": actor,
+                "coa_template": acc_settings.get(db, company_id).coa_template,
+                "retention": {k: v.isoformat() for k, v in retention(end).items()},
+            }
+            if missing:
+                manifest["missing_attachments"] = missing
+            manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
             zf.writestr(MANIFEST, manifest_bytes)
         size = tmp.stat().st_size
     except BaseException:
         _discard(tmp)
         raise
     publish_on_commit(db, tmp, target)
-    return ArchiveInfo(path=target, manifest_sha256=manifest_sha, size=size, files=files)
+    _log.info(
+        "年度封存包產生完成：年度 %s、%d 個檔案、%.1f 秒",
+        fiscal_year,
+        len(files),
+        time.monotonic() - started,
+    )
+    return ArchiveInfo(
+        path=target,
+        manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
+        size=size,
+        files=files,
+    )
 
 
 # --- 下載 -------------------------------------------------------------------------------------
@@ -476,8 +497,8 @@ def _file_missing() -> Problem:
     return Problem(
         404,
         "file_missing",
-        "年度封存包的檔案不見了或與年結紀錄不符；請系統管理員從備份還原，"
-        "或重新開啟年度後再年結一次",
+        "年度封存包的檔案不見了或與年結紀錄不符；請到年結頁按「重新產生封存包」，"
+        "或請系統管理員從備份還原",
     )
 
 
@@ -490,15 +511,35 @@ def manifest_sha_of(path: Path) -> str | None:
         return None
 
 
-def _ready_archive(ctx: CommandContext, fiscal_year: int) -> tuple[Path, str]:
-    company_id = ctx.require_workspace().id
-    row = closing_year.get(ctx.db, company_id, fiscal_year)
+def archive_ok(root: Path, company_id: uuid.UUID, fiscal_year: int, manifest_sha256: str) -> bool:
+    """封存包檔案存在且 manifest 雜湊與年度列相符。不符時先找同一個資料夾裡 manifest 雜湊相符的
+    暫存檔（年結提交後改名失敗或程序中止留下的），找到就放回原位。"""
+    target = archive_path(root, company_id, fiscal_year)
+    if manifest_sha_of(target) == manifest_sha256:
+        return True
+    if not target.parent.is_dir():
+        return False
+    for tmp in sorted(target.parent.glob(f"{TMP_PREFIX}*.zip")):
+        if manifest_sha_of(tmp) == manifest_sha256:
+            try:
+                os.replace(tmp, target)
+            except OSError:
+                _log.error("封存包暫存檔放回原位失敗：%s", target.name)
+                return False
+            _log.warning("封存包由暫存檔放回原位：%s", target.name)
+            return manifest_sha_of(target) == manifest_sha256
+    return False
+
+
+def _ready_archive(
+    db: Session, root: Path, company_id: uuid.UUID, fiscal_year: int
+) -> tuple[Path, str]:
+    row = closing_year.get(db, company_id, fiscal_year)
     if row is None or row.status != closing_year.CLOSED or row.manifest_sha256 is None:
         raise Problem(404, "record_missing", "這個年度還沒年結，沒有封存包")
-    path = archive_path(_root(ctx), company_id, fiscal_year)
-    if manifest_sha_of(path) != row.manifest_sha256:
+    if not archive_ok(root, company_id, fiscal_year, row.manifest_sha256):
         raise _file_missing()
-    return path, file_name(ctx.db, company_id, fiscal_year)
+    return archive_path(root, company_id, fiscal_year), file_name(db, company_id, fiscal_year)
 
 
 def _attachment_response(path: Path, name: str) -> FileResponse:
@@ -506,33 +547,40 @@ def _attachment_response(path: Path, name: str) -> FileResponse:
 
 
 def download(ctx: CommandContext, fiscal_year: int) -> FileResponse:
-    path, name = _ready_archive(ctx, fiscal_year)
+    company_id = ctx.require_workspace().id
+    path, name = _ready_archive(ctx.db, _root(ctx), company_id, fiscal_year)
     return _attachment_response(path, name)
 
 
 # --- 匯出全部年度封存包 -----------------------------------------------------------------------
 
 
+def _company_export_dir(root: Path, company_id: uuid.UUID) -> Path:
+    return root / EXPORT_DIR / str(company_id)
+
+
 def _export_dir(ctx: CommandContext) -> Path:
     company_id = ctx.require_workspace().id
     account = ctx.account.id if ctx.account is not None else "system"
-    return _root(ctx) / EXPORT_DIR / str(company_id) / str(account)
+    return _company_export_dir(_root(ctx), company_id) / str(account)
 
 
-def export_all(ctx: CommandContext) -> str:
-    company_id = ctx.require_workspace().id
-    closed = [
+def _closed_years(db: Session, company_id: uuid.UUID) -> list[int]:
+    return [
         fy
-        for fy in sorted(closing_year.list_years(ctx.db, company_id))
-        if (row := closing_year.get(ctx.db, company_id, fy)) is not None
+        for fy in sorted(closing_year.list_years(db, company_id))
+        if (row := closing_year.get(db, company_id, fy)) is not None
         and row.status == closing_year.CLOSED
     ]
+
+
+def _write_export(db: Session, root: Path, company_id: uuid.UUID) -> Path:
+    """把已年結年度的封存包（不重新產生）合成一個暫存的 zip，放在這家公司的匯出資料夾。"""
+    closed = _closed_years(db, company_id)
     if not closed:
         raise Problem(409, "archive_empty", "還沒有年結過的年度，沒有封存包可以匯出")
-    sources = [_ready_archive(ctx, fy) for fy in closed]
-    export_id = str(uuid.uuid4())
-    target = _export_dir(ctx) / f"{export_id}.zip"
-    tmp = _temp_for(target)
+    sources = [_ready_archive(db, root, company_id, fy) for fy in closed]
+    tmp = _temp_for(_company_export_dir(root, company_id) / "export.zip")
     try:
         with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_STORED) as zf:
             for path, name in sources:
@@ -540,8 +588,37 @@ def export_all(ctx: CommandContext) -> str:
     except BaseException:
         _discard(tmp)
         raise
-    publish_on_commit(ctx.db, tmp, target)
+    return tmp
+
+
+def prepare_export(engine: Engine, settings: Settings, company_id: uuid.UUID) -> Path:
+    """`archive.export_all` 的 `before_lock`：在取得公司寫入鎖之前，以唯讀的 session 合成匯出檔
+    （只讀年度列與封存包檔案），命令本身只把它改名到建立者的資料夾。"""
+    with Session(engine) as db:
+        return _write_export(db, Path(settings.app.storage_dir), company_id)
+
+
+def export_all(ctx: CommandContext, prepared: Path | None = None) -> str:
+    """回傳 export id。`prepared` 是 `prepare_export` 做好的暫存檔（沒有時在命令內合成）。暫存檔
+    在提交後改名為 `{account}/{export id}.zip`；回滾時不刪（鎖衝突重試會再用到它），由路由在請求
+    結束時清掉沒用到的暫存檔。"""
+    company_id = ctx.require_workspace().id
+    if prepared is None:
+        prepared = _write_export(ctx.db, _root(ctx), company_id)
+    elif not prepared.is_file():
+        raise _storage_error()
+    export_id = str(uuid.uuid4())
+    target = _export_dir(ctx) / f"{export_id}.zip"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        raise _storage_error() from None
+    publish_on_commit(ctx.db, prepared, target, discard_on_rollback=False)
     return export_id
+
+
+def discard(path: Path) -> None:
+    _discard(path)
 
 
 def export_file(ctx: CommandContext, export_id: str) -> FileResponse:
@@ -560,20 +637,50 @@ def export_file(ctx: CommandContext, export_id: str) -> FileResponse:
     return _attachment_response(path, "全部年度封存包.zip")
 
 
-def purge_exports(storage_dir: str, now: datetime) -> int:
-    """刪除超過 24 小時的匯出檔，以及封存包與匯出檔資料夾裡超過一天的暫存檔；回傳刪除的檔案數。"""
+def closed_manifest_hashes(db: Session) -> set[str]:
+    """所有已年結年度記的 manifest 雜湊（每日清理用來保住提交後沒改名成功的封存包暫存檔）。"""
+    return set(
+        db.execute(
+            text(
+                "SELECT manifest_sha256 FROM acc_year"
+                " WHERE status = 'closed' AND manifest_sha256 IS NOT NULL"
+            )
+        ).scalars()
+    )
+
+
+def purge_exports(storage_dir: str, now: datetime, keep: set[str] | None = None) -> int:
+    """每日清理，回傳刪除的檔案數：
+    - 超過 24 小時的匯出檔與匯出資料夾裡的暫存檔；
+    - 封存包資料夾裡超過 24 小時的暫存檔，但只在給了 `keep`（所有已年結年度的 manifest 雜湊）時，
+      而且暫存檔的 manifest 雜湊不在 `keep` 裡：雜湊相符的暫存檔就是那個年度的封存包（提交後沒改名
+      成功），永遠不刪，等下載時放回原位。"""
     root = Path(storage_dir)
     cutoff = now.timestamp() - EXPORT_TTL.total_seconds()
     removed = 0
+
+    def old(path: Path) -> bool:
+        try:
+            return path.stat().st_mtime < cutoff
+        except OSError:
+            return False
+
     candidates = [
         *(root / EXPORT_DIR).glob("*/*/*.zip"),
-        *(root / ARCHIVE_DIR).glob(f"*/{TMP_PREFIX}*"),
+        *(root / EXPORT_DIR).glob(f"*/{TMP_PREFIX}*"),
     ]
+    if keep is not None:
+        candidates += [
+            p
+            for p in (root / ARCHIVE_DIR).glob(f"*/{TMP_PREFIX}*")
+            if old(p) and manifest_sha_of(p) not in keep
+        ]
     for path in candidates:
+        if not old(path):
+            continue
         try:
-            if path.stat().st_mtime < cutoff:
-                path.unlink()
-                removed += 1
+            path.unlink()
+            removed += 1
         except OSError:
             continue
     return removed

@@ -150,6 +150,7 @@ onMounted(load);
               <template v-if="r.source_voucher"> · 來源 <RouterLink :to="voucherPath(r.source_voucher.id)">{{ r.source_voucher.doc_no }}</RouterLink></template>
             </span>
             <span class="ppage__meta">{{ r.summary }}</span>
+            <span v-for="w in r.warnings ?? []" :key="w.code" class="ppage__error" role="alert" :data-testid="`recurring-warning-${r.id}`">{{ w.label }}</span>
           </div>
           <div class="ppage__actions">
             <button v-if="actionOf(r.actions, 'update') && form.id !== r.id" type="button" class="btn btn--sm" :data-testid="`recurring-edit-${r.id}`" @click="edit(r)">

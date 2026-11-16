@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
+from sqlmodel import Session
 
 from src.modules.erp.accounting.archive import package
 from src.modules.erp.accounting.closing import year as closing_year
@@ -169,10 +170,88 @@ def test_manual_pdf_and_export_all(
     other.ready_books(tax_id=TAX_IDS[1])
     assert error(other.get(f"{YEARS}/2025/archive.zip")) == (404, "record_missing")
     assert error(other.get(f"{ARCHIVES}/exports/{export_id}")) == (404, "record_missing")
-    # 過期的匯出檔由每日清理刪除
+    # 過期的匯出檔由每日清理刪除；匯出用的暫存檔已改名，沒有留下
     root = Path(erp_app.app.state.settings.app.storage_dir)
+    assert list((root / "archive-exports").rglob(".build-*")) == []
     [exported] = list((root / "archive-exports").glob("*/*/*.zip"))
     # 檔案的修改時間是真正的現在（不是測試固定的時間）
     later = datetime.now(UTC) + package.EXPORT_TTL * 2
-    assert package.purge_exports(str(root), later) == 1
+    assert package.purge_exports(str(root), later, set()) == 1
     assert not exported.exists()
+
+
+def test_rename_failure_recovery_and_rebuild(
+    acc_owner: AccUser, prod_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """年結提交後改名失敗：暫存檔就是封存包，每日清理不刪，下載時放回原位；檔案真的不見時
+    「重新產生封存包」只重做檔案，不動傳票（I-1）。"""
+    owner = acc_owner
+    company = ready_2025(owner, prod_engine)
+    target = tmp_path / "archives" / company / "2025.zip"
+    real_replace = package.os.replace
+    calls = {"n": 0}
+
+    def flaky(src: object, dst: object) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("磁碟滿了")
+        real_replace(src, dst)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(package.os, "replace", flaky)
+    assert close_year(owner, 2025).status_code == 200
+    assert calls["n"] == 1 and not target.exists()
+    [kept] = list(target.parent.glob(".build-*.zip"))
+    # 不相干的舊暫存檔照樣清掉，雜湊相符的不刪
+    stray = target.parent / ".build-stray.zip"
+    stray.write_bytes(b"junk")
+    later = datetime.now(UTC) + package.EXPORT_TTL * 2
+    with Session(prod_engine) as db:
+        keep = package.closed_manifest_hashes(db)
+    assert package.purge_exports(str(tmp_path), later, keep) == 1
+    assert kept.exists() and not stray.exists()
+    # 下載時放回原位
+    res = owner.get(f"{YEARS}/2025/archive.zip")
+    assert res.status_code == 200, res.text
+    assert target.is_file() and not kept.exists()
+    with prod_engine.connect() as conn:
+        stored = conn.execute(
+            text("SELECT manifest_sha256 FROM acc_year WHERE fiscal_year = 2025")
+        ).scalar_one()
+    assert package.manifest_sha_of(target) == stored
+    data = owner.ok(owner.get(f"{YEARS}/2025"))
+    assert data["archive_ready"] is True
+    assert [a["verb"] for a in data["actions"]] == ["reopen"]
+
+    # 檔案真的不見：年度顯示沒有封存包，可以重新產生
+    target.unlink()
+    assert error(owner.get(f"{YEARS}/2025/archive.zip"))[1] == "file_missing"
+    data = owner.ok(owner.get(f"{YEARS}/2025"))
+    assert data["archive_ready"] is False
+    assert [a["verb"] for a in data["actions"]] == ["reopen", "rebuild_archive"]
+    assert data["actions"][1]["label"] == "重新產生封存包"
+    with prod_engine.connect() as conn:
+        vouchers_before = conn.execute(text("SELECT count(*) FROM acc_voucher")).scalar_one()
+    res = owner.post(f"{YEARS}/2025/rebuild_archive", {})
+    assert res.status_code == 200, res.text
+    assert owner.get(f"{YEARS}/2025/archive.zip").status_code == 200
+    with prod_engine.connect() as conn:
+        assert conn.execute(text("SELECT count(*) FROM acc_voucher")).scalar_one() == (
+            vouchers_before
+        )
+        new_hash = conn.execute(
+            text("SELECT manifest_sha256 FROM acc_year WHERE fiscal_year = 2025")
+        ).scalar_one()
+        changes = conn.execute(
+            text(
+                "SELECT changes FROM audit_log WHERE target_kind = 'acc_year'"
+                " AND target_id = '2025' ORDER BY id DESC LIMIT 1"
+            )
+        ).scalar_one()
+    assert package.manifest_sha_of(target) == new_hash
+    assert changes["manifest_sha256"] == {"from": stored, "to": new_hash}
+    assert [a["verb"] for a in owner.ok(owner.get(f"{YEARS}/2025"))["actions"]] == ["reopen"]
+    # 還沒年結的年度不能重新產生
+    assert error(owner.post(f"{YEARS}/2026/rebuild_archive", {}))[1] in {
+        "year_not_closed",
+        "record_missing",
+    }

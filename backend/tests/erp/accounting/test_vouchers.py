@@ -166,6 +166,7 @@ def test_posted_voucher_immutable(acc_owner: AccUser, prod_engine: Engine):
     assert _message(res) == "這張傳票目前是『已過帳』，不能修改"
     # 已過帳的傳票沒有修改、過帳、作廢的動作
     assert doc["next_action"] is None
+    # 手動傳票可以設成定期傳票（Task 21）：最後一個是連到定期傳票頁的「建立定期傳票」
     assert [a["verb"] for a in doc["secondary_actions"]] == ["reverse", "adjust", "recurring"]
     assert all(a["hint"] for a in doc["secondary_actions"][:2])
 

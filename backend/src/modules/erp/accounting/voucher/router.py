@@ -5,8 +5,9 @@
   &source_doc_kind=&source_doc_id=&q=&cursor=&limit=` → `{items, next_cursor, create_actions}`
   （依傳票日期、建立順序由新到舊；`limit` 1–200，預設 50；`q` 比對單號、摘要與來源單號）；
 - `GET …/vouchers/{id}` → 明細（`voucher_out`），動作依目前身分過濾（`routes.gate_actions`）；
-  已過帳的傳票另有 `{verb: "recurring", label: "建立定期傳票", to}`（能執行 `recurring.create`
-  時），連到定期傳票頁的新增表單。
+  可以設成定期傳票的傳票（`recurring.can_source`：已過帳、還沒沖回的手動或定期傳票）另有
+  `{verb: "recurring", label: "建立定期傳票", to}`（能執行 `recurring.create` 時），連到定期傳票頁的
+  新增表單。
 
 寫入（`accounting:write`）：
 - `POST …/vouchers {voucher_date, summary, lines, period?}`（`voucher.create`）→
@@ -30,6 +31,7 @@ from sqlalchemy import exists, func, or_, select, text, tuple_
 from src.core import clock
 from src.core.problem import Problem
 from src.modules.erp.accounting.archive import attachments
+from src.modules.erp.accounting.closing import recurring
 from src.modules.erp.accounting.coa.entity import AccountRow
 from src.modules.erp.accounting.voucher import (
     corrections,
@@ -403,8 +405,8 @@ def read_voucher(
     master.require_module(ctx, MODULE)
     row = service.load(ctx, rid)
     data = routes.gate_actions(ctx, PREFIX, voucher_out(ctx, row))
-    if row.status == messages.POSTED and routes.may_run(ctx, RECURRING_CREATE):
-        # 定期傳票只能從已過帳的傳票建立：連到定期傳票頁的新增表單（Task 21）
+    if recurring.can_source(row) and routes.may_run(ctx, RECURRING_CREATE):
+        # 定期傳票只能從使用者自己記、已過帳的傳票建立：連到定期傳票頁的新增表單（Task 21）
         data["secondary_actions"].append(
             {
                 "verb": "recurring",

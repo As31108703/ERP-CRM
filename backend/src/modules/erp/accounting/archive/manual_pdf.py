@@ -2,9 +2,10 @@
 
 `render(ctx) -> bytes`：給主管機關或會計師看的範本，四段：
 1. 系統操作程序（日常記帳、更正、月結、營業稅、年結與封存）；
-2. 權限表：會計模組每個命令（命令自己宣告的白話名稱）哪些角色可以執行，由命令表與角色權限表
-   （`platform.permissions`）產生，不另外維護；
-3. 備份方式；
+2. 權限表：會計模組每個命令（命令自己宣告的白話名稱）哪些角色可以執行，由命令表、路由與角色
+   權限表（`platform.permissions`）產生，不另外維護；只由系統執行的命令（`allow_system` 且沒有
+   路由）不列；
+3. 備份方式（公司要辦理的程序，不是系統自動保證的事）；
 4. 科目表：這家公司目前使用中的科目（代碼與名稱、類別、說明）。
 頁首是公司名稱與統一編號，字型與帳簿 PDF 相同（`ledger.pdf.font_name`）。
 """
@@ -61,8 +62,9 @@ PROCEDURES: tuple[tuple[str, str], ...] = (
 )
 
 BACKUP = (
-    "系統資料存放在資料庫與檔案儲存區（原始憑證與年度封存包）。資料庫每日備份，備份檔保存於與主機"
-    "不同的位置；年度封存包於年結時產生，可隨時重新下載，並可一次匯出全部年度的封存包另行保存。"
+    "系統資料存放在資料庫與檔案儲存區（原始憑證與年度封存包）。備份由公司（或受託管理系統的人員）"
+    "依下列程序辦理：定期備份資料庫與檔案儲存區，備份檔保存在與主機不同的位置，並定期試著還原，"
+    "確認備份可以使用；每次年結後下載年度封存包另行保存，也可以一次匯出全部年度的封存包。"
     "憑證至少保存 5 年、帳簿與財務報表至少保存 10 年（自年度決算終了起算）；停止使用本系統前，"
     "請先匯出全部年度封存包。"
 )
@@ -76,11 +78,22 @@ _ROLE_ORDER = (
 )
 
 
+def _routed_actions() -> set[str]:
+    """以命令名稱登記（`name=action`）的 HTTP 路由。"""
+    from src.modules.erp.routers import ROUTERS
+
+    return {getattr(route, "name", "") for router in ROUTERS for route in router.routes}
+
+
 def _permission_rows() -> list[list[str]]:
     rows: list[list[str]] = []
     seen: set[str] = set()
+    routed = _routed_actions()
     for module, command in commands.all_commands():
         if module != MODULE or not command.label:
+            continue
+        if command.allow_system and command.action not in routed:
+            # 只由系統執行的命令（例如「自動入帳」「產生定期傳票草稿」）不是人可以操作的，不列
             continue
         if command.label in seen:
             continue

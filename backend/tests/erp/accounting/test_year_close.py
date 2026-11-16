@@ -15,6 +15,7 @@ from tests.erp.accounting.ledger_helpers import REPORTS, url
 from tests.erp.accounting.year_helpers import (
     DEPRECIATION,
     MONTHS_2025,
+    RECURRING,
     YEARS,
     books_2025,
     close_year,
@@ -104,6 +105,8 @@ def _closing_vouchers(engine: Engine, company: str) -> list[dict[str, Any]]:
 def test_adjustment_period_while_next_year_runs(acc_owner: AccUser, prod_engine: Engine):
     owner = acc_owner
     books_2025(owner, prod_engine)
+    # 平常未付的費用也記在其他應付款：不算決算調整的應計費用
+    owner.post_voucher("2025-06-20", [("6112", 500, 0), ("other_payable", 0, 500)], "六月水費")
     lock_months(owner, MONTHS_2025)
     # 12 月已結帳，決算調整期仍可記帳；日期一律是年度最後一天
     voucher_id = post_depreciation(owner, date="2025-12-15")
@@ -119,8 +122,8 @@ def test_adjustment_period_while_next_year_runs(acc_owner: AccUser, prod_engine:
     body["period"] = "202513"
     assert error(owner.post(VOUCHERS, body)) == (422, "payload_invalid")
     # 損益表：不含決算調整時沒有折舊
-    assert _net_income(owner, "202501", "202512", adjustments=False) == 97000
-    assert _net_income(owner, "202501", "202512") == 85000
+    assert _net_income(owner, "202501", "202512", adjustments=False) == 96500
+    assert _net_income(owner, "202501", "202512") == 84500
     # 決算調整期不在月結處理
     assert error(owner.post(f"{CLOSING}/202513/lock", {})) == (409, "adjustment_period")
     data = year(owner, 2025)
@@ -132,6 +135,17 @@ def test_adjustment_period_while_next_year_runs(acc_owner: AccUser, prod_engine:
     assert adjustments["status"] == "warn"
     assert not any("折舊" in t for t in texts)
     assert any("所得稅費用" in t for t in texts) and any("呆帳" in t for t in texts)
+    assert any("應計費用" in t for t in texts)
+    assert adjustments["fix"] == {
+        "label": "記一張決算調整傳票",
+        "to": "/erp/accounting/vouchers/new?period=202513",
+    }
+    # 應計費用只看決算調整期：記了就不再提醒
+    owner.post_voucher(
+        "2025-12-31", [("6112", 800, 0), ("other_payable", 0, 800)], "應計水費", period="202513"
+    )
+    texts = [r["text"] for r in step(year(owner, 2025), "adjustments")["reasons"]]
+    assert not any("應計費用" in t for t in texts)
 
 
 def test_close_entries_and_balance_sheet(acc_owner: AccUser, prod_engine: Engine):
@@ -194,7 +208,10 @@ def test_close_entries_and_balance_sheet(acc_owner: AccUser, prod_engine: Engine
     # 結帳傳票不能直接沖回或調整
     closing = owner.voucher(str(vouchers[0]["id"]))
     assert closing["kind"] == "closing"
-    assert [a["verb"] for a in closing["secondary_actions"]] == ["recurring"]
+    # 結帳傳票沒有任何動作，也不能設成定期傳票
+    assert closing["secondary_actions"] == [] and closing["next_action"] is None
+    body = {"from_voucher_id": str(vouchers[0]["id"]), "name": "不行", "day_of_month": 5}
+    assert error(owner.post(RECURRING, body)) == (422, "voucher_not_recurring")
     assert [w["code"] for w in closing["warnings"]] == ["closing_voucher_locked"]
     res = owner.verb(VOUCHERS, str(vouchers[0]["id"]), "reverse", {"reason": "試試看"})
     assert error(res) == (409, "closing_voucher_locked")
@@ -283,3 +300,28 @@ def test_not_ready_and_reopen(acc_owner: AccUser, prod_engine: Engine):
     # 不認得的年度
     assert error(owner.get(f"{YEARS}/2023")) == (404, "record_missing")
     assert error(owner.get(f"{YEARS}/2099")) == (404, "record_missing")
+
+
+def test_preview_with_existing_current_pl_balance(acc_owner: AccUser, prod_engine: Engine):
+    """本期損益原本就有餘額、年度沒有損益：只有第二張結帳傳票，預覽在年結前後都一致（M-1）。"""
+    owner = acc_owner
+    company = books_2025(owner, prod_engine, opening="2024-12-01")
+    owner.post_voucher("2024-12-10", [("cash", 3000, 0), ("current_pl", 0, 3000)], "期初損益")
+    lock_months(owner, ["202412"])
+
+    def cells(data: dict) -> list[tuple[str, str, int]]:
+        return [
+            (r["key"], r["cells"]["account"], r["cells"]["amount"]) for r in data["preview"]["rows"]
+        ]
+
+    expected = [
+        ("current_pl_balance", "本期損益原有的餘額", 3000),
+        ("net_income", "本期淨利", 0),
+    ]
+    assert cells(year(owner, 2024)) == expected
+    assert close_year(owner, 2024).status_code == 200
+    vouchers = [v for v in _closing_vouchers(prod_engine, company) if v["period"] == "202413"]
+    assert len(vouchers) == 1  # 沒有損益：只有本期損益轉入累積盈虧那一張
+    assert cells(year(owner, 2024)) == expected
+    retained = owner.acc_account_id("retained_earnings")
+    assert _credit_balance(prod_engine, company, retained) == 3000

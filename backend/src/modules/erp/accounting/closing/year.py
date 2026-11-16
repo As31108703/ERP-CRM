@@ -38,6 +38,7 @@ import uuid
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import BigInteger, Column, select, text
@@ -71,6 +72,12 @@ REOPEN_HINT = (
     "改好後要再年結一次，封存包也會重新產生。"
 )
 TARGET = "acc_year"
+
+REBUILD_LABEL = "重新產生封存包"
+REBUILD_HINT = (
+    "封存包的檔案不見了或與年結紀錄不符。重新產生會依目前的帳重做一份封存包，"
+    "並把新的檔案雜湊記在操作紀錄；不會產生或沖回任何傳票。"
+)
 SOURCE = messages.CLOSING
 audit.register_target(TARGET, "會計年度")
 
@@ -264,21 +271,32 @@ def _closing_vouchers(db: Session, company_id: uuid.UUID, fiscal_year: int) -> l
 
 def _preview_from_vouchers(
     db: Session, company_id: uuid.UUID, vouchers: list[VoucherRow]
-) -> tuple[list[PlLine], int]:
-    """已年結：由結帳傳票還原（各損益科目的年度淨額、本期淨利）。"""
-    current_pl = coa.role_map(db, company_id).get("current_pl")
+) -> tuple[list[PlLine], int, int]:
+    """已年結：由結帳傳票還原（各損益科目的年度淨額、本期淨利、本期損益科目原有的餘額）。
+
+    兩張結帳傳票依內容分辨，不依張數或順序（沒有損益時第一張不產生）：有本期損益與累積盈虧以外
+    科目的是損益結轉傳票，其餘是本期損益轉入累積盈虧的傳票。"""
+    role_map = coa.role_map(db, company_id)
+    current_pl, retained = role_map.get("current_pl"), role_map.get("retained_earnings")
     lines: list[PlLine] = []
     profit = 0
-    if vouchers:
-        for line in service.lines_of(db, company_id, vouchers[0].id):
-            if line.account_id == current_pl:
-                profit += line.credit - line.debit
-                continue
-            # 結帳傳票把淨額轉走：原本的淨額（借減貸）是傳票上的貸減借
-            lines.append(
-                PlLine(line.account_id, line.party_kind, line.party_id, line.credit - line.debit)
-            )
-    return lines, profit
+    moved = 0
+    for voucher in vouchers:
+        voucher_lines = service.lines_of(db, company_id, voucher.id)
+        if any(x.account_id not in (current_pl, retained) for x in voucher_lines):
+            for line in voucher_lines:
+                if line.account_id == current_pl:
+                    profit += line.credit - line.debit
+                    continue
+                # 結帳傳票把淨額轉走：原本的淨額（借減貸）是傳票上的貸減借
+                lines.append(
+                    PlLine(
+                        line.account_id, line.party_kind, line.party_id, line.credit - line.debit
+                    )
+                )
+        else:
+            moved += sum(x.credit - x.debit for x in voucher_lines if x.account_id == retained)
+    return lines, profit, moved - profit
 
 
 def _col(key: str, label_: str, numeric: bool = False) -> dict[str, Any]:
@@ -287,15 +305,22 @@ def _col(key: str, label_: str, numeric: bool = False) -> dict[str, Any]:
 
 def preview(db: Session, company_id: uuid.UUID, fiscal_year: int) -> dict[str, Any]:
     """結帳傳票的預覽 `{columns, rows: [{key, cells}]}`：每個損益科目的年度金額（依科目的正常餘額
-    方向）轉到本期損益，最後一列是本期淨利轉到累積盈虧。已年結時是實際的結帳傳票。"""
+    方向）轉到本期損益；本期損益科目原有的餘額（有的話）與最後一列本期淨利轉到累積盈虧，兩者合計
+    就是第二張結帳傳票的金額。已年結時是實際的結帳傳票。"""
     row = get(db, company_id, fiscal_year)
     if row is not None and row.status == CLOSED:
-        lines, profit = _preview_from_vouchers(
+        lines, profit, carried = _preview_from_vouchers(
             db, company_id, _closing_vouchers(db, company_id, fiscal_year)
         )
     else:
         lines = pl_lines(db, company_id, fiscal_year)
         profit = -sum(x.net for x in lines)
+        current_pl = coa.role_map(db, company_id).get("current_pl")
+        carried = (
+            -_balance(db, company_id, current_pl, periods.adjustment_period(fiscal_year))
+            if current_pl is not None
+            else 0
+        )
     chart = common.Chart(db, company_id)
     current = roles.label("current_pl")
     retained = roles.label("retained_earnings")
@@ -310,6 +335,14 @@ def preview(db: Session, company_id: uuid.UUID, fiscal_year: int) -> dict[str, A
             name += f"（{names.get((x.party_kind, x.party_id), '')}）"
         rows.append(
             {"key": f"line-{n}", "cells": {"account": name, "amount": amount, "to": current}}
+        )
+    if carried:
+        # 本期損益科目原本就有的餘額（例如開帳時記在本期損益）年結時一起轉入累積盈虧
+        rows.append(
+            {
+                "key": "current_pl_balance",
+                "cells": {"account": f"{current}原有的餘額", "amount": carried, "to": retained},
+            }
         )
     if rows or profit:
         rows.append(
@@ -434,24 +467,42 @@ def _recorded(db: Session, company_id: uuid.UUID, ids: list[uuid.UUID], wanted: 
 
 
 def _adjustment_reminders(db: Session, company_id: uuid.UUID, fiscal_year: int) -> list[Reason]:
-    """常見的決算調整（只是提醒）：這個年度（含決算調整期）還沒有記的項目。"""
+    """常見的決算調整（只是提醒）：折舊、呆帳、存貨跌價、所得稅費用看這個年度（含決算調整期）有沒有
+    記；應計費用只看決算調整期。"""
     chart = common.Chart(db, company_id)
     role_map = coa.role_map(db, company_id)
 
     def by_role(role: str) -> list[uuid.UUID]:
         return _account_ids(chart, [role_map[role]] if role in role_map else [])
 
+    whole_year = year_periods(db, company_id, fiscal_year)
+    adjustment = [periods.adjustment_period(fiscal_year)]
+    # 應計費用只看決算調整期：其他應付費用平常就有未付的費用記進來，看整年度一定有
     candidates = (
-        ("折舊", by_role("depreciation")),
-        ("呆帳", by_role("bad_debt_expense")),
-        ("應計費用", by_role("other_payable")),
-        ("存貨跌價", _writedown_accounts(db, company_id, chart)),
-        ("所得稅費用", chart.expand(chart.roots(roles.INCOME_TAX))),
+        ("折舊", by_role("depreciation"), whole_year, "這個年度還沒有記折舊"),
+        ("呆帳", by_role("bad_debt_expense"), whole_year, "這個年度還沒有記呆帳"),
+        (
+            "應計費用",
+            by_role("other_payable"),
+            adjustment,
+            "決算調整期還沒有記應計費用（已發生、還沒付的費用）",
+        ),
+        (
+            "存貨跌價",
+            _writedown_accounts(db, company_id, chart),
+            whole_year,
+            "這個年度還沒有記存貨跌價",
+        ),
+        (
+            "所得稅費用",
+            chart.expand(chart.roots(roles.INCOME_TAX)),
+            whole_year,
+            "這個年度還沒有記所得稅費用",
+        ),
     )
-    wanted = year_periods(db, company_id, fiscal_year)
     return [
-        Reason(f"這個年度還沒有記{name}；需要的話請在決算調整期補記", required=False)
-        for name, ids in candidates
+        Reason(f"{text_}；需要的話請在決算調整期補記", required=False)
+        for _name, ids, wanted, text_ in candidates
         if not _recorded(db, company_id, ids, wanted)
     ]
 
@@ -469,7 +520,7 @@ def _adjustments_step(db: Session, company_id: uuid.UUID, fiscal_year: int) -> S
             )
         )
     items += _adjustment_reminders(db, company_id, fiscal_year)
-    return month.step_view(
+    view = month.step_view(
         ADJUSTMENTS,
         2,
         "決算調整",
@@ -483,11 +534,18 @@ def _adjustments_step(db: Session, company_id: uuid.UUID, fiscal_year: int) -> S
             month.DONE: "決算調整的傳票都已過帳",
         },
     )
+    if not n:
+        # 新增傳票頁讀 `?period=` 記到決算調整期（前端在 T23 接上）
+        view.fix = {
+            "label": "記一張決算調整傳票",
+            "to": f"/erp/accounting/vouchers/new?period={adj}",
+        }
+    return view
 
 
 def _preview_step(data: dict[str, Any], closed: bool) -> StepView:
     rows = data["rows"]
-    count = sum(1 for r in rows if r["key"] != "net_income")
+    count = sum(1 for r in rows if r["key"].startswith("line-"))
     profit = next((r["cells"]["amount"] for r in rows if r["key"] == "net_income"), 0)
     word = "淨利" if profit >= 0 else "淨損"
     if not rows:
@@ -764,6 +822,33 @@ def close(ctx: CommandContext, fiscal_year: int) -> uuid.UUID | None:
     return vouchers[0] if vouchers else None
 
 
+def rebuild_archive(ctx: CommandContext, fiscal_year: int) -> None:
+    """重新產生已年結年度的封存包（檔案不見或與紀錄不符時）：依目前的資料重做一份，記下新的
+    manifest 雜湊並寫進稽核紀錄；不產生或沖回任何傳票，也不動期間。"""
+    from src.modules.erp.accounting.archive import package
+
+    company_id = _require_year(ctx, fiscal_year)
+    row = _lock_year(ctx, company_id, fiscal_year)
+    if row.status != CLOSED:
+        raise Problem(
+            409, "year_not_closed", f"{label(ctx.db, company_id, fiscal_year)}還沒年結，沒有封存包"
+        )
+    before = row.manifest_sha256
+    info = package.build(ctx, fiscal_year)
+    row.manifest_sha256 = info.manifest_sha256
+    row.archive_size = info.size
+    row.row_version += 1
+    row.updated_at = ctx.now
+    ctx.db.add(row)
+    ctx.db.flush()
+    audit.note(
+        ctx,
+        target_kind=TARGET,
+        target_id=str(fiscal_year),
+        changes={"manifest_sha256": {"from": before, "to": info.manifest_sha256}},
+    )
+
+
 def reopen(ctx: CommandContext, fiscal_year: int, reason: object) -> None:
     why = corrections.reason_value(reason)
     company_id = _require_year(ctx, fiscal_year)
@@ -840,8 +925,12 @@ def reopen(ctx: CommandContext, fiscal_year: int, reason: object) -> None:
 # --- 輸出 -------------------------------------------------------------------------------------
 
 
-def year_out(db: Session, company_id: uuid.UUID, fiscal_year: int) -> dict[str, Any]:
-    """年度清單的一列（`GET /years`、`GET /archives` 的 items）。"""
+def year_out(
+    db: Session, company_id: uuid.UUID, fiscal_year: int, *, root: Path | None = None
+) -> dict[str, Any]:
+    """年度清單的一列（`GET /years`、`GET /archives` 的 items）。有 `root`（檔案儲存區）時
+    `archive_ready` 另確認封存包檔案存在且 manifest 雜湊相符（必要時把提交後沒改名成功的暫存檔
+    放回原位，`package.archive_ok`）。"""
     from src.modules.erp.accounting.archive import package
 
     row = get(db, company_id, fiscal_year)
@@ -855,6 +944,14 @@ def year_out(db: Session, company_id: uuid.UUID, fiscal_year: int) -> dict[str, 
         "status_label": STATUS_LABELS[status],
         "closed_at": clock.iso(row.closed_at) if row is not None and row.closed_at else None,
         "retention": {k: v.isoformat() for k, v in keep.items()},
-        "archive_ready": status == CLOSED and row is not None and row.manifest_sha256 is not None,
+        "archive_ready": (
+            status == CLOSED
+            and row is not None
+            and row.manifest_sha256 is not None
+            and (
+                root is None
+                or package.archive_ok(root, company_id, fiscal_year, row.manifest_sha256)
+            )
+        ),
         "archive_file_name": package.file_name(db, company_id, fiscal_year),
     }
