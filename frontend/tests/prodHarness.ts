@@ -88,6 +88,8 @@ export function roleView(role: keyof typeof PERMS, companyId = C1, csrf = "csrf-
     mode: "production",
     company: { id: companyId, name: companyId === C1 ? "好客商行" : companyId === C2 ? "第二間公司" : "客戶公司", tax_id: "04595257", industry: "retail" },
     roles: [role],
+    // 後端給的角色白話名稱（測試用的假名稱，確認前端照登、不自己對照）
+    role_labels: [`${role}（後端名稱）`],
     permissions: PERMS[role],
     modules,
     guide: null,

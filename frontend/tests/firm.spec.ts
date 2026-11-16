@@ -25,8 +25,8 @@ const FIRM_READ = {
   firm: { id: F1, name: "大明記帳事務所", tax_id: null, created_at: "2026-11-01T00:00:00Z" },
   role: "firm_owner",
   members: [
-    { account_id: "a1", email: "boss@example.com", display_name: "王小明", role: "firm_owner", joined_at: "2026-11-01T00:00:00Z" },
-    { account_id: "s1", email: "staff@example.com", display_name: "林小華", role: "firm_staff", joined_at: "2026-11-02T00:00:00Z" },
+    { account_id: "a1", email: "boss@example.com", display_name: "王小明", role: "firm_owner", role_label: "事務所負責人（後端）", joined_at: "2026-11-01T00:00:00Z" },
+    { account_id: "s1", email: "staff@example.com", display_name: "林小華", role: "firm_staff", role_label: "事務所同仁（後端）", joined_at: "2026-11-02T00:00:00Z" },
   ],
   invitations: [],
 };
@@ -295,6 +295,18 @@ describe("two-way engagement invites", () => {
 });
 
 describe("assign staff", () => {
+  it("firm members show the backend role labels", async () => {
+    stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": firmSession(),
+      [`/api/v1/firm/${F1}`]: FIRM_READ,
+    });
+    const { wrapper } = await mountApp(`/firm/${F1}/members`);
+    await settle();
+    expect(wrapper.text()).toContain("事務所負責人（後端）");
+    expect(wrapper.text()).toContain("事務所同仁（後端）");
+  });
+
   it("the firm owner assigns staff to a client", async () => {
     const fetchMock = stubApi({
       "/api/health": PROD_HEALTH,

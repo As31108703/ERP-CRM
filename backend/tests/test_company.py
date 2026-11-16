@@ -136,7 +136,13 @@ def test_create_company_and_owner(cloud: TestClient, prod_engine: Engine):
     # 登入資訊列出公司，並記住目前的公司
     me = owner.client.get("/api/v1/auth/me").json()
     assert me["companies"] == [
-        {"id": owner.company_id, "name": "甲公司", "tax_id": TAX_IDS[0], "roles": ["owner"]}
+        {
+            "id": owner.company_id,
+            "name": "甲公司",
+            "tax_id": TAX_IDS[0],
+            "roles": ["owner"],
+            "role_labels": ["老闆"],
+        }
     ]
     assert me["active_company_id"] == owner.company_id
 
@@ -225,6 +231,7 @@ def test_invite_accept_roles(cloud: TestClient, prod_engine: Engine, outbox: lis
     pending = owner.get(f"{COMPANY}/invitations")
     assert token not in pending.text
     assert [i["email"] for i in pending.json()["invitations"]] == ["Sales@Example.com"]
+    assert [i["role_labels"] for i in pending.json()["invitations"]] == [["業務"]]
 
     stranger = User(cloud.app, prod_engine, "stranger@example.com")
     assert error(accept(stranger, token)) == (403, "invitation_email_mismatch")
@@ -374,6 +381,28 @@ def test_update_member_roles(cloud: TestClient, prod_engine: Engine, outbox: lis
     assert res.status_code == 200, res.text
     # 每次請求重新計算，不需要重新登入
     assert member.view()["roles"] == ["accountant", "sales"]
+    # 角色的白話名稱與可指派的角色由後端給（Ruling T13-roles：前端不另存角色名稱表）
+    assert member.view()["role_labels"] == ["會計", "業務"]
+    listing = owner.get(f"{COMPANY}/members").json()
+    mine = next(m for m in listing["members"] if m["account_id"] == str(member.account_id))
+    assert mine["role_labels"] == ["會計", "業務"]
+    assert [(o["value"], o["label"]) for o in listing["role_options"]] == [
+        ("owner", "老闆"),
+        ("accountant", "會計"),
+        ("sales", "業務"),
+        ("warehouse", "倉管"),
+    ]
+    assert all(o["hint"] for o in listing["role_options"])
+    # 說明跟著目前的權限（Fix round 1 M-4）：倉管管庫存與工單，不是只能看客戶
+    hints = {o["value"]: o["hint"] for o in listing["role_options"]}
+    assert "庫存" in hints["warehouse"] and "工單" in hints["warehouse"]
+    assert "記帳" in hints["accountant"]
+    me = owner.client.get("/api/v1/auth/me").json()
+    [company] = [c for c in me["companies"] if c["id"] == owner.company_id]
+    assert company["role_labels"] == ["老闆"]
+    audit_items = owner.get(f"{COMPANY}/audit").json()["items"]
+    update = next(i for i in audit_items if i["event"] == "company.member_update")
+    assert update["value_labels"] == {"sales": "業務", "accountant": "會計"}
     assert error(owner.patch(f"{COMPANY}/members/{owner.company_id}", {"roles": ["sales"]})) == (
         404,
         "member_missing",

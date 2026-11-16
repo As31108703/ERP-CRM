@@ -325,7 +325,8 @@ def _ids(body: dict[str, Any]) -> list[uuid.UUID]:
     return sorted(out)
 
 
-def review(ctx: CommandContext, body: dict[str, Any]) -> None:
+def review(ctx: CommandContext, body: dict[str, Any]) -> int:
+    """確認傳票；回傳這次實際確認的張數（已確認、等客戶回覆的不算）。"""
     ids = _ids(body)
     company_id = ctx.require_workspace().id
     stmt = (
@@ -380,3 +381,4 @@ def review(ctx: CommandContext, body: dict[str, Any]) -> None:
                 voucher_doc_nos=waiting,
             ),
         )
+    return len(changed)

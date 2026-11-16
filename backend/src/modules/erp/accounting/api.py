@@ -3,6 +3,7 @@
 - `period_locked(db, company_id, yyyymm) -> bool`：總帳期間是否已鎖定（藍圖 #25）。
 - `period_locked_for_command(db, company_id, yyyymm) -> bool`：命令內的檢查，期間列加共享鎖
   （`periods.locked_row`），與月結的 `FOR UPDATE` 互斥；成本結算重新開啟時用它（Task 13 I2）。
+  沒有啟用會計的公司一律 False，不建立期間列。
 - `reopen_contact(db, company_id, yyyymm) -> str | None`：誰能重新開啟這個已鎖定的月份
   （「記帳士」或「老闆」）；沒有鎖定時 None。
 - `locked_message(db, company_id, yyyymm) -> str`：鎖定月份給子專案 2 單據的白話訊息（藍圖 #42），
@@ -42,7 +43,9 @@ from src.modules.erp.accounting.voucher import periods as _periods
 from src.modules.erp.accounting.voucher.entity import AccPeriodRow
 from src.modules.erp.accounting.workspace import pending_summary as _pending
 from src.modules.erp.accounting.workspace.pending_summary import PendingSummary
-from src.platform.context import CommandContext
+from src.platform.context import CommandContext, WorkspaceRow
+
+MODULE = "accounting"
 
 
 def period_locked(db: Session, company_id: uuid.UUID, yyyymm: str) -> bool:
@@ -51,7 +54,12 @@ def period_locked(db: Session, company_id: uuid.UUID, yyyymm: str) -> bool:
 
 
 def period_locked_for_command(db: Session, company_id: uuid.UUID, yyyymm: str) -> bool:
-    return _periods.locked_row(db, company_id, yyyymm) is not None
+    """沒有啟用會計的公司直接 False，不建立期間列（T13 R1-m2）。"""
+    cid = company_id if isinstance(company_id, uuid.UUID) else uuid.UUID(str(company_id))
+    company = db.get(WorkspaceRow, cid)
+    if company is None or MODULE not in company.modules:
+        return False
+    return _periods.locked_row(db, cid, yyyymm) is not None
 
 
 def reopen_contact(db: Session, company_id: uuid.UUID, yyyymm: str) -> str | None:

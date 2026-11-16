@@ -3,7 +3,6 @@ import { formatDateTime } from "../../lib/format";
 import type { FormField } from "../../ui/FormDialog.vue";
 import { ARCHIVE_FIELD, CONTACT_FIELDS, CUSTOMER_FIELDS } from "../crm/fields";
 import { COMPANY_FIELDS, MEMBER_FIELDS } from "./fields";
-import { roleLabel } from "./production";
 
 /**
  * 稽核紀錄的白話句子，例如「王小明（代表 大明記帳事務所）修改了客戶『好客商行』的電話」。
@@ -142,9 +141,10 @@ export function actionLabel(entry: AuditEntry): string {
 
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/;
 
-function formatValue(key: string, value: unknown): string {
+/** 代碼值換成後端給的白話名稱（`value_labels`，例如角色）；沒有時照原樣。 */
+function formatValue(value: unknown, labels: Record<string, string>): string {
   if (value === null || value === undefined || value === "") return "（空白）";
-  if (Array.isArray(value)) return value.length ? value.map((v) => (key === "roles" ? roleLabel(String(v)) : String(v))).join("、") : "（空白）";
+  if (Array.isArray(value)) return value.length ? value.map((v) => (Object.hasOwn(labels, String(v)) ? labels[String(v)] : String(v))).join("、") : "（空白）";
   if (typeof value === "string") return ISO.test(value) ? formatDateTime(value) : value;
   if (typeof value === "number" || typeof value === "boolean") return String(value);
   return "（已變更）";
@@ -158,6 +158,7 @@ export function changeLines(entry: AuditEntry): string[] {
     const label = fieldLabel(entry.target_kind, key);
     if (isPersonalChange(value)) return `${label}：已變更`;
     const v = (value ?? {}) as { from?: unknown; to?: unknown };
-    return `${label}：${formatValue(key, v.from)} → ${formatValue(key, v.to)}`;
+    const labels = entry.value_labels ?? {};
+    return `${label}：${formatValue(v.from, labels)} → ${formatValue(v.to, labels)}`;
   });
 }

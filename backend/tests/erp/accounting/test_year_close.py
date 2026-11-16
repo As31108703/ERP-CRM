@@ -325,3 +325,32 @@ def test_preview_with_existing_current_pl_balance(acc_owner: AccUser, prod_engin
     assert cells(year(owner, 2024)) == expected
     retained = owner.acc_account_id("retained_earnings")
     assert _credit_balance(prod_engine, company, retained) == 3000
+
+
+def test_voucher_period_options(acc_owner: AccUser, prod_engine: Engine):
+    """Task 23a（T21 carry）：傳票編輯器的期別選項由後端給（跟日期同一個月＋還沒鎖定的決算調整
+    期）；年結後那個決算調整期不再出現。清單的期別篩選選項含決算調整期。"""
+    owner = acc_owner
+    ready_2025(owner, prod_engine)
+    options = owner.ok(owner.get("/api/v1/accounting/voucher-periods"))["items"]
+    # 決算調整期帶固定的傳票日期（會計年度最後一天），前端選了就送這一天
+    assert options == [
+        {"value": "", "label": "跟傳票日期同一個月"},
+        {"value": "202613", "label": "2026 年決算調整期", "voucher_date": "2026-12-31"},
+        {"value": "202513", "label": "2025 年決算調整期", "voucher_date": "2025-12-31"},
+    ]
+    # Fix round 1 I-1：照編輯器的做法用選項的日期與期別新增，後端接受並記在 202513
+    option = options[2]
+    body = owner.voucher_body(option["voucher_date"], DEPRECIATION)
+    body["period"] = option["value"]
+    created = owner.ok(owner.post(VOUCHERS, body))["result"]
+    owner.ok(owner.post(f"{VOUCHERS}/{created}/post", {}))
+    voucher = owner.voucher(created)
+    assert (voucher["voucher_date"], voucher["period"]) == ("2025-12-31", "202513")
+    listing = owner.ok(owner.get(f"{VOUCHERS}?period=202513"))
+    assert {"value": "202513", "label": "2025 年決算調整期"} in listing["periods"]
+    assert any(p["value"] == "202601" for p in listing["periods"])
+    assert {i["period"] for i in listing["items"]} == {"202513"}
+    assert close_year(owner, 2025).status_code == 200
+    options = owner.ok(owner.get("/api/v1/accounting/voucher-periods"))["items"]
+    assert [o["value"] for o in options] == ["", "202613"]

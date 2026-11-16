@@ -177,6 +177,7 @@ def production_view(ctx: CommandContext) -> dict[str, Any]:
             "industry": company.industry,
         },
         "roles": sorted(ctx.roles),
+        "role_labels": permissions.role_labels(sorted(ctx.roles)),
         "permissions": sorted(permissions.permissions_of(ctx.roles)),
         # 預設展開的選單分組（依角色，見 permissions.NAV_OPEN_GROUPS）
         "nav_open_groups": permissions.nav_open_groups(ctx.roles),

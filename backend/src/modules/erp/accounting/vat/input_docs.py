@@ -8,6 +8,8 @@
 `cash_register_triplicate`、`e_invoice` → 25。進貨退出或折讓：原憑證 21、25 → 23，22 → 24
 （`allowance_code`）。扣抵代號預設 1（進貨及費用）。所屬期別預設依憑證日期
 （`periods.default_period`：已申報的期別順延到下一期）。
+**金額含稅**（`amount_includes_tax`，Ruling T19-m4，法規待查證）：只有格式 22 可以勾；勾了的憑證在
+媒體檔寫含稅金額、稅額 0（二聯式收銀機發票、交通票根），沒勾的照未稅與稅額寫。改成其他格式時清掉。
 
 **來源單據（多對一，`acc_input_doc_source`）**：一張發票可以對到好幾張來源單據（月結彙開的發票
 對到好幾張進貨單或委外完工入庫單）。每張來源單據最多掛在一張有效的憑證上。
@@ -31,7 +33,7 @@
 `input_doc_not_created`；進貨單繼續列在 `missing_supplier_invoices`（`reason` 說明原因）。
 
 **命令**（`accounting:write`）：`input_doc.create`（手動登錄）、`input_doc.update`（自動建立的只能
-改格式、扣抵代號與所屬期別；手動的全部可改）、`input_doc.void`（只限手動登錄的；自動建立的跟著
+改格式、扣抵代號、所屬期別與「金額含稅」；手動的全部可改）、`input_doc.void`（只限手動登錄的；自動建立的跟著
 來源單據作廢）。所屬期別已申報時不能改（409 `vat_period_filed`），所屬期別不能早於憑證日期的期別。
 
 **查詢**：`list_out`（`GET /input-docs`）、`missing_supplier_invoices(db, company_id, yyyymm)`。
@@ -108,6 +110,45 @@ DEDUCTION_LABELS: dict[str, str] = {
 }
 # 自動建立的預設格式（使用者之後可以改）
 AUTO_FORMAT = "25"
+# 「金額含稅」註記（Ruling T19-m4，法規待查證）：格式 22 裡二聯式收銀機發票與交通票根只印含稅
+# 金額，媒體檔寫含稅金額、稅額 0；其他載有稅額的憑證照未稅與稅額寫。註記是登錄時勾選的事實，
+# 只有格式 22 可以勾（`GET /erp/options` 的 `invoice_formats[].tax_included_label` 不是 null
+# 的種類；`tax_included_default` 是選這個種類時的預設勾選）
+TAX_INCLUDED_FORMAT = "22"
+TAX_INCLUDED_LABEL = "金額含稅（二聯式收銀機發票、火車高鐵等交通票根只印含稅金額時勾選）"
+TAX_INCLUDED_DEFAULT: frozenset[str] = frozenset({"cash_register_duplicate"})
+
+
+def invoice_format_options() -> list[dict[str, Any]]:
+    """`GET /erp/options` 的 `invoice_formats`：`[{value, label, tax_included_label,
+    tax_included_default}]`。"""
+    return [
+        {
+            "value": value,
+            "label": label,
+            "tax_included_label": (
+                TAX_INCLUDED_LABEL if FORMAT_CODE_OF[value] == TAX_INCLUDED_FORMAT else None
+            ),
+            "tax_included_default": value in TAX_INCLUDED_DEFAULT,
+        }
+        for value, label in INVOICE_FORMAT_LABELS.items()
+    ]
+
+
+def tax_included(value: object, format_code: str) -> bool:
+    """「金額含稅」註記：沒給是 False；只有格式 22 可以是 True（否則 422）。"""
+    if value in (None, False):
+        return False
+    if value is not True:
+        raise Problem(422, "payload_invalid", "「金額含稅」只能選是或否")
+    if format_code != TAX_INCLUDED_FORMAT:
+        raise Problem(
+            422,
+            "payload_invalid",
+            "只有二聯式收銀機發票或其他有寫稅額的憑證可以勾選「金額含稅」",
+        )
+    return True
+
 
 WARN_NOT_CREATED = "input_doc_not_created"
 messages.register_warning(
@@ -147,6 +188,8 @@ class InputDocRow(SQLModel, table=True):
     source_id: uuid.UUID | None = None
     source_doc_no: str | None = None
     original_doc_id: uuid.UUID | None = None
+    # 金額含稅（格式 22 的二聯式收銀機發票與交通票根；媒體檔寫含稅金額、稅額 0）
+    amount_includes_tax: bool = False
     status: str = ACTIVE
     void_reason: str | None = None
     row_version: int = 1
@@ -182,6 +225,7 @@ audit.register_table(
         "tax",
         "deduction_code",
         "vat_period",
+        "amount_includes_tax",
         "status",
         "void_reason",
     ),
@@ -347,6 +391,7 @@ def create(
     original_doc_id: uuid.UUID | None = None,
     deduction_code: str = "1",
     vat_period: str | None = None,
+    amount_includes_tax: bool = False,
 ) -> InputDocRow:
     """建立一張有效的進項憑證（來源單據一併記連結）；（賣方統編, 號碼）已有有效憑證時 409
     `input_doc_taken`。"""
@@ -365,6 +410,7 @@ def create(
         net=net,
         tax=tax,
         deduction_code=deduction_code,
+        amount_includes_tax=amount_includes_tax and format_code == TAX_INCLUDED_FORMAT,
         # 指定的期別已申報時順延到之後第一個還沒申報的期別（例如撥款晚確認、平台手續費的發票
         # 所屬期別已申報；施行細則第 29 條：當期未申報的進項憑證可延到以後期別扣抵）
         vat_period=(
@@ -900,9 +946,10 @@ CREATE_KEYS = frozenset(
         "tax",
         "deduction_code",
         "vat_period",
+        "amount_includes_tax",
     }
 )
-AUTO_KEYS = frozenset({"invoice_format", "deduction_code", "vat_period"})
+AUTO_KEYS = frozenset({"invoice_format", "deduction_code", "vat_period", "amount_includes_tax"})
 
 
 def _load(ctx: CommandContext, rid: object, version: int | None) -> InputDocRow:
@@ -980,6 +1027,7 @@ def create_command(
         original_doc_id=original.id if original is not None else None,
         deduction_code=deduction,
         vat_period=vat_period,
+        amount_includes_tax=tax_included(body.get("amount_includes_tax"), code),
     )
     if periods.is_filed(ctx.db, company_id, row.vat_period, lock=True):
         raise periods.filed_problem(row.vat_period, cycle_of(ctx.db, company_id))
@@ -1001,7 +1049,7 @@ def update_command(
     if not set(body) <= allowed:
         raise _invalid(
             f"這張憑證由{source_label(row.source_kind, row.source_doc_no)}自動建立，"
-            "號碼、日期與金額請在原單據修改；這裡只能改發票種類、扣抵代號與申報期別"
+            "號碼、日期與金額請在原單據修改；這裡只能改發票種類、扣抵代號、申報期別與「金額含稅」"
         )
     require_period_open(ctx.db, company_id, row)
     allowance = row.format_code in ("23", "24")
@@ -1012,6 +1060,11 @@ def update_command(
         row.format_code = FORMAT_CODE_OF[fmt]
     else:
         fmt = None
+    if "amount_includes_tax" in body:
+        row.amount_includes_tax = tax_included(body["amount_includes_tax"], row.format_code)
+    elif row.format_code != TAX_INCLUDED_FORMAT:
+        # 改成其他格式：註記只對格式 22 有意義
+        row.amount_includes_tax = False
     if "doc_no" in body:
         if allowance:
             number = master.text_value(
@@ -1133,6 +1186,11 @@ def item_out(ctx: CommandContext, row: InputDocRow) -> dict[str, Any]:
         "vat_period": row.vat_period,
         "format_code": row.format_code,
         "deduction_code": row.deduction_code,
+        "amount_includes_tax": row.amount_includes_tax,
+        # 可以勾「金額含稅」時的說明（格式 22），其他格式 null
+        "tax_included_label": (
+            TAX_INCLUDED_LABEL if row.format_code == TAX_INCLUDED_FORMAT else None
+        ),
         "source_kind": row.source_kind,
         "source_id": str(row.source_id) if row.source_id else None,
         "original_doc_id": str(row.original_doc_id) if row.original_doc_id else None,
@@ -1141,7 +1199,8 @@ def item_out(ctx: CommandContext, row: InputDocRow) -> dict[str, Any]:
             "doc_no": row.doc_no,
             "seller_tax_id": row.seller_tax_id,
             "doc_date": row.doc_date.isoformat(),
-            "format": f"{row.format_code} {FORMAT_CODE_LABELS[row.format_code]}",
+            "format": f"{row.format_code} {FORMAT_CODE_LABELS[row.format_code]}"
+            + ("（金額含稅）" if row.amount_includes_tax else ""),
             "net": row.net,
             "tax": row.tax,
             "deduction": f"{row.deduction_code} {DEDUCTION_LABELS[row.deduction_code]}",

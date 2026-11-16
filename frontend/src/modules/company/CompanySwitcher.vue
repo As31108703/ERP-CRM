@@ -100,7 +100,7 @@ async function choose(id: string): Promise<void> {
         @click="choose(c.id)"
       >
         <span class="csw__item-name">{{ c.name }}</span>
-        <span class="csw__item-meta">{{ rolesText(c.roles) }}</span>
+        <span class="csw__item-meta">{{ rolesText(c) }}</span>
       </button>
       <p v-if="error" class="csw__error" role="alert">{{ error }}</p>
       <div class="csw__links">

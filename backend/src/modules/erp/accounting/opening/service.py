@@ -12,6 +12,11 @@
   草稿恢復可改。
 - `add_open_item(...)`：新增期初未沖項目（不產生傳票；`doc_kind = "acc_opening"`、沒有
   `origin_voucher_line_id`）。開帳傳票已過帳時 409 `opening_posted`。
+- `update_open_item(ctx, item_id, ...)`／`delete_open_item(ctx, item_id)`：修改（欄位與檢查同新增）
+  或移除期初未沖項目；開帳傳票已過帳 409 `opening_posted`、已被沖過 409 `opening_item_matched`、
+  移除時還有單據連到它 409 `opening_item_in_use`。
+- 過帳時期初未沖項目的單據日期都要在開帳日或之前（開帳日之後改早了），否則 409
+  `opening_item_after_opening`（Task 5 M3）。
 - `skip(ctx)`：「從今天開始，沒有期初餘額」：庫存期初開帳單金額全為 0、也沒有期初未沖項目時
   設 `opening_skipped = true`，否則 409 `opening_required`。
 - `status(db, company_id)`：狀態、草稿、統制科目對照、合計、開帳精靈的步驟。
@@ -32,6 +37,7 @@ from datetime import date
 from typing import Any, Literal
 
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session
 
 from src.core.problem import Problem
@@ -43,7 +49,7 @@ from src.modules.erp.accounting.coa.entity import AccBankAccountRow, AccountRow
 from src.modules.erp.accounting.opening.entity import OpeningDraftRow
 from src.modules.erp.accounting.voucher import corrections, display, messages, periods
 from src.modules.erp.accounting.voucher import service as vouchers
-from src.modules.erp.accounting.voucher.entity import OpenItemRow, VoucherRow
+from src.modules.erp.accounting.voucher.entity import ItemMatchRow, OpenItemRow, VoucherRow
 from src.modules.erp.accounting.voucher.service import LineIn, VoucherIn
 from src.modules.erp.common.settings import opening_date
 from src.modules.erp.inventory import api as inventory_api
@@ -301,6 +307,9 @@ def _plan(db: Session, company_id: uuid.UUID, draft: list[OpeningLineIn]) -> _Pl
             {
                 "role": role,
                 "label": label,
+                # 填「使用者的數字」時送這個科目（金額照角色的正常方向 `normal_side` 轉成借或貸）
+                "account_id": str(role_map[role]),
+                "normal_side": roles.ROLES[role].normal_side,
                 "amount": amount,
                 "user_amount": user,
                 "diff": user - amount if user is not None else 0,
@@ -486,7 +495,24 @@ def status(db: Session, company_id: uuid.UUID | str) -> dict[str, Any]:
         "credit_total": totals[1],
         "row_version": row.row_version if row is not None else 1,
         "steps": _steps(db, cid, state, voucher, plan, totals, len(accounts)),
+        "open_item_roles": open_item_roles(db, cid),
     }
+
+
+def open_item_roles(db: Session, company_id: uuid.UUID) -> list[dict[str, Any]]:
+    """可以新增期初未沖項目的角色（`RoleDef.open_items`，公司有對應科目的）：
+    `[{role, label, side, requires_party}]`，`side` 是 `receivable`（別人欠我們）或 `payable`。"""
+    role_map = coa.role_map(db, company_id)
+    return [
+        {
+            "role": role,
+            "label": roles.label(role),
+            "side": open_items_side(role),
+            "requires_party": roles.ROLES[role].requires_party,
+        }
+        for role in OPEN_ITEM_ROLES
+        if role in role_map
+    ]
 
 
 def open_items_out(db: Session, company_id: uuid.UUID | str) -> list[dict[str, Any]]:
@@ -496,6 +522,18 @@ def open_items_out(db: Session, company_id: uuid.UUID | str) -> list[dict[str, A
         db, cid, {(i.party_kind, i.party_id) for i in items if i.party_kind and i.party_id}
     )
     roles_of = coa.roles_by_account(db, cid)
+    ids = [i.id for i in items]
+    matched: set[uuid.UUID] = set()
+    if ids:
+        for debit_id, credit_id in db.execute(
+            select(ItemMatchRow.debit_item_id, ItemMatchRow.credit_item_id).where(
+                ItemMatchRow.company_id == cid,
+                ItemMatchRow.voided_at.is_(None),  # type: ignore[union-attr]
+                (ItemMatchRow.debit_item_id.in_(ids))  # type: ignore[attr-defined]
+                | (ItemMatchRow.credit_item_id.in_(ids)),  # type: ignore[attr-defined]
+            )
+        ):
+            matched.update((debit_id, credit_id))
     out = []
     for i in items:
         role = next((r for r in roles_of.get(i.account_id, []) if r in OPEN_ITEM_ROLES), None)
@@ -519,6 +557,8 @@ def open_items_out(db: Session, company_id: uuid.UUID | str) -> list[dict[str, A
                 "original_amount": i.original_amount,
                 "amount": i.amount,
                 "open_amount": i.open_amount,
+                # 已經被收付款沖過（不能修改或刪除）
+                "matched": i.settled_amount != 0 or i.id in matched,
             }
         )
     return out
@@ -663,6 +703,18 @@ def post(ctx: CommandContext, *, suspense: bool = False) -> uuid.UUID:
         {"c": company_id},
     ).scalar_one()
     _check_period(ctx, day)
+    late = [i for i in opening_items(ctx.db, company_id) if i.doc_date > day]
+    if late:
+        # 開帳日改到比期初未沖項目還早（M3）：這些項目不是開帳日那天就有的，要先改日期或刪掉
+        numbers = "、".join(i.doc_no or "OPENING" for i in late[:5]) + (
+            " 等" if len(late) > 5 else ""
+        )
+        raise Problem(
+            409,
+            "opening_item_after_opening",
+            f"有 {len(late)} 筆期初未沖項目（{numbers}）的單據日期晚於開帳日"
+            f"（{messages.slash_date(day)}），請把日期改成開帳日或之前，或移除這些項目再過帳",
+        )
     plan = _plan(ctx.db, company_id, _draft_lines(row))
     lines = plan.lines
     debit, credit = plan.debit, plan.credit
@@ -731,6 +783,79 @@ def _text(value: object, what: str, *, required: bool) -> str | None:
     return value.strip()
 
 
+@dataclass
+class _ItemValues:
+    account_id: uuid.UUID
+    side: str
+    dc: str
+    party_kind: str | None
+    party_id: uuid.UUID | None
+    doc_no: str
+    invoice_no: str | None
+    doc_date: date
+    due_date: date | None
+    original: int
+    remaining: int
+
+
+def _item_values(
+    ctx: CommandContext,
+    side: str,
+    party_id: uuid.UUID | None,
+    doc_no: str,
+    doc_date: date,
+    due_date: date | None,
+    original_amount: int,
+    open_amount: int,
+    invoice_no: str | None,
+    party_kind: str | None,
+    role: str | None,
+) -> _ItemValues:
+    """新增與修改期初未沖項目共用的檢查（不加鎖；科目由角色決定）。"""
+    company_id = ctx.require_workspace().id
+    if side not in SIDE_ROLES:
+        raise _invalid("請選擇是應收（別人欠我們）還是應付（我們欠別人）")
+    target = role or SIDE_ROLES[side]
+    if target not in OPEN_ITEM_ROLES or open_items_side(target) != side:
+        raise _invalid("這個科目不能新增這一邊的期初未沖項目")
+    definition = roles.ROLES[target]
+    kind: str | None = None
+    if party_id is None:
+        if definition.requires_party:
+            raise _invalid("請選擇客戶或供應商")
+    else:
+        kind = vouchers.party_kind_of(ctx.db, company_id, party_id)
+        if kind is None:
+            raise vouchers.record_missing("往來對象")
+        if party_kind is not None and party_kind != kind:
+            raise _invalid("往來對象種類不正確")
+    number = _text(doc_no, "單號（只知道總額時填 OPENING）", required=True)
+    assert number is not None
+    invoice = _text(invoice_no, "發票號碼", required=False)
+    day = opening_date(ctx.db, company_id)
+    if not isinstance(doc_date, date) or doc_date > day:
+        raise _invalid(f"期初未沖項目的日期要在開帳日（{messages.slash_date(day)}）或之前")
+    if due_date is not None and due_date < doc_date:
+        raise _invalid("到期日不能早於單據日期")
+    original = _amount(original_amount, "原始金額")
+    remaining = _amount(open_amount, "未沖金額")
+    if remaining <= 0 or remaining > original:
+        raise _invalid("未沖金額要大於 0，而且不能超過原始金額")
+    return _ItemValues(
+        account_id=coa.role_account(ctx.db, company_id, target),
+        side=side,
+        dc=definition.normal_side,
+        party_kind=kind,
+        party_id=party_id,
+        doc_no=number,
+        invoice_no=invoice,
+        doc_date=doc_date,
+        due_date=due_date,
+        original=original,
+        remaining=remaining,
+    )
+
+
 def add_open_item(
     ctx: CommandContext,
     side: Literal["receivable", "payable"],
@@ -750,55 +875,40 @@ def add_open_item(
     角色（其他應付）可以沒有往來對象。往來對象的種類由往來對象本身決定（客戶、供應商或通路帳號），
     有給 `party_kind` 時要相符。`amount = open_amount`，`original_amount` 只供顯示。"""
     company_id = ctx.require_workspace().id
-    if side not in SIDE_ROLES:
-        raise _invalid("請選擇是應收（別人欠我們）還是應付（我們欠別人）")
-    target = role or SIDE_ROLES[side]
-    if target not in OPEN_ITEM_ROLES or open_items_side(target) != side:
-        raise _invalid("這個科目不能新增這一邊的期初未沖項目")
-    definition = roles.ROLES[target]
-    kind: str | None = None
-    if party_id is None:
-        if definition.requires_party:
-            raise _invalid("請選擇客戶或供應商")
-    else:
-        kind = vouchers.party_kind_of(ctx.db, company_id, party_id)
-        if kind is None:
-            raise vouchers.record_missing("往來對象")
-        if party_kind is not None and party_kind != kind:
-            raise _invalid("往來對象種類不正確")
-    number = _text(doc_no, "單號（只知道總額時填 OPENING）", required=True)
-    invoice = _text(invoice_no, "發票號碼", required=False)
-    day = opening_date(ctx.db, company_id)
-    if not isinstance(doc_date, date) or doc_date > day:
-        raise _invalid(f"期初未沖項目的日期要在開帳日（{messages.slash_date(day)}）或之前")
-    if due_date is not None and due_date < doc_date:
-        raise _invalid("到期日不能早於單據日期")
-    original = _amount(original_amount, "原始金額")
-    remaining = _amount(open_amount, "未沖金額")
-    if remaining <= 0 or remaining > original:
-        raise _invalid("未沖金額要大於 0，而且不能超過原始金額")
+    values = _item_values(
+        ctx,
+        side,
+        party_id,
+        doc_no,
+        doc_date,
+        due_date,
+        original_amount,
+        open_amount,
+        invoice_no,
+        party_kind,
+        role,
+    )
     _lock_draft(ctx)
     if opening_voucher(ctx.db, company_id) is not None:
         raise _posted("新增期初未沖項目")
-    account_id = coa.role_account(ctx.db, company_id, target)
     item = OpenItemRow(
         company_id=company_id,
         id=uuid.uuid4(),
-        account_id=account_id,
-        side=side,
-        dc=definition.normal_side,
-        party_kind=kind,
-        party_id=party_id,
+        account_id=values.account_id,
+        side=values.side,
+        dc=values.dc,
+        party_kind=values.party_kind,
+        party_id=values.party_id,
         origin_voucher_line_id=None,
         doc_kind=OPEN_ITEM_DOC_KIND,
         doc_id=None,
-        doc_no=number,
-        invoice_no=invoice,
-        doc_date=doc_date,
-        due_date=due_date,
-        amount=remaining,
+        doc_no=values.doc_no,
+        invoice_no=values.invoice_no,
+        doc_date=values.doc_date,
+        due_date=values.due_date,
+        amount=values.remaining,
         settled_amount=0,
-        original_amount=original,
+        original_amount=values.original,
         status="open",
         created_at=ctx.now,
     )
@@ -807,6 +917,139 @@ def add_open_item(
     # 有期初未沖項目就不是「沒有期初餘額」
     _set_skipped(ctx, False)
     return item.id
+
+
+def _locked_item(ctx: CommandContext, item_id: uuid.UUID, action: str) -> OpenItemRow:
+    """要修改或刪除的期初未沖項目（先鎖草稿列、再鎖項目列）。不是這家公司的期初項目時 404；
+    開帳傳票已過帳 409 `opening_posted`；已經被收付款沖過 409 `opening_item_matched`。"""
+    company_id = ctx.require_workspace().id
+    _lock_draft(ctx)
+    item = ctx.db.execute(
+        select(OpenItemRow)
+        .where(
+            OpenItemRow.company_id == company_id,
+            OpenItemRow.id == item_id,
+            OpenItemRow.doc_kind == OPEN_ITEM_DOC_KIND,
+            OpenItemRow.origin_voucher_line_id.is_(None),  # type: ignore[union-attr]
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if item is None:
+        raise vouchers.record_missing("期初未沖項目")
+    if opening_voucher(ctx.db, company_id) is not None:
+        raise _posted(f"{action}期初未沖項目")
+    matched = ctx.db.execute(
+        select(func.count())
+        .select_from(ItemMatchRow)
+        .where(
+            ItemMatchRow.company_id == company_id,
+            (ItemMatchRow.debit_item_id == item.id) | (ItemMatchRow.credit_item_id == item.id),
+            ItemMatchRow.voided_at.is_(None),  # type: ignore[union-attr]
+        )
+    ).scalar_one()
+    if item.settled_amount != 0 or matched:
+        raise Problem(
+            409,
+            "opening_item_matched",
+            f"期初未沖項目 {item.doc_no} 已經被收款或付款沖過，不能{action}；"
+            "要改的話請先作廢沖到它的收款單或付款單",
+        )
+    return item
+
+
+def update_open_item(
+    ctx: CommandContext,
+    item_id: uuid.UUID,
+    side: Literal["receivable", "payable"],
+    party_id: uuid.UUID | None,
+    doc_no: str,
+    doc_date: date,
+    due_date: date | None,
+    original_amount: int,
+    open_amount: int,
+    invoice_no: str | None = None,
+    *,
+    party_kind: str | None = None,
+    role: str | None = None,
+) -> None:
+    """修改期初未沖項目（整份取代，欄位與檢查同新增）。"""
+    values = _item_values(
+        ctx,
+        side,
+        party_id,
+        doc_no,
+        doc_date,
+        due_date,
+        original_amount,
+        open_amount,
+        invoice_no,
+        party_kind,
+        role,
+    )
+    item = _locked_item(ctx, item_id, "修改")
+    before = _item_snapshot(item)
+    item.account_id = values.account_id
+    item.side = values.side
+    item.dc = values.dc
+    item.party_kind = values.party_kind
+    item.party_id = values.party_id
+    item.doc_no = values.doc_no
+    item.invoice_no = values.invoice_no
+    item.doc_date = values.doc_date
+    item.due_date = values.due_date
+    item.amount = values.remaining
+    item.original_amount = values.original
+    ctx.db.add(item)
+    ctx.db.flush()
+    after = _item_snapshot(item)
+    changes = {k: {"from": before[k], "to": after[k]} for k in before if before[k] != after[k]}
+    # acc_open_item 不是自動稽核的資料表：改了哪些欄位（前後的值）記在開帳的稽核紀錄
+    audit.note(
+        ctx,
+        target_kind="acc_opening",
+        target_id=str(item_id),
+        changes=changes,
+    )
+
+
+def _item_snapshot(item: OpenItemRow) -> dict[str, Any]:
+    """稽核用的期初未沖項目內容（修改記前後、移除記移除前的值）。"""
+    return {
+        "doc_no": item.doc_no,
+        "doc_date": item.doc_date.isoformat(),
+        "due_date": item.due_date.isoformat() if item.due_date is not None else None,
+        "invoice_no": item.invoice_no,
+        "amount": item.amount,
+        "original_amount": item.original_amount,
+        "party_kind": item.party_kind,
+        "party_id": str(item.party_id) if item.party_id is not None else None,
+        "account_id": str(item.account_id),
+    }
+
+
+def delete_open_item(ctx: CommandContext, item_id: uuid.UUID) -> None:
+    """移除期初未沖項目（開帳傳票還沒過帳、也沒有被沖過的才可以；稽核記下移除的內容）。"""
+    item = _locked_item(ctx, item_id, "移除")
+    removed = _item_snapshot(item)
+    try:
+        with ctx.db.begin_nested():
+            ctx.db.delete(item)
+            ctx.db.flush()
+    except IntegrityError:
+        # 還有單據（收付款單、沖帳單的草稿或已作廢的）連到這筆項目：資料庫的外鍵擋下
+        raise Problem(
+            409,
+            "opening_item_in_use",
+            f"期初未沖項目 {item.doc_no} 已經被收款單、付款單或沖帳單用過（包括草稿或已作廢的），"
+            "不能移除；金額或日期不對的話請改用「修改」",
+        ) from None
+    audit.note(
+        ctx,
+        target_kind="acc_opening",
+        target_id=str(item_id),
+        changes={"open_item": {"from": removed, "to": None}},
+    )
 
 
 def open_items_side(role: str) -> str:
@@ -867,10 +1110,13 @@ __all__ = [
     "SKIPPED",
     "OpeningLineIn",
     "add_open_item",
+    "delete_open_item",
+    "open_item_roles",
     "open_items_out",
     "post",
     "reverse",
     "save",
     "skip",
     "status",
+    "update_open_item",
 ]

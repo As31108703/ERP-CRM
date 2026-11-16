@@ -8,6 +8,7 @@ import zipfile
 from collections.abc import Callable
 from datetime import UTC, date, datetime
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 from fastapi.testclient import TestClient
@@ -137,6 +138,12 @@ def test_manual_pdf_and_export_all(
     data = owner.ok(owner.get(ARCHIVES))
     assert [a["verb"] for a in data["actions"]] == ["export_all", "manual"]
     assert [a["label"] for a in data["actions"]] == ["匯出全部年度封存包", "下載會計作業說明"]
+    # 下載檔名帶公司統一編號，記帳士下載好幾家的檔案不會同名（T22 R-m2）
+    tax_id = owner.view()["company"]["tax_id"]
+    assert [a["file_name"] for a in data["actions"]] == [
+        f"{tax_id}_全部年度封存包.zip",
+        f"{tax_id}_會計作業說明.pdf",
+    ]
     row = next(y for y in data["items"] if y["fiscal_year"] == 2025)
     assert row["archive_ready"] is False
     assert row["retention"] == {"vouchers_until": "2030-12-31", "books_until": "2035-12-31"}
@@ -144,6 +151,7 @@ def test_manual_pdf_and_export_all(
     assert res.status_code == 200
     assert res.headers["content-type"] == "application/pdf"
     assert res.content.startswith(b"%PDF")
+    assert quote(f"{tax_id}_會計作業說明.pdf") in res.headers["content-disposition"]
     # 還沒年結：沒有封存包可以匯出、也沒有年度封存包可以下載
     assert error(owner.post(f"{ARCHIVES}/export-all", {})) == (409, "archive_empty")
     assert error(owner.get(f"{YEARS}/2025/archive.zip")) == (404, "record_missing")
@@ -152,6 +160,7 @@ def test_manual_pdf_and_export_all(
     export_id = owner.ok(owner.post(f"{ARCHIVES}/export-all", {}))["result"]
     res = owner.get(f"{ARCHIVES}/exports/{export_id}")
     assert res.status_code == 200
+    assert quote(f"{tax_id}_全部年度封存包.zip") in res.headers["content-disposition"]
     [name] = [
         y["archive_file_name"]
         for y in owner.ok(owner.get(ARCHIVES))["items"]

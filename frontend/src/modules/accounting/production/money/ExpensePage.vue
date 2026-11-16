@@ -13,7 +13,7 @@ import { bankLinePrefill } from "../components/reconApi";
 import { parseAmount, todayTaipei, yuan } from "../components/voucherApi";
 import AttachmentInput from "./AttachmentInput.vue";
 import MoneyDocActions from "./MoneyDocActions.vue";
-import { fetchCategories, fetchMoneyOptions, MONEY_API, openAttachment } from "./moneyApi";
+import { fetchCategories, fetchMoneyOptions, type InvoiceFormatOption, MONEY_API, openAttachment } from "./moneyApi";
 import { useMoneyDoc } from "./useMoneyDoc";
 import "./money.css";
 
@@ -35,7 +35,7 @@ const { doc, loadError, error, notice, load, run, editable, secondary } = useMon
 
 const categories = shallowRef<ExpenseCategory[]>([]);
 const categoriesError = ref<ApiError | null>(null);
-const invoiceFormats = shallowRef<AccOption[]>([]);
+const invoiceFormats = shallowRef<InvoiceFormatOption[]>([]);
 const deductionCodes = shallowRef<AccOption[]>([]);
 const banks = shallowRef<BankAccountOut[]>([]);
 const banksFailed = ref(false);
@@ -47,6 +47,10 @@ const blankForm = () => ({
   amount: "",
   has_invoice: false,
   invoice_format: "",
+  /** 發票日期（空白時後端用費用日期）。 */
+  invoice_date: "",
+  /** 金額含稅（只有後端說可以勾的發票種類才顯示，Ruling T19-m4）。 */
+  amount_includes_tax: false,
   /** 發票能不能扣抵（後端選項的值；預設是選項的第一個）。 */
   deduction_code: deductionCodes.value[0]?.value ?? "",
   invoice_no: "",
@@ -64,6 +68,14 @@ const formError = ref<ApiError | null>(null);
 const savedAttachments = computed(() => (isNew.value ? [] : (doc.value?.attachments ?? [])));
 
 const category = computed(() => categories.value.find((c) => c.account_id === form.account_id) ?? null);
+/** 目前選的發票種類（後端的選項）；網址或舊資料帶來不認得的值時是 null。 */
+const formatOption = computed(() => invoiceFormats.value.find((o) => o.value === form.invoice_format) ?? null);
+
+/** 使用者換發票種類時，「金額含稅」改成後端給的預設（只在能勾的種類）。 */
+function onFormatChange(): void {
+  const o = formatOption.value;
+  form.amount_includes_tax = Boolean(o?.tax_included_label && o.tax_included_default);
+}
 
 function fillFrom(d: ExpenseOut): void {
   form.doc_date = d.doc_date;
@@ -72,6 +84,8 @@ function fillFrom(d: ExpenseOut): void {
   form.amount = yuan(d.amount);
   form.has_invoice = d.evidence === "invoice";
   form.invoice_format = d.invoice_format ?? "";
+  form.invoice_date = d.invoice_date ?? "";
+  form.amount_includes_tax = d.amount_includes_tax === true;
   form.deduction_code = d.deduction_code ?? deductionCodes.value[0]?.value ?? "";
   form.invoice_no = d.invoice_no ?? "";
   form.seller_tax_id = d.seller_tax_id ?? "";
@@ -102,10 +116,14 @@ function buildBody(): Record<string, unknown> | string {
   if (form.has_invoice) {
     if (!form.invoice_no.trim()) return "請填發票號碼。";
     if (!form.seller_tax_id.trim()) return "請填賣方統一編號（發票上「賣方」的 8 碼）。";
-    if (!form.invoice_format) return "請選擇發票是哪一種。";
+    // 只送後端選項裡有的種類（網址帶來不認得的值時當作還沒選，T22 R-m1）
+    const fmt = formatOption.value;
+    if (!fmt) return "請選擇發票是哪一種。";
     body.invoice_no = form.invoice_no.trim();
     body.seller_tax_id = form.seller_tax_id.trim();
-    body.invoice_format = form.invoice_format;
+    body.invoice_format = fmt.value;
+    if (form.invoice_date) body.invoice_date = form.invoice_date;
+    if (fmt.tax_included_label) body.amount_includes_tax = form.amount_includes_tax;
     const deduction = form.deduction_code || deductionCodes.value[0]?.value;
     if (deduction) body.deduction_code = deduction;
   }
@@ -193,7 +211,10 @@ function resetForm(): void {
     form.has_invoice = true;
     form.invoice_no = inv.invoice_no;
     form.seller_tax_id = inv.seller_tax_id;
-    if (inv.invoice_format) form.invoice_format = inv.invoice_format;
+    if (inv.invoice_format) {
+      form.invoice_format = inv.invoice_format;
+      onFormatChange();
+    }
   }
   const pre = bankLine.value;
   if (pre) {
@@ -228,6 +249,9 @@ onMounted(() => {
   fetchMoneyOptions()
     .then((o) => {
       invoiceFormats.value = o.invoice_formats;
+      // 網址帶來不認得的發票種類：清掉，讓使用者自己選（T22 R-m1）
+      if (form.invoice_format && !formatOption.value) form.invoice_format = "";
+      else if (isNew.value && importRow.value) onFormatChange();
       deductionCodes.value = o.deduction_codes;
       if (!form.deduction_code) form.deduction_code = o.deduction_codes[0]?.value ?? "";
     })
@@ -327,10 +351,19 @@ const optionText = (c: ExpenseCategory) => (c.explanation ? `${c.label}：${c.ex
           </label>
           <label class="field money-form__wide">
             <span class="field__label">發票是哪一種 *</span>
-            <select v-model="form.invoice_format" data-testid="expense-invoice-format">
+            <select v-model="form.invoice_format" data-testid="expense-invoice-format" @change="onFormatChange">
               <option value="">（請選擇）</option>
               <option v-for="o in invoiceFormats" :key="o.value" :value="o.value">{{ o.label }}</option>
             </select>
+          </label>
+          <label v-if="formatOption?.tax_included_label" class="ppage__check money-form__wide">
+            <input v-model="form.amount_includes_tax" type="checkbox" data-testid="expense-tax-included" />
+            {{ formatOption.tax_included_label }}
+          </label>
+          <label class="field">
+            <span class="field__label">發票日期</span>
+            <input v-model="form.invoice_date" type="date" data-testid="expense-invoice-date" />
+            <span class="field__hint">和費用日期不同時才要填，例如上個月的發票這個月才付。</span>
           </label>
           <label v-if="deductionCodes.length" class="field money-form__wide">
             <span class="field__label">稅額能不能扣抵</span>

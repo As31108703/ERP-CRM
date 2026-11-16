@@ -95,11 +95,20 @@ export function fetchPartyBalance(partyKind: string, partyId: string): Promise<P
 }
 
 /** 收付款與費用頁用到的選項（名稱是後端定義，前端不另存）。 */
+/**
+ * 發票種類的選項：`tax_included_label` 不是 null 的種類可以勾「金額含稅」（勾選框的文字就是它），
+ * `tax_included_default` 是選這個種類時的預設勾選（後端定義，Ruling T19-m4）。
+ */
+export interface InvoiceFormatOption extends AccOption {
+  tax_included_label?: string | null;
+  tax_included_default?: boolean;
+}
+
 export interface MoneyOptions {
   /** 收款、付款的方式（匯款、現金、支票）。 */
   money_methods: AccOption[];
   /** 統一發票的種類（白話選項）。 */
-  invoice_formats: AccOption[];
+  invoice_formats: InvoiceFormatOption[];
   /** 費用發票能不能扣抵（後端給的值與白話名稱，第一個是預設）。 */
   deduction_codes: AccOption[];
   /** 支票狀態（篩選用）。 */

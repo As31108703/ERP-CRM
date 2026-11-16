@@ -65,10 +65,21 @@ function fileOf(content: string, name = "erpcrm-sim-backup.json", size?: number)
 async function choose(wrapper: Awaited<ReturnType<typeof mountPage>>["wrapper"], file: File): Promise<void> {
   const input = wrapper.get("[data-testid=import-file]");
   Object.defineProperty(input.element, "files", { value: [file], configurable: true });
+  const before = shown(wrapper);
   await input.trigger("change");
-  // 等待瀏覽器讀檔與預檢完成（讀檔為非同步）
-  for (let i = 0; i < 50 && wrapper.text().includes("檢查檔案中"); i += 1) await flush();
+  // 等待瀏覽器讀檔與預檢完成（讀檔為非同步，機器忙時要更久）：等到畫面換成這個檔案的結果，不是固定等幾輪
+  const deadline = Date.now() + 4000;
+  while (Date.now() < deadline && (wrapper.text().includes("檢查檔案中") || shown(wrapper) === before)) {
+    await flush();
+    await new Promise((r) => setTimeout(r, 5));
+  }
   await flush();
+}
+
+/** 選檔後畫面上的結果（錯誤訊息、確認視窗、階段），用來判斷這次選檔的結果出來了沒有。 */
+function shown(wrapper: Awaited<ReturnType<typeof mountPage>>["wrapper"]): string {
+  const err = wrapper.find("[data-testid=import-error]");
+  return `${err.exists() ? err.text() : ""}|${wrapper.find("[role=dialog]").exists()}|${phase()}`;
 }
 
 function phase(): string | null {

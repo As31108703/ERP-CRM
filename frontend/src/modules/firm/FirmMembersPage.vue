@@ -5,7 +5,7 @@ import type { FirmMember } from "../../api/types";
 import { authErrorMessage } from "../../lib/authErrors";
 import { formatDateTime } from "../../lib/format";
 import { useAuthStore } from "../../stores/auth";
-import { FIRM_API, roleLabel } from "../company/production";
+import { FIRM_API } from "../company/production";
 import PageHead from "../shared/PageHead.vue";
 import { useFirm } from "./useFirm";
 
@@ -81,7 +81,7 @@ async function remove(m: FirmMember): Promise<void> {
             <span class="ppage__name">{{ m.display_name || m.email }}</span>
             <span class="ppage__meta">{{ m.email }} · {{ formatDateTime(m.joined_at) }} 加入</span>
           </div>
-          <span class="badge badge--accent">{{ roleLabel(m.role) }}</span>
+          <span class="badge badge--accent">{{ m.role_label || m.role }}</span>
           <div v-if="isOwner && m.role === 'firm_staff'" class="ppage__actions">
             <button v-if="confirming !== m.account_id" type="button" class="btn btn--sm btn--ghost" :disabled="busy" @click="confirming = m.account_id">移出</button>
             <template v-else>

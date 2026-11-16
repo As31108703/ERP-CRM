@@ -140,8 +140,8 @@ describe("year close", () => {
             { fiscal_year: 2026, fiscal_year_label: "2026 年度（後端）", status: "open", status_label: "還沒年結（後端）", closed_at: null, retention: { vouchers_until: "2031-12-31", books_until: "2036-12-31" }, archive_ready: false, archive_file_name: "2026.zip" },
           ],
           actions: [
-            { verb: "export_all", label: "匯出全部年度封存包（後端）" },
-            { verb: "manual", label: "下載會計作業說明（後端）" },
+            { verb: "export_all", label: "匯出全部年度封存包（後端）", file_name: "04595257_全部年度封存包.zip" },
+            { verb: "manual", label: "下載會計作業說明（後端）", file_name: "04595257_會計作業說明.pdf" },
           ],
         },
         [`POST ${API}/archives/export-all`]: () => json(200, { result: "exp1" }),
@@ -150,6 +150,11 @@ describe("year close", () => {
         [`${API}/years/2025/archive.zip`]: () => new Response(new Blob(["zip"]), { status: 200 }),
       }),
     );
+    // 下載檔名照後端（帶公司統一編號，T22 R-m2）
+    const names: string[] = [];
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      names.push(this.download);
+    });
     const second = await mountApp("/erp/accounting/archives");
     expect(second.wrapper.get("[data-testid=archive-retention-2025]").text()).toBe(RETENTION_TEXT);
     expect(second.wrapper.find("[data-testid=archive-download-2025]").exists()).toBe(true);
@@ -164,6 +169,8 @@ describe("year close", () => {
     await second.wrapper.get("[data-testid=archives-manual]").trigger("click");
     await settle();
     expect(callsTo(fn2, `${API}/archives/manual.pdf`, "GET")).toHaveLength(1);
+    expect(names).toEqual(["2025.zip", "04595257_全部年度封存包.zip", "04595257_會計作業說明.pdf"]);
+    clickSpy.mockRestore();
   });
 
   it("close stays disabled until ready and errors are shown verbatim", async () => {

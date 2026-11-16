@@ -269,6 +269,26 @@ describe("voucher review", () => {
     expect(bodyOf(callsTo(fetchFn, `${API}/questions`)[0])).toEqual({ voucher_id: "v1", text: "這筆 8,000 元的支出是什麼？" });
   });
 
+  it("bulk confirm counts what the backend confirmed and shows its warnings", async () => {
+    // 整批確認時其中一張正在等客戶回覆：後端只確認 1 張，回應帶提醒（T20 M3）
+    stubApi(
+      companyBase("bookkeeper", {
+        [REVIEW_URL]: REVIEW,
+        [`POST ${API}/review`]: () =>
+          json(200, { result: "1", warnings: [{ code: "review_skipped_question", label: "JV-v2 正在等客戶回覆，這次沒有確認（後端）" }] }),
+      }),
+    );
+    const { wrapper } = await mountApp(`/erp/accounting/review?period=${P}`);
+    await wrapper.get("[data-testid=review-bulk-shipment]").trigger("click");
+    await settle();
+    expect(wrapper.get("[data-testid=review-ok]").text()).toBe("出貨（後端）：已確認 1 張。");
+    expect(wrapper.get("[data-testid=review-response-warning-review_skipped_question]").text()).toBe("JV-v2 正在等客戶回覆，這次沒有確認（後端）");
+    // 不是錯誤：中性提示，不用警示角色
+    const note = wrapper.get("[data-testid=review-response-warning-review_skipped_question]");
+    expect(note.attributes("role")).toBe("status");
+    expect(note.classes()).not.toContain("ppage__error");
+  });
+
   it("a warned voucher is confirmed with its own backend action", async () => {
     const fetchFn = stubApi(companyBase("bookkeeper", { [REVIEW_URL]: REVIEW, [`POST ${API}/review`]: () => json(200, { result: null }) }));
     const { wrapper } = await mountApp(`/erp/accounting/review?period=${P}`);

@@ -28,6 +28,8 @@ const data = shallowRef<ReviewOut | null>(null);
 const loadError = ref<ApiError | null>(null);
 const error = ref<ApiError | null>(null);
 const notice = ref("");
+/** 確認的回應帶的提醒（例如等客戶回覆的傳票這次沒有確認），照後端文字顯示。 */
+const warnings = ref<{ code: string; label: string }[]>([]);
 let seq = 0;
 
 async function load(): Promise<void> {
@@ -59,25 +61,37 @@ const voucherPath = (id: string) => `/erp/accounting/vouchers/${encodeURICompone
 const voucherActions = (v: ReviewVoucher): AccAction[] => (v.actions ?? []).filter((a) => a.to || a.verb === "review" || a.verb === "question");
 
 function press(v: ReviewVoucher, a: AccAction): void {
-  if (a.verb === "review") void confirm([v.voucher_id], `${v.doc_no || a.label}：已確認。`, true);
+  if (a.verb === "review") void confirm([v.voucher_id], (n) => (n ? `${v.doc_no || a.label}：已確認。` : ""), true);
   else if (a.verb === "question") openAsk(v);
 }
 
 /* ── 確認 ─────────────────────────── */
-/** `single` 為 true 是那一張自己的 `review` 按鈕（不看整批的按鈕有沒有給）。 */
-async function confirm(ids: string[], done: string, single = false): Promise<void> {
+/**
+ * `single` 為 true 是那一張自己的 `review` 按鈕（不看整批的按鈕有沒有給）。
+ * 「已確認 N 張」的 N 是後端回應的實際確認張數（`result`；等客戶回覆、已確認過的不算），
+ * 回應的 `warnings` 照登。
+ */
+async function confirm(ids: string[], done: (confirmed: number) => string, single = false): Promise<void> {
   if ((!single && !reviewAction.value) || !ids.length || store.busy) return;
   error.value = null;
   notice.value = "";
-  const res = await store.run("POST", BK_API.reviewConfirm, { voucher_ids: ids }, { localError: true });
+  warnings.value = [];
+  const res = await store.run<{ result: string | null; warnings?: { code: string; label: string }[] }>(
+    "POST",
+    BK_API.reviewConfirm,
+    { voucher_ids: ids },
+    { localError: true },
+  );
   if (res === null) {
     error.value = asApiError(store.lastError, store.error || "沒有確認成功，請再試一次。");
     return;
   }
-  notice.value = done;
+  const confirmed = Number(res.result ?? 0);
+  notice.value = done(Number.isFinite(confirmed) ? confirmed : 0);
+  warnings.value = res.warnings ?? [];
   await load();
 }
-const confirmGroup = (g: ReviewGroup) => confirm([...g.clean_ids], `${g.label}：已確認 ${g.clean_ids.length} 張。`);
+const confirmGroup = (g: ReviewGroup) => confirm([...g.clean_ids], (n) => `${g.label}：已確認 ${n} 張。`);
 
 /* ── 詢問客戶 ─────────────────────────── */
 const asking = reactive<{ id: string; text: string }>({ id: "", text: "" });
@@ -110,6 +124,7 @@ watch(
   () => {
     asking.id = "";
     notice.value = "";
+    warnings.value = [];
     error.value = null;
     void load();
   },
@@ -129,6 +144,7 @@ watch(
     </label>
     <PlainError :error="loadError" testid="review-load-error" />
     <p v-if="notice" class="ppage__ok" role="status" data-testid="review-ok">{{ notice }}</p>
+    <p v-for="w in warnings" :key="w.code" class="acc-review__note" role="status" :data-testid="`review-response-warning-${w.code}`">{{ w.label }}</p>
     <PlainError :error="error" testid="review-error" />
 
     <template v-if="data">
@@ -277,5 +293,12 @@ watch(
   .review-bulk .btn {
     flex: 1;
   }
+}
+/* 回應裡的提醒（例如有傳票在等客戶回覆）：不是錯誤，用中性的提示樣式 */
+.acc-review__note {
+  margin: 0;
+  padding: 8px 12px;
+  border-left: 3px solid var(--line-strong, var(--ink-dim));
+  background: color-mix(in srgb, var(--ink-dim) 8%, transparent);
 }
 </style>

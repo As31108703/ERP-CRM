@@ -3,7 +3,10 @@
 讀取（`accounting:read`）：
 - `GET /api/v1/accounting/vouchers?period=&status=&review_status=&source_kind=&account_id=
   &source_doc_kind=&source_doc_id=&q=&cursor=&limit=` → `{items, next_cursor, create_actions}`
-  （依傳票日期、建立順序由新到舊；`limit` 1–200，預設 50；`q` 比對單號、摘要與來源單號）；
+  （依傳票日期、建立順序由新到舊；`limit` 1–200，預設 50；`q` 比對單號、摘要與來源單號），
+  第一頁另有 `periods: [{value, label}]`（期別篩選選項，含決算調整期 `yyyy13`）；
+- `GET …/voucher-periods` → `{items: [{value, label}]}`：新增或修改傳票時可選的期別（第一個 `""`
+  是「跟傳票日期同一個月」，之後是還沒鎖定的決算調整期）；
 - `GET …/vouchers/{id}` → 明細（`voucher_out`），動作依目前身分過濾（`routes.gate_actions`）；
   可以設成定期傳票的傳票（`recurring.can_source`：已過帳、還沒沖回的手動或定期傳票）另有
   `{verb: "recurring", label: "建立定期傳票", to}`（能執行 `recurring.create` 時），連到定期傳票頁的
@@ -30,7 +33,9 @@ from sqlalchemy import exists, func, or_, select, text, tuple_
 
 from src.core import clock
 from src.core.problem import Problem
+from src.modules.erp.accounting import settings as acc_settings
 from src.modules.erp.accounting.archive import attachments
+from src.modules.erp.accounting.closing import month as closing_month
 from src.modules.erp.accounting.closing import recurring
 from src.modules.erp.accounting.coa.entity import AccountRow
 from src.modules.erp.accounting.voucher import (
@@ -43,6 +48,7 @@ from src.modules.erp.accounting.voucher import (
 from src.modules.erp.accounting.voucher.entity import VoucherLineRow, VoucherRow
 from src.modules.erp.accounting.voucher.service import LineIn, VoucherIn
 from src.modules.erp.common import master, routes
+from src.modules.erp.common.settings import opening_date
 from src.platform import commands
 from src.platform.commands import Command
 from src.platform.context import CommandContext
@@ -352,7 +358,53 @@ def list_vouchers(
         "items": [summary_out(row, totals.get(row.id, 0)) for row in rows],
         "next_cursor": f"{rows[-1].voucher_date.isoformat()}.{rows[-1].seq}" if more else None,
         "create_actions": create_actions,
+        "periods": period_filter_options(ctx) if not cursor else [],
     }
+
+
+def period_filter_options(ctx: CommandContext) -> list[dict[str, str]]:
+    """清單的期別篩選選項 `[{value, label}]`：開帳月到本月的每個月與已有期間列的決算調整期
+    （與月結清單同一份，新的在前）；網址指定的期別不在裡面時由前端照原值帶入查詢。"""
+    company_id = ctx.require_workspace().id
+    today = clock.utcnow().astimezone(clock.TAIPEI).date()
+    listed = closing_month.list_periods(ctx.db, company_id, periods.period_of(today))
+    return [{"value": p["period"], "label": p["period_label"]} for p in listed]
+
+
+SAME_MONTH_LABEL = "跟傳票日期同一個月"
+
+
+def posting_period_options(ctx: CommandContext) -> list[dict[str, str]]:
+    """新增或修改傳票時可以選的期別 `[{value, label}]`：第一個是 `""`（跟傳票日期同一個月），
+    之後是還沒鎖定的決算調整期 `yyyy13`（開帳年度到今天所屬的會計年度，新的在前）。
+    決算調整期另帶 `voucher_date`：傳票日期固定是那個會計年度的最後一天（與服務層存檔時的
+    日期相同），前端選了就不讓使用者選日期，直接送這一天。"""
+    company_id = ctx.require_workspace().id
+    today = clock.utcnow().astimezone(clock.TAIPEI).date()
+    first = acc_settings.fiscal_year_of(ctx.db, company_id, opening_date(ctx.db, company_id))
+    last = acc_settings.fiscal_year_of(ctx.db, company_id, today)
+    out = [{"value": "", "label": SAME_MONTH_LABEL}]
+    for fiscal_year in range(last, first - 1, -1):
+        adj = periods.adjustment_period(fiscal_year)
+        if not periods.is_locked(ctx.db, company_id, adj):
+            _, year_end = acc_settings.year_range(ctx.db, company_id, fiscal_year)
+            out.append(
+                {
+                    "value": adj,
+                    "label": messages.month_label(adj),
+                    "voucher_date": year_end.isoformat(),
+                }
+            )
+    return out
+
+
+@router.get("/voucher-periods", dependencies=[Gate])
+def read_posting_periods(
+    ctx: CommandContext = Depends(company_read("accounting:read")),
+) -> dict[str, Any]:
+    """`GET /voucher-periods` → `{items: [{value, label}]}`（`posting_period_options`）。"""
+    master.require_module(ctx, MODULE)
+    return {"items": posting_period_options(ctx)}
 
 
 def _totals(ctx: CommandContext, ids: list[uuid.UUID]) -> dict[uuid.UUID, int]:
@@ -500,6 +552,8 @@ def _actions(ctx: CommandContext, row: VoucherRow) -> tuple[dict | None, list[di
                     f"開帳傳票只能在開帳日（{slash}）整張沖回；沖回後期初餘額恢復成可以修改，"
                     "改好再到『期初餘額』重新過帳。開帳月已經結帳時不能沖回。"
                 ),
+                # 沖回日期固定是開帳日：前端不讓使用者選日期（Task 5 M7）
+                "fixed_date": row.voucher_date.isoformat(),
             }
         ]
     when = corrections.default_date(ctx.db, row)

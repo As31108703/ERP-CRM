@@ -244,6 +244,11 @@ def test_order_and_reopen_rules(
     # 1 月還沒結束（現在是 2027-01-10）、2 月更不行
     jan = month(owner, JAN)
     assert jan["ready"] is False
+    # 本月還沒結束是正常的等待：第 8 步顯示「還沒做」不是紅色的錯誤，但原因照列、仍擋下結帳
+    # （T13 R1-m1）
+    jan_close = step(jan, "close")
+    assert jan_close["status"] == "todo"
+    assert [r["text"] for r in jan_close["reasons"]] == ["1 月還沒結束，2 月 1 日起才能結帳"]
     assert jan["actions"][0]["hint"] == "還不能結帳：1 月還沒結束，2 月 1 日起才能結帳"
     res = lock(owner, JAN)
     assert error(res) == (409, "close_not_ready")
@@ -318,6 +323,20 @@ def test_cost_reopen_blocked_when_locked(
     res = owner.reopen_month(NOV)
     assert error(res) == (409, "period_locked")
     assert res.json()["error"]["message"].endswith("要重新開啟，請先請老闆重新開啟 11 月的帳")
+
+
+def test_cost_reopen_hook_skips_companies_without_accounting(
+    acc_owner: AccUser, prod_engine: Engine
+):
+    """成本重開的掛鉤：沒有啟用會計的公司直接回 False，不建立期間列（T13 R1-m2）。"""
+    company = setup_books(acc_owner)
+    drop_module(prod_engine, company, "accounting")
+    cid = uuid.UUID(company)
+    with Session(prod_engine) as db:
+        assert acc_api.period_locked_for_command(db, cid, "202605") is False
+        db.commit()
+    with Session(prod_engine) as db:
+        assert db.get(AccPeriodRow, {"company_id": cid, "period": "202605"}) is None
 
 
 def test_opening_month_needs_opening(acc_owner: AccUser, prod_engine: Engine):

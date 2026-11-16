@@ -12,7 +12,7 @@ import MoneyFlow from "./components/MoneyFlow.vue";
 import PlainError from "./components/PlainError.vue";
 import { loadChart } from "./components/useChart";
 import { useVoucherView, type VoucherView } from "./components/useVoucherView";
-import { blankLine, type EditLine, fetchVoucher, fromVoucherLines, type LineIn, todayTaipei, toLineIn, VOUCHER_API, yuan } from "./components/voucherApi";
+import { blankLine, type EditLine, fetchPostingPeriods, type PostingPeriodOption, fetchVoucher, fromVoucherLines, type LineIn, todayTaipei, toLineIn, VOUCHER_API, yuan } from "./components/voucherApi";
 import SimpleVoucherForm from "./SimpleVoucherForm.vue";
 import VoucherEditor from "./VoucherEditor.vue";
 
@@ -21,6 +21,9 @@ import VoucherEditor from "./VoucherEditor.vue";
  * 後端 `nav_open_groups` 含會計的人預設看借貸分錄，其他人預設看錢的流向。按鈕與能不能修改草稿只照後端給的
  * `next_action`／`secondary_actions`（`update` 動作代表可以修改草稿）。
  * 網址是 `/new` 時是新增傳票：可以用「我不懂借貸」模式，或直接填借貸分錄。
+ * 期別（跟傳票日期同一個月，或決算調整期 `yyyy13`）的選項由後端給（`GET /voucher-periods`）；
+ * `?period=yyyy13` 在選項裡時預先選好，不認得的值忽略。草稿修改時保留草稿的期別。
+ * 開帳傳票的沖回動作帶 `fixed_date`：日期固定，不讓使用者選。
  */
 const route = useRoute();
 const router = useRouter();
@@ -29,6 +32,56 @@ const defaultView = computed<VoucherView>(() => useVoucherView(store.companyView
 
 const isNew = computed(() => route.name === "erp-acc-voucher-new");
 const id = computed(() => (isNew.value ? null : String(route.params.id ?? "")));
+
+/* ── 期別（後端給的選項）────────────── */
+type PeriodOption = PostingPeriodOption;
+const postingPeriods = shallowRef<PeriodOption[]>([]);
+const newPeriod = ref("");
+const draftPeriod = ref("");
+/** 網址指定的期別（只接受後端選項裡有的值）。 */
+function queryPeriod(): string {
+  const q = route.query.period;
+  const v = typeof q === "string" ? q : "";
+  return postingPeriods.value.some((o) => o.value === v) ? v : "";
+}
+let periodsAsked = false;
+/** 新增傳票或修改草稿時才讀期別選項（一次）。 */
+function ensurePeriods(): void {
+  if (periodsAsked) return;
+  periodsAsked = true;
+  fetchPostingPeriods()
+    .then((items) => {
+      postingPeriods.value = items;
+      if (isNew.value) newPeriod.value = queryPeriod();
+    })
+    .catch(() => (postingPeriods.value = []));
+}
+/** 草稿的期別不在選項裡（例如決算調整期已鎖定）時也列出來，修改時不會悄悄換掉。 */
+const draftPeriodOptions = computed<PeriodOption[]>(() => {
+  const opts = postingPeriods.value;
+  const cur = draftPeriod.value;
+  return cur && !opts.some((o) => o.value === cur) ? [...opts, { value: cur, label: cur }] : opts;
+});
+watch(
+  () => route.query.period,
+  () => {
+    if (isNew.value) newPeriod.value = queryPeriod();
+  },
+);
+watch(
+  isNew,
+  (n) => {
+    if (!n) return;
+    newPeriod.value = queryPeriod();
+    ensurePeriods();
+  },
+  { immediate: true },
+);
+/** 選的期別固定了傳票日期（決算調整期）時的日期；一般月份是 null（照日期欄）。 */
+const fixedDateOf = (opts: PeriodOption[], value: string): string | null => (value ? (opts.find((o) => o.value === value)?.voucher_date ?? null) : null);
+const newFixedDate = computed(() => fixedDateOf(postingPeriods.value, newPeriod.value));
+const draftFixedDate = computed(() => fixedDateOf(draftPeriodOptions.value, draftPeriod.value));
+const withPeriod = <T extends object>(body: T, period: string): T & { period?: string } => (period ? { ...body, period } : body);
 
 /* ── 新增 ───────────────────────────── */
 const newMode = ref<"simple" | "entries">(defaultView.value === "entries" ? "entries" : "simple");
@@ -42,7 +95,8 @@ const createdId = ref<string | null>(null);
 async function create(payload: { voucher_date: string; summary: string; lines: LineIn[] }, post: boolean): Promise<void> {
   if (store.busy || createdId.value) return;
   newError.value = null;
-  const res = await store.run<{ result: string | null }>("POST", VOUCHER_API.vouchers, payload, { localError: true });
+  const body = newFixedDate.value ? { ...payload, voucher_date: newFixedDate.value } : payload;
+  const res = await store.run<{ result: string | null }>("POST", VOUCHER_API.vouchers, withPeriod(body, newPeriod.value), { localError: true });
   if (res === null) {
     newError.value = asApiError(store.lastError, store.error || "沒有存成功，請再試一次。");
     return;
@@ -96,6 +150,7 @@ async function load(): Promise<void> {
     chart.value = c;
     v.value = out;
     resetDraftForm(out);
+    if (editable.value) ensurePeriods();
   } catch (err) {
     loadError.value = asApiError(err, "讀不到這張傳票，請稍後再試。");
   }
@@ -132,6 +187,8 @@ const draftSummary = ref("");
 const draftLines = ref<EditLine[]>([]);
 function resetDraftForm(out: VoucherOut): void {
   draftDate.value = out.voucher_date;
+  // 只有決算調整期這類「和日期不同月份」的期別要送回去；一般月份由日期決定
+  draftPeriod.value = out.period && out.period !== out.voucher_date.slice(0, 7).replace("-", "") ? out.period : "";
   draftSummary.value = out.summary;
   draftLines.value = out.lines.length ? fromVoucherLines(out.lines, chart.value) : [blankLine(), blankLine()];
 }
@@ -145,7 +202,7 @@ async function saveDraft(): Promise<void> {
     error.value = asApiError(null, built.error);
     return;
   }
-  const body = { voucher_date: draftDate.value, summary: draftSummary.value.trim(), lines: built.lines };
+  const body = withPeriod({ voucher_date: draftFixedDate.value || draftDate.value, summary: draftSummary.value.trim(), lines: built.lines }, draftPeriod.value);
   const res = await store.run("PATCH", VOUCHER_API.voucher(cur.id), body, { localError: true, recordVersion: cur.row_version });
   if (res === null) {
     error.value = asApiError(store.lastError, store.error || "沒有儲存成功，請再試一次。");
@@ -205,7 +262,7 @@ function submitReason(): void {
     return;
   }
   const body: Record<string, unknown> = { reason: reason.value.trim() };
-  if (p.action.verb === "reverse" && reverseDate.value) body.voucher_date = reverseDate.value;
+  if (p.action.verb === "reverse" && reverseDate.value && !p.action.fixed_date) body.voucher_date = reverseDate.value;
   void send(p.action, body);
 }
 
@@ -245,14 +302,21 @@ watch(
     <!-- 新增傳票 -->
     <template v-if="isNew">
       <PageHead code="JV" title="新增傳票" lead="不熟悉借貸時用「我不懂借貸」：只要說錢從哪裡來、用在什麼地方。" />
+      <label v-if="postingPeriods.length > 1" class="field acc-v__period">
+        <span class="field__label">期別</span>
+        <select v-model="newPeriod" :disabled="createdId !== null" data-testid="new-period">
+          <option v-for="o in postingPeriods" :key="o.value" :value="o.value">{{ o.label }}</option>
+        </select>
+      </label>
       <div class="acc-switch" role="group" aria-label="填寫方式">
         <button type="button" class="btn btn--sm" :class="{ 'btn--primary': newMode === 'simple' }" :aria-pressed="newMode === 'simple'" data-testid="voucher-mode-simple" @click="newMode = 'simple'">我不懂借貸</button>
         <button type="button" class="btn btn--sm" :class="{ 'btn--primary': newMode === 'entries' }" :aria-pressed="newMode === 'entries'" data-testid="voucher-mode-entries" @click="newMode = 'entries'">借貸分錄</button>
       </div>
       <section class="ppage__section">
-        <SimpleVoucherForm v-if="newMode === 'simple'" :busy="store.busy" :disabled="createdId !== null" @submit="create" />
+        <SimpleVoucherForm v-if="newMode === 'simple'" :busy="store.busy" :disabled="createdId !== null" :fixed-date="newFixedDate" @submit="create" />
         <form v-else class="ppage__form" novalidate data-testid="entries-form" @submit.prevent="submitEntries(true)">
-          <label class="field">
+          <p v-if="newFixedDate" class="ppage__meta" data-testid="new-fixed-date">傳票日期：{{ newFixedDate }}（決算調整期固定是年度最後一天）</p>
+          <label v-else class="field">
             <span class="field__label">日期 *</span>
             <input v-model="newDate" type="date" :disabled="createdId !== null" data-testid="new-date" />
           </label>
@@ -371,9 +435,16 @@ watch(
         <section v-if="editable" class="ppage__section" data-testid="voucher-draft-edit">
           <h2 class="ppage__section-title">修改草稿</h2>
           <form class="ppage__form" novalidate @submit.prevent="saveDraft">
-            <label class="field">
+            <p v-if="draftFixedDate" class="ppage__meta" data-testid="draft-fixed-date">傳票日期：{{ draftFixedDate }}（決算調整期固定是年度最後一天）</p>
+            <label v-else class="field">
               <span class="field__label">日期 *</span>
               <input v-model="draftDate" type="date" data-testid="draft-date" />
+            </label>
+            <label v-if="draftPeriodOptions.length > 1 || draftPeriod" class="field">
+              <span class="field__label">期別</span>
+              <select v-model="draftPeriod" data-testid="draft-period">
+                <option v-for="o in draftPeriodOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+              </select>
             </label>
             <label class="field">
               <span class="field__label">摘要 *</span>
@@ -410,10 +481,11 @@ watch(
             <span class="field__label">原因 *</span>
             <textarea v-model="reason" data-testid="voucher-reason-input" />
           </label>
-          <label v-if="panel.action.verb === 'reverse'" class="field">
+          <label v-if="panel.action.verb === 'reverse' && !panel.action.fixed_date" class="field">
             <span class="field__label">沖回日期</span>
             <input v-model="reverseDate" type="date" data-testid="voucher-reason-date" />
           </label>
+          <p v-else-if="panel.action.verb === 'reverse'" class="ppage__meta" data-testid="voucher-reason-fixed-date">沖回日期：{{ panel.action.fixed_date }}</p>
           <PlainError :error="panelError" testid="voucher-reason-error" />
           <div class="ppage__actions">
             <button type="button" class="btn btn--primary" :disabled="store.busy" data-testid="voucher-reason-submit" @click="submitReason">確定{{ panel.action.label }}</button>
@@ -483,6 +555,9 @@ watch(
   display: grid;
   gap: 4px;
   font-size: 0.9rem;
+}
+.acc-v__period {
+  max-width: 320px;
 }
 .acc-switch {
   display: flex;

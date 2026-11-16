@@ -11,7 +11,8 @@ import { type LineIn, parseAmount, todayTaipei } from "./components/voucherApi";
  * 「我不懂借貸」模式：只問錢從哪裡來、用在什麼地方、多少錢。送出時組成兩列：
  * 用途那一列記在左邊（借）、來源那一列記在右邊（貸），平衡由兩列同金額保證。
  */
-const props = withDefaults(defineProps<{ busy?: boolean; disabled?: boolean }>(), { busy: false, disabled: false });
+/** `fixedDate`：期別固定了傳票日期（決算調整期）時不讓使用者選日期，直接送這一天。 */
+const props = withDefaults(defineProps<{ busy?: boolean; disabled?: boolean; fixedDate?: string | null }>(), { busy: false, disabled: false, fixedDate: null });
 const emit = defineEmits<{ submit: [payload: { voucher_date: string; summary: string; lines: LineIn[] }, post: boolean] }>();
 
 type SourceKind = "cash" | "bank" | "account";
@@ -62,20 +63,21 @@ function submit(post: boolean): void {
   else if (!use) error.value = "請選擇錢用在什麼地方。";
   else if (n === null || n === 0) error.value = "請填寫金額（整數元，例如 21,000）。";
   else if (!summary.value.trim()) error.value = "請簡單說明這筆錢的用途，例如「11 月店面房租」。";
-  else if (!voucherDate.value) error.value = "請填寫日期。";
+  else if (!props.fixedDate && !voucherDate.value) error.value = "請填寫日期。";
   if (error.value || !src || !use || n === null) return;
   const useLine: LineIn = { account_id: use, debit: n, credit: 0 };
   if (useAccount.value?.requires_party && partyId.value) {
     useLine.party_kind = partyKind.value;
     useLine.party_id = partyId.value;
   }
-  emit("submit", { voucher_date: voucherDate.value, summary: summary.value.trim(), lines: [useLine, { account_id: src, debit: 0, credit: n }] }, post);
+  emit("submit", { voucher_date: props.fixedDate || voucherDate.value, summary: summary.value.trim(), lines: [useLine, { account_id: src, debit: 0, credit: n }] }, post);
 }
 </script>
 
 <template>
   <form class="ppage__form acc-simple" novalidate data-testid="simple-form" @submit.prevent="submit(true)">
-    <label class="field">
+    <p v-if="fixedDate" class="ppage__meta" data-testid="simple-fixed-date">傳票日期：{{ fixedDate }}（決算調整期固定是年度最後一天）</p>
+    <label v-else class="field">
       <span class="field__label">日期 *</span>
       <input v-model="voucherDate" type="date" :disabled="disabled" data-testid="simple-date" />
     </label>

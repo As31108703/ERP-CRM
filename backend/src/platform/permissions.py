@@ -31,6 +31,28 @@ ROLE_LABELS: dict[str, str] = {
     WAREHOUSE: "倉管",
     BOOKKEEPER: "記帳士",
 }
+# 每個角色能做什麼（邀請與調整角色時給的一句話；後端定義，前端照登）。內容要跟下面的
+# `_TABLE` 一致：改了權限表就一起改這裡（權限名稱是程式代碼，沒辦法直接組成白話句子）
+ROLE_HINTS: dict[str, str] = {
+    OWNER: "什麼都能做，包括管理成員、重開已結帳的月份與年度",
+    ACCOUNTANT: "記帳、收付款與對帳、月結與年結、營業稅申報與成本結算，"
+    "也管客戶、銷貨、進貨與記帳事務所委任",
+    SALES: "管理客戶與聯絡人、開銷貨單與零售、出貨，看得到客戶欠款",
+    WAREHOUSE: "進貨、出貨、管理庫存與生產工單",
+    BOOKKEEPER: "記帳、確認傳票、收付款與對帳、月結與年結（含重開）、營業稅申報與成本結算",
+}
+
+
+def role_label(role: str) -> str:
+    """角色的白話名稱；不認得的角色照原樣。"""
+    return ROLE_LABELS.get(role, role)
+
+
+def role_labels(roles: list[str] | tuple[str, ...]) -> list[str]:
+    """與 `roles` 同順序的白話名稱（輸出的 `role_labels`）。"""
+    return [role_label(r) for r in roles]
+
+
 # 同一個人有幾個角色時，月結記錄哪一個身分（產品規則：委任的記帳士優先，其次老闆、會計）
 CLOSE_ROLE_ORDER: tuple[str, ...] = (BOOKKEEPER, OWNER, ACCOUNTANT)
 
@@ -109,6 +131,14 @@ SELF_HOSTED_ROLES = (*COMPANY_ROLES, BOOKKEEPER)
 
 def assignable_roles(deployment: str) -> tuple[str, ...]:
     return SELF_HOSTED_ROLES if deployment == "self_hosted" else COMPANY_ROLES
+
+
+def role_options(deployment: str) -> list[dict[str, str]]:
+    """公司內可以直接指派的角色選項 `[{value, label, hint}]`（成員頁的邀請與調整角色）。"""
+    return [
+        {"value": r, "label": role_label(r), "hint": ROLE_HINTS.get(r, "")}
+        for r in assignable_roles(deployment)
+    ]
 
 
 def permissions_of(roles: frozenset[str]) -> frozenset[str]:

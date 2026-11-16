@@ -386,6 +386,8 @@ def test_firm_create_read_and_me(cloud: TestClient, prod_engine: Engine, outbox:
         ("boss@firm.example.com", "firm_owner"),
         ("staff@firm.example.com", "firm_staff"),
     ]
+    # 角色的白話名稱由後端給（Ruling T13-roles）
+    assert sorted(m["role_label"] for m in body["members"]) == ["事務所同仁", "事務所負責人"]
     me = staff.client.get("/api/v1/auth/me").json()
     assert me["firms"] == [
         {"id": firm_id, "name": "大明記帳事務所", "tax_id": TAX_IDS[2], "role": "firm_staff"}

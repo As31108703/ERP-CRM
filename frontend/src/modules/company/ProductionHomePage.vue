@@ -64,7 +64,7 @@ onMounted(async () => {
 });
 
 const company = computed(() => store.companyView?.company ?? null);
-const roles = computed(() => rolesText(store.companyView?.roles ?? []));
+const roles = computed(() => rolesText(store.companyView));
 
 interface Shortcut {
   to: string;

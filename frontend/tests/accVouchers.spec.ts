@@ -393,6 +393,151 @@ describe("vouchers", () => {
     expect(callsTo(fetchMock, `${API}/vouchers?period=202611&limit=50`, "GET")).toHaveLength(1);
   });
 
+  it("voucher list reads ?period=&status= and offers backend periods including yyyy13", async () => {
+    const PERIODS = [
+      { value: "202601", label: "2026 年 1 月（後端）" },
+      { value: "202513", label: "2025 年決算調整期（後端）" },
+      { value: "202512", label: "2025 年 12 月（後端）" },
+    ];
+    const fetchMock = stubApi(
+      base("bookkeeper", {
+        [`${API}/vouchers?period=202513&status=draft&limit=50`]: { items: [voucher({ id: "v5", status: "draft" })], next_cursor: null, periods: PERIODS },
+        [`${API}/vouchers?period=202512&status=draft&limit=50`]: { items: [], next_cursor: null, periods: PERIODS },
+        "/api/v1/erp/options": { item_types: [], voucher_statuses: [{ value: "draft", label: "草稿（後端）" }, { value: "posted", label: "已過帳（後端）" }] },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/accounting/vouchers?period=202513&status=draft");
+    expect(callsTo(fetchMock, `${API}/vouchers?period=202513&status=draft&limit=50`, "GET")).toHaveLength(1);
+    const select = wrapper.get("[data-testid=voucher-filter-period]");
+    expect(select.element.tagName).toBe("SELECT");
+    expect(select.findAll("option").map((o) => o.text())).toEqual(["全部", "2026 年 1 月（後端）", "2025 年決算調整期（後端）", "2025 年 12 月（後端）"]);
+    expect((select.element as HTMLSelectElement).value).toBe("202513");
+    expect((wrapper.get("[data-testid=voucher-filter-status]").element as HTMLSelectElement).value).toBe("draft");
+    await select.setValue("202512");
+    await wrapper.get("[data-testid=voucher-filter]").trigger("submit");
+    await settle();
+    expect(callsTo(fetchMock, `${API}/vouchers?period=202512&status=draft&limit=50`, "GET")).toHaveLength(1);
+  });
+
+  it("new voucher takes the period from backend options and ?period=", async () => {
+    const OPTIONS = [
+      { value: "", label: "跟傳票日期同一個月（後端）" },
+      { value: "202513", label: "2025 年決算調整期（後端）", voucher_date: "2025-12-31" },
+    ];
+    const fetchMock = stubApi(
+      base("bookkeeper", {
+        [`${API}/voucher-periods`]: { items: OPTIONS },
+        [`POST ${API}/vouchers`]: { result: "v9" },
+        [`${API}/vouchers/v9`]: voucher({ id: "v9", status: "draft" }),
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/accounting/vouchers/new?period=202513");
+    await settle();
+    const select = wrapper.get("[data-testid=new-period]");
+    expect(select.findAll("option").map((o) => o.text())).toEqual(["跟傳票日期同一個月（後端）", "2025 年決算調整期（後端）"]);
+    expect((select.element as HTMLSelectElement).value).toBe("202513");
+    // 選了決算調整期：不能選日期，顯示固定的年度最後一天
+    expect(wrapper.find("[data-testid=new-date]").exists()).toBe(false);
+    expect(wrapper.get("[data-testid=new-fixed-date]").text()).toContain("2025-12-31");
+    // 改成一般月份時日期欄回來，再選回決算調整期
+    await select.setValue("");
+    expect(wrapper.find("[data-testid=new-fixed-date]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=new-date]").exists()).toBe(true);
+    await select.setValue("202513");
+    await wrapper.get("[data-testid=new-lines-pick-0]").trigger("click");
+    await settle();
+    await wrapper.get("[data-testid=new-lines-picker-opt-6112]").trigger("click");
+    await wrapper.get("[data-testid=new-lines-debit-0]").setValue("12,000");
+    await wrapper.get("[data-testid=new-lines-pick-1]").trigger("click");
+    await settle();
+    await wrapper.get("[data-testid=new-lines-picker-opt-1111]").trigger("click");
+    await wrapper.get("[data-testid=new-lines-credit-1]").setValue("12000");
+    await wrapper.get("[data-testid=new-summary]").setValue("年底提列折舊");
+    await wrapper.get("[data-testid=new-draft]").trigger("click");
+    await settle();
+    // 決算調整期的傳票日期固定是年度最後一天（後端給），不是今天
+    expect(bodyOf(callsTo(fetchMock, `${API}/vouchers`)[0])).toMatchObject({ period: "202513", voucher_date: "2025-12-31", summary: "年底提列折舊" });
+  });
+
+  it("simple mode with an adjustment period sends the fixed year-end date", async () => {
+    const fetchMock = stubApi(
+      base("owner", {
+        [`${API}/voucher-periods`]: { items: [{ value: "", label: "跟傳票日期同一個月" }, { value: "202513", label: "2025 年決算調整期", voucher_date: "2025-12-31" }] },
+        [`POST ${API}/vouchers`]: { result: "v9" },
+        [`POST ${API}/vouchers/v9/post`]: { result: "v9" },
+        [`${API}/vouchers/v9`]: voucher({ id: "v9", kind: "manual", source_link: null }),
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/accounting/vouchers/new?period=202513");
+    await settle();
+    expect(wrapper.find("[data-testid=simple-date]").exists()).toBe(false);
+    expect(wrapper.get("[data-testid=simple-fixed-date]").text()).toContain("2025-12-31");
+    await wrapper.get("[data-testid=simple-source-kind-bank]").trigger("change");
+    await wrapper.get("[data-testid=simple-source-bank]").setValue("b1");
+    await wrapper.get("[data-testid=simple-use-opt-6112]").trigger("click");
+    await wrapper.get("[data-testid=simple-amount]").setValue("21,000");
+    await wrapper.get("[data-testid=simple-summary]").setValue("年底補記房租");
+    await wrapper.get("[data-testid=simple-post]").trigger("click");
+    await settle();
+    expect(bodyOf(callsTo(fetchMock, `${API}/vouchers`)[0])).toMatchObject({ period: "202513", voucher_date: "2025-12-31" });
+  });
+
+  it("unknown ?period= is ignored and a yyyy13 draft keeps its period", async () => {
+    const OPTIONS = [
+      { value: "", label: "跟傳票日期同一個月（後端）" },
+      { value: "202513", label: "2025 年決算調整期（後端）", voucher_date: "2025-12-31" },
+    ];
+    const draft = voucher({
+      id: "v7",
+      doc_no: null,
+      status: "draft",
+      voucher_date: "2025-12-31",
+      period: "202513",
+      row_version: 4,
+      next_action: { verb: "post", label: "過帳" },
+      secondary_actions: [{ verb: "update", label: "修改傳票草稿" }],
+    });
+    const fetchMock = stubApi(
+      base("bookkeeper", {
+        [`${API}/voucher-periods`]: { items: OPTIONS },
+        [`${API}/vouchers/v7`]: draft,
+        [`PATCH ${API}/vouchers/v7`]: { result: "v7" },
+        [`POST ${API}/vouchers`]: { result: "v9" },
+        [`${API}/vouchers/v9`]: voucher({ id: "v9", status: "draft" }),
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/accounting/vouchers/v7");
+    await settle();
+    expect((wrapper.get("[data-testid=draft-period]").element as HTMLSelectElement).value).toBe("202513");
+    expect(wrapper.find("[data-testid=draft-date]").exists()).toBe(false);
+    await wrapper.get("[data-testid=draft-save]").trigger("click");
+    await settle();
+    expect(bodyOf(callsTo(fetchMock, `${API}/vouchers/v7`, "PATCH")[0])).toMatchObject({ period: "202513", voucher_date: "2025-12-31" });
+    wrapper.unmount();
+    document.body.innerHTML = "";
+
+    const second = await mountApp("/erp/accounting/vouchers/new?period=209913");
+    await settle();
+    expect((second.wrapper.get("[data-testid=new-period]").element as HTMLSelectElement).value).toBe("");
+  });
+
+  it("opening voucher reverse has a fixed date and no date input", async () => {
+    const fetchMock = stubApi(
+      base("bookkeeper", {
+        [`${API}/vouchers/v1`]: voucher({ secondary_actions: [{ verb: "reverse", label: "沖回", hint: "只能在開帳日沖回（後端）", fixed_date: "2026-11-01" }] }),
+        [`POST ${API}/vouchers/v1/reverse`]: { result: "v2" },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/accounting/vouchers/v1");
+    await wrapper.get("[data-testid=voucher-action-reverse]").trigger("click");
+    expect(wrapper.find("[data-testid=voucher-reason-date]").exists()).toBe(false);
+    expect(wrapper.get("[data-testid=voucher-reason-fixed-date]").text()).toContain("2026-11-01");
+    await wrapper.get("[data-testid=voucher-reason-input]").setValue("開帳日選錯");
+    await wrapper.get("[data-testid=voucher-reason-submit]").trigger("click");
+    await settle();
+    expect(bodyOf(callsTo(fetchMock, `${API}/vouchers/v1/reverse`)[0])).toEqual({ reason: "開帳日選錯" });
+  });
+
   it("voucher list loads more and hides create without backend action", async () => {
     const fetchMock = stubApi(
       base("owner", {

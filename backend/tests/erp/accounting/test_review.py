@@ -305,6 +305,8 @@ def test_batch_review_skips_vouchers_waiting_on_client(
     question = boss.ok(boss.post(QUESTIONS, {"voucher_id": asked, "text": "這是什麼？"}))
     res = boss.post(REVIEW, {"voucher_ids": stale})
     assert res.status_code == 200, res.text
+    # 回應的 result 是這次實際確認的張數（等客戶回覆的那張不算，Task 23a）
+    assert res.json()["result"] == "1"
     [warning] = res.json()["warnings"]
     assert warning["code"] == "review_skipped_question"
     assert acc_owner.voucher(asked)["doc_no"] in warning["label"]

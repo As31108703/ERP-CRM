@@ -18,6 +18,8 @@ import "./money.css";
 type Side = BalancesView["key"];
 const tabs = shallowRef<BalancesView[]>([]);
 const viewsError = ref<ApiError | null>(null);
+/** 頁籤清單讀完了（讀到空清單時顯示說明，不是一片空白）。 */
+const viewsLoaded = ref(false);
 const tab = ref<Side | null>(null);
 const asOf = ref(todayTaipei());
 const data = shallowRef<AgingOut | null>(null);
@@ -95,6 +97,7 @@ onMounted(async () => {
   try {
     tabs.value = await fetchBalancesViews();
     tab.value = tabs.value[0]?.key ?? null;
+    viewsLoaded.value = true;
   } catch (err) {
     viewsError.value = asApiError(err, "讀不到可以看的欠款種類，請稍後再試。");
   }
@@ -136,6 +139,7 @@ onMounted(async () => {
         <button type="submit" class="btn" :disabled="loading">重新計算</button>
       </form>
       <PlainError :error="viewsError" testid="balances-views-error" />
+      <p v-if="viewsLoaded && !tabs.length" class="ppage__empty" data-testid="balances-no-views">目前沒有可以看的欠款。</p>
       <PlainError :error="loadError" testid="balances-error" />
       <p v-if="data && data.rows.length === 0" class="ppage__empty" data-testid="balances-empty">目前沒有欠款。</p>
       <div v-if="data && data.rows.length" class="money-table-wrap">

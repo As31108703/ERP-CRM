@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { bodyOf, callsTo, mountApp, PROD_HEALTH, resetClient, session, settle, stubApi } from "./authHarness";
+import { bodyOf, callsTo, header, mountApp, PROD_HEALTH, resetClient, session, settle, stubApi } from "./authHarness";
 import { json } from "./overviewHarness";
 import { ACC_MODULES, C1, roleView } from "./prodHarness";
 import "../src/modules/accounting/production/VatPage.vue";
@@ -299,8 +299,20 @@ describe("input invoices", () => {
       { key: "invoice_no", label: "發票號碼（後端）", numeric: false },
       { key: "tax", label: "稅額（後端）", numeric: true },
     ],
-    items: [{ id: "d1", status: "active", status_label: "有效", cells: { invoice_no: "XY00000001", tax: 1500 } }],
-    missing_receipts: [{ receipt_id: "pr1", doc_no: "PR-202611-0003", supplier_name: "好茶供應", total: 45000 }],
+    items: [
+      { id: "d1", status: "active", status_label: "有效", cells: { invoice_no: "XY00000001", tax: 1500 } },
+      {
+        id: "d2",
+        status: "active",
+        status_label: "有效",
+        row_version: 4,
+        amount_includes_tax: false,
+        tax_included_label: "金額含稅（後端）",
+        actions: [{ verb: "update", label: "修改進項憑證" }],
+        cells: { doc_no: "THSR-0001", tax: 71 },
+      },
+    ],
+    missing_receipts: [{ receipt_id: "pr1", doc_no: "PR-202611-0003", supplier_name: "好茶供應", total: 45000, reason: "供應商沒有合法統編（後端）" }],
     missing_receipts_explanation: "補上後才能扣抵（後端）",
     create_actions: [{ verb: "import", label: "匯入大平台進項發票（後端）", to: `/erp/accounting/input-docs/import?vat_period=${P}` }],
   };
@@ -348,6 +360,22 @@ describe("input invoices", () => {
     expect(wrapper.get("[data-testid=input-action-expense-r1]").attributes("href")).toBe(
       "/erp/money/expenses/new?import_row_id=r1&date=2026-11-20&amount=8400&invoice_no=ABr1&seller_tax_id=12345675&invoice_format=e_invoice",
     );
+  });
+
+  it("tax-included flag on format-22 docs and missing receipt reason", async () => {
+    const fetchFn = stubApi(inputRoutes({ [`PATCH ${API}/input-docs/d2`]: () => json(200, { result: "d2" }) }));
+    const { wrapper } = await mountApp(`/erp/accounting/input-docs?vat_period=${P}`);
+    // 還沒有憑證的原因照後端（T10 R1-m3）
+    expect(wrapper.get("[data-testid=input-missing-reason-pr1]").text()).toContain("供應商沒有合法統編（後端）");
+    // 只有後端給 tax_included_label 的憑證可以勾「金額含稅」（Ruling T19-m4）
+    expect(wrapper.find("[data-testid=input-tax-included-d1]").exists()).toBe(false);
+    const box = wrapper.get("[data-testid=input-tax-included-d2]");
+    expect(box.element.closest("label")?.textContent).toContain("THSR-0001：金額含稅（後端）");
+    await box.setValue(true);
+    await settle();
+    const [patch] = callsTo(fetchFn, `${API}/input-docs/d2`, "PATCH");
+    expect(bodyOf(patch)).toEqual({ amount_includes_tax: true });
+    expect(header(patch, "If-Match-Record")).toBe("4");
   });
 
   it("link to a purchase receipt picks from the backend candidates", async () => {
