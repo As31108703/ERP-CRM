@@ -365,3 +365,29 @@ def test_invoice_date_sets_period(acc_owner: AccUser):
     acc_owner.expense("6119", 1050, invoice_date="2026-10-28", **INVOICE)
     [doc] = acc_owner.input_docs("11510")["items"]
     assert (doc["cells"]["doc_date"], doc["vat_period"]) == ("2026-10-28", "11510")
+
+
+def test_tax_included_flag_on_format_22(acc_owner: AccUser):
+    """Ruling T19-m4（法規待查證）：格式 22 的費用發票可以勾「金額含稅」，確認時帶到進項憑證；
+    其他格式勾了 422；選項標出哪些種類可以勾、哪一種預設勾。"""
+    acc_owner.books()
+    options = acc_owner.ok(acc_owner.get("/api/v1/erp/options"))["invoice_formats"]
+    by_value = {o["value"]: o for o in options}
+    assert by_value["cash_register_duplicate"]["tax_included_label"]
+    assert by_value["cash_register_duplicate"]["tax_included_default"] is True
+    assert by_value["other_with_tax"]["tax_included_label"]
+    assert by_value["other_with_tax"]["tax_included_default"] is False
+    assert by_value["e_invoice"]["tax_included_label"] is None
+    ticket = {**INVOICE, "invoice_format": "other_with_tax", "invoice_no": "THSR-0001"}
+    body = acc_owner.expense_body("6119", 1490, amount_includes_tax=True, **ticket)
+    expense = acc_owner.create_doc(EXPENSES, body)
+    assert acc_owner.doc(EXPENSES, expense)["amount_includes_tax"] is True
+    assert acc_owner.verb(EXPENSES, expense, "post").status_code == 200
+    [doc] = acc_owner.input_docs("11512")["items"]
+    assert doc["amount_includes_tax"] is True
+    assert doc["cells"]["format"].endswith("（金額含稅）")
+    # 電子發票不能勾；只有收據時也不能勾
+    wrong = acc_owner.expense_body("6119", 1050, amount_includes_tax=True, **INVOICE)
+    assert error(acc_owner.post(EXPENSES, wrong)) == (422, "payload_invalid")
+    receipt = acc_owner.expense_body("6119", 300, amount_includes_tax=True)
+    assert error(acc_owner.post(EXPENSES, receipt)) == (422, "payload_invalid")

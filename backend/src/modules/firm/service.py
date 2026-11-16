@@ -48,6 +48,7 @@ from src.modules.firm.entity import (
     DECLINED,
     ENDED,
     FIRM_OWNER,
+    FIRM_ROLE_LABELS,
     FIRM_STAFF,
     OPEN_STATUSES,
     PENDING,
@@ -406,6 +407,7 @@ def read(db: Session, account: AccountRow, raw_firm_id: str, now: datetime) -> d
                 "email": acc.email,
                 "display_name": acc.display_name,
                 "role": member.role,
+                "role_label": FIRM_ROLE_LABELS.get(member.role, member.role),
                 "joined_at": clock.iso(member.joined_at),
             }
             for member, acc in rows

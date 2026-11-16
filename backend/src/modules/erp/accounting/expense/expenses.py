@@ -4,7 +4,9 @@
   有工費類別（`cost_class`：直接人工、製造費用）的科目。其他科目 422 `payload_invalid`。
   `categories` 列出可選的科目（`GET /expense-categories`），本公司最近 90 天用過的排前面（依次數）。
 - 欄位：`doc_date`、`account_id`、`description`、`amount`（含稅元，> 0）、`evidence`
-  （`invoice`｜`receipt`；發票要有 `invoice_format`、`invoice_no`、`seller_tax_id`）、`paid`
+  （`invoice`｜`receipt`；發票要有 `invoice_format`、`invoice_no`、`seller_tax_id`，可帶
+  `invoice_date`、`deduction_code` 與 `amount_includes_tax`（金額含稅，只有格式 22 的
+  種類可以勾））、`paid`
   （`paid` 要有 `pay_from`：`bank` 另要 `bank_account_id`，或 `cash`；`unpaid` 可填 `supplier_id`，
   沒有時是「其他」）、`attachment_ids`、`notes`。建立時另可帶 `bank_line_id`、`import_row_id`
   （只在建立時寫入，修改不會變）。
@@ -84,6 +86,8 @@ class ExpenseRow(DocHeader, table=True):
     supplier_id: uuid.UUID | None = None
     deduction_code: str = "1"
     invoice_date: date | None = Field(default=None, sa_column=Column(Date, nullable=True))
+    # 發票金額含稅（格式 22 的二聯式收銀機發票、交通票根；確認時帶到進項憑證，Ruling T19-m4）
+    amount_includes_tax: bool = False
     bank_line_id: uuid.UUID | None = None
     import_row_id: uuid.UUID | None = None
 
@@ -108,6 +112,7 @@ audit.register_table(
         "supplier_id",
         "deduction_code",
         "invoice_date",
+        "amount_includes_tax",
         "notes",
         "void_reason",
     ),
@@ -277,6 +282,7 @@ BASE_KEYS = frozenset(
         "attachment_ids",
         "deduction_code",
         "invoice_date",
+        "amount_includes_tax",
         "notes",
     }
 )
@@ -315,6 +321,7 @@ def _parse(ctx: CommandContext, body: dict[str, Any], creating: bool) -> Parsed:
         "seller_tax_id": None,
         "deduction_code": DEDUCTIBLE,
         "invoice_date": None,
+        "amount_includes_tax": False,
         "notes": common.notes(body),
     }
     if evidence == INVOICE:
@@ -328,6 +335,9 @@ def _parse(ctx: CommandContext, body: dict[str, Any], creating: bool) -> Parsed:
         if code not in DEDUCTION_LABELS:
             raise common.invalid("請選擇這張發票能不能扣抵")
         fields["deduction_code"] = code
+        fields["amount_includes_tax"] = input_docs.tax_included(
+            body.get("amount_includes_tax"), input_docs.FORMAT_CODE_OF[fmt]
+        )
         if not _blank(body.get("invoice_date")):
             day = common.date_value(body.get("invoice_date"), "發票日期")
             cycle = input_docs.cycle_of(ctx.db, ctx.require_workspace().id)
@@ -339,10 +349,14 @@ def _parse(ctx: CommandContext, body: dict[str, Any], creating: bool) -> Parsed:
                     "請在拿到發票後再登錄這筆費用"
                 )
             fields["invoice_date"] = day
-    elif not all(
-        _blank(body.get(k))
-        for k in ("invoice_format", "invoice_no", "seller_tax_id", "invoice_date")
-    ) or body.get("deduction_code") not in (None, "", DEDUCTIBLE):
+    elif (
+        not all(
+            _blank(body.get(k))
+            for k in ("invoice_format", "invoice_no", "seller_tax_id", "invoice_date")
+        )
+        or body.get("deduction_code") not in (None, "", DEDUCTIBLE)
+        or body.get("amount_includes_tax") not in (None, False)
+    ):
         raise common.invalid("只有收據時不用填發票種類、發票號碼、賣方統編、發票日期與扣抵")
     paid = body.get("paid")
     if paid not in (PAID, UNPAID):
@@ -563,6 +577,7 @@ def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
             source_kind=KIND,
             source_id=doc.id,
             source_doc_no=doc.doc_no,
+            amount_includes_tax=doc.amount_includes_tax,
         )
         if imported is not None and doc.import_row_id is not None:
             _import_hooks().link(ctx, doc.import_row_id, row.id)
@@ -703,6 +718,7 @@ def out(ctx: CommandContext, doc: ExpenseRow) -> dict[str, Any]:
             "invoice_no": doc.invoice_no,
             "seller_tax_id": doc.seller_tax_id,
             "invoice_date": doc.invoice_date.isoformat() if doc.invoice_date else None,
+            "amount_includes_tax": doc.amount_includes_tax,
             "deduction_code": doc.deduction_code if doc.evidence == INVOICE else None,
             "deduction_label": (
                 DEDUCTION_LABELS[doc.deduction_code] if doc.evidence == INVOICE else None

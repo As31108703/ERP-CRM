@@ -15,7 +15,7 @@ from src.modules.erp.accounting.vat import compute as vat_compute
 from src.modules.erp.accounting.vat import form401, media, media_layout, output_sources
 from src.modules.erp.accounting.vat import form401_layout as layout
 from src.modules.erp.accounting.vat.output_sources import Page
-from tests.erp.accounting.helpers import ACC_SETTINGS, AccUser
+from tests.erp.accounting.helpers import ACC_SETTINGS, INPUT_DOCS, AccUser
 from tests.erp.accounting.vat_helpers import (
     HAND,
     SELLER,
@@ -224,6 +224,56 @@ def test_media_output_kinds_and_mixed_rows():
     # 號碼不是發票字軌號碼時，給白話的錯誤
     with pytest.raises(media.MediaError, match="不是發票字軌號碼"):
         media.render_media(FILER, "11512", [], [detail("e_invoice", "12345", 1, 0)])
+
+
+def test_media_tax_included_format_22(acc_owner: AccUser, prod_engine: Engine):
+    """Ruling T19-m4（法規待查證）：格式 22 勾了「金額含稅」的寫含稅金額、稅額 0；沒勾的（例如水電
+    帳單）照未稅與稅額寫。改成其他格式時註記清掉；其他格式勾了 422。"""
+    company = acc_owner.books()
+    ticket = doc(
+        acc_owner,
+        "THSR-0001",
+        1_419,
+        71,
+        invoice_format="other_with_tax",
+        amount_includes_tax=True,
+    )
+    doc(acc_owner, "WATER-0001", 1_000, 50, invoice_format="other_with_tax")
+    bad = {
+        "doc_no": "AB00000099",
+        "seller_tax_id": SELLER,
+        "doc_date": "2026-11-10",
+        "invoice_format": "e_invoice",
+        "net": 100,
+        "tax": 5,
+        "amount_includes_tax": True,
+    }
+    assert error(acc_owner.post(INPUT_DOCS, bad)) == (422, "payload_invalid")
+    with Session(prod_engine) as db:
+        inputs = media.input_rows(db, uuid.UUID(company), "11512")
+    records = {
+        r["doc_no"].strip(): r
+        for r in media.parse_media(media.render_media(FILER, "11512", inputs, []))
+    }
+    assert (records["THSR-0001"]["amount"], records["THSR-0001"]["tax"]) == (
+        "000000001490",
+        "0000000000",
+    )
+    assert (records["WATER-0001"]["amount"], records["WATER-0001"]["tax"]) == (
+        "000000001000",
+        "0000000050",
+    )
+    # 改成電子發票：註記清掉
+    row = next(i for i in acc_owner.input_docs("11512")["items"] if i["id"] == ticket)
+    assert row["amount_includes_tax"] is True and row["tax_included_label"]
+    res = acc_owner.patch(
+        f"{INPUT_DOCS}/{ticket}",
+        {"invoice_format": "e_invoice", "doc_no": "AB00000098"},
+        record_version=row["row_version"],
+    )
+    assert res.status_code == 200, res.text
+    row = next(i for i in acc_owner.input_docs("11512")["items"] if i["id"] == ticket)
+    assert row["amount_includes_tax"] is False and row["tax_included_label"] is None
 
 
 def test_media_pages_with_db(

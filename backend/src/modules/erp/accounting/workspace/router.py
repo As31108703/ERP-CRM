@@ -19,7 +19,8 @@
 查詢條件格式不對時 422 `query_invalid`。
 
 寫入（沒有 `If-Match-Record`）：
-- `POST …/review {voucher_ids}`（`voucher.review`，`accounting:review`）→ `{result: null}`；
+- `POST …/review {voucher_ids}`（`voucher.review`，`accounting:review`）→ `{result: 這次實際確認的
+  張數（文字，例如 "3"）, warnings}`；
 - `POST …/questions {voucher_id, text}` 或 `{owner_kind, owner_id, text}`（`voucher.question`，
   `accounting:review`）→ `{result: 詢問 id}`；
 - `POST …/questions/{question_id}/reply {text}`（`question.reply`，`expense:write`）→
@@ -118,9 +119,9 @@ def read_review(
     }
 
 
-def _review(ctx: CommandContext, body: dict[str, Any]) -> None:
+def _review(ctx: CommandContext, body: dict[str, Any]) -> str:
     master.require_module(ctx, MODULE)
-    review.review(ctx, body)
+    return str(review.review(ctx, body))
 
 
 @router.post("/review", name=review.REVIEW)

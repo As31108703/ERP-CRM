@@ -16,6 +16,8 @@ MODULE = "firm"
 
 FIRM_OWNER = "firm_owner"
 FIRM_STAFF = "firm_staff"
+# 事務所角色的白話名稱（後端定義，前端照登；Ruling T13-roles）
+FIRM_ROLE_LABELS: dict[str, str] = {FIRM_OWNER: "事務所負責人", FIRM_STAFF: "事務所同仁"}
 ACTIVE = "active"
 REMOVED = "removed"
 

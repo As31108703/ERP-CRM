@@ -2,8 +2,9 @@
 
 讀取（`accounting:read`）：
 - `GET /archives` → `{items: [年度列（同 `GET /years`）], actions: [{verb: "export_all", label:
-  "匯出全部年度封存包"}（能執行 `archive.export_all` 時）, {verb: "manual", label:
-  "下載會計作業說明"}]}`；
+  "匯出全部年度封存包", file_name}（能執行 `archive.export_all` 時）, {verb: "manual", label:
+  "下載會計作業說明", file_name}]}`；`file_name` 是下載檔名，開頭是公司統一編號
+  （沒有時用公司名稱），與下載回應的檔名相同；
 - `GET /archives/manual.pdf` → 「會計作業說明」（`manual_pdf`）；
 - `GET /archives/exports/{id}` → 匯出的 zip；只給建立它的帳號，24 小時後過期
   （404 `record_missing`）。
@@ -16,6 +17,7 @@
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import FileResponse
@@ -93,8 +95,20 @@ def list_archives(ctx: CommandContext = Read) -> dict[str, Any]:
     company_id = ctx.require_workspace().id
     actions: list[dict[str, Any]] = []
     if routes.may_run(ctx, EXPORT_ALL):
-        actions.append({"verb": "export_all", "label": EXPORT_LABEL})
-    actions.append({"verb": "manual", "label": MANUAL_LABEL})
+        actions.append(
+            {
+                "verb": "export_all",
+                "label": EXPORT_LABEL,
+                "file_name": package.export_file_name(ctx.db, company_id),
+            }
+        )
+    actions.append(
+        {
+            "verb": "manual",
+            "label": MANUAL_LABEL,
+            "file_name": package.manual_file_name(ctx.db, company_id),
+        }
+    )
     return {
         "items": [
             year.year_out(ctx.db, company_id, fy, root=Path(ctx.settings.app.storage_dir))
@@ -108,10 +122,8 @@ def list_archives(ctx: CommandContext = Read) -> dict[str, Any]:
 def manual(ctx: CommandContext = Read) -> Response:
     master.require_module(ctx, MODULE)
     content = manual_pdf.render(ctx)
-    disposition = (
-        'attachment; filename="accounting-manual.pdf"; '
-        "filename*=UTF-8''%E6%9C%83%E8%A8%88%E4%BD%9C%E6%A5%AD%E8%AA%AA%E6%98%8E.pdf"
-    )
+    name = package.manual_file_name(ctx.db, ctx.require_workspace().id)
+    disposition = f"attachment; filename=\"accounting-manual.pdf\"; filename*=UTF-8''{quote(name)}"
     return Response(
         content, media_type="application/pdf", headers={"Content-Disposition": disposition}
     )

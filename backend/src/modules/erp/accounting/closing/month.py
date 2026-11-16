@@ -395,16 +395,11 @@ def _not_over_reason(period: str) -> Reason | None:
 
 def _close(db: Session, company_id: uuid.UUID, period: str) -> StepView:
     locked = periods.is_locked(db, company_id, period)
-    items = (
-        []
-        if locked
-        else [
-            r
-            for r in (_not_over_reason(period), _prior_reason(db, company_id, period))
-            if r is not None
-        ]
-    )
-    status: Status = DONE if locked else BLOCKED if items else TODO
+    not_over = None if locked else _not_over_reason(period)
+    prior = None if locked else _prior_reason(db, company_id, period)
+    items = [r for r in (not_over, prior) if r is not None]
+    # 本月還沒結束是正常的等待，不是出錯：只有這個原因時顯示「還沒做」（仍擋下結帳，T13 R1-m1）
+    status: Status = DONE if locked else BLOCKED if prior is not None else TODO
     view = _view(
         CLOSE,
         8,

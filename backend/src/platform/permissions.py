@@ -31,6 +31,26 @@ ROLE_LABELS: dict[str, str] = {
     WAREHOUSE: "倉管",
     BOOKKEEPER: "記帳士",
 }
+# 每個角色能做什麼（邀請與調整角色時給的一句話；後端定義，前端照登）
+ROLE_HINTS: dict[str, str] = {
+    OWNER: "什麼都能做，包括管理成員",
+    ACCOUNTANT: "看帳、管客戶，也能處理記帳事務所委任",
+    SALES: "管理客戶與聯絡人",
+    WAREHOUSE: "查看客戶資料",
+    BOOKKEEPER: "查看資料與操作紀錄",
+}
+
+
+def role_label(role: str) -> str:
+    """角色的白話名稱；不認得的角色照原樣。"""
+    return ROLE_LABELS.get(role, role)
+
+
+def role_labels(roles: list[str] | tuple[str, ...]) -> list[str]:
+    """與 `roles` 同順序的白話名稱（輸出的 `role_labels`）。"""
+    return [role_label(r) for r in roles]
+
+
 # 同一個人有幾個角色時，月結記錄哪一個身分（產品規則：委任的記帳士優先，其次老闆、會計）
 CLOSE_ROLE_ORDER: tuple[str, ...] = (BOOKKEEPER, OWNER, ACCOUNTANT)
 
@@ -109,6 +129,14 @@ SELF_HOSTED_ROLES = (*COMPANY_ROLES, BOOKKEEPER)
 
 def assignable_roles(deployment: str) -> tuple[str, ...]:
     return SELF_HOSTED_ROLES if deployment == "self_hosted" else COMPANY_ROLES
+
+
+def role_options(deployment: str) -> list[dict[str, str]]:
+    """公司內可以直接指派的角色選項 `[{value, label, hint}]`（成員頁的邀請與調整角色）。"""
+    return [
+        {"value": r, "label": role_label(r), "hint": ROLE_HINTS.get(r, "")}
+        for r in assignable_roles(deployment)
+    ]
 
 
 def permissions_of(roles: frozenset[str]) -> frozenset[str]:

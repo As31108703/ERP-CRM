@@ -6,7 +6,8 @@
 - `render_media(filer, period, input_docs, output_rows) -> bytes`：先進項、再銷項，各依傳入的順序；
   流水號從 `0000001` 起依序編列。
   - 進項：格式代號取 `acc_input_doc.format_code`；買受人＝本公司統編、銷售人＝賣方統編；課稅別 1；
-    扣抵代號依憑證。
+    扣抵代號依憑證。格式 22 勾了「金額含稅」（`amount_includes_tax`，二聯式收銀機發票、
+    交通票根）的寫含稅金額、稅額 0，其他照未稅與稅額寫（Ruling T19-m4，法規待查證）。
   - 銷項：格式代號依 `OUTPUT_FORMAT_CODE` 由發票種類轉換，不在表內時 `MediaError`（不靜默略過）；
     買受人＝買方統編（沒有時空白）、銷售人＝本公司統編；作廢的發票課稅別 `F`，買受人、金額、稅額為
     空白或 0；二聯式收銀機發票（32）與買受人不是營業人（沒有統編）的應稅發票銷售額含稅、稅額
@@ -27,7 +28,7 @@ from datetime import date
 from sqlalchemy import select
 from sqlmodel import Session
 
-from src.modules.erp.accounting.vat import compute
+from src.modules.erp.accounting.vat import compute, input_docs
 from src.modules.erp.accounting.vat import media_layout as layout
 from src.modules.erp.accounting.vat.form401 import Filer
 from src.modules.erp.accounting.vat.input_docs import InputDocRow
@@ -81,14 +82,17 @@ def input_rows(db: Session, company_id: uuid.UUID, period: str) -> list[MediaInp
     for c in counted:
         row = c.row
         original = originals.get(row.original_doc_id) if row.original_doc_id else None
+        # 格式 22 勾了「金額含稅」（二聯式收銀機發票、交通票根）：寫含稅金額、稅額 0
+        # （Ruling T19-m4，法規待查證；401 的可扣抵稅額不受影響）
+        inclusive = row.amount_includes_tax and row.format_code == input_docs.TAX_INCLUDED_FORMAT
         out.append(
             MediaInput(
                 format_code=row.format_code,
                 doc_date=row.doc_date,
                 seller_tax_id=row.seller_tax_id,
                 doc_no=original.doc_no if original is not None else row.doc_no,
-                net=c.net,
-                tax=c.tax,
+                net=c.net + c.tax if inclusive else c.net,
+                tax=0 if inclusive else c.tax,
                 deduction_code=(
                     original.deduction_code if original is not None else row.deduction_code
                 ),

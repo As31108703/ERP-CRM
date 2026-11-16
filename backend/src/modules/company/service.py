@@ -127,7 +127,13 @@ def companies_of(
         {"account": account_id, "roles": list(permissions.assignable_roles(deployment))},
     )
     return [
-        {"id": str(r.id), "name": r.company_name, "tax_id": r.tax_id, "roles": list(r.roles)}
+        {
+            "id": str(r.id),
+            "name": r.company_name,
+            "tax_id": r.tax_id,
+            "roles": list(r.roles),
+            "role_labels": permissions.role_labels(list(r.roles)),
+        }
         for r in rows
     ]
 
@@ -347,17 +353,24 @@ def members(ctx: CommandContext) -> dict[str, Any]:
         .where(MembershipRow.company_id == company.id, MembershipRow.status == ACTIVE)
         .order_by(col(MembershipRow.joined_at), col(AccountRow.email_key))
     ).all()
-    member_list = [
-        {
-            "account_id": str(account.id),
-            "email": account.email,
-            "display_name": account.display_name,
-            "roles": _member_roles(ctx.db, company.id, account.id),
-            "joined_at": clock.iso(membership.joined_at),
-        }
-        for membership, account in rows
-    ]
-    return {"members": member_list}
+    member_list = []
+    for membership, account in rows:
+        roles = _member_roles(ctx.db, company.id, account.id)
+        member_list.append(
+            {
+                "account_id": str(account.id),
+                "email": account.email,
+                "display_name": account.display_name,
+                "roles": roles,
+                "role_labels": permissions.role_labels(roles),
+                "joined_at": clock.iso(membership.joined_at),
+            }
+        )
+    return {
+        "members": member_list,
+        # 可以指派的角色（邀請、調整角色的勾選項目；名稱與說明由後端定義）
+        "role_options": permissions.role_options(ctx.settings.app.deployment),
+    }
 
 
 def pending_invitations(ctx: CommandContext) -> dict[str, Any]:
@@ -380,6 +393,7 @@ def pending_invitations(ctx: CommandContext) -> dict[str, Any]:
                 "id": str(inv.id),
                 "email": inv.email,
                 "roles": list(inv.roles),
+                "role_labels": permissions.role_labels(list(inv.roles)),
                 "created_at": clock.iso(inv.created_at),
                 "expires_at": clock.iso(inv.expires_at),
             }

@@ -452,3 +452,132 @@ def test_opening_date_stays_locked_with_other_vouchers(acc_owner: AccUser):
     acc_owner.post_voucher("2026-11-05", [("cash", 100, 0), ("3111", 0, 100)])
     assert acc_owner.post(f"{OPENING}/reverse", {"reason": "改"}).status_code == 200
     assert acc_owner.settings()["opening_date_locked"] is True
+
+
+def _listing(owner: AccUser) -> dict[str, Any]:
+    return owner.ok(owner.get(OPENING_ITEMS))
+
+
+def _item_body(side: str, party: str | None, amount: int, **over: Any) -> dict[str, Any]:
+    return {
+        "side": side,
+        "party_id": party,
+        "doc_no": "SO-0901",
+        "doc_date": "2026-10-20",
+        "original_amount": amount,
+        "open_amount": amount,
+        **over,
+    }
+
+
+def test_open_item_edit_and_delete(acc_owner: AccUser, erp_app: TestClient, prod_engine: Engine):
+    """Task 23a（T5-frontend-gaps）：期初未沖項目可以修改、刪除；動作由後端依狀態與權限給；
+    開帳傳票過帳後不能改；不是這家公司的項目 404。"""
+    _books(acc_owner, stock=False)
+    customer = acc_owner.create_customer("好客商行")
+    status = acc_owner.opening()
+    roles_ = {r["role"]: r for r in status["open_item_roles"]}
+    assert roles_["ar"]["side"] == "receivable" and roles_["ar"]["requires_party"] is True
+    assert roles_["ap"]["side"] == "payable"
+    assert roles_["other_payable"]["requires_party"] is False
+    assert all(r["label"] for r in roles_.values())
+    listing = _listing(acc_owner)
+    assert listing["create_actions"] == [{"verb": "add_open_item", "label": "新增期初未沖項目"}]
+
+    res = acc_owner.add_opening_item("receivable", customer, 10500, doc_no="SO-0901")
+    item_id = res.json()["result"]
+    [item] = _listing(acc_owner)["items"]
+    assert [a["verb"] for a in item["actions"]] == ["update_open_item", "delete_open_item"]
+    assert item["matched"] is False
+
+    path = f"{OPENING_ITEMS}/{item_id}"
+    body = _item_body("receivable", customer, 12000, doc_no="SO-0902", due_date="2026-11-30")
+    assert acc_owner.patch(path, body).status_code == 200
+    [item] = _listing(acc_owner)["items"]
+    assert (item["doc_no"], item["open_amount"], item["due_date"]) == (
+        "SO-0902",
+        12000,
+        "2026-11-30",
+    )
+    # 日期不能晚於開帳日（後端訊息）
+    late = acc_owner.patch(path, {**body, "doc_date": "2026-11-02"})
+    assert _error(late) == (422, "payload_invalid")
+    assert "開帳日（2026/11/1）或之前" in _message(late)
+    # 其他公司的人看不到這筆
+    other = AccUser(erp_app.app, prod_engine, "other@example.com")
+    other.ready_books(tax_id=TAX_IDS[1])
+    other.set_opening(OPENING_DAY)
+    assert _error(other.patch(path, body)) == (404, "record_missing")
+    assert _error(other.send("DELETE", path)) == (404, "record_missing")
+    assert _error(acc_owner.patch(f"{OPENING_ITEMS}/not-a-uuid", body)) == (404, "record_missing")
+
+    # 過帳後不能修改、刪除，也沒有動作
+    assert acc_owner.save_opening([("3111", 0, 12000)]).status_code == 200
+    assert acc_owner.post_opening().status_code == 200
+    listing = _listing(acc_owner)
+    assert listing["create_actions"] == []
+    assert listing["items"][0]["actions"] == []
+    assert _error(acc_owner.patch(path, body)) == (409, "opening_posted")
+    assert _error(acc_owner.send("DELETE", path)) == (409, "opening_posted")
+
+    # 沖回後可以刪除
+    assert acc_owner.post(f"{OPENING}/reverse", {"reason": "重來"}).status_code == 200
+    assert acc_owner.send("DELETE", path).status_code == 200
+    assert _listing(acc_owner)["items"] == []
+
+
+def test_open_item_matched_cannot_change(acc_owner: AccUser, prod_engine: Engine):
+    """已經被收款沖過的期初項目不能修改或刪除（409 opening_item_matched）。"""
+    _books(acc_owner, stock=False)
+    customer = acc_owner.create_customer("好客商行")
+    item_id = acc_owner.add_opening_item("receivable", customer, 10500).json()["result"]
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE acc_open_item SET settled_amount = 500 WHERE id = :i"), {"i": item_id}
+        )
+    [item] = _listing(acc_owner)["items"]
+    assert item["matched"] is True and item["actions"] == []
+    path = f"{OPENING_ITEMS}/{item_id}"
+    body = _item_body("receivable", customer, 10500)
+    assert _error(acc_owner.patch(path, body)) == (409, "opening_item_matched")
+    assert _error(acc_owner.send("DELETE", path)) == (409, "opening_item_matched")
+    # 還原（模擬的沖帳沒有沖帳紀錄，一致性檢查會報）
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE acc_open_item SET settled_amount = 0 WHERE id = :i"), {"i": item_id}
+        )
+
+
+def test_post_checks_item_dates_against_opening_date(acc_owner: AccUser):
+    """Task 5 M3：開帳日改到比期初項目早之後，過帳 409 並說明要改哪些項目。"""
+    _books(acc_owner, stock=False)
+    customer = acc_owner.create_customer("好客商行")
+    item = acc_owner.add_opening_item("receivable", customer, 1000, doc_no="SO-1020").json()
+    acc_owner.set_opening("2026-10-01")
+    assert acc_owner.save_opening([("3111", 0, 1000)]).status_code == 200
+    res = acc_owner.post_opening()
+    assert _error(res) == (409, "opening_item_after_opening")
+    assert "SO-1020" in _message(res) and "2026/10/1" in _message(res)
+    fixed = _item_body("receivable", customer, 1000, doc_no="SO-1020", doc_date="2026-09-30")
+    assert acc_owner.patch(f"{OPENING_ITEMS}/{item['result']}", fixed).status_code == 200
+    assert acc_owner.post_opening().status_code == 200
+
+
+def test_control_user_amount_and_reverse_fixed_date(acc_owner: AccUser):
+    """統制科目帶科目 id 與正常方向，前端填「使用者的數字」照這兩個送；開帳傳票的沖回動作帶
+    `fixed_date`（只能在開帳日）。"""
+    _books(acc_owner)
+    status = acc_owner.opening()
+    control = _control(status, "inventory_goods")
+    assert control["account_id"] == acc_owner.acc_account_id("inventory_goods")
+    assert control["normal_side"] == "debit"
+    body = {"lines": [{"account_id": control["account_id"], "debit": 120000, "credit": 0}]}
+    res = acc_owner.patch(OPENING, body, record_version=status["row_version"])
+    assert res.status_code == 200, res.text
+    assert _control(acc_owner.opening(), "inventory_goods")["message"] == MATCH
+    assert acc_owner.save_opening([("3111", 0, 120000)]).status_code == 200
+    voucher_id = acc_owner.post_opening().json()["result"]
+    [reverse] = [
+        a for a in acc_owner.voucher(voucher_id)["secondary_actions"] if a["verb"] == "reverse"
+    ]
+    assert reverse["fixed_date"] == OPENING_DAY

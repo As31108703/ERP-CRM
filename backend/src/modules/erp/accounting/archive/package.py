@@ -97,11 +97,26 @@ def _safe(name: str) -> str:
     return _SAFE_RE.sub("_", name).strip("._") or "檔案"
 
 
-def file_name(db: Session, company_id: uuid.UUID, fiscal_year: int) -> str:
-    """下載檔名：「04595257_2025_年度封存包.zip」（沒有統一編號時用公司名稱）。"""
+def company_prefix(db: Session, company_id: uuid.UUID) -> str:
+    """下載檔名開頭的公司識別：統一編號（沒有時用公司名稱），讓記帳士下載好幾家的檔案不會同名。"""
     company = db.get(WorkspaceRow, company_id)
     who = (company.tax_id or company.company_name) if company is not None else ""
-    return f"{_safe(who)}_{fiscal_year}_年度封存包.zip"
+    return _safe(who)
+
+
+def file_name(db: Session, company_id: uuid.UUID, fiscal_year: int) -> str:
+    """下載檔名：「04595257_2025_年度封存包.zip」（沒有統一編號時用公司名稱）。"""
+    return f"{company_prefix(db, company_id)}_{fiscal_year}_年度封存包.zip"
+
+
+def export_file_name(db: Session, company_id: uuid.UUID) -> str:
+    """「匯出全部年度封存包」的下載檔名：「04595257_全部年度封存包.zip」（T22 R-m2）。"""
+    return f"{company_prefix(db, company_id)}_全部年度封存包.zip"
+
+
+def manual_file_name(db: Session, company_id: uuid.UUID) -> str:
+    """「會計作業說明」的下載檔名：「04595257_會計作業說明.pdf」（T22 R-m2）。"""
+    return f"{company_prefix(db, company_id)}_會計作業說明.pdf"
 
 
 def retention(fiscal_year_end: date) -> dict[str, date]:
@@ -673,7 +688,7 @@ def export_file(ctx: CommandContext, export_id: str) -> FileResponse:
         raise missing from None
     if age > EXPORT_TTL.total_seconds():
         raise missing
-    return _attachment_response(path, "全部年度封存包.zip")
+    return _attachment_response(path, export_file_name(ctx.db, ctx.require_workspace().id))
 
 
 def closed_manifest_hashes(db: Session) -> set[str]:
