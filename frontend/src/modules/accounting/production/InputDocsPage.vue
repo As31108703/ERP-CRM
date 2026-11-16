@@ -2,7 +2,7 @@
 import { computed, onMounted, reactive, ref, shallowRef, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import type { ApiError } from "../../../api/client";
-import type { AccAction, InputDocsOut, InputImportOut, InputImportRow, VatPeriodListItem } from "../../../api/types";
+import type { AccAction, InputDocItem, InputDocsOut, InputImportOut, InputImportRow, VatPeriodListItem } from "../../../api/types";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import PageHead from "../../shared/PageHead.vue";
 import { docPath } from "../../shared/production/routes";
@@ -18,6 +18,7 @@ import "./money/money.css";
  * 以及大平台進項發票檔的核對結果（系統沒有的、金額不同的、平台查不到的；分段名稱與說明來自後端）。
  * 每一列的按鈕只照後端的 `actions`：帶 `to` 的是站內連結（例如「記為費用」開後端組好、帶 `import_row_id` 的費用單）；
  * `link_receipt` 連到後端找好的進貨單；`reject`「不是我們的」要填原因；其他動詞不顯示。
+ * 可以勾「金額含稅」的憑證（後端給 `tax_included_label`，格式 22）列在表格下面，有 `update` 動作時可以改。
  */
 const route = useRoute();
 const router = useRouter();
@@ -112,6 +113,19 @@ async function submitPanel(r: InputImportRow, a: AccAction): Promise<void> {
 const panelAction = (r: InputImportRow): AccAction | null => (panel.rowId === r.id ? (r.actions.find((a) => a.verb === panel.verb) ?? null) : null);
 const receiptPath = (id: string) => docPath("pur_receipt", id) ?? "";
 const importAction = computed(() => (docs.value?.create_actions ?? []).find((a) => a.verb === "import" && a.to) ?? null);
+
+/* ── 金額含稅（Ruling T19-m4）─────────────────── */
+const taxIncludedDocs = computed(() => (docs.value?.items ?? []).filter((i) => i.tax_included_label && i.status === "active"));
+const canUpdate = (i: InputDocItem) => (i.actions ?? []).some((a) => a.verb === "update");
+async function setTaxIncluded(i: InputDocItem, value: boolean): Promise<void> {
+  if (store.busy) return;
+  error.value = null;
+  notice.value = "";
+  const res = await store.run("PATCH", BK_API.inputDoc(i.id), { amount_includes_tax: value }, { localError: true, recordVersion: i.row_version });
+  if (res === null) error.value = asApiError(store.lastError, store.error || "沒有儲存成功，請再試一次。");
+  else notice.value = `${i.cells.doc_no ?? ""}：已儲存。`;
+  await load();
+}
 
 watch(
   period,
@@ -208,11 +222,26 @@ onMounted(async () => {
               <RouterLink v-if="receiptPath(m.receipt_id)" :to="receiptPath(m.receipt_id)">{{ m.doc_no }}</RouterLink>
               <span v-else>{{ m.doc_no }}</span>
               <template v-if="m.supplier_name"> · {{ m.supplier_name }}</template> · <span class="num">{{ yuan(m.total) }}</span> 元
+              <span v-if="m.reason" class="ppage__meta" :data-testid="`input-missing-reason-${m.receipt_id}`"> · {{ m.reason }}</span>
             </li>
           </ul>
         </div>
         <p v-if="!docs.items.length" class="ppage__empty">這一期還沒有進項憑證。</p>
         <AccTableView v-else :table="{ columns: docs.columns, rows: docs.items.map((i) => ({ key: i.id, cells: i.cells })) }" testid="input-docs" />
+        <ul v-if="taxIncludedDocs.length" class="ppage__list" data-testid="input-tax-included">
+          <li v-for="i in taxIncludedDocs" :key="i.id" class="ppage__row">
+            <label class="ppage__check">
+              <input
+                type="checkbox"
+                :checked="i.amount_includes_tax === true"
+                :disabled="!canUpdate(i) || store.busy"
+                :data-testid="`input-tax-included-${i.id}`"
+                @change="setTaxIncluded(i, ($event.target as HTMLInputElement).checked)"
+              />
+              {{ i.cells.doc_no }}：{{ i.tax_included_label }}
+            </label>
+          </li>
+        </ul>
       </template>
     </section>
   </div>

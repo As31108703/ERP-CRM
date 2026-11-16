@@ -109,6 +109,20 @@ describe("month close", () => {
     expect(router.currentRoute.value.path).toBe("/erp/costing/close");
   });
 
+  it("current month step 8 is a to-do with its reason, not a red failure", async () => {
+    // 本月還沒結束：後端給第 8 步 `todo` 並附原因（T13 R1-m1），畫面不標成失敗、結帳仍停用
+    const steps = allDone().map((s) =>
+      s.key === "close" ? { ...s, status: "todo", status_label: "還沒結帳（後端）", reasons: [{ text: "11 月還沒結束，12 月 1 日起才能結帳（後端）", link: null }] } : s,
+    );
+    stubApi(base("owner", { [PAGE]: month({ steps, ready: false, actions: [{ verb: "lock", label: "結帳", hint: "還不能結帳：11 月還沒結束（後端）" }] }) }));
+    const { wrapper } = await mountApp(`/erp/accounting/closing/${P}`);
+    const close = wrapper.get("[data-testid=close-steps-step-close]");
+    expect(close.classes()).toContain("is-todo");
+    expect(wrapper.find(".acc-wf__step.is-blocked").exists()).toBe(false);
+    expect(wrapper.get("[data-testid=close-steps-reasons-close]").text()).toContain("11 月還沒結束，12 月 1 日起才能結帳（後端）");
+    expect(wrapper.get("[data-testid=close-lock]").attributes("disabled")).toBeDefined();
+  });
+
   it("draft reasons with a kind link to that kind's list page", async () => {
     stubApi(
       base("owner", {

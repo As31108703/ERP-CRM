@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, shallowRef } from "vue";
-import { RouterLink } from "vue-router";
+import { computed, onMounted, reactive, ref, shallowRef, watch } from "vue";
+import { RouterLink, useRoute } from "vue-router";
 import type { ApiError } from "../../../api/client";
 import type { AccAction, VoucherListItem } from "../../../api/types";
 import PageHead from "../../shared/PageHead.vue";
@@ -11,10 +11,19 @@ import { fetchVouchers, yuan } from "./components/voucherApi";
 /**
  * 傳票清單：依月份、狀態或關鍵字找傳票；每列是單號、日期、白話摘要與金額，點進去看明細。
  * 狀態名稱與篩選選項都來自後端；「新增傳票」只照清單輸出的 `create_actions` 顯示（後端依權限給）。
+ * 期別篩選的選項是清單第一頁的 `periods`（含決算調整期 `yyyy13`，月份輸入放不下）；後端沒給時退回月份輸入。
+ * 網址的 `?period=&status=`（例如年結「去處理傳票草稿」的連結）會帶入篩選。
  */
 const PAGE = 50;
+const route = useRoute();
 
-const f = reactive({ month: "", status: "", q: "" });
+const one = (v: unknown): string => {
+  const x = Array.isArray(v) ? v[0] : v;
+  return typeof x === "string" ? x : "";
+};
+/** `period` 是後端的 `yyyymm`／`yyyy13`；`month` 是後端沒給選項時的月份輸入（`YYYY-MM`）。 */
+const f = reactive({ period: one(route.query.period), month: "", status: one(route.query.status), q: "" });
+const periodOptions = shallowRef<{ value: string; label: string }[]>([]);
 const statuses = shallowRef<AccOption[]>([]);
 const items = shallowRef<VoucherListItem[]>([]);
 const createActions = shallowRef<AccAction[]>([]);
@@ -23,8 +32,13 @@ const loading = ref(false);
 const loadError = ref<ApiError | null>(null);
 let seq = 0;
 
-/** `<input type="month">` 的 `YYYY-MM` → 後端的 `yyyymm`。 */
-const period = computed(() => f.month.replace("-", ""));
+/** 送給後端的期別：有後端選項時用選的值，否則把月份輸入的 `YYYY-MM` 轉成 `yyyymm`。 */
+const period = computed(() => (periodOptions.value.length ? f.period : f.month ? f.month.replace("-", "") : f.period));
+/** 網址帶來的期別不在選項裡時仍列出（照原值查詢），選單才不會顯示成空白。 */
+const shownPeriods = computed(() => {
+  const opts = periodOptions.value;
+  return f.period && !opts.some((o) => o.value === f.period) ? [{ value: f.period, label: f.period }, ...opts] : opts;
+});
 
 async function load(more = false): Promise<void> {
   const mine = ++seq;
@@ -35,7 +49,10 @@ async function load(more = false): Promise<void> {
     if (mine !== seq) return;
     items.value = more ? [...items.value, ...(res.items ?? [])] : (res.items ?? []);
     cursor.value = res.next_cursor ?? null;
-    if (!more) createActions.value = (res.create_actions ?? []).filter((a) => a.verb === "create");
+    if (!more) {
+      createActions.value = (res.create_actions ?? []).filter((a) => a.verb === "create");
+      if (res.periods?.length) periodOptions.value = res.periods;
+    }
   } catch (err) {
     if (mine === seq) loadError.value = asApiError(err, "讀不到傳票，請稍後再試。");
   } finally {
@@ -43,6 +60,16 @@ async function load(more = false): Promise<void> {
   }
 }
 
+// 換了網址的篩選（例如從年結的連結進來）時重新查詢
+watch(
+  () => `${one(route.query.period)}|${one(route.query.status)}`,
+  () => {
+    f.period = one(route.query.period);
+    f.month = "";
+    f.status = one(route.query.status);
+    void load();
+  },
+);
 onMounted(() => {
   void load();
   fetchAccOptions()
@@ -61,8 +88,12 @@ onMounted(() => {
     <section class="ppage__section">
       <form class="ppage__inline" novalidate data-testid="voucher-filter" @submit.prevent="load()">
         <label class="field">
-          <span class="field__label">月份</span>
-          <input v-model="f.month" type="month" data-testid="voucher-filter-period" />
+          <span class="field__label">期別</span>
+          <select v-if="shownPeriods.length" v-model="f.period" data-testid="voucher-filter-period">
+            <option value="">全部</option>
+            <option v-for="o in shownPeriods" :key="o.value" :value="o.value">{{ o.label }}</option>
+          </select>
+          <input v-else v-model="f.month" type="month" data-testid="voucher-filter-period" />
         </label>
         <label v-if="statuses.length" class="field">
           <span class="field__label">狀態</span>

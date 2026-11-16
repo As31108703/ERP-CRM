@@ -26,6 +26,7 @@ export const BK_API = {
   /** `prepare`、`mark_filed`、`reopen`：動詞原樣接在路徑後面。 */
   vatAction: (period: string, verb: string) => `${BASE}/vat-periods/${enc(period)}/${enc(verb)}`,
   inputDocs: (vatPeriod: string) => `${BASE}/input-docs?vat_period=${enc(vatPeriod)}`,
+  inputDoc: (id: string) => `${BASE}/input-docs/${enc(id)}`,
   inputImport: (vatPeriod: string) => `${BASE}/vat/input-import?vat_period=${enc(vatPeriod)}`,
   /** `link_receipt {receipt_id}`、`reject {reason}`。 */
   inputImportRow: (rowId: string, verb: string) => `${BASE}/vat/input-import/rows/${enc(rowId)}/${enc(verb)}`,

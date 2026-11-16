@@ -12,7 +12,8 @@ import PlainError from "./components/PlainError.vue";
 
 /**
  * 年度封存（`/erp/accounting/archives`）：每個年度的狀態、保存年限（「憑證保存至…、帳簿保存至…」）與封存包下載。
- * 「匯出全部年度封存包」「會計作業說明」兩個按鈕只照後端的 `actions`。下載一律以 fetch 帶公司標頭。
+ * 「匯出全部年度封存包」「會計作業說明」兩個按鈕只照後端的 `actions`，下載檔名用動作的 `file_name`
+ * （帶公司統一編號，記帳士下載好幾家不會同名）。下載一律以 fetch 帶公司標頭。
  */
 const store = useWorkspaceStore();
 const data = shallowRef<ArchivesOut | null>(null);
@@ -51,7 +52,7 @@ async function exportAll(): Promise<void> {
     error.value = asApiError(null, "已送出，但沒有收到下載檔；請稍後再試。");
     return;
   }
-  await download(BK_API.exportDownload(res.result), "全部年度封存包.zip");
+  await download(BK_API.exportDownload(res.result), exportAction.value.file_name || exportAction.value.label);
 }
 
 onMounted(load);
@@ -68,7 +69,7 @@ onMounted(load);
     <template v-if="data">
       <div class="ppage__actions">
         <button v-if="exportAction" type="button" class="btn" :disabled="store.busy" data-testid="archives-export-all" @click="exportAll">{{ exportAction.label }}</button>
-        <button v-if="manualAction" type="button" class="btn btn--ghost" data-testid="archives-manual" @click="download(BK_API.manual, '會計作業說明.pdf')">{{ manualAction.label }}</button>
+        <button v-if="manualAction" type="button" class="btn btn--ghost" data-testid="archives-manual" @click="download(BK_API.manual, manualAction.file_name || manualAction.label)">{{ manualAction.label }}</button>
       </div>
       <section class="ppage__section">
         <p v-if="!data.items.length" class="ppage__empty">還沒有年度。</p>

@@ -1,8 +1,8 @@
 import type { VueWrapper } from "@vue/test-utils";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vitest";
 import { bookkeepingWordsIn } from "../src/modules/accounting/production/components/plainWords";
 import { invalidateChart } from "../src/modules/accounting/production/components/useChart";
-import { bodyOf, callsTo, header, mountApp, PROD_HEALTH, resetClient, session, settle, stubApi } from "./authHarness";
+import { bodyOf, callsTo, header, mountApp, PROD_HEALTH, resetClient, session, settle, stubApi, waitFor } from "./authHarness";
 import { docOut } from "./erpDocHarness";
 import { json } from "./overviewHarness";
 import { ACC_MODULES, C1, customer, roleView } from "./prodHarness";
@@ -64,10 +64,10 @@ const BOTH = [{ open_item_id: "oi1", amount: 10500 }, { open_item_id: "oi2", amo
 const suggestion = (items: { open_item_id: string; amount: number }[], usable: number, excess_label: string | null) => ({ items, usable, excess_label });
 /** 前端不得自己組多收／多付的說明（規則在後端）。 */
 const FRONTEND_EXCESS = /下次(出貨|進貨)時可以抵/;
-/** 等手動勾選後的說明更新（防抖之後才問後端）。 */
-async function afterLabelDebounce(): Promise<void> {
-  await new Promise((r) => setTimeout(r, 300));
-  await settle();
+/** 等手動勾選後的說明更新：防抖之後才問後端，等到這個網址多了一次請求（不靠固定的等待時間）。 */
+async function afterLabelDebounce(fetchMock: Mock, url: string): Promise<void> {
+  const before = callsTo(fetchMock, url, "GET").length;
+  await waitFor(() => callsTo(fetchMock, url, "GET").length > before);
 }
 
 const CATEGORIES = [
@@ -270,13 +270,13 @@ describe("money pages", () => {
 
     // 取消勾選第二筆：帶目前勾選合計再問後端，說明跟著換，勾選不被建議蓋掉
     await wrapper.get("[data-testid=alloc-check-oi2]").setValue(false);
-    await afterLabelDebounce();
+    await afterLabelDebounce(fetchMock, suggestUrl(17500, 0, 10500));
     expect(callsTo(fetchMock, suggestUrl(17500, 0, 10500), "GET")).toHaveLength(1);
     expect(wrapper.get("[data-testid=receipt-excess-note]").text()).toBe("多收的 7,000 元會記為預收（後端）");
     expect((wrapper.get("[data-testid=alloc-check-oi2]").element as HTMLInputElement).checked).toBe(false);
     // 再勾回來
     await wrapper.get("[data-testid=alloc-check-oi2]").setValue(true);
-    await afterLabelDebounce();
+    await afterLabelDebounce(fetchMock, suggestUrl(17500, 0, 15500));
     expect(wrapper.get("[data-testid=receipt-excess-note]").text()).toBe("多收的 2,000 元會記為預收（後端）");
 
     await wrapper.get("[data-testid=receipt-method-bank]").setValue(true);
@@ -479,6 +479,7 @@ describe("money pages", () => {
         invoice_format_label: "電子發票（後端）",
         invoice_no: "AB12345678",
         seller_tax_id: "12345675",
+        invoice_date: "2026-10-30",
         deduction_code: "3",
         deduction_label: "不能扣抵（後端）",
         paid: "paid",
@@ -508,6 +509,8 @@ describe("money pages", () => {
     expect(val("expense-invoice-no")).toBe("AB12345678");
     expect(val("expense-seller-tax-id")).toBe("12345675");
     expect(val("expense-invoice-format")).toBe("e_invoice");
+    // 發票日期帶入已存的值（T10 R1-m3）
+    expect(val("expense-invoice-date")).toBe("2026-10-30");
     // 從銀行付的：下拉選中的是帳戶 id，不是 "bank"
     expect(val("expense-pay-from")).toBe("b1");
     // 能不能扣抵：選項與名稱都是後端給的，修改時帶入已存的值
@@ -530,6 +533,7 @@ describe("money pages", () => {
       invoice_no: "AB12345678",
       seller_tax_id: "12345675",
       invoice_format: "e_invoice",
+      invoice_date: "2026-10-30",
       deduction_code: "3",
       pay_from: "bank",
       bank_account_id: "b1",
@@ -564,6 +568,14 @@ describe("money pages", () => {
     stubApi(base("warehouse", { [`${API}/bank-accounts`]: err(403, "permission_denied", "沒有權限") }));
     const { wrapper } = await mountApp("/erp/money/expenses/new");
     expect(wrapper.get("[data-testid=expense-banks-failed]").text()).toContain("讀不到銀行帳戶清單");
+  });
+
+  it("balances without any view explains instead of a blank page", async () => {
+    const fetchMock = stubApi(base("owner", { [VIEWS_URL]: [] }));
+    const { wrapper } = await mountApp("/erp/money/balances");
+    expect(wrapper.get("[data-testid=balances-no-views]").text()).toBe("目前沒有可以看的欠款。");
+    expect(wrapper.findAll("[role=tab]")).toHaveLength(0);
+    expect(callsTo(fetchMock, agingUrl("ar"), "GET")).toHaveLength(0);
   });
 
   it("balances shows exactly the tabs the backend returns", async () => {
@@ -700,6 +712,69 @@ describe("money pages", () => {
     expect(second).not.toHaveProperty("bank_account_id");
   });
 
+  it("expense invoice date and tax-included flag come from backend options", async () => {
+    const options = {
+      ...OPTIONS,
+      invoice_formats: [
+        { value: "e_invoice", label: "電子發票（後端）", tax_included_label: null, tax_included_default: false },
+        { value: "cash_register_duplicate", label: "二聯式收銀機（後端）", tax_included_label: "金額含稅（後端）", tax_included_default: true },
+        { value: "other_with_tax", label: "其他憑證（後端）", tax_included_label: "金額含稅（後端）", tax_included_default: false },
+      ],
+    };
+    const fetchMock = stubApi(base("owner", { "/api/v1/erp/options": options, [`POST ${API}/expenses`]: { result: "e9" } }));
+    const { wrapper } = await mountApp("/erp/money/expenses/new");
+    await wrapper.get("[data-testid=expense-category]").setValue("a-6112");
+    await wrapper.get("[data-testid=expense-description]").setValue("高鐵票");
+    await wrapper.get("[data-testid=expense-amount]").setValue("1490");
+    await wrapper.get("[data-testid=expense-has-invoice]").setValue(true);
+    await settle();
+    await wrapper.get("[data-testid=expense-invoice-no]").setValue("THSR0001");
+    await wrapper.get("[data-testid=expense-seller-tax-id]").setValue("12345675");
+    // 電子發票不能勾「金額含稅」：沒有勾選框，也不送
+    await wrapper.get("[data-testid=expense-invoice-format]").setValue("e_invoice");
+    await settle();
+    expect(wrapper.find("[data-testid=expense-tax-included]").exists()).toBe(false);
+    // 二聯式收銀機：勾選框的文字與預設都照後端
+    await wrapper.get("[data-testid=expense-invoice-format]").setValue("cash_register_duplicate");
+    await settle();
+    const box = wrapper.get("[data-testid=expense-tax-included]");
+    expect((box.element as HTMLInputElement).checked).toBe(true);
+    expect((box.element.closest("label") as HTMLLabelElement).textContent?.trim()).toBe("金額含稅（後端）");
+    // 其他憑證：預設不勾，使用者自己勾
+    await wrapper.get("[data-testid=expense-invoice-format]").setValue("other_with_tax");
+    await settle();
+    expect((wrapper.get("[data-testid=expense-tax-included]").element as HTMLInputElement).checked).toBe(false);
+    await wrapper.get("[data-testid=expense-tax-included]").setValue(true);
+    await wrapper.get("[data-testid=expense-invoice-date]").setValue("2026-10-28");
+    await wrapper.get("[data-testid=expense-pay-from]").setValue("cash");
+    await wrapper.get("[data-testid=expense-form]").trigger("submit");
+    await settle();
+    expect(bodyOf(callsTo(fetchMock, `${API}/expenses`)[0])).toMatchObject({
+      invoice_format: "other_with_tax",
+      invoice_date: "2026-10-28",
+      amount_includes_tax: true,
+    });
+  });
+
+  it("unknown invoice_format from the URL is ignored and not sent", async () => {
+    const fetchMock = stubApi(base("owner", { [`POST ${API}/expenses`]: { result: "e9" } }));
+    const { wrapper } = await mountApp("/erp/money/expenses/new?import_row_id=r1&amount=1050&invoice_no=AB12345678&seller_tax_id=12345675&invoice_format=mystery");
+    await settle();
+    // 不認得的種類清掉，讓使用者自己選（T22 R-m1）
+    expect((wrapper.get("[data-testid=expense-invoice-format]").element as HTMLSelectElement).value).toBe("");
+    await wrapper.get("[data-testid=expense-category]").setValue("a-6112");
+    await wrapper.get("[data-testid=expense-description]").setValue("茶葉");
+    await wrapper.get("[data-testid=expense-pay-from]").setValue("cash");
+    await wrapper.get("[data-testid=expense-form]").trigger("submit");
+    await settle();
+    expect(callsTo(fetchMock, `${API}/expenses`)).toHaveLength(0);
+    expect(wrapper.get("[data-testid=expense-form-error-message]").text()).toContain("請選擇發票是哪一種");
+    await wrapper.get("[data-testid=expense-invoice-format]").setValue("e_invoice");
+    await wrapper.get("[data-testid=expense-form]").trigger("submit");
+    await settle();
+    expect(bodyOf(callsTo(fetchMock, `${API}/expenses`)[0])).toMatchObject({ invoice_format: "e_invoice", import_row_id: "r1" });
+  });
+
   it("expense photo upload", async () => {
     let upload: (() => Response) | { result: string } = { result: "att1" };
     const fetchMock = stubApi(
@@ -717,11 +792,10 @@ describe("money pages", () => {
 
     const choose = async (file: File) => {
       Object.defineProperty(input.element, "files", { value: [file], configurable: true });
+      const before = callsTo(fetchMock, `${API}/attachments`).length;
       await input.trigger("change");
-      for (let i = 0; i < 5; i++) {
-        await new Promise((r) => setTimeout(r, 0));
-        await settle();
-      }
+      // 讀檔是非同步：等到上傳請求送出（被前端擋下的檔案不會送，等到逾時後由斷言判斷）
+      await waitFor(() => callsTo(fetchMock, `${API}/attachments`).length > before, 1500);
     };
     await choose(new File([new Uint8Array([0xff, 0xd8, 0xff, 0xe0])], "發票.jpg", { type: "image/jpeg" }));
     const [up] = callsTo(fetchMock, `${API}/attachments`);

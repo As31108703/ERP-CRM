@@ -318,6 +318,8 @@ export interface CompanySummary {
   name: string;
   tax_id: string | null;
   roles: string[];
+  /** 與 `roles` 同順序的白話名稱（後端定義，例如「老闆」）。 */
+  role_labels?: string[];
   [extra: string]: unknown;
 }
 
@@ -344,6 +346,8 @@ export interface ProductionView {
   mode: "production";
   company: CompanyInfo;
   roles: string[];
+  /** 與 `roles` 同順序的白話名稱（後端定義）。 */
+  role_labels?: string[];
   permissions: string[];
   modules: string[];
   guide: unknown;
@@ -369,13 +373,25 @@ export interface CompanyMember {
   email: string;
   display_name: string;
   roles: string[];
+  /** 與 `roles` 同順序的白話名稱（後端定義）。 */
+  role_labels?: string[];
   joined_at: string;
+}
+
+/** 可以指派的角色（`GET /company/members` 的 `role_options`，後端依部署決定）。 */
+export interface RoleOption {
+  value: string;
+  label: string;
+  /** 這個角色能做什麼的一句話。 */
+  hint: string;
 }
 
 export interface CompanyInvitation {
   id: string;
   email: string;
   roles: string[];
+  /** 與 `roles` 同順序的白話名稱（後端定義）。 */
+  role_labels?: string[];
   created_at: string;
   expires_at: string;
 }
@@ -403,6 +419,8 @@ export interface FirmMember {
   email: string;
   display_name: string;
   role: "firm_owner" | "firm_staff";
+  /** 角色的白話名稱（後端定義）。 */
+  role_label?: string;
   joined_at: string;
 }
 
@@ -453,6 +471,8 @@ export interface AuditEntry {
   target_label: string | null;
   target_id: string | null;
   changes: Record<string, unknown> | null;
+  /** `changes` 裡代碼值的白話名稱（後端定義，例如角色 `{owner: "老闆"}`）。 */
+  value_labels?: Record<string, string>;
   ip: string | null;
   user_agent: string | null;
 }
@@ -964,6 +984,10 @@ export interface AccAction {
   to?: string | null;
   /** 按下後面板上的說明（例如沖回日期怎麼決定），由後端依實際規則提供。 */
   hint?: string | null;
+  /** 這個動作的日期是固定的（例如開帳傳票只能在開帳日沖回）：不讓使用者選日期，`YYYY-MM-DD`。 */
+  fixed_date?: string | null;
+  /** 下載類的動作：下載檔名（後端給，例如帶公司統一編號）。 */
+  file_name?: string | null;
 }
 
 /** 後端的提醒（`{code, label}`），畫面只顯示 `label`。 */
@@ -1054,10 +1078,45 @@ export interface PostingPendingItem {
 export interface OpeningControl {
   role: string;
   label: string;
+  /** 填「你帳上的數字」時送的科目（角色所在的科目，後端給）。 */
+  account_id?: string;
+  /** 角色的正常餘額方向：數字照這個方向轉成借或貸。 */
+  normal_side?: "debit" | "credit";
   amount: number;
   user_amount: number | null;
   diff: number;
   message: string;
+}
+
+/** 可以新增期初未沖項目的角色（`GET /opening` 的 `open_item_roles`，後端依角色旗標決定）。 */
+export interface OpeningItemRole {
+  role: string;
+  label: string;
+  /** `receivable`（別人欠我們）或 `payable`（我們欠別人）。 */
+  side: "receivable" | "payable";
+  requires_party: boolean;
+}
+
+/** 期初未沖項目（`GET /opening/open-items`）。 */
+export interface OpeningItemOut {
+  id: string;
+  side: "receivable" | "payable";
+  role: string | null;
+  role_label: string | null;
+  party_kind: string | null;
+  party_id: string | null;
+  party_name: string | null;
+  doc_no: string | null;
+  doc_date: string;
+  due_date: string | null;
+  invoice_no: string | null;
+  original_amount: number;
+  amount: number;
+  open_amount: number;
+  /** 已經被收付款沖過（不能修改或移除）。 */
+  matched?: boolean;
+  /** `update_open_item`、`delete_open_item`（後端依狀態與權限給）。 */
+  actions?: AccAction[];
 }
 
 export interface OpeningLineOut {
@@ -1079,8 +1138,10 @@ export interface OpeningStatusOut {
   steps?: WorkflowStep[];
   /** 目前狀態的白話說明（後端定義）。 */
   state_label?: string | null;
-  /** 可以做的事（後端依權限給）：`save` 儲存草稿、`post` 過帳開帳傳票、`skip` 沒有期初餘額。 */
+  /** 可以做的事（後端依權限給）：`save` 儲存草稿、`post` 過帳開帳傳票、`skip` 沒有期初餘額、`reverse` 沖回開帳傳票。 */
   actions?: AccAction[];
+  /** 可以新增期初未沖項目的角色。 */
+  open_item_roles?: OpeningItemRole[];
 }
 
 /* ── 會計 SP3 Task 11：收款、付款、費用、欠款、支票 ─────────────── */
@@ -1158,6 +1219,10 @@ export interface ExpenseOut extends DocOut {
   invoice_format_label?: string | null;
   invoice_no: string | null;
   seller_tax_id: string | null;
+  /** 發票日期（沒填時進項憑證用費用日期），`YYYY-MM-DD`。 */
+  invoice_date?: string | null;
+  /** 發票金額含稅（格式 22 的二聯式收銀機發票、交通票根，Ruling T19-m4）。 */
+  amount_includes_tax?: boolean;
   /** 發票能不能扣抵（`/erp/options` 的 `deduction_codes` 的值）；收據時為 null。 */
   deduction_code?: string | null;
   deduction_label?: string | null;
@@ -1556,11 +1621,38 @@ export interface VatPeriodOut extends VatPeriodListItem {
 }
 
 /** 進項憑證清單（`GET /api/v1/accounting/input-docs?vat_period=`）。 */
+/** 進項憑證連到的來源單據（一張發票可以對到好幾張進貨單）。 */
+export interface InputDocSource {
+  kind: string;
+  id: string;
+  doc_no: string | null;
+  /** 白話的來源（例如「進貨單 PR-0001」），後端組好。 */
+  label: string;
+  net: number;
+  tax: number;
+}
+
+export interface InputDocItem {
+  id: string;
+  status: string;
+  status_label: string;
+  row_version?: number;
+  format_code?: string;
+  /** 金額含稅（格式 22 的二聯式收銀機發票、交通票根）。 */
+  amount_includes_tax?: boolean;
+  /** 可以勾「金額含稅」時的勾選文字（後端給；不能勾的格式是 null）。 */
+  tax_included_label?: string | null;
+  /** `update`（修改）、`void`（作廢），依權限與狀態給。 */
+  actions?: AccAction[];
+  cells: Record<string, string | number | null>;
+  sources?: InputDocSource[];
+}
+
 export interface InputDocsOut {
   columns: ReportColumn[];
-  items: { id: string; status: string; status_label: string; cells: Record<string, string | number | null> }[];
-  /** 已過帳但還沒有供應商發票號碼的進貨單。 */
-  missing_receipts: { receipt_id: string; doc_no: string; supplier_name: string | null; total: number }[];
+  items: InputDocItem[];
+  /** 已過帳但還沒有供應商發票號碼的進貨單；`reason` 是後端說明為什麼還沒有憑證。 */
+  missing_receipts: { receipt_id: string; doc_no: string; supplier_name: string | null; total: number; reason?: string | null }[];
   /** 這些進貨單會影響什麼（後端給的說明，例如補上後才能扣抵）。 */
   missing_receipts_explanation?: string | null;
   /** `import`（匯入大平台進項發票，帶 `to`），依權限給。 */

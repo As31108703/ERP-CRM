@@ -1,18 +1,19 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import { get } from "../../api/client";
-import type { CompanyInvitation, CompanyMember } from "../../api/types";
+import type { CompanyInvitation, CompanyMember, RoleOption } from "../../api/types";
 import { authErrorMessage } from "../../lib/authErrors";
 import { formatDateTime } from "../../lib/format";
 import { useAuthStore } from "../../stores/auth";
 import { useWorkspaceStore } from "../../stores/workspace";
 import PageHead from "../shared/PageHead.vue";
 import { fieldOf, MEMBER_FIELDS } from "./fields";
-import { assignableRoles, COMPANY_API, ROLE_HINTS, roleLabel, rolesText, usePermissions } from "./production";
+import { COMPANY_API, rolesText, usePermissions } from "./production";
 
 /**
  * 成員與權限：所有成員都看得到名單；老闆可以邀請、調整角色、移除成員與撤回邀請。
  * 公司至少要留一位老闆（後端 409 last_owner，這裡以白話說明）。
+ * 角色名稱、說明與可以指派的角色都照後端（成員清單的 `role_options`、各列的 `role_labels`）。
  */
 const store = useWorkspaceStore();
 const auth = useAuthStore();
@@ -31,15 +32,17 @@ const editRoles = ref<string[]>([]);
 const confirming = ref<string | null>(null);
 
 const manage = computed(() => can("company:manage_members"));
-const roles = computed(() => assignableRoles(auth.deployment));
+/** 可以指派的角色（後端依部署決定：雲端版的記帳士只能經由事務所委任取得）。 */
+const roles = ref<RoleOption[]>([]);
 const emailField = fieldOf(MEMBER_FIELDS, "email");
 const rolesField = fieldOf(MEMBER_FIELDS, "roles");
 
 async function load(): Promise<void> {
   loadError.value = "";
   try {
-    const res = await get<{ members: CompanyMember[] }>(COMPANY_API.members);
+    const res = await get<{ members: CompanyMember[]; role_options?: RoleOption[] }>(COMPANY_API.members);
     members.value = res.members ?? [];
+    roles.value = res.role_options ?? [];
     invitations.value = manage.value ? ((await get<{ invitations: CompanyInvitation[] }>(COMPANY_API.invitations)).invitations ?? []) : [];
   } catch (err) {
     loadError.value = authErrorMessage(err);
@@ -119,9 +122,9 @@ async function revoke(inv: CompanyInvitation): Promise<void> {
         </label>
         <fieldset class="ppage__checks">
           <legend>{{ rolesField.label }}</legend>
-          <label v-for="r in roles" :key="r" class="ppage__check" :title="ROLE_HINTS[r]">
-            <input v-model="inviteRoles" type="checkbox" :value="r" :data-testid="`invite-role-${r}`" />
-            {{ roleLabel(r) }}
+          <label v-for="r in roles" :key="r.value" class="ppage__check" :title="r.hint || undefined">
+            <input v-model="inviteRoles" type="checkbox" :value="r.value" :data-testid="`invite-role-${r.value}`" />
+            {{ r.label }}
           </label>
         </fieldset>
         <div class="ppage__actions">
@@ -144,9 +147,9 @@ async function revoke(inv: CompanyInvitation): Promise<void> {
           <template v-if="editing === m.account_id">
             <fieldset class="ppage__checks">
               <legend class="sr-only">{{ rolesField.label }}</legend>
-              <label v-for="r in roles" :key="r" class="ppage__check">
-                <input v-model="editRoles" type="checkbox" :value="r" :data-testid="`member-role-${m.account_id}-${r}`" />
-                {{ roleLabel(r) }}
+              <label v-for="r in roles" :key="r.value" class="ppage__check" :title="r.hint || undefined">
+                <input v-model="editRoles" type="checkbox" :value="r.value" :data-testid="`member-role-${m.account_id}-${r.value}`" />
+                {{ r.label }}
               </label>
             </fieldset>
             <div class="ppage__actions">
@@ -155,7 +158,7 @@ async function revoke(inv: CompanyInvitation): Promise<void> {
             </div>
           </template>
           <template v-else>
-            <span class="badge badge--accent">{{ rolesText(m.roles) }}</span>
+            <span class="badge badge--accent">{{ rolesText(m) }}</span>
             <div v-if="manage" class="ppage__actions">
               <button type="button" class="btn btn--sm" :disabled="store.busy" :data-testid="`member-edit-${m.account_id}`" @click="startEdit(m)">調整角色</button>
               <button
@@ -187,7 +190,7 @@ async function revoke(inv: CompanyInvitation): Promise<void> {
         <li v-for="inv in invitations" :key="inv.id" class="ppage__row">
           <div class="ppage__main">
             <span class="ppage__name">{{ inv.email }}</span>
-            <span class="ppage__meta">{{ rolesText(inv.roles) }} · {{ formatDateTime(inv.expires_at) }} 前有效</span>
+            <span class="ppage__meta">{{ rolesText(inv) }} · {{ formatDateTime(inv.expires_at) }} 前有效</span>
           </div>
           <button type="button" class="btn btn--sm btn--ghost" :disabled="store.busy" :data-testid="`invitation-revoke-${inv.id}`" @click="revoke(inv)">撤回</button>
         </li>

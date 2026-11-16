@@ -1,5 +1,5 @@
 import { get } from "../../../../api/client";
-import type { AccAction, AccountOut, OpeningStatusOut, PostingPendingItem, VoucherLineOut, VoucherListItem, VoucherOut } from "../../../../api/types";
+import type { AccAction, AccountOut, OpeningItemOut, OpeningStatusOut, PostingPendingItem, VoucherLineOut, VoucherListItem, VoucherOut } from "../../../../api/types";
 
 /** 傳票、入帳待處理與期初餘額的 API 路徑（Task 4、5、6 的 HTTP 契約）。寫入一律經 `store.run`。 */
 const BASE = "/api/v1/accounting";
@@ -13,6 +13,10 @@ export const VOUCHER_API = {
   opening: `${BASE}/opening`,
   openingPost: `${BASE}/opening/post`,
   openingSkip: `${BASE}/opening/skip`,
+  openingReverse: `${BASE}/opening/reverse`,
+  openingItems: `${BASE}/opening/open-items`,
+  openingItem: (id: string) => `${BASE}/opening/open-items/${encodeURIComponent(id)}`,
+  postingPeriods: `${BASE}/voucher-periods`,
 } as const;
 
 export interface VoucherQuery {
@@ -25,7 +29,9 @@ export interface VoucherQuery {
   limit?: number;
 }
 
-export function fetchVouchers(query: VoucherQuery): Promise<{ items: VoucherListItem[]; next_cursor: string | null; create_actions?: AccAction[] }> {
+export function fetchVouchers(
+  query: VoucherQuery,
+): Promise<{ items: VoucherListItem[]; next_cursor: string | null; create_actions?: AccAction[]; periods?: { value: string; label: string }[] }> {
   const p = new URLSearchParams();
   for (const key of ["period", "status", "q", "source_doc_kind", "source_doc_id", "cursor"] as const) {
     const v = query[key];
@@ -46,6 +52,16 @@ export function fetchPending(): Promise<{ items: PostingPendingItem[] }> {
 
 export function fetchOpening(): Promise<OpeningStatusOut> {
   return get(VOUCHER_API.opening);
+}
+
+export function fetchOpeningItems(): Promise<{ items: OpeningItemOut[]; create_actions?: AccAction[] }> {
+  return get(VOUCHER_API.openingItems);
+}
+
+/** 新增或修改傳票時可以選的期別（第一個 `""` 是跟傳票日期同一個月，之後是決算調整期），後端給。 */
+export async function fetchPostingPeriods(): Promise<{ value: string; label: string }[]> {
+  const res = await get<{ items?: { value: string; label: string }[] }>(VOUCHER_API.postingPeriods);
+  return res.items ?? [];
 }
 
 const GROUP = /\B(?=(\d{3})+(?!\d))/g;
