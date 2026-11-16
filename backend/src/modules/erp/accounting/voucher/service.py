@@ -187,17 +187,24 @@ def party_exists(db: Session, company_id: uuid.UUID, kind: str, party_id: uuid.U
     return party_kind_of(db, company_id, party_id) == kind
 
 
-def _check_period(db: Session, company_id: uuid.UUID, d: date, period: str | None) -> str:
-    """傳票的期間：沒有指定時是日期所在的月份；指定時只能是同一個月份，或會計年度最後一天的
-    決算調整期 `yyyy13`（年度以最後一個月所在的西元年表示）。"""
+def _check_period(
+    db: Session, company_id: uuid.UUID, d: date, period: str | None
+) -> tuple[str, date]:
+    """傳票的（期間, 日期）：沒有指定期間時是日期所在的月份；指定時只能是同一個月份，或決算調整期
+    `yyyy13`（年度以最後一個月所在的西元年表示）：日期要在那個會計年度內，並且一律改成會計年度的
+    最後一天（Task 21：決算調整的傳票日期固定是年度最後一天）。"""
     natural = periods.period_of(d)
     if period is None or period == natural:
-        return natural
-    fiscal_year = acc_settings.fiscal_year_of(db, company_id, d)
-    _start, end = acc_settings.year_range(db, company_id, fiscal_year)
-    if period == f"{fiscal_year:04d}13" and d == end:
-        return period
-    raise invalid("傳票的期間要和日期同一個月；決算調整期的傳票日期要是會計年度的最後一天")
+        return natural, d
+    if periods.is_adjustment(period):
+        fiscal_year = int(period[:4])
+        start, end = acc_settings.year_range(db, company_id, fiscal_year)
+        if start <= d <= end:
+            return period, end
+    raise invalid(
+        "傳票的期間要和日期同一個月；決算調整期的傳票日期要在那個會計年度內"
+        "（記帳時一律改成年度的最後一天）"
+    )
 
 
 def _validate(ctx: CommandContext, v: VoucherIn) -> str:
@@ -243,7 +250,8 @@ def _validate(ctx: CommandContext, v: VoucherIn) -> str:
             ctx.db, company_id, line.party_kind or "", line.party_id
         ):
             raise record_missing("往來對象")
-    return _check_period(ctx.db, company_id, v.voucher_date, v.period)
+    period, v.voucher_date = _check_period(ctx.db, company_id, v.voucher_date, v.period)
+    return period
 
 
 def _line_rows(company_id: uuid.UUID, voucher_id: uuid.UUID, lines: list[LineIn]) -> list[Any]:

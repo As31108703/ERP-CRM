@@ -454,6 +454,14 @@ _ALL = (
         "呆帳損失減少 {amount} 元",
     ),
     _role(
+        "depreciation",
+        "折舊",
+        EXPENSE,
+        "設備、裝修等固定資產每年分攤的成本；年結時提醒這個年度有沒有記。",
+        "提列折舊 {amount} 元",
+        "折舊減少 {amount} 元",
+    ),
+    _role(
         "bad_debt_recovery",
         "呆帳轉回",
         NON_OPERATING,

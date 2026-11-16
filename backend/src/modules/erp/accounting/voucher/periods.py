@@ -6,7 +6,10 @@
 - `guard(ctx, d, *, period=None)`：傳票要記的期間已鎖定時 409 `period_locked`。先確保期間列存在
   再以 `FOR SHARE` 讀取，與鎖定期間的命令（`FOR UPDATE`）互斥：鎖定與過帳同時發生時，
   後到的一方會看到先完成的結果；
-- `first_open_period(db, company_id)`：開帳月起第一個未鎖定的月份。
+- `first_open_period(db, company_id)`：開帳月起第一個未鎖定的月份；
+- `adjustment_period(fiscal_year)`：會計年度的決算調整期 `yyyy13`（年度以最後一個月所在的西元年
+  表示）。年度最後一個月鎖定後它仍開放（由年結鎖定），隔年 1、2 月可以同時記帳；記在這裡的傳票
+  日期固定是會計年度最後一天（`service`）。
 
 鎖定與重新開啟期間由月結的 Task 實作；這裡只讀。
 """
@@ -32,6 +35,14 @@ _ENSURE = text(
     "INSERT INTO acc_period (company_id, period, status, updated_at) "
     "VALUES (:c, :p, 'open', now()) ON CONFLICT (company_id, period) DO NOTHING"
 )
+
+
+def adjustment_period(fiscal_year: int) -> str:
+    return f"{fiscal_year:04d}13"
+
+
+def is_adjustment(period: str) -> bool:
+    return period.endswith("13")
 
 
 def period_of(d: date) -> str:
