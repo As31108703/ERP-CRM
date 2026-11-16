@@ -463,13 +463,15 @@ _CLIENTS = text(
 )
 
 
-def _sorted_active(active: list[dict[str, Any]], sort: str) -> list[dict[str, Any]]:
-    """依排序方式排好 active 的客戶。排序值相同時（與「依名稱」）沿用查詢的順序（公司名稱、
-    委任建立時間；Python 的排序是穩定的）；排序值是 None 的排在最後。"""
-    key = client_hooks.sort_key(sort)
-    if key is None:
+def _sorted_active(db: Session, active: list[dict[str, Any]], sort: str) -> list[dict[str, Any]]:
+    """依排序方式排好 active 的客戶。排序值由登記的模組一次算出（不算完整的摘要）；排序值相同時
+    （與「依名稱」）沿用查詢的順序（公司名稱、委任建立時間；Python 的排序是穩定的）；沒有排序值的
+    排在最後。"""
+    keys_of = client_hooks.sort_key(sort)
+    if keys_of is None or not active:
         return active
-    values = [(key(item), item) for item in active]
+    keys = keys_of(db, [uuid.UUID(item["company_id"]) for item in active])
+    values = [(keys.get(uuid.UUID(item["company_id"])), item) for item in active]
     known = sorted((v for v in values if v[0] is not None), key=lambda v: v[0])
     return [item for _value, item in known] + [item for value, item in values if value is None]
 
@@ -488,12 +490,13 @@ def clients(
     另有 `outgoing`（事務所寄出的邀請紀錄；對方接受之前不透露對方是誰）；firm_staff 只看到
     被指派且 active 的公司。
 
-    active 的每家公司加上其他模組登記的摘要（`client_hooks.extras`，例如會計的 `accounting`），
-    逐家即時計算（不快取）；全部算完再依 `sort` 排序（`client_hooks.sorts()`；沒給或不認得的值
-    用「依名稱」）。回應的 `sort` 是實際使用的排序、`sorts` 是可選的排序方式。帶 `page` 時 active
-    的公司每頁 `CLIENTS_PER_PAGE` 家（超過最後一頁時給最後一頁），回應加 `page`、`pages`；
-    收件匣（pending）與 `outgoing` 每一頁都完整列出（接在 active 之後）。沒帶 `page` 時列出全部
-    （指派同仁的頁面要用）。"""
+    排序（`client_hooks.sorts()`；沒給或不認得的值用「依名稱」）：登記的排序方式一次算出全部
+    active 公司的排序值（輕量查詢）；回應的 `sort` 是實際使用的排序、`sorts` 是可選的排序方式。
+
+    帶 `page` 時 active 的公司每頁 `CLIENTS_PER_PAGE` 家（超過最後一頁時給最後一頁），回應加
+    `page`、`pages`，而且只有這一頁的公司加上其他模組登記的摘要（`client_hooks.extras`，例如會計的
+    `accounting`，即時計算、不快取）。收件匣（pending）與 `outgoing` 每一頁都完整列出（接在 active
+    之後）。沒帶 `page` 時列出全部、不含摘要（指派同仁的頁面用，不顯示摘要）。"""
     firm_id, me = _require_member(db, raw_firm_id, account.id)
     owner = me.role == FIRM_OWNER
     rows = db.execute(_CLIENTS, {"firm": firm_id, "owner": owner, "account": account.id})
@@ -513,18 +516,16 @@ def clients(
         }
         if owner:
             item["assignees"] = list(r.assignees)
-        if r.status == ACTIVE:
-            item.update(client_hooks.extras(db, r.company_id))
-            active.append(item)
-        else:
-            inbox.append(item)
-    active = _sorted_active(active, used_sort)
+        (active if r.status == ACTIVE else inbox).append(item)
+    active = _sorted_active(db, active, used_sort)
     result: dict[str, Any] = {"sort": used_sort, "sorts": client_hooks.sorts()}
     if page is not None:
         pages = max(1, -(-len(active) // CLIENTS_PER_PAGE))
         current = min(max(page, 1), pages)
         start = (current - 1) * CLIENTS_PER_PAGE
         active = active[start : start + CLIENTS_PER_PAGE]
+        for item in active:
+            item.update(client_hooks.extras(db, uuid.UUID(item["company_id"])))
         result.update(page=current, pages=pages)
     result["clients"] = active + inbox
     if owner:

@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, text
+from sqlalchemy import Engine, event, text
 from sqlmodel import Session
 
 from src.config.settings import Settings
@@ -120,10 +120,17 @@ def test_close_progress_light_matches_full(
     light, full = both()
     assert light["step"] == full["step"] == 2
     # 沒有庫存模組：11 月已經結束、沒有擋下的步驟，全部都算過，與完整計算完全相同
+    # （數字檢查與結帳用輕量檢查，不算提醒與損益摘要）
     drop_module(prod_engine, company, "inventory")
     light, full = both()
     assert light == full
     assert full["step"] == full["steps_total"]
+    # 11、12 月已結帳：1 月還沒結束，結帳那一步擋下（輕量檢查不算本月摘要）
+    acc_owner.lock_period(NOV)
+    acc_owner.lock_period("202612")
+    light, full = both()
+    assert light == full
+    assert full["next"] == "202701" and full["step"] == full["steps_total"]
 
 
 def _fail_log(engine: Engine, settings: Settings, company: str, days: int) -> None:
@@ -259,9 +266,10 @@ def test_firm_clients_include_accounting_sorted_paged(
     assert by_pending["clients"][0]["accounting"]["pending_review"] == 3
     # 不認得的排序用「依名稱」
     assert _page(boss, firm_id, "sort=nope&page=1")["sort"] == "name"
-    # 沒帶 page：全部列出（指派同仁的頁面）
+    # 沒帶 page：全部列出、不含摘要（指派同仁的頁面不顯示摘要）
     everything = _page(boss, firm_id, "")
     assert len(everything["clients"]) == 25 and "page" not in everything
+    assert all("accounting" not in c for c in everything["clients"])
     res = boss.get(f"{FIRM}/{firm_id}/clients?page=0", company=None)
     assert error(res) == (422, "query_invalid")
 
@@ -274,6 +282,43 @@ def test_firm_clients_include_accounting_sorted_paged(
     assert [c["name"] for c in mine["clients"]] == ["客戶04", "客戶08"]
     assert mine["pages"] == 1 and "outgoing" not in mine
     assert mine["clients"][1]["accounting"]["pending_review"] == 3
+
+
+def test_client_list_queries_bounded_per_page(
+    acc_owner: AccUser, erp_app: TestClient, prod_engine: Engine
+):
+    """I1：一頁的查詢數不隨頁面以外的客戶數增加（摘要只算顯示的那一頁，排序值是批次查詢）。"""
+    boss = AccUser(erp_app.app, prod_engine, "boss@firm.example.com")
+    firm_id = create_firm(boss)
+    tax_ids = _tax_ids(27)
+
+    def add(numbers: range) -> None:
+        for n in numbers:
+            company = acc_owner.create_company(tax_ids[n - 1], name=f"客戶{n:02d}")
+            _engage(prod_engine, company, firm_id)
+
+    def queries(query: str) -> int:
+        count = 0
+
+        def counter(*_args: Any) -> None:
+            nonlocal count
+            count += 1
+
+        event.listen(Engine, "before_cursor_execute", counter)
+        try:
+            _page(boss, firm_id, query)
+        finally:
+            event.remove(Engine, "before_cursor_execute", counter)
+        return count
+
+    add(range(1, 22))
+    queries("page=1")  # 第一次讀取的準備（例如期間列）不算
+    before = {q: queries(q) for q in ("page=1", "sort=deadline&page=1", "sort=pending&page=1")}
+    add(range(22, 28))
+    after = {q: queries(q) for q in before}
+    assert after == before
+    # 沒帶 page 的清單不算摘要：比一頁的少
+    assert queries("") < before["page=1"]
 
 
 # --- 首頁提醒 ---------------------------------------------------------------------------------

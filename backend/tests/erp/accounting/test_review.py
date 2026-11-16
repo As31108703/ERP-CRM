@@ -174,15 +174,31 @@ def test_rounding_and_rare_expense_reasons(
         source_kind="business_event",
         source_event_type="sales.shipment_posted",
     )
+    # 一個很少用的費用類科目（不是尾差科目）
+    [rare_code] = [
+        a["code"]
+        for a in acc_owner.accounts()
+        if a["category"] == "expense"
+        and a["postable"]
+        and not a["archived"]
+        and not a["requires_party"]
+        and "rounding" not in a["system_roles"]
+    ][:1]
+    rare = acc_owner.post_voucher("2026-11-21", [(rare_code, 800, 0), ("cash", 0, 800)])
     data = _review(acc_owner)
-    [group] = data["groups"]
-    reasons = {w["voucher_id"]: [r["code"] for r in w["reasons"]] for w in group["warnings"]}
-    # 尾差科目屬於費用類，一年內只用了 2 次：兩張都有「用不到 3 次」；超過 100 元的另有尾差原因
-    assert reasons == {
-        str(rounding): ["rounding_over_limit", "rare_expense_account"],
-        str(small): ["rare_expense_account"],
+    reasons = {
+        w["voucher_id"]: [r["code"] for r in w["reasons"]]
+        for g in data["groups"]
+        for w in g["warnings"]
     }
-    [over] = [w for w in group["warnings"] if w["voucher_id"] == str(rounding)]
+    # M2：尾差科目不算「一年用不到 3 次」（尾差只看金額是否超過 100 元）；小額尾差可以整批確認
+    assert reasons == {
+        str(rounding): ["rounding_over_limit"],
+        rare: ["manual_voucher", "rare_expense_account"],
+    }
+    [shipment] = [g for g in data["groups"] if g["source_group"] == "shipment"]
+    assert shipment["clean_ids"] == [str(small)]
+    [over] = shipment["warnings"]
     assert "150" in over["reasons"][0]["label"]
 
 
@@ -274,6 +290,30 @@ def test_cross_company_question_hidden(
     )
     assert error(acc_owner.post(REVIEW, {"voucher_ids": [theirs]})) == (404, "record_missing")
     assert acc_owner.ok(acc_owner.get(QUESTIONS))["items"] == []
+
+
+def test_batch_review_skips_vouchers_waiting_on_client(
+    acc_owner: AccUser, bookkeeper: tuple[AccUser, str]
+):
+    """M3：畫面開著時另一位記帳士詢問了其中一張，整批確認不會把它標為已確認。"""
+    boss, _firm_id = bookkeeper
+    lines = [("cash", 100, 0), ("sales_revenue", 0, 100)]
+    asked = acc_owner.post_voucher("2026-11-05", lines)
+    other = acc_owner.post_voucher("2026-11-06", lines)
+    stale = [i["voucher_id"] for g in _review(boss)["groups"] for i in g["warnings"]]
+    assert set(stale) == {asked, other}
+    question = boss.ok(boss.post(QUESTIONS, {"voucher_id": asked, "text": "這是什麼？"}))
+    res = boss.post(REVIEW, {"voucher_ids": stale})
+    assert res.status_code == 200, res.text
+    [warning] = res.json()["warnings"]
+    assert warning["code"] == "review_skipped_question"
+    assert acc_owner.voucher(asked)["doc_no"] in warning["label"]
+    assert acc_owner.voucher(asked)["review_status"] == "question"
+    assert acc_owner.voucher(other)["review_status"] == "reviewed"
+    # 客戶回覆後回到待確認
+    reply = acc_owner.post(f"{QUESTIONS}/{question['result']}/reply", {"text": "是樣品"})
+    assert reply.status_code == 200, reply.text
+    assert acc_owner.voucher(asked)["review_status"] == "pending"
 
 
 def test_accountant_cannot_review_without_permission(

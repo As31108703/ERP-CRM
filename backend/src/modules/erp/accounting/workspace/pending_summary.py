@@ -19,7 +19,8 @@
 
 記帳士客戶清單：匯入時以 `firm.client_hooks.register("accounting", …)` 登記（事務所模組不 import
 會計）；公司沒有啟用 accounting 時是 None。另外登記兩種排序：「截止日最近」（營業稅截止日，
-近的在前）、「待處理最多」（待確認＋入帳失敗＋銀行未對，多的在前）。
+近的在前）、「待處理最多」（待確認＋入帳失敗＋銀行未對，多的在前）；排序值一次算出所有公司
+（幾個批次查詢，不算完整摘要），完整摘要只算顯示的那一頁。
 
 首頁提醒（`reminders(db, company_id, today)`）：營業稅截止前 `VAT_REMIND_DAYS` 天內（含已過期）
 還沒申報時 `{code: "vat_due", label, to}`。
@@ -41,6 +42,7 @@ from src.modules.erp.accounting.vat import periods as vat_periods_calc
 from src.modules.erp.accounting.vat import vat_periods
 from src.modules.erp.accounting.voucher import messages
 from src.modules.erp.accounting.workspace import questions
+from src.modules.erp.common.settings import opening_date
 from src.modules.firm import client_hooks
 from src.platform.context import WorkspaceRow
 
@@ -101,13 +103,57 @@ def today_taipei() -> date:
     return clock.utcnow().astimezone(clock.TAIPEI).date()
 
 
+# 找第一個還沒申報的期別最多往後看幾期（與 `vat.periods.open_from` 相同：10 年）
+_VAT_LOOKAHEAD = 12 * 10
+
+
+def _filed(db: Session, company_ids: list[uuid.UUID]) -> dict[uuid.UUID, set[str]]:
+    """每家公司已申報的期別（一個查詢）。"""
+    out: dict[uuid.UUID, set[str]] = {}
+    for cid, period in db.execute(
+        text(
+            "SELECT company_id, period FROM acc_vat_period"
+            " WHERE company_id = ANY(:ids) AND status = 'filed'"
+        ),
+        {"ids": company_ids},
+    ).all():
+        out.setdefault(cid, set()).add(period)
+    return out
+
+
+def _first_unfiled(opening: date, cycle: str, filed: set[str]) -> str:
+    """開帳日所屬的期別起（`vat.periods.first_period`），第一個不在 `filed` 的期別。"""
+    period = vat_periods_calc.period_of(opening, cycle)
+    for _ in range(_VAT_LOOKAHEAD):
+        if period not in filed:
+            return period
+        period = vat_periods_calc.next_period(period, cycle)
+    return period
+
+
+def _accounting_companies(
+    db: Session, company_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, tuple[str, date]]:
+    """啟用會計的公司的營業稅申報週期與開帳日（一個查詢）。"""
+    rows = db.execute(
+        text(
+            "SELECT w.id, s.vat_cycle, e.opening_date FROM workspace w"
+            " JOIN acc_company_setting s ON s.company_id = w.id"
+            " JOIN erp_company_setting e ON e.company_id = w.id"
+            " WHERE w.id = ANY(:ids) AND :m = ANY(w.modules)"
+        ),
+        {"ids": company_ids, "m": MODULE},
+    ).all()
+    return {cid: (cycle, opening) for cid, cycle, opening in rows}
+
+
 def vat_head(db: Session, company_id: uuid.UUID, today: date) -> dict[str, Any] | None:
-    """第一個還沒申報的營業稅期（從公司的第一期起）。"""
+    """第一個還沒申報的營業稅期（從公司的第一期起；已申報的期別一次查出）。"""
     if db.get(AccSettingRow, company_id) is None:
         return None
     cycle = vat_periods.cycle_of(db, company_id)
-    first = vat_periods_calc.first_period(db, company_id, cycle)
-    period = vat_periods_calc.open_from(db, company_id, first, cycle)
+    opening = opening_date(db, company_id)
+    period = _first_unfiled(opening, cycle, _filed(db, [company_id]).get(company_id, set()))
     head = vat_periods.head(db, company_id, period, today, cycle=cycle)
     head["period_label"] = vat_periods_calc.short_label(period, cycle)
     return head
@@ -227,18 +273,37 @@ def _client_summary(db: Session, company_id: uuid.UUID) -> dict[str, Any] | None
     return asdict(summary(db, company_id))
 
 
-def _deadline(row: dict[str, Any]) -> str | None:
-    data = row.get(HOOK_NAME)
-    vat = data.get("vat") if data else None
-    return vat["due_date"] if vat else None
+def _deadline(db: Session, company_ids: list[uuid.UUID]) -> dict[uuid.UUID, date]:
+    """排序「截止日最近」：每家公司第一個還沒申報的營業稅期的截止日（不算完整摘要，兩個查詢）。"""
+    settings = _accounting_companies(db, company_ids)
+    filed = _filed(db, list(settings))
+    out = {}
+    for cid, (cycle, opening) in settings.items():
+        period = _first_unfiled(opening, cycle, filed.get(cid, set()))
+        out[cid] = vat_periods_calc.due_date(period, cycle)
+    return out
 
 
-def _pending(row: dict[str, Any]) -> int | None:
-    data = row.get(HOOK_NAME)
-    if not data:
-        return None
-    # 多的在前：排序值取負數
-    return -(data["pending_review"] + data["posting_failed"] + data["bank_unmatched"])
+_PENDING_COUNTS = text(
+    """
+    SELECT c.id,
+      (SELECT count(*) FROM acc_voucher v WHERE v.company_id = c.id
+         AND v.status = 'posted' AND v.review_status = 'pending')
+      + (SELECT count(*) FROM acc_posting_log l WHERE l.company_id = c.id
+         AND l.status = 'failed' AND l.attempts > 0)
+      + (SELECT count(*) FROM acc_bank_line b WHERE b.company_id = c.id
+         AND b.status = 'unmatched')
+    FROM unnest(CAST(:ids AS uuid[])) AS c(id)
+    """
+)
+
+
+def _pending(db: Session, company_ids: list[uuid.UUID]) -> dict[uuid.UUID, int]:
+    """排序「待處理最多」：待確認＋入帳失敗＋銀行未對（一個查詢）；多的在前，排序值取負數。"""
+    ids = list(_accounting_companies(db, company_ids))
+    if not ids:
+        return {}
+    return {cid: -int(total) for cid, total in db.execute(_PENDING_COUNTS, {"ids": ids}).all()}
 
 
 client_hooks.register(HOOK_NAME, _client_summary)

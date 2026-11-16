@@ -10,7 +10,8 @@ pending`）的傳票，依來源分成出貨、進貨、門市、成本、撥款
 - `platform_fee_other`：平台新增的扣款項目（傳票帶的提醒，名稱取自登記的提醒）；
 - `rounding_over_limit`：尾差（`rounding` 角色的科目）超過 `checks.ROUNDING_LIMIT` 元；
 - `manual_voucher`：手動輸入的傳票；
-- `rare_expense_account`：費用類科目在這張傳票日期之前一年（含這張）用不到 `RARE_USES` 次。
+- `rare_expense_account`：費用類科目在這張傳票日期之前一年（含這張）用不到 `RARE_USES` 次
+  （尾差角色的科目不算，尾差另有上一條規則）。
 
 每張傳票 `{voucher_id, doc_no, voucher_date, summary, amount, reasons?, actions}`；`actions`
 由呼叫端依身分過濾（`voucher_actions`）。
@@ -18,7 +19,9 @@ pending`）的傳票，依來源分成出貨、進貨、門市、成本、撥款
 **整批確認**（`review(ctx, body)`，命令 `voucher.review`，`accounting:review`）：`{voucher_ids}`
 （1–`REVIEW_MAX` 張），依 id 排序加列鎖（FOR UPDATE）；有任何一張不屬於這家公司 404
 `record_missing`，還沒過帳 409 `voucher_not_posted`。只改 `review_status = reviewed` 與確認欄位
-（確認者、時間、事務所），已確認的不變。稽核紀錄記下傳票 id（以記帳士身分操作時有事務所）。
+（確認者、時間、事務所），已確認的不變；正在等客戶回覆（`question`，例如畫面開著時另一位記帳士
+詢問了）的不確認，寫入回應的 `warnings` 加 `review_skipped_question` 說明哪幾張略過。
+稽核紀錄記下傳票 id（以記帳士身分操作時有事務所）。
 """
 
 import uuid
@@ -43,7 +46,7 @@ from src.modules.erp.accounting.recon import bank_resolve, fees, payout_match
 from src.modules.erp.accounting.vat import input_import
 from src.modules.erp.accounting.voucher import messages
 from src.modules.erp.accounting.voucher.entity import VoucherRow
-from src.modules.erp.common import docs, routes
+from src.modules.erp.common import docs, notices, routes
 from src.platform import audit
 from src.platform.context import CommandContext
 
@@ -62,6 +65,8 @@ VOUCHER_PATH = "/erp/accounting/vouchers"
 ROUNDING_OVER = "rounding_over_limit"
 MANUAL_VOUCHER = "manual_voucher"
 RARE_EXPENSE = "rare_expense_account"
+# 整批確認時略過正在等客戶回覆的傳票（寫入回應的 `warnings`）
+WAITING_SKIPPED = "review_skipped_question"
 
 
 @dataclass(frozen=True)
@@ -109,12 +114,18 @@ def group_of(voucher: VoucherRow) -> Group:
 # --- 警示 -------------------------------------------------------------------------------------
 
 
-def _rounding(db: Session, company_id: uuid.UUID, ids: list[uuid.UUID]) -> dict[uuid.UUID, int]:
-    """每張傳票記在尾差科目（含細項）的金額。"""
+def _rounding_accounts(db: Session, company_id: uuid.UUID) -> list[uuid.UUID]:
+    """尾差角色（`rounding`）的科目與它的細項。"""
     role = coa.role_map(db, company_id).get("rounding")
-    if role is None:
+    return common.Chart(db, company_id).expand([role]) if role is not None else []
+
+
+def _rounding(
+    db: Session, company_id: uuid.UUID, ids: list[uuid.UUID], accounts: list[uuid.UUID]
+) -> dict[uuid.UUID, int]:
+    """每張傳票記在尾差科目（含細項）的金額。"""
+    if not accounts:
         return {}
-    accounts = common.Chart(db, company_id).expand([role])
     rows = db.execute(
         text(
             "SELECT voucher_id, sum(debit + credit) FROM acc_voucher_line"
@@ -139,14 +150,24 @@ _RARE = text(
     JOIN acc_voucher v ON v.company_id = l.company_id AND v.id = l.voucher_id
     JOIN acc_account a ON a.company_id = l.company_id AND a.id = l.account_id
     WHERE l.company_id = :c AND l.voucher_id = ANY(:v) AND a.category = :expense
+      AND NOT (l.account_id = ANY(:skip))
     ORDER BY l.voucher_id, l.seq
     """
 )
 
 
-def _rare(db: Session, company_id: uuid.UUID, ids: list[uuid.UUID]) -> dict[uuid.UUID, list[str]]:
+def _rare(
+    db: Session, company_id: uuid.UUID, ids: list[uuid.UUID], skip: list[uuid.UUID]
+) -> dict[uuid.UUID, list[str]]:
+    """費用類科目一年內用不到 `RARE_USES` 次。尾差科目不算（沒有人選它，金額另有尾差的規則）。"""
     out: dict[uuid.UUID, list[str]] = defaultdict(list)
-    params = {"c": company_id, "v": ids, "window": RARE_WINDOW_DAYS, "expense": EXPENSE}
+    params = {
+        "c": company_id,
+        "v": ids,
+        "window": RARE_WINDOW_DAYS,
+        "expense": EXPENSE,
+        "skip": skip,
+    }
     for vid, name, uses in db.execute(_RARE, params).all():
         if uses < RARE_USES and name not in out[vid]:
             out[vid].append(name)
@@ -225,8 +246,9 @@ def pending_vouchers(db: Session, company_id: uuid.UUID, period: str) -> list[Vo
 def groups(db: Session, company_id: uuid.UUID, period: str) -> list[dict[str, Any]]:
     vouchers = pending_vouchers(db, company_id, period)
     ids = [v.id for v in vouchers]
-    rounding = _rounding(db, company_id, ids) if ids else {}
-    rare = _rare(db, company_id, ids) if ids else {}
+    rounding_accounts = _rounding_accounts(db, company_id) if ids else []
+    rounding = _rounding(db, company_id, ids, rounding_accounts) if ids else {}
+    rare = _rare(db, company_id, ids, rounding_accounts) if ids else {}
     amounts = _amounts(db, company_id, ids) if ids else {}
     by_group: dict[str, dict[str, Any]] = {}
     for v in vouchers:
@@ -323,8 +345,13 @@ def review(ctx: CommandContext, body: dict[str, Any]) -> None:
         raise Problem(409, "voucher_not_posted", "有傳票還沒過帳，過帳之後才能確認")
     reviewer = docs.account_id(ctx)
     changed: list[str] = []
+    waiting: list[str] = []
     for row in rows:
         if row.review_status == messages.REVIEWED:
+            continue
+        if row.review_status == messages.QUESTION:
+            # 正在等客戶回覆（畫面開著時被詢問）：不確認，回覆後回到待確認再看
+            waiting.append(row.doc_no or str(row.id))
             continue
         row.review_status = messages.REVIEWED
         row.reviewed_by = reviewer
@@ -341,5 +368,15 @@ def review(ctx: CommandContext, body: dict[str, Any]) -> None:
             "voucher_ids": {"from": None, "to": [str(i) for i in ids]},
             "review_status": {"from": None, "to": messages.REVIEWED},
             "reviewed": {"from": None, "to": changed},
+            "skipped_waiting": {"from": None, "to": waiting},
         },
     )
+    if waiting:
+        notices.add(
+            ctx,
+            notices.warning(
+                WAITING_SKIPPED,
+                f"{'、'.join(waiting)} 正在等客戶回覆，這次沒有確認；客戶回覆後會回到待確認",
+                voucher_doc_nos=waiting,
+            ),
+        )

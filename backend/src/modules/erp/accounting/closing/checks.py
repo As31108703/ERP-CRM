@@ -373,6 +373,11 @@ def _suspense(ledger: _Ledger) -> list[Reason]:
     ]
 
 
+def numbers_blocking(db: Session, company_id: uuid.UUID | str, yyyymm: str) -> bool:
+    """第 7 步是否擋下結帳：`numbers` 的原因只有試算不平衡是必須的，其他都是提醒。"""
+    return _trial_balance(db, _key(company_id), yyyymm) is not None
+
+
 def numbers(
     db: Session, company_id: uuid.UUID | str, yyyymm: str, *, modules: tuple[str, ...]
 ) -> list[Reason]:

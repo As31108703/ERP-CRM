@@ -37,7 +37,7 @@ def _books(owner: AccUser) -> str:
     body = owner.voucher_body(
         "2026-11-05",
         [("cash", 12345, 0), ("ap", 0, 12345, supplier)],
-        summary="=HYPERLINK(\"x\") 進貨",
+        summary='=HYPERLINK("x") 進貨',
     )
     body["lines"][1]["invoice_no"] = "AB12345678"
     voucher_id = owner.create_doc(VOUCHERS, body)
@@ -97,7 +97,9 @@ def test_account_balances_xlsx(acc_owner: AccUser, erp_app: TestClient, prod_eng
     sheet = load_workbook(io.BytesIO(res.content)).active
     assert sheet is not None
     values = [list(r) for r in sheet.iter_rows(values_only=True)]
-    header_at = next(i for i, r in enumerate(values) if r[:5] == ["科目", "期初", "借方", "貸方", "期末"])
+    header_at = next(
+        i for i, r in enumerate(values) if r[:5] == ["科目", "期初", "借方", "貸方", "期末"]
+    )
     body = values[header_at + 1 :]
     cash_code = acc_owner.role_account("cash")["code"]
     [cash] = [r for r in body if isinstance(r[0], str) and r[0].startswith(f"{cash_code} ")]
