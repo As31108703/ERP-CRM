@@ -2,9 +2,11 @@
 
 - history 只取引導步驟用到的 action，且 `seq > started_version`（正式模式的版本就是 seq）；
 - result 所指的紀錄以 id 查詢目前的狀態：公司本身、這家公司的邀請、crm 紀錄（客戶、供應商）、
-  商品（型別與是否封存）、BOM（狀態），以及登記過的單據（`docs.doc_tables()`，帶 `status` 與
-  是否已生效 `active`）；出貨單所屬的訂單、完工入庫單所屬的工單一併查出（`order_id`、
-  `work_order_id`），判定「訂單全部出貨」「工單已完工」；進貨單另帶明細的商品型別（`item_types`）；
+  商品（型別與是否封存）、BOM（狀態）、會計的銀行帳戶（是否封存）與傳票（狀態），以及登記過的
+  單據（`docs.doc_tables()`，帶 `status` 與是否已生效 `active`）；出貨單所屬的訂單、完工入庫單
+  所屬的工單一併查出（`order_id`、`work_order_id`），判定「訂單全部出貨」「工單已完工」；
+  進貨單另帶明細的商品型別（`item_types`）；
+- 期初餘額看現在的狀態（`facts["acc_opening"]`：已過帳、沒有期初餘額或草稿），沖回後就不算完成；
 - `cost_close_hint`：今天所在月份晚於開帳月、而開帳月還沒結算時為 true，只是提示，不列入完成條件。
 """
 
@@ -18,6 +20,9 @@ from src.core import clock
 from src.modules.company.entity import MODULE as COMPANY_MODULE
 from src.modules.company.entity import InvitationRow
 from src.modules.crm.entity import CrmRecordRow
+from src.modules.erp.accounting.coa.entity import AccBankAccountRow
+from src.modules.erp.accounting.opening import service as acc_opening
+from src.modules.erp.accounting.voucher.entity import VoucherRow
 from src.modules.erp.common import docs
 from src.modules.erp.costing import api as costing_api
 from src.modules.erp.costing.compute import month_of
@@ -36,9 +41,9 @@ from src.platform.events import TAIPEI
 
 _ACTIONS = tuple(
     sorted(
-        {s.action for s in PRODUCTION_SETUP_STEPS}
-        | {s.action for v in PRODUCTION_SETUP_VARIANTS.values() for s in v.values()}
-        | {s.action for f in PRODUCTION_FLOWS.values() for s in f.steps}
+        {a for s in PRODUCTION_SETUP_STEPS for a in s.actions}
+        | {a for v in PRODUCTION_SETUP_VARIANTS.values() for s in v.values() for a in s.actions}
+        | {a for f in PRODUCTION_FLOWS.values() for s in f.steps for a in s.actions}
     )
 )
 # 單據之間的關聯欄位：查出這些欄位所指的單據（例如出貨單 → 訂單）
@@ -134,6 +139,7 @@ def _records(
     )
     for bom_id, status in boms:
         records[str(bom_id)] = {"id": str(bom_id), "kind": _BOM_KIND, "status": status}
+    _accounting_records(db, workspace, ids, records)
     found = _docs(db, workspace, ids)
     _receipt_item_types(db, workspace, found)
     linked = {
@@ -145,6 +151,44 @@ def _records(
     records.update(_docs(db, workspace, sorted(linked)))
     records.update(found)
     return records
+
+
+def _accounting_records(
+    db: Session, workspace: WorkspaceRow, ids: list[uuid.UUID], records: dict[str, dict[str, Any]]
+) -> None:
+    """會計的紀錄：銀行帳戶（是否封存）與傳票（狀態，例如開帳傳票）。"""
+    if "accounting" not in workspace.modules:
+        return
+    banks = db.exec(
+        select(AccBankAccountRow.id, AccBankAccountRow.archived_at).where(
+            AccBankAccountRow.company_id == workspace.id, col(AccBankAccountRow.id).in_(ids)
+        )
+    )
+    for bank_id, archived_at in banks:
+        records[str(bank_id)] = {
+            "id": str(bank_id),
+            "kind": AccBankAccountRow.__tablename__,
+            "archived": archived_at is not None,
+        }
+    vouchers = db.exec(
+        select(VoucherRow.id, VoucherRow.status).where(
+            VoucherRow.company_id == workspace.id, col(VoucherRow.id).in_(ids)
+        )
+    )
+    for voucher_id, status in vouchers:
+        records[str(voucher_id)] = {
+            "id": str(voucher_id),
+            "kind": VoucherRow.__tablename__,
+            "status": status,
+        }
+
+
+def _facts(db: Session, workspace: WorkspaceRow) -> dict[str, Any]:
+    """完成條件要看的目前狀態（不是 history 指到的某一筆紀錄）：期初餘額的狀態。"""
+    if "accounting" not in workspace.modules:
+        return {}
+    state, _voucher = acc_opening.state_of(db, workspace.id)
+    return {"acc_opening": state}
 
 
 def _receipt_item_types(
@@ -196,6 +240,7 @@ def view(db: Session, workspace: WorkspaceRow) -> dict[str, Any]:
         records,
         history,
         (COMPANY_MODULE,),
+        _facts(db, workspace) if guided else None,
     )
     out["cost_close_hint"] = cost_close_hint(db, workspace)
     return out

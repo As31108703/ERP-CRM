@@ -18,6 +18,9 @@ from src.modules.crm.service import CONFIRMED as QUOTE_CONFIRMED
 
 # 載入正式版命令的宣告（PRODUCTION_FLOWS 的 module 由命令表推導）
 from src.modules.erp import routers as _erp_routers  # noqa: F401
+from src.modules.erp.accounting.coa.entity import AccBankAccountRow
+from src.modules.erp.accounting.opening.service import POSTED as OPENING_POSTED
+from src.modules.erp.accounting.opening.service import SKIPPED as OPENING_SKIPPED
 from src.modules.erp.common.docs import POSTED
 from src.modules.erp.manufacturing.boms import ACTIVE as BOM_ACTIVE
 from src.modules.erp.manufacturing.work_orders import CLOSED as WO_CLOSED
@@ -32,6 +35,9 @@ from src.modules.services import router as services_router
 from src.modules.services.service import ACCEPTED, DELIVERABLE
 from src.modules.wallets import router as wallets_router
 from src.platform import commands
+
+# 銀行帳戶紀錄的種類（`guide.production` 查出的紀錄帶這個 kind）
+ACC_BANK_KIND = AccBankAccountRow.__tablename__
 
 World = dict[str, Any]
 Record = dict[str, Any]
@@ -71,6 +77,12 @@ class GuideStep:
     done: Done
     # 步驟附帶的範例檔下載網址（例如門市銷售匯入）；沒有時不輸出
     sample: str | None = None
+    # 也算這一步的其他命令（例如期初餘額的「沒有期初餘額」）；完成條件一樣由 done 判定
+    also: tuple[str, ...] = ()
+
+    @property
+    def actions(self) -> tuple[str, ...]:
+        return (self.action, *self.also)
 
 
 @dataclass(frozen=True)
@@ -84,9 +96,19 @@ class GuideFlow:
 
 
 def _step(
-    id: str, action: str, kind: str, title: str, body: str, done: Done, sample: str | None = None
+    id: str,
+    action: str,
+    kind: str,
+    title: str,
+    body: str,
+    done: Done,
+    sample: str | None = None,
+    also: tuple[str, ...] = (),
 ) -> GuideStep:
-    return GuideStep(id, action, module_of(action), kind, title, body, done, sample)
+    for other in also:
+        # 同一步的命令必須屬於同一個模組
+        assert module_of(other) == module_of(action), (action, other)
+    return GuideStep(id, action, module_of(action), kind, title, body, done, sample, also)
 
 
 # --- 完成條件 ---------------------------------------------------------------------------------
@@ -251,6 +273,17 @@ def _bom_active(_world: World, bom: Record) -> bool:
     return bom.get("kind") == "mfg_bom" and bom.get("status") == BOM_ACTIVE
 
 
+def _bank_account_open(_world: World, bank: Record) -> bool:
+    """這個銀行帳戶目前沒有封存。"""
+    return bank.get("kind") == ACC_BANK_KIND and not bank.get("archived")
+
+
+def _opening_settled(world: World, _record: Record) -> bool:
+    """期初餘額已處理：開帳傳票已過帳（且沒有沖回），或選了「沒有期初餘額」。
+    看的是現在的狀態（`world["acc_opening"]`，由 `guide.production` 查出），沖回後就不算。"""
+    return world.get("acc_opening") in (OPENING_POSTED, OPENING_SKIPPED)
+
+
 def _collection(name: str) -> Done:
     def done(_world: World, record: Record) -> bool:
         return record.get("collection") == name
@@ -294,6 +327,8 @@ def _shipment_completes_order(world: World, shipment: Record) -> bool:
 # （細部設計子專案 2 §5.15「依範本需要的才出現」）。kind 是前端的路由名稱。
 # `bom` 屬於製造模組，只在啟用製造時出現；啟用製造的公司，`item` 改用
 # PRODUCTION_SETUP_VARIANTS 的版本（要同時有原料與製成品）。
+# `acc_bank`、`acc_opening` 屬於會計模組，只在啟用會計時出現，排在最後；`acc_opening` 的
+# 「沒有期初餘額」（`acc_opening.skip`）也算，完成與否看期初餘額現在的狀態。
 
 PRODUCTION_SETUP_STEPS: tuple[GuideStep, ...] = (
     _step(
@@ -343,6 +378,25 @@ PRODUCTION_SETUP_STEPS: tuple[GuideStep, ...] = (
         "建立並啟用一個 BOM",
         "到 BOM 頁替製成品設定需要哪些原料、各要多少，儲存後按「啟用 BOM」。",
         _bom_active,
+    ),
+    # 會計（子專案 3）：只在啟用 accounting 時出現，接在進銷存的設定步驟之後
+    _step(
+        "acc_bank",
+        "bank_account.create",
+        "erp-acc-bank-accounts",
+        "新增第一個銀行帳戶",
+        "到銀行帳戶頁填好銀行代碼與帳號，之後的收付款與銀行對帳都會用到；系統會自動建好對應的科目。",
+        _bank_account_open,
+    ),
+    _step(
+        "acc_opening",
+        "acc_opening.post",
+        "erp-acc-opening",
+        "完成期初餘額",
+        "到期初餘額頁輸入開帳日的現金、銀行、還沒收的錢與還沒付的錢後過帳；"
+        "從今天才開始記帳的話，選「從今天開始，沒有期初餘額」也可以。",
+        _opening_settled,
+        also=("acc_opening.skip",),
     ),
 )
 
