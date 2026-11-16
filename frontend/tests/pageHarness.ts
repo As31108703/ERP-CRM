@@ -5,7 +5,7 @@ import type { Component } from "vue";
 import { createMemoryHistory, createRouter } from "vue-router";
 import type { Workbench, WorkspaceSnapshot } from "../src/api/types";
 import { useWorkspaceStore } from "../src/stores/workspace";
-import { quiet } from "./quiet";
+import { quiet, trackNavigation } from "./quiet";
 
 /** 測試用工作區：未指定的集合給空陣列。 */
 export function workspace(over: Partial<WorkspaceSnapshot> = {}): WorkspaceSnapshot {
@@ -69,6 +69,7 @@ export async function mountPage(
       { path: "/:rest(.*)*", component: { render: () => null } },
     ],
   });
+  trackNavigation(router);
   await router.push({ path: `/m/${opts.module ?? "sales"}`, query: opts.query ?? {} });
   await router.isReady();
 

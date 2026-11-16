@@ -6,7 +6,7 @@ import App from "../src/App.vue";
 import { setCompanyId, setMode, setSession, setSessionId } from "../src/api/client";
 import { createAppRouter } from "../src/router";
 import { json } from "./overviewHarness";
-import { busy, quiet } from "./quiet";
+import { quiet, resetBusy, trackNavigation } from "./quiet";
 // 先載入延遲載入的帳號頁，路由切換時不必等模組轉譯
 import "../src/modules/auth/AcceptInvitePage.vue";
 import "../src/modules/auth/AccountSettingsPage.vue";
@@ -68,21 +68,29 @@ export function prodView(companyId = C1, csrf = "csrf-view") {
   };
 }
 
-export type Handler = (url: string, init: RequestInit) => Response | Promise<Response> | undefined;
+export type Handler = (url: string, init: RequestInit) => Response | Promise<Response | undefined> | undefined;
+
+const heldResponses = new WeakSet<Promise<unknown>>();
+
+/**
+ * 測「讀取中」畫面時故意先不回應的請求：handler 回傳 `hold(promise)`。等畫面跟上（`settle`）時
+ * 不等這種請求；其他還沒回應的請求一律等到回應被讀完（或到上限）。
+ */
+export function hold<T>(promise: Promise<T>): Promise<T> {
+  heldResponses.add(promise);
+  return promise;
+}
 
 /** 依網址回應；`routes` 沒有處理的網址一律 404 not_found。回傳 fetch 的 mock 以便檢查請求。 */
 export function stubApi(routes: Record<string, Handler | unknown>): Mock {
-  busy.inflight = 0;
+  const pending = resetBusy("requests");
   const fn = vi.fn(async (url: string, init: RequestInit = {}) => {
     // 請求送出到前端讀完回應內容才算完成（讀內容也是非同步，機器忙時會晚好幾輪）
-    busy.inflight += 1;
-    let open = true;
-    const finish = () => {
-      if (open) busy.inflight -= 1;
-      open = false;
-    };
+    const token = {};
+    pending.add(token);
+    const finish = () => pending.delete(token);
     try {
-      const res = await respond(url, init);
+      const res = await respond(url, init, finish);
       for (const method of ["json", "text", "blob", "arrayBuffer"] as const) {
         const read = res[method].bind(res) as () => Promise<unknown>;
         Object.defineProperty(res, method, { value: () => read().finally(finish) });
@@ -93,12 +101,15 @@ export function stubApi(routes: Record<string, Handler | unknown>): Mock {
       throw err;
     }
   });
-  const respond = async (url: string, init: RequestInit) => {
+  const respond = async (url: string, init: RequestInit, onHold: () => void) => {
     const key = `${(init.method ?? "GET").toUpperCase()} ${url}`;
     const entry = key in routes ? routes[key] : routes[url];
     if (entry === undefined) return json(404, { error: { code: "not_found", message: "找不到資源" } });
     if (typeof entry === "function") {
-      const res = await (entry as Handler)(url, init);
+      const out = (entry as Handler)(url, init);
+      // 故意先不回應的請求不算「進行中」（回應後的讀取也不再計算）
+      if (out instanceof Promise && heldResponses.has(out)) onHold();
+      const res = await out;
       if (res) return res;
       return json(404, { error: { code: "not_found", message: "找不到資源" } });
     }
@@ -134,7 +145,6 @@ export function resetClient(): void {
 
 export async function mountApp(path: string) {
   const router = createAppRouter(createMemoryHistory());
-  busy.navigating = 0;
   trackNavigation(router);
   const wrapper = mount(App, { global: { plugins: [router] }, attachTo: document.body });
   await router.push(path);
@@ -142,24 +152,13 @@ export async function mountApp(path: string) {
   return { wrapper, router };
 }
 
-/** 換頁（含 RouterLink 與頁面自己呼叫的 push／replace）期間算「還在忙」。 */
-function trackNavigation(router: ReturnType<typeof createAppRouter>): void {
-  for (const method of ["push", "replace"] as const) {
-    const go = router[method].bind(router) as (...args: unknown[]) => Promise<unknown>;
-    router[method] = ((...args: unknown[]) => {
-      busy.navigating += 1;
-      return go(...args).finally(() => (busy.navigating -= 1));
-    }) as (typeof router)[typeof method];
-  }
-}
-
 /** 等路由守衛、延遲載入的元件與後續請求都完成（見 `quiet.ts`）。 */
 export const settle = quiet;
 
 /** 等條件成立（例如防抖之後送出的請求、讀檔後的訊息）；逾時就讓條件的斷言直接失敗。 */
 export async function waitFor(cond: () => boolean, limitMs = 4000): Promise<void> {
-  const deadline = Date.now() + limitMs;
-  while (!cond() && Date.now() < deadline) {
+  const deadline = performance.now() + limitMs;
+  while (!cond() && performance.now() < deadline) {
     await flushPromises();
     await new Promise((r) => setTimeout(r, 10));
   }

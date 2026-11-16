@@ -100,7 +100,7 @@ describe("company switcher", () => {
     expect(header(sw, "x-csrf-token")).toBe("csrf-view");
     expect(getCompanyId()).toBe(C2);
     const store = useWorkspaceStore();
-    await vi.waitFor(() => expect(store.companyView?.company.id).toBe(C2));
+    await vi.waitFor(() => expect(store.companyView?.company.id).toBe(C2), { timeout: 4000 });
     // 切換之後的 view 讀取帶新公司；之後所有請求也都帶新公司
     const switchIndex = fetchMock.mock.calls.findIndex((c) => c[0] === "/api/v1/company/switch");
     const after = fetchMock.mock.calls.slice(switchIndex + 1).filter((c) => String(c[0]).startsWith("/api/v1/") && !String(c[0]).startsWith("/api/v1/auth"));

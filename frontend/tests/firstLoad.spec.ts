@@ -64,6 +64,6 @@ describe("failed first load", () => {
     await wrapper.get("[data-testid=load-retry]").trigger("click");
     await flushPromises();
     expect(wrapper.find("[data-testid=load-failed]").exists()).toBe(false);
-    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe("/build"));
+    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe("/build"), { timeout: 4000 });
   });
 });

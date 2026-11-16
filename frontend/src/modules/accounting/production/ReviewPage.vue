@@ -144,7 +144,7 @@ watch(
     </label>
     <PlainError :error="loadError" testid="review-load-error" />
     <p v-if="notice" class="ppage__ok" role="status" data-testid="review-ok">{{ notice }}</p>
-    <p v-for="w in warnings" :key="w.code" class="ppage__error" role="alert" :data-testid="`review-response-warning-${w.code}`">{{ w.label }}</p>
+    <p v-for="w in warnings" :key="w.code" class="acc-review__note" role="status" :data-testid="`review-response-warning-${w.code}`">{{ w.label }}</p>
     <PlainError :error="error" testid="review-error" />
 
     <template v-if="data">
@@ -293,5 +293,12 @@ watch(
   .review-bulk .btn {
     flex: 1;
   }
+}
+/* 回應裡的提醒（例如有傳票在等客戶回覆）：不是錯誤，用中性的提示樣式 */
+.acc-review__note {
+  margin: 0;
+  padding: 8px 12px;
+  border-left: 3px solid var(--line-strong, var(--ink-dim));
+  background: color-mix(in srgb, var(--ink-dim) 8%, transparent);
 }
 </style>

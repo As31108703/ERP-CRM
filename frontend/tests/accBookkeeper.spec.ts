@@ -283,6 +283,10 @@ describe("voucher review", () => {
     await settle();
     expect(wrapper.get("[data-testid=review-ok]").text()).toBe("出貨（後端）：已確認 1 張。");
     expect(wrapper.get("[data-testid=review-response-warning-review_skipped_question]").text()).toBe("JV-v2 正在等客戶回覆，這次沒有確認（後端）");
+    // 不是錯誤：中性提示，不用警示角色
+    const note = wrapper.get("[data-testid=review-response-warning-review_skipped_question]");
+    expect(note.attributes("role")).toBe("status");
+    expect(note.classes()).not.toContain("ppage__error");
   });
 
   it("a warned voucher is confirmed with its own backend action", async () => {

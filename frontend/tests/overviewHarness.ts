@@ -5,6 +5,7 @@ import type { Component } from "vue";
 import { createMemoryHistory, createRouter } from "vue-router";
 import type { Workbench, WorkspaceSnapshot } from "../src/api/types";
 import { useWorkspaceStore } from "../src/stores/workspace";
+import { trackNavigation } from "./quiet";
 
 /**
  * 掛載工作總覽元件：寫入 view／workbench，`store.run` 換成 spy，路由用記憶體歷程。
@@ -27,6 +28,7 @@ export async function mountOverview(
     history: createMemoryHistory(),
     routes: [{ path: "/:rest(.*)*", component: { render: () => null } }],
   });
+  trackNavigation(router);
   await router.push(opts.path ?? "/overview");
   await router.isReady();
 

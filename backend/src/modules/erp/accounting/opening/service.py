@@ -988,6 +988,7 @@ def update_open_item(
         role,
     )
     item = _locked_item(ctx, item_id, "修改")
+    before = _item_snapshot(item)
     item.account_id = values.account_id
     item.side = values.side
     item.dc = values.dc
@@ -1001,17 +1002,36 @@ def update_open_item(
     item.original_amount = values.original
     ctx.db.add(item)
     ctx.db.flush()
+    after = _item_snapshot(item)
+    changes = {k: {"from": before[k], "to": after[k]} for k in before if before[k] != after[k]}
+    # acc_open_item 不是自動稽核的資料表：改了哪些欄位（前後的值）記在開帳的稽核紀錄
+    audit.note(
+        ctx,
+        target_kind="acc_opening",
+        target_id=str(item_id),
+        changes=changes,
+    )
+
+
+def _item_snapshot(item: OpenItemRow) -> dict[str, Any]:
+    """稽核用的期初未沖項目內容（修改記前後、移除記移除前的值）。"""
+    return {
+        "doc_no": item.doc_no,
+        "doc_date": item.doc_date.isoformat(),
+        "due_date": item.due_date.isoformat() if item.due_date is not None else None,
+        "invoice_no": item.invoice_no,
+        "amount": item.amount,
+        "original_amount": item.original_amount,
+        "party_kind": item.party_kind,
+        "party_id": str(item.party_id) if item.party_id is not None else None,
+        "account_id": str(item.account_id),
+    }
 
 
 def delete_open_item(ctx: CommandContext, item_id: uuid.UUID) -> None:
     """移除期初未沖項目（開帳傳票還沒過帳、也沒有被沖過的才可以；稽核記下移除的內容）。"""
     item = _locked_item(ctx, item_id, "移除")
-    removed = {
-        "doc_no": item.doc_no,
-        "doc_date": item.doc_date.isoformat(),
-        "amount": item.amount,
-        "party_id": str(item.party_id) if item.party_id is not None else None,
-    }
+    removed = _item_snapshot(item)
     try:
         with ctx.db.begin_nested():
             ctx.db.delete(item)

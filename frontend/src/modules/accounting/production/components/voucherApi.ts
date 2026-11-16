@@ -58,9 +58,18 @@ export function fetchOpeningItems(): Promise<{ items: OpeningItemOut[]; create_a
   return get(VOUCHER_API.openingItems);
 }
 
-/** 新增或修改傳票時可以選的期別（第一個 `""` 是跟傳票日期同一個月，之後是決算調整期），後端給。 */
-export async function fetchPostingPeriods(): Promise<{ value: string; label: string }[]> {
-  const res = await get<{ items?: { value: string; label: string }[] }>(VOUCHER_API.postingPeriods);
+/**
+ * 新增或修改傳票時可以選的期別（第一個 `""` 是跟傳票日期同一個月，之後是決算調整期），後端給。
+ * 決算調整期帶 `voucher_date`：傳票日期固定是那個會計年度的最後一天。
+ */
+export interface PostingPeriodOption {
+  value: string;
+  label: string;
+  voucher_date?: string | null;
+}
+
+export async function fetchPostingPeriods(): Promise<PostingPeriodOption[]> {
+  const res = await get<{ items?: PostingPeriodOption[] }>(VOUCHER_API.postingPeriods);
   return res.items ?? [];
 }
 

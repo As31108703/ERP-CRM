@@ -74,7 +74,7 @@ async function act(e: CompanyEngagement, op: "accept" | "decline" | "end"): Prom
 
 <template>
   <div class="ppage" data-testid="page-engagements">
-    <PageHead code="COMPANY · BOOKKEEPING" title="委任記帳" lead="請記帳事務所幫你記帳。事務所會以「記帳士」的身分進入公司，只能查看資料與操作紀錄。" />
+    <PageHead code="COMPANY · BOOKKEEPING" title="委任記帳" lead="請記帳事務所幫你記帳。事務所會以「記帳士」的身分進入公司，處理記帳、收付款與對帳、月結年結與營業稅申報。" />
     <p v-if="loadError" class="ppage__error" role="alert">{{ loadError }}</p>
     <p v-if="error" class="ppage__error" role="alert" data-testid="engagements-error">{{ error }}</p>
 

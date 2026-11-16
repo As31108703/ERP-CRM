@@ -10,6 +10,7 @@ import {
   C2,
   callsTo,
   header,
+  hold,
   mountApp,
   PROD_HEALTH,
   prodView,
@@ -377,7 +378,7 @@ describe("mode switch", () => {
       "/api/v1/workspace/view": () => {
         if (first) {
           first = false;
-          return slow;
+          return hold(slow);
         }
         return json(200, prodView(C2, "csrf-c2-view"));
       },

@@ -376,7 +376,9 @@ SAME_MONTH_LABEL = "跟傳票日期同一個月"
 
 def posting_period_options(ctx: CommandContext) -> list[dict[str, str]]:
     """新增或修改傳票時可以選的期別 `[{value, label}]`：第一個是 `""`（跟傳票日期同一個月），
-    之後是還沒鎖定的決算調整期 `yyyy13`（開帳年度到今天所屬的會計年度，新的在前）。"""
+    之後是還沒鎖定的決算調整期 `yyyy13`（開帳年度到今天所屬的會計年度，新的在前）。
+    決算調整期另帶 `voucher_date`：傳票日期固定是那個會計年度的最後一天（與服務層存檔時的
+    日期相同），前端選了就不讓使用者選日期，直接送這一天。"""
     company_id = ctx.require_workspace().id
     today = clock.utcnow().astimezone(clock.TAIPEI).date()
     first = acc_settings.fiscal_year_of(ctx.db, company_id, opening_date(ctx.db, company_id))
@@ -385,7 +387,14 @@ def posting_period_options(ctx: CommandContext) -> list[dict[str, str]]:
     for fiscal_year in range(last, first - 1, -1):
         adj = periods.adjustment_period(fiscal_year)
         if not periods.is_locked(ctx.db, company_id, adj):
-            out.append({"value": adj, "label": messages.month_label(adj)})
+            _, year_end = acc_settings.year_range(ctx.db, company_id, fiscal_year)
+            out.append(
+                {
+                    "value": adj,
+                    "label": messages.month_label(adj),
+                    "voucher_date": year_end.isoformat(),
+                }
+            )
     return out
 
 

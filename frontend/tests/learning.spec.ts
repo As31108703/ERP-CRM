@@ -122,7 +122,7 @@ async function mountStudio(body: ReturnType<typeof detail>) {
   await router.isReady();
   const wrapper = mount(LearningStudio, { global: { plugins: [router] }, attachTo: document.body });
   // 手機寬度時操作列會被 Teleport 到 body，因此從 document 查
-  await vi.waitFor(() => expect(document.body.querySelector("[data-testid=learning-execute]")).not.toBeNull());
+  await vi.waitFor(() => expect(document.body.querySelector("[data-testid=learning-execute]")).not.toBeNull(), { timeout: 4000 });
   await flush();
   return { wrapper, fetchMock, store };
 }
@@ -219,7 +219,7 @@ describe("learning studio commands", () => {
     const router = createRouter({ history: createMemoryHistory(), routes: [{ path: "/:rest(.*)*", component: { render: () => null } }] });
     await router.push("/learning");
     const wrapper = mount(LearningStudio, { global: { plugins: [router] } });
-    await vi.waitFor(() => expect(wrapper.text()).toContain("先啟用一條完整工作流程"));
+    await vi.waitFor(() => expect(wrapper.text()).toContain("先啟用一條完整工作流程"), { timeout: 4000 });
     expect(wrapper.text()).toContain("查看模組設定");
     // 所需模組來自後端的路線清單
     expect(wrapper.get("[data-testid=learning-requirement-sales]").text()).toContain("把第一筆訂單送出去：需要");

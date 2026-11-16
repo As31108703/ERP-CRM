@@ -9,7 +9,7 @@ from sqlalchemy import Engine, text
 from sqlmodel import Session
 
 from src.modules.erp.accounting import consistency
-from tests.erp.accounting.helpers import OPENING, OPENING_ITEMS, VOUCHERS, AccUser
+from tests.erp.accounting.helpers import OPENING, OPENING_ITEMS, RECEIPTS, VOUCHERS, AccUser
 from tests.erp.helpers import ERP_SETTINGS, OPENINGS, add_member
 from tests.prod_helpers import TAX_IDS
 
@@ -524,6 +524,73 @@ def test_open_item_edit_and_delete(acc_owner: AccUser, erp_app: TestClient, prod
     assert acc_owner.post(f"{OPENING}/reverse", {"reason": "重來"}).status_code == 200
     assert acc_owner.send("DELETE", path).status_code == 200
     assert _listing(acc_owner)["items"] == []
+
+
+def _opening_audit(engine: Engine, item_id: str) -> list[dict[str, Any]]:
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT changes FROM audit_log WHERE target_kind = 'acc_opening'"
+                " AND target_id = :i ORDER BY id"
+            ),
+            {"i": item_id},
+        ).all()
+    return [r.changes for r in rows]
+
+
+def test_open_item_edit_and_remove_are_audited(acc_owner: AccUser, prod_engine: Engine):
+    """Fix round 1 M-1／M-5：修改期初未沖項目記下改了哪些欄位的前後值；移除記下移除前的內容。"""
+    _books(acc_owner, stock=False)
+    customer = acc_owner.create_customer("好客商行")
+    item_id = acc_owner.add_opening_item("receivable", customer, 10500, doc_no="SO-0901")
+    item_id = item_id.json()["result"]
+    path = f"{OPENING_ITEMS}/{item_id}"
+    body = _item_body("receivable", customer, 1050, doc_no="SO-0901")
+    assert acc_owner.patch(path, body).status_code == 200
+    # 新增那一筆是命令本身的紀錄（沒有欄位變更），修改是最後一筆
+    edited = _opening_audit(prod_engine, item_id)[-1]
+    # 只記有變的欄位
+    assert edited == {
+        "amount": {"from": 10500, "to": 1050},
+        "original_amount": {"from": 10500, "to": 1050},
+    }
+    assert acc_owner.send("DELETE", path).status_code == 200
+    removed = _opening_audit(prod_engine, item_id)[-1]
+    assert removed["open_item"]["to"] is None
+    assert removed["open_item"]["from"]["doc_no"] == "SO-0901"
+    assert removed["open_item"]["from"]["amount"] == 1050
+    assert removed["open_item"]["from"]["party_id"] == customer
+
+
+def test_open_item_used_by_voided_receipt_cannot_be_removed(acc_owner: AccUser):
+    """Fix round 1 M-5：已作廢的收款單草稿仍連到這筆期初項目（外鍵）：移除回 409
+    opening_item_in_use，交易沒有被弄壞（之後的修改照常成功）。"""
+    _books(acc_owner, stock=False)
+    customer = acc_owner.create_customer("好客商行")
+    item_id = acc_owner.add_opening_item("receivable", customer, 10500).json()["result"]
+    receipt = acc_owner.create_doc(
+        RECEIPTS,
+        {
+            "party_kind": "customer",
+            "party_id": customer,
+            "doc_date": "2026-11-12",
+            "method": "cash",
+            "amount": 10500,
+            "fee": 0,
+            "allocations": [{"open_item_id": item_id, "amount": 10500}],
+        },
+    )
+    res = acc_owner.verb(RECEIPTS, receipt, "void", {"reason": "開錯了"})
+    assert res.status_code == 200, res.text
+    path = f"{OPENING_ITEMS}/{item_id}"
+    res = acc_owner.send("DELETE", path)
+    assert _error(res) == (409, "opening_item_in_use")
+    assert "已經被收款單" in _message(res)
+    [item] = _listing(acc_owner)["items"]
+    assert item["id"] == item_id
+    body = _item_body("receivable", customer, 9000)
+    assert acc_owner.patch(path, body).status_code == 200
+    assert _listing(acc_owner)["items"][0]["open_amount"] == 9000
 
 
 def test_open_item_matched_cannot_change(acc_owner: AccUser, prod_engine: Engine):

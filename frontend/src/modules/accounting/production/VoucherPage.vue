@@ -12,7 +12,7 @@ import MoneyFlow from "./components/MoneyFlow.vue";
 import PlainError from "./components/PlainError.vue";
 import { loadChart } from "./components/useChart";
 import { useVoucherView, type VoucherView } from "./components/useVoucherView";
-import { blankLine, type EditLine, fetchPostingPeriods, fetchVoucher, fromVoucherLines, type LineIn, todayTaipei, toLineIn, VOUCHER_API, yuan } from "./components/voucherApi";
+import { blankLine, type EditLine, fetchPostingPeriods, type PostingPeriodOption, fetchVoucher, fromVoucherLines, type LineIn, todayTaipei, toLineIn, VOUCHER_API, yuan } from "./components/voucherApi";
 import SimpleVoucherForm from "./SimpleVoucherForm.vue";
 import VoucherEditor from "./VoucherEditor.vue";
 
@@ -34,7 +34,7 @@ const isNew = computed(() => route.name === "erp-acc-voucher-new");
 const id = computed(() => (isNew.value ? null : String(route.params.id ?? "")));
 
 /* ── 期別（後端給的選項）────────────── */
-type PeriodOption = { value: string; label: string };
+type PeriodOption = PostingPeriodOption;
 const postingPeriods = shallowRef<PeriodOption[]>([]);
 const newPeriod = ref("");
 const draftPeriod = ref("");
@@ -77,6 +77,10 @@ watch(
   },
   { immediate: true },
 );
+/** 選的期別固定了傳票日期（決算調整期）時的日期；一般月份是 null（照日期欄）。 */
+const fixedDateOf = (opts: PeriodOption[], value: string): string | null => (value ? (opts.find((o) => o.value === value)?.voucher_date ?? null) : null);
+const newFixedDate = computed(() => fixedDateOf(postingPeriods.value, newPeriod.value));
+const draftFixedDate = computed(() => fixedDateOf(draftPeriodOptions.value, draftPeriod.value));
 const withPeriod = <T extends object>(body: T, period: string): T & { period?: string } => (period ? { ...body, period } : body);
 
 /* ── 新增 ───────────────────────────── */
@@ -91,7 +95,8 @@ const createdId = ref<string | null>(null);
 async function create(payload: { voucher_date: string; summary: string; lines: LineIn[] }, post: boolean): Promise<void> {
   if (store.busy || createdId.value) return;
   newError.value = null;
-  const res = await store.run<{ result: string | null }>("POST", VOUCHER_API.vouchers, withPeriod(payload, newPeriod.value), { localError: true });
+  const body = newFixedDate.value ? { ...payload, voucher_date: newFixedDate.value } : payload;
+  const res = await store.run<{ result: string | null }>("POST", VOUCHER_API.vouchers, withPeriod(body, newPeriod.value), { localError: true });
   if (res === null) {
     newError.value = asApiError(store.lastError, store.error || "沒有存成功，請再試一次。");
     return;
@@ -197,7 +202,7 @@ async function saveDraft(): Promise<void> {
     error.value = asApiError(null, built.error);
     return;
   }
-  const body = withPeriod({ voucher_date: draftDate.value, summary: draftSummary.value.trim(), lines: built.lines }, draftPeriod.value);
+  const body = withPeriod({ voucher_date: draftFixedDate.value || draftDate.value, summary: draftSummary.value.trim(), lines: built.lines }, draftPeriod.value);
   const res = await store.run("PATCH", VOUCHER_API.voucher(cur.id), body, { localError: true, recordVersion: cur.row_version });
   if (res === null) {
     error.value = asApiError(store.lastError, store.error || "沒有儲存成功，請再試一次。");
@@ -308,9 +313,10 @@ watch(
         <button type="button" class="btn btn--sm" :class="{ 'btn--primary': newMode === 'entries' }" :aria-pressed="newMode === 'entries'" data-testid="voucher-mode-entries" @click="newMode = 'entries'">借貸分錄</button>
       </div>
       <section class="ppage__section">
-        <SimpleVoucherForm v-if="newMode === 'simple'" :busy="store.busy" :disabled="createdId !== null" @submit="create" />
+        <SimpleVoucherForm v-if="newMode === 'simple'" :busy="store.busy" :disabled="createdId !== null" :fixed-date="newFixedDate" @submit="create" />
         <form v-else class="ppage__form" novalidate data-testid="entries-form" @submit.prevent="submitEntries(true)">
-          <label class="field">
+          <p v-if="newFixedDate" class="ppage__meta" data-testid="new-fixed-date">傳票日期：{{ newFixedDate }}（決算調整期固定是年度最後一天）</p>
+          <label v-else class="field">
             <span class="field__label">日期 *</span>
             <input v-model="newDate" type="date" :disabled="createdId !== null" data-testid="new-date" />
           </label>
@@ -429,7 +435,8 @@ watch(
         <section v-if="editable" class="ppage__section" data-testid="voucher-draft-edit">
           <h2 class="ppage__section-title">修改草稿</h2>
           <form class="ppage__form" novalidate @submit.prevent="saveDraft">
-            <label class="field">
+            <p v-if="draftFixedDate" class="ppage__meta" data-testid="draft-fixed-date">傳票日期：{{ draftFixedDate }}（決算調整期固定是年度最後一天）</p>
+            <label v-else class="field">
               <span class="field__label">日期 *</span>
               <input v-model="draftDate" type="date" data-testid="draft-date" />
             </label>

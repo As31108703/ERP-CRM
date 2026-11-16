@@ -393,6 +393,10 @@ def test_update_member_roles(cloud: TestClient, prod_engine: Engine, outbox: lis
         ("warehouse", "倉管"),
     ]
     assert all(o["hint"] for o in listing["role_options"])
+    # 說明跟著目前的權限（Fix round 1 M-4）：倉管管庫存與工單，不是只能看客戶
+    hints = {o["value"]: o["hint"] for o in listing["role_options"]}
+    assert "庫存" in hints["warehouse"] and "工單" in hints["warehouse"]
+    assert "記帳" in hints["accountant"]
     me = owner.client.get("/api/v1/auth/me").json()
     [company] = [c for c in me["companies"] if c["id"] == owner.company_id]
     assert company["role_labels"] == ["老闆"]
