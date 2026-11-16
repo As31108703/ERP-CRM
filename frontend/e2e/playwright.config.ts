@@ -11,8 +11,9 @@ const here = fileURLToPath(new URL(".", import.meta.url));
  * 兩個專案：
  * - `chromium`：模擬模式（E2E_BASE_URL），`production*.spec.ts` 以外的全部測試；
  * - `production`：正式模式（E2E_PROD_BASE_URL，預設 http://localhost:18081），`production*.spec.ts`
- *   （地基的 `production.spec.ts`、進銷存情境一 `production-retail.spec.ts` 與製造情境二
- *   `production-manufacturing.spec.ts`），
+ *   （地基的 `production.spec.ts`、進銷存情境一 `production-retail.spec.ts`、製造情境二
+ *   `production-manufacturing.spec.ts`、會計情境 `production-accounting.spec.ts` 與年結
+ *   `production-accounting-year.spec.ts`），
  *   需要 `docker-compose.production.yaml` 起來的 frontend-prod、backend-prod、worker-prod 與 Mailpit
  *   （Mailpit API 預設 http://localhost:8025，以 E2E_MAILPIT_URL 指定）。
  *   只跑一邊時加 `--project chromium` 或 `--project production`。
