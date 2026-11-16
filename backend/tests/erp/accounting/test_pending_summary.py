@@ -12,6 +12,7 @@ from sqlmodel import Session
 from src.config.settings import Settings
 from src.modules.company.tax_id import validate as valid_tax_id
 from src.modules.erp.accounting import api
+from src.modules.erp.accounting.closing import checks as closing_checks
 from src.modules.erp.accounting.closing import month as closing_month
 from src.modules.erp.accounting.coa import service as coa
 from src.modules.erp.accounting.voucher import service
@@ -131,6 +132,25 @@ def test_close_progress_light_matches_full(
     light, full = both()
     assert light == full
     assert full["next"] == "202701" and full["step"] == full["steps_total"]
+
+
+def test_close_progress_light_numbers_blocking_matches_full(
+    erp_app: TestClient, prod_engine: Engine, monkeypatch: pytest.MonkeyPatch
+):
+    """Re-review m1：第 7 步必須的檢查（試算不平衡）擋下時，輕量版與完整計算相同。"""
+    pin_clock(monkeypatch)
+    owner = AccUser(erp_app.app, prod_engine, "owner@example.com")
+    company = setup_books(owner)
+    drop_module(prod_engine, company, "inventory")
+    monkeypatch.setattr(
+        closing_checks, "_trial_balance", lambda *_a: closing_checks.Reason("試算不平衡（測試）")
+    )
+    with Session(prod_engine) as db:
+        light = closing_month.close_progress_light(db, uuid.UUID(company))
+        full = closing_month.close_progress(db, uuid.UUID(company))
+        views = closing_month.steps(db, uuid.UUID(company), full["next"])
+    assert light == full
+    assert views[full["step"] - 1].key == closing_month.NUMBERS
 
 
 def _fail_log(engine: Engine, settings: Settings, company: str, days: int) -> None:
