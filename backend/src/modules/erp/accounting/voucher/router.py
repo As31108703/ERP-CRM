@@ -4,7 +4,9 @@
 - `GET /api/v1/accounting/vouchers?period=&status=&review_status=&source_kind=&account_id=
   &source_doc_kind=&source_doc_id=&q=&cursor=&limit=` → `{items, next_cursor, create_actions}`
   （依傳票日期、建立順序由新到舊；`limit` 1–200，預設 50；`q` 比對單號、摘要與來源單號）；
-- `GET …/vouchers/{id}` → 明細（`voucher_out`），動作依目前身分過濾（`routes.gate_actions`）。
+- `GET …/vouchers/{id}` → 明細（`voucher_out`），動作依目前身分過濾（`routes.gate_actions`）；
+  已過帳的傳票另有 `{verb: "recurring", label: "建立定期傳票", to}`（能執行 `recurring.create`
+  時），連到定期傳票頁的新增表單。
 
 寫入（`accounting:write`）：
 - `POST …/vouchers {voucher_date, summary, lines, period?}`（`voucher.create`）→
@@ -56,6 +58,10 @@ WRITE = "accounting:write"
 PREFIX = "voucher"
 BASE = "/vouchers"
 NEW_PATH = "/erp/accounting/vouchers/new"
+# 定期傳票（Task 21 `closing.recurring`）的命令與頁面；傳票頁的「建立定期傳票」連到那裡
+RECURRING_CREATE = "recurring.create"
+RECURRING_LABEL = "建立定期傳票"
+RECURRING_PATH = "/erp/accounting/recurring"
 
 commands.register_production(
     MODULE,
@@ -396,7 +402,17 @@ def read_voucher(
 ) -> dict[str, Any]:
     master.require_module(ctx, MODULE)
     row = service.load(ctx, rid)
-    return routes.gate_actions(ctx, PREFIX, voucher_out(ctx, row))
+    data = routes.gate_actions(ctx, PREFIX, voucher_out(ctx, row))
+    if row.status == messages.POSTED and routes.may_run(ctx, RECURRING_CREATE):
+        # 定期傳票只能從已過帳的傳票建立：連到定期傳票頁的新增表單（Task 21）
+        data["secondary_actions"].append(
+            {
+                "verb": "recurring",
+                "label": RECURRING_LABEL,
+                "to": f"{RECURRING_PATH}?from_voucher_id={row.id}",
+            }
+        )
+    return data
 
 
 def _names(ctx: CommandContext, ids: set[uuid.UUID | None]) -> dict[uuid.UUID, str]:
@@ -468,8 +484,8 @@ def _actions(ctx: CommandContext, row: VoucherRow) -> tuple[dict | None, list[di
         or row.reversed_by_voucher_id is not None
     ):
         return None, []
-    if row.kind == messages.VAT_SETTLEMENT:
-        # 營業稅結轉傳票只能由重新開啟營業稅期沖回（warnings 說明）
+    if row.kind in (messages.VAT_SETTLEMENT, messages.CLOSING):
+        # 營業稅結轉傳票只能由重新開啟營業稅期沖回、結帳傳票只能由重新開啟年度沖回（warnings 說明）
         return None, []
     if row.kind == messages.OPENING:
         # 開帳傳票只能在開帳日整張沖回，不能調整；沖回後到「期初餘額」修改再重新過帳
@@ -530,6 +546,12 @@ def _adjust_warning(ctx: CommandContext, row: VoucherRow) -> list[dict[str, str]
         return [
             {"code": corrections.VAT_SETTLEMENT_LOCKED, "label": corrections.VAT_SETTLEMENT_TEXT}
         ]
+    if (
+        row.status == messages.POSTED
+        and row.kind == messages.CLOSING
+        and row.reversed_by_voucher_id is None
+    ):
+        return [{"code": corrections.CLOSING_LOCKED, "label": corrections.CLOSING_TEXT}]
     if (
         row.status != messages.POSTED
         or row.kind in (messages.REVERSAL, messages.OPENING)

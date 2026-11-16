@@ -290,6 +290,7 @@ ROLE_CODES: dict[str, str] = {
     "ad_expense": "6118",
     "other_expense": "6134-01",
     "bad_debt_expense": "6124",
+    "depreciation": "6125",
     "bad_debt_recovery": "7235",
     "interest_income": "7111",
     "rounding": "6134-02",

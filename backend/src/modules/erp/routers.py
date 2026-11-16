@@ -12,7 +12,10 @@ from src.modules.erp.accounting.arap.router import router as accounting_arap_rou
 from src.modules.erp.accounting.archive.attachments_router import (
     router as accounting_attachments_router,
 )
+from src.modules.erp.accounting.archive.router import router as accounting_archive_router
+from src.modules.erp.accounting.closing.recurring import router as accounting_recurring_router
 from src.modules.erp.accounting.closing.router import router as accounting_closing_router
+from src.modules.erp.accounting.closing.year_router import router as accounting_year_router
 from src.modules.erp.accounting.coa.router import router as accounting_coa_router
 from src.modules.erp.accounting.expense.router import router as accounting_expense_router
 from src.modules.erp.accounting.ledger.router import router as accounting_ledger_router
@@ -105,4 +108,8 @@ ROUTERS: list[APIRouter] = [
     # 會計（子專案 3）：記帳士工作畫面（傳票確認、詢問客戶、首頁提醒、傳票與科目餘額匯出）；
     # 記帳士客戶清單的會計待辦由 workspace.pending_summary 登記到事務所的掛鉤
     accounting_workspace_router,
+    # 會計（子專案 3）：年結與決算調整期、年度封存包（下載、匯出全部、會計作業說明）、定期傳票
+    accounting_year_router,
+    accounting_archive_router,
+    accounting_recurring_router,
 ]

@@ -16,6 +16,8 @@
   `opening_adjust_blocked`）：要沖回後在期初餘額修改再重新過帳。傳票建立的未沖項目已有未取消的
   沖帳配對時不能調整（409 `adjust_has_matches`，不分單據種類）：調整產生的新項目不會帶著原本的
   沖帳，會留下沒人沖的項目；`detail.alternative` 指向來源單據的作廢。
+- 年結的結帳傳票（`kind == "closing"`）只能由重新開啟年度（帶 `source_kind`）沖回，其他沖回與調整
+  409 `closing_voucher_locked`（Task 21）。
 
 沖回與更正傳票沿用原傳票的來源（`source_kind`、`source_id`），`source_seq` 取下一號：同一個來源
 的唯一約束擋住重複的更正。
@@ -94,6 +96,17 @@ VAT_SETTLEMENT_TEXT = (
 
 def _vat_settlement_locked() -> Problem:
     return Problem(409, VAT_SETTLEMENT_LOCKED, VAT_SETTLEMENT_TEXT)
+
+
+CLOSING_LOCKED = "closing_voucher_locked"
+CLOSING_TEXT = (
+    "這張是年結的結帳傳票，不能直接沖回或調整；要更正請到年結按「重新開啟年度」，"
+    "系統會一併沖回這張傳票"
+)
+
+
+def _closing_locked() -> Problem:
+    return Problem(409, CLOSING_LOCKED, CLOSING_TEXT)
 
 
 def _correctable(voucher: VoucherRow, verb: str) -> None:
@@ -285,6 +298,9 @@ def reverse(
     if original.kind == messages.VAT_SETTLEMENT and source_kind is None:
         # 只有重新開啟營業稅期（帶來源）可以沖回
         raise _vat_settlement_locked()
+    if original.kind == messages.CLOSING and source_kind is None:
+        # 只有重新開啟年度（帶來源）可以沖回
+        raise _closing_locked()
     if original.kind == messages.OPENING:
         voucher_date = _opening_reversal_date(ctx, original, voucher_date)
     reversal_id, _when, _period = _reverse(
@@ -311,6 +327,8 @@ def adjust(
     _correctable(original, "調整")
     if original.kind == messages.VAT_SETTLEMENT:
         raise _vat_settlement_locked()
+    if original.kind == messages.CLOSING:
+        raise _closing_locked()
     if original.kind == messages.OPENING:
         raise Problem(
             409,

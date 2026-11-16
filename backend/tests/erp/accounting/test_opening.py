@@ -133,7 +133,7 @@ def test_unbalanced_message_then_post(acc_owner: AccUser, prod_engine: Engine):
     assert _error(acc_owner.post(f"{OPENING}/skip", {})) == (409, "opening_posted")
     # 開帳傳票不能用一般的「調整」，沖回時日期只能是開帳日
     detail = acc_owner.voucher(voucher_id)
-    assert [a["verb"] for a in detail["secondary_actions"]] == ["reverse"]
+    assert [a["verb"] for a in detail["secondary_actions"]] == ["reverse", "recurring"]
     cash = acc_owner.acc_account_id("cash")
     capital = acc_owner.acc_account_id("3111")
     adjust_lines = [

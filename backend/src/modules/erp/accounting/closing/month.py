@@ -557,6 +557,11 @@ def _actor(ctx: CommandContext) -> tuple[str, str]:
     return role, label or "系統"
 
 
+def actor(ctx: CommandContext) -> tuple[str, str]:
+    """結帳者的（角色, 白話身分）；年結（`closing.year`）與月結用同一個規則。"""
+    return _actor(ctx)
+
+
 def lock(ctx: CommandContext, yyyymm: str, *, acknowledge_drafts: bool) -> None:
     company_id = _require_month(ctx, yyyymm)
     row = _lock_row(ctx, company_id, yyyymm)
