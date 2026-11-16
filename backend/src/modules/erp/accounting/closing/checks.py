@@ -24,6 +24,7 @@
 """
 
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -373,25 +374,47 @@ def _suspense(ledger: _Ledger) -> list[Reason]:
     ]
 
 
+def _required_number_checks() -> tuple[Callable[[Session, uuid.UUID, str], Reason | None], ...]:
+    """第 7 步必須通過的檢查（不通過就擋下結帳）。`numbers` 與 `numbers_blocking` 都只看這裡，
+    新增必須的檢查只要加在這裡，月結的輕量版（`close_progress_light`）就不會漏掉。
+    呼叫時才取函式（測試可以替換）。"""
+    return (_trial_balance,)
+
+
+def _required_numbers(db: Session, company_id: uuid.UUID, yyyymm: str) -> list[Reason]:
+    out = []
+    for check in _required_number_checks():
+        found = check(db, company_id, yyyymm)
+        if found is not None:
+            assert found.required, "第 7 步必須的檢查要回傳必須的原因"
+            out.append(found)
+    return out
+
+
+def numbers_blocking(db: Session, company_id: uuid.UUID | str, yyyymm: str) -> bool:
+    """第 7 步是否擋下結帳：只算必須的檢查（`_required_number_checks`），不算提醒。"""
+    return bool(_required_numbers(db, _key(company_id), yyyymm))
+
+
 def numbers(
     db: Session, company_id: uuid.UUID | str, yyyymm: str, *, modules: tuple[str, ...]
 ) -> list[Reason]:
     cid = _key(company_id)
-    out: list[Reason] = []
-    unbalanced = _trial_balance(db, cid, yyyymm)
-    if unbalanced is not None:
-        out.append(unbalanced)
+    reminders: list[Reason] = []
     ledger = _Ledger(db, cid, yyyymm)
-    out += _cash_bank(ledger)
-    out += _overpaid(ledger)
+    reminders += _cash_bank(ledger)
+    reminders += _overpaid(ledger)
     if "inventory" in modules:
         payload = costing_api.closed_payload(db, cid, yyyymm)
         if payload is not None:
-            out += _stock_values(ledger, payload)
-            out += _conversion(ledger, yyyymm)
-    out += _rounding(ledger)
-    out += _suspense(ledger)
-    return out
+            reminders += _stock_values(ledger, payload)
+            reminders += _conversion(ledger, yyyymm)
+    reminders += _rounding(ledger)
+    reminders += _suspense(ledger)
+    # 必須的原因只能來自 `_required_number_checks`（輕量版只看那裡）
+    if any(r.required for r in reminders):
+        raise AssertionError("第 7 步的提醒不能是必須的原因，請加到 _required_number_checks")
+    return _required_numbers(db, cid, yyyymm) + reminders
 
 
 # --- 第 8 步：結帳摘要 ------------------------------------------------------------------------

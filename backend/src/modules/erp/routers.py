@@ -24,6 +24,7 @@ from src.modules.erp.accounting.settings_router import router as accounting_sett
 from src.modules.erp.accounting.vat.input_router import router as accounting_input_docs_router
 from src.modules.erp.accounting.vat.router import router as accounting_vat_router
 from src.modules.erp.accounting.voucher.router import router as accounting_voucher_router
+from src.modules.erp.accounting.workspace.router import router as accounting_workspace_router
 from src.modules.erp.common.settings_router import router as settings_router
 from src.modules.erp.costing.router import reports_router as inventory_reports_router
 from src.modules.erp.costing.router import router as costing_router
@@ -101,4 +102,7 @@ ROUTERS: list[APIRouter] = [
     accounting_payout_router,
     # 會計（子專案 3）：營業稅期（401 計算、帳與發票的差異、準備完成）與大平台進項發票核對
     accounting_vat_router,
+    # 會計（子專案 3）：記帳士工作畫面（傳票確認、詢問客戶、首頁提醒、傳票與科目餘額匯出）；
+    # 記帳士客戶清單的會計待辦由 workspace.pending_summary 登記到事務所的掛鉤
+    accounting_workspace_router,
 ]

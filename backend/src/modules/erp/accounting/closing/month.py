@@ -36,7 +36,8 @@
 `reopen_count + 1`、清除鎖定欄位與勾選，稽核記錄原因。
 
 - `close_progress(db, company_id)` → `{last_locked, next, step, steps_total}`（Task 20 待辦摘要）：
-  `next` 是第一個未結帳的月份，`step` 是它目前停在第幾步（1 起算）。
+  `next` 是第一個未結帳的月份，`step` 是它目前停在第幾步（1 起算）；`close_progress_light`
+  是記帳士客戶清單用的輕量版（停在第一個擋下結帳的步驟，`step` 相同）。
 - `period_label(period)`：「2026 年 11 月」、「2025 年決算調整期」。
 """
 
@@ -120,15 +121,19 @@ class StepView:
 
 
 StepFn = Callable[[Session, uuid.UUID, str], StepView | None]
+# 輕量檢查：這一步會不會擋下結帳（`_stops(fn(...))`），公司沒有這一步時 None
+BlocksFn = Callable[[Session, uuid.UUID, str], bool | None]
 ReopenCheck = Callable[[Session, uuid.UUID, str], str | None]
 
-_STEPS: dict[str, tuple[int, StepFn]] = {}
+_STEPS: dict[str, tuple[int, StepFn, BlocksFn | None]] = {}
 _REOPEN_CHECKS: list[ReopenCheck] = []
 
 
-def register_step(key: str, order: int, fn: StepFn) -> None:
-    """登記月結步驟；同一個 key 重複登記時取代原本的設定。"""
-    _STEPS[key] = (order, fn)
+def register_step(key: str, order: int, fn: StepFn, *, blocks: BlocksFn | None = None) -> None:
+    """登記月結步驟；同一個 key 重複登記時取代原本的設定。`blocks` 是給 `close_progress_light`
+    的輕量檢查：結果必須與 `fn` 的步驟是否擋下結帳（`_stops`）、是否存在（None）完全相同，
+    只是不計算摘要與提醒；沒有時輕量版呼叫 `fn`。"""
+    _STEPS[key] = (order, fn, blocks)
 
 
 def unregister_step(key: str) -> None:
@@ -415,17 +420,29 @@ def _close(db: Session, company_id: uuid.UUID, period: str) -> StepView:
     return view
 
 
+def _numbers_blocks(db: Session, company_id: uuid.UUID, period: str) -> bool:
+    """第 7 步只有試算不平衡是必須的原因（其他都是提醒），不用算各項提醒。"""
+    return checks.numbers_blocking(db, company_id, period)
+
+
+def _close_blocks(db: Session, company_id: uuid.UUID, period: str) -> bool:
+    """第 8 步擋下結帳的原因只有月份還沒結束、上個月還沒結帳（不用算本月摘要）。"""
+    if periods.is_locked(db, company_id, period):
+        return False
+    return _not_over_reason(period) is not None or _prior_reason(db, company_id, period) is not None
+
+
 register_step(DOCUMENTS, 1, _documents)
 register_step(COST, 2, _cost)
 register_step(REVIEW, 6, _review)
-register_step(NUMBERS, 7, _numbers)
-register_step(CLOSE, 8, _close)
+register_step(NUMBERS, 7, _numbers, blocks=_numbers_blocks)
+register_step(CLOSE, 8, _close, blocks=_close_blocks)
 
 
 def steps(db: Session, company_id: uuid.UUID | str, yyyymm: str) -> list[StepView]:
     cid = _key(company_id)
     out: list[StepView] = []
-    for _order, fn in sorted(_STEPS.values(), key=lambda e: e[0]):
+    for _order, fn, _blocks in sorted(_STEPS.values(), key=lambda e: e[0]):
         view = fn(db, cid, yyyymm)
         if view is not None:
             out.append(view)
@@ -719,17 +736,43 @@ def _as_locked(views: list[StepView], close_note: str | None) -> list[StepView]:
     return views
 
 
+def _stops(view: StepView) -> bool:
+    """這一步擋下結帳：有必須的原因沒通過，或有還沒勾選的「日後處理」。"""
+    return bool(view.blocking) or (view.ack is not None and not view.ack["acknowledged"])
+
+
 def close_progress(db: Session, company_id: uuid.UUID | str) -> dict[str, Any]:
     cid = _key(company_id)
     latest = latest_locked(db, cid)
     nxt = periods.first_open_period(db, cid)
     views = steps(db, cid, nxt)
-    step = next(
-        (
-            i
-            for i, v in enumerate(views, start=1)
-            if v.blocking or (v.ack is not None and not v.ack["acknowledged"])
-        ),
-        len(views),
-    )
+    step = next((i for i, v in enumerate(views, start=1) if _stops(v)), len(views))
     return {"last_locked": latest, "next": nxt, "step": step, "steps_total": len(views)}
+
+
+def close_progress_light(db: Session, company_id: uuid.UUID | str) -> dict[str, Any]:
+    """`close_progress` 的輕量版（記帳士客戶清單逐家計算，Task 13 m10）：依序計算步驟，停在第一個
+    擋下結帳的步驟，之後的步驟不計算；登記了輕量檢查（`blocks`）的步驟只算會不會擋下結帳
+    （數字檢查只看試算是否平衡、結帳只看月份是否結束與上個月是否結帳，不算提醒與損益摘要）。
+
+    `step` 與 `close_progress` 相同（之前的步驟都已計算，公司沒有的步驟一樣不算）。
+    `steps_total` 是已計算而且公司有的步驟數，加上還沒計算的登記步驟數：沒有停下來時（全部都算過）
+    與 `close_progress` 相同；停下來時是上限（之後的步驟有些公司可能沒有）。"""
+    cid = _key(company_id)
+    latest = latest_locked(db, cid)
+    nxt = periods.first_open_period(db, cid)
+    ordered = sorted(_STEPS.values(), key=lambda e: e[0])
+    shown = 0
+    for index, (_order, fn, blocks) in enumerate(ordered):
+        if blocks is not None:
+            stops = blocks(db, cid, nxt)
+        else:
+            view = fn(db, cid, nxt)
+            stops = None if view is None else _stops(view)
+        if stops is None:
+            continue
+        shown += 1
+        if stops:
+            rest = len(ordered) - index - 1
+            return {"last_locked": latest, "next": nxt, "step": shown, "steps_total": shown + rest}
+    return {"last_locked": latest, "next": nxt, "step": shown, "steps_total": shown}
