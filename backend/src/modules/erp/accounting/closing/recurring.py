@@ -350,21 +350,21 @@ _FAILED = text(
     "UPDATE acc_recurring SET last_failure = :f, last_failed_at = :at"
     " WHERE company_id = :c AND id = :i"
 )
-UNEXPECTED = "系統發生錯誤，請聯絡系統管理員"
-FAILURE_MAX = 200
+FAILURE_TEXT = "產生草稿失敗，請檢查這筆定期傳票的科目與金額設定"
 
 
 def _failure_text(exc: Exception) -> str:
-    """失敗的白話原因：命令的錯誤訊息（例如往來對象已刪除），其他錯誤只說系統發生錯誤。"""
+    """記在定期傳票上的白話原因，不含金額：命令的錯誤只附上錯誤代碼（錯誤訊息可能帶金額，不存），
+    其他錯誤只有固定的說明。"""
     if isinstance(exc, Problem):
-        return exc.message[:FAILURE_MAX]
-    return UNEXPECTED
+        return f"{FAILURE_TEXT}（錯誤代碼：{exc.code}）"
+    return FAILURE_TEXT
 
 
 def run_job(ctx: jobs.JobContext) -> None:
     """每日 06:00：到期的定期傳票各自以系統命令產生草稿（每個月份一個命令、一個交易）。先讀出到期
     清單再關掉讀取的 session，執行命令時不同時開著其他交易。某一張失敗（任何錯誤，例如往來對象已
-    刪除）時只記錯誤種類到日誌（不含金額），把白話原因記在那張定期傳票上（`last_failure`，定期傳票頁
+    刪除）時只記錯誤種類到日誌（不含金額），把不含金額的白話原因（與錯誤代碼）記在那張定期傳票上（`last_failure`，定期傳票頁
     顯示），繼續處理其他的；工作本身照常完成。"""
     today = ctx.now.astimezone(clock.TAIPEI).date()
     with Session(ctx.engine) as db:
@@ -433,7 +433,7 @@ def _item(ctx: CommandContext, row: RecurringRow, refs: dict[uuid.UUID, str | No
         "source_voucher": source,
         "actions": actions,
         "warnings": (
-            [{"code": "recurring_failed", "label": f"上次產生草稿失敗：{row.last_failure}"}]
+            [{"code": "recurring_failed", "label": f"上次{row.last_failure}"}]
             if row.last_failure
             else []
         ),

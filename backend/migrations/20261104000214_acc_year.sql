@@ -35,7 +35,8 @@ CREATE TABLE acc_recurring (
     next_run_on DATE,
     source_voucher_id UUID,
     archived_at TIMESTAMPTZ,
-    -- 每日工作上次產生草稿失敗的白話原因（不含金額）與時間；下次成功時清掉
+    -- 每日工作上次產生草稿失敗的原因與時間；下次成功時清掉。只存固定的白話說明與錯誤代碼，
+    -- 不存命令的錯誤訊息（可能帶金額）
     last_failure TEXT CHECK (char_length(last_failure) <= 300),
     last_failed_at TIMESTAMPTZ,
     created_by UUID,

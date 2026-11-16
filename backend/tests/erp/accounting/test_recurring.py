@@ -218,7 +218,10 @@ def test_sources_and_failures(
     items = {i["name"]: i for i in owner.ok(owner.get(RECURRING))["items"]}
     assert items["好的"]["warnings"] == []
     assert items["壞的"]["warnings"] == [
-        {"code": "recurring_failed", "label": "上次產生草稿失敗：系統發生錯誤，請聯絡系統管理員"}
+        {
+            "code": "recurring_failed",
+            "label": "上次產生草稿失敗，請檢查這筆定期傳票的科目與金額設定",
+        }
     ]
     assert items["壞的"]["next_run_on"] == "2026-12-05"
     # 修好後下次執行就產生，警告消失

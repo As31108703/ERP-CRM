@@ -161,8 +161,10 @@ def publish_on_commit(
         try:
             os.replace(tmp, target)
         except OSError:
-            # 資料庫已經提交，不能再讓命令失敗；暫存檔保留，之後由 `archive_ok` 放回原位
-            _log.error("封存包提交後改名失敗：%s", target.name)
+            # 資料庫已經提交，不能再讓命令失敗；暫存檔保留，之後由 `archive_ok` 放回原位。
+            # 暫存檔已經不在時是讀取路徑先把它放回原位了，不是錯誤
+            if tmp.exists():
+                _log.warning("封存包提交後改名失敗，暫存檔保留待放回原位：%s", target.name)
 
     def after_transaction_end(_session: Session, transaction: Any) -> None:
         if transaction.parent is not None or state["finished"]:
@@ -524,6 +526,9 @@ def archive_ok(root: Path, company_id: uuid.UUID, fiscal_year: int, manifest_sha
             try:
                 os.replace(tmp, target)
             except OSError:
+                # 可能另一個請求（或提交後的改名）剛把它放好了：再看一次目標檔
+                if manifest_sha_of(target) == manifest_sha256:
+                    return True
                 _log.error("封存包暫存檔放回原位失敗：%s", target.name)
                 return False
             _log.warning("封存包由暫存檔放回原位：%s", target.name)
@@ -574,6 +579,24 @@ def _closed_years(db: Session, company_id: uuid.UUID) -> list[int]:
     ]
 
 
+def closed_snapshot(db: Session, company_id: uuid.UUID) -> tuple[tuple[int, str | None], ...]:
+    """已年結年度與各自記的 manifest 雜湊（比對匯出合成時與鎖內的狀態是否相同）。"""
+    rows = db.execute(
+        text(
+            "SELECT fiscal_year, manifest_sha256 FROM acc_year"
+            " WHERE company_id = :c AND status = 'closed' ORDER BY fiscal_year"
+        ),
+        {"c": company_id},
+    ).all()
+    return tuple((int(fy), sha) for fy, sha in rows)
+
+
+@dataclass(frozen=True)
+class PreparedExport:
+    path: Path
+    snapshot: tuple[tuple[int, str | None], ...]
+
+
 def _write_export(db: Session, root: Path, company_id: uuid.UUID) -> Path:
     """把已年結年度的封存包（不重新產生）合成一個暫存的 zip，放在這家公司的匯出資料夾。"""
     closed = _closed_years(db, company_id)
@@ -591,29 +614,45 @@ def _write_export(db: Session, root: Path, company_id: uuid.UUID) -> Path:
     return tmp
 
 
-def prepare_export(engine: Engine, settings: Settings, company_id: uuid.UUID) -> Path:
+def prepare_export(engine: Engine, settings: Settings, company_id: uuid.UUID) -> PreparedExport:
     """`archive.export_all` 的 `before_lock`：在取得公司寫入鎖之前，以唯讀的 session 合成匯出檔
-    （只讀年度列與封存包檔案），命令本身只把它改名到建立者的資料夾。"""
+    （只讀年度列與封存包檔案），並記下當時已年結的年度與雜湊；命令本身只比對、改名。"""
     with Session(engine) as db:
-        return _write_export(db, Path(settings.app.storage_dir), company_id)
+        try:
+            # 同一個快照讀年度清單與各年度列，記下的狀態就是合成時用的狀態
+            db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+            snapshot = closed_snapshot(db, company_id)
+            path = _write_export(db, Path(settings.app.storage_dir), company_id)
+        finally:
+            db.rollback()
+    return PreparedExport(path=path, snapshot=snapshot)
 
 
-def export_all(ctx: CommandContext, prepared: Path | None = None) -> str:
-    """回傳 export id。`prepared` 是 `prepare_export` 做好的暫存檔（沒有時在命令內合成）。暫存檔
-    在提交後改名為 `{account}/{export id}.zip`；回滾時不刪（鎖衝突重試會再用到它），由路由在請求
-    結束時清掉沒用到的暫存檔。"""
+def export_all(ctx: CommandContext, prepared: PreparedExport | None = None) -> str:
+    """回傳 export id。`prepared` 是 `prepare_export` 做好的匯出檔（沒有時在命令內合成，例如重送
+    以外不經 `before_lock` 的呼叫）。鎖內先比對已年結的年度與雜湊：和合成時不同（這中間有人年結、
+    重新開啟或重新產生封存包）時 409 `archive_changed`，請使用者再匯出一次。暫存檔在提交後改名為
+    `{account}/{export id}.zip`；沒有改名的（回滾、錯誤、409）由路由在請求結束時刪掉。"""
     company_id = ctx.require_workspace().id
     if prepared is None:
-        prepared = _write_export(ctx.db, _root(ctx), company_id)
-    elif not prepared.is_file():
-        raise _storage_error()
+        path = _write_export(ctx.db, _root(ctx), company_id)
+    else:
+        if closed_snapshot(ctx.db, company_id) != prepared.snapshot:
+            raise Problem(
+                409,
+                "archive_changed",
+                "匯出的同時有年度年結、重新開啟或重新產生了封存包，請再匯出一次",
+            )
+        if not prepared.path.is_file():
+            raise _storage_error()
+        path = prepared.path
     export_id = str(uuid.uuid4())
     target = _export_dir(ctx) / f"{export_id}.zip"
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
     except OSError:
         raise _storage_error() from None
-    publish_on_commit(ctx.db, prepared, target, discard_on_rollback=False)
+    publish_on_commit(ctx.db, path, target, discard_on_rollback=prepared is None)
     return export_id
 
 

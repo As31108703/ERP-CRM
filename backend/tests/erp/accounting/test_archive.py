@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import os
 import zipfile
 from collections.abc import Callable
 from datetime import UTC, date, datetime
@@ -255,3 +256,55 @@ def test_rename_failure_recovery_and_rebuild(
         "year_not_closed",
         "record_missing",
     }
+
+
+def test_export_replay_snapshot_and_promotion_race(
+    acc_owner: AccUser, prod_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """匯出：重送不再合成、合成後已年結的年度變了 409（R-m2）；放回原位時被別的請求搶先也算有
+    封存包（R-m1）。"""
+    owner = acc_owner
+    company = ready_2025(owner, prod_engine)
+    assert close_year(owner, 2025).status_code == 200
+    exports = tmp_path / "archive-exports" / company
+    real_prepare = package.prepare_export
+    calls = {"n": 0}
+
+    def counting(*args: object) -> package.PreparedExport:
+        calls["n"] += 1
+        return real_prepare(*args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(package, "prepare_export", counting)
+    first = owner.ok(owner.post(f"{ARCHIVES}/export-all", {}, key="export-once"))["result"]
+    again = owner.post(f"{ARCHIVES}/export-all", {}, key="export-once")
+    assert again.status_code == 200 and again.json()["result"] == first
+    assert again.json().get("replayed") is True
+    assert calls["n"] == 1
+
+    # 合成之後（取得鎖之前）已年結的年度或雜湊變了：409，暫存檔刪掉
+    def stale(*args: object) -> package.PreparedExport:
+        out = real_prepare(*args)  # type: ignore[arg-type]
+        return package.PreparedExport(path=out.path, snapshot=((2025, "0" * 64),))
+
+    monkeypatch.setattr(package, "prepare_export", stale)
+    res = owner.post(f"{ARCHIVES}/export-all", {})
+    assert error(res) == (409, "archive_changed")
+    assert "請再匯出一次" in res.json()["error"]["message"]
+    assert list(exports.rglob(".build-*")) == []
+    assert len(list(exports.glob("*/*.zip"))) == 1
+
+    # 放回原位時另一個請求剛好先放好了：改名失敗但目標檔已相符，照樣有封存包
+    target = tmp_path / "archives" / company / "2025.zip"
+    tmp = target.parent / ".build-race.zip"
+    os.replace(target, tmp)
+    real_replace = package.os.replace
+
+    def raced(src: object, dst: object) -> None:
+        real_replace(src, dst)  # type: ignore[arg-type]
+        raise FileNotFoundError(src)
+
+    monkeypatch.setattr(package.os, "replace", raced)
+    assert owner.ok(owner.get(f"{YEARS}/2025"))["archive_ready"] is True
+    monkeypatch.setattr(package.os, "replace", real_replace)
+    assert target.is_file() and not tmp.exists()
+    assert owner.get(f"{YEARS}/2025/archive.zip").status_code == 200

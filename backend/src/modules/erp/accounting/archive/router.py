@@ -56,13 +56,14 @@ def export_all(
     raw: bytes = Depends(raw_body),
     pipeline: CommandPipeline = Depends(get_pipeline),
 ) -> MutationResponse:
-    """匯出檔在取得公司寫入鎖之前合成（`before_lock`，只讀年度列與封存包檔案），命令只把它改名到
-    建立者的資料夾，不佔著公司的寫入鎖複製檔案。請求結束時清掉沒用到的暫存檔（命令沒有執行或
-    回滾時）；提交後它已經改名，清除不會動到。"""
-    prepared: dict[str, Path] = {}
+    """匯出檔在取得公司寫入鎖之前合成（`before_lock`，只讀年度列與封存包檔案；重送時不做），
+    命令在鎖內比對已年結的年度沒有變，再把它改名到建立者的資料夾，不佔著公司的寫入鎖複製檔案。
+    請求結束時刪掉沒有改名的暫存檔（命令沒有執行、回滾、鎖衝突 429 或 409）；提交後它已經改名，
+    刪除不會動到。"""
+    prepared: dict[str, package.PreparedExport] = {}
 
     def before_lock(company_id: uuid.UUID) -> None:
-        prepared["tmp"] = package.prepare_export(
+        prepared["export"] = package.prepare_export(
             request.app.state.engine, request.app.state.settings, company_id
         )
 
@@ -70,7 +71,7 @@ def export_all(
         master.require_module(ctx, MODULE)
         if body:
             raise Problem(422, "payload_invalid", "欄位不正確")
-        return package.export_all(ctx, prepared.get("tmp"))
+        return package.export_all(ctx, prepared.get("export"))
 
     try:
         return pipeline.mutate(
@@ -82,8 +83,8 @@ def export_all(
             before_lock=before_lock,
         )
     finally:
-        if "tmp" in prepared:
-            package.discard(prepared["tmp"])
+        if "export" in prepared:
+            package.discard(prepared["export"].path)
 
 
 @router.get("", dependencies=[Gate])

@@ -1690,7 +1690,7 @@ export interface RecurringItem {
   source_voucher?: { id: string; doc_no: string | null } | null;
   /** `update`、`archive`。 */
   actions: AccAction[];
-  /** 例如 `recurring_failed`：「上次產生草稿失敗：…」（後端文字照顯示）。 */
+  /** 例如 `recurring_failed`：「上次產生草稿失敗，…」（後端文字照顯示）。 */
   warnings?: AccWarning[];
 }
 
