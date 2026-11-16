@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { bodyOf, callsTo, hold, mountApp, resetClient, settle, stubApi } from "./authHarness";
+import { bodyOf, callsTo, mountApp, resetClient, settle, stubApi } from "./authHarness";
 import { MFG_MODULES } from "./prodHarness";
 import { retailBase } from "./erpRetailHarness";
 
@@ -167,9 +167,10 @@ describe("cost close with manufacturing", () => {
       page({
         [`${P}/202611/checks`]: checks({ ...MFG_ON, conversion_defaults: { labor_minor: 0, overhead_minor: 0 } }),
         [`${P}/202611/preview?labor_minor=0&overhead_minor=0`]: { items: [], work_orders: [WO_S, WO_F], allocation: { basis: "hours", notice: null } },
-        // 故意很慢的回應：等畫面跟上時不等它
-        [`${P}/202611/work-orders/wo-s?labor_minor=0&overhead_minor=0`]: () =>
-          hold(slow.then(() => new Response(JSON.stringify(moves("MI-SLOW")), { status: 200, headers: { "Content-Type": "application/json" } }))),
+        [`${P}/202611/work-orders/wo-s?labor_minor=0&overhead_minor=0`]: async () => {
+          await slow;
+          return new Response(JSON.stringify(moves("MI-SLOW")), { status: 200, headers: { "Content-Type": "application/json" } });
+        },
         [`${P}/202611/work-orders/wo-f?labor_minor=0&overhead_minor=0`]: moves("MI-FAST"),
       }),
     );

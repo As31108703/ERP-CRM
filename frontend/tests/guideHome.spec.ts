@@ -319,8 +319,8 @@ describe("guide home", () => {
 
     finishStatus = 200;
     await card.get("[data-testid=guide-finish-retry]").trigger("click");
-    await vi.waitFor(() => expect(calls.filter((c) => c === "POST /api/v1/guide/finish")).toHaveLength(2), { timeout: 4000 });
     await flush();
+    expect(calls.filter((c) => c === "POST /api/v1/guide/finish")).toHaveLength(2);
     expect(wrapper.get("[data-testid=guide-complete]").text()).toContain("你完成了一筆完整交易");
   });
 

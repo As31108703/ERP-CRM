@@ -68,8 +68,8 @@ async function choose(wrapper: Awaited<ReturnType<typeof mountPage>>["wrapper"],
   const before = shown(wrapper);
   await input.trigger("change");
   // 等待瀏覽器讀檔與預檢完成（讀檔為非同步，機器忙時要更久）：等到畫面換成這個檔案的結果，不是固定等幾輪
-  const deadline = performance.now() + 4000;
-  while (performance.now() < deadline && (wrapper.text().includes("檢查檔案中") || shown(wrapper) === before)) {
+  const deadline = Date.now() + 4000;
+  while (Date.now() < deadline && (wrapper.text().includes("檢查檔案中") || shown(wrapper) === before)) {
     await flush();
     await new Promise((r) => setTimeout(r, 5));
   }

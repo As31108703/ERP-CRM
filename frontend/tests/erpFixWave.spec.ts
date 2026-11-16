@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { statusText } from "../src/modules/shared/production/docStatus";
 import { GENERIC_WARNING, warningText } from "../src/modules/shared/production/warnings";
-import { bodyOf, callsTo, hold, mountApp, resetClient, settle, stubApi } from "./authHarness";
+import { bodyOf, callsTo, mountApp, resetClient, settle, stubApi } from "./authHarness";
 import { base, docOut } from "./erpDocHarness";
 import { health, retailBase } from "./erpRetailHarness";
 import { json } from "./overviewHarness";
@@ -80,11 +80,9 @@ describe("SP2A fix wave: DocWorkbench", () => {
           gets += 1;
           const body = docOut("sal_order", "o1", { row_version: gets, lines: [ITEM], next_action: { verb: "confirm", label: "確認訂單" } });
           if (gets === 1) return json(200, body);
-          return hold(
-            new Promise<Response>((resolve) => {
-              release = () => resolve(json(200, body));
-            }),
-          );
+          return new Promise<Response>((resolve) => {
+            release = () => resolve(json(200, body));
+          });
         },
         "PATCH /api/v1/sales/sales-orders/o1": { result: "o1" },
         "POST /api/v1/sales/sales-orders/o1/confirm": { result: "o1" },
@@ -483,8 +481,10 @@ describe("SP2A fix wave: master data", () => {
     const fetchMock = stubApi(
       base("owner", {
         "/api/v1/inventory/items?limit=50": { items: [], next_cursor: null },
-        // 選項故意晚到：等畫面跟上時不等它
-        "/api/v1/erp/options": () => hold(pending.then(() => json(200, { item_types: [{ value: "goods", label: "一般商品", stocked: true }], channel_kinds: [] }))),
+        "/api/v1/erp/options": async () => {
+          await pending;
+          return json(200, { item_types: [{ value: "goods", label: "一般商品", stocked: true }], channel_kinds: [] });
+        },
         "POST /api/v1/inventory/items": { result: "i9" },
       }),
     );
@@ -509,8 +509,10 @@ describe("SP2A fix wave: master data", () => {
     stubApi(
       base("owner", {
         "/api/v1/inventory/items?limit=50": { items: [], next_cursor: null },
-        // 選項故意晚到：等畫面跟上時不等它
-        "/api/v1/erp/options": () => hold(pending.then(() => json(200, { item_types: [{ value: "goods", label: "一般商品", stocked: true }], channel_kinds: [] }))),
+        "/api/v1/erp/options": async () => {
+          await pending;
+          return json(200, { item_types: [{ value: "goods", label: "一般商品", stocked: true }], channel_kinds: [] });
+        },
       }),
     );
     const { wrapper } = await mountApp("/erp/items");

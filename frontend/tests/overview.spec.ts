@@ -76,8 +76,7 @@ describe("work queue", () => {
     const more = wrapper.get("[data-testid=work-queue-more]");
     expect(more.text()).toBe("查看其餘 2 件工作");
     await more.trigger("click");
-    // 機器忙時畫面可能晚幾輪才更新：等到列出全部
-    await vi.waitFor(() => expect(wrapper.findAll("[data-testid=work-queue-item]")).toHaveLength(10), { timeout: 4000 });
+    expect(wrapper.findAll("[data-testid=work-queue-item]")).toHaveLength(10);
     expect(wrapper.get("[data-testid=work-queue-more]").text()).toBe("收合待處理工作");
 
     const attention = wrapper.get("[data-testid=work-queue-filter-attention]");
@@ -158,7 +157,7 @@ describe("first-run guide", () => {
     const fetchMock = vi.fn(async (_url: string) => json(200, FIRST_RUN));
     vi.stubGlobal("fetch", fetchMock);
     const { wrapper, router } = await mountOverview(FirstRunGuide, workspace());
-    await vi.waitFor(() => expect(wrapper.find("[data-testid=first-run-start]").exists()).toBe(true), { timeout: 4000 });
+    await vi.waitFor(() => expect(wrapper.find("[data-testid=first-run-start]").exists()).toBe(true));
     expect(fetchMock.mock.calls[0][0]).toBe("/api/v1/workbench/first-run");
     expect(wrapper.text()).toContain("2／3");
     expect(wrapper.get("[data-testid=first-run-item-operation]").text()).toContain("完成模擬操作");
@@ -218,7 +217,7 @@ describe("global search", () => {
     expect(input.attributes("maxlength")).toBe("120");
     expect(wrapper.text()).toContain("輸入關鍵字");
     await input.setValue("ＤＥＭＯ　００１");
-    await vi.waitFor(() => expect(wrapper.find("[data-testid=search-count]").exists()).toBe(true), { timeout: 4000 });
+    await vi.waitFor(() => expect(wrapper.find("[data-testid=search-count]").exists()).toBe(true));
     expect(fetchMock.mock.calls[0][0]).toBe(
       `/api/v1/workbench/search?q=${encodeURIComponent("ＤＥＭＯ　００１")}&offset=0&limit=50`,
     );
@@ -228,7 +227,7 @@ describe("global search", () => {
     expect(wrapper.findAll("[data-testid=search-result]")[0].text()).toContain("查看紀錄");
 
     await wrapper.get("[data-testid=search-more]").trigger("click");
-    await vi.waitFor(() => expect(wrapper.get("[data-testid=search-count]").text()).toContain("51／51"), { timeout: 4000 });
+    await vi.waitFor(() => expect(wrapper.get("[data-testid=search-count]").text()).toContain("51／51"));
     expect(fetchMock.mock.calls[1][0]).toContain("offset=50");
     expect(wrapper.find("[data-testid=search-more]").exists()).toBe(false);
 
@@ -244,7 +243,7 @@ describe("global search", () => {
     useUiStore().openSearch();
     await flush();
     await wrapper.get("[data-testid=search-input]").setValue("無此紀錄");
-    await vi.waitFor(() => expect(wrapper.find("[data-testid=search-empty]").exists()).toBe(true), { timeout: 4000 });
+    await vi.waitFor(() => expect(wrapper.find("[data-testid=search-empty]").exists()).toBe(true));
     expect(wrapper.get("[data-testid=search-empty]").text()).toContain("沒有找到");
   });
 

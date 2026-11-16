@@ -87,7 +87,7 @@ describe("firm home", () => {
     expect(bodyOf(sw)).toEqual({ company_id: CLIENT });
     expect(getCompanyId()).toBe(CLIENT);
     await vi.waitFor(() => expect(router.currentRoute.value.path).toBe("/m/crm"), { timeout: 5000 });
-    await vi.waitFor(() => expect(useWorkspaceStore().companyView?.company.id).toBe(CLIENT), { timeout: 4000 });
+    await vi.waitFor(() => expect(useWorkspaceStore().companyView?.company.id).toBe(CLIENT));
     const views = callsTo(fetchMock, "/api/v1/workspace/view", "GET");
     expect(header(views[views.length - 1], "X-Company-Id")).toBe(CLIENT);
     // 頂列顯示目前的客戶公司

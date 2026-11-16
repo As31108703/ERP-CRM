@@ -163,7 +163,7 @@ describe("build wizard", () => {
         body: { industry: "service", company_name: "甲店", modules: ["inventory", "sales", "wallets", "crm", "projects"] },
       },
     ]);
-    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe("/overview"), { timeout: 4000 });
+    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe("/overview"));
     wrapper.unmount();
   });
 
@@ -231,7 +231,7 @@ describe("switch template from settings", () => {
     const confirm = [...document.querySelectorAll<HTMLButtonElement>("[role=dialog] button")].find((b) => b.textContent?.trim() === "確認清除");
     confirm!.click();
     await flushPromises();
-    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe("/custom"), { timeout: 4000 });
+    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe("/custom"));
     await flushPromises();
     expect(calls.filter((c) => c.method === "POST").map((c) => c.url)).toEqual(["/api/v1/workspace/clear"]);
     expect(router.currentRoute.value.query).toEqual({ industry: "service", company: "乙店", modules: "services,wallets,crm,projects" });
@@ -247,7 +247,7 @@ describe("switch template from settings", () => {
       url: "/api/v1/workspace/setup",
       body: { industry: "service", company_name: "乙店", modules: ["services", "wallets", "crm", "projects"] },
     });
-    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe("/overview"), { timeout: 4000 });
+    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe("/overview"));
     wrapper.unmount();
   });
 
@@ -283,7 +283,7 @@ describe("custom setup", () => {
       company_name: "丙店",
       modules: ["wallets", "crm", "administration"],
     });
-    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe("/overview"), { timeout: 4000 });
+    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe("/overview"));
     wrapper.unmount();
   });
 });
