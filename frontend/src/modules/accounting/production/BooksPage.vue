@@ -124,6 +124,14 @@ async function exportAs(format: "xlsx" | "pdf"): Promise<void> {
   exportError.value = (await downloadFile(withQuery(LEDGER_API.book(kind.value), q, format), name)) ?? "";
 }
 
+/** 日記簿另外可以下載同一段期間的傳票明細 CSV（一列一筆明細，給記帳士的軟體匯入）。 */
+async function exportCsv(encoding: "utf-8-sig" | "cp950"): Promise<void> {
+  if (!applied.value) return;
+  exportError.value = "";
+  const name = `傳票明細_${from.value}_${to.value}${encoding === "cp950" ? "_Big5" : ""}.csv`;
+  exportError.value = (await downloadFile(LEDGER_API.vouchersCsv(from.value, to.value, encoding), name)) ?? "";
+}
+
 const voucherPath = (id: string) => `/erp/accounting/vouchers/${encodeURIComponent(id)}`;
 </script>
 
@@ -173,6 +181,10 @@ const voucherPath = (id: string) => `/erp/accounting/vouchers/${encodeURICompone
       <div v-if="applied" class="books-tabs">
         <button type="button" class="btn btn--sm" data-testid="book-xlsx" @click="exportAs('xlsx')">匯出 Excel</button>
         <button type="button" class="btn btn--sm" data-testid="book-pdf" @click="exportAs('pdf')">匯出 PDF</button>
+        <template v-if="kind === 'journal'">
+          <button type="button" class="btn btn--sm" data-testid="book-vouchers-csv" @click="exportCsv('utf-8-sig')">傳票明細 CSV</button>
+          <button type="button" class="btn btn--sm btn--ghost" data-testid="book-vouchers-csv-big5" @click="exportCsv('cp950')">傳票明細 CSV（Big5）</button>
+        </template>
       </div>
       <p v-if="exportError" class="ppage__error" role="alert" data-testid="book-export-error">{{ exportError }}</p>
       <p v-if="needsAccount && !applied" class="ppage__empty" data-testid="book-need-account">先選一個科目，再按「查詢」。</p>

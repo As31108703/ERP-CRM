@@ -13,6 +13,9 @@ export const LEDGER_API = {
   closing: `${BASE}/closing`,
   month: (yyyymm: string) => `${BASE}/closing/${encodeURIComponent(yyyymm)}`,
   monthAction: (yyyymm: string, verb: "lock" | "reopen" | "ack") => `${BASE}/closing/${encodeURIComponent(yyyymm)}/${verb}`,
+  /** 傳票明細 CSV（給記帳士的軟體）：`encoding` 是 `utf-8-sig` 或 `cp950`（Big5）。 */
+  vouchersCsv: (from: string, to: string, encoding: "utf-8-sig" | "cp950") =>
+    `${BASE}/exports/vouchers.csv?${new URLSearchParams({ from, to, encoding }).toString()}`,
 } as const;
 
 export const BOOK_KINDS = ["journal", "general", "subsidiary"] as const;
