@@ -375,7 +375,7 @@ curl http://localhost:18081/api/health
 
 **新手引導（正式模式）**
 
-建立公司後首頁會出現新手引導。第一段「開店設定」：填寫公司資料、邀請一位同仁、建立第一位客戶、建立第一項商品（勞務不算）、建立第一家供應商。製造範本的商品步驟改為「建立原料與成品」（未封存的原物料與製成品都要有），並在供應商之後多一步「建立並啟用一個 BOM」（有使用中的 BOM 才算完成）。啟用會計的公司最後再多兩步：「新增第一個銀行帳戶」（有未封存的銀行帳戶）與「完成期初餘額」（開帳傳票已過帳，或選了「從今天開始，沒有期初餘額」；開帳傳票沖回後回到未完成）。完成後選一條業務流程跟著做一次：
+建立公司後首頁會出現新手引導。第一段「開店設定」：填寫公司資料、邀請一位同仁、建立第一位客戶、建立第一項商品（勞務不算）、建立第一家供應商。製造範本的商品步驟改為「建立原料與成品」（未封存的原物料與製成品都要有），並在供應商之後多一步「建立並啟用一個 BOM」（有使用中的 BOM 才算完成）。啟用會計的公司最後再多兩步：「新增第一個銀行帳戶」（有未封存的銀行帳戶）與「完成期初餘額」（開帳傳票已過帳，或選了「從今天開始，沒有期初餘額」；開帳傳票沖回後回到未完成）。這兩步是一次性的設定，只看公司目前的狀態：重新開啟新手引導後不用再建銀行帳戶或重做期初餘額。完成後選一條業務流程跟著做一次：
 
 | 流程 | 適用範本 | 步驟（完成條件） |
 | --- | --- | --- |
@@ -462,7 +462,7 @@ curl http://localhost:18081/api/health
 **帳簿、報表與匯出**
 
 - 帳簿：日記簿、總分類帳、明細分類帳（應收、應付依往來對象，銀行帳戶選它的銀行細項）。報表：試算表、損益表（可比較去年同期）、資產負債表、權益變動表，借貸永遠平衡，每個數字都可以點進去看是哪些傳票。
-- 帳簿與報表都可以匯出 Excel 與 PDF；日記簿另可下載「傳票明細 CSV」（UTF-8 或 Big5，給記帳士的軟體匯入）。
+- 帳簿與報表都可以匯出 Excel 與 PDF；日記簿另可下載「傳票明細 CSV」（UTF-8 或 Big5，給記帳士的軟體匯入；Big5 沒有的字會換成「？」，畫面會說明換了幾個字）。
 
 **年結與封存**
 
@@ -659,14 +659,16 @@ npx vitest run
 docker compose up -d --build
 cd frontend
 npx playwright install chromium   # 第一次執行前
-npx playwright test               # 預設 http://localhost:8080
-E2E_BASE_URL=http://localhost:18080 npx playwright test   # 前端改用其他埠時
+npx playwright test --project chromium    # 模擬模式，預設 http://localhost:8080
+E2E_BASE_URL=http://localhost:18080 npx playwright test --project chromium   # 前端改用其他埠時
 
-# 正式模式的端對端測試：先啟動正式模式的覆寫檔（含 worker-prod，見「正式模式」），兩種模式一起跑
+# 正式模式的端對端測試：先啟動正式模式的覆寫檔（含 worker-prod，見「正式模式」），兩種模式一起跑。
+# 正式模式的網址與 Mailpit 沒有預設值，一定要明確指定（測試會在目標資料庫留下測試公司）
 docker compose -f docker-compose.yaml -f docker-compose.production.yaml up -d --build
 cd frontend
-E2E_BASE_URL=http://localhost:18080 E2E_PROD_BASE_URL=http://localhost:18081 npx playwright test
-npx playwright test --project production   # 只跑正式模式（預設 http://localhost:18081）
+E2E_BASE_URL=http://localhost:8080 E2E_PROD_BASE_URL=http://localhost:18081 E2E_MAILPIT_URL=http://localhost:8025 npx playwright test
+# 只跑正式模式
+E2E_PROD_BASE_URL=http://localhost:18081 E2E_MAILPIT_URL=http://localhost:8025 npx playwright test --project production
 # 正式模式包含情境一（production-retail.spec.ts，零售公司一個月的進銷存）、
 # 情境二（production-manufacturing.spec.ts，製造公司：兩階 BOM、MRP 轉單、工單、委外、出貨、含工費的成本結算）、
 # 會計情境（production-accounting.spec.ts）與年結（production-accounting-year.spec.ts）
@@ -690,7 +692,11 @@ Playwright 測試位於 `frontend/e2e/`。每個測試都使用全新的瀏覽�
 
 原有的煙霧測試針對完整模式，建置工作區後會先跳過引導（共用的 `e2e/workspace.ts`）。
 
-正式模式的測試在 `frontend/e2e/production*.spec.ts`（Playwright 專案 `production`），透過 Mailpit search API（`http://localhost:8025/api/v1/search`，以 `E2E_MAILPIT_URL` 指定）收驗證信與邀請信；寄信前先記下收件人既有的信件，只認新寄來的那封，不比較時間：
+正式模式的測試在 `frontend/e2e/production*.spec.ts`（Playwright 專案 `production`），透過 Mailpit search API（`{E2E_MAILPIT_URL}/api/v1/search`）收驗證信與邀請信；寄信前先記下收件人既有的信件，只認新寄來的那封，不比較時間。
+
+正式模式的測試會在目標資料庫留下測試帳號與公司（註冊、建公司、過帳、結帳、標記 401 已申報），所以 `E2E_PROD_BASE_URL` 與 `E2E_MAILPIT_URL` 沒有預設值。`production` 專案先跑只讀的檢查專案 `production-target`（`frontend/e2e/production.target.ts`）：兩個網址都要明確設定、`/api/health` 是正式模式（`mode` 為 `production`）且 `worker_ok` 為 `true`、Mailpit API 有回應，任何一項不符就失敗，所有正式模式的測試都不執行（不會寫入任何資料）。對自己日常使用的環境執行前請先確認。`--project chromium` 不會觸發這個檢查。
+
+正式模式的測試內容：
 
 - 註冊、驗證信箱、建立公司、邀請業務，業務點邀請連結設定密碼後加入
 - 兩位員工各用自己的瀏覽器修改同一位客戶，後送出的人看到「剛被某人修改」的提示，重新整理後可以再改

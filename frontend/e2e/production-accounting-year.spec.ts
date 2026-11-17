@@ -137,7 +137,8 @@ test("accounting year › adjustment voucher in period 13 and year close", async
   // 年度封存清單顯示保存年限
   await open(page, "/erp/accounting/archives", "page-archives");
   await expect(page.getByTestId(`archive-${FY}`)).toBeVisible();
-  await expect(page.getByTestId(`archive-retention-${FY}`)).toContainText("憑證保存至");
-  await expect(page.getByTestId(`archive-retention-${FY}`)).toContainText("帳簿保存至");
+  // 憑證保存至決算後 5 年、帳簿保存至 10 年的年底
+  await expect(page.getByTestId(`archive-retention-${FY}`)).toContainText(/憑證保存至[^帳]*2030/);
+  await expect(page.getByTestId(`archive-retention-${FY}`)).toContainText(/帳簿保存至.*2035/);
   await expect(page.getByTestId(`archive-download-${FY}`)).toBeVisible();
 });

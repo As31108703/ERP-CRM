@@ -12,7 +12,8 @@ import { expect, type APIRequestContext, type APIResponse, type Page } from "@pl
  * - 信件以寄信前記下的既有信件 id 區分新舊（`mailSnapshot`），不比較時間。
  */
 
-export const MAILPIT_URL = process.env.E2E_MAILPIT_URL ?? "http://localhost:8025";
+// 沒有預設值：正式模式的專案依賴 production-target，未設定時在任何寫入前就失敗
+export const MAILPIT_URL = process.env.E2E_MAILPIT_URL ?? "";
 export const PASSWORD = "e2e-測試密碼-長度足夠";
 
 const RUN = `${Date.now().toString(36)}${Math.floor(Math.random() * 1296).toString(36)}`;
@@ -414,6 +415,16 @@ export async function closeCost(api: ProdApi, company: string, yyyymm: string): 
 
 /** 以 API 月結（鎖定）某月會計（`yyyymm`）。 */
 export async function lockMonth(api: ProdApi, company: string, yyyymm: string): Promise<void> {
+  // 成本結算等單據由 worker 入帳；月結第 1 步（單據與入帳）通過了才結帳
+  await expect
+    .poll(
+      async () => {
+        const month = await apiGet<{ steps: { key: string; status: string }[] }>(api, `/api/v1/accounting/closing/${yyyymm}`, company);
+        return month.steps.find((s) => s.key === "documents")?.status;
+      },
+      { timeout: 30_000, message: `${yyyymm} 的單據與入帳` },
+    )
+    .toBe("done");
   await api.ok("POST", `/api/v1/accounting/closing/${yyyymm}/lock`, { acknowledge_drafts: true }, { company });
 }
 

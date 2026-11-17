@@ -21,6 +21,7 @@ import {
   uiLogin,
   type Account,
 } from "./production";
+import type { MonthCloseOut } from "../src/api/types";
 
 /**
  * 情境（子專案 3 §1 第 1–9 步）：零售公司「好日子商行」委任記帳事務所，從開帳、自動入帳、銀行與
@@ -348,19 +349,25 @@ test("accounting › auto vouchers", async () => {
  * 銀行對帳單：上傳銀行自己欄名的 Big5 CSV，第一次要點選每一欄是什麼（之後同一家銀行的格式會記住），
  * 確認匯入後前往這份對帳單。`rows` 每列是（日期、摘要、支出、存入、餘額、備註）。
  */
-async function importStatement(page: Page, rows: (string | number)[][]): Promise<void> {
+async function importStatement(page: Page, rows: (string | number)[][], firstTime: boolean): Promise<void> {
   const header = ["帳務日期", "交易說明", "提款金額", "存款金額", "帳戶餘額", "附言"];
   await open(page, "/erp/accounting/bank", "page-bank");
   await page.getByTestId("bank-account").selectOption({ label: BANK_NAME });
   await page.getByTestId("import-file").setInputFiles({ name: "statement.csv", mimeType: "text/csv", buffer: bankStatementCsv(header, rows) });
   const mapping = page.getByTestId("import-mapping");
   const review = page.getByTestId("import-review");
-  await expect(mapping.or(review)).toBeVisible();
-  if (await mapping.isVisible()) {
+  if (firstTime) {
+    // 第一次：系統不認得這家銀行的欄名，要點選每一欄是什麼
+    await expect(mapping).toBeVisible();
+    await expect(review).toHaveCount(0);
     for (const [i, label] of ["這是交易日 *", "這是摘要", "這是支出", "這是存入", "這是餘額", "這是備註"].entries()) {
       await page.getByTestId(`map-col-${i}`).selectOption({ label });
     }
     await page.getByTestId("import-map-save").click();
+  } else {
+    // 之後同樣格式的檔案自動套用記住的欄位
+    await expect(review).toBeVisible();
+    await expect(mapping).toHaveCount(0);
   }
   await expect(page.getByTestId("import-summary")).toHaveText(`可以匯入 ${rows.length} 列、有問題 0 列`);
   await page.getByTestId("import-confirm").click();
@@ -374,7 +381,7 @@ const slash = (d: string): string => d.replaceAll("-", "/");
 test("accounting › bank statement match", async () => {
   const { page } = w.owner;
   // 好客商行匯款 10,500 元，摘要寫出貨單號（本機沒有電子發票模組，出貨單沒有發票號碼可寫）
-  await importStatement(page, [[slash(day(20)), `貨款 ${w.shipmentNo}`, "", 10500, OPENING_BANK + 10500, "好客商行匯款"]]);
+  await importStatement(page, [[slash(day(20)), `貨款 ${w.shipmentNo}`, "", 10500, OPENING_BANK + 10500, "好客商行匯款"]], true);
   const exact = page.getByTestId("recon-exact");
   await expect(exact).toContainText(`沖銷 ${w.shipmentNo} 的應收帳款`);
   // 只有一個對應時已預先勾選；按一次確認就產生收款
@@ -458,7 +465,7 @@ test("accounting › shopee payout", async () => {
   await expect(page.getByTestId("payout-clearing")).toContainText(`${w.channelName}待撥款`);
 
   // 銀行明細：蝦皮撥入的那筆錢（摘要有撥款編號）沖掉「蝦皮待撥款」
-  await importStatement(page, [[slash(day(26)), "蝦皮撥款", "", payoutNet, OPENING_BANK + 10500 + payoutNet, statementKey]]);
+  await importStatement(page, [[slash(day(26)), "蝦皮撥款", "", payoutNet, OPENING_BANK + 10500 + payoutNet, statementKey]], false);
   await expect(page.getByTestId("recon-exact")).toBeVisible();
   await page.getByTestId("recon-confirm-all").click();
   await expect(page.getByTestId("recon-todo")).toContainText("都處理好了");
@@ -538,15 +545,38 @@ test("accounting › month close", async () => {
     await page.reload();
     await expect(page.getByTestId("close-steps-status-cost")).toHaveText("已完成", { timeout: 2_000 });
   }).toPass({ timeout: 30_000 });
-  const acks = page.locator('[data-testid^="close-ack-"]:not([data-testid^="close-ack-label-"])');
-  for (let i = 0; i < (await acks.count()); i++) {
-    const box = acks.nth(i);
-    if ((await box.isEnabled()) && !(await box.isChecked())) {
-      const answered = page.waitForResponse((r) => r.request().method() === "POST" && r.url().includes("/ack"));
-      await box.check();
-      await answered;
-    }
+  // 其他沒通過的項目照後端給的清單逐項看：都是提醒（不擋結帳），每一項的「去處理」都連到能處理它的頁面。
+  // 這裡只點過去確認，不在這個情境處理：銀行對帳單之後才會涵蓋到月底、進貨單的供應商發票要等
+  // 供應商開（補了會改變第 8 步的進項稅額）、傳票確認是下一步記帳士的工作。
+  const month = await apiGet<MonthCloseOut>(api, `/api/v1/accounting/closing/${yyyymm(M)}`, w.company);
+  const pendingSteps = month.steps.filter((s) => s.status !== "done");
+  expect(pendingSteps.map((s) => [s.key, s.status, s.required, Boolean(s.ack)])).toEqual([
+    ["bank", "warn", true, false],
+    ["input_docs", "warn", false, false],
+    ["review", "warn", false, false],
+    ["close", "todo", true, false],
+  ]);
+  expect(month.ready).toBe(true);
+  // 進項憑證直接開這個月所屬的營業稅期，看得到還沒有供應商發票的進貨單
+  const vatCode = `${Number(M.slice(0, 4)) - 1911}${M.slice(5, 7)}`;
+  const fixPages: Record<string, { page: string; url?: RegExp; shows?: string }> = {
+    bank: { page: "page-bank" },
+    input_docs: { page: "page-input-docs", url: new RegExp(`/erp/accounting/input-docs\\?vat_period=${vatCode}$`), shows: "input-missing" },
+    review: { page: "page-review" },
+  };
+  for (const step of pendingSteps.filter((s) => s.fix)) {
+    const target = fixPages[step.key];
+    expect(target, `「${step.title}」的去處理`).toBeTruthy();
+    await expect(page.getByTestId(`close-steps-status-${step.key}`)).toHaveText(step.status_label);
+    await expect(page.getByTestId(`close-steps-reasons-${step.key}`)).toContainText(step.reasons![0].text);
+    await page.getByTestId(`close-steps-fix-${step.key}`).click();
+    await expect(page.getByTestId(target.page)).toBeVisible();
+    if (target.url) await expect(page).toHaveURL(target.url);
+    if (target.shows) await expect(page.getByTestId(target.shows)).toBeVisible();
+    await open(page, `/erp/accounting/closing/${yyyymm(M)}`, "page-month-close");
   }
+  // 沒有要勾「日後處理」的項目
+  await expect(page.locator('[data-testid^="close-ack-"]')).toHaveCount(0);
   await expect(page.getByTestId("close-lock")).toBeEnabled();
   await page.getByTestId("close-lock").click();
   await expect(page.getByTestId("close-status")).toHaveText("已結帳");
@@ -590,11 +620,18 @@ test("accounting › bookkeeper", async () => {
   // 期別選單由後端給（讀到之前是月份輸入框）
   const period = page.locator('select[data-testid="review-period"]');
   await expect(period).toBeVisible();
-  await period.selectOption(yyyymm(M));
+  if ((await period.inputValue()) !== yyyymm(M)) {
+    // 換期別後等這一期的清單讀回來，才開始數有幾組
+    const loaded = page.waitForResponse((r) => r.request().method() === "GET" && r.url().includes(`/api/v1/accounting/review?period=${yyyymm(M)}`));
+    await period.selectOption(yyyymm(M));
+    await loaded;
+  }
   const bulk = page.locator('[data-testid^="review-bulk-"]');
   await expect(bulk.first()).toBeVisible();
-  while ((await bulk.count()) > 0) {
+  // 每一輪等這一組從清單消失（不看上一輪留下的訊息），直到沒有可以整批確認的組
+  for (let left = await bulk.count(); left > 0; left -= 1) {
     await bulk.first().click();
+    await expect(bulk).toHaveCount(left - 1);
     await expect(page.getByTestId("review-ok")).toContainText(/已確認 \d+ 張/);
   }
 
@@ -623,8 +660,9 @@ test("accounting › bookkeeper", async () => {
   await adjust.getByTestId("adjust-submit").click();
   await expect(page.getByTestId("voucher-adjust")).toHaveCount(0);
   await page.goto(original);
-  await expect(page.getByTestId("voucher-adjusted")).toContainText("陳記帳士");
-  await expect(page.getByTestId("voucher-adjusted")).toContainText(reason);
+  // 誰、什麼時候（臺北時間的今天與時分）、原因
+  const today = new Intl.DateTimeFormat("zh-TW", { timeZone: "Asia/Taipei", year: "numeric", month: "2-digit", day: "2-digit" }).format(Date.now());
+  await expect(page.getByTestId("voucher-adjusted")).toHaveText(new RegExp(`^已調整：陳記帳士，${today} \\d{2}:\\d{2}，原因：${reason}$`));
   await expect(page.getByTestId("voucher-reversed-by")).toBeVisible();
 });
 
@@ -641,8 +679,9 @@ async function download(page: Page, button: Locator): Promise<{ name: string; bo
 
 test("accounting › vat 401", async () => {
   const { page, api } = w.bookkeeper;
-  const periods = await apiGet<{ period: string; period_label: string }[] | { items: { period: string; period_label: string }[] }>(api, "/api/v1/accounting/vat-periods", w.company);
-  const list = Array.isArray(periods) ? periods : periods.items;
+  // 契約：GET /vat-periods 回純陣列
+  const list = await apiGet<{ period: string; period_label: string }[]>(api, "/api/v1/accounting/vat-periods", w.company);
+  expect(Array.isArray(list), JSON.stringify(list)).toBe(true);
   const code = `${Number(M.slice(0, 4)) - 1911}${M.slice(5, 7)}`;
   expect(list.map((p) => p.period), JSON.stringify(list)).toContain(code);
   await open(page, `/erp/accounting/vat/${code}`, "page-vat");
