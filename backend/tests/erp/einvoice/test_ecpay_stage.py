@@ -1,13 +1,14 @@
 """連綠界測試環境的整合測試（`ecpay_stage`，預設排除；手動執行）。
 
-需要環境變數 `ECPAY_STAGE_MERCHANT_ID`、`ECPAY_STAGE_HASH_KEY`、`ECPAY_STAGE_HASH_IV`（使用者
+需要環境變數 `STAGE_ECPAY_MERCHANT_ID`、`STAGE_ECPAY_HASH_KEY`、`STAGE_ECPAY_HASH_IV`（使用者
 自己的測試帳號，不寫進程式或版本庫），沒有時 skip：
 
-    ECPAY_STAGE_MERCHANT_ID=… ECPAY_STAGE_HASH_KEY=… ECPAY_STAGE_HASH_IV=… \\
+    STAGE_ECPAY_MERCHANT_ID=… STAGE_ECPAY_HASH_KEY=… STAGE_ECPAY_HASH_IV=… \\
       uv run pytest -m ecpay_stage tests/erp/einvoice/test_ecpay_stage.py
 
 除了開立再作廢，也順便確認文件沒寫清楚的幾件事（見 `b2c.py` 的「待以綠界測試環境確認」）：
-0 元明細是否接受、以 RelateNumber 查詢的回應（開立時間）、RelateNumber 重複的代碼。
+0 元明細是否接受、以 RelateNumber 查詢的回應（開立時間）、RelateNumber 重複的代碼、
+Revision 欄位、作廢原因的長度單位。
 """
 
 import os
@@ -34,14 +35,14 @@ from src.platform import http
 
 pytestmark = pytest.mark.ecpay_stage
 
-_ENV = ("ECPAY_STAGE_MERCHANT_ID", "ECPAY_STAGE_HASH_KEY", "ECPAY_STAGE_HASH_IV")
+_ENV = ("STAGE_ECPAY_MERCHANT_ID", "STAGE_ECPAY_HASH_KEY", "STAGE_ECPAY_HASH_IV")
 
 
 @pytest.fixture
 def stage(prod_settings: Settings) -> Iterator[EcpayProvider]:
     values = [os.environ.get(name, "").strip() for name in _ENV]
     if not all(values):
-        pytest.skip("沒有設定綠界測試帳號（ECPAY_STAGE_*）")
+        pytest.skip("沒有設定綠界測試帳號（STAGE_ECPAY_*）")
     merchant_id, hash_key, hash_iv = values
     # 只有這個手動測試開放真實連線，測試結束由 deny_transport 還原
     http.set_transport_for_tests(httpx.HTTPTransport())
@@ -93,7 +94,8 @@ def test_stage_issue_and_void(stage: EcpayProvider):
             kind="b2c",
             number=issued.number,
             issued_on=taipei_date(issued.issued_at),
-            reason="整合測試作廢",
+            # 剛好 20 個中文字：確認 Reason String(20) 以字還是位元組計算
+            reason="整合測試作廢原因剛好二十個中文字確認長度",
         )
     )
     after = stage.query(ProviderRef(relate_number=relate, kind="b2c", number=None, issued_on=None))

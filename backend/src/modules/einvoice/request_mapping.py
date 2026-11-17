@@ -312,7 +312,8 @@ def resolve_delivery(
     以檢查格式（只在記憶體中比對，不保存、不寫進訊息）。"""
     npoban = (content.get("npoban") or "").strip()
     if npoban:
-        if not (_NPOBAN_RE.fullmatch(npoban) or (len(npoban) == 8 and _is_tax_id(npoban))):
+        # 綠界的 LoveCode 只收 3–7 碼數字（一般開立發票文件）；8 碼統編送出也會被退回
+        if not _NPOBAN_RE.fullmatch(npoban):
             raise Rejected("carrier_invalid", MSG_NPOBAN)
         return Delivery(None, None, npoban, "N")
     carrier_type = content.get("carrier_type")

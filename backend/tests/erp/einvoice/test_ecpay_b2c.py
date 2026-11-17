@@ -3,10 +3,11 @@
 全部透過 `EcpayStub`（`httpx.MockTransport`）進行，不連外。"""
 
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
+import httpx
 import pytest
 from loguru import logger
 from pydantic import SecretStr
@@ -26,6 +27,8 @@ from src.modules.einvoice.providers.base import (
     VoidRequest,
 )
 from src.modules.einvoice.providers.ecpay import b2c
+from src.modules.einvoice.providers.ecpay import stub as stub_module
+from src.modules.einvoice.providers.ecpay.crypto import encrypt_data
 from src.modules.einvoice.providers.ecpay.provider import CREDENTIAL_KINDS, EcpayProvider
 from src.modules.einvoice.providers.ecpay.stub import (
     STUB_HASH_IV,
@@ -433,3 +436,111 @@ def test_factory_builds_from_db(einv_owner: EinvUser, stub: EcpayStub):
     assert isinstance(built, EcpayProvider)
     result = built.issue(_request())
     assert result.number == "ST00000000"
+
+
+# --- Fix round 1 ---------------------------------------------------------------------------
+
+
+def _wrap(stub: EcpayStub, override: Callable[[str], httpx.Response | None]) -> None:
+    """替身前面再包一層：`override(path)` 回傳 Response 時直接回它，回 None 時交給替身。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        replaced = override(request.url.path)
+        return replaced if replaced is not None else stub.handle(request)
+
+    http.set_transport_for_tests(httpx.MockTransport(handler))
+
+
+def _reply(data: dict | None = None, *, trans_code: int = 1, trans_msg: str = "") -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "MerchantID": STUB_MERCHANT_ID,
+            "RpHeader": {"Timestamp": 0},
+            "TransCode": trans_code,
+            "TransMsg": trans_msg,
+            "Data": encrypt_data(data or {}, STUB_HASH_KEY, STUB_HASH_IV),
+        },
+    )
+
+
+def test_rejection_with_failed_followup_query_is_ambiguous(
+    provider: EcpayProvider, stub: EcpayStub
+):
+    """I-1：退回後補查逾時 → ambiguous（下一次先查詢），不是 rejected。"""
+    req = _request()
+    provider.issue(req)  # 綠界那邊其實已經開好
+
+    def query_times_out(path: str) -> httpx.Response | None:
+        if path == b2c.GET_ISSUE:
+            raise httpx.ReadTimeout("查詢逾時")
+        return None
+
+    _wrap(stub, query_times_out)
+    stub.set_mode("reject_next", code=7654321, message="其他錯誤")
+    with pytest.raises(ProviderError) as exc:
+        provider.issue(req)
+    assert (exc.value.kind, exc.value.code) == ("ambiguous", "7654321")
+
+
+def test_rejection_found_without_date_is_ambiguous(provider: EcpayProvider, stub: EcpayStub):
+    """I-1：補查查到發票但沒有開立時間 → ambiguous，不是 rejected。"""
+    req = _request()
+    provider.issue(req)
+    [recorded] = stub.invoices.values()
+    recorded["created"] = ""
+    stub.set_mode("reject_next", code=7654321, message="其他錯誤")
+    with pytest.raises(ProviderError) as exc:
+        provider.issue(req)
+    assert exc.value.kind == "ambiguous"
+    # 補查明確查無資料時維持 rejected
+    stub.set_mode("reject_next", code=7654321, message="其他錯誤")
+    with pytest.raises(ProviderError) as exc:
+        provider.issue(_request())
+    assert (exc.value.kind, exc.value.code) == ("rejected", "7654321")
+
+
+def test_issue_response_without_date_is_ambiguous(
+    provider: EcpayProvider, stub: EcpayStub, monkeypatch: pytest.MonkeyPatch
+):
+    """M-1：開立回應沒有 InvoiceDate → ambiguous（issued_at_missing），不以「現在」代替。"""
+    monkeypatch.setattr(stub_module, "_now_text", lambda: "")
+    with pytest.raises(ProviderError) as exc:
+        provider.issue(_request())
+    assert (exc.value.kind, exc.value.code) == ("ambiguous", "issued_at_missing")
+
+
+def test_verify_masks_codes(provider: EcpayProvider, stub: EcpayStub):
+    """M-2：驗證失敗時，綠界原文帶回的條碼與捐贈碼都遮蔽。"""
+
+    def echo(path: str) -> httpx.Response | None:
+        if path == b2c.CHECK_BARCODE:
+            return _reply({"RtnCode": 7777777, "RtnMsg": f"條碼 {CARRIER} 查詢失敗"})
+        if path == b2c.CHECK_LOVE_CODE:
+            return _reply({"RtnCode": 7777777, "RtnMsg": "捐贈碼 1680001 查詢失敗"})
+        return None
+
+    _wrap(stub, echo)
+    with pytest.raises(ProviderError) as exc:
+        provider.verify_mobile_barcode(CARRIER)
+    assert CARRIER not in exc.value.message and "7777777" in exc.value.message
+    with pytest.raises(ProviderError) as exc:
+        provider.verify_love_code("1680001")
+    assert "1680001" not in exc.value.message
+
+
+def test_transcode_errors_classified_separately(provider: EcpayProvider, stub: EcpayStub):
+    """M-5：TransCode 是另一個代碼空間：不查 RtnCode 對照表，一律 rejected、代碼加 trans_，
+    也不做補查（綠界沒有受理）。"""
+    paths: list[str] = []
+
+    def refuse(path: str) -> httpx.Response:
+        paths.append(path)
+        return _reply(trans_code=9000001, trans_msg=f"解密失敗 {STUB_HASH_KEY}")
+
+    _wrap(stub, refuse)
+    with pytest.raises(ProviderError) as exc:
+        provider.issue(_request())
+    assert (exc.value.kind, exc.value.code) == ("rejected", "trans_9000001")
+    assert STUB_HASH_KEY not in exc.value.message and "財政部" not in exc.value.message
+    assert paths == [b2c.ISSUE]

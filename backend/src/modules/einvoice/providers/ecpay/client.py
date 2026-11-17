@@ -22,7 +22,8 @@
 與本計畫不同之處（文件為準）：
 - 綠界官方 GitHub（ECPay/ECPay-API-Skill guides/04-invoice-b2c.md）說 B2C 發票的 `RqHeader`
   還要 `Revision: "3.0.0"`，開發者文件沒有列出；照官方 SDK 一起送（`REVISION`）。
-- `TransCode != 1` 代表綠界沒有受理（例如加密錯誤），一律不會開出，照 `errors.classify` 分類。
+- `TransCode != 1` 代表綠界沒有受理（例如加密錯誤），一律不會開出：以
+  `errors.classify_transport` 分類為 `rejected`（不查 `RtnCode` 的對照表）。
 """
 
 from collections.abc import Sequence
@@ -118,8 +119,8 @@ class EcpayClient:
         if not isinstance(outer, dict):
             raise self._failure(write, "ecpay_bad_response", "回應格式不正確")
         if not _ok(outer.get("TransCode")):
-            raise errors.classify(
-                path, str(outer.get("TransCode")), str(outer.get("TransMsg") or ""), secrets=hidden
+            raise errors.classify_transport(
+                str(outer.get("TransCode")), str(outer.get("TransMsg") or ""), secrets=hidden
             )
         try:
             return decrypt_data(str(outer.get("Data") or ""), key, iv)

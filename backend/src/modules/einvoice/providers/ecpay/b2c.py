@@ -50,6 +50,7 @@
 - 查詢「查無資料」的 RtnCode：文件沒有列出。這裡把 `RtnCode != 1` 且不是可重試的代碼都當成
   查無資料（之後重送仍有 RelateNumber 重複擋著）。
 - 捐贈或紙本發票沒有買方 Email 時，CustomerPhone／CustomerEmail 都是空白會不會被退回。
+- 作廢原因 Reason String(20) 以字或位元組計算（這裡以字截斷）；`RqHeader.Revision` 是否必要。
 """
 
 from datetime import datetime
@@ -100,7 +101,7 @@ MSG_NO_ALLOWANCE_NO = "沒有綠界的折讓單號，無法處理這張折讓。
 MSG_QUERY_ALLOWANCE = (
     "沒有綠界的折讓單號，無法向綠界查詢這張折讓。請到綠界廠商後台確認是否已經開立。"
 )
-MSG_NO_ISSUED_AT = "綠界查到這張發票，但沒有回傳開立時間；系統會稍後再查詢。"
+MSG_NO_ISSUED_AT = "綠界沒有回傳這張發票的開立時間；系統會稍後再查詢。"
 
 
 def _number(value: Decimal) -> int | float:
@@ -193,11 +194,13 @@ def issue_data(req: IssueRequest) -> dict[str, Any]:
 
 def parse_issue(result: dict[str, Any]) -> IssueResult:
     issued_at = parse_datetime(result.get("InvoiceDate"))
+    if issued_at is None:
+        # 不以「現在」代替（期末最後一刻會算錯期別）：改走查詢，以 IIS_Create_Date 補上
+        raise ProviderError("ambiguous", "issued_at_missing", MSG_NO_ISSUED_AT)
     return IssueResult(
         number=str(result.get("InvoiceNo") or ""),
         random_number=str(result.get("RandomNumber") or ""),
-        # 開立的回應是同步的：沒有帶時間（文件說一定有）時以收到回應的時間代替
-        issued_at=issued_at if issued_at is not None else clock.utcnow(),
+        issued_at=issued_at,
         provider_ref=None,
     )
 

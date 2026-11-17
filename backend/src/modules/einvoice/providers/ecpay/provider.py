@@ -6,8 +6,11 @@
 - `from_db` 在建構時就讀出特店編號與金鑰（送出工作在呼叫加值中心前會關掉讀取的資料庫連線）。
 - 欄位對應只在 `b2c.py`；這裡只決定呼叫哪支 API、是不是寫入類、要遮蔽哪些值。
 - 開立被退回（`rejected`）時以 RelateNumber 再查一次：查得到代表先前那次其實開好了
-  （例如逾時後重送），改回 `duplicate_relate_number`，送出工作會改走查詢記下結果。這不依賴
-  綠界「RelateNumber 重複」的代碼（文件沒有公開）。
+  （例如逾時後重送），改回 `duplicate_relate_number`，送出工作會改走查詢記下結果；補查本身
+  因逾時、連不上或缺開立時間而失敗時回 `ambiguous`（不知道開了沒，下一次先查詢）；查無資料
+  才維持 `rejected`。
+  這不依賴綠界「RelateNumber 重複」的代碼（文件沒有公開）。
+- 驗證手機條碼與捐贈碼時，查詢的號碼也當成要遮蔽的值（個資）。
 """
 
 import uuid
@@ -45,6 +48,9 @@ MSG_B2B = "綠界的 B2B 發票還沒有接上。"
 MSG_TRACKS = "綠界的字軌查詢與新增還沒有接上。"
 MSG_CANCEL = "綠界的註銷重開會沿用原發票的自訂編號，和本系統的流程不同；請改用作廢再重開。"
 MSG_MERCHANT = "尚未填寫綠界的特店編號（{environment}）。"
+MSG_UNCONFIRMED = (
+    "綠界退回這張發票（代碼 {code}），但無法確認先前是否已經開立；系統會先查詢再決定。"
+)
 _ENV_LABELS = {"test": "測試環境", "live": "正式環境"}
 
 
@@ -107,17 +113,30 @@ class EcpayProvider:
         try:
             result = self._client.call(b2c.ISSUE, b2c.issue_data(req), write=True, secrets=secrets)
         except ProviderError as err:
-            if err.kind == "rejected" and err.code != errors.DUPLICATE_RELATE_NUMBER:
-                self._raise_if_already_issued(req.relate_number, req.kind)
+            # 傳輸層的退回（trans_*）代表綠界沒有受理，不必補查
+            if (
+                err.kind == "rejected"
+                and err.code != errors.DUPLICATE_RELATE_NUMBER
+                and not err.code.startswith(errors.TRANSPORT_PREFIX)
+            ):
+                self._check_after_rejection(req.relate_number, req.kind, err)
             raise
         return b2c.parse_issue(result)
 
-    def _raise_if_already_issued(self, relate_number: str, kind: str) -> None:
+    def _check_after_rejection(self, relate_number: str, kind: str, err: ProviderError) -> None:
+        """開立被退回後以 RelateNumber 補查：查得到 → `duplicate_relate_number`；補查本身失敗
+        （逾時、連不上、查到但沒有開立時間：`ambiguous`／`retryable`）→ `ambiguous`，下一次先
+        查詢；補查明確查無資料、或補查也被退回（例如金鑰錯誤，重查也不會有結果）時，讓原本的
+        `rejected` 拋出。"""
         try:
             status = self.query(
                 ProviderRef(relate_number=relate_number, kind=kind, number=None, issued_on=None)  # type: ignore[arg-type]
             )
-        except ProviderError:
+        except ProviderError as query_err:
+            if query_err.kind in ("ambiguous", "retryable"):
+                raise ProviderError(
+                    "ambiguous", err.code, MSG_UNCONFIRMED.format(code=err.code)
+                ) from None
             return
         if status.found:
             raise ProviderError("rejected", errors.DUPLICATE_RELATE_NUMBER, errors.MSG_DUPLICATE)
@@ -178,11 +197,15 @@ class EcpayProvider:
     # --- 驗證 -------------------------------------------------------------------------------
 
     def verify_mobile_barcode(self, code: str) -> bool | None:
-        result = self._client.call(b2c.CHECK_BARCODE, b2c.barcode_data(code), write=False)
+        result = self._client.call(
+            b2c.CHECK_BARCODE, b2c.barcode_data(code), write=False, secrets=[code]
+        )
         return b2c.exists(result)
 
     def verify_love_code(self, code: str) -> bool | None:
-        result = self._client.call(b2c.CHECK_LOVE_CODE, b2c.love_code_data(code), write=False)
+        result = self._client.call(
+            b2c.CHECK_LOVE_CODE, b2c.love_code_data(code), write=False, secrets=[code]
+        )
         return b2c.exists(result)
 
     def capabilities(self) -> Capabilities:
