@@ -21,6 +21,7 @@ from src.core.problem import Problem
 from src.modules.erp import date_guard
 from src.modules.erp.accounting.coa.entity import AccBankAccountRow
 from src.modules.erp.accounting.coa.service import RoleAccounts
+from src.modules.erp.accounting.ledger import common as ledger_common
 from src.modules.erp.accounting.voucher import (
     corrections,
     display,
@@ -291,13 +292,21 @@ def undo(ctx: CommandContext, kind: str, doc: Any, reason: str) -> None:
 
 
 def allowance_balance(ctx: CommandContext, account_id: uuid.UUID, period: str) -> int:
-    """備抵呆帳到 `period` 為止的貸方餘額（貸減借；借方餘額時為 0）。"""
+    """備抵呆帳到 `period` 為止的貸方餘額（貸減借；借方餘額時為 0）。
+
+    期間依會計年度順序（`ledger.common.Calendar`）：會計年度不從 1 月開始時，前一年度的決算調整期
+    `yyyy13` 排在本年度各月之前，不能用字串比大小。"""
+    company_id = ctx.require_workspace().id
+    cal = ledger_common.Calendar(ctx.db, company_id)
+    wanted = cal.periods(None, cal.key(period))
+    if not wanted:
+        return 0
     value = ctx.db.execute(
         sql(
             "SELECT COALESCE(SUM(credit_total - debit_total), 0) FROM acc_balance"
-            " WHERE company_id = :c AND account_id = :a AND period <= :p"
+            " WHERE company_id = :c AND account_id = :a AND period = ANY(:p)"
         ),
-        {"c": ctx.require_workspace().id, "a": account_id, "p": period},
+        {"c": company_id, "a": account_id, "p": wanted},
     ).scalar_one()
     return max(int(value), 0)
 

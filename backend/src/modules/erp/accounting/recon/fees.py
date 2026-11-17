@@ -27,6 +27,7 @@ from src.core.tax import split_inclusive
 from src.modules.erp.accounting.coa import service as coa
 from src.modules.erp.accounting.coa.entity import AccountRow
 from src.modules.erp.accounting.coa.service import RoleAccounts
+from src.modules.erp.accounting.ledger import common as ledger_common
 from src.modules.erp.accounting.recon.entity import FeeInputPendingRow
 from src.modules.erp.accounting.voucher import messages
 from src.modules.erp.accounting.voucher.service import MEMO_MAX, LineIn
@@ -239,13 +240,20 @@ def clearing_account(ctx: CommandContext, channel: ChannelAccountRow) -> Account
 def balance(
     db: Session, company_id: uuid.UUID, account_id: uuid.UUID, until: str | None = None
 ) -> int:
-    """科目的借方餘額（借減貸）；`until` 是 `YYYYMM`，只算到那個期間（含之前的決算調整期）。"""
+    """科目的借方餘額（借減貸）；`until` 是 `YYYYMM`，只算到那個期間（含之前的決算調整期）。
+
+    期間依會計年度順序（`ledger.common.Calendar`），不用字串比大小：會計年度不從 1 月開始時，
+    前一年度的 `yyyy13` 排在本年度各月之前。"""
     sql = (
         "SELECT COALESCE(SUM(debit_total - credit_total), 0) FROM acc_balance"
         " WHERE company_id = :c AND account_id = :a"
     )
     params: dict[str, Any] = {"c": company_id, "a": account_id}
     if until is not None:
-        sql += " AND period <= :p"
-        params["p"] = until
+        cal = ledger_common.Calendar(db, company_id)
+        wanted = cal.periods(None, cal.key(until))
+        if not wanted:
+            return 0
+        sql += " AND period = ANY(:p)"
+        params["p"] = wanted
     return int(db.execute(text(sql), params).scalar_one())

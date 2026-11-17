@@ -22,6 +22,7 @@ from sqlalchemy import select, text
 from sqlmodel import Session
 
 from src.core.problem import Problem
+from src.modules.erp.accounting import settings as acc_settings
 from src.modules.erp.accounting.voucher import messages
 from src.modules.erp.accounting.voucher.entity import AccPeriodRow
 from src.modules.erp.common.settings import opening_date
@@ -50,7 +51,7 @@ def period_of(d: date) -> str:
 
 
 def next_period(period: str) -> str:
-    """下一個日曆月（`yyyy13` 的下一個是隔年 1 月）。"""
+    """下一個日曆月。只給日曆月用：`yyyy13` 之後的月份要看會計年度（`month_after`）。"""
     year, month = int(period[:4]), int(period[4:])
     if month >= 12:
         return f"{year + 1:04d}01"
@@ -117,13 +118,22 @@ def _locked_periods(db: Session, company_id: uuid.UUID) -> set[str]:
     return set(db.execute(stmt).scalars())
 
 
+def month_after(db: Session, company_id: uuid.UUID | str, period: str) -> str:
+    """`period` 之後的第一個日曆月。決算調整期 `yyyy13` 之後是該會計年度最後一個月的下一個月
+    （7 月制的 `202613` 之後是 `202607`，不是 `202701`）。"""
+    if is_adjustment(period):
+        end = acc_settings.year_range(db, company_id, int(period[:4]))[1]
+        return next_period(period_of(end))
+    return next_period(period)
+
+
 def first_open_period(db: Session, company_id: uuid.UUID | str, *, after: str | None = None) -> str:
-    """開帳月起（`after` 有值時從它的下一個月起）第一個未鎖定的日曆月。"""
+    """開帳月起（`after` 有值時從它的下一個月起，見 `month_after`）第一個未鎖定的日曆月。"""
     cid = _key(company_id)
     locked = _locked_periods(db, cid)
     current = period_of(opening_date(db, cid))
     if after is not None:
-        current = max(current, next_period(after))
+        current = max(current, month_after(db, cid, after))
     while current in locked:
         current = next_period(current)
     return current
