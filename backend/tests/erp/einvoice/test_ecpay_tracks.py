@@ -119,16 +119,69 @@ def test_add_track_validation(provider: EcpayProvider, stub: EcpayStub):
     assert stub.received == []
 
 
-def test_default_track_and_b2b_settings(provider: EcpayProvider, stub: EcpayStub):
-    """替身預設每期一段 ST00000000–ST00000999；B2B 字軌（InvoiceCategory 2）也列出。"""
+def test_default_track_and_b2b_settings(
+    provider: EcpayProvider, stub: EcpayStub, prod_settings: Settings
+):
+    """替身預設每期一段 ST00000000–ST00000999。B2B 字軌（InvoiceCategory 2）只在 B2B 存證開啟時
+    列出（有統編的發票預設走 B2C API，只用 B2C 字軌）。"""
     [default] = provider.list_tracks(PERIOD)
     assert (default.track, default.start_no, default.end_no) == ("ST", 0, 999)
     assert (default.status, default.used_count) == ("in_use", 0)
     stub.add_track_setting(PERIOD, "EF", 20000000, 20000049, used=3, category=2)
-    listed = provider.list_tracks(PERIOD)
+    assert [r.track for r in provider.list_tracks(PERIOD)] == ["ST"]
+    assert stub.data_of(tracks.path("b2b", tracks.SETTINGS)) == []
+    storage = EcpayProvider(
+        prod_settings,
+        environment="test",
+        merchant_id=STUB_MERCHANT_ID,
+        hash_key=SecretStr(STUB_HASH_KEY),
+        hash_iv=SecretStr(STUB_HASH_IV),
+        b2b_storage=True,
+    )
+    listed = storage.list_tracks(PERIOD)
     assert [(r.track, r.used_count) for r in listed] == [("EF", 3), ("ST", 0)]
     b2b_query = stub.data_of(tracks.path("b2b", tracks.SETTINGS))[-1]
     assert b2b_query["InvoiceCategory"] == 2
+
+
+def test_new_company_first_track(provider: EcpayProvider, stub: EcpayStub):
+    """新公司：還沒授權、還沒設定任何字軌（綠界回「查無資料」）→ 列表是空的；第一段字軌能新增並
+    啟用（I-1）。"""
+    stub.default_tracks = False
+    assert provider.list_tracks(PERIOD) == []
+    ack = provider.add_track(TrackRange(PERIOD, "GH", 30000000, 30000049))
+    assert len(stub.data_of(ADD_PATH)) == 1
+    assert [d["TrackID"] for d in stub.data_of(ENABLE_PATH)] == [ack.provider_ref]
+    [track] = provider.list_tracks(PERIOD)
+    assert (track.track, track.start_no, track.status) == ("GH", 30000000, "in_use")
+
+
+@pytest.mark.parametrize("status", ["3", "5", "6"])
+def test_add_unusable_segment_rejected(provider: EcpayProvider, stub: EcpayStub, status: str):
+    """已停用、待審核、審核不通過的同一段：不送啟用，白話退回（M-3）。"""
+    stub.add_track_setting(PERIOD, "CD", 10000000, 10000049, status=status)
+    with pytest.raises(ProviderError) as exc:
+        provider.add_track(TrackRange(PERIOD, "CD", 10000000, 10000049))
+    assert (exc.value.kind, exc.value.code) == ("rejected", "track_unusable")
+    assert stub.data_of(ADD_PATH) == [] and stub.data_of(ENABLE_PATH) == []
+
+
+def test_add_segment_already_in_b2b_rejected(provider: EcpayProvider, stub: EcpayStub):
+    stub.add_track_setting(PERIOD, "CD", 10000000, 10000099, category=2)
+    with pytest.raises(ProviderError) as exc:
+        provider.add_track(TrackRange(PERIOD, "CD", 10000050, 10000099))
+    assert (exc.value.kind, exc.value.code) == ("rejected", "track_unusable")
+    assert stub.data_of(ADD_PATH) == []
+
+
+def test_stub_track_status_rules(provider: EcpayProvider, stub: EcpayStub):
+    """替身：停用後不能再啟用；不認得的狀態值回錯誤代碼（不是 500）。"""
+    track_id = stub.add_track_setting(PERIOD, "CD", 10000000, 10000049, status="3")
+    for status in (2, 9):
+        result = provider._client.call_raw(
+            ENABLE_PATH, {"TrackID": track_id, "InvoiceStatus": status}, write=True
+        )
+        assert str(result["RtnCode"]) != "1"
 
 
 def test_parse_settings_variants():

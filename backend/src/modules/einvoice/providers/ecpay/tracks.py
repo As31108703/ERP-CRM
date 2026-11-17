@@ -26,10 +26,14 @@
   上傳，並設定自動上傳**；B2B 文件沒有對應的 API。本 Task 不接這三支（介面沒有對應的方法）。
 
 與本計畫不同之處（文件為準）：
-- 字軌分 B2C（InvoiceCategory 1）與 B2B（2）兩組設定，`TrackRange` 沒有類別欄位：
-  - `list_tracks` 兩組都列（B2B 那組查詢被退回時當成沒有，例如沒有開通 B2B），再加上大平台已授權
-    但還沒設定到綠界的區間（`status="authorized"`、`used_count=0`）；
-  - `add_track` 只新增到 B2C（多數發票走 B2C）；B2B 字軌請到綠界廠商後台設定。
+- 字軌分 B2C（InvoiceCategory 1）與 B2B（2）兩組設定，`TrackRange` 沒有類別欄位。有統編的
+  發票也走 B2C API（`provider.py`），所以只需要 B2C 字軌：
+  - `list_tracks` 列 B2C 那組（B2B 存證開啟時加上 B2B 那組），再加上大平台已授權但還沒設定到
+    綠界的區間（`status="authorized"`、`used_count=0`）。授權配號或字軌查詢回非 1 代碼（查無
+    資料，例如新公司還沒授權或還沒設定）時當成沒有（fix round 1，I-1）；
+  - `add_track` 只新增到 B2C；同一段已在 B2B 那組、或已停用、待審核、審核不通過時退回
+    （`track_unusable`，fix round 1，M-3）。B2B 也有新增與啟用 API（/24206/、/24211/），
+    B2B 存證開啟時才需要。
 - 已使用張數以 InvoiceNo 換算（見上）；`status` 以英文代碼表示 UseStatus（`STATUSES`）。
 - `add_track` 先查有沒有同一段已設定：有就只做啟用（重送不會重複新增），沒有才新增再啟用。
 
@@ -74,6 +78,10 @@ ENABLE = 2
 ALL = 0
 BOOK = 50
 
+# 已設定但不能再啟用的狀態（停用後不能再啟用；待審核、審核不通過要到綠界後台處理）
+UNUSABLE = frozenset({"disabled", "pending_review", "review_rejected"})
+MSG_UNUSABLE = "這段字軌在綠界已停用、待審核或審核不通過，不能從這裡啟用。請到綠界廠商後台處理。"
+MSG_IN_B2B = "這段字軌已設定在綠界的 B2B 字軌，不能再設定到 B2C。請到綠界廠商後台確認。"
 MSG_RANGE = "起始號碼尾數要是 00 或 50，結束號碼尾數要是 49 或 99（綠界以 50 張為一組）。"
 MSG_NO_TRACK_ID = "綠界沒有回傳字軌的編號，無法啟用這段字軌。請到綠界廠商後台確認並啟用。"
 
@@ -257,4 +265,11 @@ def find(settings: list[Setting], rng: TrackRange) -> Setting | None:
     return next(
         (s for s in settings if (s.header, s.start, s.end) == (track, rng.start_no, rng.end_no)),
         None,
+    )
+
+
+def overlaps(settings: list[Setting], rng: TrackRange) -> bool:
+    track = rng.track.upper()
+    return any(
+        s.header == track and not (rng.end_no < s.start or rng.start_no > s.end) for s in settings
     )

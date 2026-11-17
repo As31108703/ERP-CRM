@@ -1,6 +1,9 @@
 """綠界 B2B 電子發票（存證模式）的欄位對應（內部資料結構 ↔ 綠界 `Data`）。綠界的欄位名稱只出現
 在這裡；信封與加密和 B2C 相同（`client.py`）。
 
+**預設不使用**（裁定 T6-b2b-route REVISED）：買方有統編的發票走 B2C API（`b2c.py`「有統編的
+發票」），這裡保留為能力，`EcpayProvider(b2b_storage=True)` 才會用到。
+
 開工查證（2026-11-17 查閱綠界開發者文件 developers.ecpay.com.tw「B2B 電子發票 API 技術文件」
 存證模式，各頁的 `.md` 版本）：
 - 首頁 https://developers.ecpay.com.tw/24139/ ：B2B 分交換與存證兩種模式；**文件明白建議「開立
@@ -37,19 +40,21 @@
 - 查詢折讓發票 /24286/ → `/B2BInvoice/GetAllowance`：AllowanceNo；`RtnData` 有 AllowanceDate、
   Upload_Status、Invalid_Status。
 - 查詢特定多筆發票 /62730/ → `/B2BInvoice/GetIssueList`：InvoiceType 必填，`1` 以發票號碼、`2` 以
-  號碼區間查，RelateNumber 只是篩選條件；同樣不能只用 RelateNumber 查。
+  號碼區間（InvoiceStart、InvoiceEnd）查，另要 BeginDate、EndDate（DateType `2` 為建檔日期）；
+  RelateNumber 可當篩選條件、回應每筆也帶 RelateNumber。**所以不知道號碼時，可以用 B2B 字軌的
+  號碼區間＋送出日前後的日期查，再比對 RelateNumber**（fix round 1，I-2；本 Task 還沒有實作）。
 - 註銷重開 /49927/ → `/B2BInvoice/VoidWithReIssue`：與 B2C 相同，沿用原發票號碼與開立時間，
   和我方流程不同，不接（`capabilities().cancel_for_reissue` 仍是 False）。
 - 交易訊息代碼一覽表 /24319/：同 B2C，只列 5070350、1500047。
 
 與本計畫不同之處（文件為準）：
-- **B2B 查詢不能只用 RelateNumber**：GetIssue 要發票號碼與日期。開立「不知道成功沒有」時無法以
-  RelateNumber 補查，`EcpayProvider.query` 對沒有號碼的 B2B 查詢回 `unsupported`
-  （Task 3 的送出工作把查詢錯誤當成 `ambiguous`，發票停在 `issuing`、`needs_query`，絕不重開），
-  開立被退回後也不做 B2C 那種補查。
+- **B2B 的 GetIssue 不能只用 RelateNumber**（要發票號碼與日期）。以 GetIssueList 的號碼區間
+  補查（見上）目前還沒有自動化：`EcpayProvider.query` 對沒有號碼的 B2B 存證查詢回
+  `unsupported`（Task 3 的送出工作把查詢錯誤當成 `ambiguous`，發票停在 `issuing`、
+  `needs_query`，絕不重開），開立被退回後也不做 B2C 那種補查。
 - **開立與折讓的時間由我方帶入**（InvoiceTime、AllowanceDate＝送出當下的臺灣時間，到秒）：回應沒有
-  時間，又不能事後以 RelateNumber 查；這是我方送出的值，不是以「現在」猜。文件建議開立時間不帶值，
-  見「待確認」。
+  時間，GetIssue 也不能事後以 RelateNumber 查；這是我方送出的值，不是以「現在」猜。文件建議開立
+  時間不帶值，見「待確認」。
 - **混合稅別不能開 B2B**：TaxType `9` 一律以 `rejected`（`b2b_mixed_tax`）退回。
 - 明細金額：開立的 ItemAmount 是 Task 3 依稅別分攤的未稅金額，ItemPrice＝ItemAmount÷數量（最多
   7 位小數）；ItemTax 以稅額合計依明細金額比例分攤（零稅率、免稅為 0），讓兩者加總一致。
@@ -117,12 +122,14 @@ MSG_NO_TAX_ID = "B2B 發票需要買方統一編號。請補上統一編號後�
 MSG_NO_NUMBER = "綠界回覆開立成功，但沒有回傳發票號碼；請到綠界廠商後台確認這張發票。"
 MSG_NO_ALLOWANCE_NO = "沒有綠界的折讓編號，無法處理這張 B2B 折讓。請到綠界廠商後台確認。"
 MSG_QUERY_NEEDS_NUMBER = (
-    "綠界的 B2B 發票只能以發票號碼與日期查詢，無法確認先前送出的這張是否已經開立。"
+    "還沒有發票號碼，系統目前還不會自動向綠界確認這張 B2B 發票是否已經開立。"
     "請到綠界廠商後台以自訂編號查詢後，再處理這張發票。"
 )
 MSG_QUERY_ALLOWANCE = (
     "沒有綠界的折讓編號，無法向綠界查詢這張 B2B 折讓。請到綠界廠商後台確認是否已經開立。"
 )
+MSG_RTN_DATA = "綠界回覆查詢成功，但回應的資料無法解讀；系統會稍後再查詢。"
+MSG_RETURNED = "綠界顯示這張 B2B 發票已被退回；請到綠界廠商後台確認後再處理。"
 MSG_NO_ISSUED_AT = "綠界沒有回傳這張 B2B 發票的開立日期；系統會稍後再查詢。"
 
 
@@ -267,14 +274,19 @@ def query_invoice_data(ref: ProviderRef) -> dict[str, Any]:
 
 
 def rtn_data(result: dict[str, Any]) -> dict[str, Any]:
-    """`RtnData`：文件型別寫 String，可能是 JSON 字串或物件；解不開時當成沒有資料。"""
+    """`RtnData`：文件型別寫 String，可能是 JSON 字串或物件。空白或沒有時當成沒有資料；
+    有值但解不開時（綠界回成功卻讀不懂）拋 `ambiguous`，不當成查無資料（fix round 1，M-1）。"""
     raw = result.get("RtnData")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return {}
     if isinstance(raw, str):
         try:
-            raw = json.loads(raw) if raw.strip() else None
+            raw = json.loads(raw)
         except ValueError:
             raw = None
-    return raw if isinstance(raw, dict) else {}
+    if not isinstance(raw, dict):
+        raise ProviderError("ambiguous", "b2b_rtn_data_invalid", MSG_RTN_DATA)
+    return raw
 
 
 def _date(value: Any) -> date | None:
@@ -300,6 +312,9 @@ def parse_invoice_status(result: dict[str, Any]) -> ProviderStatus:
     number = str(data.get("InvoiceNumber") or "").strip()
     if not number:
         return ProviderStatus(found=False)
+    if str(data.get("Issue_Status") or "").strip() == "0":
+        # Issue_Status 0 是「發票退回」（交換模式買方的動作），不是作廢（fix round 1，M-4）
+        raise ProviderError("ambiguous", "b2b_returned", MSG_RETURNED)
     issued_at = _issued_at(data)
     if issued_at is None:
         raise ProviderError("ambiguous", "issued_at_missing", MSG_NO_ISSUED_AT)
@@ -309,8 +324,7 @@ def parse_invoice_status(result: dict[str, Any]) -> ProviderStatus:
         random_number=str(data.get("RandomNumber") or "") or None,
         issued_at=issued_at,
         uploaded=str(data.get("Upload_Status") or "").strip() == "1",
-        voided=str(data.get("Invalid_Status") or "").strip() == "1"
-        or str(data.get("Issue_Status") or "").strip() == "0",
+        voided=str(data.get("Invalid_Status") or "").strip() == "1",
     )
 
 

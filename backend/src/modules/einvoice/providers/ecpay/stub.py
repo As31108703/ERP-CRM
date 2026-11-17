@@ -12,11 +12,15 @@
   與 B2C 共用 `ST` 配號；開立時間取請求的 InvoiceTime。
 - 字軌（Task 6）：`add_gov_allocation` 設定大平台授權的號碼、`add_track_setting` 設定已在綠界的
   字軌；`default_tracks` 為 True（預設）時，每一期的 B2C 字軌另有一段 `ST00000000`–`ST00000999`
-  （使用中，已用張數＝替身已配出的號碼數）。新增字軌的狀態是未啟用，要再呼叫啟用。
+  （使用中，已用張數＝替身已配出的號碼數，跨期、B2C 與 B2B 共用同一個計數）；授權配號或字軌
+  查詢沒有資料時回非 1 代碼（`NOT_FOUND_CODE`）。停用、待審核、審核不通過的字軌不能改狀態。
+- 有統編的 B2C 開立檢查列印與載具規則，以及自行帶入的 TaxAmount 與綠界算法差距不超過 1 元。
+- 新增字軌的狀態是未啟用，要再呼叫啟用。
 """
 
 import json
 import threading
+from decimal import Decimal
 from typing import Any, Literal
 
 import httpx
@@ -43,6 +47,8 @@ MODES: tuple[str, ...] = ("ok", "down", "timeout_after_commit", "reject_next")
 TRACK_DEFAULT_END = 999
 # 替身自編：字軌區間與已設定的重疊
 TRACK_OVERLAP_CODE = 5070351
+# 替身自編：字軌狀態不可變更、或狀態值不正確
+TRACK_STATUS_CODE = 5070352
 _TRACK_WRITES = {
     tracks.path(category, action) for category in ("b2c", "b2b") for action in tracks.WRITE_ACTIONS
 }
@@ -247,6 +253,9 @@ class EcpayStub:
         total = sum(float(item.get("ItemAmount") or 0) for item in items)
         if round(total) != int(data.get("SalesAmount") or 0):
             return {"RtnCode": AMOUNT_MISMATCH_CODE, "RtnMsg": "商品合計與發票金額不符"}
+        problem = self._check_tax_id(data) or self._check_tax_amount(data)
+        if problem:
+            return {"RtnCode": AMOUNT_MISMATCH_CODE, "RtnMsg": problem}
         number, random = self._new_number()
         created = _now_text()
         self.invoices[relate] = {
@@ -266,6 +275,47 @@ class EcpayStub:
             "InvoiceDate": created,
             "RandomNumber": invoice["random"],
         }
+
+    @staticmethod
+    def _check_tax_id(data: dict[str, Any]) -> str | None:
+        """有統編時的規則（/7896/）：不能捐贈；載具空白時 Print 只能 1，載具 1、2 時只能 0；
+        Print=1 時名稱與地址必填。"""
+        tax_id = str(data.get("CustomerIdentifier") or "")
+        if not tax_id:
+            return None
+        if len(tax_id) != 8 or not tax_id.isdigit():
+            return "統一編號格式不正確"
+        carrier, printed = str(data.get("CarrierType") or ""), str(data.get("Print") or "")
+        if str(data.get("Donation")) == "1":
+            return "有統一編號時不能捐贈"
+        if (carrier == "" and printed != "1") or (carrier in ("1", "2") and printed != "0"):
+            return "統一編號發票的列印註記與載具不符"
+        if printed == "1" and not (data.get("CustomerName") and data.get("CustomerAddr")):
+            return "列印時客戶名稱與地址必填"
+        return None
+
+    @staticmethod
+    def _check_tax_amount(data: dict[str, Any]) -> str | None:
+        """自行帶入 TaxAmount 時，與綠界算法（應稅含稅小計 ÷ 1.05 × 0.05 四捨五入）差距不得
+        超過 1 元（/7896/）。"""
+        if "TaxAmount" not in data:
+            return None
+        tax_type = str(data.get("TaxType") or "")
+        items = data.get("Items") or []
+        if tax_type == "9":
+            gross = sum(
+                Decimal(str(i.get("ItemAmount") or 0))
+                for i in items
+                if str(i.get("ItemTaxType")) == "1"
+            )
+        elif tax_type == "1":
+            gross = sum(Decimal(str(i.get("ItemAmount") or 0)) for i in items)
+        else:
+            gross = Decimal(0)
+        expected = int(Decimal(gross) / 21 + Decimal("0.5"))
+        if abs(int(data.get("TaxAmount") or 0) - expected) > 1:
+            return "稅額與綠界計算的差距超過 1 元"
+        return None
 
     def _invalid(self, data: dict[str, Any]) -> dict[str, Any]:
         invoice = self._find_number(str(data.get("InvoiceNo") or ""), "b2c")
@@ -377,6 +427,8 @@ class EcpayStub:
         items_total = sum(float(item.get("ItemAmount") or 0) for item in data.get("Items") or [])
         sales = int(data.get("SalesAmount") or 0)
         tax = int(data.get("TaxAmount") or 0)
+        if str(data.get("TaxType") or "") not in ("1", "2", "3"):
+            return {"RtnCode": AMOUNT_MISMATCH_CODE, "RtnMsg": "B2B 課稅別只能是 1、2、3"}
         if (
             sales <= 0
             or round(items_total) != sales
@@ -518,6 +570,8 @@ class EcpayStub:
             for g in self.gov_allocations
             if g["year"] == year
         ]
+        if not infos:
+            return {"RtnCode": NOT_FOUND_CODE, "RtnMsg": "查無資料"}
         return {"RtnCode": 1, "RtnMsg": "成功", "InvoiceInfo": infos}
 
     def _word_setting(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -559,6 +613,8 @@ class EcpayStub:
             }
             for r in rows
         ]
+        if not infos:
+            return {"RtnCode": NOT_FOUND_CODE, "RtnMsg": "查無資料"}
         return {"RtnCode": 1, "RtnMsg": "查詢成功", "InvoiceInfo": infos}
 
     def _add_word_setting(self, data: dict[str, Any], category: int) -> dict[str, Any]:
@@ -581,5 +637,11 @@ class EcpayStub:
         if row is None:
             return {"RtnCode": NOT_FOUND_CODE, "RtnMsg": "查無字軌資料"}
         # 設定的 InvoiceStatus（0 停用、1 暫停、2 啟用）→ 查詢的 UseStatus
-        row["status"] = {0: "3", 1: "4", 2: "2"}[int(data.get("InvoiceStatus") or 0)]
+        status = {"0": "3", "1": "4", "2": "2"}.get(str(data.get("InvoiceStatus")))
+        if status is None:
+            return {"RtnCode": TRACK_STATUS_CODE, "RtnMsg": "字軌狀態不正確"}
+        if row["status"] in ("3", "5", "6"):
+            # 停用後不能再啟用；待審核、審核不通過不能設定狀態
+            return {"RtnCode": TRACK_STATUS_CODE, "RtnMsg": "此字軌狀態不可變更"}
+        row["status"] = status
         return {"RtnCode": 1, "RtnMsg": "成功"}
