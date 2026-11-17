@@ -6,7 +6,7 @@ import App from "../src/App.vue";
 import { setCompanyId, setMode, setSession, setSessionId } from "../src/api/client";
 import { createAppRouter } from "../src/router";
 import { json } from "./overviewHarness";
-import { quiet, track } from "./quiet";
+import { navigate, quiet, track } from "./quiet";
 // 先載入延遲載入的帳號頁，路由切換時不必等模組轉譯
 import "../src/modules/auth/AcceptInvitePage.vue";
 import "../src/modules/auth/AccountSettingsPage.vue";
@@ -75,7 +75,7 @@ export function stubApi(routes: Record<string, Handler | unknown>): Mock {
   const fn = vi.fn(async (url: string, init: RequestInit = {}) => {
     // 請求送出到前端讀完回應內容才算完成（讀內容也是非同步，機器忙時會晚好幾輪）。
     // 不在這裡把計數歸零：同一個測試重設 stubApi 時，前一組還沒讀完的回應照樣算忙（見 quiet.ts）
-    const finish = track("inflight");
+    const finish = track("inflight", `${(init.method ?? "GET").toUpperCase()} ${url}`);
     try {
       const res = await respond(url, init);
       for (const method of ["json", "text", "blob", "arrayBuffer"] as const) {
@@ -140,10 +140,7 @@ export async function mountApp(path: string) {
 function trackNavigation(router: ReturnType<typeof createAppRouter>): void {
   for (const method of ["push", "replace"] as const) {
     const go = router[method].bind(router) as (...args: unknown[]) => Promise<unknown>;
-    router[method] = ((...args: unknown[]) => {
-      const done = track("navigating");
-      return go(...args).finally(done);
-    }) as (typeof router)[typeof method];
+    router[method] = ((...args: unknown[]) => navigate(() => go(...args))) as (typeof router)[typeof method];
   }
 }
 
