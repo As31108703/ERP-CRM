@@ -5,6 +5,9 @@
 3. 任何一列的 `step.done(world, record)` 為真，這一步就算完成；
 4. 依序判定：第一個未完成的步驟之後，全部視為未完成。
 
+有 `state_done` 的步驟（一次性的設定事實，例如會計的銀行帳戶與期初餘額）不看 history，只看 world
+裡呼叫端查好的目前狀態。
+
 可用流程、第一段步驟與目前段落都由 `flows` 的資料（module、setup）推導。
 """
 
@@ -68,8 +71,10 @@ def _step_done(
     records: dict[str, dict[str, Any]],
     history: list[dict[str, Any]],
 ) -> bool:
+    if step.state_done is not None:
+        return step.state_done(world)
     for h in history:
-        if h["action"] not in step.actions:
+        if h["action"] != step.action:
             continue
         record = records.get(h["result"]) if isinstance(h["result"], str) else None
         if record is not None and step.done(world, record):
@@ -131,7 +136,7 @@ def evaluate_production(
     其中被流程引用的設定步驟（例如 `item`、`supplier`）只在有可用流程需要時出現；
     已啟用模組在 PRODUCTION_SETUP_VARIANTS 有同 id 的版本時改用該版本（例如製造公司的 `item`）。
     完成條件收到的 world 是 `{"records": records}`（例如出貨單要找所屬訂單），再加上呼叫端查好的
-    `facts`（例如期初餘額目前的狀態 `acc_opening`）。"""
+    `facts`（例如期初餘額目前的狀態 `acc_opening`）；有 `state_done` 的步驟只看這些目前狀態。"""
     if state is None or state.mode != GUIDED:
         return full_view(modules, PRODUCTION_FLOWS)
     flows = available_flows(modules, PRODUCTION_FLOWS)

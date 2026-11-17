@@ -547,7 +547,8 @@ def test_production_guide_unlocks_after_setup(cloud: TestClient, prod_engine: En
     res = owner.post("/api/v1/guide/skip")
     assert res.status_code == 200, res.text
     assert res.json()["mode"] == "full"
-    # 重新開始時以目前的 seq 為起點，之前的紀錄不算
+    # 重新開始時以目前的 seq 為起點，之前的紀錄不算（依序判定：前面的步驟沒完成，
+    # 會計兩步即使目前狀態已完成也顯示為未完成，見 test_guide_accounting 的重新開始）
     res = owner.post("/api/v1/guide/restart")
     assert res.status_code == 200, res.text
     assert res.json()["stage"] == "setup"

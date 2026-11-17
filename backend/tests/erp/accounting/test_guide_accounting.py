@@ -104,6 +104,37 @@ def test_no_opening_balance_counts_as_done(acc_owner: AccUser):
     assert _step(guide, "acc_opening")["done"] is True
 
 
+def test_restart_keeps_accounting_setup_done(acc_owner: AccUser):
+    """銀行帳戶與期初餘額是一次性的設定：重新開始引導後只要重做進銷存的設定步驟，
+    不必再建銀行帳戶，也不必沖回已過帳的開帳傳票。"""
+    acc_owner.books("2026-11-01")
+    _retail_setup(acc_owner)
+    acc_owner.bank_account()
+    assert acc_owner.save_opening([("cash", 50000, 0), ("3111", 0, 50000)]).status_code == 200
+    res = acc_owner.post_opening()
+    assert res.status_code == 200, res.text
+    assert _guide(acc_owner)["stage"] == "choose"
+
+    res = acc_owner.post(f"{GUIDE}/restart", {})
+    assert res.status_code == 200, res.text
+    guide = _guide(acc_owner)
+    assert (guide["stage"], guide["current"]) == ("setup", "company-profile")
+    # 重做進銷存的設定（新的客戶、商品、供應商與邀請），會計兩步直接算完成
+    assert acc_owner.patch(COMPANY, {"name": "好日子商行（重來）"}).status_code == 200
+    res = acc_owner.post(
+        f"{COMPANY}/members/invite", {"email": "s2@example.com", "roles": ["sales"]}
+    )
+    assert res.status_code == 200, res.text
+    acc_owner.create_customer("好客商行二店")
+    acc_owner.item("烏龍茶", barcode="4710000000024", sale_price_minor=6000)
+    acc_owner.supplier("大同茶行二廠")
+    guide = _guide(acc_owner)
+    assert guide["stage"] == "choose"
+    assert _step(guide, "acc_bank")["done"] is True
+    assert _step(guide, "acc_opening")["done"] is True
+    assert len(acc_owner.bank_accounts()) == 1
+
+
 def test_company_without_accounting_has_no_accounting_steps(
     erp_app: TestClient, prod_engine: Engine
 ):
