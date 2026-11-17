@@ -130,15 +130,21 @@ class DenyTransport(httpx.BaseTransport):
         raise httpx.ConnectError("測試環境禁止對外連線", request=request)
 
 
+# 整個測試程序的預設：conftest 載入時就裝上，session／module 層的 fixture、收集階段的匯入與
+# 測試結束後還在跑的執行緒也都連不出去（測試程序裡傳輸層永遠不是 None＝真實連線）。
+# 手動執行的 ecpay_stage 測試要自己以 `set_transport_for_tests(httpx.HTTPTransport())` 開放
+PROCESS_DENY_TRANSPORT = DenyTransport()
+outbound_http.set_transport_for_tests(PROCESS_DENY_TRANSPORT)
+
+
 @pytest.fixture(autouse=True)
 def deny_transport() -> Iterator[DenyTransport]:
-    """每個測試預設裝上拒絕連線的傳輸層；需要假回應的測試自己換成 `httpx.MockTransport`。
-    測試結束後還原為原本的傳輸層。"""
+    """每個測試另裝一個新的拒絕連線傳輸層（計數從 0 開始）；需要假回應的測試自己換成
+    `httpx.MockTransport`。測試結束後還原為整個程序的拒絕連線傳輸層。"""
     transport = DenyTransport()
-    previous = outbound_http._transport
     outbound_http.set_transport_for_tests(transport)
     yield transport
-    outbound_http.set_transport_for_tests(previous)
+    outbound_http.set_transport_for_tests(PROCESS_DENY_TRANSPORT)
 
 
 @pytest.fixture(scope="session")

@@ -22,7 +22,7 @@ from sqlalchemy import Engine
 
 from src import bootstrap
 from src.config.settings import Settings, check_simulation_env
-from src.core import clock
+from src.core import clock, logs
 from src.core.db import make_engine
 from src.platform import events, jobs, redact
 from src.platform.instance import check_instance
@@ -120,9 +120,10 @@ class _Listener:
 
 def main() -> None:
     bootstrap.load()
+    logs.configure()
     settings = Settings()
     # 與 create_app 相同：模擬模式不能帶電子發票／綠界相關的環境變數
-    check_simulation_env(settings.app.mode, os.environ)
+    check_simulation_env(settings.app.mode, os.environ, loaded=settings.model_fields_set)
     engine = make_engine(settings)
     stop = threading.Event()
 

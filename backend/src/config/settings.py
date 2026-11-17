@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Literal, Self
 from urllib.parse import urlsplit
 
@@ -134,9 +134,14 @@ class EInvoiceConfig(BaseModel):
 _SIMULATION_FORBIDDEN_PREFIXES = ("einvoice__", "ecpay")
 
 
-def check_simulation_env(mode: str, environ: Mapping[str, str]) -> None:
+def check_simulation_env(
+    mode: str, environ: Mapping[str, str], *, loaded: Iterable[str] = ()
+) -> None:
     """模擬模式不能帶加值中心相關的環境變數（`EINVOICE__*`、`ECPAY*`，不分大小寫），
-    避免教學環境拿到真實金鑰或對外網址。訊息只列變數名稱，不印出值。"""
+    避免教學環境拿到真實金鑰或對外網址。訊息只列變數名稱，不印出值。
+
+    `loaded` 是設定實際載入的區段（`settings.model_fields_set`）：`.env` 檔、secrets 目錄
+    等來源不會進 `os.environ`，有 `einvoice` 區段就一樣拒絕。"""
     if mode == "production":
         return
     names = sorted(
@@ -144,6 +149,8 @@ def check_simulation_env(mode: str, environ: Mapping[str, str]) -> None:
     )
     if names:
         raise ValueError("模擬模式不能設定電子發票或綠界相關的環境變數：" + "、".join(names))
+    if "einvoice" in set(loaded):
+        raise ValueError("模擬模式不能設定電子發票相關的設定（EINVOICE__*，例如 .env 檔）")
 
 
 def check_production_app(app: AppConfig) -> None:

@@ -5,7 +5,9 @@
   區分（例如兩個 momo 賣場），沒有指定時是 `DEFAULT_REF`。`(company_id, kind, ref)` 唯一，
   資料列不能刪除，換金鑰就覆寫同一列（id 不變）。
 - 加密走唯一的 `secretbox`（R-F14），用途 `CREDENTIAL_PURPOSE`，並綁定
-  `公司|憑證 id|種類|識別`：把一列的密文搬到另一列（別家公司、別的種類或別的 ref）就解不開。
+  `[公司, 憑證 id, 種類, 識別]`（JSON 編碼）：把一列的密文搬到另一列（別家公司、別的種類
+  或別的 ref）就解不開。
+- 末四碼只在值至少 8 字時保留（最多露出一半）；寫入前去掉值的前後空白。
 - 只在呼叫外部服務前的那一刻以 `load` 解密，值包在 `SecretStr`；畫面只用 `status`
   （是否已設定、末四碼、更新時間）。
 - 錯誤訊息與稽核紀錄都不帶任何金鑰值；更新憑證的命令在稽核紀錄只記 `{"changed": true}`。
@@ -21,6 +23,7 @@ from typing import Any
 
 from pydantic import SecretStr
 from sqlalchemy import Column, DateTime
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlmodel import Field, Session, SQLModel, select
 
 from src.config.settings import Settings
@@ -30,6 +33,8 @@ from src.platform import audit, secretbox
 CREDENTIAL_PURPOSE = b"integration-credentials/v1"
 DEFAULT_REF = "default"
 REF_MAX = 64
+# 值至少這麼長才保留末四碼（最多露出一半）
+LAST4_MIN_LENGTH = 8
 
 
 class IntegrationCredentialRow(SQLModel, table=True):
@@ -95,7 +100,9 @@ def _check_ref(ref: str) -> None:
 
 
 def _bind(company_id: uuid.UUID, credential_id: uuid.UUID, kind: str, ref: str) -> str:
-    return f"{company_id}|{credential_id}|{kind}|{ref}"
+    """綁定字串：以 JSON 陣列編碼 `[公司, 憑證 id, 種類, 識別]`，任何欄位含分隔字元都不會
+    與另一組值撞在一起。"""
+    return json.dumps([str(company_id), str(credential_id), kind, ref], ensure_ascii=False)
 
 
 def _find(
@@ -122,28 +129,44 @@ def put(ctx: Any, kind: str, values: dict[str, str], *, ref: str = DEFAULT_REF) 
     _check_ref(ref)
     if not isinstance(values, dict) or any(key not in spec.fields for key in values):
         raise Problem(422, "credential_invalid", "憑證欄位不正確")
+    # 去掉前後空白（貼上時常夾帶空白或換行，加值中心會以簽章錯誤拒絕）；只剩空白視為缺少
+    cleaned: dict[str, str] = {}
     for name in spec.fields:
         value = values.get(name)
-        if not isinstance(value, str) or not value.strip():
+        value = value.strip() if isinstance(value, str) else ""
+        if not value:
             raise Problem(422, "credential_invalid", f"缺少{spec.labels[name]}")
+        cleaned[name] = value
 
     company = ctx.require_workspace()
     company_id = uuid.UUID(str(company.id))
-    row = _find(ctx.db, company_id, kind, ref, lock=True)
-    if row is None:
-        row = IntegrationCredentialRow(
-            id=uuid.uuid4(), company_id=company_id, kind=kind, ref=ref, ciphertext=""
+    # 第一次寫入時兩個請求可能同時新增：以 ON CONFLICT DO NOTHING 佔位，後到的等先到的提交後
+    # 直接沿用同一列（id 不變），不會撞唯一鍵而變成 500
+    ctx.db.execute(
+        pg_insert(IntegrationCredentialRow)
+        .values(
+            id=uuid.uuid4(),
+            company_id=company_id,
+            kind=kind,
+            ref=ref,
+            ciphertext="",
+            key_version=1,
+            updated_at=ctx.now,
         )
-    plaintext = json.dumps(
-        {name: values[name] for name in spec.fields}, ensure_ascii=False, separators=(",", ":")
+        .on_conflict_do_nothing(index_elements=["company_id", "kind", "ref"])
     )
+    row = _find(ctx.db, company_id, kind, ref, lock=True)
+    assert row is not None
+    plaintext = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
     row.ciphertext = secretbox.encrypt_bound(
         ctx.settings,
         CREDENTIAL_PURPOSE,
         plaintext,
         bind=_bind(company_id, row.id, kind, ref),
     )
-    row.last4 = values[spec.display_field][-4:]
+    display = cleaned[spec.display_field]
+    # 末四碼最多露出一半：少於 LAST4_MIN_LENGTH 字的值不留末四碼，畫面只顯示「已設定」
+    row.last4 = display[-4:] if len(display) >= LAST4_MIN_LENGTH else None
     row.key_version = 1
     row.updated_at = ctx.now
     account = getattr(ctx, "account", None)
@@ -172,13 +195,15 @@ def load(
     row = _find(db, cid, kind, ref)
     if row is None:
         raise Problem(409, "credential_missing", "尚未設定金鑰")
+    data: Any = None
     try:
         raw = secretbox.decrypt_bound(
             settings, CREDENTIAL_PURPOSE, row.ciphertext, bind=_bind(cid, row.id, kind, ref)
         )
         data = json.loads(raw)
     except (secretbox.DecryptError, ValueError):
-        raise Problem(409, "credential_unreadable", "金鑰無法解開，請重新輸入") from None
+        data = None
+    # 在 except 區塊外拋出：`__context__` 不會留下帶著解密內容的 JSON 錯誤
     if not isinstance(data, dict) or any(not isinstance(data.get(f), str) for f in spec.fields):
         raise Problem(409, "credential_unreadable", "金鑰無法解開，請重新輸入")
     return {name: SecretStr(data[name]) for name in spec.fields}

@@ -1,6 +1,8 @@
 """憑證保管庫（子專案 4 §5.3）：密文綁定公司、憑證與識別，搬到別列解不開；驗證錯誤與稽核
 不帶金鑰值；同一種類以 `ref` 區分多筆；只在正式模式提供。"""
 
+import threading
+import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -23,9 +25,11 @@ HK = "HK_TEST_1234567"
 IV = "IV_TEST_7654321"
 PUT_ACTION = "test_cred.put"
 
-credentials.register_kind(
-    KIND, ("hash_key", "hash_iv"), "hash_key", {"hash_key": "HashKey", "hash_iv": "HashIV"}
-)
+OTHER_KIND = "test_kind_other"
+for _kind in (KIND, OTHER_KIND):
+    credentials.register_kind(
+        _kind, ("hash_key", "hash_iv"), "hash_key", {"hash_key": "HashKey", "hash_iv": "HashIV"}
+    )
 # 只在測試中宣告的命令：以系統身分寫入憑證（經過命令管線，才有稽核與收據）
 commands.register_production(
     "test_cred",
@@ -74,15 +78,23 @@ def _ctx(engine: Engine, settings: Settings, company_id: str) -> Iterator[Comman
 
 
 def _put(
-    engine: Engine, settings: Settings, company_id: str, values: dict[str, str], **kw: Any
+    engine: Engine,
+    settings: Settings,
+    company_id: str,
+    values: dict[str, str],
+    *,
+    kind: str = KIND,
+    **kw: Any,
 ) -> uuid.UUID:
     with _ctx(engine, settings, company_id) as ctx:
-        return credentials.put(ctx, KIND, values, **kw)
+        return credentials.put(ctx, kind, values, **kw)
 
 
-def _load(engine: Engine, settings: Settings, company_id: str, **kw: Any) -> dict[str, str]:
+def _load(
+    engine: Engine, settings: Settings, company_id: str, *, kind: str = KIND, **kw: Any
+) -> dict[str, str]:
     with Session(engine) as db:
-        out = credentials.load(db, settings, company_id, KIND, **kw)
+        out = credentials.load(db, settings, company_id, kind, **kw)
     return {k: v.get_secret_value() for k, v in out.items()}
 
 
@@ -128,6 +140,8 @@ def test_bound_ciphertext_cannot_move(
     assert _problem(exc) == (409, "credential_unreadable")
     assert exc.value.message == "金鑰無法解開，請重新輸入"
     assert HK not in str(exc.value)
+    # 例外鏈不留下帶著解密內容的原始例外
+    assert exc.value.__context__ is None and exc.value.__cause__ is None
 
     # 換了 APP__SECRET_KEY 也解不開（同一個錯誤）
     other = prod_settings.model_copy(
@@ -289,3 +303,84 @@ def test_register_kind_rules():
         credentials.register_kind("bad_kind", ("a",), "b", {"a": "A"})
     with pytest.raises(ValueError):
         credentials.register_kind("bad_kind", ("a", "b"), "a", {"a": "A"})
+
+
+def test_ciphertext_cannot_move_across_kinds(
+    prod_engine: Engine, prod_settings: Settings, companies: tuple[str, str]
+):
+    a, _ = companies
+    first = _put(prod_engine, prod_settings, a, {"hash_key": HK, "hash_iv": IV})
+    second = _put(
+        prod_engine,
+        prod_settings,
+        a,
+        {"hash_key": "HK_OTHER_KIND_1", "hash_iv": "IV_O"},
+        kind=OTHER_KIND,
+    )
+    _copy_ciphertext(prod_engine, first, second)
+    with pytest.raises(Problem) as exc:
+        _load(prod_engine, prod_settings, a, kind=OTHER_KIND)
+    assert _problem(exc) == (409, "credential_unreadable")
+    assert exc.value.__context__ is None and exc.value.__cause__ is None
+    assert _load(prod_engine, prod_settings, a) == {"hash_key": HK, "hash_iv": IV}
+
+
+def test_values_trimmed_and_short_last4_hidden(
+    prod_engine: Engine, prod_settings: Settings, companies: tuple[str, str]
+):
+    a, _ = companies
+    _put(prod_engine, prod_settings, a, {"hash_key": f"  {HK}\n", "hash_iv": f"\t{IV} "})
+    assert _load(prod_engine, prod_settings, a) == {"hash_key": HK, "hash_iv": IV}
+    assert _status(prod_engine, a).last4 == "4567"
+
+    # 少於 8 字的值不留末四碼（最多露出一半），但仍是「已設定」
+    for value, last4 in (("ABCD", None), ("ABCDEFG", None), ("ABCDEFGH", "EFGH")):
+        _put(prod_engine, prod_settings, a, {"hash_key": f" {value} ", "hash_iv": IV}, ref="s")
+        status = _status(prod_engine, a, ref="s")
+        assert status.configured is True and status.last4 == last4
+    with prod_engine.connect() as conn:
+        assert (
+            conn.execute(
+                text("SELECT count(*) FROM integration_credential WHERE last4 = 'ABCD'")
+            ).scalar_one()
+            == 0
+        )
+
+
+def test_concurrent_first_put_same_row(
+    prod_engine: Engine, prod_settings: Settings, companies: tuple[str, str]
+):
+    """兩個第一次寫入同時進行：後到的等先到的提交，沿用同一列，不會撞唯一鍵。"""
+    a, _ = companies
+    results: dict[str, Any] = {}
+    with _ctx(prod_engine, prod_settings, a) as ctx_a:
+        results["a"] = credentials.put(ctx_a, KIND, {"hash_key": HK, "hash_iv": IV}, ref="race")
+
+        def second() -> None:
+            try:
+                results["b"] = _put(
+                    prod_engine,
+                    prod_settings,
+                    a,
+                    {"hash_key": "HK_RACE_B_99999", "hash_iv": "IV_RACE_B"},
+                    ref="race",
+                )
+            except Exception as exc:  # 交給主執行緒判斷
+                results["error"] = exc
+
+        thread = threading.Thread(target=second)
+        thread.start()
+        time.sleep(0.3)
+        # 第二個寫入正在等第一個交易（唯一鍵的佔位）
+        assert thread.is_alive()
+    thread.join(timeout=30)
+    assert "error" not in results, results.get("error")
+    assert results["a"] == results["b"]
+    with prod_engine.connect() as conn:
+        assert (
+            conn.execute(
+                text("SELECT count(*) FROM integration_credential WHERE ref = 'race'")
+            ).scalar_one()
+            == 1
+        )
+    assert _load(prod_engine, prod_settings, a, ref="race")["hash_key"] == "HK_RACE_B_99999"

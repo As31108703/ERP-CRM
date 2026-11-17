@@ -71,3 +71,23 @@ def test_create_app_refuses_simulation_env(
 def test_command_read_only_flag_default():
     assert Command("a.b", "x:read", "update").allowed_when_read_only is False
     assert Command("a.b", "x:read", "update", allowed_when_read_only=True).allowed_when_read_only
+
+
+def test_simulation_rejects_einvoice_from_env_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, test_settings: Settings
+):
+    """`.env` 檔的 EINVOICE__ 設定不會進 os.environ，以實際載入的設定區段一樣擋下。"""
+    (tmp_path / ".env").write_text(
+        "EINVOICE__ECPAY_BASE_URL_OVERRIDE=http://ecpay-stub:8080\n", encoding="utf-8"
+    )
+    monkeypatch.chdir(tmp_path)
+    settings = Settings()
+    assert "einvoice" in settings.model_fields_set
+    with pytest.raises(ValueError) as exc:
+        check_simulation_env("simulation", {}, loaded=settings.model_fields_set)
+    assert "ecpay-stub" not in str(exc.value) and "EINVOICE__" in str(exc.value)
+    with pytest.raises(ValueError):
+        create_app(settings)
+    # 正式模式、或沒有 einvoice 區段時不擋
+    check_simulation_env("production", {}, loaded=settings.model_fields_set)
+    check_simulation_env("simulation", {}, loaded=test_settings.model_fields_set)

@@ -7,6 +7,11 @@
 - 遮蔽沿用 `platform/redact.py`（唯一的遮蔽機制，R-26）：本次請求的密鑰原文與
   `quote_plus` 後的形式都換成 `redact.MASK`，再截斷到 `redact.ERROR_MAX` 字。
 - 不跟隨轉址：加值中心不該轉址，轉址回應交給呼叫端當成錯誤處理。
+- 逾時同時是每個階段的逾時與整個請求的總時限；回應超過 `MAX_RESPONSE_BYTES` 就中止。
+- 呼叫端的規則：處理 `OutboundError` 時只記 `error.safe_message`，不要用
+  `logger.exception`／`logger.opt(exception=…)`。loguru 的 diagnose 會印出各層呼叫的變數值
+  （密鑰、送出的內容）；程式的日誌設定（`core/logs.configure`）已關閉 diagnose，這條規則
+  是第二道防線。
 - 測試以 `set_transport_for_tests` 換掉傳輸層；`tests/conftest.py` 預設裝上拒絕一切連線的
   傳輸層，測試不會意外連到外部。
 """
@@ -25,6 +30,11 @@ from src.config.settings import Settings
 from src.platform import redact
 
 ErrorKind = Literal["timeout", "connect", "protocol"]
+
+# 回應內容的上限（位元組）；加值中心與 webhook 的回應都遠小於此
+MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+_TOO_LARGE = "回應內容超過上限"
+_TOO_SLOW = "超過連線總時限"
 
 _transport: httpx.BaseTransport | None = None
 
@@ -90,23 +100,47 @@ def request(
     secrets: Sequence[str] = (),
     timeout: float | None = None,
 ) -> OutboundResponse:
-    """送出一個請求。非 2xx 照常回傳；連線失敗拋 `OutboundError`。"""
+    """送出一個請求。非 2xx 照常回傳；連線失敗、超過總時限或回應太大拋 `OutboundError`。
+
+    `timeout`（預設 `settings.einvoice.http_timeout_seconds`）同時是每個階段（連線、送出、
+    讀取）的逾時與整個請求的總時限：讀取回應時逐段檢查，超過就中止。"""
     if settings.app.mode != "production":
         raise RuntimeError("模擬模式不能對外連線")
     verb = method.upper()
     target = _target(url)
     seconds = timeout if timeout is not None else settings.einvoice.http_timeout_seconds
     started = time.monotonic()
+    deadline = started + seconds
     error: OutboundError | None = None
     response: OutboundResponse | None = None
     try:
-        with httpx.Client(transport=_transport, follow_redirects=False, timeout=seconds) as client:
-            raw = client.request(verb, url, json=json, data=form)
-            response = OutboundResponse(
-                status=raw.status_code,
-                body=raw.content,
-                elapsed_ms=int((time.monotonic() - started) * 1000),
-            )
+        with (
+            httpx.Client(transport=_transport, follow_redirects=False, timeout=seconds) as client,
+            client.stream(verb, url, json=json, data=form) as raw,
+        ):
+            declared = raw.headers.get("content-length", "")
+            if declared.isdigit() and int(declared) > MAX_RESPONSE_BYTES:
+                error = OutboundError("protocol", _TOO_LARGE)
+            chunks: list[bytes] = []
+            size = 0
+            if error is None:
+                for chunk in raw.iter_bytes():
+                    size += len(chunk)
+                    if size > MAX_RESPONSE_BYTES:
+                        error = OutboundError("protocol", _TOO_LARGE)
+                        break
+                    chunks.append(chunk)
+                    if time.monotonic() > deadline:
+                        error = OutboundError("timeout", _TOO_SLOW)
+                        break
+            if error is None and time.monotonic() > deadline:
+                error = OutboundError("timeout", _TOO_SLOW)
+            if error is None:
+                response = OutboundResponse(
+                    status=raw.status_code,
+                    body=b"".join(chunks),
+                    elapsed_ms=int((time.monotonic() - started) * 1000),
+                )
     except (httpx.HTTPError, httpx.InvalidURL) as exc:
         message = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
         error = OutboundError(
