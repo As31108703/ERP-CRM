@@ -4,12 +4,16 @@
 """
 
 import uuid
+from datetime import datetime
 from typing import Any
 
+import httpx
+import pytest
 from fastapi import FastAPI
 from sqlalchemy import Engine, text
 
 from src.config.settings import Settings
+from src.core import clock
 from src.modules.erp import invoice_requests
 from src.platform import jobs, pipeline
 from src.platform.context import CommandContext
@@ -23,6 +27,7 @@ SELLER = {
     "person_in_charge": "王大明",
     "phone": "02-2345-6789",
 }
+EINV = "/api/v1/einvoice"
 # run_jobs 的上限：超過表示工作一直重新排入（測試寫錯或程式無窮重試）
 MAX_JOBS = 500
 
@@ -70,6 +75,7 @@ class EinvUser(AccUser):
         *,
         source_kind: str = "shipment",
         source_id: uuid.UUID | None = None,
+        original_request_id: int | None = None,
     ) -> int:
         """以系統身分寫入一筆子專案 2 的發票請求（同交易呼叫已登記的處理器），回傳請求 id。
 
@@ -87,6 +93,7 @@ class EinvUser(AccUser):
                 source_id=source,
                 source_doc_no=doc_no,
                 content=content,
+                original_request_id=original_request_id,
             )
             return str(row.id)
 
@@ -195,3 +202,82 @@ class EinvUser(AccUser):
                 text(f"UPDATE einvoice_setting SET {sets} WHERE company_id = :c"),
                 {**fields, "c": self.company_id},
             )
+
+    # --- Task 5 ------------------------------------------------------------------------
+
+    def sell_qty(self, unit_minor: int, qty: str, **fields: Any) -> tuple[str, int]:
+        """一個商品、數量 `qty`、含稅單價 `unit_minor` 的訂單出貨；回傳（出貨單 id, 請求 id）。"""
+        tag = uuid.uuid4().hex[:6]
+        main = self.main_warehouse()
+        customer = self.create_customer(f"客戶{tag}")
+        item = self.item(f"商品{tag}", sale_price_minor=unit_minor)
+        self.stock(item, main, "100")
+        fields.setdefault("buyer", {"email": "buyer@example.com"})
+        body = {
+            "customer_id": customer,
+            "lines": [{"item_id": item, "qty": qty, "unit_price_minor": unit_minor}],
+            "price_includes_tax": True,
+            **fields,
+        }
+        order = self.create_doc(SALES_ORDERS, body)
+        res = self.verb(SALES_ORDERS, order, "confirm")
+        assert res.status_code == 200, res.text
+        shipment = self.ship(order)
+        [row] = self.rows("SELECT sale_request_id FROM sal_shipment WHERE id = :s", s=shipment)
+        return shipment, int(row["sale_request_id"])
+
+    def einv_post(self, path: str, record_version: int, body: dict[str, Any]) -> httpx.Response:
+        return self.post(f"{EINV}{path}", body, record_version=record_version)
+
+    def void_invoice(self, invoice_id: Any, body: dict[str, Any]) -> httpx.Response:
+        version = self.invoice(invoice_id)["row_version"]
+        return self.einv_post(f"/invoices/{invoice_id}/void", version, body)
+
+    def cancel_reissue(self, invoice_id: Any, body: dict[str, Any]) -> httpx.Response:
+        version = self.invoice(invoice_id)["row_version"]
+        return self.einv_post(f"/invoices/{invoice_id}/cancel-reissue", version, body)
+
+    def manual_allowance(
+        self, invoice_id: Any, total: int, reason: str = "價格調整"
+    ) -> httpx.Response:
+        """手動折讓一列應稅 `total` 元（發票口徑：B2C 含稅、B2B 未稅）。"""
+        version = self.invoice(invoice_id)["row_version"]
+        line = {"description": "折讓", "qty": "1", "unit_price_minor": total * 100}
+        return self.einv_post(
+            f"/invoices/{invoice_id}/allowances",
+            version,
+            {"reason": reason, "lines": [{**line, "tax_type": "taxable"}]},
+        )
+
+    def allowance_row(self, allowance_id: Any) -> dict[str, Any]:
+        [row] = self.rows("SELECT * FROM einvoice_allowance WHERE id = :i", i=str(allowance_id))
+        return row
+
+    def allowances_of(self, invoice_id: Any) -> list[dict[str, Any]]:
+        return self.rows(
+            "SELECT * FROM einvoice_allowance WHERE invoice_id = :i ORDER BY created_at, id",
+            i=str(invoice_id),
+        )
+
+    def void_allowance(self, allowance_id: Any, reason: str = "折讓開錯") -> httpx.Response:
+        version = self.allowance_row(allowance_id)["row_version"]
+        return self.einv_post(f"/allowances/{allowance_id}/void", version, {"reason": reason})
+
+    def voids_of(self, invoice_id: Any) -> list[dict[str, Any]]:
+        return self.rows(
+            "SELECT * FROM einvoice_void WHERE invoice_id = :i ORDER BY created_at, id",
+            i=str(invoice_id),
+        )
+
+
+class PinnedClock:
+    """固定 `clock.utcnow`（裁定 R-9）；`set` 換時間並讓使用者重新登入（閒置逾時依這個時間）。"""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, when: datetime) -> None:
+        self.now = when
+        monkeypatch.setattr(clock, "utcnow", lambda: self.now)
+
+    def set(self, when: datetime, *users: EinvUser) -> None:
+        self.now = when
+        for user in users:
+            user.login()

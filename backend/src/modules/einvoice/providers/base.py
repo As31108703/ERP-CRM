@@ -98,7 +98,8 @@ class AllowanceRequest:
 @dataclass(frozen=True)
 class AllowanceResult:
     provider_allowance_no: str | None
-    issued_at: datetime
+    # 加值中心沒有回傳折讓時間時為 None：呼叫端以折讓單號查詢補上（Task 5）
+    issued_at: datetime | None
 
 
 @dataclass(frozen=True)

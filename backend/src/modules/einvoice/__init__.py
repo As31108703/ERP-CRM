@@ -7,5 +7,7 @@
 - `request_mapping`、`handler`：子專案 2 發票請求 → 發票（處理器在 `module` 匯入時註冊）；
 - `issuing`、`jobs`、`events`：送出工作（開始 → 呼叫加值中心 → 記錄結果）、存證查詢、回呼子專案 2
   與事件 `invoice.issued`；
-- `api`、`router`：給其他子專案的唯讀介面與發票狀態查詢的 HTTP。
+- `adjust`、`adjustments`、`voiding`、`allowances`：作廢、註銷重開與折讓的規則（集中在
+  `adjust`）、退回（調整請求）的處理、作廢與註銷重開、折讓與折讓作廢（Task 5）；
+- `api`、`router`：給其他子專案的唯讀介面、發票狀態查詢，以及作廢、註銷重開、折讓的 HTTP。
 """

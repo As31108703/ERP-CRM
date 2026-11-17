@@ -9,19 +9,24 @@
   `queued`（或 `rejected`）發票與明細。`held_reason` 依序：設定不是 `live` → `not_live`
   （`suspended` → `suspended`）、`auto_issue = false` → `paused`；沒有暫停也不是 `rejected` 時
   排入送出工作。訂金已涵蓋整張出貨時不開發票，回 `AcceptResult(True, "covered_by_deposit")`
-  （裁定 R-20）。`withdraw` 種類回已接手；`adjustment`（Task 5）與 `platform_periodic`
-  （Task 7）在那之前回 `accepted=False`。
-- `withdraw`：目標請求為 `original_request_id`（沒有時是請求本身）；依 id 順序以 `FOR UPDATE` 鎖住
-  它的發票：沒有發票、或都是 `draft|queued|rejected`（已撤回的略過）→ 改成 `withdrawn`、回
-  `withdrawn`；任何一張已經送出、或 `needs_query` 為 true（可能已在加值中心開出，例如
-  `duplicate_number`）→ `too_late`。送出工作的開始段也鎖同一列，所以兩者恰有一個先到。
+  （裁定 R-20）。`withdraw` 種類回已接手；`adjustment`（Task 5）交給 `adjustments.process`，
+  一律回已接手（原發票還沒開出時先不建立任何東西，等原發票開立，裁定 R-13；以請求 id 冪等：
+  已有作廢或折讓帶著它的 id 時直接回已接手）；`platform_periodic`（Task 7）在那之前回
+  `accepted=False`。
+- `withdraw` 調整請求（裁定 R-14）：還沒有任何作廢或折讓帶著它的 id（仍在等原發票）→
+  `withdrawn`；否則 `too_late`（子專案 2 顯示「折讓或作廢正在處理中」）。
+- `withdraw` 其他請求：目標請求為 `original_request_id`（沒有時是請求本身）；依 id 順序以
+  `FOR UPDATE` 鎖住它的發票：沒有發票、或都是 `draft|queued|rejected`（已撤回的略過）→
+  改成 `withdrawn`、回 `withdrawn`；任何一張已經送出、或 `needs_query` 為 true（可能已在
+  加值中心開出，例如 `duplicate_number`）→ `too_late`。送出工作的開始段也鎖同一列，所以兩者
+  恰有一個先到。
 """
 
 from typing import Literal
 
 from sqlmodel import select
 
-from src.modules.einvoice import issuing
+from src.modules.einvoice import adjustments, issuing
 from src.modules.einvoice.entity import (
     EDITABLE_STATUSES,
     LIVE,
@@ -68,6 +73,10 @@ class EInvoiceRequestHandler:
             return AcceptResult(False, DISABLED)
         if request.kind == "withdraw":
             return AcceptResult(True)
+        if request.kind == "adjustment":
+            if not adjustments.has_records(ctx, request.id):
+                adjustments.process(ctx, request)
+            return AcceptResult(True)
         if request.kind not in ISSUE_KINDS:
             return AcceptResult(False)
         existing = ctx.db.execute(
@@ -99,6 +108,9 @@ class EInvoiceRequestHandler:
         if _setting(ctx) is None:
             return "withdrawn"
         target = request.original_request_id or request.id
+        original = ctx.db.get(InvoiceRequestRow, target)
+        if original is not None and original.kind == "adjustment":
+            return "too_late" if adjustments.has_records(ctx, target) else "withdrawn"
         rows = list(
             ctx.db.execute(
                 select(EinvoiceRow)
