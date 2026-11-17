@@ -18,6 +18,10 @@
   並把那一列連到這張進項憑證（`register_import_rows` 由進項發票匯入的 Task 登記）。
 - 作廢：草稿直接作廢；已確認的沖回傳票並作廢進項憑證（匯入的那一列回到「還沒入帳」）。未付款
   的應付已經被付款單沖掉、或進項憑證所屬期別已申報時不能作廢（`void.reason` 說明）。
+- 誰看得到、誰能動（Ruling FINAL-I2-expense）：每個角色都能登記費用（`expense:write`），但沒有
+  `accounting:read` 時清單、明細與附件只看得到自己建立的費用單（別人的與別家公司的一樣 404
+  `doc_missing`，例如薪資不會被業務、倉管看到）；修改、確認、作廢別人建立的費用單要
+  `accounting:write`（`visible`、`manageable`、`scope`）。
 - `bank_line_id`：只有「已付款、從銀行帳戶付」的費用可以對到銀行明細（否則 409
   `bank_line_mismatch`，建立與確認時都檢查）；明細本身的檢查（還沒對上、沒有被別張單據占用、
   同帳戶、同方向、金額 `amount` 相同）在建立與確認時由 `recon.links.check` 做；確認時把明細
@@ -50,7 +54,7 @@ from src.modules.erp.accounting.voucher import service as voucher_service
 from src.modules.erp.accounting.voucher.service import LineIn, VoucherIn
 from src.modules.erp.common import docs, master
 from src.modules.erp.common.docs import DocHeader
-from src.platform import audit
+from src.platform import audit, permissions
 from src.platform.context import CommandContext
 
 KIND = "acc_expense"
@@ -458,6 +462,50 @@ def _import_mismatch(message: str) -> Problem:
     return Problem(409, "import_row_mismatch", message)
 
 
+# --- 誰看得到、誰能動 ---------------------------------------------------------------------------
+
+READ_ALL = "accounting:read"
+MANAGE_ALL = "accounting:write"
+
+
+def _own(ctx: CommandContext, doc: "ExpenseRow") -> bool:
+    me = docs.account_id(ctx)
+    return me is not None and doc.created_by == me
+
+
+def visible(ctx: CommandContext, doc: "ExpenseRow") -> bool:
+    """有 `accounting:read`，或是自己建立的費用單。"""
+    return permissions.has(ctx.roles, READ_ALL) or _own(ctx, doc)
+
+
+def manageable(ctx: CommandContext, doc: "ExpenseRow") -> bool:
+    """修改、確認、作廢：自己建立的，或有 `accounting:write`。"""
+    return _own(ctx, doc) or permissions.has(ctx.roles, MANAGE_ALL)
+
+
+def scope(ctx: CommandContext, stmt: Any) -> Any:
+    """清單的範圍：沒有 `accounting:read` 時只列自己建立的。"""
+    if permissions.has(ctx.roles, READ_ALL):
+        return stmt
+    me = docs.account_id(ctx)
+    if me is None:
+        return stmt.where(False)
+    return stmt.where(ExpenseRow.created_by == me)
+
+
+def _load(ctx: CommandContext, doc_id: str, version: int) -> "ExpenseRow":
+    """命令要動的費用單：先確認看得到（看不到與不存在一樣 404，不比對版本也不加鎖），
+    再加列鎖比對版本；別人建立的另要 `accounting:write`（403）。"""
+    if not visible(ctx, docs.load(ctx, ExpenseRow, doc_id)):
+        raise docs.doc_missing()
+    doc = docs.load(ctx, ExpenseRow, doc_id, expect_version=version)
+    if not manageable(ctx, doc):
+        raise Problem(
+            403, "permission_denied", "這張費用單是別人登記的，要由記帳士或老闆修改、確認或作廢"
+        )
+    return doc
+
+
 # --- 命令 -------------------------------------------------------------------------------------
 
 
@@ -471,7 +519,7 @@ def create(ctx: CommandContext, body: dict[str, Any]) -> str:
 
 
 def update(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -> str:
-    doc = docs.load(ctx, ExpenseRow, doc_id, expect_version=version)
+    doc = _load(ctx, doc_id, version)
     docs.require_status(doc, docs.DRAFT, verb="修改")
     p = _parse(ctx, body, creating=False)
     _keep_import_invoice(doc, p.fields)
@@ -524,7 +572,7 @@ def _money_line(ctx: CommandContext, doc: ExpenseRow, memo: str) -> LineIn:
 
 def post(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -> str:
     common.only_keys(body, frozenset())
-    doc = docs.load(ctx, ExpenseRow, doc_id, expect_version=version)
+    doc = _load(ctx, doc_id, version)
     docs.require_status(doc, docs.DRAFT, verb="確認")
     company_id = ctx.require_workspace().id
     date_guard.check(ctx, doc.doc_date, KIND, only=common.ONLY_ACCOUNTING)
@@ -638,7 +686,7 @@ def blockers(ctx: CommandContext, doc: ExpenseRow) -> list[docs.VoidBlocker]:
 def void(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -> str:
     common.only_keys(body, frozenset({"reason"}))
     reason = docs.void_reason(body.get("reason"))
-    doc = docs.load(ctx, ExpenseRow, doc_id, expect_version=version)
+    doc = _load(ctx, doc_id, version)
     docs.require_status(doc, docs.DRAFT, docs.POSTED, verb="作廢")
     if doc.status == docs.POSTED:
         company_id = doc.workspace_id
@@ -690,12 +738,16 @@ def _actions(doc: ExpenseRow) -> tuple[dict[str, str] | None, list[dict[str, str
 def out(ctx: CommandContext, doc: ExpenseRow) -> dict[str, Any]:
     account = _account(ctx, doc)
     next_action, secondary = _actions(doc)
+    may_manage = manageable(ctx, doc)
+    if not may_manage:
+        next_action, secondary = None, []
     data = docs.header_out(
         doc,
         lines=[],
         flow=[],
         void=docs.void_out(
-            blockers(ctx, doc), allowed_status=doc.status in (docs.DRAFT, docs.POSTED)
+            blockers(ctx, doc),
+            allowed_status=may_manage and doc.status in (docs.DRAFT, docs.POSTED),
         ),
         next_action=next_action,
     )

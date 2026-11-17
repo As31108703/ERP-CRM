@@ -1,6 +1,7 @@
 """附件可以掛上的單據（`attachments.register_owner`）：傳票、費用單、收款單、付款單與呆帳沖銷。
 
 每種單據宣告怎麼找到它（同一家公司）、誰能看（讀它的附件）、誰能附加（除了 `expense:write` 之外）。
+費用單沒有 `accounting:read` 時只看得到自己建立的（Ruling FINAL-I2-expense）。
 付款單屬於供應商那一邊，讀與寫都另要 `purchasing:read`（T11-I2 裁決）。
 """
 
@@ -9,6 +10,7 @@ from typing import Any
 
 from src.modules.erp.accounting.arap.entity import PaymentRow, ReceiptRow, SettlementRow
 from src.modules.erp.accounting.archive.attachments import OwnerSpec, has_all, register_owner
+from src.modules.erp.accounting.expense import expenses
 from src.modules.erp.accounting.expense.expenses import ExpenseRow
 from src.modules.erp.accounting.voucher.entity import VoucherRow
 from src.platform.context import CommandContext
@@ -44,8 +46,12 @@ register_owner(
         kind="expense",
         noun="費用單",
         load=_doc(ExpenseRow),
-        readable=has_all("expense:write"),
-        writable=has_all("expense:write"),
+        # 沒有 accounting:read 時只看得到自己建立的費用單，掛到別人的要 accounting:write
+        # （Ruling FINAL-I2-expense）
+        readable=lambda ctx, row: has_all("expense:write")(ctx, row) and expenses.visible(ctx, row),
+        writable=lambda ctx, row: (
+            has_all("expense:write")(ctx, row) and expenses.manageable(ctx, row)
+        ),
     )
 )
 register_owner(

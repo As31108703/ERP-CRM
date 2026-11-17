@@ -257,9 +257,14 @@ def _links(ctx: CommandContext, roots: list[QuestionRow]) -> dict[uuid.UUID, dic
                 "to": f"{VOUCHER_PATH}/{vid}",
             }
     if by_kind.get(EXPENSE) and permissions.has(ctx.roles, "expense:write"):
+        # 沒有 accounting:read 時只連到自己建立的費用單（Ruling FINAL-I2-expense）
+        mine = not permissions.has(ctx.roles, "accounting:read")
         for eid, doc_no in ctx.db.execute(
-            text("SELECT id, doc_no FROM acc_expense WHERE company_id = :c AND id = ANY(:ids)"),
-            {"c": company_id, "ids": by_kind[EXPENSE]},
+            text(
+                "SELECT id, doc_no FROM acc_expense WHERE company_id = :c AND id = ANY(:ids)"
+                " AND (NOT :mine OR created_by = :me)"
+            ),
+            {"c": company_id, "ids": by_kind[EXPENSE], "mine": mine, "me": docs.account_id(ctx)},
         ).all():
             out[eid] = {
                 "label": f"費用 {doc_no}" if doc_no else "費用",
