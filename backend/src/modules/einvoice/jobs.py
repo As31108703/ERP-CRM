@@ -138,13 +138,16 @@ def issue_job(jctx: JobContext) -> None:
             req = err
         db.expunge_all()  # 保留已讀的值，結束讀取的交易後才呼叫加值中心
         db.rollback()
+    if jctx.lease_lost or inv.send_generation != generation:
+        # 工作已被別的工作程序取走，或發票已重新排入：交給那一筆，不呼叫加值中心
+        return
     if isinstance(req, IssueRequest) and req.carrier_id is not None:
         secrets.append(req.carrier_id.get_secret_value())
     outcome = _call(provider, inv, req, step)
     jctx.run_system(
         company_id=company_id,
         action=ACTION_ISSUE,
-        handler=lambda ctx, _p: issuing.finish(ctx, invoice_id, outcome, secrets),
+        handler=lambda ctx, _p: issuing.finish(ctx, invoice_id, outcome, secrets, step),
         payload={**base, "step": "result"},
         key=issuing.issue_key(invoice_id, generation, attempt, "result"),
     )

@@ -220,8 +220,26 @@ def test_negative_adjustment_rows_netted(einv_owner: EinvUser):
     assert _rejected(net_lines, [_line("taxable", 100), _line("taxable", -100, False)]).code == (
         "negative_lines"
     )
+    # 審查 I-2：尾差放在最大列時不能超過該列金額，不產生負數明細
+    tiny = [_line("taxable", 100), _line("taxable", 1), _line("taxable", 1)]
+    tiny.append(_line("taxable", -101, False))
+    capped = net_lines(tiny)
+    assert [line["amount"] for line in capped] == [0, 0, 1]
     o = einv_owner
     o.ready_einvoice()
+    nearly_free = {
+        "buyer_email": "a@example.com",
+        "lines": tiny,
+        "price_includes_tax": True,
+        "net": 1,
+        "tax": 0,
+        "total": 1,
+    }
+    small = o.invoice_of(o.make_request("sale", nearly_free))
+    assert (small["status"], small["total_amount"]) == ("queued", 1)
+    small_lines = o.lines_of(small["id"])
+    assert all(line["amount"] >= 0 for line in small_lines)
+    assert sum(line["amount"] for line in small_lines) == 1
     content = {
         "buyer_email": "a@example.com",
         "lines": [_line("taxable", 630), _line("taxable", 420), _line("taxable", -105, False)],

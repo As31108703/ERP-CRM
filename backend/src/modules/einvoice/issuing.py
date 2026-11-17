@@ -7,13 +7,15 @@
 - `enqueue_issue`：`send_generation + 1` 後排入 `einvoice.issue`（payload 只有 id 與世代）；
   `dedup_key` 含世代，重新送出（Task 7）排入新的一筆，舊世代的工作在開始段直接結束。
 - `begin`：鎖發票；不是 `queued|issuing`、被暫停（`held_reason`）或世代不符 → `"skip"`；
-  `needs_query` 為 true（上一次送出後沒收到結果或記錄結果前當掉）→ `"query"`；否則改成
+  `needs_query` 為 true（上一次送出後沒收到結果或記錄結果前當掉）→ 改成 `issuing`（不算一次
+  送出）、回 `"query"`；否則改成
   `issuing`、`attempts + 1`、`needs_query = true`，回 `"send"`。
 - `record_issued`：寫號碼、隨機碼、`issued_at`、期別（開立日）、以 `issued_at` 重算存證期限、
   作廢期限；寫事件 `invoice.issued` 並排入回呼子專案 2 的 `einvoice.callback`。號碼已用在另一張
   有效發票時不寫號碼、`last_error_code = "duplicate_number"`、改為 `rejected` 等人處理，不發事件
   （`needs_query` 留著，之後重送一律先查詢）。
-- `record_failure`：`retryable` → 回到 `queued`、`needs_query = false`（工作退避重試）；
+- `record_failure`：`retryable` → 回到 `queued`、`needs_query = false`（工作退避重試；從查詢段
+  開始的這次保留 `needs_query = true`）；
   `ambiguous` → 維持 `issuing`、`needs_query = true`（下一次先查詢）；`rejected`、
   `unsupported` → `rejected`。`last_error_message` 先遮蔽設定中的密鑰與載具號碼再截斷。
 - `to_issue_request`：只在交易外、送出前一刻解開載具號碼；結果不放進命令結果、收據或日誌。
@@ -136,9 +138,15 @@ def begin(ctx: CommandContext, invoice_id: uuid.UUID, generation: int) -> str:
         return SKIP
     if inv.status == "queued" and inv.held_reason is not None:
         return SKIP
-    if inv.needs_query:
-        return QUERY
     before = inv.status
+    if inv.needs_query:
+        # 可能已經開出：先查詢。重新送出時（queued）先改回 issuing，結果段才會記下結果
+        if inv.status == "queued":
+            inv.status = "issuing"
+            touch(ctx, inv)
+            ctx.db.flush()
+            _note(ctx, inv, before)
+        return QUERY
     inv.status = "issuing"
     inv.attempts += 1
     inv.needs_query = True
@@ -200,13 +208,20 @@ def mask(ctx: CommandContext, message: str, secrets: Iterable[str] = ()) -> str:
 
 
 def record_failure(
-    ctx: CommandContext, inv: EinvoiceRow, err: ProviderError, *, secrets: Iterable[str] = ()
+    ctx: CommandContext,
+    inv: EinvoiceRow,
+    err: ProviderError,
+    *,
+    secrets: Iterable[str] = (),
+    step: str = SEND,
 ) -> None:
+    """`step` 是這次從哪一段開始：`query`（先前送出沒有確定結果）時即使 `retryable` 也保留
+    `needs_query`，下一次仍先查詢。"""
     inv.last_error_code = err.code
     inv.last_error_message = mask(ctx, err.message, secrets)
     if err.kind == "retryable":
         inv.status = "queued"
-        inv.needs_query = False
+        inv.needs_query = step == QUERY
     elif err.kind == "ambiguous":
         inv.status = "issuing"
         inv.needs_query = True
@@ -222,6 +237,7 @@ def finish(
     invoice_id: uuid.UUID,
     outcome: IssueResult | ProviderError,
     secrets: Iterable[str] = (),
+    step: str = SEND,
 ) -> str | None:
     """結果段：發票必須仍是 `issuing`（開始段之後只有這個工作會改它）。"""
     inv = lock_invoice(ctx, invoice_id)
@@ -231,7 +247,7 @@ def finish(
     if isinstance(outcome, IssueResult):
         record_issued(ctx, inv, outcome)
     else:
-        record_failure(ctx, inv, outcome, secrets=secrets)
+        record_failure(ctx, inv, outcome, secrets=secrets, step=step)
     _note(ctx, inv, before)
     return str(inv.id)
 

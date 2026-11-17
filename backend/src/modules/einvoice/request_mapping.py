@@ -9,7 +9,9 @@
 - `invoice_amounts`：發票金額＝請求金額減訂金扣抵（先從應稅部分扣）；B2C 的 `sales_amount`
   是應稅含稅額、`tax_amount = 0`，B2B 的 `sales_amount` 是應稅未稅額、`tax_amount` 是稅額。
 - `net_lines`：負數或調整列（例如通路平台負擔的折扣）依金額比例併入同稅別的商品列（裁定
-  R-12；MIG 明細金額不得為負，§10 F5）；某稅別併完不是正數時退回（`negative_lines`）。
+  R-12；MIG 明細金額不得為負，§10 F5），每列分到的折扣不超過該列金額；某稅別併完不是正數時
+  退回（`negative_lines`）。`build_invoice` 把分攤時的任何 `ValueError` 也當成
+  `negative_lines`，不在子專案 2 的交易內拋錯。
 - `fit_lines`：以 `allocate` 把目標金額依各列金額分到明細（裁定 R-25：混合稅別時每個稅別
   各自分攤），單價改為 `金額 × 100 ÷ 數量`（分，四捨五入）；有訂金扣抵時最後一列加備註。
 - `resolve_delivery`：B2C 的交付方式，依序捐贈碼 → 載具 → 要紙本 → 公司預設（加值中心會員
@@ -196,6 +198,25 @@ def _is_adjustment(line: dict[str, Any]) -> bool:
     return int(line["amount"]) < 0
 
 
+def _capped_shares(total: int, amounts: list[int]) -> list[int]:
+    """`allocate` 依金額分攤，但每列分到的不超過該列金額（尾差全放最大列時可能超過）：
+    超過的部分依金額由大到小補到還有餘額的列。呼叫端保證 `total` ≤ 金額合計。"""
+    shares = allocate(total, amounts)
+    order = sorted(range(len(amounts)), key=lambda i: (-amounts[i], i))
+    overflow = 0
+    for i in order:
+        if shares[i] > amounts[i]:
+            overflow += shares[i] - amounts[i]
+            shares[i] = amounts[i]
+    for i in order:
+        if overflow <= 0:
+            break
+        take = min(amounts[i] - shares[i], overflow)
+        shares[i] += take
+        overflow -= take
+    return shares
+
+
 def net_lines(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """負數或調整列依金額比例併入同稅別的正數列（裁定 R-12），回傳新的明細（不改原本的）。"""
     out = [dict(line) for line in lines if not _is_adjustment(line)]
@@ -211,7 +232,7 @@ def net_lines(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
         positive = sum(int(out[i]["amount"]) for i in idx)
         if positive + negative <= 0:
             raise Rejected("negative_lines", MSG_NEGATIVE.format(label=TAX_LABELS[code]))
-        shares = allocate(-negative, [int(out[i]["amount"]) for i in idx])
+        shares = _capped_shares(-negative, [int(out[i]["amount"]) for i in idx])
         for i, share in zip(idx, shares, strict=True):
             out[i]["amount"] = int(out[i]["amount"]) - share
     return out
@@ -399,8 +420,13 @@ def build_invoice(
             _request_lines(invoice_id, netted),
             {code: goal for code, goal in targets.items() if code in present},
         )
-    except Rejected as problem:
-        problems.append(problem)
+    except (Rejected, ValueError) as problem:
+        # 資料問題不能讓子專案 2 的命令失敗：一律變成 rejected 等人處理
+        problems.append(
+            problem
+            if isinstance(problem, Rejected)
+            else Rejected("negative_lines", MSG_NEGATIVE.format(label="部分"))
+        )
         lines = [line for line in lines if line.amount > 0]
         for seq, line in enumerate(lines, start=1):
             line.seq = seq

@@ -13,7 +13,8 @@
   （Task 7）在那之前回 `accepted=False`。
 - `withdraw`：目標請求為 `original_request_id`（沒有時是請求本身）；依 id 順序以 `FOR UPDATE` 鎖住
   它的發票：沒有發票、或都是 `draft|queued|rejected`（已撤回的略過）→ 改成 `withdrawn`、回
-  `withdrawn`；任何一張已經送出 → `too_late`。送出工作的開始段也鎖同一列，所以兩者恰有一個先到。
+  `withdrawn`；任何一張已經送出、或 `needs_query` 為 true（可能已在加值中心開出，例如
+  `duplicate_number`）→ `too_late`。送出工作的開始段也鎖同一列，所以兩者恰有一個先到。
 """
 
 from typing import Literal
@@ -109,7 +110,7 @@ class EInvoiceRequestHandler:
             ).scalars()
         )
         live = [row for row in rows if row.status != "withdrawn"]
-        if any(row.status not in EDITABLE_STATUSES for row in live):
+        if any(row.status not in EDITABLE_STATUSES or row.needs_query for row in live):
             return "too_late"
         for row in live:
             row.status = "withdrawn"

@@ -10,14 +10,22 @@ import pytest
 from sqlalchemy import Engine
 from sqlmodel import Session
 
+from src.config.settings import Settings
 from src.core import clock
 from src.modules.einvoice import issuing
 from src.modules.einvoice.providers import simulated
-from src.modules.einvoice.providers.base import IssueRequest, IssueResult, ProviderError
+from src.modules.einvoice.providers.base import (
+    IssueRequest,
+    IssueResult,
+    ProviderError,
+    ProviderRef,
+    ProviderStatus,
+)
 from src.modules.einvoice.providers.simulated import SimulatedProvider
 from src.platform import jobs
 from tests.erp.einvoice.helpers import EinvUser
-from tests.erp.helpers import SHIPMENTS
+from tests.erp.helpers import SHIPMENTS, erp_ctx
+from tests.prod_helpers import error
 
 CARRIER = "/ABC1234"
 _KEY_RE = re.compile(r"[A-Za-z0-9_.:-]{1,100}", re.ASCII)
@@ -265,3 +273,73 @@ def test_query_job_marks_stored(einv_owner: EinvUser, prod_engine: Engine):
         o.run_jobs("einvoice.query")
         assert o.invoice_of(rid)["status"] == expected
     assert o.invoice_of(rid)["stored_at"] is not None
+
+
+def test_maybe_issued_invoice_recovers_and_refuses_withdraw(
+    einv_owner: EinvUser,
+    prod_engine: Engine,
+    prod_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """審查 I-1：加值中心開出了、但號碼與另一張重複 → rejected 且 needs_query；這張不能撤回；
+    人工改回 queued 重新排入後先查詢，記為 issued，加值中心只有一張。"""
+    o = einv_owner
+    company = o.ready_einvoice()
+    o.sell()
+    o.run_jobs()
+    real_issue = SimulatedProvider.issue
+
+    def taken_number(self: SimulatedProvider, req: IssueRequest) -> IssueResult:
+        real_issue(self, req)
+        return IssueResult("ZZ00000000", "1234", clock.utcnow())
+
+    monkeypatch.setattr(SimulatedProvider, "issue", taken_number)
+    shipment, rid = o.sell()
+    o.run_jobs()
+    inv = o.invoice_of(rid)
+    assert (inv["status"], inv["last_error_code"], inv["needs_query"]) == (
+        "rejected",
+        "duplicate_number",
+        True,
+    )
+    res = o.verb(SHIPMENTS, shipment, "void", {"reason": "客戶取消"})
+    assert error(res) == (409, "invoice_in_progress")
+    assert o.invoice_of(rid)["status"] == "rejected"
+    monkeypatch.setattr(SimulatedProvider, "issue", real_issue)
+    with erp_ctx(prod_engine, prod_settings, company) as ctx:
+        row = issuing.lock_invoice(ctx, inv["id"])
+        assert row is not None
+        row.status = "queued"
+        issuing.touch(ctx, row)
+        issuing.enqueue_issue(ctx, row)
+    o.run_jobs()
+    inv = o.invoice_of(rid)
+    assert (inv["status"], inv["number"], inv["needs_query"]) == ("issued", "ZZ00000001", False)
+    assert inv["attempts"] == 1
+    relate = uuid.UUID(str(inv["id"])).hex
+    assert _provider_invoices(company).count(relate) == 1
+    assert len(o.events_of("invoice.issued")) == 2
+
+
+def test_retryable_on_query_path_keeps_needs_query(
+    einv_owner: EinvUser, monkeypatch: pytest.MonkeyPatch
+):
+    """審查 m-2：先前送出沒有確定結果、這次查不到而送出又 retryable → 仍要先查詢。"""
+    o = einv_owner
+    o.ready_einvoice()
+    _shipment, rid = o.sell(carrier_type="3J0002", carrier_id="/SIMFAIL")
+    o.run_jobs("einvoice.issue")
+    assert o.invoice_of(rid)["needs_query"] is True
+
+    def not_found(self: SimulatedProvider, ref: ProviderRef) -> ProviderStatus:
+        return ProviderStatus(found=False)
+
+    def unreachable(self: SimulatedProvider, req: IssueRequest) -> IssueResult:
+        raise ProviderError("retryable", "NET", "連線逾時，請稍後再試")
+
+    monkeypatch.setattr(SimulatedProvider, "query", not_found)
+    monkeypatch.setattr(SimulatedProvider, "issue", unreachable)
+    o.make_due()
+    o.run_jobs("einvoice.issue")
+    inv = o.invoice_of(rid)
+    assert (inv["status"], inv["needs_query"], inv["last_error_code"]) == ("queued", True, "NET")
