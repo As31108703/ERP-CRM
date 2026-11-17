@@ -50,7 +50,8 @@ from src.modules.erp.accounting.posting.rules import (
     incomplete,
     is_partial,
 )
-from src.modules.erp.accounting.posting.summaries import month, yuan
+from src.modules.erp.accounting.posting.summaries import month
+from src.modules.erp.accounting.voucher.messages import yuan
 from src.modules.erp.accounting.voucher.service import LineIn
 
 COST_CLASS_MISSING = "cost_class_missing"

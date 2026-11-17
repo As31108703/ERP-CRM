@@ -37,6 +37,7 @@ from src.modules.erp.accounting.vat.vat_periods import FILED, OPEN, PREPARED
 from src.modules.erp.accounting.voucher import corrections, messages
 from src.modules.erp.accounting.voucher import service as voucher_service
 from src.modules.erp.accounting.voucher.entity import VoucherRow
+from src.modules.erp.accounting.voucher.messages import yuan
 from src.modules.erp.accounting.voucher.service import LineIn, VoucherIn
 from src.modules.erp.common import master, routes
 from src.platform import audit
@@ -44,10 +45,6 @@ from src.platform.context import CommandContext
 
 SOURCE_KIND = "vat_period"
 FILING_REF_MAX = 60
-
-
-def _yuan(n: int) -> str:
-    return messages.yuan(n)
 
 
 def settlement_lines(roles: RoleAccounts, result: Any) -> list[LineIn]:
@@ -82,11 +79,11 @@ def settlement_lines(roles: RoleAccounts, result: Any) -> list[LineIn]:
 
 def _summary(label: str, result: Any) -> str:
     if result.payable:
-        tail = f"本期應繳 {_yuan(result.payable)} 元"
+        tail = f"本期應繳 {yuan(result.payable)} 元"
     elif result.refund:
-        tail = f"本期應退 {_yuan(result.refund)} 元"
+        tail = f"本期應退 {yuan(result.refund)} 元"
     elif result.carry_forward_out:
-        tail = f"累積留抵 {_yuan(result.carry_forward_out)} 元"
+        tail = f"累積留抵 {yuan(result.carry_forward_out)} 元"
     else:
         tail = "本期不用繳稅"
     return f"{label}營業稅結轉（401 已申報）：{tail}"

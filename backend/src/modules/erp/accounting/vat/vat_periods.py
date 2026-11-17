@@ -42,6 +42,7 @@ from src.modules.erp.accounting.vat import input_docs, input_import, periods
 from src.modules.erp.accounting.vat.compute import VatResult
 from src.modules.erp.accounting.voucher import periods as gl_periods
 from src.modules.erp.accounting.voucher.entity import AccPeriodRow
+from src.modules.erp.accounting.voucher.messages import yuan
 from src.modules.erp.common import master, routes
 from src.modules.erp.common.settings import opening_date
 from src.platform import audit
@@ -273,10 +274,6 @@ def _step(
     }
 
 
-def _yuan(n: int) -> str:
-    return f"{n:,}"
-
-
 def _input_docs_link(period: str) -> str:
     return f"/erp/accounting/input-docs?vat_period={period}"
 
@@ -316,7 +313,7 @@ def _output_step(result: VatResult) -> dict[str, Any]:
     if not result.source_registered:
         return _step("output", "銷項", why, "warn", "沒有電子發票資料，銷項由記帳士在申報系統填列")
     summary = (
-        f"銷項稅額 {_yuan(result.output['total_tax'])} 元；使用發票 {result.invoices_used} 份、"
+        f"銷項稅額 {yuan(result.output['total_tax'])} 元；使用發票 {result.invoices_used} 份、"
         f"作廢 {result.voided_count} 張"
     )
     return _step("output", "銷項", why, "done", summary)
@@ -335,7 +332,7 @@ def _input_step(
         total = sum(int(m["total"]) for m in missing)
         reasons.append(
             {
-                "text": f"已過帳但沒有發票號碼的進貨單 {len(missing)} 張，金額 {_yuan(total)} 元，"
+                "text": f"已過帳但沒有發票號碼的進貨單 {len(missing)} 張，金額 {yuan(total)} 元，"
                 "補上後才能扣抵",
                 "link": link,
             }
@@ -343,7 +340,7 @@ def _input_step(
     unmatched = input_import.open_count(db, company_id, period)
     if unmatched:
         reasons.append({"text": f"大平台進項發票有 {unmatched} 張和帳上對不上", "link": link})
-    summary = f"得扣抵進項稅額 {_yuan(result.input['deductible_tax'])} 元"
+    summary = f"得扣抵進項稅額 {yuan(result.input['deductible_tax'])} 元"
     return _step("input", "進項", why, "warn" if reasons else "done", summary, reasons=reasons)
 
 
@@ -361,13 +358,13 @@ def _differences_step(items: list[dict[str, Any]]) -> dict[str, Any]:
 def _compute_step(status: str, result: VatResult, stale: list[str]) -> dict[str, Any]:
     why = "銷項稅額減掉進項稅額與上期留抵，算出這一期要繳或留抵的稅"
     if result.payable:
-        summary = f"本期應繳 {_yuan(result.payable)} 元"
+        summary = f"本期應繳 {yuan(result.payable)} 元"
     elif result.refund:
-        summary = f"本期應退 {_yuan(result.refund)} 元"
+        summary = f"本期應退 {yuan(result.refund)} 元"
         if result.carry_forward_out:
-            summary += f"，累積留抵 {_yuan(result.carry_forward_out)} 元"
+            summary += f"，累積留抵 {yuan(result.carry_forward_out)} 元"
     elif result.refundable:
-        summary = f"本期留抵 {_yuan(result.refundable)} 元"
+        summary = f"本期留抵 {yuan(result.refundable)} 元"
     else:
         summary = "本期不用繳稅，也沒有留抵"
     reasons = [{"text": s, "link": None} for s in stale]

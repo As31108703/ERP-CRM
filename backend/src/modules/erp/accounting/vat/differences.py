@@ -29,16 +29,13 @@ from src.modules.erp.accounting.vat import compute as vat_compute
 from src.modules.erp.accounting.vat import input_docs, periods
 from src.modules.erp.accounting.vat.compute import VatResult
 from src.modules.erp.accounting.voucher import messages
+from src.modules.erp.accounting.voucher.messages import yuan
 from src.modules.erp.common import docs
 
 OUTPUT = "output"
 INPUT = "input"
 KIND_LABELS = {OUTPUT: "銷項稅額", INPUT: "進項稅額"}
 PLATFORM_PERIODIC = "platform_periodic"
-
-
-def _yuan(amount: int) -> str:
-    return f"{amount:,}"
 
 
 def _item(kind: str, amount: int, explanation: str, needs_review: bool) -> dict[str, Any]:
@@ -181,12 +178,12 @@ def _output_explained(
         if amount > 0:
             text_ = (
                 f"{name}代收轉付的訂單在出貨時記了銷項稅額，但發票要到下個月開給{name}，"
-                f"差 {_yuan(amount)} 元，下期會補上"
+                f"差 {yuan(amount)} 元，下期會補上"
             )
         else:
             text_ = (
                 f"{name}代收轉付的訂單之前出貨時已經記了銷項稅額，發票在這一期才開給{name}，"
-                f"差 {_yuan(abs(amount))} 元"
+                f"差 {yuan(abs(amount))} 元"
             )
         out.append(_item(OUTPUT, amount, text_, False))
     store = [
@@ -210,7 +207,7 @@ def _output_explained(
                 OUTPUT,
                 tax,
                 f"門市銷售匯入的發票有 {count} 張沒有登錄到外部發票（那天的收銀機檔案沒有逐張"
-                f"發票資料，請上傳外部發票檔），差 {_yuan(tax)} 元",
+                f"發票資料，請上傳外部發票檔），差 {yuan(tax)} 元",
                 False,
             )
         )
@@ -294,7 +291,7 @@ def _input_explained(
                 INPUT,
                 fees,
                 "平台手續費的發票還沒對應到進項憑證（匯入大平台進項發票後，金額相符的會自動連結），"
-                f"差 {_yuan(fees)} 元",
+                f"差 {yuan(fees)} 元",
                 False,
             )
         )
@@ -304,7 +301,7 @@ def _input_explained(
             _item(
                 INPUT,
                 missing,
-                f"已過帳但還沒有進項憑證的進貨單 {count} 張，進項稅額 {_yuan(missing)} 元，"
+                f"已過帳但還沒有進項憑證的進貨單 {count} 張，進項稅額 {yuan(missing)} 元，"
                 "補上供應商發票號碼後才能扣抵",
                 False,
             )
@@ -316,7 +313,7 @@ def _input_explained(
                 INPUT,
                 tax,
                 f"發票 {'、'.join(labels)} 設為不得扣抵，但進貨時稅額記在進項稅額，"
-                f"差 {_yuan(tax)} 元；"
+                f"差 {yuan(tax)} 元；"
                 "請做一張傳票把這筆稅額轉到進貨成本或費用",
                 False,
             )
@@ -328,7 +325,7 @@ def _input_explained(
                     INPUT,
                     int(item["tax"]),
                     f"{item['source']} 已經作廢，但沖回傳票還沒入帳（請到入帳待處理重新入帳），"
-                    f"發票 {item['doc_no']} 的稅額 {_yuan(int(item['tax']))} 元不計入本期",
+                    f"發票 {item['doc_no']} 的稅額 {yuan(int(item['tax']))} 元不計入本期",
                     False,
                 )
             )
@@ -341,8 +338,8 @@ def _residual(kind: str, amount: int, book: int, filed: int) -> dict[str, Any]:
     return _item(
         kind,
         amount,
-        f"帳上本期{noun} {_yuan(book)} 元，申報 {_yuan(filed)} 元；扣掉上面說明的部分後，"
-        f"{side}還多 {_yuan(abs(amount))} 元找不到原因，請確認",
+        f"帳上本期{noun} {yuan(book)} 元，申報 {yuan(filed)} 元；扣掉上面說明的部分後，"
+        f"{side}還多 {yuan(abs(amount))} 元找不到原因，請確認",
         True,
     )
 
@@ -365,7 +362,7 @@ def differences(
                     OUTPUT,
                     book_out,
                     f"電子發票模組未啟用，系統沒有發票資料可以比對；帳上本期銷項稅額 "
-                    f"{_yuan(book_out)} 元，請記帳士在申報系統核對",
+                    f"{yuan(book_out)} 元，請記帳士在申報系統核對",
                     False,
                 )
             )

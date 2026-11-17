@@ -23,7 +23,8 @@ from typing import Any
 
 from src.core.problem import Problem
 from src.modules.erp.accounting.coa.service import RoleAccounts
-from src.modules.erp.accounting.posting.summaries import md, yuan
+from src.modules.erp.accounting.posting.summaries import md
+from src.modules.erp.accounting.voucher.messages import yuan
 from src.modules.erp.accounting.voucher.service import LineIn
 
 RECEIPT = "purchasing.receipt_posted"

@@ -57,9 +57,10 @@ from src.modules.erp.accounting.posting.entity import (
     SKIPPED,
     PostingLogRow,
 )
-from src.modules.erp.accounting.posting.summaries import md, month, yuan
+from src.modules.erp.accounting.posting.summaries import md, month
 from src.modules.erp.accounting.voucher import corrections, messages, open_items, periods, service
 from src.modules.erp.accounting.voucher.entity import OpenItemRow, VoucherRow
+from src.modules.erp.accounting.voucher.messages import yuan
 from src.modules.erp.accounting.voucher.service import VoucherIn
 from src.platform import audit
 from src.platform.context import CommandContext
