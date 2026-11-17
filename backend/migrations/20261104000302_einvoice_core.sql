@@ -56,7 +56,7 @@ CREATE TABLE einvoice_track (
     CHECK (end_no >= start_no)
 );
 
--- 發票主檔。id 同時是送給加值中心的 RelateNumber。
+-- 發票主檔。送給加值中心的 RelateNumber 由 id 換算（Base32，26 字，見 issuing.relate_number）。
 -- origin：system 系統開立、external 外部登錄；purpose：sale 一般、reissue 註銷重開。
 -- request_id 是子專案 2 的發票請求（手動開立與外部登錄為空）。
 CREATE TABLE einvoice (

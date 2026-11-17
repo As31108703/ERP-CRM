@@ -97,7 +97,7 @@ def test_ambiguous_then_query_no_duplicate(einv_owner: EinvUser):
     o.run_jobs()
     inv = o.invoice_of(rid)
     assert (inv["status"], inv["needs_query"]) == ("issued", False)
-    relate = uuid.UUID(str(inv["id"])).hex
+    relate = issuing.relate_number(uuid.UUID(str(inv["id"])))
     assert _provider_invoices(company) == [relate]
     with simulated._LOCK:
         recorded = simulated._STATE.invoices[(uuid.UUID(company), relate)]
@@ -130,7 +130,7 @@ def test_crash_after_provider_call_recovers(einv_owner: EinvUser, monkeypatch: p
     o.run_jobs()
     inv = o.invoice_of(rid)
     assert (inv["status"], inv["number"]) == ("issued", "ZZ00000000")
-    assert _provider_invoices(company) == [uuid.UUID(str(inv["id"])).hex]
+    assert _provider_invoices(company) == [issuing.relate_number(uuid.UUID(str(inv["id"])))]
     assert len(o.events_of("invoice.issued")) == 1
 
 
@@ -316,7 +316,7 @@ def test_maybe_issued_invoice_recovers_and_refuses_withdraw(
     inv = o.invoice_of(rid)
     assert (inv["status"], inv["number"], inv["needs_query"]) == ("issued", "ZZ00000001", False)
     assert inv["attempts"] == 1
-    relate = uuid.UUID(str(inv["id"])).hex
+    relate = issuing.relate_number(uuid.UUID(str(inv["id"])))
     assert _provider_invoices(company).count(relate) == 1
     assert len(o.events_of("invoice.issued")) == 2
 

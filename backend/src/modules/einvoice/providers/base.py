@@ -5,8 +5,8 @@
 1 非經海關出口、2 經海關出口）。各轉接器（`SimulatedProvider`、`EcpayProvider`）負責轉成自己的
 API 格式。
 
-- 我方送給加值中心的唯一鍵是發票紀錄的 id（`relate_number`，綠界的 RelateNumber），加值中心
-  以它擋重複。
+- 我方送給加值中心的唯一鍵由發票紀錄的 id 換算（`relate_number`，綠界的 RelateNumber，
+  `issuing.relate_number`），加值中心以它擋重複。
 - 金額是整數「元」；明細單價 `unit_price` 是元（`Decimal`，兩位小數），由呼叫端從子專案 2 的
   整數「分」換算。
 - 錯誤一律拋 `ProviderError`，由轉接器分成四類：`retryable`（網路、逾時、5xx）、`rejected`
@@ -112,13 +112,15 @@ class VoidAllowanceRequest:
 
 @dataclass(frozen=True)
 class ProviderRef:
-    """查詢的對象：發票以 `relate_number` 查；`allowance_number` 有值時查那張折讓。"""
+    """查詢的對象：發票以 `relate_number` 查；`allowance_number` 有值時查那張折讓。
+    綠界的折讓只能以它自己產生的折讓單號查詢，所以另帶 `provider_allowance_no`（Task 4）。"""
 
     relate_number: str
     kind: InvoiceKind
     number: str | None
     issued_on: date | None
     allowance_number: str | None = None
+    provider_allowance_no: str | None = None
 
 
 @dataclass(frozen=True)

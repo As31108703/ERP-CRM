@@ -20,9 +20,11 @@
   `unsupported` → `rejected`。`last_error_message` 先遮蔽設定中的密鑰與載具號碼再截斷。
 - `to_issue_request`：只在交易外、送出前一刻解開載具號碼；結果不放進命令結果、收據或日誌。
 
-RelateNumber 是發票 id 的 32 碼十六進位（`inv.id.hex`）。
+RelateNumber 是發票 id 16 位元組的 Base32（大寫英文與數字、不補 `=`，26 字）：綠界查詢文件的
+上限是 30 字，32 碼十六進位放不下（Task 4 查證）。由 id 決定、不另外儲存。
 """
 
+import base64
 import uuid
 from collections.abc import Iterable
 from datetime import date
@@ -55,7 +57,8 @@ MSG_DUPLICATE = (
 
 
 def relate_number(invoice_id: uuid.UUID) -> str:
-    return invoice_id.hex
+    """送給加值中心的 RelateNumber（26 字，見模組說明）。"""
+    return base64.b32encode(invoice_id.bytes).decode("ascii").rstrip("=")
 
 
 def issue_key(invoice_id: uuid.UUID, generation: int, attempt: int, step: str) -> str:

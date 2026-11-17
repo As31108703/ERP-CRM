@@ -3,7 +3,7 @@
 - **模擬模式一律回 `SimulatedProvider`**，不看公司設定、也不看測試 override：模擬模式在任何
   情況下都不會連到綠界或財政部。
 - 正式模式先看測試 override（`override(fn)`，測試用），否則依公司的
-  `einvoice_setting.provider` 建立。`ecpay` 在 Task 4 接上，之前拋 `RuntimeError`。
+  `einvoice_setting.provider` 建立（`ecpay` → `EcpayProvider.from_db`）。
 """
 
 import uuid
@@ -16,6 +16,7 @@ from sqlmodel import Session
 from src.config.settings import Settings
 from src.modules.einvoice.entity import PROVIDER_ECPAY, EinvoiceSettingRow
 from src.modules.einvoice.providers.base import EInvoiceProvider
+from src.modules.einvoice.providers.ecpay.provider import EcpayProvider
 from src.modules.einvoice.providers.simulated import SimulatedProvider
 
 Environment = Literal["test", "live"]
@@ -52,5 +53,5 @@ def get_provider(
     if row is None:
         raise RuntimeError("公司沒有電子發票設定（einvoice_setting）")
     if row.provider == PROVIDER_ECPAY:
-        raise RuntimeError("綠界轉接器尚未接上")
+        return EcpayProvider.from_db(settings, db, company_id, environment)
     raise RuntimeError(f"不認得的加值中心：{row.provider}")

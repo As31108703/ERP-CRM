@@ -7,6 +7,7 @@ from sqlalchemy import Engine, text
 from sqlmodel import Session
 
 from src.config.settings import Settings
+from src.modules.einvoice import issuing
 from src.modules.einvoice.handler import EInvoiceRequestHandler
 from src.modules.einvoice.providers import simulated
 from src.modules.erp import invoice_requests
@@ -158,7 +159,7 @@ def test_withdraw_races_with_issue_job(
         o.run_jobs("einvoice.issue")
         inv = o.invoice_of(rid)
         doc = o.doc(SHIPMENTS, shipment)
-        relate = uuid.UUID(str(inv["id"])).hex
+        relate = issuing.relate_number(uuid.UUID(str(inv["id"])))
         if res.status_code == 200:
             assert inv["status"] == "withdrawn" and doc["status"] == "voided"
             assert relate not in _relates(company)
