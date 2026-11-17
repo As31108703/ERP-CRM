@@ -7,6 +7,7 @@ import DocVouchersPanel from "../src/modules/accounting/production/DocVouchersPa
 import { bodyOf, callsTo, header, mountApp, PROD_HEALTH, resetClient, session, settle, stubApi } from "./authHarness";
 import { docOut } from "./erpDocHarness";
 import { json } from "./overviewHarness";
+import { hold } from "./quiet";
 import { ACC_MODULES, C1, roleView } from "./prodHarness";
 
 beforeEach(() => {
@@ -530,15 +531,18 @@ describe("vouchers", () => {
     const PERIODS = [{ value: "202611", label: "2026 年 11 月（後端）" }];
     const fetchMock = stubApi(
       books({
-        [`${API}/vouchers?period=209913&limit=50`]: { items: [], next_cursor: null, periods: PERIODS },
-        [`${API}/vouchers?limit=50`]: { items: [voucher()], next_cursor: null, periods: PERIODS },
+        [`${API}/vouchers?period=209913&status=draft&limit=50`]: { items: [], next_cursor: null, periods: PERIODS },
+        [`${API}/vouchers?status=draft&limit=50`]: { items: [voucher()], next_cursor: null, periods: PERIODS },
         [`${API}/voucher-periods`]: { items: [{ value: "", label: "跟傳票日期同一個月（後端）" }] },
         [`${API}/vouchers/v7`]: voucher({ id: "v7", doc_no: null, status: "draft", voucher_date: "2024-12-31", period: "202413", secondary_actions: [{ verb: "update", label: "修改傳票草稿" }] }),
       }),
     );
-    let { wrapper } = await mountApp("/erp/accounting/vouchers?period=209913");
+    let { wrapper, router } = await mountApp("/erp/accounting/vouchers?period=209913&status=draft");
     // 不在後端選項裡：改查全部，選單停在「全部」，也不出現 209913
-    expect(callsTo(fetchMock, `${API}/vouchers?limit=50`, "GET")).toHaveLength(1);
+    expect(callsTo(fetchMock, `${API}/vouchers?status=draft&limit=50`, "GET")).toHaveLength(1);
+    // 網址也拿掉 period（其他篩選留著），只再查一次
+    expect(router.currentRoute.value.path).toBe("/erp/accounting/vouchers");
+    expect(router.currentRoute.value.query).toEqual({ status: "draft" });
     const select = wrapper.get("[data-testid=voucher-filter-period]");
     expect((select.element as HTMLSelectElement).value).toBe("");
     expect(select.findAll("option").map((o) => o.text())).toEqual(["全部", "2026 年 11 月（後端）"]);
@@ -553,6 +557,30 @@ describe("vouchers", () => {
     expect((draft.element as HTMLSelectElement).value).toBe("202413");
     expect(draft.text()).not.toContain("202413");
     expect(draft.text()).toContain("這張草稿原本的期別");
+  });
+
+  it("leaving the voucher list before it loads keeps the next page's ?period=", async () => {
+    const PERIODS = [{ value: "202611", label: "2026 年 11 月（後端）" }];
+    let release = () => {};
+    const gate = hold(new Promise<void>((r) => (release = r)));
+    stubApi(
+      books({
+        [`${API}/vouchers?period=209913&limit=50`]: async () => {
+          await gate;
+          return json(200, { items: [], next_cursor: null, periods: PERIODS });
+        },
+        [`${API}/vouchers?limit=50`]: { items: [voucher()], next_cursor: null, periods: PERIODS },
+        [`${API}/voucher-periods`]: { items: [{ value: "", label: "跟傳票日期同一個月（後端）" }] },
+      }),
+    );
+    const { router } = await mountApp("/erp/accounting/vouchers?period=209913");
+    // 清單的回應還沒回來就換到新增傳票（它也用 ?period=）
+    await router.push("/erp/accounting/vouchers/new?period=209913");
+    await settle();
+    release();
+    await settle();
+    expect(router.currentRoute.value.path).toBe("/erp/accounting/vouchers/new");
+    expect(router.currentRoute.value.query).toEqual({ period: "209913" });
   });
 
   it("opening voucher reverse has a fixed date and no date input", async () => {

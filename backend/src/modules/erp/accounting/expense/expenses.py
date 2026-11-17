@@ -2,7 +2,8 @@
 
 - 費用類別就是科目本身（`account_id`）：可入帳、未封存、類別是營業費用；公司啟用製造時另含
   有工費類別（`cost_class`：直接人工、製造費用）的科目。其他科目 422 `payload_invalid`。
-  `categories` 列出可選的科目（`GET /expense-categories`），本公司最近 90 天用過的排前面（依次數）。
+  `categories` 列出可選的科目（`GET /expense-categories`），本公司最近 90 天用過的排前面（依次數；
+  次數只算這個人看得到的費用單，範圍同 `scope`，沒有 `accounting:read` 時只算自己建立的）。
 - 欄位：`doc_date`、`account_id`、`description`、`amount`（含稅元，> 0）、`evidence`
   （`invoice`｜`receipt`；發票要有 `invoice_format`、`invoice_no`、`seller_tax_id`，可帶
   `invoice_date`、`deduction_code` 與 `amount_includes_tax`（金額含稅，只有格式 22 的
@@ -227,13 +228,16 @@ def categories(ctx: CommandContext) -> list[dict[str, Any]]:
     since = ctx.now.astimezone(clock.TAIPEI).date() - timedelta(days=RECENT_DAYS)
     counts = dict(
         ctx.db.execute(  # type: ignore[arg-type]
-            select(ExpenseRow.account_id, func.count())
-            .where(
-                ExpenseRow.workspace_id == company_id,
-                ExpenseRow.status != docs.VOIDED,
-                ExpenseRow.doc_date >= since,
+            scope(
+                ctx,
+                select(ExpenseRow.account_id, func.count())
+                .where(
+                    ExpenseRow.workspace_id == company_id,
+                    ExpenseRow.status != docs.VOIDED,
+                    ExpenseRow.doc_date >= since,
+                )
+                .group_by(ExpenseRow.account_id),
             )
-            .group_by(ExpenseRow.account_id)
         ).all()
     )
     order = sorted(
