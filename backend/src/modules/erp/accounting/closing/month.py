@@ -136,10 +136,6 @@ def register_step(key: str, order: int, fn: StepFn, *, blocks: BlocksFn | None =
     _STEPS[key] = (order, fn, blocks)
 
 
-def unregister_step(key: str) -> None:
-    _STEPS.pop(key, None)
-
-
 def register_reopen_check(fn: ReopenCheck) -> None:
     """登記重新開啟前要勾選確認的檢查（例如「401 已申報」）；同一個函式只算一次。"""
     if fn not in _REOPEN_CHECKS:

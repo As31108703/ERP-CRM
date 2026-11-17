@@ -434,10 +434,6 @@ def _holds(ctx: CommandContext, attachment: AttachmentRow) -> bool:
     return ctx.db.get(AttachmentHolderRow, key) is not None
 
 
-def ids_of_owner(db: Session, company_id: uuid.UUID, kind: str, owner_id: uuid.UUID) -> list[str]:
-    return [a["id"] for a in of_owner(db, company_id, kind, owner_id)]
-
-
 def _may_read(ctx: CommandContext, attachment: AttachmentRow) -> bool:
     """上傳過這個內容，或看得到掛著它的其中一張單據。"""
     if _holds(ctx, attachment):
