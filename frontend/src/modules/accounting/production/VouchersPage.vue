@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, shallowRef, watch } from "vue";
-import { RouterLink, useRoute } from "vue-router";
+import { RouterLink, useRoute, useRouter } from "vue-router";
 import type { ApiError } from "../../../api/client";
 import type { AccAction, VoucherListItem } from "../../../api/types";
 import PageHead from "../../shared/PageHead.vue";
@@ -12,10 +12,12 @@ import { fetchVouchers, yuan } from "./components/voucherApi";
  * 傳票清單：依月份、狀態或關鍵字找傳票；每列是單號、日期、白話摘要與金額，點進去看明細。
  * 狀態名稱與篩選選項都來自後端；「新增傳票」只照清單輸出的 `create_actions` 顯示（後端依權限給）。
  * 期別篩選的選項是清單第一頁的 `periods`（含決算調整期 `yyyy13`，月份輸入放不下）；後端沒給時退回月份輸入。
- * 網址的 `?period=&status=`（例如年結「去處理傳票草稿」的連結）會帶入篩選。
+ * 網址的 `?period=&status=`（例如年結「去處理傳票草稿」的連結）會帶入篩選；網址的期別不在選項裡時，
+ * 篩選與網址都拿掉它。
  */
 const PAGE = 50;
 const route = useRoute();
+const router = useRouter();
 
 const one = (v: unknown): string => {
   const x = Array.isArray(v) ? v[0] : v;
@@ -47,10 +49,15 @@ async function load(more = false): Promise<void> {
     if (!more) {
       createActions.value = (res.create_actions ?? []).filter((a) => a.verb === "create");
       if (res.periods?.length) periodOptions.value = res.periods;
-      // 網址帶來的期別不在後端的選項裡（打錯或已不能選）：不照它篩選，改查全部，也不把代碼原樣顯示出來
+      // 網址帶來的期別不在後端的選項裡（打錯或已不能選）：不照它篩選，改查全部，也不把代碼原樣顯示出來；
+      // 網址一併拿掉 `period`（換網址會觸發下面的 watch 重新查詢）
       if (f.period && periodOptions.value.length && !periodOptions.value.some((o) => o.value === f.period)) {
         f.period = "";
-        void load();
+        if (one(route.query.period)) {
+          const query = { ...route.query };
+          delete query.period;
+          void router.replace({ query });
+        } else void load();
         return;
       }
     }

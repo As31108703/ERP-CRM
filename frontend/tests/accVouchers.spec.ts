@@ -530,15 +530,18 @@ describe("vouchers", () => {
     const PERIODS = [{ value: "202611", label: "2026 年 11 月（後端）" }];
     const fetchMock = stubApi(
       books({
-        [`${API}/vouchers?period=209913&limit=50`]: { items: [], next_cursor: null, periods: PERIODS },
-        [`${API}/vouchers?limit=50`]: { items: [voucher()], next_cursor: null, periods: PERIODS },
+        [`${API}/vouchers?period=209913&status=draft&limit=50`]: { items: [], next_cursor: null, periods: PERIODS },
+        [`${API}/vouchers?status=draft&limit=50`]: { items: [voucher()], next_cursor: null, periods: PERIODS },
         [`${API}/voucher-periods`]: { items: [{ value: "", label: "跟傳票日期同一個月（後端）" }] },
         [`${API}/vouchers/v7`]: voucher({ id: "v7", doc_no: null, status: "draft", voucher_date: "2024-12-31", period: "202413", secondary_actions: [{ verb: "update", label: "修改傳票草稿" }] }),
       }),
     );
-    let { wrapper } = await mountApp("/erp/accounting/vouchers?period=209913");
+    let { wrapper, router } = await mountApp("/erp/accounting/vouchers?period=209913&status=draft");
     // 不在後端選項裡：改查全部，選單停在「全部」，也不出現 209913
-    expect(callsTo(fetchMock, `${API}/vouchers?limit=50`, "GET")).toHaveLength(1);
+    expect(callsTo(fetchMock, `${API}/vouchers?status=draft&limit=50`, "GET")).toHaveLength(1);
+    // 網址也拿掉 period（其他篩選留著），只再查一次
+    expect(router.currentRoute.value.path).toBe("/erp/accounting/vouchers");
+    expect(router.currentRoute.value.query).toEqual({ status: "draft" });
     const select = wrapper.get("[data-testid=voucher-filter-period]");
     expect((select.element as HTMLSelectElement).value).toBe("");
     expect(select.findAll("option").map((o) => o.text())).toEqual(["全部", "2026 年 11 月（後端）"]);
