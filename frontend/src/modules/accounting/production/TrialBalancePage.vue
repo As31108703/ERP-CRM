@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { onMounted, ref, shallowRef } from "vue";
 import type { AccOption } from "./components/accountingApi";
-import { fetchTrialBalanceBases, type Query, thisMonth, toMonthInput, toPeriod } from "./components/ledgerApi";
+import { fetchTrialBalanceBases, LEDGER_API, type Query, thisMonth, toMonthInput, toPeriod } from "./components/ledgerApi";
 import ReportFrame from "./components/ReportFrame.vue";
 
 /**
  * 試算表：期間（起訖月份）與計算方式（本期發生額或累計餘額，選項名稱由後端給）。
- * 借貸合計不相等時由外框顯示紅色警告。
+ * 借貸合計不相等時由外框顯示紅色警告。另外可以下載同一段期間的科目餘額表 Excel（給記帳士）。
  */
 const bases = shallowRef<AccOption[]>([]);
 const ready = ref(false);
@@ -14,6 +14,8 @@ const from = ref(toMonthInput(thisMonth()));
 const to = ref(toMonthInput(thisMonth()));
 const basis = ref("");
 const applied = ref<Query>([]);
+/** 目前套用的起訖期別（科目餘額表用；查詢後才更新，和畫面上的報表一致）。 */
+const period = ref({ from: "", to: "" });
 
 function apply(): void {
   applied.value = [
@@ -21,6 +23,7 @@ function apply(): void {
     ["to", toPeriod(to.value)],
     ["basis", basis.value],
   ];
+  period.value = { from: toPeriod(from.value), to: toPeriod(to.value) };
 }
 
 onMounted(async () => {
@@ -53,6 +56,14 @@ onMounted(async () => {
           <option v-for="b in bases" :key="b.value" :value="b.value">{{ b.label }}</option>
         </select>
       </label>
+    </template>
+    <template #exports="{ download }">
+      <button
+        type="button"
+        class="btn btn--sm"
+        data-testid="tb-account-balances-xlsx"
+        @click="download(LEDGER_API.accountBalancesXlsx(period.from, period.to), `科目餘額表_${period.from}_${period.to}.xlsx`)"
+      >科目餘額表 Excel</button>
     </template>
   </ReportFrame>
 </template>

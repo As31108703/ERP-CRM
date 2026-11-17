@@ -19,6 +19,7 @@ import {
   stubApi,
 } from "./authHarness";
 import { json } from "./overviewHarness";
+import { hold } from "./quiet";
 import { workspace } from "./pageHarness";
 
 beforeEach(resetClient);
@@ -369,7 +370,7 @@ describe("mode switch", () => {
 
   it("a view response that arrives after a company switch is discarded", async () => {
     let release!: (r: Response) => void;
-    const slow = new Promise<Response>((r) => (release = r));
+    const slow = hold(new Promise<Response>((r) => (release = r)));
     let first = true;
     stubApi({
       "/api/health": PROD_HEALTH,

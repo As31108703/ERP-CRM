@@ -83,7 +83,11 @@ export const MFG_MODULES = ["crm", "inventory", "purchasing", "sales", "manufact
 /** 啟用會計模組的零售公司（會計依賴客戶管理）。 */
 export const ACC_MODULES = ["crm", "inventory", "purchasing", "sales", "retail", "accounting"];
 
-export function roleView(role: keyof typeof PERMS, companyId = C1, csrf = "csrf-view", modules: string[] = ["crm"]) {
+/**
+ * 組出某個角色的 view。`navOpenGroups` 是後端算好的預設展開分組，測試要明確給（不從角色鍵推），
+ * 才能確認前端只照後端給的值展開，不自己對照角色。
+ */
+export function roleView(role: keyof typeof PERMS, companyId = C1, csrf = "csrf-view", modules: string[] = ["crm"], navOpenGroups: string[] = []) {
   return {
     mode: "production",
     company: { id: companyId, name: companyId === C1 ? "好客商行" : companyId === C2 ? "第二間公司" : "客戶公司", tax_id: "04595257", industry: "retail" },
@@ -94,8 +98,8 @@ export function roleView(role: keyof typeof PERMS, companyId = C1, csrf = "csrf-
     modules,
     guide: null,
     csrf,
-    // 後端依角色算好的預設展開分組（SP3 Task 1 契約）
-    nav_open_groups: role === "bookkeeper" || role === "accountant" ? ["accounting"] : [],
+    // 後端依角色算好的預設展開分組（SP3 Task 1 契約）；由測試明確指定
+    nav_open_groups: navOpenGroups,
   };
 }
 

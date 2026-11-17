@@ -8,6 +8,7 @@ import ImportWizard, { type Batch } from "../../shared/production/ImportWizard.v
 import WorkerBanner from "../../shared/production/WorkerBanner.vue";
 import { asApiError, fetchBankAccounts } from "./components/accountingApi";
 import PlainError from "./components/PlainError.vue";
+import LoadingNote from "./components/LoadingNote.vue";
 import { fetchStatements } from "./components/reconApi";
 import { yuan } from "./components/voucherApi";
 import "./money/money.css";
@@ -82,6 +83,7 @@ const statementPath = (id: string) => `/erp/accounting/bank/${encodeURIComponent
     <PageHead code="BK" title="銀行對帳" lead="把網路銀行匯出的對帳單檔丟進來，系統會找出能對上的單據；對不上的再由你決定。" />
     <WorkerBanner />
     <PlainError :error="banksError" testid="bank-accounts-error" />
+    <LoadingNote v-if="!banksLoaded" testid="bank-loading" />
     <p v-if="banksLoaded && !banksError && !banks.length" class="ppage__empty" data-testid="bank-no-accounts">
       還沒有銀行帳戶。請先到<RouterLink to="/erp/accounting/bank-accounts">銀行帳戶</RouterLink>新增，才能匯入對帳單。
     </p>
@@ -117,6 +119,7 @@ const statementPath = (id: string) => `/erp/accounting/bank/${encodeURIComponent
         </select>
       </label>
       <PlainError :error="listError" testid="bank-statements-error" />
+      <LoadingNote v-if="!listLoaded" testid="bank-statements-loading" />
       <p v-if="listLoaded && !listError && !statements.length" class="ppage__empty">還沒有匯入過對帳單。</p>
       <ul class="ppage__list" data-testid="bank-statements">
         <li v-for="s in statements" :key="s.id" class="ppage__row">

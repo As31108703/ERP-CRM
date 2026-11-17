@@ -9,6 +9,7 @@ import PageHead from "../../shared/PageHead.vue";
 import { asApiError } from "./components/accountingApi";
 import { actionOf, BK_API, fetchArchives, retentionText } from "./components/bookkeeperApi";
 import PlainError from "./components/PlainError.vue";
+import LoadingNote from "./components/LoadingNote.vue";
 
 /**
  * 年度封存（`/erp/accounting/archives`）：每個年度的狀態、保存年限（「憑證保存至…、帳簿保存至…」）與封存包下載。
@@ -64,6 +65,7 @@ onMounted(load);
       <RouterLink to="/erp/accounting/year-close" class="btn btn--ghost">年結</RouterLink>
     </PageHead>
     <PlainError :error="loadError" testid="archives-load-error" />
+    <LoadingNote v-if="!data && !loadError" testid="archives-loading" />
     <PlainError :error="error" testid="archives-error" />
     <p v-if="downloadError" class="ppage__error" role="alert" data-testid="archives-download-error">{{ downloadError }}</p>
     <template v-if="data">

@@ -16,6 +16,9 @@ export const LEDGER_API = {
   /** 傳票明細 CSV（給記帳士的軟體）：`encoding` 是 `utf-8-sig` 或 `cp950`（Big5）。 */
   vouchersCsv: (from: string, to: string, encoding: "utf-8-sig" | "cp950") =>
     `${BASE}/exports/vouchers.csv?${new URLSearchParams({ from, to, encoding }).toString()}`,
+  /** 科目餘額表 Excel（給記帳士）：起訖期別都是 `YYYYMM`。 */
+  accountBalancesXlsx: (periodFrom: string, periodTo: string) =>
+    `${BASE}/exports/account-balances.xlsx?${new URLSearchParams({ period_from: periodFrom, period_to: periodTo }).toString()}`,
 } as const;
 
 export const BOOK_KINDS = ["journal", "general", "subsidiary"] as const;

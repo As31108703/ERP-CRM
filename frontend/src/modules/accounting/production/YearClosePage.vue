@@ -10,6 +10,7 @@ import { asApiError } from "./components/accountingApi";
 import AccTableView from "./components/AccTableView.vue";
 import { actionOf, BK_API, fetchYear, fetchYears, retentionText } from "./components/bookkeeperApi";
 import PlainError from "./components/PlainError.vue";
+import LoadingNote from "./components/LoadingNote.vue";
 import WorkflowCard from "./components/WorkflowCard.vue";
 
 /**
@@ -143,6 +144,7 @@ const yearPath = (y: number) => `/erp/accounting/year-close/${y}`;
 
     <section v-if="!fy" class="ppage__section">
       <PlainError :error="yearsError" testid="year-list-error" />
+      <LoadingNote v-if="!yearsLoaded" testid="year-list-loading" />
       <p v-if="yearsLoaded && !yearsError && !years.length" class="ppage__empty">還沒有會計年度。</p>
       <ul class="ppage__list" data-testid="years">
         <li v-for="y in years" :key="y.fiscal_year" class="ppage__row">
@@ -156,6 +158,7 @@ const yearPath = (y: number) => `/erp/accounting/year-close/${y}`;
 
     <template v-else>
       <PlainError :error="loadError" testid="year-load-error" />
+      <LoadingNote v-if="!data && !loadError" testid="year-loading" />
       <template v-if="data">
         <section class="ppage__section">
           <p class="year-head">

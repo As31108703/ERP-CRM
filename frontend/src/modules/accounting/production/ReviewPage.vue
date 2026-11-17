@@ -9,6 +9,7 @@ import { asApiError } from "./components/accountingApi";
 import { actionOf, BK_API, fetchReview } from "./components/bookkeeperApi";
 import { toMonthInput, toPeriod } from "./components/ledgerApi";
 import PlainError from "./components/PlainError.vue";
+import LoadingNote from "./components/LoadingNote.vue";
 import { yuan } from "./components/voucherApi";
 
 /**
@@ -143,6 +144,7 @@ watch(
       <input v-else type="month" :value="toMonthInput(period)" data-testid="review-period" @change="choosePeriod" />
     </label>
     <PlainError :error="loadError" testid="review-load-error" />
+    <LoadingNote v-if="!data && !loadError" testid="review-loading" />
     <p v-if="notice" class="ppage__ok" role="status" data-testid="review-ok">{{ notice }}</p>
     <p v-for="w in warnings" :key="w.code" class="acc-review__note" role="status" :data-testid="`review-response-warning-${w.code}`">{{ w.label }}</p>
     <PlainError :error="error" testid="review-error" />

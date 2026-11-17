@@ -10,6 +10,7 @@ import { asApiError } from "./components/accountingApi";
 import AccTableView from "./components/AccTableView.vue";
 import { BK_API, fetchInputDocs, fetchInputImport, fetchVatPeriods } from "./components/bookkeeperApi";
 import PlainError from "./components/PlainError.vue";
+import LoadingNote from "./components/LoadingNote.vue";
 import { yuan } from "./components/voucherApi";
 import "./money/money.css";
 
@@ -26,6 +27,7 @@ const store = useWorkspaceStore();
 
 const periods = shallowRef<VatPeriodListItem[]>([]);
 const periodsError = ref<ApiError | null>(null);
+const periodsLoaded = ref(false);
 const queryPeriod = computed(() => (typeof route.query.vat_period === "string" ? route.query.vat_period : ""));
 const period = computed(() => queryPeriod.value || periods.value[0]?.period || "");
 
@@ -141,6 +143,8 @@ onMounted(async () => {
     periods.value = await fetchVatPeriods();
   } catch (err) {
     periodsError.value = asApiError(err, "讀不到營業稅期，請稍後再試。");
+  } finally {
+    periodsLoaded.value = true;
   }
 });
 </script>
@@ -152,6 +156,8 @@ onMounted(async () => {
       <RouterLink :to="period ? `/erp/accounting/vat/${period}` : '/erp/accounting/vat'" class="btn btn--ghost">營業稅</RouterLink>
     </PageHead>
     <PlainError :error="periodsError" testid="input-periods-error" />
+    <LoadingNote v-if="!period && !periodsLoaded" testid="input-periods-loading" />
+    <p v-if="!period && periodsLoaded && !periodsError" class="ppage__empty" data-testid="input-no-periods">還沒有營業稅期。</p>
     <label v-if="periods.length" class="field input-period">
       <span class="field__label">營業稅期</span>
       <select :value="period" data-testid="input-period" @change="choosePeriod">
@@ -164,6 +170,7 @@ onMounted(async () => {
     <section class="ppage__section">
       <h2 class="ppage__section-title">大平台進項發票核對</h2>
       <PlainError :error="checksError" testid="input-checks-error" />
+      <LoadingNote v-if="period && !checks && !checksError" testid="input-checks-loading" />
       <template v-if="checks">
         <p v-if="!checks.sections.some((s) => s.rows.length)" class="ppage__empty">沒有要處理的發票。</p>
         <div v-for="s in checks.sections" v-show="s.rows.length" :key="s.key" class="input-section" :data-testid="`input-section-${s.key}`">
@@ -213,6 +220,7 @@ onMounted(async () => {
     <section class="ppage__section">
       <h2 class="ppage__section-title">這一期的進項憑證</h2>
       <PlainError :error="docsError" testid="input-docs-error" />
+      <LoadingNote v-if="period && !docs && !docsError" testid="input-docs-loading" />
       <template v-if="docs">
         <div v-if="docs.missing_receipts.length" class="money-note" data-testid="input-missing">
           <p class="input-missing__lead">這些進貨單已經入帳，但還沒有補上供應商發票號碼：</p>

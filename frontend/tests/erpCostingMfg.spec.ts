@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { bodyOf, callsTo, mountApp, resetClient, settle, stubApi } from "./authHarness";
 import { MFG_MODULES } from "./prodHarness";
+import { hold } from "./quiet";
 import { retailBase } from "./erpRetailHarness";
 
 beforeEach(resetClient);
@@ -161,7 +162,7 @@ describe("cost close with manufacturing", () => {
 
   it("a slow work order drilldown does not replace a later choice", async () => {
     let releaseSlow: () => void = () => undefined;
-    const slow = new Promise<void>((r) => (releaseSlow = r));
+    const slow = hold(new Promise<void>((r) => (releaseSlow = r)));
     const moves = (doc_no: string) => ({ moves: [{ doc_kind: "mfg_issue", doc_id: doc_no, doc_no, doc_date: "2026-11-03", label: "領料", qty: "1", value_minor: 100 }] });
     stubApi(
       page({

@@ -1,10 +1,9 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { RouterLink, useRouter } from "vue-router";
-import type { CloseReason, WorkflowStep } from "../../../../api/types";
-import { docListPath } from "../../../shared/production/routes";
+import type { WorkflowStep } from "../../../../api/types";
 import StepProgress from "../../../../ui/StepProgress.vue";
-import { inAppPath as inApp } from "./links";
+import { reasonLink } from "./links";
 
 /**
  * 工作流程卡片（月結、營業稅、年結、開帳）：上方是步驟進度，下面每一步說明「為什麼要做」、
@@ -26,11 +25,6 @@ const failedAt = computed(() => {
   const i = props.steps.findIndex((s) => s.status === "blocked");
   return i >= 0 ? i : null;
 });
-
-/** 原因的連結：後端給的 `link`；沒有時依單據種類連到清單頁（例如業務草稿）。 */
-function reasonLink(r: CloseReason): string | null {
-  return inApp(r.link) ?? docListPath(r.kind);
-}
 
 function go(step: WorkflowStep): void {
   if (step.fix?.to) void router.push(step.fix.to);

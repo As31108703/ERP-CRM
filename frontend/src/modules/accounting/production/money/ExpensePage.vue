@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, shallowRef, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import type { ApiError } from "../../../../api/client";
 import type { BankAccountOut, ExpenseCategory, ExpenseOut } from "../../../../api/types";
@@ -9,6 +9,7 @@ import DocPage from "../../../shared/production/DocPage.vue";
 import { type AccOption, asApiError, fetchBankAccounts } from "../components/accountingApi";
 import PartyPicker from "../components/PartyPicker.vue";
 import PlainError from "../components/PlainError.vue";
+import LoadingNote from "../components/LoadingNote.vue";
 import { bankLinePrefill } from "../components/reconApi";
 import { parseAmount, todayTaipei, yuan } from "../components/voucherApi";
 import AttachmentInput from "./AttachmentInput.vue";
@@ -267,9 +268,20 @@ onMounted(() => {
     });
 });
 
+/** 瀏覽器擋住新分頁時的附件網址（畫面顯示連結讓使用者自己點開）；換掉或離開頁面時釋放。 */
+const blockedAttachment = ref<string | null>(null);
+function setBlockedAttachment(url: string | null): void {
+  if (blockedAttachment.value) URL.revokeObjectURL(blockedAttachment.value);
+  blockedAttachment.value = url;
+}
+onBeforeUnmount(() => setBlockedAttachment(null));
+
 function showAttachment(id: string): void {
   error.value = null;
-  openAttachment(id).catch((err) => (error.value = asApiError(err, "打不開這個附件，請稍後再試。")));
+  setBlockedAttachment(null);
+  openAttachment(id)
+    .then(setBlockedAttachment)
+    .catch((err) => (error.value = asApiError(err, "打不開這個附件，請稍後再試。")));
 }
 
 const showForm = computed(() => isNew.value || editable.value);
@@ -280,6 +292,7 @@ const optionText = (c: ExpenseCategory) => (c.explanation ? `${c.label}：${c.ex
   <div class="ppage" data-testid="page-expense">
     <PageHead v-if="isNew" code="EX" title="新增費用" lead="選類別、填金額就好；有發票的話拍張照片一起存。" />
     <PlainError :error="loadError" testid="expense-load-error" />
+    <LoadingNote v-if="!isNew && !doc && !loadError" testid="expense-loading" />
 
     <DocPage v-if="!isNew && doc" :doc="doc" title="費用" :busy="store.busy" @action="(verb) => run(verb, doc?.next_action?.label ?? verb)">
       <template #header>
@@ -305,6 +318,9 @@ const optionText = (c: ExpenseCategory) => (c.explanation ? `${c.label}：${c.ex
             <button type="button" class="btn btn--sm btn--ghost" :data-testid="`expense-attachment-${a.id}`" @click="showAttachment(a.id)">{{ a.file_name }}</button>
           </li>
         </ul>
+        <p v-if="blockedAttachment" class="ppage__meta" role="status" data-testid="expense-attachment-blocked">
+          瀏覽器擋住了新分頁。<a :href="blockedAttachment" target="_blank" rel="noopener" data-testid="expense-attachment-link">按這裡打開附件</a>
+        </p>
         <p v-if="notice" class="ppage__ok" role="status">{{ notice }}</p>
         <PlainError :error="error" testid="expense-error" />
         <MoneyDocActions :doc="doc" :secondary="secondary" :busy="store.busy" :run="run" />

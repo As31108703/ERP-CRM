@@ -6,7 +6,7 @@ import { useAuthStore } from "../stores/auth";
 import { useGuideStore } from "../stores/guide";
 import { useWorkspaceStore } from "../stores/workspace";
 import { safeLocal } from "../lib/storage";
-import { ERP_NAV, erpNavGroups, groupDefaultOpen } from "../modules/shared/production/routes";
+import { ERP_NAV, erpNavGroups } from "../modules/shared/production/routes";
 import { ICONS, MODULE_LABELS } from "./icons";
 
 /**
@@ -28,7 +28,7 @@ interface NavGroup {
   items: NavItem[];
   dim?: boolean;
   testid?: string;
-  /** 可收合的分組（例如「會計」）：`key` 是記住展開狀態用的鍵，`defaultOpen` 依角色決定。 */
+  /** 可收合的分組（例如「會計」）：`key` 是記住展開狀態用的鍵，`defaultOpen` 照後端的 `nav_open_groups`。 */
   collapse?: { key: string; defaultOpen: boolean };
 }
 
@@ -60,14 +60,16 @@ const productionGroups = computed<NavGroup[]>(() => {
     groups.push({ title: view.company.name || "公司", code: "CO", items });
   }
   if (auth.activeCompanyId && view) {
-    // 進銷存：依公司啟用的模組與角色權限分組，沒有可看項目的群組不顯示
+    // 進銷存：依公司啟用的模組與角色權限分組，沒有可看項目的群組不顯示。
+    // 可收合分組預設展開與否只照後端給的 nav_open_groups，不對照角色
+    const openGroups = view.nav_open_groups ?? [];
     for (const g of erpNavGroups(ERP_NAV, view)) {
       groups.push({
         title: g.title,
         code: g.code,
         items: g.items.map((i) => ({ key: i.key, label: i.label, to: i.to, icon: i.icon ?? i.module })),
         testid: `nav-group-${g.group}`,
-        collapse: g.collapsible ? { key: g.group, defaultOpen: groupDefaultOpen(g, view.roles ?? []) } : undefined,
+        collapse: g.collapsible ? { key: g.group, defaultOpen: openGroups.includes(g.group) } : undefined,
       });
     }
   }

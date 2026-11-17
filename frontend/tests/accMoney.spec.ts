@@ -818,6 +818,30 @@ describe("money pages", () => {
     expect(wrapper.get("[data-testid=expense-attachments]").text()).toContain("發票.jpg");
   });
 
+  it("a blocked popup shows a link instead of leaving the page", async () => {
+    vi.stubGlobal("open", vi.fn(() => null));
+    vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: vi.fn(() => "blob:att1"), revokeObjectURL: vi.fn() }));
+    const before = window.location.href;
+    stubApi(
+      base("owner", {
+        [`${API}/expenses/e1`]: docOut("acc_expense", "e1", { category_label: "租金支出", description: "房租", amount: 21000, payment_label: "已用現金付", hint: null, attachments: [{ id: "att1", file_name: "發票.jpg", mime: "image/jpeg" }] }),
+        [`${API}/attachments/att1`]: () => new Response(new Blob(["x"], { type: "image/jpeg" }), { status: 200 }),
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/money/expenses/e1");
+    await wrapper.get("[data-testid=expense-attachment-att1]").trigger("click");
+    await settle();
+    // 不離開目前的頁面
+    expect(window.location.href).toBe(before);
+    expect(wrapper.find("[data-testid=page-expense]").exists()).toBe(true);
+    expect(wrapper.get("[data-testid=expense-attachment-blocked]").text()).toContain("瀏覽器擋住了新分頁");
+    const link = wrapper.get("[data-testid=expense-attachment-link]");
+    expect(link.attributes("href")).toBe("blob:att1");
+    expect(link.attributes("target")).toBe("_blank");
+    wrapper.unmount();
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:att1");
+  });
+
   it("balances tabs and aging", async () => {
     const fetchMock = stubApi(
       base("owner", {

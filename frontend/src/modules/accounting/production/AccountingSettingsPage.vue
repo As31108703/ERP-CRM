@@ -7,6 +7,7 @@ import { usePermissions } from "../../company/production";
 import PageHead from "../../shared/PageHead.vue";
 import { ACC_API, asApiError, fetchAccOptions, fetchSettings, type AccOption } from "./components/accountingApi";
 import PlainError from "./components/PlainError.vue";
+import LoadingNote from "./components/LoadingNote.vue";
 
 /**
  * 會計設定：會計年度從幾月開始、營業稅幾個月報一次、月結前要不要先請記帳士確認。
@@ -121,6 +122,7 @@ async function submit(): Promise<void> {
   <div class="ppage" data-testid="page-acc-settings">
     <PageHead code="SET" title="會計設定" lead="會計年度、營業稅申報週期與申報人資料、月結的確認方式。" />
     <PlainError :error="loadError" testid="accset-load-error" />
+    <LoadingNote v-if="!settings && !loadError" testid="accset-loading" />
     <section v-if="settings" class="ppage__section">
       <form class="ppage__form" novalidate data-testid="accset-form" @submit.prevent="submit">
         <div class="field">

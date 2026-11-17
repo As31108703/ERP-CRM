@@ -6,7 +6,7 @@ import App from "../src/App.vue";
 import { setCompanyId, setMode, setSession, setSessionId } from "../src/api/client";
 import { createAppRouter } from "../src/router";
 import { json } from "./overviewHarness";
-import { busy, quiet } from "./quiet";
+import { quiet, track } from "./quiet";
 // 先載入延遲載入的帳號頁，路由切換時不必等模組轉譯
 import "../src/modules/auth/AcceptInvitePage.vue";
 import "../src/modules/auth/AccountSettingsPage.vue";
@@ -72,15 +72,10 @@ export type Handler = (url: string, init: RequestInit) => Response | Promise<Res
 
 /** 依網址回應；`routes` 沒有處理的網址一律 404 not_found。回傳 fetch 的 mock 以便檢查請求。 */
 export function stubApi(routes: Record<string, Handler | unknown>): Mock {
-  busy.inflight = 0;
   const fn = vi.fn(async (url: string, init: RequestInit = {}) => {
-    // 請求送出到前端讀完回應內容才算完成（讀內容也是非同步，機器忙時會晚好幾輪）
-    busy.inflight += 1;
-    let open = true;
-    const finish = () => {
-      if (open) busy.inflight -= 1;
-      open = false;
-    };
+    // 請求送出到前端讀完回應內容才算完成（讀內容也是非同步，機器忙時會晚好幾輪）。
+    // 不在這裡把計數歸零：同一個測試重設 stubApi 時，前一組還沒讀完的回應照樣算忙（見 quiet.ts）
+    const finish = track("inflight");
     try {
       const res = await respond(url, init);
       for (const method of ["json", "text", "blob", "arrayBuffer"] as const) {
@@ -134,7 +129,6 @@ export function resetClient(): void {
 
 export async function mountApp(path: string) {
   const router = createAppRouter(createMemoryHistory());
-  busy.navigating = 0;
   trackNavigation(router);
   const wrapper = mount(App, { global: { plugins: [router] }, attachTo: document.body });
   await router.push(path);
@@ -147,8 +141,8 @@ function trackNavigation(router: ReturnType<typeof createAppRouter>): void {
   for (const method of ["push", "replace"] as const) {
     const go = router[method].bind(router) as (...args: unknown[]) => Promise<unknown>;
     router[method] = ((...args: unknown[]) => {
-      busy.navigating += 1;
-      return go(...args).finally(() => (busy.navigating -= 1));
+      const done = track("navigating");
+      return go(...args).finally(done);
     }) as (typeof router)[typeof method];
   }
 }
