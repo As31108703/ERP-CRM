@@ -7,6 +7,8 @@
   電子發票設定（加值中心綠界、尚未設定、出貨時自動開立、預設使用加值中心會員載具）。
   公司模組不 import 電子發票，由這裡登記。
 - 稽核目標名詞：發票、折讓單、電子發票設定。
+- 子專案 2 發票請求的處理器（Task 3）：`invoice_hooks.register(EInvoiceRequestHandler())`；
+  匯入 `jobs` 登記背景工作 `einvoice.issue|query|callback` 與系統命令。
 
 只做登記，不 import 子專案 2 以外的業務模組。
 """
@@ -17,12 +19,15 @@ from typing import Any
 from sqlmodel import Session
 
 from src.modules.company import hooks
+from src.modules.einvoice import jobs as _jobs  # noqa: F401  (登記背景工作與系統命令)
 from src.modules.einvoice.entity import (
     CARRIER_POLICY_VENDOR,
     NOT_CONFIGURED,
     PROVIDER_ECPAY,
     EinvoiceSettingRow,
 )
+from src.modules.einvoice.handler import EInvoiceRequestHandler
+from src.modules.erp import invoice_hooks
 from src.platform import audit, registry
 from src.platform.context import WorkspaceRow
 from src.platform.registry import ModuleSpec
@@ -71,3 +76,5 @@ hooks.register(HOOK_NAME, _on_company_created)
 audit.register_target("einvoice", "電子發票")
 audit.register_target("einvoice_allowance", "折讓單")
 audit.register_target("einvoice_setting", "電子發票設定")
+
+invoice_hooks.register(EInvoiceRequestHandler())

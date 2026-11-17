@@ -4,6 +4,7 @@ import uuid
 from datetime import date
 from typing import Literal
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
 from sqlmodel import Session
@@ -115,6 +116,7 @@ class _TooLate:
         return "too_late"
 
 
+@pytest.mark.usefixtures("without_einvoice_hooks")
 def test_deposit_request_and_void_withdraw(owner: ErpUser, prod_engine: Engine):
     main, item, customer = _setup(owner)
     owner.stock(item, main, "30")

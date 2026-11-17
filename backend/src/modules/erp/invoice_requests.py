@@ -8,6 +8,7 @@
   `status = accepted`；沒有處理器停在 `pending`（畫面提示「電子發票功能尚未開通」）。
   也是給子專案 3 的 `erp.invoice_requests.create`（`kind="platform_periodic"`、
   `source_kind="channel_settlement"`）。
+- 處理器宣告 `enabled(ctx)` 且回 False（例如公司沒有啟用電子發票）時，視同沒有處理器。
 - `withdraw`：寫一筆 `kind=withdraw` 的請求；沒有處理器一律 `withdrawn`。處理器回 `too_late`
   時撤回請求不留下（SAVEPOINT 回滾）、原請求不變，呼叫端回 409 `invoice_in_progress`。
 
@@ -144,6 +145,15 @@ def _insert(
     return row
 
 
+def _handler(ctx: CommandContext) -> invoice_hooks.InvoiceRequestHandler | None:
+    """已登記且這家公司適用的處理器：處理器可以宣告 `enabled(ctx)`（例如公司沒有啟用電子發票
+    時回 False，裁定 R-15），沒有宣告視為適用。"""
+    handler = invoice_hooks.current()
+    if handler is None or not getattr(handler, "enabled", lambda _ctx: True)(ctx):
+        return None
+    return handler
+
+
 def create(
     ctx: CommandContext,
     *,
@@ -164,7 +174,7 @@ def create(
         original_request_id=original_request_id,
         status="pending",
     )
-    handler = invoice_hooks.current()
+    handler = _handler(ctx)
     if handler is not None and handler.accept(ctx, row).accepted:
         row.status = "accepted"
         ctx.db.flush()
@@ -190,7 +200,7 @@ def withdraw(ctx: CommandContext, original: InvoiceRequestRow) -> Literal["withd
             original_request_id=original.id,
             status="pending",
         )
-        handler = invoice_hooks.current()
+        handler = _handler(ctx)
         outcome = handler.withdraw(ctx, request) if handler is not None else "withdrawn"
         if outcome == "too_late":
             savepoint.rollback()
