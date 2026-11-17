@@ -120,8 +120,12 @@ export async function fetchMoneyOptions(): Promise<MoneyOptions> {
   return { money_methods: res.money_methods ?? [], invoice_formats: res.invoice_formats ?? [], deduction_codes: res.deduction_codes ?? [], check_statuses: res.check_statuses ?? [] };
 }
 
-/** 打開附件（`GET /attachments/{id}`，帶公司標頭）：在新分頁顯示照片或 PDF。 */
-export async function openAttachment(id: string): Promise<void> {
+/**
+ * 打開附件（`GET /attachments/{id}`，帶公司標頭）：在新分頁顯示照片或 PDF，回傳 null。
+ * 瀏覽器擋住新分頁時不離開目前的頁面（草稿還沒存的內容會不見），改回傳附件的 blob 網址，
+ * 由畫面顯示「按這裡打開」的連結；這份網址由呼叫的畫面負責釋放（`URL.revokeObjectURL`）。
+ */
+export async function openAttachment(id: string): Promise<string | null> {
   const win = window.open("", "_blank");
   const res = await fetch(`${MONEY_API.attachments}/${encodeURIComponent(id)}`, plainGetInit());
   if (!res.ok) {
@@ -129,10 +133,11 @@ export async function openAttachment(id: string): Promise<void> {
     throw notify(await decodeError(res));
   }
   const url = URL.createObjectURL(await res.blob());
-  if (win) win.location.href = url;
-  else window.location.assign(url);
+  if (!win) return url;
+  win.location.href = url;
   // 新分頁載入後就不需要這份 blob 網址
   setTimeout(() => URL.revokeObjectURL(url), ATTACHMENT_URL_TTL_MS);
+  return null;
 }
 
 /** 附件的 blob 網址保留多久（毫秒）才釋放。 */
