@@ -125,6 +125,10 @@ class SimulatedProvider:
             )
         return found
 
+    def _allowance_count(self) -> int:
+        """這家公司已開立的折讓張數（呼叫端須持有 `_LOCK`）；不受其他公司影響。"""
+        return sum(1 for cid, _no in _STATE.allowances if cid == self.company_id)
+
     def issue(self, req: IssueRequest) -> IssueResult:
         key = (self.company_id, req.relate_number)
         with _LOCK:
@@ -190,7 +194,7 @@ class SimulatedProvider:
             if self._find(None, req.invoice_number) is None:
                 raise _not_found("發票")
             allowance = _Allowance(
-                provider_allowance_no=f"SIM{len(_STATE.allowances) + 1:013d}",
+                provider_allowance_no=f"SIM{self._allowance_count() + 1:013d}",
                 issued_at=clock.utcnow(),
             )
             _STATE.allowances[key] = allowance

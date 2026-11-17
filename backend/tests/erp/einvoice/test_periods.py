@@ -147,3 +147,55 @@ def test_immutability_triggers(einv_owner: EinvUser, prod_engine: Engine):
     )
     _rejected(prod_engine, "UPDATE einvoice_channel_mode SET invoice_mode = 'platform'")
     _rejected(prod_engine, "DELETE FROM einvoice_channel_mode")
+
+
+def test_sent_invoice_cannot_roll_back(einv_owner: EinvUser, prod_engine: Engine):
+    """審查 I-1：已開立的發票先退回 queued 再改金額、明細，最後改成 stored —— 第一步就被拒絕。"""
+    company_id = einv_owner.ready_einvoice()
+    issued = _insert_invoice(prod_engine, company_id, "queued")
+    _add_line(prod_engine, issued, 1)
+    _exec(prod_engine, "UPDATE einvoice SET status = 'issuing' WHERE id = :i", i=issued)
+    _exec(
+        prod_engine,
+        "UPDATE einvoice SET status = 'issued', number = 'ZZ00000000', random_number = '1234', "
+        "issued_at = now(), period = '11512' WHERE id = :i",
+        i=issued,
+    )
+    for status in ("queued", "rejected", "draft"):
+        _rejected(prod_engine, "UPDATE einvoice SET status = :s WHERE id = :i", s=status, i=issued)
+    # 整段繞道在同一個交易裡也一樣被拒絕
+    with pytest.raises(DBAPIError), prod_engine.begin() as conn:
+        conn.execute(text("UPDATE einvoice SET status = 'queued' WHERE id = :i"), {"i": issued})
+        conn.execute(text("UPDATE einvoice SET total_amount = 1 WHERE id = :i"), {"i": issued})
+        conn.execute(text("UPDATE einvoice SET status = 'stored' WHERE id = :i"), {"i": issued})
+    got = einv_owner.invoice(issued)
+    assert (got["status"], got["total_amount"]) == ("issued", 1050)
+
+    # 來源與身分欄位、期別在送出後也不能改（審查 M-4）
+    for assignment in (
+        "source_id = gen_random_uuid()",
+        "source_seq = 1",
+        "source_kind = 'manual'",
+        "request_kind = 'deposit'",
+        "origin = 'external'",
+        "purpose = 'reissue'",
+        "kind = 'b2b'",
+        "period = '11602'",
+    ):
+        _rejected(prod_engine, f"UPDATE einvoice SET {assignment} WHERE id = :i", i=issued)
+
+    # 還沒拿到號碼的 issuing 可以退回 queued 或 rejected（送出失敗重排、被退件），但不能退回 draft
+    pending = _insert_invoice(prod_engine, company_id, "issuing")
+    _rejected(prod_engine, "UPDATE einvoice SET status = 'draft' WHERE id = :i", i=pending)
+    _exec(prod_engine, "UPDATE einvoice SET status = 'rejected' WHERE id = :i", i=pending)
+    _exec(prod_engine, "UPDATE einvoice SET total_amount = 2100 WHERE id = :i", i=pending)
+    _add_line(prod_engine, pending, 1)
+    _exec(prod_engine, "UPDATE einvoice SET status = 'queued' WHERE id = :i", i=pending)
+    _exec(prod_engine, "UPDATE einvoice SET status = 'issuing' WHERE id = :i", i=pending)
+    _exec(prod_engine, "UPDATE einvoice SET status = 'queued' WHERE id = :i", i=pending)
+
+    # 有號碼的發票即使狀態是 queued 也算已送出：不能改金額、不能動明細
+    numbered = _insert_invoice(prod_engine, company_id, "queued", number="ZZ00000005")
+    _rejected(prod_engine, "UPDATE einvoice SET total_amount = 1 WHERE id = :i", i=numbered)
+    with pytest.raises(DBAPIError):
+        _add_line(prod_engine, numbered, 1)

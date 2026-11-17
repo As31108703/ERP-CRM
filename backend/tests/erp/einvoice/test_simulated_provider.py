@@ -9,6 +9,7 @@ from pydantic import SecretStr
 
 from src.core import clock
 from src.modules.einvoice.providers.base import (
+    AllowanceRequest,
     IssueLine,
     IssueRequest,
     ProviderError,
@@ -111,3 +112,33 @@ def test_numbers_idempotency_and_scenarios():
     assert sim.verify_mobile_barcode("ABC1234") is False
     [track] = sim.list_tracks("11512")
     assert (track.track, track.start_no, track.end_no, track.used_count) == ("ZZ", 0, 999, 4)
+
+
+def _allowance(number: str, invoice_number: str) -> AllowanceRequest:
+    return AllowanceRequest(
+        allowance_number=number,
+        kind="b2c",
+        invoice_number=invoice_number,
+        invoice_issued_on=date(2026, 11, 5),
+        buyer_tax_id=None,
+        buyer_name=None,
+        buyer_email=None,
+        lines=[IssueLine(1, "茶葉", Decimal("1"), "個", Decimal("100.00"), 100, "1", None)],
+        amount=95,
+        tax_amount=5,
+    )
+
+
+def test_allowance_numbers_per_company():
+    """審查 M-3：加值中心的折讓單號依公司各自編，不受其他公司影響。"""
+    first, second = SimulatedProvider(uuid.uuid4()), SimulatedProvider(uuid.uuid4())
+    first_no = first.issue(_request()).number
+    second_no = second.issue(_request()).number
+    a1 = first.allowance(_allowance("AL-1", first_no))
+    b1 = second.allowance(_allowance("AL-1", second_no))
+    a2 = first.allowance(_allowance("AL-2", first_no))
+    assert a1.provider_allowance_no == b1.provider_allowance_no == "SIM0000000000001"
+    assert a2.provider_allowance_no == "SIM0000000000002"
+    with pytest.raises(ProviderError) as exc:
+        first.allowance(_allowance("AL-1", first_no))
+    assert exc.value.code == "duplicate_allowance_number"

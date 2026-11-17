@@ -274,13 +274,19 @@ BEGIN
 END;
 $$;
 
--- 發票主檔：拒絕刪除；送出後（不是 draft、queued、rejected）不能改金額、買方、載具與稅別；
--- 號碼、隨機碼與開立時間只能由 NULL 寫入一次
+-- 發票主檔：拒絕刪除。「已送出」是已有號碼，或狀態不是 draft、queued、rejected：
+-- - 已送出的發票不能退回 draft、queued、rejected（例外：還沒拿到號碼的 issuing 可以退回
+--   queued 或 rejected，給送出失敗重排或被退件）；
+-- - 已送出的發票不能改金額、買方、載具、稅別，也不能改身分與來源欄位（換掉來源會讓「同一
+--   來源只有一張有效發票」的索引失效）；
+-- - 號碼、隨機碼、開立時間與期別只能由 NULL 寫入一次（期別在開立時與號碼一起寫入）。
 CREATE FUNCTION einvoice_guard() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE
+    editable TEXT[] := ARRAY['draft', 'queued', 'rejected'];
     locked TEXT[] := ARRAY[
-        'company_id', 'kind',
+        'company_id', 'kind', 'origin', 'purpose',
+        'request_id', 'request_kind', 'source_kind', 'source_id', 'source_seq',
         'sales_amount', 'zero_tax_sales_amount', 'free_tax_sales_amount', 'tax_amount',
         'total_amount', 'taxable_net', 'taxable_tax',
         'buyer_tax_id', 'buyer_name', 'buyer_email', 'buyer_address',
@@ -288,6 +294,7 @@ DECLARE
         'tax_type', 'zero_tax_reason', 'customs_clearance_mark'
     ];
     col TEXT;
+    sent BOOLEAN;
 BEGIN
     IF TG_OP <> 'UPDATE' THEN
         RAISE EXCEPTION '發票不能刪除，請以作廢、註銷重開或折讓更正'
@@ -299,12 +306,22 @@ BEGIN
         RAISE EXCEPTION '發票號碼、隨機碼與開立時間寫入後不能修改'
             USING ERRCODE = 'insufficient_privilege';
     END IF;
-    IF OLD.status IN ('draft', 'queued', 'rejected') THEN
+    sent := OLD.number IS NOT NULL OR NOT (OLD.status = ANY (editable));
+    IF NOT sent THEN
         RETURN NEW;
+    END IF;
+    IF NEW.status = ANY (editable)
+        AND NOT (OLD.status = 'issuing' AND OLD.number IS NULL AND NEW.status <> 'draft') THEN
+        RAISE EXCEPTION '已送出的發票不能退回尚未送出的狀態，請以作廢、註銷重開或折讓更正'
+            USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    IF OLD.period IS NOT NULL AND NEW.period IS DISTINCT FROM OLD.period THEN
+        RAISE EXCEPTION '已送出的發票不能修改期別'
+            USING ERRCODE = 'insufficient_privilege';
     END IF;
     FOREACH col IN ARRAY locked LOOP
         IF (to_jsonb(NEW) -> col) IS DISTINCT FROM (to_jsonb(OLD) -> col) THEN
-            RAISE EXCEPTION '已送出的發票不能修改金額、買方、載具或稅別，請以作廢、註銷重開或折讓更正'
+            RAISE EXCEPTION '已送出的發票不能修改金額、買方、載具、稅別或來源，請以作廢、註銷重開或折讓更正'
                 USING ERRCODE = 'insufficient_privilege';
         END IF;
     END LOOP;
@@ -316,25 +333,31 @@ CREATE TRIGGER einvoice_guard
     BEFORE UPDATE OR DELETE ON einvoice
     FOR EACH ROW EXECUTE FUNCTION einvoice_guard();
 
--- 發票明細：所屬發票是 draft、queued、rejected 時可以新增、修改與刪除（修正時整份取代）；
--- 其他狀態一律拒絕（新增與修改看 NEW 所屬的發票，修改與刪除也看 OLD 所屬的發票）
+-- 發票明細：所屬發票尚未送出（狀態是 draft、queued、rejected 而且沒有號碼）時可以新增、
+-- 修改與刪除（修正時整份取代）；其他一律拒絕（新增與修改看 NEW 所屬的發票，修改與刪除也看
+-- OLD 所屬的發票）。以 FOR SHARE 鎖住發票列，與同時把發票改成 issuing 的交易互斥，
+-- 明細不會在送出工作讀取之後才寫進來。
 CREATE FUNCTION einvoice_line_guard() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE
     editable TEXT[] := ARRAY['draft', 'queued', 'rejected'];
-    old_status TEXT;
-    new_status TEXT;
+    parent_status TEXT;
+    parent_number TEXT;
 BEGIN
     IF TG_OP IN ('UPDATE', 'DELETE') THEN
-        SELECT status INTO old_status FROM einvoice WHERE id = OLD.invoice_id;
-        IF old_status IS NULL OR NOT (old_status = ANY (editable)) THEN
+        SELECT status, number INTO parent_status, parent_number
+            FROM einvoice WHERE id = OLD.invoice_id FOR SHARE;
+        IF parent_status IS NULL OR NOT (parent_status = ANY (editable))
+            OR parent_number IS NOT NULL THEN
             RAISE EXCEPTION '已送出發票的明細不能修改或刪除，請以作廢、註銷重開或折讓更正'
                 USING ERRCODE = 'insufficient_privilege';
         END IF;
     END IF;
     IF TG_OP IN ('INSERT', 'UPDATE') THEN
-        SELECT status INTO new_status FROM einvoice WHERE id = NEW.invoice_id;
-        IF new_status IS NULL OR NOT (new_status = ANY (editable)) THEN
+        SELECT status, number INTO parent_status, parent_number
+            FROM einvoice WHERE id = NEW.invoice_id FOR SHARE;
+        IF parent_status IS NULL OR NOT (parent_status = ANY (editable))
+            OR parent_number IS NOT NULL THEN
             RAISE EXCEPTION '已送出的發票不能新增或修改明細，請以作廢、註銷重開或折讓更正'
                 USING ERRCODE = 'insufficient_privilege';
         END IF;
