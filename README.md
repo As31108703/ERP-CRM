@@ -662,13 +662,13 @@ npx playwright install chromium   # 第一次執行前
 npx playwright test --project chromium    # 模擬模式，預設 http://localhost:8080
 E2E_BASE_URL=http://localhost:18080 npx playwright test --project chromium   # 前端改用其他埠時
 
-# 正式模式的端對端測試：先啟動正式模式的覆寫檔（含 worker-prod，見「正式模式」），兩種模式一起跑。
-# 正式模式的網址與 Mailpit 沒有預設值，一定要明確指定（測試會在目標資料庫留下測試公司）
-docker compose -f docker-compose.yaml -f docker-compose.production.yaml up -d --build
+# 正式模式的端對端測試：會在目標資料庫留下測試帳號與公司，網址與 Mailpit 沒有預設值，一定要明確指定。
+# 請指向專用的 e2e 環境（全新的資料庫、正式模式加 worker、它自己的 Mailpit；做法見下方「開發者備註」），
+# 不要指向 docker compose 的正式模式（docker-compose.production.yaml）：那是你平常使用的資料
 cd frontend
-E2E_BASE_URL=http://localhost:8080 E2E_PROD_BASE_URL=http://localhost:18081 E2E_MAILPIT_URL=http://localhost:8025 npx playwright test
+E2E_BASE_URL=http://localhost:8080 E2E_PROD_BASE_URL=<專用 e2e 環境的網址> E2E_MAILPIT_URL=<該環境的 Mailpit 網址> npx playwright test
 # 只跑正式模式
-E2E_PROD_BASE_URL=http://localhost:18081 E2E_MAILPIT_URL=http://localhost:8025 npx playwright test --project production
+E2E_PROD_BASE_URL=<專用 e2e 環境的網址> E2E_MAILPIT_URL=<該環境的 Mailpit 網址> npx playwright test --project production
 # 正式模式包含情境一（production-retail.spec.ts，零售公司一個月的進銷存）、
 # 情境二（production-manufacturing.spec.ts，製造公司：兩階 BOM、MRP 轉單、工單、委外、出貨、含工費的成本結算）、
 # 會計情境（production-accounting.spec.ts）與年結（production-accounting-year.spec.ts）
@@ -694,7 +694,7 @@ Playwright 測試位於 `frontend/e2e/`。每個測試都使用全新的瀏覽�
 
 正式模式的測試在 `frontend/e2e/production*.spec.ts`（Playwright 專案 `production`），透過 Mailpit search API（`{E2E_MAILPIT_URL}/api/v1/search`）收驗證信與邀請信；寄信前先記下收件人既有的信件，只認新寄來的那封，不比較時間。
 
-正式模式的測試會在目標資料庫留下測試帳號與公司（註冊、建公司、過帳、結帳、標記 401 已申報），所以 `E2E_PROD_BASE_URL` 與 `E2E_MAILPIT_URL` 沒有預設值。`production` 專案先跑只讀的檢查專案 `production-target`（`frontend/e2e/production.target.ts`）：兩個網址都要明確設定、`/api/health` 是正式模式（`mode` 為 `production`）且 `worker_ok` 為 `true`、Mailpit API 有回應，任何一項不符就失敗，所有正式模式的測試都不執行（不會寫入任何資料）。對自己日常使用的環境執行前請先確認。`--project chromium` 不會觸發這個檢查。
+正式模式的測試會在目標資料庫留下測試帳號與公司（註冊、建公司、過帳、結帳、標記 401 已申報），所以 `E2E_PROD_BASE_URL` 與 `E2E_MAILPIT_URL` 沒有預設值。`production` 專案先跑只讀的檢查專案 `production-target`（`frontend/e2e/production.target.ts`）：兩個網址都要明確設定、`/api/health` 是正式模式（`mode` 為 `production`）且 `worker_ok` 為 `true`、Mailpit API 有回應，任何一項不符就失敗，所有正式模式的測試都不執行（不會寫入任何資料）。這個檢查分不出日常使用的環境和專用的測試環境（兩者都是正式模式、都有 worker），所以兩個網址請指向專用的 e2e 環境（全新的資料庫加上它自己的 Mailpit），不要指向 docker compose 的正式模式：那是你平常使用的資料。`--project chromium` 不會觸發這個檢查。
 
 正式模式的測試內容：
 
@@ -737,7 +737,7 @@ Playwright 測試位於 `frontend/e2e/`。每個測試都使用全新的瀏覽�
 docker compose exec db sh -c 'psql -U "$POSTGRES_USER" -d erpcrm_prod -c "DELETE FROM login_attempt"'
 ```
 
-開發者備註：要在 git worktree 驗證某個分支、又不想重建正在使用的容器時，也可以在主機上直接啟動分支的程式：建立全新的資料庫並以 `./scripts/migrate.sh up` 套用 migration，用 `uv run uvicorn main:app` 與 `uv run python -m src.worker` 啟動後端與 worker（正式模式另設 `APP__*`、`MAIL__*`，寄到自己另開的 Mailpit），前端 `npm run build` 後用 `npx vite preview --config <只設定 preview.proxy 把 /api 轉到該後端的設定檔>`，再以 `E2E_BASE_URL`、`E2E_PROD_BASE_URL`、`E2E_MAILPIT_URL` 指過去。這只是開發時的權宜作法，正式的方式仍是上面的 docker compose。
+開發者備註：要在 git worktree 驗證某個分支、又不想重建正在使用的容器時，也可以在主機上直接啟動分支的程式：建立全新的資料庫並以 `./scripts/migrate.sh up` 套用 migration，用 `uv run uvicorn main:app` 與 `uv run python -m src.worker` 啟動後端與 worker（正式模式另設 `APP__*`、`MAIL__*`，寄到自己另開的 Mailpit），前端 `npm run build` 後用 `npx vite preview --config <只設定 preview.proxy 把 /api 轉到該後端的設定檔>`，再以 `E2E_BASE_URL`、`E2E_PROD_BASE_URL`、`E2E_MAILPIT_URL` 指過去。模擬模式的端對端測試照上面用 docker compose 即可；正式模式的端對端測試會寫入資料，請用這種專用環境，不要對 docker compose 的正式模式執行。
 
 ## 備份與還原
 
