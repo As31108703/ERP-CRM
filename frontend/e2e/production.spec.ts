@@ -15,7 +15,7 @@ import {
 
 /**
  * 正式模式（雲端版）的端對端測試：對 `docker-compose.production.yaml` 起來的
- * frontend-prod（預設 http://localhost:18081，以 E2E_PROD_BASE_URL 指定）與 Mailpit 執行。
+ * frontend-prod（以 E2E_PROD_BASE_URL 明確指定，沒有預設值）與 Mailpit 執行。
  * 每個測試都用新的 email、公司名稱與統一編號，可以重複執行。
  */
 

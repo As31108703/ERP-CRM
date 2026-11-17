@@ -59,6 +59,7 @@ const data = shallowRef<BookOut | null>(null);
 const error = ref<ApiError | null>(null);
 const loading = ref(false);
 const exportError = ref("");
+const exportNotice = ref("");
 let seq = 0;
 
 function build(): Query | null {
@@ -111,6 +112,7 @@ watch(
   () => {
     data.value = null;
     exportError.value = "";
+    exportNotice.value = "";
     apply();
   },
   { immediate: true },
@@ -120,8 +122,31 @@ async function exportAs(format: "xlsx" | "pdf"): Promise<void> {
   const q = applied.value;
   if (!q) return;
   exportError.value = "";
+  exportNotice.value = "";
   const name = exportName(data.value?.title ?? KINDS[kind.value].title, data.value?.period_label ?? "", format);
   exportError.value = (await downloadFile(withQuery(LEDGER_API.book(kind.value), q, format), name)) ?? "";
+}
+
+/** 日記簿另外可以下載同一段期間的傳票明細 CSV（一列一筆明細，給記帳士的軟體匯入）。 */
+async function exportCsv(encoding: "utf-8-sig" | "cp950"): Promise<void> {
+  if (!applied.value) return;
+  exportError.value = "";
+  exportNotice.value = "";
+  const name = `傳票明細_${from.value}_${to.value}${encoding === "cp950" ? "_Big5" : ""}.csv`;
+  exportError.value = (await downloadFile(LEDGER_API.vouchersCsv(from.value, to.value, encoding), name, (headers) => {
+    exportNotice.value = encodingNotice(headers);
+  })) ?? "";
+}
+
+/** Big5 版有字被換成「？」時，後端在 `X-Encoding-Notice` 給說明（百分比編碼的 UTF-8），照登。 */
+function encodingNotice(headers: Headers): string {
+  const raw = headers.get("X-Encoding-Notice");
+  if (!raw) return "";
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return "";
+  }
 }
 
 const voucherPath = (id: string) => `/erp/accounting/vouchers/${encodeURIComponent(id)}`;
@@ -173,8 +198,13 @@ const voucherPath = (id: string) => `/erp/accounting/vouchers/${encodeURICompone
       <div v-if="applied" class="books-tabs">
         <button type="button" class="btn btn--sm" data-testid="book-xlsx" @click="exportAs('xlsx')">匯出 Excel</button>
         <button type="button" class="btn btn--sm" data-testid="book-pdf" @click="exportAs('pdf')">匯出 PDF</button>
+        <template v-if="kind === 'journal'">
+          <button type="button" class="btn btn--sm" data-testid="book-vouchers-csv" @click="exportCsv('utf-8-sig')">傳票明細 CSV</button>
+          <button type="button" class="btn btn--sm btn--ghost" data-testid="book-vouchers-csv-big5" @click="exportCsv('cp950')">傳票明細 CSV（Big5）</button>
+        </template>
       </div>
       <p v-if="exportError" class="ppage__error" role="alert" data-testid="book-export-error">{{ exportError }}</p>
+      <p v-if="exportNotice" class="ppage__meta" role="status" data-testid="book-export-notice">{{ exportNotice }}</p>
       <p v-if="needsAccount && !applied" class="ppage__empty" data-testid="book-need-account">先選一個科目，再按「查詢」。</p>
       <PlainError :error="error" testid="book-error" />
       <template v-if="data">

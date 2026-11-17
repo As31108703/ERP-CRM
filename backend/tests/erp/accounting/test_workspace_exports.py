@@ -2,6 +2,7 @@
 
 import csv
 import io
+from urllib.parse import unquote
 
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
@@ -74,6 +75,15 @@ def test_voucher_csv_columns_and_encodings(acc_owner: AccUser):
     assert rows[0] == HEADER
     assert rows[2][10] == "？好供應商"
     assert res.headers["x-encoding-replaced"] == "1"
+    # 畫面照登的說明（百分比編碼的 UTF-8）
+    assert unquote(res.headers["x-encoding-notice"]) == (
+        "有 1 個字 Big5 沒有，檔案裡已換成「？」；需要完整文字請下載 UTF-8 版（傳票明細 CSV）。"
+    )
+    # UTF-8 版、或 Big5 沒有換字時都沒有說明
+    assert "x-encoding-notice" not in acc_owner.get(f"{CSV}?from=2026-11-01&to=2026-11-30").headers
+    clean = acc_owner.get(f"{CSV}?from=2026-12-01&to=2026-12-31&encoding=cp950")
+    assert clean.headers["x-encoding-replaced"] == "0"
+    assert "x-encoding-notice" not in clean.headers
     # 期間外沒有資料；查詢條件不對 422
     empty = acc_owner.get(f"{CSV}?from=2026-12-01&to=2026-12-31")
     assert _rows(empty.content.decode("utf-8-sig")) == [HEADER]

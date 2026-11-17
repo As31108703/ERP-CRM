@@ -5,6 +5,8 @@
   商品（型別與是否封存）、BOM（狀態），以及登記過的單據（`docs.doc_tables()`，帶 `status` 與
   是否已生效 `active`）；出貨單所屬的訂單、完工入庫單所屬的工單一併查出（`order_id`、
   `work_order_id`），判定「訂單全部出貨」「工單已完工」；進貨單另帶明細的商品型別（`item_types`）；
+- 會計的兩個設定步驟只看目前狀態（`_facts`）：有沒有未封存的銀行帳戶（`acc_bank_open`）、
+  期初餘額的狀態（`acc_opening`：已過帳、沒有期初餘額或草稿，沖回後就不算完成）；
 - `cost_close_hint`：今天所在月份晚於開帳月、而開帳月還沒結算時為 true，只是提示，不列入完成條件。
 """
 
@@ -18,6 +20,8 @@ from src.core import clock
 from src.modules.company.entity import MODULE as COMPANY_MODULE
 from src.modules.company.entity import InvitationRow
 from src.modules.crm.entity import CrmRecordRow
+from src.modules.erp.accounting.coa.entity import AccBankAccountRow
+from src.modules.erp.accounting.opening import service as acc_opening
 from src.modules.erp.common import docs
 from src.modules.erp.costing import api as costing_api
 from src.modules.erp.costing.compute import month_of
@@ -147,6 +151,23 @@ def _records(
     return records
 
 
+def _facts(db: Session, workspace: WorkspaceRow) -> dict[str, Any]:
+    """完成條件要看的目前狀態（不是 history 指到的某一筆紀錄）：有沒有未封存的銀行帳戶、
+    期初餘額的狀態。"""
+    if "accounting" not in workspace.modules:
+        return {}
+    state, _voucher = acc_opening.state_of(db, workspace.id)
+    bank = db.exec(
+        select(AccBankAccountRow.id)
+        .where(
+            AccBankAccountRow.company_id == workspace.id,
+            col(AccBankAccountRow.archived_at).is_(None),
+        )
+        .limit(1)
+    ).first()
+    return {"acc_opening": state, "acc_bank_open": bank is not None}
+
+
 def _receipt_item_types(
     db: Session, workspace: WorkspaceRow, found: dict[str, dict[str, Any]]
 ) -> None:
@@ -196,6 +217,7 @@ def view(db: Session, workspace: WorkspaceRow) -> dict[str, Any]:
         records,
         history,
         (COMPANY_MODULE,),
+        _facts(db, workspace) if guided else None,
     )
     out["cost_close_hint"] = cost_close_hint(db, workspace)
     return out

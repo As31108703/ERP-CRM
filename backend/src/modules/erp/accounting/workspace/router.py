@@ -13,7 +13,8 @@
   （`pending_summary.reminders`）。沒有 `vat:read` 或公司沒有啟用 accounting 時 `[]`，不回 403。
 - `GET …/exports/vouchers.csv?from=YYYY-MM-DD&to=YYYY-MM-DD&encoding=utf-8-sig|cp950`
   （`accounting:read`）：傳票明細 CSV（`exports.vouchers_csv`）；`cp950` 時標頭
-  `X-Encoding-Replaced` 是換成「？」的字數。
+  `X-Encoding-Replaced` 是換成「？」的字數，字數大於 0 時另有 `X-Encoding-Notice`：給使用者看的
+  說明（UTF-8 再以百分比編碼，因為標頭只能放 ASCII；畫面解碼後照登）。
 - `GET …/exports/account-balances.xlsx?period_from=YYYYMM&period_to=YYYYMM`（`accounting:read`）：
   科目餘額表 Excel。
 查詢條件格式不對時 422 `query_invalid`。
@@ -179,6 +180,14 @@ def read_reminders(ctx: CommandContext = Member) -> list[dict[str, Any]]:
 # --- 匯出 -------------------------------------------------------------------------------------
 
 
+def replaced_notice(replaced: int) -> str:
+    """Big5 檔案有字被換成「？」時給使用者看的說明。"""
+    return (
+        f"有 {replaced} 個字 Big5 沒有，檔案裡已換成「？」；需要完整文字請下載 UTF-8 版"
+        "（傳票明細 CSV）。"
+    )
+
+
 @router.get("/exports/vouchers.csv", dependencies=[Gate])
 def export_vouchers(
     ctx: CommandContext = Depends(company_read("accounting:read")),
@@ -203,6 +212,8 @@ def export_vouchers(
     }
     if enc == exports.CP950:
         headers["X-Encoding-Replaced"] = str(replaced)
+        if replaced:
+            headers["X-Encoding-Notice"] = quote(replaced_notice(replaced))
         media = "text/csv; charset=big5"
     else:
         media = "text/csv; charset=utf-8"
