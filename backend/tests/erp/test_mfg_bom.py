@@ -14,7 +14,15 @@ from src.platform import commands
 from tests.erp.helpers import BOMS, ITEMS, ErpUser, add_member
 from tests.prod_helpers import TAX_IDS, error
 
-MANUFACTURING = ["inventory", "purchasing", "sales", "manufacturing", "crm", "accounting"]
+MANUFACTURING = [
+    "inventory",
+    "purchasing",
+    "sales",
+    "manufacturing",
+    "crm",
+    "accounting",
+    "einvoice",
+]
 NOT_AVAILABLE = "not_available_in_production"
 EXPLODE = f"{BOMS}/explode"
 

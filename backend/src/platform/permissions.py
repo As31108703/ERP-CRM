@@ -34,12 +34,13 @@ ROLE_LABELS: dict[str, str] = {
 # 每個角色能做什麼（邀請與調整角色時給的一句話；後端定義，前端照登）。內容要跟下面的
 # `_TABLE` 一致：改了權限表就一起改這裡（權限名稱是程式代碼，沒辦法直接組成白話句子）
 ROLE_HINTS: dict[str, str] = {
-    OWNER: "什麼都能做，包括管理成員、重開已結帳的月份與年度",
+    OWNER: "什麼都能做，包括管理成員、電子發票設定、重開已結帳的月份與年度",
     ACCOUNTANT: "記帳、收付款與對帳、月結與年結、營業稅申報與成本結算，"
-    "也管客戶、銷貨、進貨與記帳事務所委任",
-    SALES: "管理客戶與聯絡人、開銷貨單與零售、出貨，看得到客戶欠款",
-    WAREHOUSE: "進貨、出貨、管理庫存與生產工單",
-    BOOKKEEPER: "記帳、確認傳票、收付款與對帳、月結與年結（含重開）、營業稅申報與成本結算",
+    "開立、作廢與折讓電子發票、登錄外部發票，也管客戶、銷貨、進貨與記帳事務所委任",
+    SALES: "管理客戶與聯絡人、開銷貨單與零售、出貨、手動開立發票，看得到客戶欠款",
+    WAREHOUSE: "進貨、出貨、管理庫存與生產工單，看得到電子發票",
+    BOOKKEEPER: "記帳、確認傳票、收付款與對帳、月結與年結（含重開）、營業稅申報與成本結算，"
+    "登錄外部發票",
 }
 
 
@@ -61,7 +62,8 @@ def _granted(*roles: str) -> set[str]:
     return set(roles)
 
 
-# 權限 → 擁有它的角色（照抄地基 §5.5、子專案 2 §5.14 與子專案 3 §5.17 的表格，一列一個權限）
+# 權限 → 擁有它的角色（照抄地基 §5.5、子專案 2 §5.14、子專案 3 §5.17 與子專案 4 §5.11 的表格，
+# 一列一個權限）
 _TABLE: dict[str, set[str]] = {
     "crm:read": _granted(*_ALL),
     "crm:write": _granted(OWNER, ACCOUNTANT, SALES),
@@ -99,6 +101,12 @@ _TABLE: dict[str, set[str]] = {
     "recon:write": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
     "vat:read": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
     "vat:prepare": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
+    # 子專案 4 §5.11：電子發票
+    "einvoice:read": _granted(*_ALL),
+    "einvoice:issue": _granted(OWNER, ACCOUNTANT, SALES),
+    "einvoice:void": _granted(OWNER, ACCOUNTANT),
+    "einvoice:register_external": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
+    "einvoice:manage": _granted(OWNER),
 }
 
 ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
