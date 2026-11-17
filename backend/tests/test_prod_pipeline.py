@@ -180,13 +180,15 @@ def test_permission_matrix(app, prod_engine: Engine, outbox: list):
 
 def test_role_permissions_table():
     """細部設計 §5.5 的表格（子專案 2 §5.14 的列另由 tests/erp/test_modes.py 檢查；
-    子專案 3 的會計權限另由 tests/erp/accounting/test_module.py 檢查）。"""
+    子專案 3 的會計權限另由 tests/erp/accounting/test_module.py 檢查；子專案 4 的電子發票權限
+    另由 tests/erp/einvoice/test_module.py 檢查）。"""
     sp2 = frozenset(
         p
         for p in permissions.known_permissions()
         if p.split(":", 1)[0]
         in {"inventory", "purchasing", "sales", "retail", "manufacturing", "cost"}
         | {"accounting", "arap", "expense", "recon", "vat"}
+        | {"einvoice"}
     )
     table = {r: perms - sp2 for r, perms in permissions.ROLE_PERMISSIONS.items()}
     assert set(table) == {"owner", "accountant", "sales", "warehouse", "bookkeeper"}

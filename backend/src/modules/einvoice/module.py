@@ -1,0 +1,73 @@
+"""電子發票模組匯入時的登記（子專案 4 Task 2）。
+
+- 模組 `einvoice` 的 ModuleSpec（正式版、`production_ready=True`）：與其他正式版模組相同，沒有
+  快照與還原（`snapshot` 回 `{}`、`restore` 拋 RuntimeError）、`invariants=()`。由
+  `erp.modules` 匯入這個模組，讓只載入 `erp` 的入口也有登錄。
+- 建立公司的掛鉤 `"einvoice.settings"`：公司啟用 `einvoice` 時，在建立公司的同一個交易寫入
+  電子發票設定（加值中心綠界、尚未設定、出貨時自動開立、預設使用加值中心會員載具）。
+  公司模組不 import 電子發票，由這裡登記。
+- 稽核目標名詞：發票、折讓單、電子發票設定。
+
+只做登記，不 import 子專案 2 以外的業務模組。
+"""
+
+from datetime import datetime
+from typing import Any
+
+from sqlmodel import Session
+
+from src.modules.company import hooks
+from src.modules.einvoice.entity import (
+    CARRIER_POLICY_VENDOR,
+    NOT_CONFIGURED,
+    PROVIDER_ECPAY,
+    EinvoiceSettingRow,
+)
+from src.platform import audit, registry
+from src.platform.context import WorkspaceRow
+from src.platform.registry import ModuleSpec
+
+MODULE = "einvoice"
+HOOK_NAME = "einvoice.settings"
+
+
+def _snapshot(_db: Session, _workspace_id: str) -> dict[str, Any]:
+    return {}
+
+
+def _restore(_db: Session, _workspace_id: str, _data: dict[str, Any]) -> None:
+    raise RuntimeError("正式版模組不提供快照還原")
+
+
+registry.register_production(
+    ModuleSpec(MODULE, _snapshot, _restore, invariants=(), production_ready=True)
+)
+
+
+def create_setting(db: Session, company: WorkspaceRow, now: datetime) -> None:
+    """寫入公司的電子發票設定（建立公司的掛鉤呼叫，與建立公司同一個交易）。"""
+    db.add(
+        EinvoiceSettingRow(
+            company_id=company.id,
+            provider=PROVIDER_ECPAY,
+            status=NOT_CONFIGURED,
+            auto_issue=True,
+            default_carrier_policy=CARRIER_POLICY_VENDOR,
+            wizard_acks={},
+            row_version=1,
+            updated_at=now,
+        )
+    )
+
+
+def _on_company_created(db: Session, company: WorkspaceRow, now: datetime) -> None:
+    if MODULE not in company.modules:
+        return
+    create_setting(db, company, now)
+
+
+hooks.register(HOOK_NAME, _on_company_created)
+
+audit.register_target("einvoice", "電子發票")
+audit.register_target("einvoice_allowance", "折讓單")
+audit.register_target("einvoice_setting", "電子發票設定")

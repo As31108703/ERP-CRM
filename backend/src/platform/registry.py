@@ -29,7 +29,7 @@ MODULE_DEPENDENCIES: dict[str, list[str]] = {
     "manufacturing": ["inventory", "wallets"],
 }
 
-# 正式模式的模組與順序（細部設計 §5.1）；purchasing、retail、accounting 只在正式模式提供
+# 正式模式的模組與順序（細部設計 §5.1）；purchasing、retail、accounting、einvoice 只在正式模式提供
 PRODUCTION_MODULES = (
     "inventory",
     "purchasing",
@@ -38,6 +38,7 @@ PRODUCTION_MODULES = (
     "manufacturing",
     "crm",
     "accounting",
+    "einvoice",
 )
 PRODUCTION_MODULE_DEPENDENCIES: dict[str, list[str]] = {
     "purchasing": ["inventory", "crm"],
@@ -46,6 +47,8 @@ PRODUCTION_MODULE_DEPENDENCIES: dict[str, list[str]] = {
     "manufacturing": ["inventory", "purchasing"],
     # 會計的往來對象（客戶、供應商）是 crm 的紀錄
     "accounting": ["crm"],
+    # 電子發票接手 sales 的發票請求（子專案 4）
+    "einvoice": ["sales"],
 }
 
 

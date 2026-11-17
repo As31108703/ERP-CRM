@@ -77,7 +77,7 @@ _SERVICE = ["services", "wallets", "crm", "projects"]
 
 
 # 正式模式的範本模組
-_PRODUCTION_RETAIL = ["inventory", "purchasing", "sales", "retail", "crm", "accounting"]
+_PRODUCTION_RETAIL = ["inventory", "purchasing", "sales", "retail", "crm", "accounting", "einvoice"]
 _PRODUCTION_MANUFACTURING = [
     "inventory",
     "purchasing",
@@ -85,6 +85,7 @@ _PRODUCTION_MANUFACTURING = [
     "manufacturing",
     "crm",
     "accounting",
+    "einvoice",
 ]
 
 

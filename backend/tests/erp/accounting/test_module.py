@@ -16,8 +16,16 @@ from src.platform.permissions import ROLE_PERMISSIONS, nav_open_groups
 from tests.erp.accounting.helpers import ACC_SETTINGS, AccUser
 from tests.prod_helpers import TAX_IDS, error
 
-RETAIL = ["inventory", "purchasing", "sales", "retail", "crm", "accounting"]
-MANUFACTURING = ["inventory", "purchasing", "sales", "manufacturing", "crm", "accounting"]
+RETAIL = ["inventory", "purchasing", "sales", "retail", "crm", "accounting", "einvoice"]
+MANUFACTURING = [
+    "inventory",
+    "purchasing",
+    "sales",
+    "manufacturing",
+    "crm",
+    "accounting",
+    "einvoice",
+]
 ACCOUNTING_PREFIXES = ("accounting:", "arap:", "expense:", "recon:", "vat:")
 
 
