@@ -77,12 +77,9 @@ DEPOSIT_ACTIONS = ("interest_income",)
 WITHDRAWAL_ACTIONS = ("bank_fee", "vat_payment", "transfer")
 
 ConfirmFn = Callable[[CommandContext, BankLineRow, BankSuggestionRow], None]
-UnresolveFn = Callable[[CommandContext, BankLineRow, str], None]
 ResolveFn = Callable[[CommandContext, BankLineRow, dict[str, Any]], None]
 # 種類 → (確認, 只檢查不寫入)；檢查在任何寫入之前跑完，過時時以 `stale()` 表示
 _CONFIRM: dict[str, tuple[ConfirmFn, ConfirmFn]] = {}
-# 對上的種類（`matched_kind`）→ 取消處理（例如 Task 16 的平台撥款）
-_UNRESOLVERS: dict[str, UnresolveFn] = {}
 _RESOLVERS: dict[str, ResolveFn] = {}
 
 
@@ -90,11 +87,6 @@ def register_confirm(kind: str, fn: ConfirmFn, check: ConfirmFn | None = None) -
     """登記建議種類的確認；`check` 只檢查建議是否還成立（不成立時拋 `stale()`），在任何寫入
     之前執行，讓過時的建議可以重算後回 409。"""
     _CONFIRM[kind] = (fn, check or (lambda _ctx, _line, _row: None))
-
-
-def register_unresolver(kind: str, fn: UnresolveFn) -> None:
-    """登記對上種類（`matched_kind`）的取消處理；沒有登記的種類不提供「取消處理」。"""
-    _UNRESOLVERS[kind] = fn
 
 
 def register_resolver(action: str, fn: ResolveFn) -> None:
@@ -675,7 +667,6 @@ UNRESOLVE_LABEL = "取消處理"
 IGNORED_WAY = "ignored"
 VOUCHER_WAY = "voucher"
 CLEAR_WAY = "clear"
-CUSTOM_WAY = "custom"
 
 
 def _way(db: Any, line: BankLineRow) -> tuple[str, Any] | None:
@@ -685,8 +676,6 @@ def _way(db: Any, line: BankLineRow) -> tuple[str, Any] | None:
         return IGNORED_WAY, None
     if line.status != MATCHED or line.matched_kind is None or line.matched_id is None:
         return None
-    if line.matched_kind in _UNRESOLVERS:
-        return CUSTOM_WAY, None
     if line.matched_kind == VOUCHER_KIND:
         voucher = db.get(VoucherRow, {"company_id": line.company_id, "id": line.matched_id})
         if voucher is None or voucher.source_kind != SOURCE_KIND:
@@ -715,10 +704,8 @@ def unresolve_action(db: Any, line: BankLineRow) -> dict[str, Any] | None:
             hint += "（轉帳另一個帳戶的那一筆也一起回到還沒對上）"
     elif way == CLEAR_WAY:
         hint = f"只取消對上 {target.doc_no}，那張單據本身不變"
-    elif way == IGNORED_WAY:
-        hint = "這筆明細回到還沒對上，再決定要怎麼處理"
     else:
-        hint = "這筆明細回到還沒對上"
+        hint = "這筆明細回到還沒對上，再決定要怎麼處理"
     return {"verb": "unresolve", "label": UNRESOLVE_LABEL, "hint": hint}
 
 
@@ -774,9 +761,6 @@ def unresolve_line(ctx: CommandContext, line_id: str, body: dict[str, Any]) -> s
             f"這筆明細是{noun} {line.matched_doc_no or ''} 對上的；要取消，請作廢那張{noun}",
         )
     way, target = found
-    if way == CUSTOM_WAY:
-        _UNRESOLVERS[line.matched_kind or ""](ctx, line, text)
-        return str(line.id)
     released = [line]
     if way == VOUCHER_WAY:
         if periods.is_locked(ctx.db, line.company_id, target.period):

@@ -279,6 +279,10 @@ def read_payout(statement_id: str, ctx: CommandContext = Read) -> dict[str, Any]
         warnings.append({"code": "settlement_outdated", "label": label})
     if payouts.no_key(row):
         warnings.append({"code": "no_statement_key", "label": NO_KEY_LABEL})
+    if routes.may_run(ctx, REDO):
+        blocked = payout_match.redo_blocked(ctx.db, company_id, versions)
+        if blocked is not None:
+            warnings.append({"code": "redo_period_locked", "label": blocked})
     for seq in row.mismatched_lines:
         warnings.append(
             {

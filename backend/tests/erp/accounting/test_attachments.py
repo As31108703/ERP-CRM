@@ -85,22 +85,22 @@ def test_link_and_read_permissions(acc_owner: AccUser, erp_app: TestClient, prod
         {"id": photo, "file_name": "發票.jpg", "mime": "image/jpeg"}
     ]
     voucher = acc_owner.doc(EXPENSES, expense)["vouchers"][0]["id"]
-    # 倉管不能附加到傳票（要 accounting:write），owner 可以
+    # 倉管看不到傳票，不能附加（與找不到一樣 404），owner 可以
     to_voucher = {"owner_kind": "voucher", "owner_id": voucher, "attachment_id": photo}
-    assert error(keeper.post(f"{ATTACHMENTS}/link", to_voucher)) == (403, "permission_denied")
+    assert error(keeper.post(f"{ATTACHMENTS}/link", to_voucher)) == (404, "record_missing")
     assert acc_owner.ok(acc_owner.post(f"{ATTACHMENTS}/link", to_voucher))["result"] == photo
     assert acc_owner.ok(acc_owner.post(f"{ATTACHMENTS}/link", to_voucher))["result"] == photo
     assert [a["id"] for a in acc_owner.voucher(voucher)["attachments"]] == [photo]
-    # 只掛在傳票上的附件：倉管看不到傳票，也就讀不到
+    # 只掛在傳票上的附件：倉管看不到傳票，也就讀不到（與找不到一樣 404）
     receipt_photo = acc_owner.ok(acc_owner.upload(PNG, "收據.png"))["result"]
     only_voucher = {**to_voucher, "attachment_id": receipt_photo}
     assert acc_owner.post(f"{ATTACHMENTS}/link", only_voucher).status_code == 200
-    assert error(keeper.get(f"{ATTACHMENTS}/{receipt_photo}")) == (403, "permission_denied")
+    assert error(keeper.get(f"{ATTACHMENTS}/{receipt_photo}")) == (404, "record_missing")
     # 知道 id 也不能掛到自己的費用單再讀出來
     stolen = acc_owner.expense_body("6115", 100, attachment_ids=[receipt_photo])
-    assert error(keeper.post(EXPENSES, stolen)) == (403, "permission_denied")
+    assert error(keeper.post(EXPENSES, stolen)) == (404, "record_missing")
     to_expense = {"owner_kind": "expense", "owner_id": expense, "attachment_id": receipt_photo}
-    assert error(keeper.post(f"{ATTACHMENTS}/link", to_expense)) == (403, "permission_denied")
+    assert error(keeper.post(f"{ATTACHMENTS}/link", to_expense)) == (404, "record_missing")
     assert keeper.get(f"{ATTACHMENTS}/{photo}").status_code == 200
     # 收款單：明細帶出附件
     customer = acc_owner.create_customer("好客商行")
@@ -118,7 +118,7 @@ def test_link_and_read_permissions(acc_owner: AccUser, erp_app: TestClient, prod
         },
     )
     to_receipt = {"owner_kind": "receipt", "owner_id": receipt, "attachment_id": receipt_photo}
-    assert error(keeper.post(f"{ATTACHMENTS}/link", to_receipt)) == (403, "permission_denied")
+    assert error(keeper.post(f"{ATTACHMENTS}/link", to_receipt)) == (404, "record_missing")
     assert acc_owner.post(f"{ATTACHMENTS}/link", to_receipt).status_code == 200
     assert [a["id"] for a in acc_owner.doc(RECEIPTS, receipt)["attachments"]] == [receipt_photo]
     bad = {"owner_kind": "invoice", "owner_id": receipt, "attachment_id": photo}
@@ -146,3 +146,29 @@ def test_bad_debt_attachments_linked(acc_owner: AccUser):
 
 
 PDF_MIME = "application/pdf"
+
+
+def test_reupload_of_unreadable_attachment_is_usable(
+    acc_owner: AccUser, erp_app: TestClient, prod_engine: Engine
+):
+    """重複上傳拿到的既有 id，上傳的人一定讀得到、掛得上自己的費用單（final review M-5）；
+    沒有上傳過的人照樣讀不到。"""
+    company = acc_owner.books()
+    voucher = acc_owner.post_voucher("2026-11-05", [("6115", 300, 0), ("cash", 0, 300)])
+    photo = acc_owner.ok(acc_owner.upload(PNG, "運費收據.png"))["result"]
+    link = {"owner_kind": "voucher", "owner_id": voucher, "attachment_id": photo}
+    assert acc_owner.post(f"{ATTACHMENTS}/link", link).status_code == 200
+    seller = AccUser(erp_app.app, prod_engine, "seller@example.com")
+    add_member(prod_engine, seller, company, "sales")
+    other = AccUser(erp_app.app, prod_engine, "other-seller@example.com")
+    add_member(prod_engine, other, company, "sales")
+    assert error(seller.get(f"{ATTACHMENTS}/{photo}")) == (404, "record_missing")
+    again = seller.ok(seller.upload(PNG, "我拍的.png"))["result"]
+    assert again == photo
+    assert seller.get(f"{ATTACHMENTS}/{photo}").content == PNG
+    expense = seller.create_doc(
+        EXPENSES, acc_owner.expense_body("6115", 300, attachment_ids=[photo])
+    )
+    assert [a["id"] for a in seller.doc(EXPENSES, expense)["attachments"]] == [photo]
+    # 另一位業務沒有上傳過、也看不到這兩張單據
+    assert error(other.get(f"{ATTACHMENTS}/{photo}")) == (404, "record_missing")

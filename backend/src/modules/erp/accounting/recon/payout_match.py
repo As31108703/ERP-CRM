@@ -43,6 +43,7 @@ from src.modules.erp.accounting import settings as acc_settings
 from src.modules.erp.accounting.arap import common as arap_common
 from src.modules.erp.accounting.coa import roles as coa_roles
 from src.modules.erp.accounting.coa.service import RoleAccounts
+from src.modules.erp.accounting.ledger import common as ledger_common
 from src.modules.erp.accounting.recon import (
     bank_match,
     bank_resolve,
@@ -63,6 +64,7 @@ from src.modules.erp.accounting.recon.entity import (
 )
 from src.modules.erp.accounting.vat import periods as vat_periods
 from src.modules.erp.accounting.voucher import corrections, messages, open_items
+from src.modules.erp.accounting.voucher import periods as gl_periods
 from src.modules.erp.accounting.voucher import service as voucher_service
 from src.modules.erp.accounting.voucher.entity import OpenItemRow
 from src.modules.erp.accounting.voucher.messages import slash_date, yuan
@@ -603,6 +605,9 @@ def redo(ctx: CommandContext, statement_id: str, body: dict[str, Any]) -> str:
             "payout_redo_not_needed",
             "這份撥款資料沒有已入帳的舊版本，不用重做；請直接確認入帳",
         )
+    blocked = redo_blocked(ctx.db, company_id, versions)
+    if blocked is not None:
+        raise Problem(409, "period_locked", blocked)
     lines = payouts.lines_of(ctx.db, company_id, newest.id)
     # 舊版要動到的項目與新版可能沖到的項目，一次依 id 排序加鎖（不分兩批，避免和並行的確認
     # 反向等待）
@@ -698,6 +703,28 @@ def redo_pending(
     return any(payouts.active_match(db, company_id, v.id) is not None for v in older)
 
 
+def redo_blocked(
+    db: Session, company_id: uuid.UUID, versions: list[PayoutStatementRow]
+) -> str | None:
+    """舊版入帳的沖帳記在已結帳的月份時，重做要先取消那些沖帳、做不到：回傳說明（點名要重新
+    開啟的月份），否則 None。"""
+    found: set[str] = set()
+    for v in versions[:-1]:
+        if payouts.active_match(db, company_id, v.id) is None:
+            continue
+        for m in arap_common.active_matches(db, company_id, SOURCE_KIND, v.id):
+            if gl_periods.is_locked(db, company_id, m.period):
+                found.add(m.period)
+    if not found:
+        return None
+    cal = ledger_common.Calendar(db, company_id)
+    months = "、".join(cal.label(p) for p in sorted(found, key=cal.key))
+    return (
+        f"舊版入帳的沖帳記在 {months}，已經結帳，不能{REDO_LABEL}；"
+        f"要重做請先請記帳士重新開啟 {months}"
+    )
+
+
 # --- 輸出 -------------------------------------------------------------------------------------
 
 
@@ -710,7 +737,8 @@ def actions(
     may_confirm: bool,
     may_redo: bool,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-    """`next_action`（確認入帳）與 `secondary_actions`（重做入帳），依狀態與權限。"""
+    """`next_action`（確認入帳）與 `secondary_actions`（重做入帳），依狀態與權限；舊版入帳的沖帳
+    所在月份已結帳時不給重做（`redo_blocked`，說明放在 `warnings`）。"""
     newest = versions[-1]
     confirmed = {v.id for v in versions if payouts.active_match(db, company_id, v.id) is not None}
     old_confirmed = any(v.id in confirmed for v in versions[:-1])
@@ -718,7 +746,12 @@ def actions(
     secondary: list[dict[str, Any]] = []
     if row.id == newest.id and row.id not in confirmed and not old_confirmed and may_confirm:
         next_action = {"verb": "confirm", "label": CONFIRM_LABEL}
-    if old_confirmed and may_redo and (row.id == newest.id or row.id in confirmed):
+    if (
+        old_confirmed
+        and may_redo
+        and (row.id == newest.id or row.id in confirmed)
+        and redo_blocked(db, company_id, versions) is None
+    ):
         secondary.append({"verb": "redo", "label": REDO_LABEL, "hint": REDO_HINT})
     return next_action, secondary
 

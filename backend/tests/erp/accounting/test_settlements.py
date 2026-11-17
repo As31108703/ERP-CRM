@@ -1,6 +1,6 @@
 """沖帳單與沖銷呆帳（Task 9）。"""
 
-from tests.erp.accounting.helpers import BAD_DEBTS, RECEIPTS, SETTLEMENTS, AccUser
+from tests.erp.accounting.helpers import ACC_SETTINGS, BAD_DEBTS, RECEIPTS, SETTLEMENTS, AccUser
 from tests.prod_helpers import error
 
 
@@ -179,3 +179,30 @@ def test_void_settlement_locked_period(acc_owner: AccUser):
     assert error(res) == (409, "period_locked")
     assert acc_owner.doc(SETTLEMENTS, second)["status"] == "posted"
     assert acc_owner.open_item(advance)["status"] == "settled"
+
+
+def test_bad_debt_uses_prior_adjustment_allowance_july_fiscal_year(acc_owner: AccUser):
+    """7 月制：上一年度決算調整期（202613）提列的備抵呆帳，在 202609 沖銷時要先用掉
+    （期間不能用字串比大小，final review I-1）。"""
+    acc_owner.books(opening="2025-08-01")
+    version = acc_owner.acc_settings()["row_version"]
+    res = acc_owner.patch(ACC_SETTINGS, {"fiscal_start_month": 7}, record_version=version)
+    assert res.status_code == 200, res.text
+    customer = acc_owner.create_customer("倒閉商行")
+    acc_owner.post_voucher(
+        "2026-06-30",
+        [("bad_debt_expense", 3000, 0), ("ar_allowance", 0, 3000)],
+        "年底提列備抵呆帳",
+        period="202613",
+    )
+    item = acc_owner.receivable(customer, 5000, date="2026-08-01")
+    res = acc_owner.post(
+        BAD_DEBTS,
+        {"open_item_ids": [item], "doc_date": "2026-09-20", "reason": "客戶倒閉"},
+    )
+    assert res.status_code == 200, res.text
+    assert acc_owner.doc_voucher_lines(SETTLEMENTS, res.json()["result"]) == {
+        (acc_owner.acc_account_id("ar_allowance"), "debit"): 3000,
+        (acc_owner.acc_account_id("bad_debt_expense"), "debit"): 2000,
+        (acc_owner.acc_account_id("ar"), "credit"): 5000,
+    }

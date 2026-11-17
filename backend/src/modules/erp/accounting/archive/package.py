@@ -30,7 +30,6 @@ import csv
 import hashlib
 import io
 import json
-import logging
 import os
 import re
 import tempfile
@@ -43,6 +42,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi.responses import FileResponse
+from loguru import logger
 from sqlalchemy import Engine, event, text
 from sqlmodel import Session
 
@@ -59,8 +59,6 @@ from src.modules.erp.accounting.voucher import messages, periods
 from src.modules.erp.accounting.workspace import exports
 from src.platform.context import CommandContext, WorkspaceRow
 from src.platform.fileimport.reader import csv_guard
-
-_log = logging.getLogger(__name__)
 
 ARCHIVE_DIR = "archives"
 EXPORT_DIR = "archive-exports"
@@ -151,7 +149,7 @@ def _discard(tmp: Path) -> None:
     try:
         tmp.unlink(missing_ok=True)
     except OSError:
-        _log.warning("刪不掉封存包的暫存檔 %s", tmp.name)
+        logger.warning("刪不掉封存包的暫存檔 {}", tmp.name)
 
 
 def publish_on_commit(
@@ -179,7 +177,7 @@ def publish_on_commit(
             # 資料庫已經提交，不能再讓命令失敗；暫存檔保留，之後由 `archive_ok` 放回原位。
             # 暫存檔已經不在時是讀取路徑先把它放回原位了，不是錯誤
             if tmp.exists():
-                _log.warning("封存包提交後改名失敗，暫存檔保留待放回原位：%s", target.name)
+                logger.warning("封存包提交後改名失敗，暫存檔保留待放回原位：{}", target.name)
 
     def after_transaction_end(_session: Session, transaction: Any) -> None:
         if transaction.parent is not None or state["finished"]:
@@ -493,8 +491,8 @@ def build(ctx: CommandContext, fiscal_year: int) -> ArchiveInfo:
         _discard(tmp)
         raise
     publish_on_commit(db, tmp, target)
-    _log.info(
-        "年度封存包產生完成：年度 %s、%d 個檔案、%.1f 秒",
+    logger.info(
+        "年度封存包產生完成：年度 {}、{} 個檔案、{:.1f} 秒",
         fiscal_year,
         len(files),
         time.monotonic() - started,
@@ -544,9 +542,9 @@ def archive_ok(root: Path, company_id: uuid.UUID, fiscal_year: int, manifest_sha
                 # 可能另一個請求（或提交後的改名）剛把它放好了：再看一次目標檔
                 if manifest_sha_of(target) == manifest_sha256:
                     return True
-                _log.error("封存包暫存檔放回原位失敗：%s", target.name)
+                logger.error("封存包暫存檔放回原位失敗：{}", target.name)
                 return False
-            _log.warning("封存包由暫存檔放回原位：%s", target.name)
+            logger.warning("封存包由暫存檔放回原位：{}", target.name)
             return manifest_sha_of(target) == manifest_sha256
     return False
 

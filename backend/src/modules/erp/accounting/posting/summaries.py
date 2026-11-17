@@ -1,13 +1,6 @@
-"""摘要用的格式（白話、整數元加千分位）。"""
+"""摘要用的格式（白話）；整數元加千分位用 `voucher.messages.yuan`。"""
 
 from datetime import date
-
-from src.modules.erp.accounting.voucher import messages
-
-
-def yuan(n: int) -> str:
-    """整數元加千分位，例如 10500 → 「10,500」。"""
-    return messages.yuan(n)
 
 
 def md(d: date) -> str:

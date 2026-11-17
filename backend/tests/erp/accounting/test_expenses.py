@@ -10,6 +10,7 @@ from sqlalchemy import Engine
 
 from src.modules.erp.accounting.expense import expenses
 from tests.erp.accounting.helpers import (
+    ATTACHMENTS,
     BANK_ACCOUNTS,
     EXPENSE_CATEGORIES,
     EXPENSES,
@@ -391,3 +392,38 @@ def test_tax_included_flag_on_format_22(acc_owner: AccUser):
     assert error(acc_owner.post(EXPENSES, wrong)) == (422, "payload_invalid")
     receipt = acc_owner.expense_body("6119", 300, amount_includes_tax=True)
     assert error(acc_owner.post(EXPENSES, receipt)) == (422, "payload_invalid")
+
+
+def test_sales_sees_and_voids_only_own_expenses(
+    acc_owner: AccUser, erp_app: TestClient, prod_engine: Engine
+):
+    """沒有 accounting:read 的角色只看得到自己建立的費用單與它的附件；別人的與找不到一樣 404，
+    也不能作廢（Ruling FINAL-I2-expense）。"""
+    company = acc_owner.books()
+    payslip = acc_owner.ok(acc_owner.upload(b"%PDF-1.7\n" + b"\x07" * 64, "薪資單.pdf"))["result"]
+    salary = acc_owner.expense("6111", 42000, attachment_ids=[payslip], description="11 月薪資")
+    seller = AccUser(erp_app.app, prod_engine, "seller@example.com")
+    add_member(prod_engine, seller, company, "sales")
+    mine = seller.create_doc(EXPENSES, acc_owner.expense_body("6115", 630))
+    # 清單只有自己的；明細、附件與找不到一樣 404
+    assert [r["id"] for r in seller.ok(seller.get(EXPENSES))["items"]] == [mine]
+    assert error(seller.get(f"{EXPENSES}/{salary}")) == (404, "doc_missing")
+    assert error(seller.get(f"{ATTACHMENTS}/{payslip}")) == (404, "record_missing")
+    # 不能作廢、修改別人的（帶對的版本也一樣）
+    version = acc_owner.doc(EXPENSES, salary)["row_version"]
+    res = seller.post(f"{EXPENSES}/{salary}/void", {"reason": "x"}, record_version=version)
+    assert error(res) == (404, "doc_missing")
+    body = acc_owner.expense_body("6111", 1)
+    res = seller.patch(f"{EXPENSES}/{salary}", body, record_version=version)
+    assert error(res) == (404, "doc_missing")
+    assert acc_owner.doc(EXPENSES, salary)["status"] == "posted"
+    # 自己的可以確認、作廢
+    out = seller.doc(EXPENSES, mine)
+    assert out["next_action"] == {"verb": "post", "label": "確認費用"}
+    assert seller.verb(EXPENSES, mine, "post").status_code == 200
+    assert seller.doc(EXPENSES, mine)["void"]["allowed"] is True
+    # 老闆（有 accounting:read、accounting:write）看得到全部，也能作廢業務登記的
+    assert {r["id"] for r in acc_owner.ok(acc_owner.get(EXPENSES))["items"]} == {salary, mine}
+    assert acc_owner.doc(EXPENSES, mine)["void"]["allowed"] is True
+    res = acc_owner.verb(EXPENSES, mine, "void", {"reason": "重複登記"})
+    assert res.status_code == 200, res.text

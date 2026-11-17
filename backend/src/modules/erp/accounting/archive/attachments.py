@@ -3,13 +3,15 @@
 - 上傳 `attachment.upload {file_name, content_base64}`：只接受 PDF、JPG、PNG，**以檔頭位元組判斷**
   （不看副檔名，其他 422 `payload_invalid`），單檔 10 MB（413 `file_too_large`）。檔案存在
   `{storage_dir}/attachments/{company_id}/{sha256[:2]}/{sha256}`，資料庫只記雜湊、檔名、類型、大小與
-  路徑（`acc_attachment`）；同一家公司同一個內容只存一份，重複上傳回傳既有的 id。檔案內容不寫進
-  日誌、稽核紀錄或錯誤訊息。
+  路徑（`acc_attachment`）；同一家公司同一個內容只存一份，重複上傳回傳既有的 id。上傳的帳號記在
+  `acc_attachment_holder`：上傳證明他手上有這個檔案，所以重複上傳拿到的既有 id 他一定讀得到、
+  掛得上自己的單據（M-5）。檔案內容不寫進日誌、稽核紀錄或錯誤訊息。
 - 連結 `attachment.link {owner_kind, owner_id, attachment_id}`（`acc_attachment_link`）：擁有者是
   `voucher`、`expense`、`receipt`、`payment`、`bad_debt`；每種擁有者以 `register_owner` 登記
   （怎麼找到這張單據、誰能看、誰能附加；登記在 `archive.owners`），這個模組不 import 那些單據。
-- 讀取 `read_file`：附件掛在某張單據上時，要有其中一張單據的讀取權限；還沒掛上任何單據的附件
-  （剛上傳）要有上傳的權限 `expense:write`。別家公司的附件一律 404 `record_missing`。
+- 讀取 `read_file`：要上傳過這個內容（並有上傳的權限 `expense:write`），或看得到掛著它的其中
+  一張單據（例如費用單：沒有 `accounting:read` 時只看得到自己建立的，Ruling FINAL-I2-expense）。
+  讀不到的附件與別家公司的附件一樣 404 `record_missing`（不透露有沒有這個附件）。
 - 單據輸出的 `attachments: [{id, file_name, mime}]`：`of_owner`。
 """
 
@@ -65,6 +67,17 @@ class AttachmentRow(SQLModel, table=True):
     size: int = Field(sa_column=Column(BigInteger, nullable=False))
     path: str
     created_by: uuid.UUID | None = None
+    created_at: datetime = master.tz(nullable=False)  # type: ignore[assignment]
+
+
+class AttachmentHolderRow(SQLModel, table=True):
+    """上傳過這個附件內容的帳號（見模組說明）。"""
+
+    __tablename__ = "acc_attachment_holder"
+
+    company_id: uuid.UUID = Field(primary_key=True)
+    attachment_id: uuid.UUID = Field(primary_key=True)
+    account_id: uuid.UUID = Field(primary_key=True)
     created_at: datetime = master.tz(nullable=False)  # type: ignore[assignment]
 
 
@@ -237,9 +250,10 @@ def upload(
         )
     ).scalar_one_or_none()
     if existing is not None:
-        # 同一個內容已經上傳過：回傳既有的 id（檔案不見了就補寫回去）
+        # 同一個內容已經上傳過：回傳既有的 id（檔案不見了就補寫回去），並記下這個人也有這個檔案
         if not (root / existing.path).is_file():
             _write(root, existing.path, data)
+        _hold(ctx, existing.id)
         return str(existing.id)
     _write(root, rel, data)
     row = AttachmentRow(
@@ -255,7 +269,22 @@ def upload(
     )
     ctx.db.add(row)
     ctx.db.flush()
+    _hold(ctx, row.id)
     return str(row.id)
+
+
+def _hold(ctx: CommandContext, attachment_id: uuid.UUID) -> None:
+    account = docs.account_id(ctx)
+    if account is None:
+        return
+    key = {
+        "company_id": ctx.require_workspace().id,
+        "attachment_id": attachment_id,
+        "account_id": account,
+    }
+    if ctx.db.get(AttachmentHolderRow, key) is None:
+        ctx.db.add(AttachmentHolderRow(**key, created_at=ctx.now))
+        ctx.db.flush()
 
 
 def get(ctx: CommandContext, attachment_id: object) -> AttachmentRow:
@@ -306,11 +335,11 @@ def link(
     master.require_module(ctx, "accounting")
     if set(body) != LINK_KEYS:
         raise _invalid("欄位不正確")
-    attachment = get(ctx, body.get("attachment_id"))
+    attachment = readable(ctx, body.get("attachment_id"))
     spec, owner = _owner(ctx, body.get("owner_kind"), body.get("owner_id"))
-    if not spec.readable(ctx, owner) or not spec.writable(ctx, owner):
-        raise _denied()
-    if not _may_read(ctx, attachment):
+    if not spec.readable(ctx, owner):
+        raise _owner_missing(spec.noun)
+    if not spec.writable(ctx, owner):
         raise _denied()
     _link_row(ctx, spec.kind, owner.id, attachment.id)
     return str(attachment.id)
@@ -333,11 +362,10 @@ def parse_ids(raw: object) -> list[uuid.UUID]:
 
 
 def require_all(ctx: CommandContext, ids: list[uuid.UUID]) -> None:
-    """每個附件都要是這家公司的（否則 404，不透露別家公司有沒有這個附件），而且目前身分讀得到
-    （否則 403：拿到別人單據上的附件 id，也不能掛到自己的單據上再讀出來）。"""
+    """每個附件都要是這家公司的、而且目前身分讀得到（否則一律 404，不透露有沒有這個附件；拿到
+    別人單據上的附件 id，也不能掛到自己的單據上再讀出來）。"""
     for attachment_id in ids:
-        if not _may_read(ctx, get(ctx, attachment_id)):
-            raise _denied()
+        readable(ctx, attachment_id)
 
 
 def link_many(ctx: CommandContext, kind: str, owner_id: uuid.UUID, ids: list[uuid.UUID]) -> None:
@@ -394,11 +422,22 @@ def of_owner(
     ]
 
 
-def ids_of_owner(db: Session, company_id: uuid.UUID, kind: str, owner_id: uuid.UUID) -> list[str]:
-    return [a["id"] for a in of_owner(db, company_id, kind, owner_id)]
+def _holds(ctx: CommandContext, attachment: AttachmentRow) -> bool:
+    account = docs.account_id(ctx)
+    if account is None or not permissions.has(ctx.roles, UPLOAD_PERMISSION):
+        return False
+    key = {
+        "company_id": attachment.company_id,
+        "attachment_id": attachment.id,
+        "account_id": account,
+    }
+    return ctx.db.get(AttachmentHolderRow, key) is not None
 
 
 def _may_read(ctx: CommandContext, attachment: AttachmentRow) -> bool:
+    """上傳過這個內容，或看得到掛著它的其中一張單據。"""
+    if _holds(ctx, attachment):
+        return True
     links = list(
         ctx.db.execute(
             select(AttachmentLinkRow).where(
@@ -407,8 +446,6 @@ def _may_read(ctx: CommandContext, attachment: AttachmentRow) -> bool:
             )
         ).scalars()
     )
-    if not links:
-        return permissions.has(ctx.roles, UPLOAD_PERMISSION)
     for row in links:
         spec = _OWNERS.get(row.owner_kind)
         if spec is None:
@@ -419,11 +456,17 @@ def _may_read(ctx: CommandContext, attachment: AttachmentRow) -> bool:
     return False
 
 
-def read_file(ctx: CommandContext, attachment_id: str) -> tuple[AttachmentRow, bytes]:
-    master.require_module(ctx, "accounting")
+def readable(ctx: CommandContext, attachment_id: object) -> AttachmentRow:
+    """目前身分讀得到的這家公司附件；讀不到與不存在一樣 404 `record_missing`。"""
     row = get(ctx, attachment_id)
     if not _may_read(ctx, row):
-        raise _denied()
+        raise attachment_missing()
+    return row
+
+
+def read_file(ctx: CommandContext, attachment_id: str) -> tuple[AttachmentRow, bytes]:
+    master.require_module(ctx, "accounting")
+    row = readable(ctx, attachment_id)
     path = _storage_root(ctx) / row.path
     try:
         data = path.read_bytes()

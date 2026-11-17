@@ -1,6 +1,8 @@
 """費用單的 HTTP 路由（`/api/v1/accounting/…`），只在正式模式掛上（模組 `accounting`）。
 
-讀取與寫入都要 `expense:write`（每個角色都能登記費用，例如倉管付了運費）：
+讀取與寫入都要 `expense:write`（每個角色都能登記費用，例如倉管付了運費）；沒有 `accounting:read`
+時只看得到自己建立的費用單，動別人建立的要 `accounting:write`（`expenses.visible`／`manageable`，
+Ruling FINAL-I2-expense）：
 - `GET /expenses?status=&q=&from=&to=&cursor=&limit=` → `{items, next_cursor, create_actions}`；
 - `GET /expenses/{id}` → 明細，動作依目前身分過濾（`routes.gate_actions`）；
 - `POST /expenses`、`PATCH /expenses/{id}`（草稿，需要 `If-Match-Record`）、
@@ -57,6 +59,8 @@ RESOURCE = routes.DocResource(
     },
     out=expenses.out,
     summary=expenses.summary,
+    scope=expenses.scope,
+    visible=expenses.visible,
 )
 
 

@@ -360,6 +360,31 @@ def test_redo_superseded_confirmed(
     assert owner.get(f"{VOUCHERS}/{voucher['id']}").status_code == 200
 
 
+def test_redo_hidden_when_old_match_month_locked(
+    acc_owner: AccUser, prod_engine: Engine, prod_settings: Settings
+):
+    """舊版入帳的沖帳所在月份已結帳：不給重做，說明要重新開啟哪個月份（final review M-1）。"""
+    owner = acc_owner
+    _company, shopee, first = _cleared_payout(owner, prod_engine, prod_settings)
+    owner.lock_period("202611")
+    lines = [
+        _line(1, "P-1", 1000, [("commission", 50)], 950),
+        _line(2, "P-2", 2000, [("commission", 120)], 1880),
+    ]
+    second = owner.ingest_payout(_body(shopee, lines, key="SPX2611150099"))
+    message = (
+        "舊版入帳的沖帳記在 2026 年 11 月，已經結帳，不能重做撥款入帳；"
+        "要重做請先請記帳士重新開啟 2026 年 11 月"
+    )
+    for statement in (first, second):
+        out = owner.payout(statement)
+        assert out["secondary_actions"] == []
+        assert {"code": "redo_period_locked", "label": message} in out["warnings"]
+    res = owner.payout_verb(first, "redo", {})
+    assert error(res) == (409, "period_locked")
+    assert res.json()["error"]["message"] == message
+
+
 def test_redo_carries_choices_by_order_no(
     acc_owner: AccUser, prod_engine: Engine, prod_settings: Settings
 ):

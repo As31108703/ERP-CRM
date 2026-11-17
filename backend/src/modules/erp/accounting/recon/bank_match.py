@@ -86,10 +86,6 @@ def register_rule(order: int, fn: RuleFn) -> None:
     _RULES[order] = fn
 
 
-def unregister_rule(order: int) -> None:
-    _RULES.pop(order, None)
-
-
 # --- 共用 -------------------------------------------------------------------------------------
 
 

@@ -8,10 +8,11 @@ from sqlalchemy import Engine
 from sqlmodel import Session
 
 from src.modules.erp.accounting import api
+from src.modules.erp.accounting.recon import fees
 from src.modules.erp.accounting.voucher import messages, periods
 from src.modules.erp.accounting.voucher.entity import AccPeriodRow
 from src.modules.erp.costing import hooks as costing_hooks
-from tests.erp.accounting.helpers import VOUCHERS, AccUser
+from tests.erp.accounting.helpers import ACC_SETTINGS, VOUCHERS, AccUser
 from tests.erp.helpers import TRANSFERS
 from tests.prod_helpers import error
 
@@ -88,3 +89,35 @@ def test_period_helpers():
     assert periods.next_period("202612") == "202701"
     assert periods.next_period("202613") == "202701"
     assert messages.month_label("202613") == "2026 年決算調整期"
+
+
+def test_first_open_after_adjustment_period_follows_fiscal_year(
+    acc_owner: AccUser, prod_engine: Engine
+):
+    """7 月制：2026 年度的決算調整期 202613 之後是 202607，不是 202701（final review I-1）。"""
+    company = acc_owner.books(opening="2025-08-01")
+    version = acc_owner.acc_settings()["row_version"]
+    res = acc_owner.patch(ACC_SETTINGS, {"fiscal_start_month": 7}, record_version=version)
+    assert res.status_code == 200, res.text
+    acc_owner.post_voucher("2026-06-30", LINES, "年底調整", period="202613")
+    cid = uuid.UUID(company)
+    cash = uuid.UUID(acc_owner.acc_account_id("cash"))
+    with Session(prod_engine) as db:
+        # 撥款月結的「月底餘額」（含之前的決算調整期）
+        assert fees.balance(db, cid, cash, "202609") == 100
+        assert fees.balance(db, cid, cash, "202606") == 0
+        assert fees.balance(db, cid, cash) == 100
+    for period in ("202606", "202613"):
+        acc_owner.lock_period(period)
+    body = {**acc_owner.voucher_body("2026-06-30", LINES), "period": "202613"}
+    voucher_id = acc_owner.create_doc(VOUCHERS, body)
+    res = acc_owner.post(f"{VOUCHERS}/{voucher_id}/post", {})
+    assert error(res) == (409, "period_locked")
+    assert res.json()["error"]["detail"]["first_open_period"] == "202607"
+    with Session(prod_engine) as db:
+        assert periods.first_open_period(db, cid, after="202613") == "202607"
+        assert periods.month_after(db, cid, "202613") == "202607"
+        assert periods.month_after(db, cid, "202606") == "202607"
+        # 202607 也鎖定時往後找
+        acc_owner.lock_period("202607")
+        assert periods.first_open_period(db, cid, after="202613") == "202608"
