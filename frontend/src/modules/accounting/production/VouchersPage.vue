@@ -34,11 +34,6 @@ let seq = 0;
 
 /** 送給後端的期別：有後端選項時用選的值，否則把月份輸入的 `YYYY-MM` 轉成 `yyyymm`。 */
 const period = computed(() => (periodOptions.value.length ? f.period : f.month ? f.month.replace("-", "") : f.period));
-/** 網址帶來的期別不在選項裡時仍列出（照原值查詢），選單才不會顯示成空白。 */
-const shownPeriods = computed(() => {
-  const opts = periodOptions.value;
-  return f.period && !opts.some((o) => o.value === f.period) ? [{ value: f.period, label: f.period }, ...opts] : opts;
-});
 
 async function load(more = false): Promise<void> {
   const mine = ++seq;
@@ -52,6 +47,12 @@ async function load(more = false): Promise<void> {
     if (!more) {
       createActions.value = (res.create_actions ?? []).filter((a) => a.verb === "create");
       if (res.periods?.length) periodOptions.value = res.periods;
+      // 網址帶來的期別不在後端的選項裡（打錯或已不能選）：不照它篩選，改查全部，也不把代碼原樣顯示出來
+      if (f.period && periodOptions.value.length && !periodOptions.value.some((o) => o.value === f.period)) {
+        f.period = "";
+        void load();
+        return;
+      }
     }
   } catch (err) {
     if (mine === seq) loadError.value = asApiError(err, "讀不到傳票，請稍後再試。");
@@ -89,9 +90,9 @@ onMounted(() => {
       <form class="ppage__inline" novalidate data-testid="voucher-filter" @submit.prevent="load()">
         <label class="field">
           <span class="field__label">期別</span>
-          <select v-if="shownPeriods.length" v-model="f.period" data-testid="voucher-filter-period">
+          <select v-if="periodOptions.length" v-model="f.period" data-testid="voucher-filter-period">
             <option value="">全部</option>
-            <option v-for="o in shownPeriods" :key="o.value" :value="o.value">{{ o.label }}</option>
+            <option v-for="o in periodOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
           </select>
           <input v-else v-model="f.month" type="month" data-testid="voucher-filter-period" />
         </label>

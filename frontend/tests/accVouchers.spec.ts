@@ -526,6 +526,35 @@ describe("vouchers", () => {
     expect((second.wrapper.get("[data-testid=new-period]").element as HTMLSelectElement).value).toBe("");
   });
 
+  it("voucher list ignores an unknown ?period= and a locked draft period shows no raw code", async () => {
+    const PERIODS = [{ value: "202611", label: "2026 年 11 月（後端）" }];
+    const fetchMock = stubApi(
+      books({
+        [`${API}/vouchers?period=209913&limit=50`]: { items: [], next_cursor: null, periods: PERIODS },
+        [`${API}/vouchers?limit=50`]: { items: [voucher()], next_cursor: null, periods: PERIODS },
+        [`${API}/voucher-periods`]: { items: [{ value: "", label: "跟傳票日期同一個月（後端）" }] },
+        [`${API}/vouchers/v7`]: voucher({ id: "v7", doc_no: null, status: "draft", voucher_date: "2024-12-31", period: "202413", secondary_actions: [{ verb: "update", label: "修改傳票草稿" }] }),
+      }),
+    );
+    let { wrapper } = await mountApp("/erp/accounting/vouchers?period=209913");
+    // 不在後端選項裡：改查全部，選單停在「全部」，也不出現 209913
+    expect(callsTo(fetchMock, `${API}/vouchers?limit=50`, "GET")).toHaveLength(1);
+    const select = wrapper.get("[data-testid=voucher-filter-period]");
+    expect((select.element as HTMLSelectElement).value).toBe("");
+    expect(select.findAll("option").map((o) => o.text())).toEqual(["全部", "2026 年 11 月（後端）"]);
+    expect(wrapper.find("[data-testid=voucher-row-v1]").exists()).toBe(true);
+    wrapper.unmount();
+    document.body.innerHTML = "";
+
+    // 已鎖定的決算調整期草稿：保留原本的期別，但選單顯示中性的說明
+    ({ wrapper } = await mountApp("/erp/accounting/vouchers/v7"));
+    await settle();
+    const draft = wrapper.get("[data-testid=draft-period]");
+    expect((draft.element as HTMLSelectElement).value).toBe("202413");
+    expect(draft.text()).not.toContain("202413");
+    expect(draft.text()).toContain("這張草稿原本的期別");
+  });
+
   it("opening voucher reverse has a fixed date and no date input", async () => {
     const fetchMock = stubApi(
       books({

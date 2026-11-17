@@ -56,11 +56,14 @@ function ensurePeriods(): void {
     })
     .catch(() => (postingPeriods.value = []));
 }
-/** 草稿的期別不在選項裡（例如決算調整期已鎖定）時也列出來，修改時不會悄悄換掉。 */
+/**
+ * 草稿的期別不在選項裡（例如決算調整期已鎖定）時也列出來，修改時不會悄悄換掉。
+ * 後端沒給這個期別的名稱，選單顯示中性的說明，不把期別代碼原樣顯示出來。
+ */
 const draftPeriodOptions = computed<PeriodOption[]>(() => {
   const opts = postingPeriods.value;
   const cur = draftPeriod.value;
-  return cur && !opts.some((o) => o.value === cur) ? [...opts, { value: cur, label: cur }] : opts;
+  return cur && !opts.some((o) => o.value === cur) ? [...opts, { value: cur, label: "這張草稿原本的期別" }] : opts;
 });
 watch(
   () => route.query.period,

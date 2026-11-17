@@ -282,4 +282,13 @@ describe("recurring vouchers", () => {
     expect(wrapper.find("[data-testid=recurring-edit-rc1]").exists()).toBe(false);
     expect(wrapper.find("[data-testid=recurring-archive-rc1]").exists()).toBe(false);
   });
+
+  it("warnings use the notice style, not an alert", async () => {
+    stubApi(base("bookkeeper", { [`${API}/recurring`]: { items: [{ ...ITEM, warnings: [{ code: "recurring_failed", label: "上次沒產生成功（後端）" }] }], create_actions: [] } }));
+    const { wrapper } = await mountApp("/erp/accounting/recurring");
+    const warn = wrapper.get("[data-testid=recurring-warning-rc1]");
+    expect(warn.text()).toBe("上次沒產生成功（後端）");
+    expect(warn.attributes("role")).toBe("status");
+    expect(warn.classes()).not.toContain("ppage__error");
+  });
 });

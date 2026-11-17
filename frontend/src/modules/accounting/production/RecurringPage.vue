@@ -8,6 +8,7 @@ import PageHead from "../../shared/PageHead.vue";
 import { asApiError } from "./components/accountingApi";
 import { actionOf, BK_API, fetchRecurring } from "./components/bookkeeperApi";
 import PlainError from "./components/PlainError.vue";
+import "../../shared/production/erp.css";
 
 /**
  * 定期傳票（`/erp/accounting/recurring`）：每月固定的傳票（例如折舊、房租），到了設定的日子系統自動產生一張草稿，
@@ -150,7 +151,8 @@ onMounted(load);
               <template v-if="r.source_voucher"> · 來源 <RouterLink :to="voucherPath(r.source_voucher.id)">{{ r.source_voucher.doc_no }}</RouterLink></template>
             </span>
             <span class="ppage__meta">{{ r.summary }}</span>
-            <span v-for="w in r.warnings ?? []" :key="w.code" class="ppage__error" role="alert" :data-testid="`recurring-warning-${r.id}`">{{ w.label }}</span>
+            <!-- 提醒（例如上次產生失敗）用提醒的樣式，和其他頁的 warnings 一致；不是這次操作的錯誤 -->
+            <span v-for="w in r.warnings ?? []" :key="w.code" class="erp-void" role="status" :data-testid="`recurring-warning-${r.id}`">{{ w.label }}</span>
           </div>
           <div class="ppage__actions">
             <button v-if="actionOf(r.actions, 'update') && form.id !== r.id" type="button" class="btn btn--sm" :data-testid="`recurring-edit-${r.id}`" @click="edit(r)">
