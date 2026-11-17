@@ -20,19 +20,17 @@
 `drill: {欄位: [條件]}`。
 """
 
-import logging
 import uuid
 from collections import defaultdict
 from datetime import date
 from typing import Any, Literal
 
+from loguru import logger
 from sqlalchemy import text
 from sqlmodel import Session
 
 from src.modules.erp.accounting.ledger import common
 from src.modules.erp.accounting.voucher import display
-
-_log = logging.getLogger(__name__)
 
 MOVEMENT = "movement"
 CUMULATIVE = "cumulative"
@@ -268,15 +266,8 @@ def trial_balance(
     }
     balanced = totals["debit"] == totals["credit"]
     if not balanced:
-        _log.error(
-            "試算不平衡：公司 %s 期間 %s–%s（%s）借 %s、貸 %s",
-            company_id,
-            period_from,
-            end,
-            basis,
-            totals["debit"],
-            totals["credit"],
-        )
+        # 只記公司與期間，不記金額（金額不寫進日誌）
+        logger.error("試算不平衡：公司 {} 期間 {}–{}（{}）", company_id, period_from, end, basis)
     return {
         "basis": basis,
         "period_from": period_from,

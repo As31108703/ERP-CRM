@@ -3,6 +3,7 @@
 import uuid
 from datetime import date
 
+from loguru import logger
 from sqlalchemy import text
 from sqlmodel import Session
 
@@ -241,7 +242,7 @@ def test_trial_balance_balanced_and_drill(acc_owner: AccUser):
     assert absurd.status_code == 422
 
 
-def test_trial_balance_unbalanced_logs(acc_owner: AccUser, caplog):
+def test_trial_balance_unbalanced_logs(acc_owner: AccUser):
     data = _data(acc_owner)
     # 直接改餘額表製造不平衡（程式錯誤的情境），試算表標記 balanced = False 並寫錯誤紀錄
     with acc_owner.engine.begin() as conn:
@@ -252,12 +253,19 @@ def test_trial_balance_unbalanced_logs(acc_owner: AccUser, caplog):
             ),
             {"c": data["company"], "a": data["bank_account"]},
         )
-    with Session(acc_owner.engine) as db, caplog.at_level("ERROR"):
-        tb = books.trial_balance(
-            db, uuid.UUID(data["company"]), "202611", "202611", basis="movement"
-        )
+    messages: list[str] = []
+    sink = logger.add(lambda m: messages.append(str(m)), format="{message}", level="ERROR")
+    try:
+        with Session(acc_owner.engine) as db:
+            tb = books.trial_balance(
+                db, uuid.UUID(data["company"]), "202611", "202611", basis="movement"
+            )
+    finally:
+        logger.remove(sink)
     assert tb["balanced"] is False
-    assert any("試算不平衡" in r.getMessage() for r in caplog.records)
+    # 只記公司與期間，不記金額（final review M-2）
+    expected = f"試算不平衡：公司 {data['company']} 期間 202611–202611（movement）"
+    assert [m.strip() for m in messages if "試算不平衡" in m] == [expected]
     with acc_owner.engine.begin() as conn:
         conn.execute(
             text(

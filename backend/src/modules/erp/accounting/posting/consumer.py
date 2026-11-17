@@ -18,10 +18,10 @@ payload**、`on_behalf_of_account_id=None` 重試一次，以純系統身分入�
 手動觸發：`python -m src.cli jobs run-once --kind events.consume:accounting.posting`。
 """
 
-import logging
 import uuid
 from typing import Any
 
+from loguru import logger
 from sqlalchemy import text
 from sqlmodel import Session
 
@@ -32,8 +32,6 @@ from src.platform import commands, events
 from src.platform.commands import Command
 from src.platform.context import CommandContext
 from src.platform.events import BusinessEventRow
-
-_log = logging.getLogger(__name__)
 
 NAME = "accounting.posting"
 MODULE = "accounting"
@@ -103,5 +101,5 @@ def handle(db: Session, event: BusinessEventRow, settings: Settings) -> None:
             engine.record_failure(db.get_bind(), event, kind)  # type: ignore[arg-type]
         except Exception:
             # 連失敗紀錄都寫不進去（例如資料庫斷線）時，保留原本的例外讓 evt_consumer_failure 記下
-            _log.exception("無法記錄入帳失敗：event %s", event.id)
+            logger.exception("無法記錄入帳失敗：event {}", event.id)
         raise

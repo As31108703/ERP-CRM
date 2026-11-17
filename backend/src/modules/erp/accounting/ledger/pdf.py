@@ -9,10 +9,10 @@
 
 import hashlib
 import io
-import logging
 import os
 from typing import Any
 
+from loguru import logger
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_RIGHT
 from reportlab.lib.pagesizes import A4, landscape
@@ -30,7 +30,6 @@ MEDIA_TYPE = "application/pdf"
 FALLBACK_FONT = "MSung-Light"
 _BOLD_KINDS = frozenset({"section", "subtotal", "total"})
 _fonts: dict[str, str] = {}
-_log = logging.getLogger(__name__)
 
 
 def font_name(path: str | None) -> str:
@@ -47,7 +46,7 @@ def font_name(path: str | None) -> str:
     try:
         pdfmetrics.registerFont(TTFont(name, path, subfontIndex=0))
     except Exception:  # 字型檔格式不支援（例如 CFF 的 OpenType）時改用內建字型
-        _log.warning("PDF 字型 %s 讀不了，改用 %s", path, FALLBACK_FONT)
+        logger.warning("PDF 字型 {} 讀不了，改用 {}", path, FALLBACK_FONT)
         pdfmetrics.registerFont(UnicodeCIDFont(FALLBACK_FONT))
         name = FALLBACK_FONT
     _fonts[key] = name
