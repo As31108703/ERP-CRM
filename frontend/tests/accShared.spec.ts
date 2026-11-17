@@ -19,11 +19,11 @@ afterEach(() => {
   document.body.innerHTML = "";
 });
 
-function base(role: Parameters<typeof roleView>[0], modules = ACC_MODULES) {
+function base(role: Parameters<typeof roleView>[0], modules = ACC_MODULES, navOpen: string[] = []) {
   return {
     "/api/health": PROD_HEALTH,
     "/api/v1/auth/me": session(),
-    "/api/v1/workspace/view": roleView(role, C1, "csrf-view", modules),
+    "/api/v1/workspace/view": roleView(role, C1, "csrf-view", modules, navOpen),
     "/api/v1/inventory/items?limit=50": { items: [], next_cursor: null },
   };
 }
@@ -33,8 +33,8 @@ function testRouter() {
   return createRouter({ history: createMemoryHistory(), routes: [{ path: "/:rest(.*)*", component: Blank }] });
 }
 
-async function navOf(role: Parameters<typeof roleView>[0], modules = ACC_MODULES) {
-  stubApi(base(role, modules));
+async function navOf(role: Parameters<typeof roleView>[0], modules = ACC_MODULES, navOpen: string[] = []) {
+  stubApi(base(role, modules, navOpen));
   const { wrapper } = await mountApp("/erp/items");
   const group = (g: string) => wrapper.find(`[data-testid=nav-group-${g}]`);
   const labels = (g: string) => (group(g).exists() ? group(g).findAll("a").map((a) => a.text()) : []);
@@ -57,10 +57,10 @@ describe("accounting shared", () => {
     nav.wrapper.unmount();
     document.body.innerHTML = "";
 
-    // 記帳士：「會計」分組預設展開
+    // 記帳士：後端給 nav_open_groups ["accounting"]，「會計」分組預設展開
     resetClient();
     window.localStorage.clear();
-    nav = await navOf("bookkeeper");
+    nav = await navOf("bookkeeper", ACC_MODULES, ["accounting"]);
     expect(nav.wrapper.get("[data-testid=nav-group-accounting-toggle]").attributes("aria-expanded")).toBe("true");
     expect(nav.group("accounting").get("ul").classes()).not.toContain("rail__list--collapsed");
     nav.wrapper.unmount();
@@ -68,7 +68,7 @@ describe("accounting shared", () => {
 
     // 會計：同樣預設展開
     resetClient();
-    nav = await navOf("accountant");
+    nav = await navOf("accountant", ACC_MODULES, ["accounting"]);
     expect(nav.wrapper.get("[data-testid=nav-group-accounting-toggle]").attributes("aria-expanded")).toBe("true");
     nav.wrapper.unmount();
     document.body.innerHTML = "";
@@ -98,8 +98,23 @@ describe("accounting shared", () => {
 
   it("nav remembers a collapsed group even for bookkeepers", async () => {
     window.localStorage.setItem("erp-nav-open:accounting", "0");
-    const nav = await navOf("bookkeeper");
+    const nav = await navOf("bookkeeper", ACC_MODULES, ["accounting"]);
     expect(nav.wrapper.get("[data-testid=nav-group-accounting-toggle]").attributes("aria-expanded")).toBe("false");
+  });
+
+  it("nav opens exactly the groups the backend lists, whatever the role", async () => {
+    // 老闆不在舊的角色清單裡，但後端說要展開「會計」：照後端
+    let nav = await navOf("owner", ACC_MODULES, ["accounting"]);
+    expect(nav.wrapper.get("[data-testid=nav-group-accounting-toggle]").attributes("aria-expanded")).toBe("true");
+    expect(nav.group("accounting").get("ul").classes()).not.toContain("rail__list--collapsed");
+    nav.wrapper.unmount();
+    document.body.innerHTML = "";
+
+    // 記帳士但後端沒列：預設收合，不看角色鍵
+    resetClient();
+    nav = await navOf("bookkeeper", ACC_MODULES, []);
+    expect(nav.wrapper.get("[data-testid=nav-group-accounting-toggle]").attributes("aria-expanded")).toBe("false");
+    expect(nav.group("accounting").get("ul").classes()).toContain("rail__list--collapsed");
   });
 
   it("plain error shows message and links", async () => {

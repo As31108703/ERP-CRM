@@ -106,16 +106,21 @@ function voucher(over: Record<string, unknown> = {}) {
   };
 }
 
-function base(role: Parameters<typeof roleView>[0] = "owner", over: Record<string, unknown> = {}, modules = ACC_MODULES) {
+function base(role: Parameters<typeof roleView>[0] = "owner", over: Record<string, unknown> = {}, modules = ACC_MODULES, navOpen: string[] = []) {
   return {
     "/api/health": PROD_HEALTH,
     "/api/v1/auth/me": session(),
-    "/api/v1/workspace/view": roleView(role, C1, "csrf-view", modules),
+    "/api/v1/workspace/view": roleView(role, C1, "csrf-view", modules, navOpen),
     "/api/v1/erp/options": { item_types: [] },
     [`${API}/accounts`]: CHART,
     [`${API}/bank-accounts`]: BANKS,
     ...over,
   };
+}
+
+/** 記帳士：後端的 nav_open_groups 含「accounting」（預設看借貸分錄）。 */
+function books(over: Record<string, unknown> = {}) {
+  return base("bookkeeper", over, ACC_MODULES, ["accounting"]);
 }
 
 const err = (status: number, code: string, message: string, detail?: Record<string, unknown>) => () =>
@@ -142,7 +147,7 @@ describe("vouchers", () => {
     wrapper.unmount();
 
     resetClient();
-    stubApi(base("bookkeeper", { [`${API}/vouchers/v1`]: voucher() }));
+    stubApi(books({ [`${API}/vouchers/v1`]: voucher() }));
     ({ wrapper } = await mountApp("/erp/accounting/vouchers/v1"));
     const table = wrapper.get("[data-testid=voucher-entries]");
     expect(table.text()).toContain("借方");
@@ -162,7 +167,7 @@ describe("vouchers", () => {
   });
 
   it("buttons come from backend actions", async () => {
-    stubApi(base("bookkeeper", { [`${API}/vouchers/v1`]: voucher({ secondary_actions: [] }) }));
+    stubApi(books({ [`${API}/vouchers/v1`]: voucher({ secondary_actions: [] }) }));
     const { wrapper } = await mountApp("/erp/accounting/vouchers/v1");
     expect(wrapper.find("[data-testid=voucher-action-reverse]").exists()).toBe(false);
     expect(wrapper.find("[data-testid=voucher-action-adjust]").exists()).toBe(false);
@@ -247,7 +252,7 @@ describe("vouchers", () => {
   });
 
   it("entries mode sends debit and credit lines", async () => {
-    const fetchMock = stubApi(base("bookkeeper", { [`POST ${API}/vouchers`]: { result: "v9" }, [`${API}/vouchers/v9`]: voucher({ id: "v9", status: "draft" }) }));
+    const fetchMock = stubApi(books({ [`POST ${API}/vouchers`]: { result: "v9" }, [`${API}/vouchers/v9`]: voucher({ id: "v9", status: "draft" }) }));
     const { wrapper } = await mountApp("/erp/accounting/vouchers/new");
     expect(wrapper.find("[data-testid=simple-form]").exists()).toBe(false);
     await wrapper.get("[data-testid=new-lines-pick-0]").trigger("click");
@@ -270,7 +275,7 @@ describe("vouchers", () => {
 
   it("posting pending actions", async () => {
     const fetchMock = stubApi(
-      base("bookkeeper", {
+      books({
         [`${API}/posting/pending`]: {
           items: [
             {
@@ -375,7 +380,7 @@ describe("vouchers", () => {
 
   it("voucher list filters and links", async () => {
     const fetchMock = stubApi(
-      base("bookkeeper", {
+      books({
         [`${API}/vouchers?limit=50`]: { items: [voucher()], next_cursor: null, create_actions: [{ verb: "create", label: "新增傳票" }] },
         [`${API}/vouchers?period=202611&limit=50`]: { items: [], next_cursor: null },
       }),
@@ -400,7 +405,7 @@ describe("vouchers", () => {
       { value: "202512", label: "2025 年 12 月（後端）" },
     ];
     const fetchMock = stubApi(
-      base("bookkeeper", {
+      books({
         [`${API}/vouchers?period=202513&status=draft&limit=50`]: { items: [voucher({ id: "v5", status: "draft" })], next_cursor: null, periods: PERIODS },
         [`${API}/vouchers?period=202512&status=draft&limit=50`]: { items: [], next_cursor: null, periods: PERIODS },
         "/api/v1/erp/options": { item_types: [], voucher_statuses: [{ value: "draft", label: "草稿（後端）" }, { value: "posted", label: "已過帳（後端）" }] },
@@ -425,7 +430,7 @@ describe("vouchers", () => {
       { value: "202513", label: "2025 年決算調整期（後端）", voucher_date: "2025-12-31" },
     ];
     const fetchMock = stubApi(
-      base("bookkeeper", {
+      books({
         [`${API}/voucher-periods`]: { items: OPTIONS },
         [`POST ${API}/vouchers`]: { result: "v9" },
         [`${API}/vouchers/v9`]: voucher({ id: "v9", status: "draft" }),
@@ -498,7 +503,7 @@ describe("vouchers", () => {
       secondary_actions: [{ verb: "update", label: "修改傳票草稿" }],
     });
     const fetchMock = stubApi(
-      base("bookkeeper", {
+      books({
         [`${API}/voucher-periods`]: { items: OPTIONS },
         [`${API}/vouchers/v7`]: draft,
         [`PATCH ${API}/vouchers/v7`]: { result: "v7" },
@@ -523,7 +528,7 @@ describe("vouchers", () => {
 
   it("opening voucher reverse has a fixed date and no date input", async () => {
     const fetchMock = stubApi(
-      base("bookkeeper", {
+      books({
         [`${API}/vouchers/v1`]: voucher({ secondary_actions: [{ verb: "reverse", label: "沖回", hint: "只能在開帳日沖回（後端）", fixed_date: "2026-11-01" }] }),
         [`POST ${API}/vouchers/v1/reverse`]: { result: "v2" },
       }),
@@ -572,7 +577,7 @@ describe("vouchers", () => {
         { verb: "void", label: "作廢" },
       ],
     });
-    const fetchMock = stubApi(base("bookkeeper", { [`${API}/vouchers/v7`]: draft, [`PATCH ${API}/vouchers/v7`]: { result: "v7" } }));
+    const fetchMock = stubApi(books({ [`${API}/vouchers/v7`]: draft, [`PATCH ${API}/vouchers/v7`]: { result: "v7" } }));
     const { wrapper } = await mountApp("/erp/accounting/vouchers/v7");
     // 應收帳款依科目表要選往來對象，即使這一列目前沒有
     expect(wrapper.find("[data-testid=draft-lines-party-0]").exists()).toBe(true);
@@ -597,7 +602,7 @@ describe("vouchers", () => {
   it("reverse and void ask for a reason with the backend hint", async () => {
     const hint = "不填日期就和原傳票同一天（後端說明）";
     const fetchMock = stubApi(
-      base("bookkeeper", {
+      books({
         [`${API}/vouchers/v1`]: voucher({ secondary_actions: [{ verb: "reverse", label: "沖回", hint }] }),
         [`POST ${API}/vouchers/v1/reverse`]: { result: "v2" },
         [`${API}/vouchers/v8`]: voucher({ id: "v8", status: "draft", secondary_actions: [{ verb: "void", label: "作廢" }] }),
@@ -632,7 +637,7 @@ describe("vouchers", () => {
   it("posting pending shows the backend error on the row", async () => {
     const message = "這筆事件已經不是失敗狀態（後端訊息）";
     stubApi(
-      base("bookkeeper", {
+      books({
         [`${API}/posting/pending`]: {
           items: [
             { event_id: 103, seq: 1, event_type: "purchasing.receipt_posted", doc_kind: "pur_receipt", doc_id: "p1", doc_no: "PR-1", occurred_on: "2026-11-02", code: "account_role_missing", message: "少了科目", attempts: 1, age_days: 2, actions: [{ verb: "retry", label: "重新入帳" }] },

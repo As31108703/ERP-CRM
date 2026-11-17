@@ -172,8 +172,11 @@ export const ERP_NAV: ErpNavItem[] = [
 export interface ErpGroupInfo {
   title: string;
   code: string;
-  /** 可收合的分組：`openFor` 列出的角色預設展開，其他角色預設收合（使用者的選擇記在瀏覽器）。 */
-  collapsible?: { openFor: string[] };
+  /**
+   * 可收合的分組。預設展開與否照後端 view 的 `nav_open_groups`（前端不對照角色），
+   * 使用者自己展開或收合過的記在瀏覽器、以記下的為準。
+   */
+  collapsible?: boolean;
 }
 
 export const ERP_GROUP_LABELS: Record<ErpGroup, ErpGroupInfo> = {
@@ -184,7 +187,7 @@ export const ERP_GROUP_LABELS: Record<ErpGroup, ErpGroupInfo> = {
   manufacturing: { title: "製造", code: "MFG" },
   costing: { title: "成本", code: "CST" },
   money: { title: "收支", code: "MNY" },
-  accounting: { title: "會計", code: "ACC", collapsible: { openFor: ["bookkeeper", "accountant"] } },
+  accounting: { title: "會計", code: "ACC", collapsible: true },
 };
 
 /**
@@ -224,14 +227,6 @@ export function docListPath(kind: string | null | undefined): string | null {
 export function docPath(kind: string, id: string): string | null {
   const base = DOC_PATHS[kind];
   return base ? `${base}/${encodeURIComponent(id)}` : null;
-}
-
-/**
- * 可收合分組的預設：角色在 `openFor` 中就展開。使用者自己展開或收合過的，以記下的選擇為準。
- */
-export function groupDefaultOpen(info: ErpGroupInfo, roles: readonly string[]): boolean {
-  if (!info.collapsible) return true;
-  return roles.some((r) => info.collapsible!.openFor.includes(r));
 }
 
 /**
