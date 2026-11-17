@@ -404,10 +404,8 @@ def test_query_without_issued_at_is_ambiguous(provider: EcpayProvider, stub: Ecp
     assert exc.value.kind == "ambiguous"
 
 
-def test_b2b_not_ready_and_capabilities(provider: EcpayProvider):
-    with pytest.raises(ProviderError) as exc:
-        provider.issue(_request(kind="b2b", buyer_tax_id="12345675"))
-    assert exc.value.kind == "unsupported"
+def test_capabilities(provider: EcpayProvider):
+    # B2B 存證在 Task 6 接上（test_ecpay_b2b.py）
     caps = provider.capabilities()
     assert caps.cancel_for_reissue is False and caps.vendor_member_carrier is True
 

@@ -1,5 +1,8 @@
 """綠界 B2C 電子發票的欄位對應（內部資料結構 ↔ 綠界 `Data`）。綠界的欄位名稱只出現在這裡。
 
+買方有統編的發票（我方 `kind="b2b"`）也走這裡（裁定 T6-b2b-route REVISED、綠界文件的建議，
+見下方「有統編的發票」）；B2B 存證 API 的對應在 `b2b.py`，預設不使用。
+
 開工查證（2026-11-17 查閱，網址都在 developers.ecpay.com.tw，信封與加密見 `client.py`）：
 - 一般開立發票 /7896/ → `/B2CInvoice/Issue`。RelateNumber String(50)、唯一、不可用特殊符號、
   **英文大小寫視為相同**；CarrierType：空＝無載具、`1` 綠界會員載具（CarrierNum 留空，以
@@ -43,6 +46,21 @@
   `provider_allowance_no`；沒有它時無法查詢（回 `unsupported`）。
 - 混合稅別（`9`）只允許應稅＋免稅或應稅＋零稅率，與 Task 3 的 `resolve_tax_type` 一致；文件
   沒有提到負數明細，Task 3 已確保明細不為負。
+
+有統編的發票（Task 6 fix round 1，2026-11-17 重新查閱 /7896/）：
+- CustomerIdentifier 帶買方統編（8 碼數字）；不能捐贈。CustomerName 請帶營業人名稱。
+- Print 依載具：載具空白時只能 `1`（列印，CustomerName、CustomerAddr 必填）；載具 `1`／`2` 時只能
+  `0`；載具 `3` 時 `0` 或 `1`。我方 B2B 沒有載具（Task 3），所以：買方名稱與地址都有、或要紙本
+  時 `Print=1`、不帶載具；否則有 Email 時改用綠界會員載具（`CarrierType=1`、`Print=0`）；兩者
+  都不行就在送出前退回（`b2b_delivery_missing`）。
+- 稅額由我方帶入：`TaxAmount`（選填，「若自行帶入，差距不得超過1元」）送我方的 `tax_amount`。
+  綠界的算法是「應稅品項含稅小計 ÷ 1.05 × 0.05 四捨五入」；我方稅額＝round(未稅 × 5%)，
+  含稅＝未稅＋稅額，兩者的差距不會超過 1 元。
+- 金額照 B2C 的規則：`vat=1`、SalesAmount＝含稅總額（我方 `total_amount`＝未稅＋稅額＋零稅率＋
+  免稅）、ItemAmount 含稅。我方 B2B 明細是各稅別的未稅金額，所以應稅列以「未稅＋稅額」依明細
+  金額比例分攤成含稅金額（零稅率、免稅列不變），ItemPrice＝含稅金額 ÷ 數量。文件寫 `vat=0` 時
+  ItemPrice×ItemCount×1.05＝ItemAmount（含稅），會有分位誤差，所以不用 `vat=0`。
+- 混合稅別 `9`（應稅＋免稅或應稅＋零稅率）與 B2C 相同，可以開。
 
 文件沒寫、待以綠界測試環境確認（`test_ecpay_stage.py` 有對應的情境）：
 - 明細金額 0 元（`ItemAmount=0`，贈品或折扣併完的列）是否接受：文件只要求加總等於
@@ -102,6 +120,11 @@ MSG_QUERY_ALLOWANCE = (
     "沒有綠界的折讓單號，無法向綠界查詢這張折讓。請到綠界廠商後台確認是否已經開立。"
 )
 MSG_NO_ISSUED_AT = "綠界沒有回傳這張發票的開立時間；系統會稍後再查詢。"
+MSG_B2B_DELIVERY = (
+    "有統編的發票要列印時需要買方名稱與地址，不列印時需要買方 Email（綠界會員載具）。"
+    "請補上後再重送。"
+)
+TAXABLE = "1"
 
 
 def _number(value: Decimal) -> int | float:
@@ -160,6 +183,34 @@ def carrier_num(req: IssueRequest) -> str:
     return ""
 
 
+def _gross_amounts(req: IssueRequest) -> list[int]:
+    """有統編的發票：應稅列的未稅金額＋稅額依比例分攤成含稅金額；零稅率、免稅列不變。"""
+    taxable = [i for i, line in enumerate(req.lines) if line.tax_type == TAXABLE]
+    amounts = [line.amount for line in req.lines]
+    if not taxable:
+        return amounts
+    shares = allocate(req.sales_amount + req.tax_amount, [amounts[i] for i in taxable])
+    for i, share in zip(taxable, shares, strict=True):
+        amounts[i] = share
+    return amounts
+
+
+def _with_tax_id(req: IssueRequest, data: dict[str, Any]) -> None:
+    """有統編的發票（我方 `kind="b2b"`）：統編、列印或會員載具、我方的稅額與含稅明細。"""
+    data["CustomerIdentifier"] = req.buyer_tax_id
+    data["Donation"], data["LoveCode"], data["CarrierNum"] = "0", "", ""
+    if req.print_mark or (req.buyer_name and req.buyer_address):
+        if not (req.buyer_name and req.buyer_address):
+            raise ProviderError("rejected", "b2b_delivery_missing", MSG_B2B_DELIVERY)
+        data["Print"], data["CarrierType"] = "1", ""
+    elif req.buyer_email:
+        data["Print"], data["CarrierType"] = "0", CARRIER_TYPES["vendor"]
+    else:
+        raise ProviderError("rejected", "b2b_delivery_missing", MSG_B2B_DELIVERY)
+    data["TaxAmount"] = req.tax_amount
+    data["Items"] = _items(req.lines, _gross_amounts(req))
+
+
 def issue_data(req: IssueRequest) -> dict[str, Any]:
     if req.carrier_type and req.carrier_type not in CARRIER_TYPES:
         raise ProviderError("rejected", "carrier_invalid", MSG_CARRIER)
@@ -183,6 +234,8 @@ def issue_data(req: IssueRequest) -> dict[str, Any]:
         "vat": VAT_INCLUSIVE,
         "Items": _items(req.lines),
     }
+    if req.buyer_tax_id:
+        _with_tax_id(req, data)
     if req.tax_type in ("2", "9"):
         data["ClearanceMark"] = req.customs_clearance_mark or ""
         if req.zero_tax_reason:

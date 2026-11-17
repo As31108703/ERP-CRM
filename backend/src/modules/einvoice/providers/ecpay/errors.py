@@ -21,7 +21,8 @@ from src.platform import http
 
 DUPLICATE_RELATE_NUMBER = "duplicate_relate_number"
 TRANSPORT_PREFIX = "trans_"
-ISSUE_PATHS = frozenset({"/B2CInvoice/Issue"})
+# B2B 開立的重複代碼文件同樣沒有公開，比照 B2C（Task 6）
+ISSUE_PATHS = frozenset({"/B2CInvoice/Issue", "/B2BInvoice/Issue"})
 
 TABLE: dict[str, tuple[Literal["retryable", "rejected"], str]] = {
     # 一般開立發票（7896）、統一編號檢核（32089）：統一編號檢查碼驗證失敗

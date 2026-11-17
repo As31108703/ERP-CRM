@@ -1,7 +1,7 @@
 """綠界替身的 HTTP 服務（只給端對端用）：
 `python -m src.modules.einvoice.providers.ecpay.stub_server --port 8080`。
 
-- `POST /B2CInvoice/<動作>` 交給 `EcpayStub.handle`；
+- `POST /B2CInvoice/<動作>`、`POST /B2BInvoice/<動作>` 交給 `EcpayStub.handle`；
 - `POST /__stub/mode {"mode", "code"?, "message"?}` 切換替身模式。真的 HTTP 服務沒辦法模擬
   「連不上」與「處理完但逾時」：`down` 回 503、`timeout_after_commit` 處理完後回 504
   （正式程式把寫入類的 5xx 當成不知道結果，和逾時相同）。
@@ -38,6 +38,7 @@ def create_app(stub: EcpayStub | None = None) -> FastAPI:
         return {"mode": mode}
 
     @app.post("/B2CInvoice/{action}")
+    @app.post("/B2BInvoice/{action}")
     async def call(action: str, request: Request) -> Response:
         forwarded = httpx.Request(
             "POST", str(request.url), content=await request.body(), headers=request.headers.raw
