@@ -478,10 +478,35 @@ describe("accounting reports", () => {
     await settle();
     expect(callsTo(fetchFn, csvUrl("utf-8-sig"), "GET")).toHaveLength(1);
     expect(wrapper.find("[data-testid=book-export-error]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=book-export-notice]").exists()).toBe(false);
     // 失敗時照登後端的訊息
     await wrapper.get("[data-testid=book-vouchers-csv-big5]").trigger("click");
     await settle();
     expect(callsTo(fetchFn, csvUrl("cp950"), "GET")).toHaveLength(1);
     expect(wrapper.get("[data-testid=book-export-error]").text()).toContain("查詢條件不正確（後端）");
+  });
+
+  it("big5 voucher csv shows the backend notice when characters were replaced", async () => {
+    stubDownload();
+    const journalUrl = `${API}/books/journal?${new URLSearchParams({ from: FIRST, to: today() }).toString()}`;
+    const csvUrl = (encoding: string) => `${API}/exports/vouchers.csv?${new URLSearchParams({ from: FIRST, to: today(), encoding }).toString()}`;
+    const NOTICE = "有 2 個字 Big5 沒有，已換成「？」（後端）";
+    const fetchFn = stubApi(
+      base("owner", {
+        [journalUrl]: { title: "日記簿（後端）", period_label: "", columns: [], rows: [] },
+        [csvUrl("cp950")]: () => new Response(new Blob(["x"]), { status: 200, headers: { "X-Encoding-Replaced": "2", "X-Encoding-Notice": encodeURIComponent(NOTICE) } }),
+        [csvUrl("utf-8-sig")]: file(),
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/accounting/books/journal");
+    await wrapper.get("[data-testid=book-vouchers-csv-big5]").trigger("click");
+    await settle();
+    expect(callsTo(fetchFn, csvUrl("cp950"), "GET")).toHaveLength(1);
+    expect(wrapper.get("[data-testid=book-export-notice]").text()).toBe(NOTICE);
+    expect(wrapper.find("[data-testid=book-export-error]").exists()).toBe(false);
+    // 再下載 UTF-8 版（沒有說明）時提示消失
+    await wrapper.get("[data-testid=book-vouchers-csv]").trigger("click");
+    await settle();
+    expect(wrapper.find("[data-testid=book-export-notice]").exists()).toBe(false);
   });
 });

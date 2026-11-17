@@ -22,6 +22,7 @@ from src.modules.erp.accounting.recon import fees
 from src.modules.erp.accounting.recon.entity import FeeInputPendingRow, PayoutStatementRow
 from src.modules.erp.accounting.recon.reconciliation import month_end
 from src.modules.erp.accounting.vat import input_docs
+from src.modules.erp.accounting.vat import periods as vat_periods
 from src.modules.erp.accounting.voucher import open_items
 from src.modules.erp.accounting.voucher.entity import OpenItemRow, VoucherRow
 from src.modules.erp.accounting.voucher.messages import month_label, yuan
@@ -151,12 +152,17 @@ def _input_step(db: Session, company_id: uuid.UUID, period: str) -> month.StepVi
     )
     if not missing and not pending and not _channels(db, company_id):
         return None
+    # 「去處理」直接開這個月所屬的營業稅期（進項發票頁預設是最近一期，不一定是這個月）
+    link = (
+        f"{INPUT_DOCS_PATH}?vat_period="
+        f"{vat_periods.period_of(month_end(period), input_docs.cycle_of(db, company_id))}"
+    )
     reasons: list[Reason] = []
     if missing:
         reasons.append(
             Reason(
                 f"{month_label(period)}還有 {missing} 張進貨單沒有供應商發票",
-                INPUT_DOCS_PATH,
+                link,
                 required=False,
                 fix="去進項憑證",
             )
@@ -165,7 +171,7 @@ def _input_step(db: Session, company_id: uuid.UUID, period: str) -> month.StepVi
         reasons.append(
             Reason(
                 f"還有 {pending} 筆平台手續費等平台開的發票（進項）連結",
-                INPUT_DOCS_PATH,
+                link,
                 required=False,
                 fix="去進項憑證",
             )

@@ -15,6 +15,7 @@ from sqlmodel import Session
 from src.config.settings import Settings
 from src.core import clock
 from src.modules.erp.accounting.vat import input_docs
+from tests.erp.accounting.closing_helpers import month, step
 from tests.erp.accounting.helpers import (
     ACC,
     EXPENSES,
@@ -138,11 +139,11 @@ def test_match_mismatch_and_not_in_books(acc_owner: AccUser, prod_engine: Engine
     assert _check(owner)["amount_mismatch"] == []
     # 第 3 步提醒對不上的張數
     vat = owner.ok(owner.get(f"{ACC}/vat-periods/11512"))
-    step = next(s for s in vat["steps"] if s["key"] == "input")
+    vat_step = next(s for s in vat["steps"] if s["key"] == "input")
     assert {
         "text": "大平台進項發票有 1 張和帳上對不上",
         "link": "/erp/accounting/input-docs?vat_period=11512",
-    } in step["reasons"]
+    } in vat_step["reasons"]
     # 再匯入同一張：更新資料，不重複
     _import(owner, [[OTHER, "AB10000004", "2026-11-12", 600, 30]])
     [again] = _check(owner)["not_in_books"]
@@ -221,6 +222,13 @@ def test_link_receipt_and_reject(acc_owner: AccUser, prod_engine: Engine, prod_s
     receipt = _receipt(owner, supplier, item, "10")
     consume_all(prod_engine, prod_settings)
     assert _missing(prod_engine, company) == [receipt]
+    # 月結的「進項憑證」提醒：「去處理」直接開這個月所屬的營業稅期
+    input_step = step(month(owner, "202611"), "input_docs")
+    assert input_step["reasons"][0]["text"] == "11 月還有 1 張進貨單沒有供應商發票"
+    assert input_step["fix"] == {
+        "label": "去進項憑證",
+        "to": "/erp/accounting/input-docs?vat_period=11512",
+    }
     _import(
         owner,
         [
