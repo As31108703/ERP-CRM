@@ -3,6 +3,7 @@ import { bookkeepingWordsIn } from "../src/modules/accounting/production/compone
 import { invalidateChart } from "../src/modules/accounting/production/components/useChart";
 import { callsTo, header, mountApp, PROD_HEALTH, resetClient, session, settle, stubApi } from "./authHarness";
 import { json } from "./overviewHarness";
+import { hold } from "./quiet";
 import { ACC_MODULES, C1, MFG_MODULES, roleView } from "./prodHarness";
 import "../src/modules/accounting/production/BooksPage.vue";
 import "../src/modules/accounting/production/ReportsPage.vue";
@@ -315,6 +316,26 @@ describe("accounting reports", () => {
     await settle();
     expect(callsTo(fetchFn, glUrl, "GET")).toHaveLength(1);
     expect(wrapper.get("[data-testid=book-title]").text()).toContain("總分類帳（後端）");
+  });
+
+  it("dashboard shows a loading line, then an empty sentence when the backend gives no cards", async () => {
+    let release: () => void = () => undefined;
+    const gate = hold(new Promise<void>((r) => (release = r)));
+    stubApi(
+      base("sales", {
+        [`${API}/dashboard`]: async () => {
+          await gate;
+          return json(200, { sentences: {}, labels: {} });
+        },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/money/dashboard");
+    expect(wrapper.get("[data-testid=dash-loading]").text()).toBe("讀取中…");
+    expect(wrapper.find("[data-testid=dash-empty]").exists()).toBe(false);
+    release();
+    await settle();
+    expect(wrapper.find("[data-testid=dash-loading]").exists()).toBe(false);
+    expect(wrapper.get("[data-testid=dash-empty]").text()).toBe("目前沒有你可以看的看板數字。");
   });
 
   it("dashboard plain sentences", async () => {

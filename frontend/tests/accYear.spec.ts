@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { bodyOf, callsTo, header, mountApp, PROD_HEALTH, resetClient, session, settle, stubApi } from "./authHarness";
 import { json } from "./overviewHarness";
+import { hold } from "./quiet";
 import { ACC_MODULES, C1, roleView } from "./prodHarness";
 import "../src/modules/accounting/production/YearClosePage.vue";
 import "../src/modules/accounting/production/ArchivesPage.vue";
@@ -281,6 +282,25 @@ describe("recurring vouchers", () => {
     expect(wrapper.find("[data-testid=recurring-create]").exists()).toBe(false);
     expect(wrapper.find("[data-testid=recurring-edit-rc1]").exists()).toBe(false);
     expect(wrapper.find("[data-testid=recurring-archive-rc1]").exists()).toBe(false);
+  });
+
+  it("shows a loading line until the list arrives", async () => {
+    let release: () => void = () => undefined;
+    const gate = hold(new Promise<void>((r) => (release = r)));
+    stubApi(
+      base("bookkeeper", {
+        [`${API}/recurring`]: async () => {
+          await gate;
+          return json(200, { items: [ITEM], create_actions: [] });
+        },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/accounting/recurring");
+    expect(wrapper.get("[data-testid=recurring-loading]").text()).toBe("讀取中…");
+    release();
+    await settle();
+    expect(wrapper.find("[data-testid=recurring-loading]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=recurring-rc1]").exists()).toBe(true);
   });
 
   it("warnings use the notice style, not an alert", async () => {

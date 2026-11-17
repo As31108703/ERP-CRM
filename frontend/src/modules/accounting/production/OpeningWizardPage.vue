@@ -8,6 +8,7 @@ import PageHead from "../../shared/PageHead.vue";
 import AccountPicker from "./components/AccountPicker.vue";
 import { asApiError } from "./components/accountingApi";
 import PlainError from "./components/PlainError.vue";
+import LoadingNote from "./components/LoadingNote.vue";
 import { invalidateChart, loadChart } from "./components/useChart";
 import { fetchOpening, parseAmount, VOUCHER_API, yuan } from "./components/voucherApi";
 import WorkflowCard from "./components/WorkflowCard.vue";
@@ -200,6 +201,7 @@ async function skip(): Promise<void> {
   <div class="ppage" data-testid="page-acc-opening">
     <PageHead code="OPN" title="期初餘額" lead="開始用系統記帳前，把公司現在有多少錢、欠別人多少、別人欠多少記下來，帳才會從正確的起點開始。" />
     <PlainError :error="loadError" testid="opening-load-error" />
+    <LoadingNote v-if="!status && !loadError" testid="opening-loading" />
     <p v-if="notice" class="acc-notice" role="status" data-testid="opening-notice">{{ notice }}</p>
 
     <WorkflowCard v-if="steps.length" title="開帳步驟" :steps="steps" testid="opening-wf" />

@@ -8,6 +8,7 @@ import PageHead from "../../shared/PageHead.vue";
 import { asApiError } from "./components/accountingApi";
 import { actionOf, BK_API, fetchRecurring } from "./components/bookkeeperApi";
 import PlainError from "./components/PlainError.vue";
+import LoadingNote from "./components/LoadingNote.vue";
 import "../../shared/production/erp.css";
 
 /**
@@ -120,6 +121,7 @@ onMounted(load);
   <div class="ppage" data-testid="page-recurring">
     <PageHead code="RECUR" title="定期傳票" lead="每月固定的傳票（例如折舊、房租）：到了設定的日子，系統自動產生一張草稿，確認後再過帳。" />
     <PlainError :error="loadError" testid="recurring-load-error" />
+    <LoadingNote v-if="!data && !loadError" testid="recurring-loading" />
     <p v-if="notice" class="ppage__ok" role="status" data-testid="recurring-ok">{{ notice }}</p>
     <PlainError :error="error" testid="recurring-error" />
 

@@ -10,6 +10,7 @@ import { asApiError } from "./components/accountingApi";
 import AccTableView from "./components/AccTableView.vue";
 import { actionOf, BK_API, fetchVatPeriod, fetchVatPeriods } from "./components/bookkeeperApi";
 import PlainError from "./components/PlainError.vue";
+import LoadingNote from "./components/LoadingNote.vue";
 import { parseAmount, yuan } from "./components/voucherApi";
 import WorkflowCard from "./components/WorkflowCard.vue";
 import "./money/money.css";
@@ -179,6 +180,7 @@ const vatPath = (p: string) => `/erp/accounting/vat/${encodeURIComponent(p)}`;
     <!-- 清單 -->
     <section v-if="!period" class="ppage__section">
       <PlainError :error="listError" testid="vat-list-error" />
+      <LoadingNote v-if="!listLoaded" testid="vat-list-loading" />
       <p v-if="listLoaded && !listError && !periods.length" class="ppage__empty">還沒有營業稅期。</p>
       <ul class="ppage__list" data-testid="vat-periods">
         <li v-for="p in periods" :key="p.period" class="ppage__row">
@@ -193,6 +195,7 @@ const vatPath = (p: string) => `/erp/accounting/vat/${encodeURIComponent(p)}`;
     <!-- 一期 -->
     <template v-else>
       <PlainError :error="loadError" testid="vat-load-error" />
+      <LoadingNote v-if="!data && !loadError" testid="vat-loading" />
       <template v-if="data">
         <section class="ppage__section">
           <p class="vat-head">

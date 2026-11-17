@@ -7,6 +7,7 @@ import { useWorkspaceStore } from "../../../stores/workspace";
 import PageHead from "../../shared/PageHead.vue";
 import { asApiError } from "./components/accountingApi";
 import PlainError from "./components/PlainError.vue";
+import LoadingNote from "./components/LoadingNote.vue";
 import { fetchPayout, RECON_API } from "./components/reconApi";
 import { yuan } from "./components/voucherApi";
 import "./money/money.css";
@@ -97,6 +98,7 @@ onMounted(() => void load());
       <RouterLink to="/erp/accounting/payouts" class="btn">回撥款清單</RouterLink>
     </PageHead>
     <PlainError :error="loadError" testid="payout-load-error" />
+    <LoadingNote v-if="!data && !loadError" testid="payout-loading" />
 
     <template v-if="data">
       <section class="ppage__section">

@@ -6,6 +6,7 @@ import type { ChannelAccountOut, PayoutListItem } from "../../../api/types";
 import PageHead from "../../shared/PageHead.vue";
 import { type AccOption, asApiError } from "./components/accountingApi";
 import PlainError from "./components/PlainError.vue";
+import LoadingNote from "./components/LoadingNote.vue";
 import { fetchChannelAccounts, fetchPayouts, fetchPayoutStatuses } from "./components/reconApi";
 import { yuan } from "./components/voucherApi";
 
@@ -69,6 +70,7 @@ const period = (p: PayoutListItem) => `${p.period_from} ～ ${p.period_to}`;
         </label>
       </form>
       <PlainError :error="error" testid="payouts-error" />
+      <LoadingNote v-if="!loaded" testid="payouts-loading" />
       <p v-if="loaded && !error && !items.length" class="ppage__empty">沒有撥款資料。</p>
       <ul class="ppage__list" data-testid="payouts-list">
         <li v-for="p in items" :key="p.id" class="ppage__row" :data-testid="`payout-row-${p.id}`">

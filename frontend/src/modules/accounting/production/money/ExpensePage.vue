@@ -9,6 +9,7 @@ import DocPage from "../../../shared/production/DocPage.vue";
 import { type AccOption, asApiError, fetchBankAccounts } from "../components/accountingApi";
 import PartyPicker from "../components/PartyPicker.vue";
 import PlainError from "../components/PlainError.vue";
+import LoadingNote from "../components/LoadingNote.vue";
 import { bankLinePrefill } from "../components/reconApi";
 import { parseAmount, todayTaipei, yuan } from "../components/voucherApi";
 import AttachmentInput from "./AttachmentInput.vue";
@@ -291,6 +292,7 @@ const optionText = (c: ExpenseCategory) => (c.explanation ? `${c.label}：${c.ex
   <div class="ppage" data-testid="page-expense">
     <PageHead v-if="isNew" code="EX" title="新增費用" lead="選類別、填金額就好；有發票的話拍張照片一起存。" />
     <PlainError :error="loadError" testid="expense-load-error" />
+    <LoadingNote v-if="!isNew && !doc && !loadError" testid="expense-loading" />
 
     <DocPage v-if="!isNew && doc" :doc="doc" title="費用" :busy="store.busy" @action="(verb) => run(verb, doc?.next_action?.label ?? verb)">
       <template #header>

@@ -10,6 +10,7 @@ import { docPath } from "../../../shared/production/routes";
 import { type AccOption, asApiError, fetchBankAccounts } from "../components/accountingApi";
 import PartyPicker from "../components/PartyPicker.vue";
 import PlainError from "../components/PlainError.vue";
+import LoadingNote from "../components/LoadingNote.vue";
 import { bankLinePrefill } from "../components/reconApi";
 import { parseAmount, todayTaipei, yuan } from "../components/voucherApi";
 import AllocationList from "./AllocationList.vue";
@@ -289,6 +290,7 @@ const allocLink = (a: { doc_kind?: string | null; doc_id?: string | null }) => (
   <div class="ppage" :data-testid="`page-${cfg.testid}`">
     <PageHead v-if="isNew" :code="cfg.code" :title="`新增${cfg.title}`" :lead="cfg.lead" />
     <PlainError :error="loadError" :testid="`${cfg.testid}-load-error`" />
+    <LoadingNote v-if="!isNew && !doc && !loadError" :testid="`${cfg.testid}-loading`" />
 
     <DocPage v-if="!isNew && doc" :doc="doc" :title="cfg.title" :busy="store.busy" @action="(verb) => run(verb, doc?.next_action?.label ?? verb)">
       <template #header>

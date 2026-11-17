@@ -8,6 +8,7 @@ import PageHead from "../../shared/PageHead.vue";
 import { asApiError } from "./components/accountingApi";
 import { fetchMonth, LEDGER_API, taipeiDate } from "./components/ledgerApi";
 import PlainError from "./components/PlainError.vue";
+import LoadingNote from "./components/LoadingNote.vue";
 import WorkflowCard from "./components/WorkflowCard.vue";
 
 /**
@@ -136,6 +137,7 @@ watch(
       <RouterLink to="/erp/accounting/closing" class="btn">所有月份</RouterLink>
     </PageHead>
     <PlainError :error="loadError" testid="close-load-error" />
+    <LoadingNote v-if="!data && !loadError" testid="close-loading" />
     <template v-if="data">
       <section class="ppage__section">
         <p class="close-head">
