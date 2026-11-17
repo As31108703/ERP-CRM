@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { bookkeepingWordsIn } from "../src/modules/accounting/production/components/plainWords";
 import { invalidateChart } from "../src/modules/accounting/production/components/useChart";
-import { callsTo, mountApp, PROD_HEALTH, resetClient, session, settle, stubApi } from "./authHarness";
+import { callsTo, header, mountApp, PROD_HEALTH, resetClient, session, settle, stubApi } from "./authHarness";
 import { json } from "./overviewHarness";
 import { ACC_MODULES, C1, MFG_MODULES, roleView } from "./prodHarness";
 import "../src/modules/accounting/production/BooksPage.vue";
@@ -159,6 +159,43 @@ describe("accounting reports", () => {
     // 欄名、選項都是後端給的
     expect(wrapper.get("[data-testid=report-table] thead").text()).toContain("借方（後端）");
     expect(wrapper.get("[data-testid=tb-basis]").text()).toContain("累計餘額（後端）");
+  });
+
+  it("trial balance page downloads the account balances Excel for the applied periods", async () => {
+    stubDownload();
+    const from = `${today().slice(0, 4)}01`;
+    const balances = (pf: string, pt: string) => `${API}/exports/account-balances.xlsx?${new URLSearchParams({ period_from: pf, period_to: pt }).toString()}`;
+    let fail = false;
+    const fetchFn = stubApi(
+      base("owner", {
+        [tbUrl()]: trial(true),
+        [tbUrl({ from })]: trial(true),
+        [balances(M, M)]: file(),
+        [balances(from, M)]: () =>
+          fail ? json(422, { error: { code: "query_invalid", message: "查詢條件不正確（後端原文）" } }) : new Response(new Blob(["x"]), { status: 200 }),
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/accounting/reports/trial-balance");
+    const button = wrapper.get("[data-testid=tb-account-balances-xlsx]");
+    expect(button.text()).toBe("科目餘額表 Excel");
+    await button.trigger("click");
+    await settle();
+    const calls = callsTo(fetchFn, balances(M, M), "GET");
+    expect(calls).toHaveLength(1);
+    expect(header(calls[0], "X-Company-Id")).toBe(C1);
+    // 改了起始月份並查詢後，下載的是新的期間（和畫面上的報表一致）
+    await wrapper.get("[data-testid=tb-from]").setValue(`${from.slice(0, 4)}-${from.slice(4)}`);
+    await wrapper.get("[data-testid=report-filters]").trigger("submit");
+    await settle();
+    await wrapper.get("[data-testid=tb-account-balances-xlsx]").trigger("click");
+    await settle();
+    expect(callsTo(fetchFn, balances(from, M), "GET")).toHaveLength(1);
+    expect(wrapper.find("[data-testid=report-export-error]").exists()).toBe(false);
+    // 後端拒絕時照登後端的訊息
+    fail = true;
+    await wrapper.get("[data-testid=tb-account-balances-xlsx]").trigger("click");
+    await settle();
+    expect(wrapper.get("[data-testid=report-export-error]").text()).toBe("查詢條件不正確（後端原文）");
   });
 
   it("export links", async () => {

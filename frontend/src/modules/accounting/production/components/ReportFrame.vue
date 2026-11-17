@@ -13,6 +13,7 @@ import "../money/money.css";
  * 四張報表共用的外框：篩選條件（各頁自己的欄位放在 `filters` 插槽）、「匯出 Excel」「匯出 PDF」、
  * 報表名稱與期間、表格與追查。欄名、哪一欄是金額、每列的樣式（段落、小計、合計）都由後端給；
  * 有追查條件的數字可以點，打開組成它的傳票。`query` 是目前套用的條件，變了就重新讀取；匯出也用同一組條件。
+ * 各頁另外的下載按鈕放在 `exports` 插槽，用插槽給的 `download(url, 檔名)` 下載，錯誤訊息和匯出共用一處。
  */
 const props = defineProps<{ kind: ReportKind; query: Query }>();
 const emit = defineEmits<{ apply: [] }>();
@@ -48,11 +49,13 @@ watch(
   { immediate: true },
 );
 
-async function exportAs(format: "xlsx" | "pdf"): Promise<void> {
+async function download(url: string, name: string): Promise<void> {
   exportError.value = "";
-  const url = withQuery(LEDGER_API.report(props.kind), props.query, format);
-  const name = exportName(data.value?.title ?? "", data.value?.period_label ?? "", format);
   exportError.value = (await downloadFile(url, name)) ?? "";
+}
+
+function exportAs(format: "xlsx" | "pdf"): Promise<void> {
+  return download(withQuery(LEDGER_API.report(props.kind), props.query, format), exportName(data.value?.title ?? "", data.value?.period_label ?? "", format));
 }
 
 function openDrill(row: ReportRow, key: string, label: string): void {
@@ -74,6 +77,7 @@ const cellId = (row: ReportRow, key: string) => `report-cell-${row.key}-${key}`;
     <div class="rpt__exports">
       <button type="button" class="btn btn--sm" data-testid="report-xlsx" @click="exportAs('xlsx')">匯出 Excel</button>
       <button type="button" class="btn btn--sm" data-testid="report-pdf" @click="exportAs('pdf')">匯出 PDF</button>
+      <slot name="exports" :download="download" />
     </div>
     <p v-if="exportError" class="ppage__error" role="alert" data-testid="report-export-error">{{ exportError }}</p>
     <PlainError :error="error" testid="report-error" />
