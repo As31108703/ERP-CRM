@@ -154,6 +154,18 @@ describe("accounting shared", () => {
     const docs = wrapper.findAll("[data-testid=plain-error-link]");
     expect(docs.map((l) => l.attributes("href"))).toEqual(["/erp/sales/shipments/s-1"]);
     expect(wrapper.text()).toContain("不認得的單據");
+    // 原因只帶單據種類（月結沒通過的業務草稿）：和工作流程卡片一樣連到那種單據的清單頁
+    await wrapper.setProps({
+      error: new ApiError(409, "close_not_ready", "這個月還不能結帳（後端原文）", null, {
+        reasons: [
+          { text: "還有 1 張出貨單草稿", kind: "sal_shipment" },
+          { text: "還有 1 張不認得的草稿", kind: "nope" },
+        ],
+      }),
+    });
+    const kinds = wrapper.findAll("[data-testid=plain-error-link]");
+    expect(kinds.map((l) => [l.text(), l.attributes("href")])).toEqual([["還有 1 張出貨單草稿", "/erp/sales/shipments"]]);
+    expect(wrapper.text()).toContain("還有 1 張不認得的草稿");
     await wrapper.setProps({ error: null });
     expect(wrapper.find("[data-testid=plain-error]").exists()).toBe(false);
   });

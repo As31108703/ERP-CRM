@@ -4,12 +4,13 @@ import { RouterLink } from "vue-router";
 import type { ApiError } from "../../../../api/client";
 import { erpErrorMessage } from "../../../shared/production/errors";
 import { docPath } from "../../../shared/production/routes";
-import { inAppPath as inApp } from "./links";
+import { inAppPath as inApp, reasonLink } from "./links";
 
 /**
  * 後端錯誤原文照登：後端的 `message` 已經是「發生什麼事、為什麼、怎麼修」，前端不另寫訊息對照表。
  * 文字經 `erpErrorMessage`：回應帶建議等待時間時補上「（約 N 秒後再試）」。
- * `detail.links: [{label, to}]` 與 `detail.reasons: [{text, link}]` 逐一列出，有網址的可以點過去處理。
+ * `detail.links: [{label, to}]` 與 `detail.reasons: [{text, link, kind}]` 逐一列出，有網址的可以點過去處理；
+ * 原因只帶單據種類（`kind`）時和工作流程卡片一樣連到那種單據的清單頁（共用 `reasonLink`）。
  * 連結到業務單據時後端給 `{label, kind, id}`（不給網址），單據頁的網址照 `DOC_PATHS` 組出。
  */
 const props = withDefaults(defineProps<{ error: ApiError | null; testid?: string }>(), { testid: "plain-error" });
@@ -48,7 +49,7 @@ const items = computed<Item[]>(() => {
   if (Array.isArray(reasons)) {
     for (const r of reasons as Record<string, unknown>[]) {
       const text = str(r?.text);
-      if (text) out.push({ text, to: inApp(r.link) });
+      if (text) out.push({ text, to: reasonLink(r) });
     }
   }
   return out;
