@@ -5,6 +5,7 @@ import { bodyOf, callsTo, mountApp, resetClient, settle, stubApi } from "./authH
 import { base, docOut } from "./erpDocHarness";
 import { health, retailBase } from "./erpRetailHarness";
 import { json } from "./overviewHarness";
+import { hold } from "./quiet";
 
 beforeEach(resetClient);
 afterEach(() => {
@@ -80,9 +81,11 @@ describe("SP2A fix wave: DocWorkbench", () => {
           gets += 1;
           const body = docOut("sal_order", "o1", { row_version: gets, lines: [ITEM], next_action: { verb: "confirm", label: "確認訂單" } });
           if (gets === 1) return json(200, body);
-          return new Promise<Response>((resolve) => {
-            release = () => resolve(json(200, body));
-          });
+          return hold(
+            new Promise<Response>((resolve) => {
+              release = () => resolve(json(200, body));
+            }),
+          );
         },
         "PATCH /api/v1/sales/sales-orders/o1": { result: "o1" },
         "POST /api/v1/sales/sales-orders/o1/confirm": { result: "o1" },
@@ -477,7 +480,7 @@ describe("SP2A fix wave: master data", () => {
 
   it("stock fields stay hidden and unsent until the options load", async () => {
     let release: () => void = () => undefined;
-    const pending = new Promise<void>((r) => (release = r));
+    const pending = hold(new Promise<void>((r) => (release = r)));
     const fetchMock = stubApi(
       base("owner", {
         "/api/v1/inventory/items?limit=50": { items: [], next_cursor: null },
@@ -505,7 +508,7 @@ describe("SP2A fix wave: master data", () => {
 
   it("stock fields appear once the options load", async () => {
     let release: () => void = () => undefined;
-    const pending = new Promise<void>((r) => (release = r));
+    const pending = hold(new Promise<void>((r) => (release = r)));
     stubApi(
       base("owner", {
         "/api/v1/inventory/items?limit=50": { items: [], next_cursor: null },
