@@ -101,6 +101,8 @@ const QUIET_MS = 15;
 /**
  * 還有沒被標記為故意卡住的請求，或有換頁在進行。只剩故意卡住的請求時（`inflight <= held`），
  * 自己還有請求沒完成的換頁就是卡在那些請求後面，不算忙。
+ * 換頁等的是在它的脈絡之外送出的卡住請求（例如守衛等一個共用的 promise）時，它名下沒有請求，
+ * 會一直算忙到上限並印出提醒；請改在換頁裡送出那個請求，或對換頁本身呼叫 `hold()`。
  */
 function working(): boolean {
   if (busy.inflight > busy.held) return true;
@@ -131,9 +133,8 @@ export async function quiet(): Promise<void> {
     if (html !== last || active) quietSince = clock();
     still = html === last ? still + 1 : 0;
     last = html;
+    // 只剩故意卡住的請求（以及卡在它後面的換頁）時 `working()` 是 false，同樣由這條結束
     if (round >= 3 && still >= 3 && clock() - quietSince >= QUIET_MS) return;
-    // 只剩故意卡住的請求（以及卡在它後面的換頁）時，畫面多輪不變也算跟上
-    if (round >= 3 && still >= 40 && busy.held > 0 && !working()) return;
   }
   warnLimit();
 }
