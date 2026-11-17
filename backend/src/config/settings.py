@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from typing import Literal, Self
 from urllib.parse import urlsplit
 
@@ -94,6 +95,57 @@ class DatabaseConfig(BaseModel):
     name: str = "erpcrm"
 
 
+# 綠界網址覆寫只能指向本機的測試替身（整合測試與 compose 的 ecpay-stub 服務）
+_ECPAY_STUB_HOSTS = frozenset({"localhost", "127.0.0.1", "ecpay-stub"})
+
+
+class EInvoiceConfig(BaseModel):
+    model_config = _HIDE_INPUT
+
+    # 只給整合測試把綠界網址換成本機替身；正式部署不設定
+    ecpay_base_url_override: str | None = None
+    # 外送 HTTP 請求的逾時（秒）
+    http_timeout_seconds: int = 20
+
+    @field_validator("ecpay_base_url_override")
+    @classmethod
+    def _check_override(cls, value: str | None) -> str | None:
+        if value is None or value.strip() == "":
+            return None
+        try:
+            parts = urlsplit(value.strip())
+            scheme, host = parts.scheme, (parts.hostname or "").casefold()
+        except ValueError:
+            scheme, host = "", ""
+        if scheme not in ("http", "https") or host not in _ECPAY_STUB_HOSTS:
+            # 不帶入輸入值
+            raise ValueError("EINVOICE__ECPAY_BASE_URL_OVERRIDE 只能指向本機的綠界測試替身")
+        return value.strip().rstrip("/")
+
+    @field_validator("http_timeout_seconds")
+    @classmethod
+    def _check_timeout(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("EINVOICE__HTTP_TIMEOUT_SECONDS 至少 1 秒")
+        return value
+
+
+# 模擬模式不接受的環境變數字首（比對前一律轉小寫）：電子發票設定與綠界金鑰相關的變數
+_SIMULATION_FORBIDDEN_PREFIXES = ("einvoice__", "ecpay")
+
+
+def check_simulation_env(mode: str, environ: Mapping[str, str]) -> None:
+    """模擬模式不能帶加值中心相關的環境變數（`EINVOICE__*`、`ECPAY*`，不分大小寫），
+    避免教學環境拿到真實金鑰或對外網址。訊息只列變數名稱，不印出值。"""
+    if mode == "production":
+        return
+    names = sorted(
+        name for name in environ if name.casefold().startswith(_SIMULATION_FORBIDDEN_PREFIXES)
+    )
+    if names:
+        raise ValueError("模擬模式不能設定電子發票或綠界相關的環境變數：" + "、".join(names))
+
+
 def check_production_app(app: AppConfig) -> None:
     """正式模式不接受的 app 設定。訊息只說明「缺少」或「長度不足」，不印出任何設定值。"""
     if app.mode != "production":
@@ -142,6 +194,7 @@ class Settings(BaseSettings):
     app: AppConfig = AppConfig()
     mail: MailConfig = MailConfig()
     database: DatabaseConfig = DatabaseConfig()
+    einvoice: EInvoiceConfig = EInvoiceConfig()
 
     @model_validator(mode="after")
     def _check_production(self) -> Self:

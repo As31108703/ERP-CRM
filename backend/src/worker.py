@@ -21,7 +21,7 @@ from loguru import logger
 from sqlalchemy import Engine
 
 from src import bootstrap
-from src.config.settings import Settings
+from src.config.settings import Settings, check_simulation_env
 from src.core import clock
 from src.core.db import make_engine
 from src.platform import events, jobs, redact
@@ -121,6 +121,8 @@ class _Listener:
 def main() -> None:
     bootstrap.load()
     settings = Settings()
+    # 與 create_app 相同：模擬模式不能帶電子發票／綠界相關的環境變數
+    check_simulation_env(settings.app.mode, os.environ)
     engine = make_engine(settings)
     stop = threading.Event()
 

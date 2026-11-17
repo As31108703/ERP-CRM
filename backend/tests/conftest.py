@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from urllib.parse import unquote, urlsplit, urlunsplit
 
+import httpx
 import psycopg
 import pytest
 from fastapi import APIRouter, Depends, FastAPI, Request
@@ -23,6 +24,7 @@ from src.app import create_app
 from src.config.settings import AppConfig, DatabaseConfig, MailConfig, Settings
 from src.core.problem import Problem
 from src.modules.auth import mailer
+from src.platform import http as outbound_http
 from src.platform.context import CommandContext, HistoryRow
 from src.platform.pipeline import (
     CommandPipeline,
@@ -115,6 +117,28 @@ def _truncate_all(engine: Engine) -> None:
             # （只影響這個交易，需要 superuser，測試資料庫的帳號就是）
             conn.execute(text("SET LOCAL session_replication_role = replica"))
             conn.execute(text(f"TRUNCATE {names} CASCADE"))
+
+
+class DenyTransport(httpx.BaseTransport):
+    """測試預設的外送傳輸層：拒絕一切連線（不做 DNS 查詢），並記下被呼叫幾次。"""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        self.calls += 1
+        raise httpx.ConnectError("測試環境禁止對外連線", request=request)
+
+
+@pytest.fixture(autouse=True)
+def deny_transport() -> Iterator[DenyTransport]:
+    """每個測試預設裝上拒絕連線的傳輸層；需要假回應的測試自己換成 `httpx.MockTransport`。
+    測試結束後還原為原本的傳輸層。"""
+    transport = DenyTransport()
+    previous = outbound_http._transport
+    outbound_http.set_transport_for_tests(transport)
+    yield transport
+    outbound_http.set_transport_for_tests(previous)
 
 
 @pytest.fixture(scope="session")

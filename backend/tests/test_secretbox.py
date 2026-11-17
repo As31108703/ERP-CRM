@@ -40,3 +40,19 @@ def test_purposes_are_separate(prod_settings: Settings):
     assert "ABC1234" not in str(exc.value)
     with pytest.raises(RuntimeError, match="TOTP"):
         totp.decrypt_secret(prod_settings, token)
+
+
+def test_bound_encryption(prod_settings: Settings):
+    purpose = b"test bound"
+    token = secretbox.encrypt_bound(prod_settings, purpose, "秘密值", bind="a|1")
+    assert "秘密值" not in token
+    assert secretbox.decrypt_bound(prod_settings, purpose, token, bind="a|1") == "秘密值"
+    with pytest.raises(secretbox.BindingMismatch) as exc:
+        secretbox.decrypt_bound(prod_settings, purpose, token, bind="b|1")
+    assert "秘密值" not in str(exc.value)
+    # 用途不同解不開；未綁定的密文不能當成綁定的密文
+    with pytest.raises(secretbox.DecryptError):
+        secretbox.decrypt_bound(prod_settings, b"other", token, bind="a|1")
+    plain = secretbox.encrypt_text(prod_settings, purpose, "秘密值")
+    with pytest.raises(secretbox.DecryptError):
+        secretbox.decrypt_bound(prod_settings, purpose, plain, bind="a|1")
