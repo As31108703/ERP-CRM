@@ -7,10 +7,12 @@ from datetime import UTC, date, datetime
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from sqlalchemy import Engine
 from sqlmodel import Session
 
 from src.config.settings import Settings
+from src.core import clock
 from src.modules.einvoice import api
 from src.modules.einvoice.periods import TAIPEI
 from src.modules.einvoice.providers import factory
@@ -20,7 +22,16 @@ from src.modules.einvoice.providers.base import (
     ProviderError,
     VoidRequest,
 )
+from src.modules.einvoice.providers.ecpay import b2b, b2c
+from src.modules.einvoice.providers.ecpay.provider import EcpayProvider
+from src.modules.einvoice.providers.ecpay.stub import (
+    STUB_HASH_IV,
+    STUB_HASH_KEY,
+    STUB_MERCHANT_ID,
+    EcpayStub,
+)
 from src.modules.einvoice.providers.simulated import SimulatedProvider
+from src.platform import http
 from tests.erp.einvoice.helpers import EinvUser, PinnedClock
 from tests.erp.einvoice.test_api import _channel_sale
 from tests.erp.helpers import SALES_ORDERS, SHIPMENTS, add_member
@@ -132,13 +143,21 @@ def test_cancel_reissue_links_and_callback(
     old = o.invoice_of(rid)
     assert (old["kind"], old["buyer_tax_id"]) == ("b2b", TAX_IDS[1])
     bad = o.cancel_reissue(
-        old["id"], {"reason": "統編打錯", "corrections": {"buyer_tax_id": "12345678"}}
+        old["id"],
+        {
+            "reason": "統編打錯",
+            "buyer_contacted": True,
+            "corrections": {"buyer_tax_id": "12345678"},
+        },
     )
     assert error(bad) == (422, "payload_invalid")
     assert error(o.cancel_reissue(old["id"], {"corrections": {}})) == (422, "reason_required")
-    res = o.cancel_reissue(
-        old["id"], {"reason": "統編打錯", "corrections": {"buyer_tax_id": TAX_IDS[2]}}
-    )
+    fix = {"reason": "統編打錯", "corrections": {"buyer_tax_id": TAX_IDS[2]}}
+    # B2B 註銷重開同樣要先聯絡買方（修正回合 M-8）
+    res = o.cancel_reissue(old["id"], fix)
+    assert error(res) == (422, "payload_invalid")
+    assert res.json()["error"]["message"] == "作廢 B2B 發票前，請先聯絡買方取回或確認作廢"
+    res = o.cancel_reissue(old["id"], {**fix, "buyer_contacted": True})
     assert res.status_code == 200, res.text
     assert o.invoice(old["id"])["status"] == "cancel_pending"
     o.run_jobs()
@@ -317,3 +336,49 @@ def test_rejected_void_restores_invoice(einv_owner: EinvUser, monkeypatch: pytes
     inv = o.invoice(dep_inv["id"])
     assert (inv["status"], inv["last_error_code"]) == ("issued", "SIM_REFUSED")
     assert o.events_of("invoice.voided") == []
+
+
+def test_tax_id_invoice_void_and_allowance_use_b2c_api(
+    einv_owner: EinvUser, monkeypatch: pytest.MonkeyPatch
+):
+    """T5／T6 合併點：有統編的發票（kind=b2b）在綠界走 B2C API，折讓、折讓作廢與作廢也都走 B2C
+    端點，不碰 B2B 存證 API。"""
+    o = einv_owner
+    monkeypatch.setattr(clock, "utcnow", lambda: tpe(2026, 11, 5))
+    o.login()
+    stub = EcpayStub()
+    http.set_transport_for_tests(stub.transport())
+    provider = EcpayProvider(
+        o.app_settings,
+        environment="test",
+        merchant_id=STUB_MERCHANT_ID,
+        hash_key=SecretStr(STUB_HASH_KEY),
+        hash_iv=SecretStr(STUB_HASH_IV),
+    )
+    with factory.override(lambda _cid, _env: provider):
+        o.ready_einvoice()
+        shipment, rid = o.sell(buyer_tax_id=TAX_IDS[1], buyer=BUYER)
+        o.run_jobs()
+        inv = o.invoice_of(rid)
+        assert (inv["status"], inv["kind"]) == ("issued", "b2b")
+        res = o.manual_allowance(inv["id"], 1000)  # B2B 單價是未稅：折讓 1,000 + 稅 50
+        assert res.status_code == 200, res.text
+        allowance_id = res.json()["result"]
+        o.run_jobs()
+        allowance = o.allowance_row(allowance_id)
+        assert (allowance["status"], allowance["total"]) == ("issued", 1050)
+        assert allowance["provider_allowance_no"]
+        assert o.void_allowance(allowance_id).status_code == 200
+        o.run_jobs()
+        assert o.allowance_row(allowance_id)["status"] == "voided"
+        o.return_shipment(shipment, "1")  # 同期整筆退回 → 作廢
+        o.run_jobs()
+    assert o.invoice(inv["id"])["status"] == "voided"
+    [sent_allowance] = stub.data_of(b2c.ALLOWANCE)
+    assert sent_allowance["InvoiceNo"] == inv["number"]
+    assert sent_allowance["AllowanceAmount"] == 1050
+    assert len(stub.data_of(b2c.ALLOWANCE_INVALID)) == 1
+    [sent_void] = stub.data_of(b2c.INVALID)
+    assert sent_void["InvoiceNo"] == inv["number"]
+    for path in (b2b.ISSUE, b2b.INVALID, b2b.ALLOWANCE, b2b.CANCEL_ALLOWANCE):
+        assert stub.data_of(path) == [], path

@@ -2,7 +2,6 @@
 原發票還沒開出時等待（裁定 R-13）與撤回（裁定 R-14）、訂金扣抵拆成訂金發票的折讓（裁定 R-24）、
 自動折讓的尾差與超額（裁定 R-31）。"""
 
-import uuid
 from datetime import UTC, datetime
 
 import pytest
@@ -11,6 +10,8 @@ from sqlalchemy import Engine, text
 from src.config.settings import Settings
 from src.modules.einvoice import issuing
 from src.modules.einvoice.periods import TAIPEI
+from src.modules.einvoice.providers.base import ProviderAck, ProviderError, VoidRequest
+from src.modules.einvoice.providers.simulated import SimulatedProvider
 from tests.erp.einvoice.helpers import EinvUser, PinnedClock
 from tests.erp.helpers import SALES_ORDERS, SALES_RETURNS, SHIPMENTS, erp_ctx
 from tests.prod_helpers import error
@@ -246,6 +247,17 @@ def test_auto_allowance_rounding_and_excess(einv_owner: EinvUser):
         30,
         "queued",
     )
+    # 尾差後的單價跟著金額重算（修正回合 M-2）
+    [line] = o.rows(
+        "SELECT * FROM einvoice_allowance_line WHERE allowance_id = :a", a=str(second["id"])
+    )
+    assert (line["amount"], line["tax"]) == (600, 30)
+    assert line["qty"] * line["unit_price_minor"] == line["amount"] * 100
+    # 剩餘額已經是 0、又來 1 元的尾差：沒有東西可以折讓，不建立（修正回合 M-1）
+    one = {**CONTENT, "net": 1, "tax": 0, "total": 1}
+    one["lines"] = [{**CONTENT["lines"][0], "amount": 1}]
+    o.make_request("adjustment", one, source_kind="sales_return", original_request_id=sale)
+    assert len(o.allowances_of(inv["id"])) == 2
     too_much = {**CONTENT, "net": 10, "tax": 0, "total": 10}
     too_much["lines"] = [{**CONTENT["lines"][0], "amount": 10}]
     adj = o.make_request(
@@ -256,4 +268,192 @@ def test_auto_allowance_rounding_and_excess(einv_owner: EinvUser):
     assert "這張發票還能折讓 0 元" in third["last_error_message"]
     [request] = o.rows("SELECT status FROM evt_invoice_request WHERE id = :r", r=adj)
     assert request["status"] == "accepted"
-    assert uuid.UUID(str(third["id"]))
+
+
+def _adjust(o: EinvUser, sale: int, lines: list[dict], net: int, tax: int) -> int:
+    content = {**CONTENT, "lines": lines, "net": net, "tax": tax, "total": net + tax}
+    return o.make_request(
+        "adjustment", content, source_kind="sales_return", original_request_id=sale
+    )
+
+
+def _line(amount: int, tax_type: str = "taxable", item: object = "x") -> dict:
+    return {**CONTENT["lines"][0], "amount": amount, "tax_type": tax_type, "item_id": item}
+
+
+def test_negative_rows_on_allowance_path(einv_owner: EinvUser):
+    """裁定 R-12（修正回合 M-9）：退回裡的平台折扣負數列（`item_id` 空白）併入同稅別的列，明細
+    都是正數、合計等於銷貨部分；併完不是正數時建立 rejected，請求照樣接手、不拋錯。"""
+    o = einv_owner
+    o.ready_einvoice()
+    content = {**CONTENT, "lines": [_line(1050, item=None), _line(1050, item=None)]}
+    content |= {"net": 2000, "tax": 100, "total": 2100}
+    sale = o.make_request("sale", content)
+    o.run_jobs()
+    inv = o.invoice_of(sale)
+    _adjust(
+        o, sale, [_line(630, item=None), _line(420, item=None), _line(-105, item=None)], 900, 45
+    )
+    [allowance] = o.allowances_of(inv["id"])
+    lines = o.rows(
+        "SELECT * FROM einvoice_allowance_line WHERE allowance_id = :a ORDER BY seq",
+        a=str(allowance["id"]),
+    )
+    assert all(x["amount"] > 0 and x["tax"] >= 0 for x in lines)
+    assert sum(x["amount"] for x in lines) == allowance["amount"] == 900
+    assert sum(x["tax"] for x in lines) == allowance["tax_amount"] == 45
+    assert allowance["status"] == "queued"
+    # 應稅部分併完是負的（免稅部分是正的，整筆仍是正數）→ rejected，不拋錯
+    adj = _adjust(
+        o, sale, [_line(50, item=None), _line(-100, item=None), _line(200, "exempt")], 150, 0
+    )
+    rejected = o.allowances_of(inv["id"])[1]
+    assert (rejected["status"], rejected["last_error_code"]) == ("rejected", "negative_lines")
+    [request] = o.rows("SELECT status FROM evt_invoice_request WHERE id = :r", r=adj)
+    assert request["status"] == "accepted"
+
+
+def test_tax_only_remainder_does_not_raise(einv_owner: EinvUser):
+    """修正回合 M-3：扣完訂金後銷貨部分是未稅 0、稅額 1：開一列只有稅額的折讓，不讓過帳失敗。"""
+    o = einv_owner
+    o.ready_einvoice()
+    sale = o.make_request("sale", CONTENT)
+    o.run_jobs()
+    inv = o.invoice_of(sale)
+    _adjust(o, sale, [_line(1)], 0, 1)
+    [allowance] = o.allowances_of(inv["id"])
+    assert (allowance["status"], allowance["amount"], allowance["tax_amount"]) == ("queued", 0, 1)
+    [line] = o.rows(
+        "SELECT * FROM einvoice_allowance_line WHERE allowance_id = :a", a=str(allowance["id"])
+    )
+    assert (line["amount"], line["tax"]) == (0, 1)
+
+
+def test_rejected_auto_allowance_return_can_be_voided(einv_owner: EinvUser):
+    """裁定 R-14 補充（修正回合 I-1）：退回產生的折讓全部是確定沒開出的 rejected 時，退回單可以
+    作廢；那些紀錄改成 withdrawn、不計入已折讓金額。"""
+    o = einv_owner
+    o.ready_einvoice()
+    shipment, rid = o.sell_qty(10500, "10")
+    o.run_jobs()
+    inv = o.invoice_of(rid)
+    assert o.manual_allowance(inv["id"], 1050).status_code == 200
+    ret = o.return_shipment(shipment, "3")
+    _manual, auto = o.allowances_of(inv["id"])
+    assert (auto["status"], auto["last_error_code"], auto["needs_query"]) == (
+        "rejected",
+        "allowance_exceeds",
+        False,
+    )
+    res = o.verb(SALES_RETURNS, ret, "void", {"reason": "金額打錯"})
+    assert res.status_code == 200, res.text
+    auto = o.allowance_row(auto["id"])
+    assert auto["status"] == "withdrawn"
+    [request] = _adjustment_requests(o)
+    assert request["status"] == "withdrawn"
+    # 有一筆可能已開出（rejected + needs_query）時仍然不能撤回
+    ret2 = o.return_shipment(shipment, "2")
+    _m, _w, pending = o.allowances_of(inv["id"])
+    with o.engine.begin() as conn:
+        conn.execute(
+            text("UPDATE einvoice_allowance SET needs_query = true WHERE id = :i"),
+            {"i": pending["id"]},
+        )
+    res = o.verb(SALES_RETURNS, ret2, "void", {"reason": "金額打錯"})
+    assert error(res) == (409, "invoice_in_progress")
+
+
+def test_return_waits_for_deposit_invoice_reissue(einv_owner: EinvUser):
+    """修正回合 I-2：扣抵過的訂金發票正在註銷重開時整筆退回：什麼都不建立（不略過、不建成退件）；
+    新的訂金發票開出後，出貨發票作廢、新的訂金發票開出折讓。"""
+    o = einv_owner
+    o.ready_einvoice()
+    order = o.sale_order()
+    assert o.verb(SALES_ORDERS, order, "set_deposit", {"total": 1050}).status_code == 200
+    o.run_jobs()
+    [deposit] = o.rows("SELECT * FROM sal_deposit")
+    old_dep = o.invoice_of(deposit["request_id"])
+    shipment = o.ship(order)
+    o.run_jobs()
+    [row] = o.rows("SELECT sale_request_id FROM sal_shipment WHERE id = :s", s=shipment)
+    sale_inv = o.invoice_of(int(row["sale_request_id"]))
+    res = o.cancel_reissue(old_dep["id"], {"reason": "買方名稱打錯", "corrections": {}})
+    assert res.status_code == 200, res.text
+    o.return_shipment(shipment, "1")
+    assert o.voids_of(sale_inv["id"]) == []
+    assert o.allowances_of(old_dep["id"]) == []
+    assert _adjustment_requests(o)[0]["status"] == "accepted"
+    o.run_jobs()
+    old_row, new_dep = o.invoices_of(deposit["request_id"])
+    assert (old_row["status"], new_dep["status"]) == ("cancelled", "issued")
+    assert o.invoice(sale_inv["id"])["status"] == "voided"
+    assert o.allowances_of(old_dep["id"]) == []
+    [allowance] = o.allowances_of(new_dep["id"])
+    assert (allowance["status"], allowance["amount"], allowance["tax_amount"]) == (
+        "issued",
+        1000,
+        50,
+    )
+
+
+def test_rejected_cancel_wakes_waiting_return(
+    einv_owner: EinvUser, monkeypatch: pytest.MonkeyPatch
+):
+    """修正回合 M-4：註銷中過帳的退回在等新發票；註銷被退件、發票回到已開立後照樣處理。"""
+    o = einv_owner
+    o.ready_einvoice()
+    shipment, rid = o.sell()
+    o.run_jobs()
+    inv = o.invoice_of(rid)
+
+    def refuse(self: SimulatedProvider, req: VoidRequest) -> ProviderAck:
+        raise ProviderError("rejected", "SIM_REFUSED", "模擬情境：加值中心退回這次註銷。")
+
+    monkeypatch.setattr(SimulatedProvider, "cancel_for_reissue", refuse)
+    assert o.cancel_reissue(inv["id"], {"reason": "品名打錯", "corrections": {}}).status_code == 200
+    o.return_shipment(shipment, "1")
+    assert o.voids_of(inv["id"])[0]["kind"] == "cancel"
+    assert len(o.voids_of(inv["id"])) == 1
+    o.run_jobs()
+    cancel, void = o.voids_of(inv["id"])
+    assert (cancel["status"], void["kind"], void["status"]) == ("rejected", "void", "done")
+    assert o.invoice(inv["id"])["status"] == "voided"
+
+
+def test_void_after_deadline_becomes_allowance(
+    einv_owner: EinvUser, monkeypatch: pytest.MonkeyPatch
+):
+    """修正回合 M-7：期末最後一天排入的作廢到下一期才送出 → 不送作廢，依當下日期改開全額折讓。"""
+    o = einv_owner
+    clk = PinnedClock(monkeypatch, tpe(2026, 12, 31, 23, 0))
+    o.login()
+    o.ready_einvoice()
+    shipment, rid = o.sell()
+    o.run_jobs()
+    inv = o.invoice_of(rid)
+    ret = o.return_shipment(shipment, "1")
+    [void] = o.voids_of(inv["id"])
+    assert void["status"] == "queued"
+    sent: list[str] = []
+    real_void = SimulatedProvider.void
+
+    def track(self: SimulatedProvider, req: VoidRequest) -> ProviderAck:
+        sent.append(req.number)
+        return real_void(self, req)
+
+    monkeypatch.setattr(SimulatedProvider, "void", track)
+    clk.set(tpe(2027, 1, 1, 1, 0), o)
+    o.run_jobs()
+    assert sent == []
+    [void] = o.voids_of(inv["id"])
+    assert (void["status"], void["last_error_code"]) == ("withdrawn", "void_deadline_passed")
+    assert o.invoice(inv["id"])["status"] == "issued"
+    [allowance] = o.allowances_of(inv["id"])
+    assert (allowance["status"], allowance["total"], allowance["period"]) == (
+        "issued",
+        10500,
+        "11602",
+    )
+    assert o.doc(SALES_RETURNS, ret)["adjustment_label"] == (
+        f"已開折讓單 {allowance['allowance_number']}"
+    )

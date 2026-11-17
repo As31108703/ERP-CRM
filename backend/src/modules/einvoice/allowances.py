@@ -5,8 +5,9 @@
   - 手動（`auto=False`）→ 422 `allowance_exceeds`「這張發票還能折讓 {剩餘:,} 元，這次要折讓
     {本次:,} 元」；發票不是已開立 → 409 `allowance_not_allowed`。
   - 退回自動產生（`auto=True`，在子專案 2 過帳的同一個交易內）不拋錯（裁定 R-31）：超過的金額
-    不超過每個稅別 1 元時扣到剛好等於剩餘額（尾差）；超過更多、或發票已不能折讓時建立
-    `rejected` 的折讓並寫白話原因，等人處理。
+    不超過每個稅別 1 元時扣到剛好等於剩餘額（尾差，單價跟著重算）；剩餘額已是 0、或金額本來就是
+    0 時不建立（沒有東西可以折讓）；超過更多、或發票已不能折讓時建立 `rejected` 的折讓並寫白話
+    原因，等人處理。
   折讓單號 `next_doc_no(ctx, "AL", 今天)`（例如 `AL-202611-0001`，14 字），存證期限先以建立時間
   計算，開立後以開立時間重算。
 - 明細：`amount` 是未稅額、`tax` 是稅額（MIG G0401）。
@@ -76,6 +77,7 @@ VOID_ALLOWANCE_KIND = "einvoice.void_allowance"
 DOC_CODE = "AL"
 ISSUED_STATUSES = ("issued", "stored")
 UNCONFIRMED = "allowance_unconfirmed"
+VOID_UNCONFIRMED = "allowance_void_unconfirmed"
 MSG_EXCEEDS = "這張發票還能折讓 {remaining:,} 元，這次要折讓 {requested:,} 元"
 MSG_EXCEEDS_AUTO = (
     "這張發票還能折讓 {remaining:,} 元，這次退回要折讓 {requested:,} 元，系統沒有開出折讓單。"
@@ -88,6 +90,10 @@ MSG_NOT_ISSUED_AUTO = (
 MSG_UNCONFIRMED = (
     "送出折讓後沒有收到加值中心的回應，也無法向加值中心查詢這張折讓。"
     "請到加值中心的廠商後台確認是否已經開立，確認前不要重送。"
+)
+MSG_VOID_UNCONFIRMED = (
+    "送出折讓作廢後沒有收到加值中心的回應，也無法向加值中心查詢結果。"
+    "請到加值中心的廠商後台確認這張折讓是否已經作廢；還沒作廢的話再作廢一次。"
 )
 MSG_ZERO = "折讓金額要大於 0 元"
 MSG_LINES = "折讓明細的格式不正確"
@@ -146,10 +152,10 @@ def request_lines(content: dict[str, Any], deposits: list[dict[str, Any]]) -> li
     out: list[AllowanceLine] = []
     for code, goal in targets.items():
         group = [line for line in netted if _line_code(line) == code]
-        if goal <= 0:
+        if goal <= 0 and (code != "1" or amounts.taxable_tax <= 0):
             continue
         if not group:
-            group = [{"description": DEFAULT_DESCRIPTION, "qty": "1", "amount": goal}]
+            group = [{"description": DEFAULT_DESCRIPTION, "qty": "1", "amount": max(goal, 1)}]
         shares = allocate(goal, [max(int(line["amount"]), 0) for line in group])
         taxes = allocate(amounts.taxable_tax, shares) if code == "1" else [0] * len(shares)
         for line, share, tax in zip(group, shares, taxes, strict=True):
@@ -252,13 +258,16 @@ def _touch(ctx: CommandContext, row: EinvoiceAllowanceRow) -> None:
 
 
 def _clamp(lines: list[AllowanceLine], excess: int) -> None:
-    """自動折讓的尾差：從金額大的列扣掉 `excess` 元（未稅額）。"""
-    for line in sorted(lines, key=lambda x: -(x.amount + x.tax)):
-        take = min(line.amount, excess)
-        line.amount -= take
-        excess -= take
-        if excess <= 0:
-            break
+    """自動折讓的尾差：從金額大的列扣掉 `excess` 元（先扣未稅額，不夠再扣稅額），並重算單價。"""
+    for field in ("amount", "tax"):
+        for line in sorted(lines, key=lambda x: -(x.amount + x.tax)):
+            if excess <= 0:
+                break
+            take = min(getattr(line, field), excess)
+            setattr(line, field, getattr(line, field) - take)
+            excess -= take
+    for line in lines:
+        line.qty, line.unit_price_minor = _unit_price(line.amount, line.qty)
 
 
 def create_allowance(
@@ -274,8 +283,9 @@ def create_allowance(
     reason: str | None,
     auto: bool = False,
     problem: Rejected | None = None,
-) -> uuid.UUID:
-    """建立折讓並排入開立（見模組說明）；`problem` 不是 None 時直接建為 `rejected`。"""
+) -> uuid.UUID | None:
+    """建立折讓並排入開立（見模組說明）；`problem` 不是 None 時直接建為 `rejected`。自動折讓
+    沒有東西可以折讓（金額是 0，或扣掉尾差後是 0）時不建立，回 None。"""
     locked = issuing.lock_invoice(ctx, inv.id)
     if locked is None:
         raise Problem(404, "record_missing", "找不到這張發票")
@@ -285,6 +295,8 @@ def create_allowance(
         problem = Rejected("invoice_not_issued", MSG_NOT_ISSUED_AUTO)
     total = amount + tax_amount
     if problem is None and total <= 0:
+        if auto:
+            return None
         raise Problem(422, "payload_invalid", MSG_ZERO)
     remaining = adjust.remaining_allowable(ctx.db, locked)
     if problem is None and total > remaining:
@@ -297,9 +309,12 @@ def create_allowance(
                 detail={"remaining": remaining, "requested": total},
             )
         if excess <= max(len({line.tax_type for line in lines}), 1):
+            if remaining <= 0:
+                return None  # 尾差而已，已經沒有可以折讓的金額
             _clamp(lines, excess)
-            amount -= excess
-            total = remaining
+            amount = sum(line.amount for line in lines)
+            tax_amount = sum(line.tax for line in lines)
+            total = amount + tax_amount
         else:
             problem = Rejected(
                 "allowance_exceeds", MSG_EXCEEDS_AUTO.format(remaining=remaining, requested=total)
@@ -547,7 +562,9 @@ def _reports_adjustment(ctx: CommandContext, inv: EinvoiceRow, row: EinvoiceAllo
     sale_void = ctx.db.execute(
         select(EinvoiceVoidRow.id)
         .where(
-            EinvoiceVoidRow.company_id == company_id, EinvoiceVoidRow.request_id == row.request_id
+            EinvoiceVoidRow.company_id == company_id,
+            EinvoiceVoidRow.request_id == row.request_id,
+            EinvoiceVoidRow.status != "withdrawn",
         )
         .limit(1)
     ).first()
@@ -559,6 +576,7 @@ def _reports_adjustment(ctx: CommandContext, inv: EinvoiceRow, row: EinvoiceAllo
         .where(
             EinvoiceAllowanceRow.company_id == company_id,
             EinvoiceAllowanceRow.request_id == row.request_id,
+            EinvoiceAllowanceRow.status != "withdrawn",
         )
         .order_by(EinvoiceAllowanceRow.created_at, EinvoiceAllowanceRow.id)  # type: ignore[arg-type]
     ).all()

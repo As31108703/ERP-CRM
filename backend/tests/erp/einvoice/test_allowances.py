@@ -2,11 +2,12 @@
 折讓作廢後剩餘額回復、折讓送出沒有回應時的處理、沒有折讓時間時查詢補上。"""
 
 import threading
+import time
 import uuid
 from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import Engine
+from sqlalchemy import Engine, text
 from sqlmodel import Session
 
 from src.config.settings import Settings
@@ -16,9 +17,11 @@ from src.modules.einvoice.entity import EinvoiceRow
 from src.modules.einvoice.providers.base import (
     AllowanceRequest,
     AllowanceResult,
+    ProviderAck,
     ProviderError,
     ProviderRef,
     ProviderStatus,
+    VoidAllowanceRequest,
 )
 from src.modules.einvoice.providers.simulated import SimulatedProvider
 from tests.erp.einvoice.helpers import EinvUser
@@ -87,10 +90,32 @@ def _create(
         )
 
 
+def _wait_for_lock_waiter(engine: Engine, seconds: float = 20) -> bool:
+    """等到資料庫裡有另一個連線正在等資料列鎖（另一個執行緒已經卡在鎖發票列）。"""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        with engine.connect() as conn:
+            waiting = conn.execute(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity "
+                    "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                )
+            ).scalar_one()
+        if waiting:
+            return True
+        time.sleep(0.05)
+    return False
+
+
 def test_concurrent_allowances_cannot_exceed(
-    einv_owner: EinvUser, prod_engine: Engine, prod_settings: Settings
+    einv_owner: EinvUser,
+    prod_engine: Engine,
+    prod_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
 ):
-    """Review Focus 5：剩 1,000 元，兩個執行緒同時各折讓 600 → 一個成功、一個 422（鎖發票列）。"""
+    """Review Focus 5：剩 1,000 元，兩個執行緒同時各折讓 600 → 一個成功、一個 422（鎖發票列）。
+    先拿到鎖的執行緒在算剩餘額時停下，直到另一個執行緒確實卡在同一張發票的鎖上才繼續提交，
+    保證兩者重疊（不是碰巧依序執行）。"""
     o = einv_owner
     company = o.ready_einvoice()
     _shipment, rid = o.sell([100000])
@@ -98,6 +123,16 @@ def test_concurrent_allowances_cannot_exceed(
     invoice_id = uuid.UUID(str(o.invoice_of(rid)["id"]))
     barrier = threading.Barrier(2)
     outcomes: list[str] = []
+    first = threading.Lock()
+    overlapped: list[bool] = []
+    real = adjust.remaining_allowable
+
+    def gated(db: Session, inv: EinvoiceRow) -> int:
+        if first.acquire(blocking=False):
+            overlapped.append(_wait_for_lock_waiter(prod_engine))
+        return real(db, inv)
+
+    monkeypatch.setattr(adjust, "remaining_allowable", gated)
 
     def worker() -> None:
         barrier.wait()
@@ -112,7 +147,9 @@ def test_concurrent_allowances_cannot_exceed(
         t.start()
     for t in threads:
         t.join(timeout=60)
+    assert overlapped == [True]
     assert sorted(outcomes) == ["422:allowance_exceeds", "ok"]
+    monkeypatch.setattr(adjust, "remaining_allowable", real)
     [row] = o.allowances_of(invoice_id)
     assert row["total"] == 600
     with Session(prod_engine) as db:
@@ -237,3 +274,36 @@ def test_allowance_date_from_provider_query(einv_owner: EinvUser, monkeypatch: p
     )
     [ref] = refs
     assert ref.provider_allowance_no == "2026110300000001"
+
+
+def test_void_allowance_unconfirmed_goes_manual(
+    einv_owner: EinvUser, monkeypatch: pytest.MonkeyPatch
+):
+    """修正回合 M-6：折讓作廢沒有回應、查詢又不支援 → 不一直重試；折讓回到已開立並寫上
+    `allowance_void_unconfirmed`，請人到加值中心確認。"""
+    o = einv_owner
+    o.ready_einvoice()
+    _shipment, rid = o.sell([105000])
+    o.run_jobs()
+    res = o.manual_allowance(o.invoice_of(rid)["id"], 210)
+    allowance_id = res.json()["result"]
+    o.run_jobs()
+
+    def no_answer(self: SimulatedProvider, req: VoidAllowanceRequest) -> ProviderAck:
+        raise ProviderError("ambiguous", "TIMEOUT", "連線逾時，沒有收到回應")
+
+    def cannot_query(self: SimulatedProvider, ref: ProviderRef) -> ProviderStatus:
+        raise ProviderError("unsupported", "allowance_query_unavailable", "沒有折讓單號")
+
+    monkeypatch.setattr(SimulatedProvider, "void_allowance", no_answer)
+    monkeypatch.setattr(SimulatedProvider, "query", cannot_query)
+    assert o.void_allowance(allowance_id).status_code == 200
+    o.run_jobs("einvoice.void_allowance")
+    assert o.allowance_row(allowance_id)["status"] == "void_pending"
+    o.make_due()
+    o.run_jobs("einvoice.void_allowance")
+    row = o.allowance_row(allowance_id)
+    assert (row["status"], row["last_error_code"]) == ("issued", "allowance_void_unconfirmed")
+    assert "廠商後台確認" in row["last_error_message"]
+    [job] = [j for j in o.jobs_of("einvoice.void_allowance")]
+    assert job["status"] == "done"

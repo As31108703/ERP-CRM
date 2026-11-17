@@ -24,7 +24,8 @@
   折讓單號）時不重送，記為 `allowance_unconfirmed` 等人確認（見 `allowances`）。綠界回了折讓
   單號但沒有時間時以該單號查詢時間。系統命令 `einvoice.job.allowance`。
 - `einvoice.void_allowance`（`max_attempts=48`）`{company_id, allowance_id, generation, reason}`：
-  作廢折讓；`query` 查到已作廢就當成完成。系統命令 `einvoice.job.void_allowance`。
+  作廢折讓；`query` 查到已作廢就當成完成；查詢不支援時不再重試，折讓回到已開立並記為
+  `allowance_void_unconfirmed` 等人確認。系統命令 `einvoice.job.void_allowance`。
 
 工作屬於某家公司，系統命令一律經 `JobContext.run_system`（公司固定為工作所屬的公司）。
 """
@@ -470,6 +471,11 @@ def _void_allowance_call(
         try:
             found = provider.query(_ref(inv, row))
         except ProviderError as err:
+            if err.kind == "unsupported":
+                # 查不到也不能確定有沒有作廢：轉人工確認（折讓回到已開立並寫上原因），不再重試
+                return ProviderError(
+                    "rejected", allowances.VOID_UNCONFIRMED, allowances.MSG_VOID_UNCONFIRMED
+                )
             return _as_ambiguous(err)
         if found.found and found.voided:
             return ProviderAck(None)

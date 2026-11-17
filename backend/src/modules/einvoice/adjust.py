@@ -6,7 +6,7 @@
   發票在同一期（雙月期）才能作廢；公司按月申報營業稅（`vat_cycle == "monthly"`）時另需同一個月。
   公司沒有啟用會計時視為按雙月申報（裁定 R-28：`accounting.settings.get` 沒有設定列會拋錯）。
   這個規則也用在註銷重開。
-- `remaining_allowable(db, inv)`：發票含稅總額減去仍然有效的折讓（作廢的不算；被退件的不算，
+- `remaining_allowable(db, inv)`：發票含稅總額減去仍然有效的折讓（作廢、撤回的不算；被退件的不算，
   但沒有確定結果、可能已經開出的 `rejected` + `needs_query` 仍然算，寧可少折讓也不超過）。
 - `decide(db, inv, adjustment_total, now)`：本次調整等於剩餘可折讓額、而且可以作廢 → `void`；
   否則 `allowance`。
@@ -38,9 +38,9 @@ class VoidCheck:
 
 
 def live_allowances_filter():  # type: ignore[no-untyped-def]
-    """仍然有效（計入已折讓金額）的折讓：沒有作廢，也不是確定沒有開出的退件。"""
+    """仍然有效（計入已折讓金額）的折讓：沒有作廢、沒有撤回，也不是確定沒有開出的退件。"""
     return (
-        EinvoiceAllowanceRow.status != "voided",
+        EinvoiceAllowanceRow.status.not_in(("voided", "withdrawn")),  # type: ignore[attr-defined]
         or_(
             EinvoiceAllowanceRow.status != "rejected",
             EinvoiceAllowanceRow.needs_query.is_(True),  # type: ignore[attr-defined]

@@ -13,7 +13,8 @@
   一律回已接手（原發票還沒開出時先不建立任何東西，等原發票開立，裁定 R-13；以請求 id 冪等：
   已有作廢或折讓帶著它的 id 時直接回已接手）；`platform_periodic`（Task 7）在那之前回
   `accepted=False`。
-- `withdraw` 調整請求（裁定 R-14）：還沒有任何作廢或折讓帶著它的 id（仍在等原發票）→
+- `withdraw` 調整請求（裁定 R-14 與其補充，`adjustments.withdraw`）：還沒有任何作廢或折讓帶著
+  它的 id（仍在等原發票）、或全部都是確定沒有開出的 `rejected`（這些改成 `withdrawn`）→
   `withdrawn`；否則 `too_late`（子專案 2 顯示「折讓或作廢正在處理中」）。
 - `withdraw` 其他請求：目標請求為 `original_request_id`（沒有時是請求本身）；依 id 順序以
   `FOR UPDATE` 鎖住它的發票：沒有發票、或都是 `draft|queued|rejected`（已撤回的略過）→
@@ -110,7 +111,7 @@ class EInvoiceRequestHandler:
         target = request.original_request_id or request.id
         original = ctx.db.get(InvoiceRequestRow, target)
         if original is not None and original.kind == "adjustment":
-            return "too_late" if adjustments.has_records(ctx, target) else "withdrawn"
+            return adjustments.withdraw(ctx, target)
         rows = list(
             ctx.db.execute(
                 select(EinvoiceRow)

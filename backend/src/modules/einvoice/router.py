@@ -12,9 +12,9 @@
   訂金已扣抵到出貨發票的訂金發票 409 `invoice_void_deposit_applied`（裁定 R-30）；
   `adjust.can_void` 不行 409 `void_not_allowed`，`detail = {reason, alternative: {kind:
   "allowance", label: "改開全額折讓單"}}`；B2B 沒有 `buyer_contacted: true` 422 `payload_invalid`。
-- `POST …/invoices/{id}/cancel-reissue {reason, corrections: {buyer_tax_id?, buyer_name?,
-  buyer_email?, buyer_address?, carrier_type?, carrier_id?, npoban?}}`
-  （`einvoice.cancel_reissue`）：規則同作廢（`can_void`）。
+- `POST …/invoices/{id}/cancel-reissue {reason, buyer_contacted?, corrections: {buyer_tax_id?,
+  buyer_name?, buyer_email?, buyer_address?, carrier_type?, carrier_id?, npoban?}}`
+  （`einvoice.cancel_reissue`）：規則同作廢（`can_void`；B2B 同樣要 `buyer_contacted: true`）。
 - `POST …/invoices/{id}/allowances {reason, lines: [{description, qty, unit_price_minor,
   tax_type}]}`（`einvoice.allowance.create`，`source_kind = "manual"`）：超過剩餘可折讓額 422
   `allowance_exceeds`。
@@ -201,10 +201,13 @@ def void_invoice(ctx: CommandContext, body: dict[str, Any], rid: str, version: i
 
 
 def cancel_reissue(ctx: CommandContext, body: dict[str, Any], rid: str, version: int | None) -> str:
-    _only(body, {"reason", "corrections"})
+    _only(body, {"reason", "corrections", "buyer_contacted"})
     reason = _reason(body)
     inv = _invoice(ctx, rid, version)
     _require_voidable(ctx, inv)
+    if inv.kind == "b2b" and body.get("buyer_contacted") is not True:
+        # 註銷（或加值中心不支援時改送的作廢）同樣要先聯絡買方（規格 §5.6、§10 F8）
+        raise _invalid(MSG_B2B_CONTACT)
     corrections = voiding.validate_corrections(ctx, inv, body.get("corrections"))
     voiding.request(ctx, inv, kind="cancel", reason=reason, corrections=corrections, note=True)
     return str(inv.id)

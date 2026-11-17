@@ -2,26 +2,33 @@
 
 - `process(ctx, request) -> bool`：在子專案 2 過帳的同一個交易（`accept`）或原發票開立的交易
   （`process_waiting`）內執行，**不拋錯**（資料問題建立 `rejected` 的折讓等人處理，裁定 R-31）。
-  1. 原開立請求（`original_request_id`）的發票（最新一張，不含已撤回、已註銷）還沒有號碼
-     （`queued`、`issuing`、被暫停、被退件或註銷重開中）→ 什麼都不建立，回 False 等原發票開立
-     （裁定 R-13）。原請求因訂金涵蓋整張出貨而沒有發票（裁定 R-20）時，銷貨發票的部分是 0。
+  1. 要用到的發票——原開立請求（`original_request_id`）的發票與 `deposit_applied` 每筆訂金
+     請求的發票（各取最新一張，不含已撤回、已註銷）——只要有一張還沒有號碼、或正在處理
+     （`queued`、`issuing`、被暫停、被退件、註銷或作廢中）→ 整筆什麼都不建立，回 False，等
+     那張發票開出或回到已開立（裁定 R-13；訂金發票同樣等待，修正回合 I-2，絕不略過或建成
+     退件）。原請求因訂金涵蓋整張出貨而沒有發票（裁定 R-20）時，銷貨發票的部分是 0。
   2. 銷貨發票的部分＝請求金額扣掉 `deposit_applied`（裁定 R-24，與 `invoice_amounts` 同一套扣法）。
      `adjust.decide`：等於剩餘可折讓額且可以作廢 → 建立作廢紀錄（`einvoice_void`，`request_id`
      是這筆調整請求）；否則建立折讓（`source_kind = "sales_return"`、`source_id` 是退回單）。
   3. 每筆 `deposit_applied[i]` 在它的訂金發票上開一張折讓（不作廢：子專案 2 收到訂金發票作廢會
      沖回整筆訂金）。
   所有要用到的發票依 id 順序先鎖住（FOR UPDATE）再建立。
-- `process_waiting(ctx, inv)`：開立請求的發票開出號碼時（`issuing.record_issued`，含註銷重開的
-  新發票），找出等待這張發票的調整請求（`status = accepted`、還沒有任何作廢或折讓帶著它的 id），
-  依請求順序以**當下**的日期逐筆處理。
-- `has_records(ctx, request_id)`：這筆請求是否已經建立了作廢或折讓（撤回時用，裁定 R-14）。
+- `process_waiting(ctx, inv)`：發票開出號碼時（`issuing.record_issued`，含註銷重開的新發票）、
+  或註銷被退件回到已開立時，找出等待這張發票的調整請求並依請求順序以**當下**的日期逐筆處理：
+  銷貨發票找 `original_request_id` 是它的請求，訂金發票找 `deposit_applied` 含它的請求；
+  只處理 `status = accepted` 而且還沒有任何有效紀錄的請求。
+- `has_records(ctx, request_id)`：這筆請求是否已經建立了作廢或折讓（撤回的紀錄不算）。
+- `withdraw(ctx, request_id)`（裁定 R-14 與其補充）：沒有紀錄 → `withdrawn`；紀錄全部是確定沒有
+  開出的 `rejected`（`needs_query = false`）→ 把它們改成 `withdrawn`、回 `withdrawn`；否則
+  `too_late`。先依 id 順序鎖發票，再鎖紀錄。
 """
 
-from typing import Any
+from typing import Any, Literal
 
+from sqlalchemy import text
 from sqlmodel import select
 
-from src.modules.einvoice import adjust, allowances, voiding
+from src.modules.einvoice import adjust, allowances, issuing, voiding
 from src.modules.einvoice.api import _covered
 from src.modules.einvoice.entity import EinvoiceAllowanceRow, EinvoiceRow, EinvoiceVoidRow
 from src.modules.einvoice.request_mapping import Rejected, invoice_amounts
@@ -30,22 +37,52 @@ from src.platform.context import CommandContext
 
 SOURCE_KIND = "sales_return"
 REASON = "銷貨退回 {doc_no}"
-# 還沒有號碼、之後可能開出：等待
-_WAIT_STATUSES = ("draft", "queued", "issuing", "rejected", "cancel_pending")
+WITHDRAWN = "withdrawn"
+# 還沒有號碼或正在處理、之後會開出或回到已開立：等待
+_WAIT_STATUSES = ("draft", "queued", "issuing", "rejected", "cancel_pending", "void_pending")
 _GONE_STATUSES = ("withdrawn", "cancelled")
+_RECORD_MODELS = (EinvoiceVoidRow, EinvoiceAllowanceRow)
+
+
+def _records(ctx: CommandContext, request_id: int, *, lock: bool = False) -> list[Any]:
+    company_id = ctx.require_workspace().id
+    out: list[Any] = []
+    for model in _RECORD_MODELS:
+        stmt = (
+            select(model)
+            .where(
+                model.company_id == company_id,  # type: ignore[attr-defined]
+                model.request_id == request_id,  # type: ignore[attr-defined]
+                model.status != WITHDRAWN,  # type: ignore[attr-defined]
+            )
+            .order_by(model.id)  # type: ignore[attr-defined]
+        )
+        if lock:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        out.extend(ctx.db.execute(stmt).scalars())
+    return out
 
 
 def has_records(ctx: CommandContext, request_id: int) -> bool:
-    company_id = ctx.require_workspace().id
-    for model in (EinvoiceVoidRow, EinvoiceAllowanceRow):
-        found = ctx.db.execute(
-            select(model.id)  # type: ignore[attr-defined]
-            .where(model.company_id == company_id, model.request_id == request_id)  # type: ignore[attr-defined]
-            .limit(1)
-        ).first()
-        if found is not None:
-            return True
-    return False
+    return bool(_records(ctx, request_id))
+
+
+def withdraw(ctx: CommandContext, request_id: int) -> Literal["withdrawn", "too_late"]:
+    records = _records(ctx, request_id)
+    if not records:
+        return "withdrawn"
+    for invoice_id in sorted({r.invoice_id for r in records}):
+        issuing.lock_invoice(ctx, invoice_id)
+    records = _records(ctx, request_id, lock=True)
+    if any(r.status != "rejected" or r.needs_query for r in records):
+        return "too_late"
+    for r in records:
+        r.status = WITHDRAWN
+        r.updated_at = ctx.now
+        r.row_version += 1
+        ctx.db.add(r)
+    ctx.db.flush()
+    return "withdrawn"
 
 
 def _latest_invoice(ctx: CommandContext, request_id: int) -> EinvoiceRow | None:
@@ -62,15 +99,12 @@ def _latest_invoice(ctx: CommandContext, request_id: int) -> EinvoiceRow | None:
     ).scalar_one_or_none()
 
 
-def _lock_all(ctx: CommandContext, invoices: list[EinvoiceRow]) -> None:
-    from src.modules.einvoice import issuing
-
-    for invoice_id in sorted({inv.id for inv in invoices}):
-        issuing.lock_invoice(ctx, invoice_id)
+def _waiting(inv: EinvoiceRow | None) -> bool:
+    return inv is None or inv.number is None or inv.status in _WAIT_STATUSES
 
 
 def process(ctx: CommandContext, request: InvoiceRequestRow) -> bool:
-    """處理一筆調整請求；回 False 表示還在等原發票開立（見模組說明）。"""
+    """處理一筆調整請求；回 False 表示還在等發票開立（見模組說明）。"""
     if request.original_request_id is None:
         return False
     original = ctx.db.get(InvoiceRequestRow, request.original_request_id)
@@ -83,14 +117,20 @@ def process(ctx: CommandContext, request: InvoiceRequestRow) -> bool:
     sale_inv = _latest_invoice(ctx, original.id)
     if sale_inv is None and not _covered(original):
         return False
-    if sale_inv is not None and (sale_inv.status in _WAIT_STATUSES or sale_inv.number is None):
+    if sale_inv is not None and _waiting(sale_inv):
         return False
     deposit_invs: list[tuple[EinvoiceRow, dict[str, Any]]] = []
     for dep in deposits:
         dep_inv = _latest_invoice(ctx, int(dep["request_id"]))
-        if dep_inv is not None and dep_inv.number is not None:
-            deposit_invs.append((dep_inv, dep))
-    _lock_all(ctx, [inv for inv in [sale_inv] if inv is not None] + [i for i, _ in deposit_invs])
+        if dep_inv is None or _waiting(dep_inv):
+            return False
+        deposit_invs.append((dep_inv, dep))
+    invoices = [inv for inv in [sale_inv] if inv is not None] + [i for i, _ in deposit_invs]
+    for invoice_id in sorted({inv.id for inv in invoices}):
+        issuing.lock_invoice(ctx, invoice_id)
+    # 鎖住後再確認一次（lock_invoice 讀回最新的值）
+    if any(_waiting(inv) for inv in invoices):
+        return False
     reason = REASON.format(doc_no=request.source_doc_no)
     if sale_inv is not None:
         _sale_part(ctx, request, sale_inv, content, deposits, reason)
@@ -150,22 +190,41 @@ def _sale_part(
     )
 
 
+_WAITING_FOR_DEPOSIT = text(
+    "SELECT id FROM evt_invoice_request "
+    "WHERE company_id = :c AND kind = 'adjustment' AND status = 'accepted' "
+    "AND content -> 'deposit_applied' @> CAST(:dep AS jsonb) ORDER BY id"
+)
+
+
 def process_waiting(ctx: CommandContext, inv: EinvoiceRow) -> None:
-    """原發票開出號碼後，處理等待它的調整請求（裁定 R-13）。"""
-    if inv.request_id is None or inv.request_kind != "sale":
+    """發票開出（或回到已開立）後，處理等待它的調整請求（裁定 R-13、修正回合 I-2）。"""
+    if inv.request_id is None:
         return
-    waiting = list(
-        ctx.db.execute(
-            select(InvoiceRequestRow)
-            .where(
-                InvoiceRequestRow.company_id == inv.company_id,
-                InvoiceRequestRow.kind == "adjustment",
-                InvoiceRequestRow.original_request_id == inv.request_id,
-                InvoiceRequestRow.status == "accepted",
-            )
-            .order_by(InvoiceRequestRow.id)  # type: ignore[arg-type]
-        ).scalars()
-    )
-    for request in waiting:
-        if not has_records(ctx, request.id):
+    if inv.request_kind == "sale":
+        ids = list(
+            ctx.db.execute(
+                select(InvoiceRequestRow.id)
+                .where(
+                    InvoiceRequestRow.company_id == inv.company_id,
+                    InvoiceRequestRow.kind == "adjustment",
+                    InvoiceRequestRow.original_request_id == inv.request_id,
+                    InvoiceRequestRow.status == "accepted",
+                )
+                .order_by(InvoiceRequestRow.id)  # type: ignore[arg-type]
+            ).scalars()
+        )
+    elif inv.request_kind == "deposit":
+        dep = f'[{{"request_id": {int(inv.request_id)}}}]'
+        ids = [
+            int(r)
+            for r in ctx.db.execute(
+                _WAITING_FOR_DEPOSIT, {"c": inv.company_id, "dep": dep}
+            ).scalars()
+        ]
+    else:
+        return
+    for request_id in ids:
+        request = ctx.db.get(InvoiceRequestRow, request_id)
+        if request is not None and not has_records(ctx, request_id):
             process(ctx, request)

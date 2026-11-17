@@ -7,11 +7,13 @@
   （`queued`），發票改成 `void_pending`／`cancel_pending`，排入 `einvoice.void`／
   `einvoice.cancel`（payload 只有 id 與世代，`dedup_key` 含世代）。
 - `begin`：先鎖發票、再鎖作廢紀錄（與命令同一個順序）；紀錄不是 `queued|issuing` 或世代不符 →
-  `skip`；`needs_query` → `query`（不算一次送出）；否則 `issuing`、`attempts + 1`、
-  `needs_query = true` → `send`。
+  `skip`；`needs_query` → `query`（不算一次送出）；要送出時已過發票的作廢期限 → 不送出
+  （`void_deadline_passed`：退回觸發的改為 `withdrawn` 並重新判斷成折讓，使用者的改為
+  `rejected`），回 `skip`；否則 `issuing`、`attempts + 1`、`needs_query = true` → `send`。
 - `finish`：成功 → `record_done`；`retryable` → 紀錄回到 `queued`；`ambiguous` → 維持
   `issuing`、`needs_query`；`rejected|unsupported` → 紀錄 `rejected`、發票回到原本的
-  `issued`（有 `stored_at` 時 `stored`），錯誤訊息寫在作廢紀錄與發票上。
+  `issued`（有 `stored_at` 時 `stored`），錯誤訊息寫在作廢紀錄與發票上，並喚醒等待這張發票
+  的退回（`adjustments.process_waiting`）。
 - `record_done`（作廢日是記錄當下的臺灣日期）：
   - 作廢：發票 `voided`、事件 `invoice.voided`；訂金發票回呼 `invoice_voided`；由退回
     （`adjustment` 請求）觸發時回呼 `invoice_adjusted(調整請求, "voided", 號碼, 日期)` 與
@@ -63,6 +65,8 @@ CORRECTION_KEYS = (
     "npoban",
 )
 _TEXT_MAX = 200
+DEADLINE_PASSED = "void_deadline_passed"
+MSG_DEADLINE_PASSED = "已經過了這張發票的作廢期限（跨期），沒有送出作廢；請改開全額折讓單。"
 
 
 def job_key(kind: str, void_id: uuid.UUID, generation: int, attempt: int, step: str) -> str:
@@ -173,7 +177,7 @@ def begin(ctx: CommandContext, void_id: uuid.UUID, generation: int) -> str:
     pair = _lock_pair(ctx, void_id)
     if pair is None:
         return issuing.SKIP
-    _inv, row = pair
+    inv, row = pair
     if row.send_generation != generation or row.status not in ("queued", "issuing"):
         return issuing.SKIP
     if row.needs_query:
@@ -182,12 +186,54 @@ def begin(ctx: CommandContext, void_id: uuid.UUID, generation: int) -> str:
             _touch(ctx, row)
             ctx.db.flush()
         return issuing.QUERY
+    if inv.void_deadline_at is not None and ctx.now > inv.void_deadline_at:
+        _deadline_passed(ctx, inv, row)
+        return issuing.SKIP
     row.status = "issuing"
     row.attempts += 1
     row.needs_query = True
     _touch(ctx, row)
     ctx.db.flush()
     return issuing.SEND
+
+
+def _restore(ctx: CommandContext, inv: EinvoiceRow, row: EinvoiceVoidRow) -> None:
+    """作廢或註銷沒有完成：發票回到原本的已開立狀態，等待它的退回重新處理（修正回合 M-4）。"""
+    if inv.status != PENDING[row.kind]:
+        return
+    inv.status = "stored" if inv.stored_at is not None else "issued"
+    inv.last_error_code = row.last_error_code
+    inv.last_error_message = row.last_error_message
+    issuing.touch(ctx, inv)
+    ctx.db.flush()
+    from src.modules.einvoice import adjustments
+
+    adjustments.process_waiting(ctx, inv)
+
+
+def _deadline_passed(ctx: CommandContext, inv: EinvoiceRow, row: EinvoiceVoidRow) -> None:
+    """送出前已過作廢期限（例如期末申請、加值中心不通、重試到下一期，修正回合 M-7）：不送出。
+    由退回觸發的作廢改為 `withdrawn` 並依當下日期重新判斷（改開全額折讓）；使用者的作廢或註銷
+    改為 `rejected`，請人改開折讓。發票回到已開立。"""
+    row.needs_query = False
+    row.last_error_code = DEADLINE_PASSED
+    row.last_error_message = MSG_DEADLINE_PASSED
+    row.status = "withdrawn" if row.request_id is not None else "rejected"
+    _touch(ctx, row)
+    ctx.db.flush()
+    _restore(ctx, inv, row)
+    if row.request_id is not None:
+        from src.modules.einvoice import adjustments
+        from src.modules.erp.invoice_requests import InvoiceRequestRow
+
+        # `_restore` 已經喚醒等待這張發票的退回；這筆還沒有紀錄時（例如不是銷貨發票）再處理一次
+        request = ctx.db.get(InvoiceRequestRow, row.request_id)
+        if (
+            request is not None
+            and request.status == "accepted"
+            and not adjustments.has_records(ctx, request.id)
+        ):
+            adjustments.process(ctx, request)
 
 
 def to_void_request(inv: EinvoiceRow, row: EinvoiceVoidRow) -> VoidRequest:
@@ -225,13 +271,10 @@ def finish(
         row.needs_query = needs_query
         row.last_error_code = outcome.code
         row.last_error_message = issuing.mask(ctx, outcome.message)
-        if status == "rejected" and inv.status == PENDING[row.kind]:
-            inv.status = "stored" if inv.stored_at is not None else "issued"
-            inv.last_error_code = row.last_error_code
-            inv.last_error_message = row.last_error_message
-            issuing.touch(ctx, inv)
         _touch(ctx, row)
         ctx.db.flush()
+        if status == "rejected":
+            _restore(ctx, inv, row)
     _note(ctx, inv, before)
     return str(row.id)
 
