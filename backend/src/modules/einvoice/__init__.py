@@ -3,5 +3,9 @@
 - `module`：匯入時的登記（ModuleSpec、建立公司的掛鉤 `"einvoice.settings"`、稽核目標名詞）；
 - `entity`：資料列（設定、字軌、發票與明細、折讓、作廢與註銷、通路發票模式、試開、平台提醒）；
 - `periods`：發票期別（民國年＋雙數月）、存證期限與作廢期限（臺灣時區）；
-- `providers`：加值中心轉接器的介面、模擬加值中心與工廠。
+- `providers`：加值中心轉接器的介面、模擬加值中心與工廠；
+- `request_mapping`、`handler`：子專案 2 發票請求 → 發票（處理器在 `module` 匯入時註冊）；
+- `issuing`、`jobs`、`events`：送出工作（開始 → 呼叫加值中心 → 記錄結果）、存證查詢、回呼子專案 2
+  與事件 `invoice.issued`；
+- `api`、`router`：給其他子專案的唯讀介面與發票狀態查詢的 HTTP。
 """

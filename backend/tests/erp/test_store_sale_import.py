@@ -337,6 +337,7 @@ def test_split_by_date_and_payments(owner: ErpUser, prod_engine: Engine):
     assert [e["occurred_on"].isoformat() for e in events] == [yesterday, today.isoformat()]
 
 
+@pytest.mark.usefixtures("without_einvoice_hooks")
 def test_invoices_registered_via_hook(owner: ErpUser, prod_engine: Engine, hook: _Hook):
     store, _tea, _main = _setup(owner)
     cookie = owner.item("手工餅乾", barcode=COOKIE, sale_price_minor=12000)

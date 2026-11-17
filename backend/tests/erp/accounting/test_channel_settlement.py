@@ -75,6 +75,7 @@ def _voucher_count(engine: Engine) -> int:
         return int(conn.execute(text("SELECT count(*) FROM acc_voucher")).scalar_one())
 
 
+@pytest.mark.usefixtures("without_einvoice_hooks")
 def test_monthly_settlement_writes_invoice_request(
     acc_owner: AccUser, prod_engine: Engine, prod_settings: Settings
 ):

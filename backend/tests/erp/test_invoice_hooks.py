@@ -115,6 +115,7 @@ def test_list_masks_buyer(owner: ErpUser, prod_engine: Engine, prod_settings: Se
     assert enc not in owner.get("/api/v1/erp/invoice-requests").text
 
 
+@pytest.mark.usefixtures("without_einvoice_hooks")
 def test_pending_without_handler(owner: ErpUser, prod_engine: Engine, prod_settings: Settings):
     company_id = owner.ready()
     source = uuid.uuid4()

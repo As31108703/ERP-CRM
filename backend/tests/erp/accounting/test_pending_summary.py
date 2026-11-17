@@ -67,6 +67,7 @@ def summary(engine: Engine, company: str) -> pending_summary.PendingSummary:
         return api.pending_summary(db, uuid.UUID(company))
 
 
+@pytest.mark.usefixtures("without_einvoice_hooks")
 def test_summary_counts(acc_owner: AccUser, prod_engine: Engine, prod_settings: Settings):
     """情境第 7 步：46 張待確認、銀行未比對 0、11 月已結帳、11512 期尚未準備。"""
     company = setup_books(acc_owner)

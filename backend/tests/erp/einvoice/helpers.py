@@ -14,6 +14,7 @@ from src.modules.erp import invoice_requests
 from src.platform import jobs, pipeline
 from src.platform.context import CommandContext
 from tests.erp.accounting.helpers import AccUser
+from tests.erp.helpers import SALES_ORDERS
 from tests.erp.system_helpers import EMIT
 
 SELLER = {
@@ -118,3 +119,79 @@ class EinvUser(AccUser):
                 .one()
             )
         return dict(row)
+
+    # --- Task 3 ------------------------------------------------------------------------
+
+    def rows(self, sql: str, **params: Any) -> list[dict[str, Any]]:
+        with self.engine.connect() as conn:
+            return [dict(r._mapping) for r in conn.execute(text(sql), params)]
+
+    def sale_order(
+        self, lines_minor: list[int] | None = None, *, confirm: bool = True, **fields: Any
+    ) -> str:
+        """建立商品、客戶與庫存，下一張含稅訂單（每個商品數量 1，單價依 `lines_minor`，
+        預設一列 10,500 元），回傳訂單 id。`fields` 是訂單的其他表頭欄位（載具、買方等）；
+        沒給買方時帶買方 Email（B2C 發票可以用會員載具交付）。"""
+        tag = uuid.uuid4().hex[:6]
+        main = self.main_warehouse()
+        customer = self.create_customer(f"客戶{tag}")
+        lines = []
+        for i, minor in enumerate(lines_minor or [1050000]):
+            item = self.item(f"商品{tag}-{i}", sale_price_minor=minor)
+            self.stock(item, main, "100")
+            lines.append({"item_id": item, "qty": "1", "unit_price_minor": minor})
+        fields.setdefault("buyer", {"email": "buyer@example.com"})
+        body = {"customer_id": customer, "lines": lines, "price_includes_tax": True, **fields}
+        order = self.create_doc(SALES_ORDERS, body)
+        if confirm:
+            res = self.verb(SALES_ORDERS, order, "confirm")
+            assert res.status_code == 200, res.text
+        return order
+
+    def sell(self, lines_minor: list[int] | None = None, **fields: Any) -> tuple[str, int]:
+        """下訂單並出貨，回傳（出貨單 id, 開立請求 id）。"""
+        shipment = self.ship(self.sale_order(lines_minor, **fields))
+        [row] = self.rows("SELECT sale_request_id FROM sal_shipment WHERE id = :s", s=shipment)
+        return shipment, int(row["sale_request_id"])
+
+    def invoices_of(self, request_id: int) -> list[dict[str, Any]]:
+        return self.rows(
+            "SELECT * FROM einvoice WHERE request_id = :r ORDER BY created_at, id", r=request_id
+        )
+
+    def invoice_of(self, request_id: int) -> dict[str, Any]:
+        [row] = self.invoices_of(request_id)
+        return row
+
+    def lines_of(self, invoice_id: uuid.UUID | str) -> list[dict[str, Any]]:
+        return self.rows(
+            "SELECT * FROM einvoice_line WHERE invoice_id = :i ORDER BY seq", i=str(invoice_id)
+        )
+
+    def events_of(self, event_type: str) -> list[dict[str, Any]]:
+        return self.rows(
+            "SELECT * FROM evt_business_event WHERE event_type = :t ORDER BY id", t=event_type
+        )
+
+    def jobs_of(self, kind: str) -> list[dict[str, Any]]:
+        return self.rows("SELECT * FROM bg_job WHERE kind = :k ORDER BY id", k=kind)
+
+    def make_due(self) -> None:
+        """讓退避中的工作立刻可以再執行（測試不等真的時間過去）。"""
+        with self.engine.begin() as conn:
+            conn.execute(
+                text(
+                    "UPDATE bg_job SET run_after = '2000-01-01T00:00:00Z' "
+                    "WHERE status IN ('queued', 'failed')"
+                )
+            )
+
+    def set_einvoice(self, **fields: Any) -> None:
+        """直接改電子發票設定的欄位（例如 `auto_issue=False`）。"""
+        assert self.company_id is not None
+        sets = ", ".join(f"{k} = :{k}" for k in fields)
+        with self.engine.begin() as conn:
+            conn.execute(
+                text(f"UPDATE einvoice_setting SET {sets} WHERE company_id = :c"),
+                {**fields, "c": self.company_id},
+            )
