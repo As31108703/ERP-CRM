@@ -1,15 +1,26 @@
 """綠界轉接器（細部設計 §5.2、§5.12）：B2C 的開立、作廢、折讓、折讓作廢、查詢、手機條碼與
-捐贈碼驗證（Task 4）；B2B 與字軌在 Task 6 加入。
+捐贈碼驗證（Task 4）；B2B 存證與字軌（Task 6，查證結果見 `b2b.py`、`tracks.py`）。
 
 - **只在正式模式建構**：`settings.app.mode != "production"` 時拋 `RuntimeError`（Review
   Focus 4），模擬模式在任何情況下都不會連到綠界。
 - `from_db` 在建構時就讀出特店編號與金鑰（送出工作在呼叫加值中心前會關掉讀取的資料庫連線）。
-- 欄位對應只在 `b2c.py`；這裡只決定呼叫哪支 API、是不是寫入類、要遮蔽哪些值。
+- 欄位對應只在 `b2c.py`、`b2b.py`、`tracks.py`；這裡只決定呼叫哪支 API、是不是寫入類、要遮蔽
+  哪些值。
+- **買方有統編的發票（我方 `kind="b2b"`）走綠界的 B2C API**（裁定 T6-b2b-route REVISED）：帶
+  CustomerIdentifier 與我方的稅額（`b2c.py`「有統編的發票」）。這是綠界文件的建議（B2B 首頁
+  /24139/、開立頁 /24230/），不必先維護交易對象、可以用 RelateNumber 查詢補救、可以開混合稅別、
+  只需要一組 B2C 字軌。我方資料仍是 `kind="b2b"`（7 天存證期限、A4 證明聯不變）；作廢、折讓、
+  查詢也都走 B2C 端點。
+- B2B 存證 API（`b2b.py`）保留為能力，預設不使用；建構時 `b2b_storage=True` 才改走
+  `/B2BInvoice/*`（交易對象維護沒有接、查詢一定要發票號碼，見 `b2b.py`）。
 - 開立被退回（`rejected`）時以 RelateNumber 再查一次：查得到代表先前那次其實開好了
   （例如逾時後重送），改回 `duplicate_relate_number`，送出工作會改走查詢記下結果；補查本身
   因逾時、連不上或缺開立時間而失敗時回 `ambiguous`（不知道開了沒，下一次先查詢）；查無資料
   才維持 `rejected`。
   這不依賴綠界「RelateNumber 重複」的代碼（文件沒有公開）。
+  B2B 存證（`b2b_storage=True`）的查詢一定要發票號碼與日期：開立被退回時不補查（只有重複代碼
+  會轉成 `duplicate_relate_number`），沒有號碼的查詢回 `unsupported`；開立與折讓的時間由我方
+  帶入（見 `b2b.py`）。
 - 驗證手機條碼與捐贈碼時，查詢的號碼也當成要遮蔽的值（個資）。
 """
 
@@ -35,7 +46,7 @@ from src.modules.einvoice.providers.base import (
     VoidAllowanceRequest,
     VoidRequest,
 )
-from src.modules.einvoice.providers.ecpay import b2c, errors
+from src.modules.einvoice.providers.ecpay import b2b, b2c, errors, tracks
 from src.modules.einvoice.providers.ecpay.client import EcpayClient, Environment
 from src.platform import credentials
 
@@ -44,8 +55,6 @@ CREDENTIAL_KINDS: dict[str, str] = {"test": "ecpay_einvoice_test", "live": "ecpa
 CREDENTIAL_FIELDS = ("hash_key", "hash_iv")
 CREDENTIAL_LABELS = {"hash_key": "HashKey", "hash_iv": "HashIV"}
 
-MSG_B2B = "綠界的 B2B 發票還沒有接上。"
-MSG_TRACKS = "綠界的字軌查詢與新增還沒有接上。"
 MSG_CANCEL = "綠界的註銷重開會沿用原發票的自訂編號，和本系統的流程不同；請改用作廢再重開。"
 MSG_MERCHANT = "尚未填寫綠界的特店編號（{environment}）。"
 MSG_UNCONFIRMED = (
@@ -65,10 +74,12 @@ class EcpayProvider:
         merchant_id: str,
         hash_key: SecretStr,
         hash_iv: SecretStr,
+        b2b_storage: bool = False,
     ) -> None:
         if settings.app.mode != "production":
             raise RuntimeError("模擬模式不能建立綠界轉接器")
         self.environment = environment
+        self.b2b_storage = b2b_storage
         self._client = EcpayClient(settings, environment, merchant_id, hash_key, hash_iv)
 
     def __repr__(self) -> str:
@@ -99,15 +110,17 @@ class EcpayProvider:
             hash_iv=keys["hash_iv"],
         )
 
-    @staticmethod
-    def _b2c_only(kind: str) -> None:
-        if kind != "b2c":
-            raise ProviderError("unsupported", "b2b_not_ready", MSG_B2B)
-
     # --- 發票 -------------------------------------------------------------------------------
 
+    def _storage(self, kind: str) -> bool:
+        """這張要走 B2B 存證 API（預設不走：有統編的發票也用 B2C API）。"""
+        return kind == "b2b" and self.b2b_storage
+
     def issue(self, req: IssueRequest) -> IssueResult:
-        self._b2c_only(req.kind)
+        if self._storage(req.kind):
+            invoice_time = b2b.send_time()
+            result = self._client.call(b2b.ISSUE, b2b.issue_data(req, invoice_time), write=True)
+            return b2b.parse_issue(result, invoice_time)
         carrier = b2c.carrier_num(req)
         secrets = [carrier] if carrier else []
         try:
@@ -142,7 +155,9 @@ class EcpayProvider:
             raise ProviderError("rejected", errors.DUPLICATE_RELATE_NUMBER, errors.MSG_DUPLICATE)
 
     def void(self, req: VoidRequest) -> ProviderAck:
-        self._b2c_only(req.kind)
+        if self._storage(req.kind):
+            self._client.call(b2b.INVALID, b2b.void_data(req), write=True)
+            return ProviderAck(None)
         self._client.call(b2c.INVALID, b2c.void_data(req), write=True)
         return ProviderAck(None)
 
@@ -152,12 +167,19 @@ class EcpayProvider:
     # --- 折讓 -------------------------------------------------------------------------------
 
     def allowance(self, req: AllowanceRequest) -> AllowanceResult:
-        self._b2c_only(req.kind)
+        if self._storage(req.kind):
+            allowance_time = b2b.send_time()
+            result = self._client.call(
+                b2b.ALLOWANCE, b2b.allowance_data(req, allowance_time), write=True
+            )
+            return b2b.parse_allowance(result, allowance_time)
         result = self._client.call(b2c.ALLOWANCE, b2c.allowance_data(req), write=True)
         return b2c.parse_allowance(result)
 
     def void_allowance(self, req: VoidAllowanceRequest) -> ProviderAck:
-        self._b2c_only(req.kind)
+        if self._storage(req.kind):
+            self._client.call(b2b.CANCEL_ALLOWANCE, b2b.void_allowance_data(req), write=True)
+            return ProviderAck(None)
         self._client.call(b2c.ALLOWANCE_INVALID, b2c.void_allowance_data(req), write=True)
         return ProviderAck(None)
 
@@ -174,7 +196,8 @@ class EcpayProvider:
         return None
 
     def query(self, ref: ProviderRef) -> ProviderStatus:
-        self._b2c_only(ref.kind)
+        if self._storage(ref.kind):
+            return self._query_b2b(ref)
         if ref.allowance_number is not None:
             data = b2c.query_allowance_data(ref)
             result = self._lookup(b2c.GET_ALLOWANCE_LIST, data)
@@ -186,13 +209,60 @@ class EcpayProvider:
             return ProviderStatus(found=False)
         return b2c.parse_invoice_status(result)
 
+    def _query_b2b(self, ref: ProviderRef) -> ProviderStatus:
+        if ref.allowance_number is not None:
+            result = self._lookup(b2b.GET_ALLOWANCE, b2b.query_allowance_data(ref))
+            if result is None:
+                return ProviderStatus(found=False)
+            return b2b.parse_allowance_status(result, str(ref.provider_allowance_no))
+        result = self._lookup(b2b.GET_ISSUE, b2b.query_invoice_data(ref))
+        if result is None:
+            return ProviderStatus(found=False)
+        return b2b.parse_invoice_status(result)
+
     # --- 字軌（Task 6）-----------------------------------------------------------------------
 
+    def _settings(self, year: str, term: int, category: str) -> list[tracks.Setting]:
+        """已設定的字軌；綠界回「查無資料」等非 1 代碼時當成沒有（新公司還沒設定任何字軌、
+        沒有開通 B2B）。連線、HTTP 與 TransCode（金鑰或特店編號錯誤）的錯誤照常拋出。"""
+        result = self._lookup(
+            tracks.path(category, tracks.SETTINGS), tracks.settings_data(year, term, category)
+        )
+        return [] if result is None else tracks.parse_settings(result, term)
+
     def list_tracks(self, period: str) -> list[TrackRange]:
-        raise ProviderError("unsupported", "tracks_not_ready", MSG_TRACKS)
+        """已設定到綠界的 B2C 字軌（含使用張數；`b2b_storage` 時加上 B2B 字軌）＋大平台已授權但
+        還沒設定的區間。授權配號「查無資料」（還沒授權給綠界或還沒配號）時當成沒有。"""
+        year, term = tracks.year_term(period)
+        gov = self._lookup(tracks.path("b2c", tracks.GOV), tracks.gov_data(year))
+        settings = self._settings(year, term, "b2c")
+        if self.b2b_storage:
+            settings += self._settings(year, term, "b2b")
+        return tracks.merge(period, [] if gov is None else tracks.parse_gov(gov, term), settings)
 
     def add_track(self, rng: TrackRange) -> ProviderAck:
-        raise ProviderError("unsupported", "tracks_not_ready", MSG_TRACKS)
+        """新增到 B2C 字軌後啟用；同一段已經設定過時只啟用（重送不會重複新增）。已停用、待審核
+        或審核不通過的同一段、或同一段已設定在 B2B 時退回（`track_unusable`）。"""
+        tracks.check_range(rng)
+        year, term = tracks.year_term(rng.period)
+        if tracks.overlaps(self._settings(year, term, "b2b"), rng):
+            raise ProviderError("rejected", "track_unusable", tracks.MSG_IN_B2B)
+        existing = tracks.find(self._settings(year, term, "b2c"), rng)
+        if existing is not None and existing.track_id:
+            track_id = existing.track_id
+            if existing.status == "in_use":
+                return ProviderAck(track_id)
+            if existing.status in tracks.UNUSABLE:
+                raise ProviderError("rejected", "track_unusable", tracks.MSG_UNUSABLE)
+        else:
+            result = self._client.call(
+                tracks.path("b2c", tracks.ADD), tracks.add_data(rng, "b2c"), write=True
+            )
+            track_id = tracks.parse_track_id(result)
+        self._client.call(
+            tracks.path("b2c", tracks.UPDATE_STATUS), tracks.enable_data(track_id), write=True
+        )
+        return ProviderAck(track_id)
 
     # --- 驗證 -------------------------------------------------------------------------------
 
