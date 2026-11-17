@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, shallowRef, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import type { ApiError } from "../../../api/client";
 import type { AccAction, VoucherListItem } from "../../../api/types";
@@ -33,6 +33,10 @@ const cursor = ref<string | null>(null);
 const loading = ref(false);
 const loadError = ref<ApiError | null>(null);
 let seq = 0;
+/** 這頁還開著：離開後才回來的回應不能再改網址（`useRoute()` 是全域的目前路由，會改到別頁的 `?period=`）。 */
+let alive = true;
+const listPath = route.path;
+onBeforeUnmount(() => (alive = false));
 
 /** 送給後端的期別：有後端選項時用選的值，否則把月份輸入的 `YYYY-MM` 轉成 `yyyymm`。 */
 const period = computed(() => (periodOptions.value.length ? f.period : f.month ? f.month.replace("-", "") : f.period));
@@ -43,7 +47,7 @@ async function load(more = false): Promise<void> {
   loadError.value = null;
   try {
     const res = await fetchVouchers({ period: period.value, status: f.status, q: f.q, cursor: more ? cursor.value : null, limit: PAGE });
-    if (mine !== seq) return;
+    if (mine !== seq || !alive) return;
     items.value = more ? [...items.value, ...(res.items ?? [])] : (res.items ?? []);
     cursor.value = res.next_cursor ?? null;
     if (!more) {
@@ -53,10 +57,14 @@ async function load(more = false): Promise<void> {
       // 網址一併拿掉 `period`（換網址會觸發下面的 watch 重新查詢）
       if (f.period && periodOptions.value.length && !periodOptions.value.some((o) => o.value === f.period)) {
         f.period = "";
+        if (route.path !== listPath) return;
         if (one(route.query.period)) {
           const query = { ...route.query };
           delete query.period;
-          void router.replace({ query });
+          // 換網址被擋下（例如路由守衛取消）時，照原本的做法直接重查
+          void router.replace({ query }).then((failure) => {
+            if (failure && alive) void load();
+          });
         } else void load();
         return;
       }
