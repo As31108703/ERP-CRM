@@ -7,7 +7,7 @@ export interface ErpRoute {
   component: () => Promise<unknown>;
 }
 
-export type ErpGroup = "inventory" | "purchasing" | "sales" | "retail" | "manufacturing" | "costing";
+export type ErpGroup = "inventory" | "purchasing" | "sales" | "retail" | "manufacturing" | "costing" | "money" | "accounting";
 
 export interface ErpNavItem {
   key: string;
@@ -16,6 +16,13 @@ export interface ErpNavItem {
   permission: string;
   module: string;
   group: ErpGroup;
+  /** 選單圖示（`ui/icons.ts` 的鍵）；沒給時用模組名稱。 */
+  icon?: string;
+  /**
+   * 只在公司的 view `nav_features` 含這個值時出現（後端依公司資料算好，例如有未封存的通路帳號是
+   * `channel_accounts`）；沒給就不看這個條件。
+   */
+  feature?: string;
 }
 
 /** 正式版進銷存的頁面。後續前端任務只在這兩個陣列加項目。 */
@@ -59,6 +66,45 @@ export const ERP_ROUTES: ErpRoute[] = [
   { path: "/erp/manufacturing/wip-ledger", name: "erp-mfg-wip-ledger", title: "在製品明細帳", permission: "cost:read", module: "manufacturing", component: () => import("../../manufacturing/production/WipLedgerPage.vue") },
   { path: "/erp/manufacturing/daily-report/print", name: "erp-mfg-daily-report-print", title: "生產日報表列印", permission: "manufacturing:read", module: "manufacturing", component: () => import("../../manufacturing/production/DailyReportPrint.vue") },
   { path: "/erp/manufacturing/daily-report", name: "erp-mfg-daily-report", title: "生產日報表", permission: "manufacturing:read", module: "manufacturing", component: () => import("../../manufacturing/production/DailyReportPage.vue") },
+  { path: "/erp/accounting/accounts", name: "erp-acc-accounts", title: "科目表", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/AccountsPage.vue") },
+  { path: "/erp/accounting/bank-accounts", name: "erp-acc-bank-accounts", title: "銀行帳戶", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/BankAccountsPage.vue") },
+  { path: "/erp/accounting/vouchers", name: "erp-acc-vouchers", title: "傳票", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/VouchersPage.vue") },
+  { path: "/erp/accounting/vouchers/new", name: "erp-acc-voucher-new", title: "新增傳票", permission: "accounting:write", module: "accounting", component: () => import("../../accounting/production/VoucherPage.vue") },
+  { path: "/erp/accounting/vouchers/:id", name: "erp-acc-voucher", title: "傳票", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/VoucherPage.vue") },
+  { path: "/erp/accounting/posting-pending", name: "erp-acc-posting-pending", title: "入帳待處理", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/PostingPendingPage.vue") },
+  { path: "/erp/accounting/opening", name: "erp-acc-opening", title: "期初餘額", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/OpeningWizardPage.vue") },
+  { path: "/erp/accounting/books/:kind(journal|general|subsidiary)", name: "erp-acc-books", title: "帳簿", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/BooksPage.vue") },
+  { path: "/erp/accounting/reports/:kind(trial-balance|income|balance-sheet|equity)", name: "erp-acc-reports", title: "報表", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/ReportsPage.vue") },
+  { path: "/erp/accounting/closing", name: "erp-acc-closing", title: "月結", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/ClosingListPage.vue") },
+  { path: "/erp/accounting/closing/:yyyymm(\\d{6})", name: "erp-acc-month-close", title: "月結", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/MonthClosePage.vue") },
+  // 銀行對帳與撥款對帳（SP3 Task 17）：後端只有 recon:write 一個權限，讀寫都用它
+  { path: "/erp/accounting/bank", name: "erp-acc-bank", title: "銀行對帳", permission: "recon:write", module: "accounting", component: () => import("../../accounting/production/BankPage.vue") },
+  { path: "/erp/accounting/bank/:statementId", name: "erp-acc-bank-statement", title: "銀行對帳", permission: "recon:write", module: "accounting", component: () => import("../../accounting/production/BankStatementPage.vue") },
+  { path: "/erp/accounting/payouts", name: "erp-acc-payouts", title: "撥款對帳", permission: "recon:write", module: "accounting", component: () => import("../../accounting/production/PayoutsPage.vue") },
+  { path: "/erp/accounting/payouts/:id", name: "erp-acc-payout", title: "撥款對帳", permission: "recon:write", module: "accounting", component: () => import("../../accounting/production/PayoutPage.vue") },
+  // 營業稅、進項發票、傳票確認、年結、封存與定期傳票（SP3 Task 22）
+  { path: "/erp/accounting/vat", name: "erp-acc-vat", title: "營業稅", permission: "vat:read", module: "accounting", component: () => import("../../accounting/production/VatPage.vue") },
+  { path: "/erp/accounting/vat/:period", name: "erp-acc-vat-period", title: "營業稅", permission: "vat:read", module: "accounting", component: () => import("../../accounting/production/VatPage.vue") },
+  { path: "/erp/accounting/input-docs", name: "erp-acc-input-docs", title: "進項發票", permission: "vat:read", module: "accounting", component: () => import("../../accounting/production/InputDocsPage.vue") },
+  { path: "/erp/accounting/input-docs/import", name: "erp-acc-input-import", title: "匯入大平台進項發票", permission: "vat:prepare", module: "accounting", component: () => import("../../accounting/production/InputImportPage.vue") },
+  { path: "/erp/accounting/review", name: "erp-acc-review", title: "傳票確認", permission: "accounting:review", module: "accounting", component: () => import("../../accounting/production/ReviewPage.vue") },
+  { path: "/erp/accounting/year-close/:fy(\\d{4})?", name: "erp-acc-year-close", title: "年結", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/YearClosePage.vue") },
+  { path: "/erp/accounting/archives", name: "erp-acc-archives", title: "年度封存", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/ArchivesPage.vue") },
+  { path: "/erp/accounting/recurring", name: "erp-acc-recurring", title: "定期傳票", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/RecurringPage.vue") },
+  { path: "/erp/accounting/settings", name: "erp-acc-settings", title: "會計設定", permission: "accounting:read", module: "accounting", component: () => import("../../accounting/production/AccountingSettingsPage.vue") },
+  // 收支（SP3 Task 11）：員工每天用的收款、付款、費用、欠款與支票
+  { path: "/erp/money/receipts", name: "erp-money-receipts", title: "收款", permission: "arap:read", module: "accounting", component: () => import("../../accounting/production/money/ReceiptsPage.vue") },
+  { path: "/erp/money/receipts/new", name: "erp-money-receipt-new", title: "新增收款", permission: "arap:write", module: "accounting", component: () => import("../../accounting/production/money/ReceiptPage.vue") },
+  { path: "/erp/money/receipts/:id", name: "erp-money-receipt", title: "收款", permission: "arap:read", module: "accounting", component: () => import("../../accounting/production/money/ReceiptPage.vue") },
+  { path: "/erp/money/payments", name: "erp-money-payments", title: "付款", permission: "arap:read", module: "accounting", component: () => import("../../accounting/production/money/PaymentsPage.vue") },
+  { path: "/erp/money/payments/new", name: "erp-money-payment-new", title: "新增付款", permission: "arap:write", module: "accounting", component: () => import("../../accounting/production/money/PaymentPage.vue") },
+  { path: "/erp/money/payments/:id", name: "erp-money-payment", title: "付款", permission: "arap:read", module: "accounting", component: () => import("../../accounting/production/money/PaymentPage.vue") },
+  { path: "/erp/money/expenses", name: "erp-money-expenses", title: "費用", permission: "expense:write", module: "accounting", component: () => import("../../accounting/production/money/ExpensesPage.vue") },
+  { path: "/erp/money/expenses/:id", name: "erp-money-expense", title: "費用", permission: "expense:write", module: "accounting", component: () => import("../../accounting/production/money/ExpensePage.vue") },
+  { path: "/erp/money/balances", name: "erp-money-balances", title: "欠款", permission: "arap:read", module: "accounting", component: () => import("../../accounting/production/money/BalancesPage.vue") },
+  { path: "/erp/money/checks", name: "erp-money-checks", title: "支票", permission: "arap:read", module: "accounting", component: () => import("../../accounting/production/money/ChecksPage.vue") },
+  // 老闆看板：有 arap:read 就能看（業務也看得到應收、應付兩張；其他數字由後端依 accounting:read 決定給不給）
+  { path: "/erp/money/dashboard", name: "erp-money-dashboard", title: "老闆看板", permission: "arap:read", module: "accounting", component: () => import("../../accounting/production/money/DashboardPage.vue") },
 ];
 
 export const ERP_NAV: ErpNavItem[] = [
@@ -96,15 +142,52 @@ export const ERP_NAV: ErpNavItem[] = [
   { key: "erp-mfg-mrp", label: "物料需求規劃", to: "/erp/manufacturing/mrp", permission: "manufacturing:read", module: "manufacturing", group: "manufacturing" },
   { key: "erp-mfg-daily-report", label: "生產日報表", to: "/erp/manufacturing/daily-report", permission: "manufacturing:read", module: "manufacturing", group: "manufacturing" },
   { key: "erp-mfg-wip-ledger", label: "在製品明細帳", to: "/erp/manufacturing/wip-ledger", permission: "cost:read", module: "manufacturing", group: "costing" },
+  // 員工每天用的收付款（畫面不出現記帳術語）；頁面由後續任務登記路由
+  { key: "erp-money-receipts", label: "收款", to: "/erp/money/receipts", permission: "arap:write", module: "accounting", group: "money", icon: "money" },
+  { key: "erp-money-payments", label: "付款", to: "/erp/money/payments", permission: "arap:write", module: "accounting", group: "money", icon: "money" },
+  { key: "erp-money-expenses", label: "費用", to: "/erp/money/expenses", permission: "expense:write", module: "accounting", group: "money", icon: "money" },
+  { key: "erp-money-balances", label: "欠款", to: "/erp/money/balances", permission: "arap:read", module: "accounting", group: "money", icon: "money" },
+  { key: "erp-money-dashboard", label: "老闆看板", to: "/erp/money/dashboard", permission: "arap:read", module: "accounting", group: "money", icon: "reports" },
+  // 會計（記帳士與會計預設展開，其他角色預設收合）
+  { key: "erp-acc-vouchers", label: "傳票", to: "/erp/accounting/vouchers", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },
+  { key: "erp-acc-posting-pending", label: "入帳待處理", to: "/erp/accounting/posting-pending", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },
+  { key: "erp-acc-bank", label: "銀行對帳", to: "/erp/accounting/bank", permission: "recon:write", module: "accounting", group: "accounting", icon: "money" },
+  // 有未封存的通路帳號才出現（後端的 view `nav_features` 含 channel_accounts）
+  { key: "erp-acc-payouts", label: "撥款對帳", to: "/erp/accounting/payouts", permission: "recon:write", module: "accounting", group: "accounting", icon: "money", feature: "channel_accounts" },
+  { key: "erp-acc-books", label: "帳簿", to: "/erp/accounting/books/journal", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },
+  { key: "erp-acc-reports", label: "報表", to: "/erp/accounting/reports/trial-balance", permission: "accounting:read", module: "accounting", group: "accounting", icon: "reports" },
+  { key: "erp-acc-closing", label: "月結", to: "/erp/accounting/closing", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },
+  { key: "erp-acc-review", label: "傳票確認", to: "/erp/accounting/review", permission: "accounting:review", module: "accounting", group: "accounting", icon: "accounting" },
+  { key: "erp-acc-vat", label: "營業稅", to: "/erp/accounting/vat", permission: "vat:read", module: "accounting", group: "accounting", icon: "accounting" },
+  { key: "erp-acc-input-docs", label: "進項發票", to: "/erp/accounting/input-docs", permission: "vat:read", module: "accounting", group: "accounting", icon: "accounting" },
+  { key: "erp-acc-year-close", label: "年結", to: "/erp/accounting/year-close", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },
+  { key: "erp-acc-recurring", label: "定期傳票", to: "/erp/accounting/recurring", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },
+  { key: "erp-acc-archives", label: "年度封存", to: "/erp/accounting/archives", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },
+  { key: "erp-acc-accounts", label: "科目表", to: "/erp/accounting/accounts", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },
+  { key: "erp-acc-bank-accounts", label: "銀行帳戶", to: "/erp/accounting/bank-accounts", permission: "accounting:read", module: "accounting", group: "accounting", icon: "money" },
+  { key: "erp-acc-opening", label: "期初餘額", to: "/erp/accounting/opening", permission: "accounting:read", module: "accounting", group: "accounting", icon: "accounting" },
+  { key: "erp-acc-settings", label: "會計設定", to: "/erp/accounting/settings", permission: "accounting:read", module: "accounting", group: "accounting", icon: "settings" },
 ];
 
-export const ERP_GROUP_LABELS: Record<ErpGroup, { title: string; code: string }> = {
+export interface ErpGroupInfo {
+  title: string;
+  code: string;
+  /**
+   * 可收合的分組。預設展開與否照後端 view 的 `nav_open_groups`（前端不對照角色），
+   * 使用者自己展開或收合過的記在瀏覽器、以記下的為準。
+   */
+  collapsible?: boolean;
+}
+
+export const ERP_GROUP_LABELS: Record<ErpGroup, ErpGroupInfo> = {
   inventory: { title: "庫存", code: "INV" },
   purchasing: { title: "採購", code: "PUR" },
   sales: { title: "銷售", code: "SAL" },
   retail: { title: "零售", code: "RTL" },
   manufacturing: { title: "製造", code: "MFG" },
   costing: { title: "成本", code: "CST" },
+  money: { title: "收支", code: "MNY" },
+  accounting: { title: "會計", code: "ACC", collapsible: true },
 };
 
 /**
@@ -130,22 +213,35 @@ export const DOC_PATHS: Record<string, string> = {
   mfg_issue: "/erp/manufacturing/issues",
   mfg_material_return: "/erp/manufacturing/returns",
   mfg_fg_receipt: "/erp/manufacturing/fg-receipts",
+  acc_voucher: "/erp/accounting/vouchers",
+  acc_receipt: "/erp/money/receipts",
+  acc_payment: "/erp/money/payments",
+  acc_expense: "/erp/money/expenses",
 };
+
+/** 一種單據的清單頁（例如月結第 1 步「1 張進貨單草稿」連到進貨單清單）；沒登記的種類回 null。 */
+export function docListPath(kind: string | null | undefined): string | null {
+  return (kind && DOC_PATHS[kind]) || null;
+}
 
 export function docPath(kind: string, id: string): string | null {
   const base = DOC_PATHS[kind];
   return base ? `${base}/${encodeURIComponent(id)}` : null;
 }
 
-/** 依公司啟用的模組與角色權限，把選單項目分組；沒有任何可看項目的群組不出現。 */
+/**
+ * 依公司啟用的模組與角色權限，把選單項目分組；沒有任何可看項目的群組不出現。
+ * 帶 `feature` 的項目另外要 view 的 `nav_features` 含它（後端算好；沒給當作沒有）。
+ */
 export function erpNavGroups(
   items: ErpNavItem[],
-  view: { modules: string[]; permissions: string[] },
-): { group: ErpGroup; title: string; code: string; items: ErpNavItem[] }[] {
+  view: { modules: string[]; permissions: string[]; nav_features?: string[] },
+): ({ group: ErpGroup; items: ErpNavItem[] } & ErpGroupInfo)[] {
   const perms = new Set(view.permissions);
-  const out: { group: ErpGroup; title: string; code: string; items: ErpNavItem[] }[] = [];
+  const features = new Set(view.nav_features ?? []);
+  const out: ({ group: ErpGroup; items: ErpNavItem[] } & ErpGroupInfo)[] = [];
   for (const group of Object.keys(ERP_GROUP_LABELS) as ErpGroup[]) {
-    const visible = items.filter((i) => i.group === group && view.modules.includes(i.module) && perms.has(i.permission));
+    const visible = items.filter((i) => i.group === group && view.modules.includes(i.module) && perms.has(i.permission) && (!i.feature || features.has(i.feature)));
     if (visible.length) out.push({ group, ...ERP_GROUP_LABELS[group], items: visible });
   }
   return out;

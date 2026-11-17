@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref } from "vue";
 import type { DocOut } from "../../../api/types";
+import { useWorkspaceStore } from "../../../stores/workspace";
+import DocVouchersPanel from "../../accounting/production/DocVouchersPanel.vue";
 import DocFlowBar from "./DocFlowBar.vue";
 import { statusText } from "./docStatus";
 import { UNSUPPORTED_HINT } from "./docConfig";
@@ -15,6 +17,20 @@ const props = defineProps<{ doc: DocOut; title: string; busy?: boolean; fallback
 const emit = defineEmits<{ action: [verb: string]; fallback: [] }>();
 
 const status = computed(() => statusText(props.doc));
+
+/**
+ * 有會計模組與 `accounting:read` 時，「更多」裡列出這張單據產生的傳票；沒有權限就不顯示也不讀取。
+ * 第一次展開「更多」才讀取，收合時不多打請求。
+ */
+const store = useWorkspaceStore();
+const showVouchers = computed(() => {
+  const view = store.companyView;
+  return Boolean(props.doc.id) && !!view && view.modules.includes("accounting") && view.permissions.includes("accounting:read");
+});
+const moreOpened = ref(false);
+function onToggle(e: Event): void {
+  if ((e.target as HTMLDetailsElement).open) moreOpened.value = true;
+}
 </script>
 
 <template>
@@ -26,9 +42,10 @@ const status = computed(() => statusText(props.doc));
     </header>
     <DocFlowBar :flow="doc.flow" />
     <slot name="header" />
-    <details v-if="$slots.more" class="erp-doc__more">
+    <details v-if="$slots.more || showVouchers" class="erp-doc__more" data-testid="doc-more" @toggle="onToggle">
       <summary>更多</summary>
       <slot name="more" />
+      <DocVouchersPanel v-if="showVouchers && moreOpened" :doc-kind="doc.kind" :doc-id="doc.id" />
     </details>
     <slot name="lines" />
     <footer v-if="doc.next_action" class="erp-doc__foot">

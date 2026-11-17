@@ -68,6 +68,10 @@ class DocResource:
     out: Callable[[CommandContext, Any], dict[str, Any]]
     summary: Callable[[CommandContext, Any], dict[str, Any]]
     body_limit: int = DOC_BODY_LIMIT
+    # 依目前身分縮小範圍（例如費用單沒有 `accounting:read` 時只看自己建立的）：清單的查詢條件與
+    # 明細的可見判斷；看不到的明細與不存在一樣 404 doc_missing
+    scope: Callable[[CommandContext, Any], Any] | None = None
+    visible: Callable[[CommandContext, Any], bool] | None = None
 
 
 def _query_invalid() -> Problem:
@@ -132,6 +136,8 @@ def list_docs(
     model = res.model
     n = _limit(limit)
     stmt = select(model).where(model.workspace_id == company.id)
+    if res.scope is not None:
+        stmt = res.scope(ctx, stmt)
     if status:
         stmt = stmt.where(model.status == status)
     if q:
@@ -220,7 +226,10 @@ def gate_actions(
 def read_doc(ctx: CommandContext, res: DocResource, doc_id: str) -> dict[str, Any]:
     company = ctx.require_workspace()
     ensure(res.module in company.modules, 403, "module_disabled", "模組未啟用")
-    data = res.out(ctx, docs.load(ctx, res.model, doc_id))
+    row = docs.load(ctx, res.model, doc_id)
+    if res.visible is not None and not res.visible(ctx, row):
+        raise docs.doc_missing()
+    data = res.out(ctx, row)
     return gate_actions(ctx, res, _with_status_label(res, data))
 
 

@@ -112,7 +112,7 @@ def test_create_company_and_owner(cloud: TestClient, prod_engine: Engine):
         "industry": "retail",
     }
     # 只開放 production_ready 的模組，不含任何模擬專用模組
-    assert view["modules"] == ["inventory", "purchasing", "sales", "retail", "crm"]
+    assert view["modules"] == ["inventory", "purchasing", "sales", "retail", "crm", "accounting"]
     assert "company:manage_members" in view["permissions"]
     assert view["csrf"] == owner.csrf
     guide = view["guide"]
@@ -124,6 +124,8 @@ def test_create_company_and_owner(cloud: TestClient, prod_engine: Engine):
         "customer",
         "item",
         "supplier",
+        "acc_bank",
+        "acc_opening",
     ]
     assert guide["steps"][0]["done"] is True
     assert not any(s["done"] for s in guide["steps"][1:])
@@ -136,7 +138,13 @@ def test_create_company_and_owner(cloud: TestClient, prod_engine: Engine):
     # 登入資訊列出公司，並記住目前的公司
     me = owner.client.get("/api/v1/auth/me").json()
     assert me["companies"] == [
-        {"id": owner.company_id, "name": "甲公司", "tax_id": TAX_IDS[0], "roles": ["owner"]}
+        {
+            "id": owner.company_id,
+            "name": "甲公司",
+            "tax_id": TAX_IDS[0],
+            "roles": ["owner"],
+            "role_labels": ["老闆"],
+        }
     ]
     assert me["active_company_id"] == owner.company_id
 
@@ -157,7 +165,14 @@ def test_create_company_validation(cloud: TestClient, prod_engine: Engine):
     assert res.json()["company"]["industry"] == "manufacturing"
     # 製造公司的正式模式模組含 manufacturing（子專案 2 第二段）
     owner.company_id = res.json()["company"]["id"]
-    assert owner.view()["modules"] == ["inventory", "purchasing", "sales", "manufacturing", "crm"]
+    assert owner.view()["modules"] == [
+        "inventory",
+        "purchasing",
+        "sales",
+        "manufacturing",
+        "crm",
+        "accounting",
+    ]
     # 製造公司的引導多出「建立並啟用一個 BOM」，商品步驟要同時建立原料與成品（第二段 Task 9）
     steps = owner.view()["guide"]["steps"]
     assert [s["id"] for s in steps] == [
@@ -168,6 +183,8 @@ def test_create_company_validation(cloud: TestClient, prod_engine: Engine):
         "item",
         "supplier",
         "bom",
+        "acc_bank",
+        "acc_opening",
     ]
     assert next(s["title"] for s in steps if s["id"] == "item") == "建立原料與成品"
     # 需要 Origin 與 CSRF
@@ -218,6 +235,7 @@ def test_invite_accept_roles(cloud: TestClient, prod_engine: Engine, outbox: lis
     pending = owner.get(f"{COMPANY}/invitations")
     assert token not in pending.text
     assert [i["email"] for i in pending.json()["invitations"]] == ["Sales@Example.com"]
+    assert [i["role_labels"] for i in pending.json()["invitations"]] == [["業務"]]
 
     stranger = User(cloud.app, prod_engine, "stranger@example.com")
     assert error(accept(stranger, token)) == (403, "invitation_email_mismatch")
@@ -367,6 +385,28 @@ def test_update_member_roles(cloud: TestClient, prod_engine: Engine, outbox: lis
     assert res.status_code == 200, res.text
     # 每次請求重新計算，不需要重新登入
     assert member.view()["roles"] == ["accountant", "sales"]
+    # 角色的白話名稱與可指派的角色由後端給（Ruling T13-roles：前端不另存角色名稱表）
+    assert member.view()["role_labels"] == ["會計", "業務"]
+    listing = owner.get(f"{COMPANY}/members").json()
+    mine = next(m for m in listing["members"] if m["account_id"] == str(member.account_id))
+    assert mine["role_labels"] == ["會計", "業務"]
+    assert [(o["value"], o["label"]) for o in listing["role_options"]] == [
+        ("owner", "老闆"),
+        ("accountant", "會計"),
+        ("sales", "業務"),
+        ("warehouse", "倉管"),
+    ]
+    assert all(o["hint"] for o in listing["role_options"])
+    # 說明跟著目前的權限（Fix round 1 M-4）：倉管管庫存與工單，不是只能看客戶
+    hints = {o["value"]: o["hint"] for o in listing["role_options"]}
+    assert "庫存" in hints["warehouse"] and "工單" in hints["warehouse"]
+    assert "記帳" in hints["accountant"]
+    me = owner.client.get("/api/v1/auth/me").json()
+    [company] = [c for c in me["companies"] if c["id"] == owner.company_id]
+    assert company["role_labels"] == ["老闆"]
+    audit_items = owner.get(f"{COMPANY}/audit").json()["items"]
+    update = next(i for i in audit_items if i["event"] == "company.member_update")
+    assert update["value_labels"] == {"sales": "業務", "accountant": "會計"}
     assert error(owner.patch(f"{COMPANY}/members/{owner.company_id}", {"roles": ["sales"]})) == (
         404,
         "member_missing",
@@ -480,18 +520,26 @@ def test_production_guide_unlocks_after_setup(cloud: TestClient, prod_engine: En
         return guide["stage"], [s["done"] for s in guide["steps"]]
 
     assert owner.patch(COMPANY, {"name": "甲公司"}).status_code == 200
-    assert steps() == ("setup", [True, True, False, False, False, False])
+    assert steps() == ("setup", [True, True, False, False, False, False, False, False])
     invite(owner, outbox, "s@example.com", ["sales"])
-    assert steps() == ("setup", [True, True, True, False, False, False])
+    assert steps() == ("setup", [True, True, True, False, False, False, False, False])
     owner.create_customer()
-    assert steps() == ("setup", [True, True, True, True, False, False])
+    assert steps() == ("setup", [True, True, True, True, False, False, False, False])
     res = owner.post("/api/v1/inventory/items", {"name": "茉莉綠茶"})
     assert res.status_code == 200, res.text
-    assert steps() == ("setup", [True, True, True, True, True, False])
+    assert steps() == ("setup", [True, True, True, True, True, False, False, False])
     res = owner.post("/api/v1/purchasing/suppliers", {"name": "茶葉行", "profile": {}})
     assert res.status_code == 200, res.text
-    # 五個設定步驟完成後進入第二段：選擇要練習的業務流程
-    assert steps() == ("choose", [True] * 6)
+    assert steps() == ("setup", [True] * 6 + [False, False])
+    # 會計的兩步：新增銀行帳戶、期初餘額（選「沒有期初餘額」也算）
+    body = {"bank_code": "012", "account_no": "1234-5678-9012", "display_name": "活存"}
+    res = owner.post("/api/v1/accounting/bank-accounts", body)
+    assert res.status_code == 200, res.text
+    assert steps() == ("setup", [True] * 7 + [False])
+    res = owner.post("/api/v1/accounting/opening/skip", {})
+    assert res.status_code == 200, res.text
+    # 七個設定步驟完成後進入第二段：選擇要練習的業務流程
+    assert steps() == ("choose", [True] * 8)
     # GET /guide 與 view 相同
     assert owner.get("/api/v1/guide").json()["stage"] == "choose"
     # 還沒走完業務流程不能結束引導；略過後進入完整模式
@@ -499,11 +547,12 @@ def test_production_guide_unlocks_after_setup(cloud: TestClient, prod_engine: En
     res = owner.post("/api/v1/guide/skip")
     assert res.status_code == 200, res.text
     assert res.json()["mode"] == "full"
-    # 重新開始時以目前的 seq 為起點，之前的紀錄不算
+    # 重新開始時以目前的 seq 為起點，之前的紀錄不算（依序判定：前面的步驟沒完成，
+    # 會計兩步即使目前狀態已完成也顯示為未完成，見 test_guide_accounting 的重新開始）
     res = owner.post("/api/v1/guide/restart")
     assert res.status_code == 200, res.text
     assert res.json()["stage"] == "setup"
-    assert [s["done"] for s in res.json()["steps"]] == [True] + [False] * 5
+    assert [s["done"] for s in res.json()["steps"]] == [True] + [False] * 7
 
 
 def test_production_templates_use_twd(cloud: TestClient):
@@ -521,6 +570,7 @@ def test_production_templates_use_twd(cloud: TestClient):
             "sales": ["inventory", "crm"],
             "retail": ["inventory", "sales"],
             "manufacturing": ["inventory", "purchasing"],
+            "accounting": ["crm"],
         }
 
 

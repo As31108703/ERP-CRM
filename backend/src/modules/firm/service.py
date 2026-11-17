@@ -39,6 +39,8 @@ from src.modules.auth import service as auth_service
 from src.modules.auth import throttle, tokens
 from src.modules.auth.entity import AccountRow
 from src.modules.company import tax_id as tax_ids
+from src.modules.firm import client_hooks
+from src.modules.firm.client_hooks import NAME_SORT
 from src.modules.firm.entity import (
     ACTIVE,
     BY_COMPANY,
@@ -46,6 +48,7 @@ from src.modules.firm.entity import (
     DECLINED,
     ENDED,
     FIRM_OWNER,
+    FIRM_ROLE_LABELS,
     FIRM_STAFF,
     OPEN_STATUSES,
     PENDING,
@@ -65,6 +68,8 @@ INVITE_TTL = tokens.TTL["invite"]
 # 前端「接受事務所邀請」頁；權杖放在 URL 片段（與其他信件連結相同，見 auth.tokens）
 INVITE_PATH = "/accept-firm-invite"
 ASSIGNEES_MAX = 200
+# 客戶清單帶 `page` 時每頁的 active 公司數
+CLIENTS_PER_PAGE = 20
 _HEX64_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 # 邀請的回應：不論對方是否存在、是不是公司老闆或事務所負責人，內容都相同
 SENT: dict[str, str] = {"status": "sent"}
@@ -402,6 +407,7 @@ def read(db: Session, account: AccountRow, raw_firm_id: str, now: datetime) -> d
                 "email": acc.email,
                 "display_name": acc.display_name,
                 "role": member.role,
+                "role_label": FIRM_ROLE_LABELS.get(member.role, member.role),
                 "joined_at": clock.iso(member.joined_at),
             }
             for member, acc in rows
@@ -459,16 +465,46 @@ _CLIENTS = text(
 )
 
 
-def clients(db: Session, account: AccountRow, raw_firm_id: str) -> dict[str, Any]:
-    """`GET /api/v1/firm/{firm_id}/clients`：客戶公司清單（記帳士登入後的首頁）。
+def _sorted_active(db: Session, active: list[dict[str, Any]], sort: str) -> list[dict[str, Any]]:
+    """依排序方式排好 active 的客戶。排序值由登記的模組一次算出（不算完整的摘要）；排序值相同時
+    （與「依名稱」）沿用查詢的順序（公司名稱、委任建立時間；Python 的排序是穩定的）；沒有排序值的
+    排在最後。"""
+    keys_of = client_hooks.sort_key(sort)
+    if keys_of is None or not active:
+        return active
+    keys = keys_of(db, [uuid.UUID(item["company_id"]) for item in active])
+    values = [(keys.get(uuid.UUID(item["company_id"])), item) for item in active]
+    known = sorted((v for v in values if v[0] is not None), key=lambda v: v[0])
+    return [item for _value, item in known] + [item for value, item in values if value is None]
+
+
+def clients(
+    db: Session,
+    account: AccountRow,
+    raw_firm_id: str,
+    *,
+    sort: str | None = None,
+    page: int | None = None,
+) -> dict[str, Any]:
+    """`GET /api/v1/firm/{firm_id}/clients?sort=&page=`：客戶公司清單（記帳士登入後的首頁）。
 
     firm_owner 看到全部 active 的委任、公司發起的 pending 委任（收件匣），並看到指派的同仁，
     另有 `outgoing`（事務所寄出的邀請紀錄；對方接受之前不透露對方是誰）；firm_staff 只看到
-    被指派且 active 的公司。"""
+    被指派且 active 的公司。
+
+    排序（`client_hooks.sorts()`；沒給或不認得的值用「依名稱」）：登記的排序方式一次算出全部
+    active 公司的排序值（輕量查詢）；回應的 `sort` 是實際使用的排序、`sorts` 是可選的排序方式。
+
+    帶 `page` 時 active 的公司每頁 `CLIENTS_PER_PAGE` 家（超過最後一頁時給最後一頁），回應加
+    `page`、`pages`，而且只有這一頁的公司加上其他模組登記的摘要（`client_hooks.extras`，例如會計的
+    `accounting`，即時計算、不快取）。收件匣（pending）與 `outgoing` 每一頁都完整列出（接在 active
+    之後）。沒帶 `page` 時列出全部、不含摘要（指派同仁的頁面用，不顯示摘要）。"""
     firm_id, me = _require_member(db, raw_firm_id, account.id)
     owner = me.role == FIRM_OWNER
     rows = db.execute(_CLIENTS, {"firm": firm_id, "owner": owner, "account": account.id})
-    out = []
+    used_sort = sort if sort is not None and client_hooks.sort_key(sort) is not None else NAME_SORT
+    active: list[dict[str, Any]] = []
+    inbox: list[dict[str, Any]] = []
     for r in rows:
         item: dict[str, Any] = {
             "engagement_id": str(r.id),
@@ -482,10 +518,21 @@ def clients(db: Session, account: AccountRow, raw_firm_id: str) -> dict[str, Any
         }
         if owner:
             item["assignees"] = list(r.assignees)
-        out.append(item)
+        (active if r.status == ACTIVE else inbox).append(item)
+    active = _sorted_active(db, active, used_sort)
+    result: dict[str, Any] = {"sort": used_sort, "sorts": client_hooks.sorts()}
+    if page is not None:
+        pages = max(1, -(-len(active) // CLIENTS_PER_PAGE))
+        current = min(max(page, 1), pages)
+        start = (current - 1) * CLIENTS_PER_PAGE
+        active = active[start : start + CLIENTS_PER_PAGE]
+        for item in active:
+            item.update(client_hooks.extras(db, uuid.UUID(item["company_id"])))
+        result.update(page=current, pages=pages)
+    result["clients"] = active + inbox
     if owner:
-        return {"clients": out, "outgoing": _outgoing(db, BY_FIRM, firm_id)}
-    return {"clients": out}
+        result["outgoing"] = _outgoing(db, BY_FIRM, firm_id)
+    return result
 
 
 # --- 同仁 ----------------------------------------------------------------------------
@@ -650,25 +697,49 @@ def _inviter_valid(db: Session, invitation: FirmInvitationRow) -> bool:
     return member is not None and member.role == FIRM_OWNER
 
 
+def _assigned_companies(db: Session, firm_id: uuid.UUID, account_id: uuid.UUID) -> set[uuid.UUID]:
+    """這位同仁在本事務所被指派的委任所屬的客戶公司（不論委任狀態）。"""
+    return set(
+        db.exec(
+            select(EngagementRow.company_id)
+            .join(
+                EngagementAssignmentRow,
+                EngagementAssignmentRow.engagement_id == EngagementRow.id,  # type: ignore[arg-type]
+            )
+            .where(
+                EngagementRow.firm_id == firm_id,
+                EngagementAssignmentRow.account_id == account_id,
+            )
+        ).all()
+    )
+
+
 def remove_member(
     ctx: auth_service.AuthContext, body: dict[str, Any], raw_firm_id: str, raw_account_id: str
 ) -> dict[str, Any]:
     """`DELETE /{firm_id}/members/{account_id}`（firm_owner）：狀態改為 removed（紀錄保留），
     並清除這位同仁在本事務所所有委任的指派；下一個請求就失去所有客戶公司的存取權。
-    firm_owner 不能被移除（409 last_owner）。"""
+    firm_owner 不能被移除（409 last_owner）。
+
+    記帳士可以寫入客戶公司的資料（子專案 3），所以改狀態之前先依 id 排序鎖住這位同仁在本
+    事務所被指派的所有客戶公司列，再鎖事務所列（鎖的順序：公司列 → 事務所列，與結束委任相同）：
+    已在公司列鎖內、以記帳士身分算過角色的命令先完成，之後的命令就看不到這位同仁的委任。"""
     account, _session = ctx.require()
     _only_keys(body, set())
     firm_id, _me = _require_member(ctx.db, raw_firm_id, account.id, owner=True)
-    _relock_member(ctx.db, firm_id, account.id, owner=True)
     target_id = _parse_uuid(raw_account_id)
+    locked = _assigned_companies(ctx.db, firm_id, target_id) if target_id else set()
+    _lock_companies(ctx.db, list(locked))
+    _relock_member(ctx.db, firm_id, account.id, owner=True)
+    if target_id is not None:
+        # 指派要先鎖事務所列，取得事務所列鎖之後清單不再變動；讀清單與加鎖之間剛提交的指派
+        # 在這裡補鎖（極少見，與同時進行的指派互等時由資料庫偵測死結）
+        _lock_companies(ctx.db, list(_assigned_companies(ctx.db, firm_id, target_id) - locked))
     target = _active_member(ctx.db, firm_id, target_id, fresh=True) if target_id else None
     if target is None:
         raise Problem(404, "member_missing", "找不到這位成員")
     if target.role == FIRM_OWNER:
         raise Problem(409, "last_owner", "事務所至少要有一位負責人")
-    # TODO(SP3): 子專案 3 讓記帳士可以寫入之前，這裡要依 id 排序鎖住這位同仁所有客戶公司的
-    # 公司列（與結束委任相同），讓已在公司列鎖內、算過角色的命令先完成；SP1 的 bookkeeper
-    # 沒有寫入權限，只鎖事務所列即可
     target.status, target.removed_at = REMOVED, ctx.now
     ctx.db.add(target)
     ctx.db.execute(

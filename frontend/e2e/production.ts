@@ -12,7 +12,8 @@ import { expect, type APIRequestContext, type APIResponse, type Page } from "@pl
  * - 信件以寄信前記下的既有信件 id 區分新舊（`mailSnapshot`），不比較時間。
  */
 
-export const MAILPIT_URL = process.env.E2E_MAILPIT_URL ?? "http://localhost:8025";
+// 沒有預設值：正式模式的專案依賴 production-target，未設定時在任何寫入前就失敗
+export const MAILPIT_URL = process.env.E2E_MAILPIT_URL ?? "";
 export const PASSWORD = "e2e-測試密碼-長度足夠";
 
 const RUN = `${Date.now().toString(36)}${Math.floor(Math.random() * 1296).toString(36)}`;
@@ -178,7 +179,7 @@ export class ProdApi {
     method: "POST" | "PATCH" | "DELETE",
     path: string,
     body: unknown,
-    opts: { company?: string; recordVersion?: number } = {},
+    opts: { company?: string; recordVersion?: number; idempotent?: boolean } = {},
   ): Promise<T> {
     const res = await this.send(method, path, body, opts);
     expect(res.ok(), `${method} ${path} → ${res.status()} ${await res.text()}`).toBeTruthy();
@@ -332,4 +333,148 @@ export async function invoiceRequests(api: ProdApi, company: string, status?: st
   const q = status ? `?status=${encodeURIComponent(status)}` : "";
   const out = await apiGet<{ items: { source_kind: string; source_id: string; status: string }[] }>(api, `/api/v1/erp/invoice-requests${q}`, company);
   return out.items;
+}
+
+// ── 會計（子專案 3）的 API 輔助 ─────────────────────────────────────────────
+
+/** `YYYY-MM` 往前或往後 `n` 個月。 */
+export function addMonths(yyyymm: string, n: number): string {
+  const [y, m] = yyyymm.split("-").map(Number);
+  const index = y * 12 + (m - 1) + n;
+  return `${Math.floor(index / 12)}-${String((index % 12) + 1).padStart(2, "0")}`;
+}
+
+/** `YYYY-MM` 的最後一天（`YYYY-MM-DD`）。 */
+export function monthEnd(yyyymm: string): string {
+  const [y, m] = yyyymm.split("-").map(Number);
+  return `${yyyymm}-${String(new Date(Date.UTC(y, m, 0)).getUTCDate()).padStart(2, "0")}`;
+}
+
+/**
+ * 台北時間今天之前、已經整段過完的最近一個雙月營業稅期（例如今天 2026-11-16 → 9–10 月），
+ * 回傳兩個月份（`YYYY-MM`）。情境的開帳月是第一個月、業務都在第二個月，月結與 401 才能在今天做。
+ */
+export function lastVatPeriod(): { first: string; second: string } {
+  const today = taipeiDay().slice(0, 7);
+  const month = Number(today.slice(5, 7));
+  // 本期的第一個月（1、3、5、7、9、11 月），再往前兩個月是上一期
+  const current = addMonths(today, -((month - 1) % 2));
+  const first = addMonths(current, -2);
+  return { first, second: addMonths(first, 1) };
+}
+
+/** 改開帳日（`YYYY-MM-01`；要在還沒有過帳單據前）。 */
+export async function setOpeningDate(api: ProdApi, company: string, day: string): Promise<void> {
+  const settings = await apiGet<{ row_version: number }>(api, "/api/v1/erp/settings", company);
+  await api.ok("PATCH", "/api/v1/erp/settings", { opening_date: day }, { company, recordVersion: settings.row_version });
+}
+
+export interface AccountRow {
+  id: string;
+  code: string;
+  name: string;
+  system_roles: string[];
+}
+
+/** 公司的科目表（含系統角色）。 */
+export async function chartOfAccounts(api: ProdApi, company: string): Promise<AccountRow[]> {
+  return (await apiGet<{ items: AccountRow[] }>(api, "/api/v1/accounting/accounts", company)).items;
+}
+
+/** 身上有系統角色 `role` 的科目 id（科目一律以角色找，不寫死代碼）。 */
+export function accountByRole(chart: AccountRow[], role: string): string {
+  const found = chart.filter((a) => a.system_roles.includes(role));
+  expect(found.length, `找不到角色 ${role} 的科目`).toBe(1);
+  return found[0].id;
+}
+
+export interface VoucherLineIn {
+  account_id: string;
+  debit: number;
+  credit: number;
+  party_kind?: "customer" | "supplier" | "channel";
+  party_id?: string;
+  channel_order_no?: string;
+  memo?: string;
+}
+
+/** 新增並過帳一張手動傳票（`period` 例如 `202513` 是決算調整期），回傳傳票 id。 */
+export async function postVoucher(api: ProdApi, company: string, body: { voucher_date: string; summary: string; lines: VoucherLineIn[]; period?: string }): Promise<string> {
+  const out = await api.ok<{ result: string }>("POST", "/api/v1/accounting/vouchers", body, { company });
+  await api.ok("POST", `/api/v1/accounting/vouchers/${out.result}/post`, {}, { company });
+  return out.result;
+}
+
+/** 以 API 結算某月成本（`yyyymm`），已結算時略過。 */
+export async function closeCost(api: ProdApi, company: string, yyyymm: string): Promise<void> {
+  const res = await api.send("POST", `/api/v1/costing/periods/${yyyymm}/close`, { acknowledge_drafts: true }, { company });
+  if (res.ok()) return;
+  const code = ((await res.json().catch(() => null)) as { error?: { code?: string } } | null)?.error?.code;
+  expect(code === "period_closed" || code === "already_closed", `成本結算 ${yyyymm} → ${res.status()} ${await res.text()}`).toBeTruthy();
+}
+
+/** 以 API 月結（鎖定）某月會計（`yyyymm`）。 */
+export async function lockMonth(api: ProdApi, company: string, yyyymm: string): Promise<void> {
+  // 成本結算等單據由 worker 入帳；月結第 1 步（單據與入帳）通過了才結帳
+  await expect
+    .poll(
+      async () => {
+        const month = await apiGet<{ steps: { key: string; status: string }[] }>(api, `/api/v1/accounting/closing/${yyyymm}`, company);
+        return month.steps.find((s) => s.key === "documents")?.status;
+      },
+      { timeout: 30_000, message: `${yyyymm} 的單據與入帳` },
+    )
+    .toBe("done");
+  await api.ok("POST", `/api/v1/accounting/closing/${yyyymm}/lock`, { acknowledge_drafts: true }, { company });
+}
+
+/**
+ * 建立記帳事務所並和公司委任：事務所邀請公司老闆，老闆接受，負責人把自己指派為這家公司的記帳士。
+ * `firmApi` 是事務所負責人（已登入）的 context。回傳事務所 id。
+ */
+export async function engageFirm(owner: ProdApi, company: string, ownerEmail: string, firmApi: ProdApi, firmName: string): Promise<string> {
+  const created = await firmApi.ok<{ firm: { id: string } }>("POST", "/api/v1/firm", { name: firmName }, { idempotent: true });
+  const firmId = created.firm.id;
+  await firmApi.me();
+  const invite = await firmApi.send("POST", `/api/v1/firm/${firmId}/engagements/invite`, { email: ownerEmail }, { idempotent: true });
+  expect(invite.status(), `事務所邀請公司 → ${await invite.text()}`).toBe(202);
+  const listed = await apiGet<{ engagements: { id: string; status: string; firm: { id: string } }[] }>(owner, "/api/v1/company/engagements", company);
+  const pending = listed.engagements.filter((e) => e.status === "pending" && e.firm.id === firmId);
+  expect(pending.length, `公司的待接受委任：${JSON.stringify(listed.engagements)}`).toBe(1);
+  await owner.ok("POST", `/api/v1/company/engagements/${pending[0].id}/accept`, {}, { company });
+  const me = await firmApi.me();
+  await firmApi.ok("POST", `/api/v1/firm/${firmId}/engagements/${pending[0].id}/assign`, { account_ids: [me.accountId] }, {});
+  return firmId;
+}
+
+/**
+ * 把文字編成 Big5（CP950）位元組：以瀏覽器標準的 Big5 解碼表反查每個字元（只查檔案用到的字，
+ * 不另外維護對照表）。ASCII 原樣輸出；表外的字直接讓測試失敗。
+ */
+export function encodeBig5(text: string): Buffer {
+  const decoder = new TextDecoder("big5");
+  const wanted = new Set([...text].filter((ch) => ch.charCodeAt(0) > 0x7f));
+  const table = new Map<string, number[]>();
+  for (let lead = 0x81; lead <= 0xfe && table.size < wanted.size; lead++) {
+    for (const trail of [...Array.from({ length: 0x3f }, (_, i) => 0x40 + i), ...Array.from({ length: 0x5e }, (_, i) => 0xa1 + i)]) {
+      const ch = decoder.decode(Uint8Array.from([lead, trail]));
+      if (wanted.has(ch) && !table.has(ch)) table.set(ch, [lead, trail]);
+    }
+  }
+  const bytes: number[] = [];
+  for (const ch of text) {
+    const code = ch.charCodeAt(0);
+    if (code <= 0x7f) bytes.push(code);
+    else {
+      const pair = table.get(ch);
+      if (!pair) throw new Error(`「${ch}」沒有 Big5 編碼`);
+      bytes.push(...pair);
+    }
+  }
+  return Buffer.from(bytes);
+}
+
+/** 網銀匯出的對帳單 CSV（Big5、CRLF）：`header` 是銀行自己的欄名，`rows` 每列照欄位順序。 */
+export function bankStatementCsv(header: string[], rows: (string | number)[][]): Buffer {
+  return encodeBig5([header, ...rows].map((r) => r.join(",")).join("\r\n") + "\r\n");
 }

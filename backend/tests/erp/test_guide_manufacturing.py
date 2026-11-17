@@ -32,6 +32,15 @@ def _profile_invite_customer(owner: ErpUser) -> None:
     owner.create_customer("客戶甲")
 
 
+def _accounting_setup(owner: ErpUser) -> None:
+    """完成會計的兩個設定步驟：新增銀行帳戶、選「沒有期初餘額」（子專案 3 Task 23）。"""
+    body = {"bank_code": "012", "account_no": "1234-5678-9012", "display_name": "活存"}
+    res = owner.post("/api/v1/accounting/bank-accounts", body)
+    assert res.status_code == 200, res.text
+    res = owner.post("/api/v1/accounting/opening/skip", {})
+    assert res.status_code == 200, res.text
+
+
 def _setup(owner: ErpUser) -> dict[str, str]:
     """完成製造公司的設定步驟，回傳（原料、成品、供應商、BOM）。"""
     owner.ready("manufacturing")
@@ -40,6 +49,7 @@ def _setup(owner: ErpUser) -> dict[str, str]:
     f = owner.item("置物架", code="F1", item_type="finished")
     supplier = owner.supplier("鋼材行")
     bom = owner.bom(f, [{"component_item_id": x, "qty": "2", "backflush": True}])
+    _accounting_setup(owner)
     return {"x": x, "f": f, "supplier": supplier, "bom": bom}
 
 
@@ -55,6 +65,8 @@ def test_manufacturing_setup_steps(owner: ErpUser):
         "item",
         "supplier",
         "bom",
+        "acc_bank",
+        "acc_opening",
     ]
     item_step = _step(guide, "item")
     assert (item_step["module"], item_step["kind"], item_step["title"]) == (
@@ -89,9 +101,11 @@ def test_manufacturing_setup_steps(owner: ErpUser):
     bom = owner.bom(f, [{"component_item_id": x, "qty": "2"}], activate=False)
     assert _guide(owner)["current"] == "bom"
     assert owner.verb(BOMS, bom, "activate").status_code == 200
+    assert _guide(owner)["current"] == "acc_bank"
+    _accounting_setup(owner)
     guide = _guide(owner)
     assert guide["stage"] == "choose"
-    assert (guide["setup_done"], guide["setup_total"]) == (7, 7)
+    assert (guide["setup_done"], guide["setup_total"]) == (9, 9)
     assert [f["id"] for f in guide["available_flows"]] == ["customer-order", "work-order"]
     assert guide["available_flows"][1]["title"] == "完成一張工單"
     # 停用之後沒有使用中的 BOM：回到未完成
@@ -154,12 +168,15 @@ def test_retail_unchanged(owner: ErpUser):
         "customer",
         "item",
         "supplier",
+        "acc_bank",
+        "acc_opening",
     ]
     assert _step(guide, "item")["title"] == "建立第一項商品"
     _profile_invite_customer(owner)
     # 零售公司只要有一項商品（不分原料或成品）就算完成
     owner.item("茉莉綠茶")
     owner.supplier("茶葉行")
+    _accounting_setup(owner)
     guide = _guide(owner)
     assert guide["stage"] == "choose"
     assert [f["id"] for f in guide["available_flows"]] == ["retail-store", "customer-order"]

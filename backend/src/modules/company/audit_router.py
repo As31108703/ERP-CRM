@@ -6,12 +6,14 @@
 每筆只回傳結構化資料，白話說明由前端產生：
 `{at, actor:{id,display_name}, actor_kind, on_behalf_of:{id,display_name}|null,
 firm:{id,name}|null, event, event_kind, event_label, target_kind, target_label, target_id, changes,
-ip, user_agent}`
+value_labels, ip, user_agent}`
 - `actor_kind`：`account`（帳號）或 `system`（背景工作，`actor` 為 null）；
 - `on_behalf_of`：系統身分代表的帳號（例如上傳檔案的人），沒有時為 null；
 - `event_kind`：命令事件取自命令表的類型；驗證事件固定為 "auth"；
 - `event_label`：驗證事件為固定的中文說明；命令事件為命令宣告的 `label`（沒有宣告為 null）；
-- `target_label`：目標種類登記的白話名詞（`audit.register_target`），未登記為 null。
+- `target_label`：目標種類登記的白話名詞（`audit.register_target`），未登記為 null；
+- `value_labels`：`changes` 裡代碼值的白話名稱 `{代碼: 名稱}`（目前是成員角色 `roles` 的值，
+  例如 `{"owner": "老闆"}`）；沒有時是空物件。前端顯示變動時以它取代代碼。
 """
 
 import base64
@@ -26,7 +28,7 @@ from sqlalchemy import text
 
 from src.core import clock
 from src.core.problem import Problem
-from src.platform import audit, commands
+from src.platform import audit, commands, permissions
 from src.platform.context import CommandContext
 from src.platform.pipeline import company_read
 from src.platform.records import parse_loose_instant
@@ -114,6 +116,25 @@ def _event_label(event: str) -> str | None:
         return None
 
 
+# `changes` 裡值是代碼的欄位 → 代碼的白話名稱（後端定義）
+_CODED_FIELDS = {"roles": permissions.role_label}
+
+
+def _value_labels(changes: Any) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not isinstance(changes, dict):
+        return out
+    for key, label_of in _CODED_FIELDS.items():
+        change = changes.get(key)
+        if not isinstance(change, dict):
+            continue
+        for side in ("from", "to"):
+            values = change.get(side)
+            if isinstance(values, list):
+                out.update({str(v): label_of(str(v)) for v in values})
+    return out
+
+
 def _item(row: Any) -> dict[str, Any]:
     return {
         "at": clock.iso(row.at),
@@ -138,6 +159,7 @@ def _item(row: Any) -> dict[str, Any]:
         "target_label": audit.target_noun(row.target_kind),
         "target_id": row.target_id,
         "changes": row.changes,
+        "value_labels": _value_labels(row.changes),
         "ip": row.ip,
         "user_agent": row.user_agent,
     }

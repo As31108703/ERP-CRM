@@ -23,12 +23,45 @@ BOOKKEEPER = "bookkeeper"
 
 _ALL = (OWNER, ACCOUNTANT, SALES, WAREHOUSE, BOOKKEEPER)
 
+# 角色的白話名稱（後端定義；例如月結記下「記帳士 王小明」）
+ROLE_LABELS: dict[str, str] = {
+    OWNER: "老闆",
+    ACCOUNTANT: "會計",
+    SALES: "業務",
+    WAREHOUSE: "倉管",
+    BOOKKEEPER: "記帳士",
+}
+# 每個角色能做什麼（邀請與調整角色時給的一句話；後端定義，前端照登）。內容要跟下面的
+# `_TABLE` 一致：改了權限表就一起改這裡（權限名稱是程式代碼，沒辦法直接組成白話句子）
+ROLE_HINTS: dict[str, str] = {
+    OWNER: "什麼都能做，包括管理成員、重開已結帳的月份與年度",
+    ACCOUNTANT: "記帳、收付款與對帳、月結與年結、營業稅申報與成本結算，"
+    "也管客戶、銷貨、進貨與記帳事務所委任",
+    SALES: "管理客戶與聯絡人、開銷貨單與零售、出貨，看得到客戶欠款",
+    WAREHOUSE: "進貨、出貨、管理庫存與生產工單",
+    BOOKKEEPER: "記帳、確認傳票、收付款與對帳、月結與年結（含重開）、營業稅申報與成本結算",
+}
+
+
+def role_label(role: str) -> str:
+    """角色的白話名稱；不認得的角色照原樣。"""
+    return ROLE_LABELS.get(role, role)
+
+
+def role_labels(roles: list[str] | tuple[str, ...]) -> list[str]:
+    """與 `roles` 同順序的白話名稱（輸出的 `role_labels`）。"""
+    return [role_label(r) for r in roles]
+
+
+# 同一個人有幾個角色時，月結記錄哪一個身分（產品規則：委任的記帳士優先，其次老闆、會計）
+CLOSE_ROLE_ORDER: tuple[str, ...] = (BOOKKEEPER, OWNER, ACCOUNTANT)
+
 
 def _granted(*roles: str) -> set[str]:
     return set(roles)
 
 
-# 權限 → 擁有它的角色（照抄地基 §5.5 與子專案 2 §5.14 的表格，一列一個權限）
+# 權限 → 擁有它的角色（照抄地基 §5.5、子專案 2 §5.14 與子專案 3 §5.17 的表格，一列一個權限）
 _TABLE: dict[str, set[str]] = {
     "crm:read": _granted(*_ALL),
     "crm:write": _granted(OWNER, ACCOUNTANT, SALES),
@@ -53,11 +86,36 @@ _TABLE: dict[str, set[str]] = {
     "manufacturing:write": _granted(OWNER, WAREHOUSE),
     "cost:read": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
     "cost:close": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
+    # 子專案 3 §5.17：會計
+    "accounting:read": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
+    "accounting:write": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
+    "accounting:review": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
+    "accounting:settings": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
+    "accounting:close": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
+    "accounting:reopen": _granted(OWNER, BOOKKEEPER),
+    "arap:read": _granted(OWNER, ACCOUNTANT, SALES, BOOKKEEPER),
+    "arap:write": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
+    "expense:write": _granted(*_ALL),
+    "recon:write": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
+    "vat:read": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
+    "vat:prepare": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
 }
 
 ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
     role: frozenset(p for p, roles in _TABLE.items() if role in roles) for role in _ALL
 }
+
+
+# 選單分組 → 預設展開這個分組的角色（產品規則：記帳士與會計每天都在「會計」分組裡工作，
+# 其他角色預設收合）。前端依 `nav_open_groups` 決定預設展開，不另外對照角色
+NAV_OPEN_GROUPS: dict[str, frozenset[str]] = {
+    "accounting": frozenset({ACCOUNTANT, BOOKKEEPER}),
+}
+
+
+def nav_open_groups(roles: frozenset[str]) -> list[str]:
+    """有效角色預設展開的選單分組（依 `NAV_OPEN_GROUPS` 的順序）。"""
+    return [group for group, openers in NAV_OPEN_GROUPS.items() if roles & openers]
 
 
 def known_permissions() -> frozenset[str]:
@@ -73,6 +131,14 @@ SELF_HOSTED_ROLES = (*COMPANY_ROLES, BOOKKEEPER)
 
 def assignable_roles(deployment: str) -> tuple[str, ...]:
     return SELF_HOSTED_ROLES if deployment == "self_hosted" else COMPANY_ROLES
+
+
+def role_options(deployment: str) -> list[dict[str, str]]:
+    """公司內可以直接指派的角色選項 `[{value, label, hint}]`（成員頁的邀請與調整角色）。"""
+    return [
+        {"value": r, "label": role_label(r), "hint": ROLE_HINTS.get(r, "")}
+        for r in assignable_roles(deployment)
+    ]
 
 
 def permissions_of(roles: frozenset[str]) -> frozenset[str]:

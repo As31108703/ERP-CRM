@@ -51,6 +51,13 @@ import "../src/modules/manufacturing/production/WipLedgerPage.vue";
 import "../src/modules/manufacturing/production/WipLedgerPrint.vue";
 import "../src/modules/manufacturing/production/DailyReportPage.vue";
 import "../src/modules/manufacturing/production/DailyReportPrint.vue";
+import "../src/modules/accounting/production/AccountsPage.vue";
+import "../src/modules/accounting/production/BankAccountsPage.vue";
+import "../src/modules/accounting/production/AccountingSettingsPage.vue";
+import "../src/modules/accounting/production/VouchersPage.vue";
+import "../src/modules/accounting/production/VoucherPage.vue";
+import "../src/modules/accounting/production/PostingPendingPage.vue";
+import "../src/modules/accounting/production/OpeningWizardPage.vue";
 
 export { C1, C2 };
 export const F1 = "33333333-3333-4333-8333-333333333333";
@@ -58,26 +65,41 @@ export const ME = "a1";
 
 /** 各角色的權限（與後端 §5.5 的表相同，只供測試組出 view）。 */
 const ERP_ALL = ["inventory:read", "purchasing:read", "sales:read", "retail:read"];
+/** 會計模組的 12 個權限（後端 permissions._TABLE，SP3 Task 1）。 */
+const ACC_BOOKS = ["accounting:read", "accounting:write", "accounting:review", "accounting:settings", "accounting:close", "recon:write", "vat:read", "vat:prepare"];
+const ACC_ALL = [...ACC_BOOKS, "accounting:reopen", "arap:read", "arap:write", "expense:write"];
+const ACC_ACCOUNTANT = ACC_ALL.filter((p) => p !== "accounting:reopen");
 const PERMS: Record<string, string[]> = {
-  owner: ["audit:read", "company:manage", "company:manage_engagements", "company:manage_members", "company:read", "crm:read", "crm:write", "guide:write", ...ERP_ALL, "inventory:write", "inventory:manage", "purchasing:write", "sales:write", "sales:ship", "retail:write", "manufacturing:read", "manufacturing:write", "cost:read", "cost:close"],
-  accountant: ["audit:read", "company:manage_engagements", "company:read", "crm:read", "crm:write", "guide:write", ...ERP_ALL, "inventory:manage", "purchasing:write", "sales:write", "retail:write", "manufacturing:read", "cost:read", "cost:close"],
-  sales: ["company:read", "crm:read", "crm:write", "guide:write", ...ERP_ALL.filter((p) => p !== "purchasing:read"), "sales:write", "sales:ship", "retail:write"],
-  warehouse: ["company:read", "crm:read", "guide:write", ...ERP_ALL, "inventory:write", "purchasing:write", "sales:ship", "manufacturing:read", "manufacturing:write"],
-  bookkeeper: ["audit:read", "company:read", "crm:read", ...ERP_ALL, "manufacturing:read", "cost:read", "cost:close"],
+  owner: ["audit:read", "company:manage", "company:manage_engagements", "company:manage_members", "company:read", "crm:read", "crm:write", "guide:write", ...ERP_ALL, "inventory:write", "inventory:manage", "purchasing:write", "sales:write", "sales:ship", "retail:write", "manufacturing:read", "manufacturing:write", "cost:read", "cost:close", ...ACC_ALL],
+  accountant: ["audit:read", "company:manage_engagements", "company:read", "crm:read", "crm:write", "guide:write", ...ERP_ALL, "inventory:manage", "purchasing:write", "sales:write", "retail:write", "manufacturing:read", "cost:read", "cost:close", ...ACC_ACCOUNTANT],
+  sales: ["company:read", "crm:read", "crm:write", "guide:write", ...ERP_ALL.filter((p) => p !== "purchasing:read"), "sales:write", "sales:ship", "retail:write", "arap:read", "expense:write"],
+  warehouse: ["company:read", "crm:read", "guide:write", ...ERP_ALL, "inventory:write", "purchasing:write", "sales:ship", "manufacturing:read", "manufacturing:write", "expense:write"],
+  bookkeeper: ["audit:read", "company:read", "crm:read", ...ERP_ALL, "manufacturing:read", "cost:read", "cost:close", ...ACC_ALL],
 };
 
 /** 啟用製造模組的公司（製造依賴庫存與採購）。 */
 export const MFG_MODULES = ["crm", "inventory", "purchasing", "sales", "manufacturing"];
 
-export function roleView(role: keyof typeof PERMS, companyId = C1, csrf = "csrf-view", modules: string[] = ["crm"]) {
+/** 啟用會計模組的零售公司（會計依賴客戶管理）。 */
+export const ACC_MODULES = ["crm", "inventory", "purchasing", "sales", "retail", "accounting"];
+
+/**
+ * 組出某個角色的 view。`navOpenGroups` 是後端算好的預設展開分組，測試要明確給（不從角色鍵推），
+ * 才能確認前端只照後端給的值展開，不自己對照角色。
+ */
+export function roleView(role: keyof typeof PERMS, companyId = C1, csrf = "csrf-view", modules: string[] = ["crm"], navOpenGroups: string[] = []) {
   return {
     mode: "production",
     company: { id: companyId, name: companyId === C1 ? "好客商行" : companyId === C2 ? "第二間公司" : "客戶公司", tax_id: "04595257", industry: "retail" },
     roles: [role],
+    // 後端給的角色白話名稱（測試用的假名稱，確認前端照登、不自己對照）
+    role_labels: [`${role}（後端名稱）`],
     permissions: PERMS[role],
     modules,
     guide: null,
     csrf,
+    // 後端依角色算好的預設展開分組（SP3 Task 1 契約）；由測試明確指定
+    nav_open_groups: navOpenGroups,
   };
 }
 

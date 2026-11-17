@@ -80,11 +80,13 @@ describe("erp master data pages", () => {
     await settle();
     const [first] = callsTo(fetchMock, "/api/v1/purchasing/suppliers");
     expect(bodyOf(first)).toMatchObject({ name: "大大貿易", profile: { tax_id: "12345678", payment_terms: "cash", terms_days: 0, bank_accounts: [{ bank_code: "822", account_no: "123456789012" }] } });
-    expect(wrapper.get("[data-testid=supplier-error]").text()).toContain("統一編號要是 8 位數字");
+    // 統一編號的錯誤照登後端訊息原文，前端不改寫
+    expect(wrapper.get("[data-testid=supplier-error]").text()).toBe("後端訊息");
     code = "bank_account_taken";
     await wrapper.get("[data-testid=supplier-form]").trigger("submit");
     await settle();
-    expect(wrapper.get("[data-testid=supplier-error]").text()).toContain("銀行帳號已經登記在另一個客戶或供應商");
+    // 銀行帳號的錯誤照登後端訊息原文，前端不改寫
+    expect(wrapper.get("[data-testid=supplier-error]").text()).toBe("後端訊息");
   });
 
   it("customer profile section and duplicate hint", async () => {

@@ -8,6 +8,26 @@ from fastapi import APIRouter
 
 from src.modules.erp import date_guard as _date_guard  # noqa: F401
 from src.modules.erp import modules as _modules  # noqa: F401
+from src.modules.erp.accounting.arap.router import router as accounting_arap_router
+from src.modules.erp.accounting.archive.attachments_router import (
+    router as accounting_attachments_router,
+)
+from src.modules.erp.accounting.archive.router import router as accounting_archive_router
+from src.modules.erp.accounting.closing.recurring import router as accounting_recurring_router
+from src.modules.erp.accounting.closing.router import router as accounting_closing_router
+from src.modules.erp.accounting.closing.year_router import router as accounting_year_router
+from src.modules.erp.accounting.coa.router import router as accounting_coa_router
+from src.modules.erp.accounting.expense.router import router as accounting_expense_router
+from src.modules.erp.accounting.ledger.router import router as accounting_ledger_router
+from src.modules.erp.accounting.opening.router import router as accounting_opening_router
+from src.modules.erp.accounting.posting.router import router as accounting_posting_router
+from src.modules.erp.accounting.recon.bank_router import router as accounting_bank_router
+from src.modules.erp.accounting.recon.payout_router import router as accounting_payout_router
+from src.modules.erp.accounting.settings_router import router as accounting_settings_router
+from src.modules.erp.accounting.vat.input_router import router as accounting_input_docs_router
+from src.modules.erp.accounting.vat.router import router as accounting_vat_router
+from src.modules.erp.accounting.voucher.router import router as accounting_voucher_router
+from src.modules.erp.accounting.workspace.router import router as accounting_workspace_router
 from src.modules.erp.common.settings_router import router as settings_router
 from src.modules.erp.costing.router import reports_router as inventory_reports_router
 from src.modules.erp.costing.router import router as costing_router
@@ -58,4 +78,38 @@ ROUTERS: list[APIRouter] = [
     mrp_router,
     # 檔案匯入框架（§5.18 第 4 項）；各匯入種類由自己的模組以 register_kind 登記
     fileimport_router,
+    # 會計（子專案 3）：會計設定（科目表範本、會計年度開始月份、營業稅申報週期）
+    accounting_settings_router,
+    # 會計（子專案 3）：科目表（官方範本、系統角色、子科目、標準科目）與銀行帳戶
+    accounting_coa_router,
+    # 會計（子專案 3）：傳票（過帳、沖回、調整）
+    accounting_voucher_router,
+    # 會計（子專案 3）：期初餘額與開帳傳票、期初未沖項目
+    accounting_opening_router,
+    # 會計（子專案 3）：自動入帳的入帳待處理（重新入帳、手動完成）與入帳紀錄
+    accounting_posting_router,
+    # 會計（子專案 3）：收款、付款、支票、沖帳、呆帳、帳齡與往來餘額
+    accounting_arap_router,
+    # 會計（子專案 3）：帳簿、報表（含追查）、Excel 與 PDF 匯出、老闆看板
+    accounting_ledger_router,
+    # 會計（子專案 3）：費用登錄、進項憑證與原始憑證附件
+    accounting_expense_router,
+    accounting_input_docs_router,
+    accounting_attachments_router,
+    # 會計（子專案 3）：月結（步驟、結帳鎖定、重新開啟、勾選日後處理）
+    accounting_closing_router,
+    # 會計（子專案 3）：銀行對帳（對帳單匯入、自動比對、人工處理、銀行調節表、月結第 3 步）
+    accounting_bank_router,
+    # 會計（子專案 3）：平台撥款對帳（撥款資料契約、比對入帳、重做）、通路結算發票請求、
+    # 銀行明細的平台撥款、月結第 4、5 步
+    accounting_payout_router,
+    # 會計（子專案 3）：營業稅期（401 計算、帳與發票的差異、準備完成）與大平台進項發票核對
+    accounting_vat_router,
+    # 會計（子專案 3）：記帳士工作畫面（傳票確認、詢問客戶、首頁提醒、傳票與科目餘額匯出）；
+    # 記帳士客戶清單的會計待辦由 workspace.pending_summary 登記到事務所的掛鉤
+    accounting_workspace_router,
+    # 會計（子專案 3）：年結與決算調整期、年度封存包（下載、匯出全部、會計作業說明）、定期傳票
+    accounting_year_router,
+    accounting_archive_router,
+    accounting_recurring_router,
 ]

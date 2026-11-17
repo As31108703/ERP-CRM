@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref } from "vue";
 import { ApiError, get } from "../../../api/client";
 import { downloadFile } from "../../../lib/download";
 import { useWorkspaceStore } from "../../../stores/workspace";
@@ -52,6 +52,25 @@ const dragging = ref(false);
 const draft = reactive<{ columns: Record<string, number>; enums: Record<string, Record<string, string>> }>({ columns: {}, enums: {} });
 const itemForm = ref<{ row: number; prefill: { code?: string; barcode?: string } } | null>(null);
 
+/** 這個種類接受的副檔名與白話說明（`GET /imports/{kind}/info`，後端是唯一來源；讀不到時不在前端擋，交給後端判斷）。 */
+interface KindInfo { extensions: string[]; formats_label: string }
+const kindInfo = ref<KindInfo | null>(null);
+const accept = computed(() => (kindInfo.value?.extensions ?? []).join(","));
+const formatsText = computed(() => (kindInfo.value ? `可以匯入 ${kindInfo.value.formats_label}` : "可以匯入試算表匯出的檔案"));
+function acceptedName(name: string): boolean {
+  const exts = kindInfo.value?.extensions ?? [];
+  const lower = name.toLowerCase();
+  return !exts.length || exts.some((e) => lower.endsWith(e.toLowerCase()));
+}
+onMounted(async () => {
+  try {
+    const info = await get<KindInfo>(`${API}/${encodeURIComponent(props.kind)}/info`);
+    if (Array.isArray(info.extensions) && info.extensions.length && typeof info.formats_label === "string") kindInfo.value = info;
+  } catch {
+    // 讀不到時照樣可以選檔，副檔名由後端檢查
+  }
+});
+
 const fields = computed<ImportField[]>(() => batch.value?.fields ?? []);
 const fieldOf = (key: string): ImportField | undefined => fields.value.find((f) => f.key === key);
 const fieldLabel = (key: string): string => fieldOf(key)?.label ?? "欄位";
@@ -101,8 +120,8 @@ async function pick(file: File | undefined): Promise<void> {
   error.value = "";
   notice.value = "";
   if (!file) return;
-  if (!/\.(csv|xlsx)$/i.test(file.name)) {
-    error.value = "只能匯入 CSV 或 Excel（.xlsx）檔，請另存成這兩種格式再試一次。";
+  if (!acceptedName(file.name)) {
+    error.value = `只能匯入 ${kindInfo.value?.formats_label ?? ""}，請另存成這種格式再試一次。`;
     return;
   }
   if (file.size > MAX_BYTES) {
@@ -268,11 +287,11 @@ const committed = computed(() => batch.value?.status === "committed");
 
     <section v-if="!batch" class="ppage__section" data-testid="import-pick">
       <h2 class="ppage__section-title">第 1 步：選擇檔案</h2>
-      <p class="ppage__lead">可以匯入 CSV 或 Excel（.xlsx）檔，單一檔案最多 20 MB。把檔案拖到這裡，或按下面的按鈕選檔。</p>
+      <p class="ppage__lead" data-testid="import-formats">{{ formatsText }}，單一檔案最多 20 MB。把檔案拖到這裡，或按下面的按鈕選檔。</p>
       <div class="import-drop" :class="{ 'is-over': dragging }" data-testid="import-drop" @dragover.prevent="dragging = true" @dragleave="dragging = false" @drop.prevent="onDrop">
         <label class="btn btn--primary">
           選擇檔案
-          <input type="file" accept=".csv,.xlsx" class="sr-only" data-testid="import-file" @change="onChange" />
+          <input type="file" :accept="accept || undefined" class="sr-only" data-testid="import-file" @change="onChange" />
         </label>
       </div>
     </section>

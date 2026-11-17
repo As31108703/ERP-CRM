@@ -1,8 +1,12 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onMounted, ref, shallowRef } from "vue";
 import { RouterLink } from "vue-router";
-import type { GuideStepView } from "../../api/types";
+import type { AccReminder, GuideStepView } from "../../api/types";
 import { downloadFile } from "../../lib/download";
+import { type DashboardCard, dashboardCards, fetchDashboard } from "../accounting/production/components/ledgerApi";
+import { fetchReminders } from "../accounting/production/components/bookkeeperApi";
+import { inAppPath } from "../accounting/production/components/links";
+import QuestionsPanel from "../accounting/production/QuestionsPanel.vue";
 import { useAuthStore } from "../../stores/auth";
 import { useGuideStore } from "../../stores/guide";
 import { useWorkspaceStore } from "../../stores/workspace";
@@ -15,6 +19,8 @@ import { rolesText, usePermissions } from "./production";
  * 新手引導中時在最上方列出步驟（連到各正式頁面，門市銷售步驟可下載範例檔）；第二段開始前選擇流程。
  * 換頁時由提示列（GuideBar）重新讀取引導狀態。
  * 開帳月過完還沒結算時，顯示月底成本結算的提示卡片（只是提示，不列入引導步驟）。
+ * 公司啟用會計且有 `arap:read` 時，顯示老闆看板的摘要（每個數字一句後端寫好的話），可以點進看板。
+ * 公司啟用會計時，待辦列出後端的提醒（例如營業稅截止前 10 天，何時提醒由後端決定）與記帳士的詢問（可以直接回覆）。
  */
 const auth = useAuthStore();
 const store = useWorkspaceStore();
@@ -32,8 +38,33 @@ async function downloadSample(url: string): Promise<void> {
   sampleError.value = (await downloadFile(url, "門市銷售範例.csv")) ?? "";
 }
 
+/* ── 待辦：後端的提醒與記帳士的詢問 ─────────────────────────── */
+const hasAccounting = computed(() => store.companyView?.modules.includes("accounting") === true);
+const reminders = shallowRef<AccReminder[]>([]);
+onMounted(async () => {
+  if (!hasAccounting.value) return;
+  try {
+    reminders.value = await fetchReminders();
+  } catch {
+    // 首頁只是摘要：讀不到就不顯示
+    reminders.value = [];
+  }
+});
+
+/* ── 老闆看板摘要 ─────────────────────────── */
+const dashCards = shallowRef<DashboardCard[]>([]);
+onMounted(async () => {
+  if (!store.companyView?.modules.includes("accounting") || !can("arap:read")) return;
+  try {
+    dashCards.value = dashboardCards(await fetchDashboard());
+  } catch {
+    // 首頁只是摘要：讀不到就不顯示，看板頁會顯示錯誤原文
+    dashCards.value = [];
+  }
+});
+
 const company = computed(() => store.companyView?.company ?? null);
-const roles = computed(() => rolesText(store.companyView?.roles ?? []));
+const roles = computed(() => rolesText(store.companyView));
 
 interface Shortcut {
   to: string;
@@ -95,6 +126,30 @@ const shortcuts = computed<Shortcut[]>(() => {
         </button>
       </div>
       <p v-if="guide.error" class="ppage__error" role="alert">{{ guide.error }}</p>
+    </section>
+    <section v-if="reminders.length" class="ppage__section home__hint" data-testid="home-reminders">
+      <h2 class="ppage__section-title">提醒</h2>
+      <ul class="ppage__list">
+        <li v-for="r in reminders" :key="r.code" class="ppage__row" :data-testid="`home-reminder-${r.code}`">
+          <RouterLink v-if="inAppPath(r.to)" :to="inAppPath(r.to)!" class="ppage__name">{{ r.label }}</RouterLink>
+          <span v-else class="ppage__name">{{ r.label }}</span>
+        </li>
+      </ul>
+    </section>
+    <QuestionsPanel v-if="hasAccounting" />
+    <section v-if="dashCards.length" class="ppage__section" data-testid="home-dashboard">
+      <div class="ppage__section-head">
+        <h2 class="ppage__section-title">老闆看板</h2>
+        <RouterLink to="/erp/money/dashboard" class="btn btn--ghost btn--sm">看完整看板</RouterLink>
+      </div>
+      <ul class="ppage__list">
+        <li v-for="c in dashCards" :key="c.key" class="ppage__row">
+          <div class="ppage__main">
+            <span class="ppage__name">{{ c.title }}<span v-if="c.tentative" class="ppage__meta">（暫估）</span></span>
+            <span class="ppage__meta">{{ c.sentence }}</span>
+          </div>
+        </li>
+      </ul>
     </section>
     <section class="ppage__section">
       <h2 class="ppage__section-title">常用功能</h2>

@@ -323,11 +323,12 @@ def reopen(ctx: CommandContext, body: dict[str, Any], yyyymm: str) -> str:
         raise not_ready([REOPEN_LATEST_ONLY])
     if hooks.period_locked(ctx.db, company.id, month):
         m = compute.month_number(month)
+        contact = hooks.locked_contact(ctx.db, company.id, month) or "記帳士或老闆"
         raise Problem(
             409,
             "period_locked",
             f"{m} 月的帳已經結帳鎖定，不能重新開啟 {m} 月成本。"
-            f"要重新開啟，請先請會計解除 {m} 月的結帳",
+            f"要重新開啟，請先請{contact}重新開啟 {m} 月的帳",
             detail={"yyyymm": month},
         )
     period = _period(ctx, company.id, month)

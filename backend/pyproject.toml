@@ -15,6 +15,7 @@ dependencies = [
     "pyotp>=2.10.0",
     "cryptography>=50.0.2",
     "openpyxl>=3.1.5",
+    "reportlab>=4.2",
 ]
 
 [dependency-groups]
@@ -22,6 +23,7 @@ dev = [
     "pytest>=8.0.0",
     "ruff>=0.9.1",
     "httpx>=0.28.1",
+    "pypdf>=5.0",
 ]
 
 [tool.uv]

@@ -12,7 +12,8 @@
   時撤回請求不留下（SAVEPOINT 回滾）、原請求不變，呼叫端回 409 `invoice_in_progress`。
 
 `content` 的鍵固定（細部設計 §5.12 `InvoiceRequest`，`schema: 1`）：沒有給的鍵補 null
-（`lines`、`deposit_applied` 補空陣列），處理器拿到的形狀一致；不認得的鍵視為程式錯誤。
+（`lines`、`deposit_applied`、`invoice_split` 補空陣列），處理器拿到的形狀一致；
+不認得的鍵視為程式錯誤。
 
 `out(ctx, row)`（`GET /erp/invoice-requests`）遮罩買方資料，同訂單的輸出：不給載具密文
 `carrier_id_enc`，改給 `carrier_id_masked`；`buyer_email` 只留第一個字與網域（`mask_email`）。
@@ -57,8 +58,11 @@ CONTENT_KEYS = (
     "total",
     "deposit_applied",
     "original_invoice_no",
+    # 通路結算單據（`platform_periodic`，子專案 3 Task 16）：撥款資料的發票拆分與對帳號碼
+    "invoice_split",
+    "statement_key",
 )
-_LIST_KEYS = frozenset({"lines", "deposit_applied"})
+_LIST_KEYS = frozenset({"lines", "deposit_applied", "invoice_split"})
 
 
 class InvoiceRequestRow(SQLModel, table=True):

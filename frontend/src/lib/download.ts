@@ -6,8 +6,9 @@ export const REVOKE_DELAY_MS = 1000;
 /**
  * 下載檔案：先以 fetch 取得內容，非 2xx 時解出錯誤訊息（不把錯誤 JSON 存成檔案），
  * 成功才轉成 Blob 交給暫時的 `<a download>`。回傳 null 表示成功，否則為錯誤訊息。
+ * `onHeaders` 收到成功回應的標頭（例如 Big5 匯出換掉幾個字的說明）。
  */
-export async function downloadFile(url: string, filename: string): Promise<string | null> {
+export async function downloadFile(url: string, filename: string, onHeaders?: (headers: Headers) => void): Promise<string | null> {
   inflight.value++;
   try {
     let res: Response;
@@ -18,6 +19,7 @@ export async function downloadFile(url: string, filename: string): Promise<strin
       return new ApiError(0, "network_error", "無法連線到伺服器，請確認網路後再試。").message;
     }
     if (!res.ok) return notify(await decodeError(res)).message;
+    onHeaders?.(res.headers);
     let blob: Blob;
     try {
       blob = await res.blob();

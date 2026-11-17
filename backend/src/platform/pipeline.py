@@ -449,6 +449,19 @@ def _precheck_access(
             db.rollback()
 
 
+def _has_receipt(request: Request, auth_session: AuthSessionRow, company_id: uuid.UUID) -> bool:
+    """`before_lock` 之前的唯讀查詢：這個工作階段、公司與 Idempotency-Key 已經有收據（重送）。
+    只用來省掉重送時的準備工作；鎖內照常比對收據與參數摘要。"""
+    key = request.headers.get("idempotency-key", "")
+    if _KEY_RE.fullmatch(key) is None:
+        return False
+    with Session(request.app.state.engine) as db:
+        try:
+            return receipts.find_production(db, auth_session.id, company_id, key) is not None
+        finally:
+            db.rollback()
+
+
 class CommandPipeline:
     def preference(
         self,
@@ -527,7 +540,8 @@ class CommandPipeline:
         `before_lock(company_id)`：在取得公司列鎖之前執行的準備工作（例如解析上傳檔），
         只在正式模式提供。先以不加鎖的唯讀交易確認成員資格（有效角色）、命令權限與模組閘，
         都通過才呼叫，參數是已驗證的公司 id；鎖內照常重新檢查。不碰業務資料，拋出的 Problem
-        照常回給客戶端；結果由呼叫端自己帶進 handler。"""
+        照常回給客戶端；結果由呼叫端自己帶進 handler。同一個 Idempotency-Key 已有收據（重送）時
+        不呼叫（鎖內直接回原本的結果，handler 也不執行）。"""
         settings = _settings(request)
         # 同 preference：關閉的命令在鎖 session 與速率計數之前回 404；模擬模式不檢查
         commands.require_available(settings, action, module, path=commands.route_path(request))
@@ -642,7 +656,9 @@ class CommandPipeline:
         # 鎖外的準備工作（例如解析上傳檔），不佔公司列鎖；先確認成員、權限與模組閘
         if before_lock is not None:
             _precheck_access(request, settings, account, auth_session, company_id, action, module)
-            before_lock(company_id)
+            # 重送（已有同一個 Idempotency-Key 的收據）時鎖內直接回原本的結果，不必做準備工作
+            if not _has_receipt(request, auth_session, company_id):
+                before_lock(company_id)
         with (
             retry_on_lock_conflict(),
             Session(request.app.state.engine, expire_on_commit=False) as db,

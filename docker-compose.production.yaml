@@ -93,6 +93,9 @@ services:
     env_file:
       - .env
     environment: *prod-env
+    # 上傳的檔案（原始憑證附件）存在主機的 ./data/storage-prod（與模擬模式分開，data/ 不進版控）
+    volumes:
+      - ./data/storage-prod:/data/storage
     # 只信任前端 nginx 的 X-Forwarded-For（見 x-prod-network）
     command:
       - python
@@ -134,6 +137,8 @@ services:
     env_file:
       - .env
     environment: *prod-env
+    volumes:
+      - ./data/storage-prod:/data/storage
     entrypoint: []
     command: ["python", "-m", "src.worker"]
     depends_on:

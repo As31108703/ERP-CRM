@@ -5,6 +5,7 @@ import type { Component } from "vue";
 import { createMemoryHistory, createRouter } from "vue-router";
 import type { Workbench, WorkspaceSnapshot } from "../src/api/types";
 import { useWorkspaceStore } from "../src/stores/workspace";
+import { quiet } from "./quiet";
 
 /** 測試用工作區：未指定的集合給空陣列。 */
 export function workspace(over: Partial<WorkspaceSnapshot> = {}): WorkspaceSnapshot {
@@ -109,7 +110,5 @@ export async function submitDialog(wrapper: ReturnType<typeof mount>): Promise<v
   await flush();
 }
 
-export async function flush(): Promise<void> {
-  for (let i = 0; i < 4; i += 1) await Promise.resolve();
-  await new Promise((r) => setTimeout(r, 0));
-}
+/** 等畫面跟上（條件式等待，見 `quiet.ts`）。 */
+export const flush = quiet;

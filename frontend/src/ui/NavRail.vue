@@ -5,6 +5,7 @@ import type { GuideStepView } from "../api/types";
 import { useAuthStore } from "../stores/auth";
 import { useGuideStore } from "../stores/guide";
 import { useWorkspaceStore } from "../stores/workspace";
+import { safeLocal } from "../lib/storage";
 import { ERP_NAV, erpNavGroups } from "../modules/shared/production/routes";
 import { ICONS, MODULE_LABELS } from "./icons";
 
@@ -27,6 +28,8 @@ interface NavGroup {
   items: NavItem[];
   dim?: boolean;
   testid?: string;
+  /** 可收合的分組（例如「會計」）：`key` 是記住展開狀態用的鍵，`defaultOpen` 照後端的 `nav_open_groups`。 */
+  collapse?: { key: string; defaultOpen: boolean };
 }
 
 const store = useWorkspaceStore();
@@ -57,12 +60,16 @@ const productionGroups = computed<NavGroup[]>(() => {
     groups.push({ title: view.company.name || "公司", code: "CO", items });
   }
   if (auth.activeCompanyId && view) {
-    // 進銷存：依公司啟用的模組與角色權限分組，沒有可看項目的群組不顯示
+    // 進銷存：依公司啟用的模組與角色權限分組，沒有可看項目的群組不顯示。
+    // 可收合分組預設展開與否只照後端給的 nav_open_groups，不對照角色
+    const openGroups = view.nav_open_groups ?? [];
     for (const g of erpNavGroups(ERP_NAV, view)) {
       groups.push({
         title: g.title,
         code: g.code,
-        items: g.items.map((i) => ({ key: i.key, label: i.label, to: i.to, icon: i.module })),
+        items: g.items.map((i) => ({ key: i.key, label: i.label, to: i.to, icon: i.icon ?? i.module })),
+        testid: `nav-group-${g.group}`,
+        collapse: g.collapsible ? { key: g.group, defaultOpen: openGroups.includes(g.group) } : undefined,
       });
     }
   }
@@ -159,6 +166,31 @@ const sections = computed(() => {
     .filter((sec) => sec.steps.length > 0);
 });
 
+/**
+ * 可收合分組的展開狀態：使用者點過就記在瀏覽器（`safeLocal` 內部以 try/catch 包住，
+ * 無痕模式或儲存被停用時只在這次開啟期間有效），沒點過時依角色的預設。
+ */
+const OPEN_KEY = (key: string) => `erp-nav-open:${key}`;
+const openState = ref<Record<string, boolean>>({});
+
+function isOpen(group: NavGroup): boolean {
+  const c = group.collapse;
+  if (!c) return true;
+  if (c.key in openState.value) return openState.value[c.key];
+  const saved = safeLocal.get(OPEN_KEY(c.key));
+  if (saved === "1") return true;
+  if (saved === "0") return false;
+  return c.defaultOpen;
+}
+
+function toggleGroup(group: NavGroup): void {
+  const c = group.collapse;
+  if (!c) return;
+  const next = !isOpen(group);
+  openState.value = { ...openState.value, [c.key]: next };
+  safeLocal.set(OPEN_KEY(c.key), next ? "1" : "0");
+}
+
 function isActive(item: NavItem): boolean {
   return route.path === item.to;
 }
@@ -231,11 +263,26 @@ watch(
       :class="{ 'rail__group--dim': group.dim }"
       :data-testid="group.testid"
     >
-      <p class="rail__group-title">
+      <button
+        v-if="group.collapse"
+        type="button"
+        class="rail__group-title rail__group-toggle"
+        :aria-expanded="isOpen(group)"
+        :aria-controls="`rail-list-${group.code}`"
+        :data-testid="group.testid ? `${group.testid}-toggle` : undefined"
+        @click="toggleGroup(group)"
+      >
+        <span>{{ group.title }}</span>
+        <span class="rail__group-end">
+          <span class="num rail__group-code" aria-hidden="true">{{ group.code }}</span>
+          <svg class="rail__chevron" :class="{ 'is-open': isOpen(group) }" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.chevron" /></svg>
+        </span>
+      </button>
+      <p v-else class="rail__group-title">
         <span>{{ group.title }}</span>
         <span class="num rail__group-code" aria-hidden="true">{{ group.code }}</span>
       </p>
-      <ul class="rail__list">
+      <ul :id="`rail-list-${group.code}`" class="rail__list" :class="{ 'rail__list--collapsed': !isOpen(group) }">
         <li v-for="item in group.items" :key="item.key">
           <RouterLink
             :to="item.to"
@@ -278,6 +325,44 @@ watch(
 .rail__group-code {
   color: var(--accent);
   opacity: 0.7;
+}
+.rail__group-toggle {
+  width: 100%;
+  align-items: center;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  font: inherit;
+  font-size: 0.85rem;
+  cursor: pointer;
+  min-height: 32px;
+}
+.rail__group-toggle:hover,
+.rail__group-toggle:focus-visible {
+  color: var(--ink);
+}
+.rail__group-end {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.rail__chevron {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  transform: rotate(-90deg);
+  transition: transform var(--motion-fast);
+}
+.rail__chevron.is-open {
+  transform: none;
+}
+/* 收合只在桌面生效；手機底部列沒有分組標題，項目一律顯示 */
+@media (min-width: 760px) {
+  .rail__list--collapsed {
+    display: none;
+  }
 }
 .rail__list {
   list-style: none;

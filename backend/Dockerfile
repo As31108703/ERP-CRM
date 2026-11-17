@@ -20,6 +20,11 @@ FROM python:3.12.8-slim AS prod
 
 ENV TZ=Asia/Taipei
 
+# 報表 PDF 的中文字型（settings.app.pdf_font 預設 /usr/share/fonts/truetype/arphic/uming.ttc）
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends fonts-arphic-uming \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /workdir
 
 COPY --from=builder /workdir/.venv/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages

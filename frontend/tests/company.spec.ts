@@ -14,8 +14,15 @@ afterEach(() => {
 
 const MEMBERS = {
   members: [
-    { account_id: "a1", email: "boss@example.com", display_name: "王小明", roles: ["owner"], joined_at: "2026-11-01T00:00:00Z" },
-    { account_id: "a2", email: "sales@example.com", display_name: "陳美玲", roles: ["sales"], joined_at: "2026-11-02T00:00:00Z" },
+    { account_id: "a1", email: "boss@example.com", display_name: "王小明", roles: ["owner"], role_labels: ["老闆"], joined_at: "2026-11-01T00:00:00Z" },
+    { account_id: "a2", email: "sales@example.com", display_name: "陳美玲", roles: ["sales"], role_labels: ["業務（後端）"], joined_at: "2026-11-02T00:00:00Z" },
+  ],
+  // 可以指派的角色、名稱與說明都由後端給（Ruling T13-roles）
+  role_options: [
+    { value: "owner", label: "老闆", hint: "什麼都能做" },
+    { value: "accountant", label: "會計（後端）", hint: "看帳" },
+    { value: "sales", label: "業務（後端）", hint: "管客戶" },
+    { value: "warehouse", label: "倉管（後端）", hint: "看客戶" },
   ],
 };
 
@@ -127,7 +134,12 @@ describe("members page", () => {
     const fetchMock = stubMembers();
     const { wrapper } = await mountApp("/company/members");
     expect(wrapper.text()).toContain("陳美玲");
-    expect(wrapper.text()).toContain("業務");
+    // 成員的角色名稱與勾選項目照後端的 role_labels／role_options
+    expect(wrapper.get("[data-testid=member-a2]").text()).toContain("業務（後端）");
+    const accountantBox = wrapper.get("[data-testid=invite-role-accountant]").element.closest("label") as HTMLLabelElement;
+    expect(accountantBox.textContent?.trim()).toBe("會計（後端）");
+    expect(accountantBox.title).toBe("看帳");
+    expect(wrapper.find("[data-testid=invite-role-bookkeeper]").exists()).toBe(false);
 
     await wrapper.get("[data-testid=invite-email]").setValue("new@example.com");
     await wrapper.get("[data-testid=invite-role-accountant]").setValue(true);

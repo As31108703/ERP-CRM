@@ -38,6 +38,7 @@ from typing import Any
 from sqlalchemy import delete, insert, update
 from sqlmodel import Session, col, select
 
+from src.core import xlsx_text
 from src.core.problem import Problem, ensure
 from src.modules.auth.entity import AccountRow
 from src.platform import audit
@@ -419,7 +420,9 @@ def _decode_content(value: Any) -> bytes:
 
 
 def _read(k: ImportKind, data: bytes, file_name: str) -> reader.Table:
-    table = reader.read_table(data, file_name, max_rows=k.max_rows + HEADER_SCAN_ROWS)
+    table = reader.read_table(
+        data, file_name, max_rows=k.max_rows + HEADER_SCAN_ROWS, extensions=k.extensions
+    )
     ensure(bool(table.rows), 422, "payload_invalid", "檔案沒有任何資料")
     return table
 
@@ -752,9 +755,10 @@ def batch_out(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> dict[st
     }
 
 
-def _download_name(file_name: str) -> str:
-    stem, dot, ext = file_name.rpartition(".")
-    return f"{stem}_問題清單.{ext}" if dot else f"{file_name}_問題清單"
+def _download_name(file_name: str, ext: str) -> str:
+    """問題清單的檔名：原檔名加「_問題清單」，副檔名是實際的格式（文字檔下載成 CSV）。"""
+    stem, dot, _ext = file_name.rpartition(".")
+    return f"{stem if dot else file_name}_問題清單.{ext}"
 
 
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -774,19 +778,24 @@ def problems_file(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> tup
         field = r.params.get("field")
         column = batch.mapping.get(field) if isinstance(field, str) else None
         notes[r.row_no] = (message(k, r.code, r.params) or r.level or "", column)
-    table = reader.read_table(batch.file_data, batch.file_name)
+    table = reader.read_table(batch.file_data, batch.file_name, extensions=k.extensions)
     header_no = batch.header_row + 1
-    name = _download_name(batch.file_name)
     if table.encoding != "xlsx":
+        name = _download_name(batch.file_name, "csv")
         width = _width(table.rows)
         buf = io.StringIO()
         writer = csv.writer(buf, lineterminator="\r\n")
         for index, cells in enumerate(table.rows):
             row_no = index + 1
             note = PROBLEM_COLUMN if row_no == header_no else notes.get(row_no, ("", None))[0]
-            writer.writerow([*cells, *[""] * (width - len(cells)), note])
+            safe = [reader.csv_guard(c) for c in cells]
+            writer.writerow([*safe, *[""] * (width - len(cells)), note])
         return buf.getvalue().encode("utf-8-sig"), "text/csv; charset=utf-8", name
-    return _problems_xlsx(table, header_no, notes), XLSX_MEDIA_TYPE, name
+    return (
+        _problems_xlsx(table, header_no, notes),
+        XLSX_MEDIA_TYPE,
+        _download_name(batch.file_name, "xlsx"),
+    )
 
 
 def _cell_value(text: str, numeric: bool) -> Any:
@@ -819,7 +828,8 @@ def _problems_xlsx(
         mark = column if column is not None else width if row_no in notes else None
         out = []
         for i, text in enumerate([*cells, *[""] * (width - len(cells)), note]):
-            cell = WriteOnlyCell(ws, value=_cell_value(text, i in numeric))
+            # 使用者上傳的文字原樣寫回；以 = + - @ 開頭的存成純文字，不會被當成公式
+            cell = xlsx_text.guard(WriteOnlyCell(ws, value=_cell_value(text, i in numeric)))
             if i == mark:
                 cell.fill = fill
             out.append(cell)

@@ -702,4 +702,46 @@ describe("production guide", () => {
     expect(flows.findAll("button").map((b) => b.text())).toEqual(["完成一次進貨與門市銷售", "完成一張公司客戶訂單"]);
     expect(wrapper.find("[data-testid=cost-close-hint]").exists()).toBe(false);
   });
+
+  /** 啟用會計的零售公司：進銷存設定已完成，目前在會計的「新增第一個銀行帳戶」。 */
+  function accountingGuide(): Guide {
+    return {
+      ...retailGuide(),
+      stage: "setup",
+      flow: null,
+      steps: [
+        step("workspace", "setup", null, null, true),
+        step("supplier", "setup", "purchasing", "erp-suppliers", true),
+        step("acc_bank", "setup", "accounting", "erp-acc-bank-accounts", false),
+        step("acc_opening", "setup", "accounting", "erp-acc-opening", false),
+      ],
+      current: "acc_bank",
+      setup_total: 4,
+      setup_done: 2,
+      flow_total: 0,
+      flow_done: 0,
+      cost_close_hint: false,
+    };
+  }
+
+  it("accounting setup steps link to pages", async () => {
+    const { wrapper } = await mountProduction(ProductionHomePage, "/overview");
+    useWorkspaceStore().companyView!.modules = ["inventory", "purchasing", "sales", "retail", "crm", "accounting"];
+    useGuideStore().guide = accountingGuide();
+    await flush();
+    const link = (id: string) => wrapper.get(`[data-testid=guide-step-${id}] [data-testid=guide-step-link]`).attributes("href");
+    expect(link("acc_bank")).toBe("/erp/accounting/bank-accounts");
+    expect(link("acc_opening")).toBe("/erp/accounting/opening");
+    expect(wrapper.get("[data-testid=guide-step-acc_bank]").attributes("aria-current")).toBe("step");
+    // 步驟標題照後端給的文字顯示
+    expect(wrapper.get("[data-testid=guide-step-acc_opening]").text()).toContain("步驟標題-acc_opening");
+  });
+
+  it("accounting guide bar on the bank accounts page is the current step", async () => {
+    const { wrapper } = await mountProduction(GuideBar, "/erp/accounting/bank-accounts");
+    useGuideStore().guide = accountingGuide();
+    await flush();
+    expect(wrapper.get("[data-testid=guide-bar]").text()).toContain("第 3 步／共 4 步：步驟標題-acc_bank");
+    expect(wrapper.find("[data-testid=guide-return]").exists()).toBe(false);
+  });
 });

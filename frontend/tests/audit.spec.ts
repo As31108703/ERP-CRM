@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { auditSentence } from "../src/modules/company/auditText";
+import { auditSentence, changeLines } from "../src/modules/company/auditText";
 import { callsTo, mountApp, PROD_HEALTH, resetClient, session, settle, stubApi } from "./authHarness";
 import { customer, F1, roleView } from "./prodHarness";
 
@@ -185,6 +185,20 @@ describe("audit page", () => {
     expect(auditSentence(entry({ event_kind: "create", event: "contact.create", target_kind: "contact" }), ctx)).toBe("王小明新增了聯絡人");
     expect(auditSentence(entry({ event_kind: "auth", event: "auth.logout", event_label: "登出", target_kind: null }), ctx)).toBe("王小明登出");
     expect(auditSentence(entry({ actor: null, firm: { id: F1, name: null } }), ctx)).toBe("系統（代表 記帳事務所）修改了客戶");
+  });
+  it("coded change values use backend value_labels", () => {
+    // 角色代碼的白話名稱由後端的 value_labels 給，前端不另存角色名稱（Ruling T13-roles）
+    const e = entry({
+      event: "company.member_update",
+      target_kind: "member",
+      changes: { roles: { from: ["sales"], to: ["sales", "warehouse"] } },
+      value_labels: { sales: "業務（後端）", warehouse: "倉管（後端）" },
+    });
+    const [line] = changeLines(e as never);
+    expect(line).toContain("業務（後端） → 業務（後端）、倉管（後端）");
+    // 沒有名稱時照原樣顯示代碼
+    const raw = changeLines(entry({ target_kind: "member", changes: { roles: { from: null, to: ["owner"] } } }) as never);
+    expect(raw[0]).toContain("（空白） → owner");
   });
   it("system actor on behalf of", () => {
     const ctx = { firmName: () => null, targetName: () => null };

@@ -33,8 +33,17 @@ def _today() -> str:
     return clock.utcnow().astimezone(TAIPEI).date().isoformat()
 
 
+def _accounting_setup(owner: ErpUser) -> None:
+    """完成會計的兩個設定步驟：新增銀行帳戶、選「沒有期初餘額」（子專案 3 Task 23）。"""
+    body = {"bank_code": "012", "account_no": "1234-5678-9012", "display_name": "活存"}
+    res = owner.post("/api/v1/accounting/bank-accounts", body)
+    assert res.status_code == 200, res.text
+    res = owner.post("/api/v1/accounting/opening/skip", {})
+    assert res.status_code == 200, res.text
+
+
 def _setup(owner: ErpUser) -> tuple[str, str, str]:
-    """完成零售範本的五個設定步驟，回傳（商品、供應商、客戶）。"""
+    """完成零售範本的七個設定步驟，回傳（商品、供應商、客戶）。"""
     owner.ready()
     assert owner.patch(COMPANY, {"name": "甲商行"}).status_code == 200
     res = owner.post(f"{COMPANY}/members/invite", {"email": "s@example.com", "roles": ["sales"]})
@@ -42,6 +51,7 @@ def _setup(owner: ErpUser) -> tuple[str, str, str]:
     customer = owner.create_customer("客戶甲")
     item = owner.item("茉莉綠茶", barcode=BARCODE, sale_price_minor=5000)
     supplier = owner.supplier("茶葉行")
+    _accounting_setup(owner)
     return item, supplier, customer
 
 
@@ -60,6 +70,8 @@ def test_retail_setup_and_flows(owner: ErpUser):
         "customer",
         "item",
         "supplier",
+        "acc_bank",
+        "acc_opening",
     ]
     item_step = next(s for s in guide["steps"] if s["id"] == "item")
     assert (item_step["module"], item_step["title"]) == ("inventory", "建立第一項商品")
@@ -76,11 +88,13 @@ def test_retail_setup_and_flows(owner: ErpUser):
     item = owner.item("茉莉綠茶", barcode=BARCODE, sale_price_minor=5000)
     assert _guide(owner)["current"] == "supplier"
     supplier = owner.supplier("茶葉行")
+    assert _guide(owner)["current"] == "acc_bank"
+    _accounting_setup(owner)
 
     guide = _guide(owner)
     assert guide["stage"] == "choose"
     # 含已完成的「建立公司」
-    assert (guide["setup_done"], guide["setup_total"]) == (6, 6)
+    assert (guide["setup_done"], guide["setup_total"]) == (8, 8)
     assert [f["id"] for f in guide["available_flows"]] == ["retail-store", "customer-order"]
     assert guide["available_flows"][0]["title"] == "完成一次進貨與門市銷售"
 
