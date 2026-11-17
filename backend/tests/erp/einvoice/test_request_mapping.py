@@ -10,6 +10,7 @@ from src.core import clock
 from src.modules.einvoice.entity import CARRIER_POLICY_VENDOR, EinvoiceSettingRow
 from src.modules.einvoice.request_mapping import (
     MSG_DELIVERY,
+    MSG_NPOBAN,
     Rejected,
     invoice_amounts,
     net_lines,
@@ -98,6 +99,10 @@ def test_delivery_resolution(prod_settings: Settings):
     base = {"buyer_name": "王小明", "buyer_email": None, "buyer_address": None}
     donated = resolve_delivery({**base, "npoban": "168"}, setting, prod_settings)
     assert (donated.donate_npoban, donated.print_mark, donated.carrier_type) == ("168", "N", None)
+    # 捐贈碼只收 3–7 碼數字（綠界 LoveCode）：8 碼統編、太短或含英文都在建立時退回
+    for npoban in ("04595257", "12", "12345678", "16800A"):
+        bad_code = _rejected(resolve_delivery, {**base, "npoban": npoban}, setting, prod_settings)
+        assert (bad_code.code, bad_code.message) == ("carrier_invalid", MSG_NPOBAN)
     paper = _rejected(resolve_delivery, {**base, "want_paper": True}, setting, prod_settings)
     assert paper.code == "paper_address_missing"
     vendor = resolve_delivery({**base, "buyer_email": "a@example.com"}, setting, prod_settings)
