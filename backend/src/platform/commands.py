@@ -56,6 +56,9 @@ class Command:
     label: str | None = None
     # 背景工作能否以系統身分執行（`pipeline.run_system`）；未宣告的命令系統一律 403
     allow_system: bool = False
+    # 公司唯讀（例如訂閱到期）時仍可執行的命令（例如作廢已開出的發票、匯出資料）；
+    # 這裡只宣告，唯讀檢查由子專案 6 實作
+    allowed_when_read_only: bool = False
 
 
 # action → (宣告的模組, 命令)；同一模組重新載入時取代原本的宣告

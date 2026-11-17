@@ -1,3 +1,4 @@
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -7,8 +8,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session
 
 from src import bootstrap
-from src.config.settings import Settings, check_production_settings
-from src.core import clock
+from src.config.settings import Settings, check_production_settings, check_simulation_env
+from src.core import clock, logs
 from src.core.db import make_engine
 from src.middleware.errors import register_error_handlers
 from src.middleware.headers import SecurityHeadersMiddleware
@@ -102,9 +103,13 @@ ROUTERS: list[APIRouter] = [
 def create_app(settings: Settings | None = None) -> FastAPI:
     # 所有模組的登記（命令表、模組登錄、掛鉤）；其他入口（命令列、背景工作程序）也呼叫它
     bootstrap.load()
+    # 日誌不印變數值（外送請求的密鑰不會出現在 logger.exception 的追蹤訊息）
+    logs.configure()
     settings = settings or Settings()
     # Settings 的 validator 已檢查過，但 model_copy(update=...) 會略過 validator，這裡再檢查一次
     check_production_settings(settings.app, settings.mail)
+    # 模擬模式不能帶電子發票／綠界相關的環境變數（訊息只列變數名稱）
+    check_simulation_env(settings.app.mode, os.environ, loaded=settings.model_fields_set)
     # 自動建立工作區的預設值不合法時直接啟動失敗，不要等到每個新 session 才出錯
     check_auto_setup_defaults(settings.app)
     # 命令表（各 router 匯入時宣告）：缺少權限、正式模式有刪除命令時拒絕啟動
