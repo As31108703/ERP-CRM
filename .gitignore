@@ -21,7 +21,7 @@ __pycache__/
 htmlcov/
 
 # Node / 前端
-node_modules/
+node_modules
 dist/
 .vite/
 coverage/
