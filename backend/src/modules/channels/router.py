@@ -2,11 +2,14 @@
 
 讀取（`channels:read`）：
 - `GET /api/v1/channels/accounts` → `{items: [{channel_account_id, kind, kind_label, platform_name,
-  display_name, external_shop_id, connection, status, capabilities, file_kinds: [{kind, label}],
+  display_name, external_shop_id, connection, connection_label, status, capabilities,
+  file_kinds: [{kind, label}],
   credential: {configured, last4} | null, last_synced_at, last_import_at, attention_count,
   row_version}]}`（裁定 R-9：種類名稱是子專案 2 的 `kind_label`，句子用 `platform_name`）。
 - `GET /api/v1/channels/platforms` → `[{kind, kind_label, platform_name, capabilities,
-  file_kinds: [{kind, label}], credential_fields: [{key, label}] | null}]`（裁定 R-25）。
+  connections: [{value, label}], shop_id_required, file_kinds: [{kind, label}], credential_fields:
+  [{key, label}] | null}]`（裁定 R-25；`connections` 依轉接器能力，`shop_id_required` 是子專案 2
+  建立通路帳號的規則）。
 - `GET /api/v1/channels/environment` → `{egress_ip, callback_base_url, push_reachable}`。
 - `GET /api/v1/channels/orders?channel_account_id=&status=&attention=&q=&cursor=&limit=`、
   `GET /api/v1/channels/orders/{id}`、`GET /api/v1/channels/attention/count`（Task 6，見 `views`）。
@@ -19,7 +22,8 @@
 
 平台訂單（`channels:write`，Task 6，見 `ingest`；`If-Match-Record` 是訂單的 `row_version`）：
 - `POST /api/v1/channels/orders/{id}/rematch {}`（`channel_order.rematch`）
-- `POST /api/v1/channels/orders/{id}/resolve {note}`（`channel_order.resolve`）
+- `POST /api/v1/channels/orders/{id}/resolve {note, attention?}`（`channel_order.resolve`；
+  `attention` 與目前的待處理不同時 409 `record_stale`）
 """
 
 from collections.abc import Callable

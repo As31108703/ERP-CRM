@@ -32,6 +32,8 @@ from src.core.problem import Problem
 from src.core.problem import ensure as require
 from src.modules.channels.adapters.base import ChannelAdapter, find_adapter, has_capability
 from src.modules.channels.entity import (
+    CONNECTION_CAPABILITIES,
+    CONNECTION_LABELS,
     CONNECTIONS,
     DEFAULT_CONNECTION,
     DEFAULT_STATUS,
@@ -41,7 +43,7 @@ from src.modules.channels.entity import (
 from src.modules.einvoice.platforms import platform_name
 from src.modules.erp.common import master
 from src.modules.erp.sales.channel_entity import ChannelAccountRow
-from src.modules.erp.sales.channels import KIND_LABELS, KINDS
+from src.modules.erp.sales.channels import KIND_LABELS, KINDS, shop_id_required
 from src.platform import audit, credentials
 from src.platform.context import CommandContext
 from src.platform.integrations.ssrf import blocked_category
@@ -241,6 +243,19 @@ def _capabilities(adapter: ChannelAdapter | None) -> list[str]:
     return sorted(adapter.capabilities) if adapter is not None else []
 
 
+def connection_label(connection: str) -> str:
+    return CONNECTION_LABELS.get(connection, connection)
+
+
+def _connections(adapter: ChannelAdapter | None) -> list[dict[str, str]]:
+    """這個平台可以選的連線方式 `[{value, label}]`（依轉接器能力）。"""
+    return [
+        {"value": value, "label": connection_label(value)}
+        for value in CONNECTIONS
+        if has_capability(adapter, CONNECTION_CAPABILITIES[value])
+    ]
+
+
 def _credential(
     known: dict[tuple[str, str], credentials.CredentialStatus],
     account: ChannelAccountRow,
@@ -298,6 +313,7 @@ def list_accounts(ctx: CommandContext) -> dict[str, Any]:
                 "display_name": account.display_name,
                 "external_shop_id": account.external_shop_id,
                 "connection": conn["connection"],
+                "connection_label": connection_label(conn["connection"]),
                 "status": conn["status"],
                 "capabilities": _capabilities(adapter),
                 "file_kinds": _file_kinds(adapter),
@@ -324,6 +340,8 @@ def platforms() -> list[dict[str, Any]]:
                 "kind_label": KIND_LABELS[kind],
                 "platform_name": platform_name(kind, KIND_LABELS[kind]),
                 "capabilities": _capabilities(adapter),
+                "connections": _connections(adapter),
+                "shop_id_required": shop_id_required(kind),
                 "file_kinds": _file_kinds(adapter),
                 "credential_fields": (
                     credentials.fields_of(credential_kind) if credential_kind is not None else None

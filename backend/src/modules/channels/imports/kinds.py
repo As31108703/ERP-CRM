@@ -440,6 +440,8 @@ def summary_out(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> dict[
                 {
                     "row_no": r.row_no,
                     "external_order_id": order_id or None,
+                    # warning：會匯入但進待處理；error：這張訂單不能匯入，要修正檔案或略過
+                    "level": r.level,
                     "code": code,
                     "text": _text(k, code, params, account).out(),
                 }

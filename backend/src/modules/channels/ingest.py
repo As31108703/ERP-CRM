@@ -30,7 +30,9 @@
   （內含已解析的 `UnifiedOrder`，最後呼叫 `ingest`）；`payload` 只放識別用的鍵（見
   `api.ingest_payload`）。
 - `channel_order.rematch {}`：以存著的 `unified` 重跑第 3–6 步。
-- `channel_order.resolve {note}`：清除 `attention`，在修訂寫 `note`（空白 422 `reason_required`）；
+- `channel_order.resolve {note, attention?}`：`attention` 是畫面看到的待處理代碼（選填）；給了
+  而與目前的不同 409 `record_stale`（不把使用者沒看過的問題標記成已處理）。清除 `attention`，
+  在修訂寫 `note`（空白 422 `reason_required`）；
   待處理是 `amount_changed_after_accept` 時，同時以目前內容為新的接單金額（使用者已核對過差異，
   之後的狀態更新不再重複提醒）。
 
@@ -479,15 +481,21 @@ def rematch(ctx: CommandContext, rid: str | None, body: dict[str, Any], header: 
 def resolve(ctx: CommandContext, rid: str | None, body: dict[str, Any], header: str | None) -> str:
     """清除待處理並在修訂紀錄寫下處理說明。"""
     expected = parse_record_version(header)
-    master.only_keys(body, frozenset({"note"}))
+    master.only_keys(body, frozenset({"note", "attention"}))
     note = body.get("note")
     if not isinstance(note, str) or not note.strip():
         raise Problem(422, "reason_required", "請寫下怎麼處理的")
     note = note.strip()
     if len(note) > NOTE_MAX:
         raise Problem(422, "fields_invalid", f"處理說明最多 {NOTE_MAX} 個字")
+    seen = body.get("attention")
+    if seen is not None and not isinstance(seen, str):
+        raise Problem(422, "fields_invalid", "欄位格式不正確", detail={"field": "attention"})
     row = load_order(ctx, rid, lock=True)
     if row.row_version != expected:
+        raise master.stale(row.row_version)
+    if seen is not None and seen != row.attention:
+        # 畫面看到的待處理已經不是目前這一項：不要把沒看過的問題標記成已處理
         raise master.stale(row.row_version)
     before = _snapshot(row)
     if row.attention == "amount_changed_after_accept":

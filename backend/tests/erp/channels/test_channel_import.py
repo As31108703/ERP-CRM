@@ -85,6 +85,7 @@ def test_detect_without_choosing_platform(shop: ChnUser):
     assert summary["unparsable_rows"] == 0
     (item,) = summary["attention_items"]
     assert item["code"] == "sku_missing" and item["external_order_id"] == "2411010004DDDD"
+    assert item["level"] == "warning"
     assert "貼紙" in item["text"]["problem"] and item["text"]["fix"]
     assert summary["progress"] is None and summary["previous_upload"] is None
 
@@ -273,6 +274,7 @@ def test_archived_account_is_row_error(shop: ChnUser):
     summary = shop.import_summary(batch_id)
     assert summary["orders"]["new"] == 0 and summary["orders"]["attention"] == 5
     assert {i["code"] for i in summary["attention_items"]} == {"record_archived"}
+    assert {i["level"] for i in summary["attention_items"]} == {"error"}
     assert error(shop.confirm_import(batch_id)) == (409, "import_unresolved")
 
 

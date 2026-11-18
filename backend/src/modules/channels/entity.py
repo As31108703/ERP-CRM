@@ -17,6 +17,10 @@ from sqlmodel import Field, SQLModel
 from src.modules.erp.common.master import tz
 
 CONNECTIONS = ("file", "api")
+# 連線方式的白話名稱（產品常數；通路頁的卡片與精靈都讀後端給的 `connection_label`），
+# 以及要有哪一項轉接器能力才能選
+CONNECTION_LABELS: dict[str, str] = {"file": "上傳報表", "api": "API 自動抓單"}
+CONNECTION_CAPABILITIES: dict[str, str] = {"file": "file_orders", "api": "api_orders"}
 CONNECTION_STATUSES = ("active", "paused", "disconnected")
 DEFAULT_CONNECTION = "file"
 DEFAULT_STATUS = "active"

@@ -20,8 +20,14 @@
 - `allowance.issued` → 同名，dedup `allowance:{allowance_id}`；`allowance: {number,
   invoice_number, issued_on, amount, tax_amount}`。
 
-託運單的 `consignment.tracking_attached`／`consignment.status_changed`（`order.shipped`／
-`order.delivered`／`order.returned`）由 Task 11 加進這張表（裁定 R-18）。
+- `consignment.tracking_attached`（Task 11，裁定 R-18）→ `order.shipped`，dedup 與出貨單相同
+  `shipped:{shipment_id}:{tracking_number}`（帶回單號時子專案 2 的出貨單過帳或補填單號也會發出
+  同一件事，只通知一次）；`shipment` 同上，`cvs_payment_no` 取自託運單。
+- `consignment.status_changed`：`delivered` → `order.delivered`
+  （dedup `delivered:{consignment_id}`，
+  官網訂單狀態從待出貨或已出貨改為已送達）、`returned` → `order.returned`（dedup
+  `returned:{consignment_id}`）；`shipment: {carrier, tracking_number, cvs_payment_no,
+  occurred_at}`。其他貨態不通知。託運單事件以 `channel_order_id`（沒有時以銷售訂單）找到官網訂單。
 
 出貨單作廢（`sales.shipment_posted` 的反向事件）而銷售訂單已經沒有出貨時，已出貨的官網訂單
 退回待出貨、對外版本加 1，不發 webhook（沒有對應的事件型別）。
@@ -57,6 +63,8 @@ from src.modules.erp.sales import shipments as sales_shipments
 from src.modules.erp.sales.channel_entity import ChannelAccountRow
 from src.modules.erp.sales.entity import SalesOrderRow
 from src.modules.erp.sales.shipment_entity import ShipmentRow
+from src.modules.logistics import entity as logistics_entity
+from src.modules.logistics.entity import ConsignmentRow
 from src.platform import commands, events
 from src.platform.commands import Command
 from src.platform.context import CommandContext
@@ -78,6 +86,11 @@ INVOICE_ISSUED = einvoice_events.INVOICE_ISSUED
 INVOICE_VOIDED = einvoice_events.INVOICE_VOIDED
 INVOICE_CANCELLED = einvoice_events.INVOICE_CANCELLED
 ALLOWANCE_ISSUED = einvoice_events.ALLOWANCE_ISSUED
+TRACKING_ATTACHED = logistics_entity.TRACKING_ATTACHED
+CONSIGNMENT_STATUS = logistics_entity.STATUS_CHANGED
+DELIVERED = "delivered"
+# 託運單狀態 → 對外的 webhook 型別（其他狀態不通知）
+CONSIGNMENT_WEBHOOKS = {"delivered": "order.delivered", "returned": "order.returned"}
 
 EVENT_TYPES = frozenset(
     {
@@ -89,6 +102,8 @@ EVENT_TYPES = frozenset(
         INVOICE_VOIDED,
         INVOICE_CANCELLED,
         ALLOWANCE_ISSUED,
+        TRACKING_ATTACHED,
+        CONSIGNMENT_STATUS,
     }
 )
 
@@ -133,6 +148,27 @@ def _shipment_id(event: BusinessEventRow) -> object:
     return event.doc_id
 
 
+def _consignment_order(
+    db: Session, company_id: uuid.UUID, payload: dict[str, Any]
+) -> ChannelOrderRow | None:
+    """託運單事件所屬的官網訂單：先看 `channel_order_id`，沒有時由銷售訂單的通路帳號與編號找。"""
+    row_id = _uuid(payload.get("channel_order_id"))
+    if row_id is not None:
+        row = db.get(ChannelOrderRow, {"workspace_id": company_id, "id": row_id})
+        if row is None:
+            return None
+        return _website_order(db, company_id, row.channel_account_id, row.external_order_id)
+    order_id = _uuid(payload.get("sales_order_id"))
+    order = (
+        db.get(SalesOrderRow, {"workspace_id": company_id, "id": order_id})
+        if order_id is not None
+        else None
+    )
+    if order is None:
+        return None
+    return _website_order(db, company_id, order.channel_account_id, order.channel_order_no)
+
+
 def resolve(db: Session, event: BusinessEventRow) -> ChannelOrderRow | None:
     """事件所屬的官網訂單；不是官網的訂單（或找不到）時 None。"""
     company_id, payload, kind = event.company_id, event.payload, event.event_type
@@ -158,6 +194,8 @@ def resolve(db: Session, event: BusinessEventRow) -> ChannelOrderRow | None:
         if order is None:
             return None
         return _website_order(db, company_id, order.channel_account_id, order.channel_order_no)
+    if kind in (TRACKING_ATTACHED, CONSIGNMENT_STATUS):
+        return _consignment_order(db, company_id, payload)
     if kind in (INVOICE_VOIDED, INVOICE_CANCELLED, ALLOWANCE_ISSUED):
         invoice_id = _uuid(payload.get("invoice_id"))
         ref = einvoice_api.invoice_ref(db, company_id, invoice_id) if invoice_id else None
@@ -310,6 +348,67 @@ def _allowance(ctx: CommandContext, row: ChannelOrderRow, event: BusinessEventRo
     return "allowance.issued", f"allowance:{payload.get('allowance_id')}", apply
 
 
+def _consignment(ctx: CommandContext, event: BusinessEventRow) -> ConsignmentRow | None:
+    cid = _uuid(event.payload.get("consignment_id"))
+    if cid is None:
+        return None
+    return ctx.db.get(ConsignmentRow, {"workspace_id": ctx.require_workspace().id, "id": cid})
+
+
+def _attached(ctx: CommandContext, row: ChannelOrderRow, event: BusinessEventRow) -> Planned | None:
+    payload = event.payload
+    consignment = _consignment(ctx, event)
+    tracking = payload.get("tracking_number")
+    shipment_id = _uuid(payload.get("shipment_id"))
+    if consignment is None or not tracking or shipment_id is None:
+        return None
+    shipment = _shipment(ctx.db, ctx.require_workspace().id, shipment_id)
+    shipped_on = shipment.doc_date if shipment is not None else event.occurred_on
+
+    def apply() -> dict[str, Any]:
+        if row.status == AWAITING:
+            row.status = SHIPPED
+        _bump(ctx, row)
+        return {
+            "order": _order(row),
+            "shipment": {
+                "carrier": payload.get("carrier"),
+                "tracking_number": tracking,
+                "cvs_payment_no": consignment.cvs_payment_no,
+                "shipped_on": shipped_on.isoformat(),
+            },
+        }
+
+    return "order.shipped", f"shipped:{shipment_id}:{tracking}", apply
+
+
+def _consignment_status(
+    ctx: CommandContext, row: ChannelOrderRow, event: BusinessEventRow
+) -> Planned | None:
+    payload = event.payload
+    webhook = CONSIGNMENT_WEBHOOKS.get(str(payload.get("status")))
+    consignment = _consignment(ctx, event)
+    if webhook is None or consignment is None:
+        return None
+
+    def apply() -> dict[str, Any]:
+        if webhook == "order.delivered" and row.status in (AWAITING, SHIPPED):
+            row.status = DELIVERED
+        _bump(ctx, row)
+        return {
+            "order": _order(row),
+            "shipment": {
+                "carrier": consignment.carrier,
+                "tracking_number": consignment.tracking_number,
+                "cvs_payment_no": consignment.cvs_payment_no,
+                "occurred_at": payload.get("occurred_at"),
+            },
+        }
+
+    prefix = "delivered" if webhook == "order.delivered" else "returned"
+    return webhook, f"{prefix}:{consignment.id}", apply
+
+
 def _unship(ctx: CommandContext, row: ChannelOrderRow) -> None:
     """出貨單作廢（`sales.shipment_posted` 的反向事件）：銷售訂單已經沒有過帳的出貨單時，
     狀態從已出貨退回待出貨、對外版本加 1（官網從 `GET /orders` 看得到，也可以再取消）。
@@ -334,6 +433,10 @@ def _plan(ctx: CommandContext, row: ChannelOrderRow, event: BusinessEventRow) ->
         return _invoice(ctx, row, event)
     if kind == ALLOWANCE_ISSUED:
         return _allowance(ctx, row, event)
+    if kind == TRACKING_ATTACHED:
+        return _attached(ctx, row, event)
+    if kind == CONSIGNMENT_STATUS:
+        return _consignment_status(ctx, row, event)
     return None
 
 
