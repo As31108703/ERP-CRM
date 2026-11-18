@@ -20,38 +20,67 @@
   `allowance_exceeds`。
 - `POST /api/v1/einvoice/allowances/{id}/void {reason}`（`einvoice.allowance.void`）：折讓不是
   已開立 409 `allowance_void_not_allowed`。
+
+手動開立、重新送出、修正與彙總發票草稿（Task 7；規則見 `manual`、`drafts`）：
+- `POST /api/v1/einvoice/invoices {buyer_tax_id?, buyer_name?, buyer_email?, buyer_address?,
+  price_includes_tax, lines: [{description, qty, unit_price_minor, tax_type}], carrier_type?,
+  carrier_id?, npoban?, want_paper?, remark?}`（`einvoice.issue_manual`，`einvoice:issue`）→
+  `{result: 發票 id}`。
+- `POST …/invoices/{id}/retry {}`（`einvoice.retry`）、`PATCH …/invoices/{id} {buyer_tax_id?,
+  buyer_name?, buyer_email?, buyer_address?, carrier_type?, carrier_id?, npoban?,
+  zero_tax_reason?, customs_clearance_mark?}`（`einvoice.fix_rejected`）。
+- `POST …/invoices/{id}/issue-draft {buyer_tax_id?, buyer_name?, buyer_email?, buyer_address?,
+  remark?}`（`einvoice.draft.issue`）、`POST …/invoices/{id}/refresh-draft {}`
+  （`einvoice.draft.refresh`，裁定 R-34）。
+- `POST /api/v1/einvoice/allowances/{id}/resolve {outcome: "issued"|"not_issued", reason,
+  provider_allowance_no?, issued_on?}`（`einvoice.allowance.resolve`）、
+  `POST …/allowances/{id}/resolve-void {outcome: "voided"|"not_voided", reason, voided_on?}`
+  （`einvoice.allowance.resolve_void`）：人工確認 `allowance_unconfirmed`、
+  `allowance_void_unconfirmed`（`einvoice:void`；不是那個狀態 409 `allowance_status`）。
+以上帶發票或折讓 id 的命令都要 `If-Match-Record`。
+
+讀取（Task 7，`views`）：
+- `GET /api/v1/einvoice/invoices?period=&status=&kind=&origin=&q=&cursor=&limit=` → `{items,
+  next_cursor}`；`GET …/invoices/{id}` → 明細（另一家公司的 id 404 `doc_missing`）。
+- `GET /api/v1/einvoice/platform-reminders?status=open|registered` → `{items: [{id, label,
+  amount, status, request_id, source_doc_no, text}]}`。
+- `POST /api/v1/einvoice/verify {kind: "mobile_barcode"|"love_code", code}` → `{valid, message}`
+  （`einvoice:issue`；不寫入、不是命令，仍檢查 csrf）。
 """
 
 import re
 import uuid
 from collections.abc import Callable
+from datetime import date, datetime, time
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
 
 from src.core.problem import Problem, ensure
-from src.modules.einvoice import adjust, allowances, api, issuing, voiding
+from src.modules.einvoice import adjust, allowances, api, drafts, issuing, manual, views, voiding
 from src.modules.einvoice.entity import EinvoiceAllowanceRow, EinvoiceRow
+from src.modules.einvoice.periods import TAIPEI, taipei_date
 from src.platform import audit, commands
 from src.platform.commands import Command
 from src.platform.context import CommandContext
 from src.platform.pipeline import (
     CommandPipeline,
     MutationResponse,
+    check_csrf,
     company_read,
     get_pipeline,
+    parse_body,
     raw_body,
 )
 from src.platform.records import RECORD_VERSION_HEADER, parse_record_version
 
 MODULE = "einvoice"
 READ = "einvoice:read"
+ISSUE = "einvoice:issue"
 VOID = "einvoice:void"
 REASON_MAX = 200
-MSG_USE_RETURN = (
-    "這張發票來自出貨單 {doc_no}。要退貨請在出貨單開銷貨退回單；內容填錯請用『註銷重開』"
-)
-MSG_DEPOSIT_APPLIED = "這張訂金發票已經扣抵到出貨發票，不能作廢；請改開折讓單"
+MSG_USE_RETURN = adjust.MSG_USE_RETURN
+MSG_DEPOSIT_APPLIED = adjust.MSG_DEPOSIT_APPLIED
 MSG_B2B_CONTACT = "作廢 B2B 發票前，請先聯絡買方取回或確認作廢"
 MSG_ALLOWANCE_VOID = "這張折讓單目前不是已開立的狀態，不能作廢"
 ALTERNATIVE = {"kind": "allowance", "label": "改開全額折讓單"}
@@ -66,6 +95,31 @@ commands.register_production(
         VOID,
         "transition",
         label="作廢折讓單",
+        allowed_when_read_only=True,
+    ),
+    # Task 7
+    Command("einvoice.issue_manual", ISSUE, "create", label="手動開立發票"),
+    Command("einvoice.retry", ISSUE, "transition", label="重新送出發票"),
+    Command("einvoice.fix_rejected", ISSUE, "update", label="修正被退回的發票"),
+    Command("einvoice.draft.issue", ISSUE, "transition", label="確認開立彙總發票"),
+    Command(
+        "einvoice.draft.refresh",
+        ISSUE,
+        "transition",
+        label="依最新撥款資料更新彙總發票草稿",
+    ),
+    Command(
+        "einvoice.allowance.resolve",
+        VOID,
+        "transition",
+        label="確認折讓單是否已開立",
+        allowed_when_read_only=True,
+    ),
+    Command(
+        "einvoice.allowance.resolve_void",
+        VOID,
+        "transition",
+        label="確認折讓單是否已作廢",
         allowed_when_read_only=True,
     ),
 )
@@ -261,7 +315,7 @@ def void_allowance(ctx: CommandContext, body: dict[str, Any], rid: str, version:
 CommandFn = Callable[[CommandContext, dict[str, Any], str, int | None], str]
 
 
-def _add(path: str, action: str, fn: CommandFn) -> None:
+def _add(path: str, action: str, fn: CommandFn, method: str = "POST") -> None:
     def endpoint(
         rid: str,
         request: Request,
@@ -275,10 +329,224 @@ def _add(path: str, action: str, fn: CommandFn) -> None:
 
         return pipeline.mutate(request, raw, action=action, handler=handler, module=MODULE)
 
-    router.add_api_route(path, endpoint, methods=["POST"], name=action)
+    router.add_api_route(path, endpoint, methods=[method], name=action)
 
 
 _add("/invoices/{rid}/void", "einvoice.void", void_invoice)
 _add("/invoices/{rid}/cancel-reissue", "einvoice.cancel_reissue", cancel_reissue)
 _add("/invoices/{rid}/allowances", "einvoice.allowance.create", create_allowance)
 _add("/allowances/{rid}/void", "einvoice.allowance.void", void_allowance)
+
+
+# --- 手動開立、重新送出、修正、彙總發票草稿（Task 7）---------------------------------------
+
+
+@router.post("/invoices", name="einvoice.issue_manual")
+def issue_manual(
+    request: Request,
+    raw: bytes = Depends(raw_body),
+    pipeline: CommandPipeline = Depends(get_pipeline),
+) -> MutationResponse:
+    def handler(ctx: CommandContext, body: dict[str, Any]) -> str:
+        _company(ctx)
+        return manual.issue_manual(ctx, body)
+
+    return pipeline.mutate(
+        request, raw, action="einvoice.issue_manual", handler=handler, module=MODULE
+    )
+
+
+def retry_invoice(ctx: CommandContext, body: dict[str, Any], rid: str, version: int | None) -> str:
+    _only(body, set())
+    inv = _invoice(ctx, rid, version)
+    manual.retry(ctx, inv)
+    return str(inv.id)
+
+
+def fix_rejected(ctx: CommandContext, body: dict[str, Any], rid: str, version: int | None) -> str:
+    inv = _invoice(ctx, rid, version)
+    manual.fix_rejected(ctx, inv, body)
+    return str(inv.id)
+
+
+def issue_draft(ctx: CommandContext, body: dict[str, Any], rid: str, version: int | None) -> str:
+    inv = _invoice(ctx, rid, version)
+    drafts.issue(ctx, inv, body)
+    return str(inv.id)
+
+
+def refresh_draft(ctx: CommandContext, body: dict[str, Any], rid: str, version: int | None) -> str:
+    _only(body, set())
+    inv = _invoice(ctx, rid, version)
+    drafts.refresh(ctx, inv)
+    return str(inv.id)
+
+
+# --- 人工確認沒有確定結果的折讓（Task 7）-------------------------------------------------
+
+_PROVIDER_NO_RE = re.compile(r"[A-Za-z0-9-]{1,40}", re.ASCII)
+_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", re.ASCII)
+
+
+def _day(value: object, what: str) -> date:
+    if not isinstance(value, str) or _DATE_RE.fullmatch(value) is None:
+        raise _invalid(f"請填{what}（YYYY-MM-DD）")
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        raise _invalid(f"請填{what}（YYYY-MM-DD）") from None
+
+
+def _locked_allowance(
+    ctx: CommandContext, rid: str, version: int | None
+) -> tuple[EinvoiceRow, EinvoiceAllowanceRow]:
+    company_id = _company(ctx)
+    allowance_id = _uuid(rid, "折讓單")
+    row = ctx.db.get(EinvoiceAllowanceRow, allowance_id)
+    if row is None or row.company_id != company_id:
+        raise Problem(404, "record_missing", "找不到這張折讓單")
+    inv = issuing.lock_invoice(ctx, row.invoice_id)  # 先鎖發票、再鎖折讓
+    locked = allowances.lock_allowance(ctx, allowance_id)
+    assert inv is not None and locked is not None
+    _stale(locked.row_version, version)
+    return inv, locked
+
+
+def _check_day(
+    ctx: CommandContext, day: date, earliest: list[datetime | None], what: str, since: str
+) -> None:
+    """人工確認的日期（修正回合 1 M-6）：不晚於今天、不早於 `earliest`（折讓建立或送出作廢的
+    時候），而且不能落在已結帳的月份或已申報的營業稅期。"""
+    bounds = [taipei_date(e) for e in earliest if e is not None]
+    if day > taipei_date(ctx.now) or (bounds and day < max(bounds)):
+        raise _invalid(f"{what}要在{since}之後、不晚於今天")
+    allowances.check_period_open(ctx, day, what)
+
+
+def resolve_allowance(
+    ctx: CommandContext, body: dict[str, Any], rid: str, version: int | None
+) -> str:
+    _only(body, {"outcome", "reason", "provider_allowance_no", "issued_on"})
+    reason = _reason(body)
+    outcome = body.get("outcome")
+    if outcome not in (allowances.RESOLVE_ISSUED, allowances.RESOLVE_NOT_ISSUED):
+        raise _invalid("請選擇加值中心是否已經開出這張折讓單")
+    inv, row = _locked_allowance(ctx, rid, version)
+    number: str | None = None
+    issued_at: datetime | None = None
+    if outcome == allowances.RESOLVE_ISSUED:
+        value = body.get("provider_allowance_no")
+        number = value.strip() if isinstance(value, str) else ""
+        if _PROVIDER_NO_RE.fullmatch(number) is None:
+            raise _invalid("請填加值中心的折讓單號（英數字，40 字以內）")
+        day = _day(body.get("issued_on"), "折讓日期")
+        _check_day(ctx, day, [inv.issued_at, row.created_at], "折讓日期", "折讓單建立")
+        issued_at = datetime.combine(day, time(), tzinfo=TAIPEI)
+    allowances.resolve_issue(
+        ctx,
+        inv,
+        row,
+        outcome=outcome,
+        reason=reason,
+        provider_allowance_no=number,
+        issued_at=issued_at,
+    )
+    return str(row.id)
+
+
+def resolve_allowance_void(
+    ctx: CommandContext, body: dict[str, Any], rid: str, version: int | None
+) -> str:
+    _only(body, {"outcome", "reason", "voided_on"})
+    reason = _reason(body)
+    outcome = body.get("outcome")
+    if outcome not in (allowances.RESOLVE_VOIDED, allowances.RESOLVE_NOT_VOIDED):
+        raise _invalid("請選擇加值中心是否已經作廢這張折讓單")
+    _inv, row = _locked_allowance(ctx, rid, version)
+    voided_on: date | None = None
+    if outcome == allowances.RESOLVE_VOIDED:
+        voided_on = _day(body.get("voided_on"), "作廢日期")
+        requested = allowances.void_requested_at(ctx.db, row)
+        _check_day(ctx, voided_on, [row.issued_at, requested], "作廢日期", "送出作廢")
+    allowances.resolve_void(ctx, row, outcome=outcome, reason=reason, voided_on=voided_on)
+    return str(row.id)
+
+
+_add("/invoices/{rid}/retry", "einvoice.retry", retry_invoice)
+_add("/invoices/{rid}", "einvoice.fix_rejected", fix_rejected, method="PATCH")
+_add("/invoices/{rid}/issue-draft", "einvoice.draft.issue", issue_draft)
+_add("/invoices/{rid}/refresh-draft", "einvoice.draft.refresh", refresh_draft)
+_add("/allowances/{rid}/resolve", "einvoice.allowance.resolve", resolve_allowance)
+_add("/allowances/{rid}/resolve-void", "einvoice.allowance.resolve_void", resolve_allowance_void)
+
+
+# --- 讀取（Task 7）--------------------------------------------------------------------------
+
+REMINDER_STATUSES = ("open", "registered")
+
+
+@router.get("/invoices")
+def list_invoices(
+    period: str | None = None,
+    status: str | None = None,
+    kind: str | None = None,
+    origin: str | None = None,
+    q: str | None = None,
+    cursor: str | None = None,
+    limit: str | None = None,
+    ctx: CommandContext = Depends(company_read(READ)),
+) -> dict[str, Any]:
+    _company(ctx)
+    query = {
+        "period": period,
+        "status": status,
+        "kind": kind,
+        "origin": origin,
+        "q": q,
+        "cursor": cursor,
+        "limit": limit,
+    }
+    return views.list_invoices(ctx, query)
+
+
+@router.get("/invoices/{rid}")
+def invoice_detail(rid: str, ctx: CommandContext = Depends(company_read(READ))) -> dict[str, Any]:
+    _company(ctx)
+    return views.detail(ctx, rid)
+
+
+@router.get("/platform-reminders")
+def platform_reminders(
+    status: str | None = None, ctx: CommandContext = Depends(company_read(READ))
+) -> dict[str, Any]:
+    company_id = _company(ctx)
+    value = status or "open"
+    if value not in REMINDER_STATUSES:
+        raise _query_invalid()
+    return {"items": drafts.reminders(ctx.db, company_id, value)}
+
+
+VERIFY_KINDS = ("mobile_barcode", "love_code")
+VERIFY_CODE_MAX = 20
+
+
+@router.post("/verify")
+def verify(
+    request: Request,
+    raw: bytes = Depends(raw_body),
+    ctx: CommandContext = Depends(company_read(ISSUE)),
+) -> dict[str, Any]:
+    """不寫入、不是命令；仍檢查 csrf（POST）。"""
+    _company(ctx)
+    if ctx.auth_session is not None:
+        check_csrf(request, ctx.auth_session.csrf)
+    body = parse_body(raw)
+    kind, code = body.get("kind"), body.get("code")
+    if (
+        set(body) != {"kind", "code"}
+        or kind not in VERIFY_KINDS
+        or not isinstance(code, str)
+        or len(code) > VERIFY_CODE_MAX
+    ):
+        raise _invalid("請送出要驗證的種類與號碼")
+    return views.verify(ctx, kind, code.strip())

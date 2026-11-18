@@ -1,16 +1,19 @@
 """通路結算單據（Task 16，藍圖 #41）：月結對帳單確認後寫入 platform_periodic 發票請求、
 「產生上月彙總發票請求」，以及月結第 4、5 步。"""
 
+import uuid
 from datetime import date
 from typing import Any
 
 import pytest
 from sqlalchemy import Engine, text
+from sqlmodel import Session
 
 from src.config.settings import Settings
+from src.modules.erp.accounting.recon import channel_settlement, payouts
 from tests.erp.accounting.closing_helpers import NOV, month, pin_clock, setup_books, step
 from tests.erp.accounting.helpers import CHANNEL_SETTLEMENTS, AccUser, channel_shipments
-from tests.erp.helpers import CHANNELS
+from tests.erp.helpers import CHANNELS, erp_ctx
 from tests.prod_helpers import error
 
 NOV10 = date(2026, 11, 10)
@@ -266,3 +269,55 @@ def test_settlement_from_shipments_differs(
         "label": "這個月的彙總發票請求是依出貨資料產生的，與這份撥款資料的金額不同，可能需要更正",
     } in warnings
     assert len(_requests(prod_engine)) == 1
+
+
+def test_newer_statement_and_refresh(
+    acc_owner: AccUser, prod_engine: Engine, prod_settings: Settings
+):
+    """子專案 4 Task 7（裁定 R-34）：重做後找到最新確認的月結對帳單，依它更新結算單據並回傳新的
+    發票請求內容；發票請求本身不改。"""
+    owner = acc_owner
+    company = setup_books(owner)
+    momo = _channel(owner, "momo_store", "momo 好客店")
+    v1 = owner.ingest_payout(_monthly(momo, "H101-202611", [], [("代收金額", 1050, "system")]))
+    assert owner.payout_verb(v1, "confirm", {}).status_code == 200
+    [row] = _settlements(prod_engine)
+    with Session(prod_engine) as db:
+        settlement = channel_settlement.get(db, uuid.UUID(company), row["id"])
+        assert settlement is not None
+        assert channel_settlement.newer_statement(db, settlement) is None
+    split = [("代收金額", 2100, "system"), ("mo 點折抵", 300, "platform_value_center")]
+    v2 = owner.ingest_payout(_monthly(momo, "H101-202611", [], split))
+    assert owner.payout_verb(v2, "redo", {}).status_code == 200
+    with erp_ctx(prod_engine, prod_settings, company) as ctx:
+        settlement = channel_settlement.get(ctx.db, uuid.UUID(company), row["id"])
+        assert settlement is not None
+        newer = channel_settlement.newer_statement(ctx.db, settlement)
+        assert newer is not None and str(newer.id) == v2
+        content = channel_settlement.refresh(ctx, settlement, newer)
+    assert (content["total"], content["net"], content["tax"]) == (2100, 2000, 100)
+    assert content["statement_key"] == "H101-202611"
+    assert [line["description"] for line in content["lines"]] == ["代收金額"]
+    [row] = _settlements(prod_engine)
+    assert (row["total"], str(row["payout_statement_id"])) == (2400, v2)
+    assert row["invoice_split"][1] == {
+        "label": "mo 點折抵",
+        "amount": 300,
+        "issue_via": "platform_value_center",
+    }
+    with Session(prod_engine) as db:
+        settlement = channel_settlement.get(db, uuid.UUID(company), row["id"])
+        assert settlement is not None
+        assert channel_settlement.newer_statement(db, settlement) is None
+    [request] = _requests(prod_engine)
+    assert request["content"]["total"] == 1050
+    # 別的月份的撥款資料不能拿來更新這份結算單據（修正回合 1 M-5）
+    dec = _monthly(momo, "H101-202612", [], [("代收金額", 500, "system")])
+    dec.update(period_from="2026-12-01", period_to="2026-12-31")
+    dec_id = owner.ingest_payout(dec)
+    with erp_ctx(prod_engine, prod_settings, company, commit=False) as ctx:
+        settlement = channel_settlement.get(ctx.db, uuid.UUID(company), row["id"])
+        assert settlement is not None
+        statement = payouts.load(ctx.db, uuid.UUID(company), dec_id)
+        with pytest.raises(ValueError):
+            channel_settlement.refresh(ctx, settlement, statement)

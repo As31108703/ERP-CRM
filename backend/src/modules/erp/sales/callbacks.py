@@ -7,11 +7,13 @@
   `deposit` 請求寫回訂金並寫 `sales.deposit_invoiced`
   `{schema: 1, order_id, customer_id, request_id, invoice_no, invoice_date, net, tax, total}`
   （`occurred_on` 為發票日期）；同一請求再呼叫時以最新號碼為準，`deposit` 先寫一筆
-  `sales.deposit_invoice_voided` 沖掉前一張再寫新的；請求 `status = done` 並記下號碼。
+  `sales.deposit_invoice_voided` 沖掉前一張再寫新的；`platform_periodic`（通路彙總發票）沒有
+  單據要回填；請求 `status = done` 並記下號碼。
 - `voided`：`deposit` 寫 `sales.deposit_invoice_voided`（`reverses_event_id` 指回尚未沖回的
   `sales.deposit_invoiced`，payload 同開立、`invoice_no` 是被作廢的號碼）並清除訂金的發票號碼、
   狀態回到 `requested`；`sale` 只在出貨單記 `invoice_voided_at`，不寫事件。作廢的號碼不是目前的
-  號碼（例如註銷重開後才收到舊號碼的作廢）時不做任何事。作廢事件的 `occurred_on` 是作廢當天
+  號碼（例如註銷重開後才收到舊號碼的作廢）時不做任何事；`platform_periodic` 在號碼相同時清掉請求的
+  號碼與日期、狀態回到 `accepted`。作廢事件的 `occurred_on` 是作廢當天
   （台北日期）。
 - `adjusted`：寫回退回單的 `adjustment_result`（`voided|allowance`）、號碼與日期；請求
   `status = done`。
@@ -159,6 +161,10 @@ def issued(ctx: CommandContext, request_id: int, invoice_no: str, invoice_date: 
             occurred_on=invoice_date,
         )
         target = ("sales_order", order.id)
+    elif request.kind == "platform_periodic":
+        # 通路彙總發票（子專案 4 Task 7）：沒有子專案 2 的單據要回填，只記下請求的號碼與日期
+        # （子專案 3 的營業稅差異說明以它判斷已開給平台）
+        target = ("channel_settlement", request.source_id)
     else:
         raise _wrong_kind()
     _finish(request, number, invoice_date)
@@ -186,6 +192,14 @@ def voided(ctx: CommandContext, request_id: int, invoice_no: str) -> str:
             dep.status = deposits.REQUESTED
             ctx.db.add(dep)
         target = ("sales_order", order.id)
+    elif request.kind == "platform_periodic":
+        # 通路彙總發票作廢（子專案 4 Task 7，裁定 T7-c3）：號碼仍是被作廢的那張時才清掉，
+        # 註銷重開後才到的舊號碼作廢不會蓋掉新號碼；請求回到已接手（還沒有有效發票）
+        if request.invoice_no == number:
+            request.status = "accepted"
+            request.invoice_no, request.invoice_date = None, None
+            ctx.db.add(request)
+        target = ("channel_settlement", request.source_id)
     else:
         raise _wrong_kind()
     ctx.db.flush()

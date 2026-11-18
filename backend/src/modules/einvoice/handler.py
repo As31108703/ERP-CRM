@@ -11,8 +11,8 @@
   排入送出工作。訂金已涵蓋整張出貨時不開發票，回 `AcceptResult(True, "covered_by_deposit")`
   （裁定 R-20）。`withdraw` 種類回已接手；`adjustment`（Task 5）交給 `adjustments.process`，
   一律回已接手（原發票還沒開出時先不建立任何東西，等原發票開立，裁定 R-13；以請求 id 冪等：
-  已有作廢或折讓帶著它的 id 時直接回已接手）；`platform_periodic`（Task 7）在那之前回
-  `accepted=False`。
+  已有作廢或折讓帶著它的 id 時直接回已接手）；`platform_periodic`（Task 7）交給
+  `drafts.accept`：建立 B2B 發票草稿與平台加值中心的提醒，不排入送出。
 - `withdraw` 調整請求（裁定 R-14 與其補充，`adjustments.withdraw`）：還沒有任何作廢或折讓帶著
   它的 id（仍在等原發票）、或全部都是確定沒有開出的 `rejected`（這些改成 `withdrawn`）→
   `withdrawn`；否則 `too_late`（子專案 2 顯示「折讓或作廢正在處理中」）。
@@ -27,7 +27,7 @@ from typing import Literal
 
 from sqlmodel import select
 
-from src.modules.einvoice import adjustments, issuing
+from src.modules.einvoice import adjustments, drafts, issuing
 from src.modules.einvoice.entity import (
     EDITABLE_STATUSES,
     LIVE,
@@ -78,6 +78,8 @@ class EInvoiceRequestHandler:
             if not adjustments.has_records(ctx, request.id):
                 adjustments.process(ctx, request)
             return AcceptResult(True)
+        if request.kind == drafts.KIND:
+            return drafts.accept(ctx, request, setting)
         if request.kind not in ISSUE_KINDS:
             return AcceptResult(False)
         existing = ctx.db.execute(
