@@ -4,6 +4,7 @@ import type { DocConfig } from "../../shared/production/docConfig";
 import DocWorkbench from "../../shared/production/DocWorkbench.vue";
 import EstimatedMargin from "../../shared/production/EstimatedMargin.vue";
 import { DATE_FIELD, NOTES_FIELD, PRICE_COLUMN, QTY_COLUMN } from "../../shared/production/docColumns";
+import InvoicePanel from "../../einvoice/production/InvoicePanel.vue";
 
 const returnSpec = {
   key: "return",
@@ -56,6 +57,15 @@ async function saveTracking(run: (verb: string, body?: Record<string, unknown>) 
 
 <template>
   <DocWorkbench :cfg="cfg" lead="實際出貨。過帳後庫存才會減少；已開發票或已有退回的出貨單不能作廢，要退貨請開銷貨退回。">
+    <template #header-extra="{ doc }">
+      <InvoicePanel
+        v-if="doc && typeof doc.id === 'string' && doc.status !== 'draft'"
+        source-kind="shipment"
+        :source-id="doc.id"
+        :invoice-by="typeof doc.invoice_by === 'string' ? doc.invoice_by : null"
+        :order-id="typeof doc.order_id === 'string' ? doc.order_id : null"
+      />
+    </template>
     <template #after-lines="{ doc }">
       <ul v-if="doc && ruleLines(doc).length" class="ppage__list" data-testid="shipment-rules">
         <li v-for="r in ruleLines(doc)" :key="r.key" class="ppage__meta">{{ r.name }}：價格規則「{{ r.label }}」（從訂單帶入；要不套用請改訂單）</li>

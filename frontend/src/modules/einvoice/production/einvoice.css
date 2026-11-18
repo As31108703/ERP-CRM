@@ -1,0 +1,32 @@
+/* 電子發票各頁共用（清單、需要處理、明細、手動開立）。760px 以下清單改成一張一張的卡片。 */
+@import "../../shared/production/erp.css";
+
+.einv-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.einv-badge { display: inline-block; padding: 2px 8px; border: 1px solid var(--line); border-radius: var(--radius-sm); font-size: 0.82rem; white-space: nowrap; }
+.einv-tag { display: inline-block; padding: 1px 6px; border: 1px solid var(--warn, var(--danger)); color: var(--warn, var(--danger)); border-radius: var(--radius-sm); font-size: 0.75rem; font-weight: 600; white-space: nowrap; }
+.einv-dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 16px; margin: 0; }
+.einv-dl dt { color: var(--ink-dim); }
+.einv-dl dd { margin: 0; overflow-wrap: anywhere; }
+.einv-table { width: 100%; border-collapse: collapse; }
+.einv-table th { text-align: left; font-size: 0.75rem; color: var(--ink-dim); padding: 6px 8px; border-bottom: 1px solid var(--line); }
+.einv-table td { padding: 8px; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
+.einv-table .num { text-align: right; white-space: nowrap; }
+.einv-sub { display: block; font-size: 0.8rem; color: var(--ink-dim); }
+.einv-filters { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: flex-end; }
+.einv-filters .field { flex: 1 1 200px; }
+.einv-tabs { display: flex; flex-wrap: wrap; gap: 8px; }
+.einv-attention { display: grid; gap: 4px; }
+.einv-attention__reason { font-weight: 600; margin: 0; }
+.einv-attention__next { margin: 0; font-size: 0.9rem; }
+.einv-attention__due { margin: 0; font-size: 0.85rem; color: var(--warn, var(--danger)); }
+
+@media (max-width: 760px) {
+  .einv-table--cards thead { display: none; }
+  .einv-table--cards, .einv-table--cards tbody, .einv-table--cards tr, .einv-table--cards td { display: block; width: 100%; }
+  .einv-table--cards tr { margin-bottom: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm); }
+  .einv-table--cards td { padding: 2px 0; border: 0; }
+  .einv-table--cards td.num { text-align: left; }
+  .einv-table--cards td[data-label]::before { content: attr(data-label) "："; color: var(--ink-dim); font-size: 0.8rem; }
+  .einv-dl { grid-template-columns: 1fr; gap: 0 0; }
+  .einv-dl dd { margin-bottom: 6px; }
+}
