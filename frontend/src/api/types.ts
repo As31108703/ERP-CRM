@@ -2387,11 +2387,27 @@ export interface LogAccount {
   push_reachable: boolean;
 }
 
-/** 物流業者（`GET /api/v1/logistics/carriers`）。`tracking_url` 是官方貨態查詢頁（沒有時 null）。 */
+/**
+ * 物流業者（`GET /api/v1/logistics/carriers`）。`tracking_url` 是官方貨態查詢頁（沒有時 null）；
+ * `attachable`：可以手動帶回單號（刷單號）；`tracking_file`：可以用託運單號檔案帶回。
+ */
 export interface LogCarrier {
   carrier: string;
   label: string;
   tracking_url: string | null;
+  attachable: boolean;
+  tracking_file: boolean;
+}
+
+/** 可以設定的物流服務（`GET /api/v1/logistics/providers`）：選項、名稱與憑證欄位都來自後端轉接器。 */
+export interface LogProvider {
+  provider: string;
+  label: string;
+  capabilities: string[];
+  services: { value: string; label: string }[];
+  connections: { value: string; label: string }[];
+  /** 要設定的 API 憑證（`hint` 是去哪裡找）；沒有 API 的物流服務是空的。 */
+  credential_fields: { name: string; label: string; hint: string | null }[];
 }
 
 /** 超商門市（品牌是物流業者代碼，名稱以 `carriers` 的 `label` 顯示）。 */
@@ -2436,6 +2452,9 @@ export interface LogConsignment {
   tracking_url: string | null;
   created_at: string;
   closed_at: string | null;
+  /** 建立或處理時的白話錯誤（已遮蔽）；沒有時 null。 */
+  last_error: string | null;
+  label_printed_at: string | null;
   can_void: boolean;
   void_hint: string | null;
   row_version: number;

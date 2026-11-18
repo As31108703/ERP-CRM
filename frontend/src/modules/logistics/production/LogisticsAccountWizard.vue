@@ -2,68 +2,34 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { RouterLink } from "vue-router";
 import { ApiError } from "../../../api/client";
-import type { LogAccount, LogCarrier } from "../../../api/types";
+import type { LogAccount, LogCarrier, LogProvider } from "../../../api/types";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import PageHead from "../../shared/PageHead.vue";
 import { erpErrorMessage } from "../../shared/production/errors";
 import "../../shared/production/erp.css";
-import { fetchCarriers, fetchLogAccounts, LOG_API, SHIPPING_PATH } from "./logisticsApi";
+import { fetchCarriers, fetchLogAccounts, fetchProviders, LOG_API, SHIPPING_PATH } from "./logisticsApi";
 
 /**
- * 新增物流帳號（`/erp/logistics/accounts/new`，`logistics:manage`）：
- * - 綠界：名稱與環境 → 寄送方式（大宗寄倉要先完成測標，勾「已完成 B2C 測標」）→ 特店編號、HashKey、HashIV
- *   （每一欄說明去綠界廠商後台哪裡找；送出前清空輸入，之後只顯示「已設定（末四碼）」）→ 完成。
- *   後端的 `push_reachable` 是 false 時說明「貨態每 6 小時查詢一次」。
- * - 黑貓、新竹：只有名稱與客代；第一版以「上傳單號檔」或「刷單號」帶回單號，並連到後端給的官方貨態查詢頁。
- * 物流服務的選項、每一步的說明與「去哪裡找」是產品文字（裁定 R-25 的 HELP 先例）；建立後的名稱、寄送方式、
- * 狀態一律顯示後端的 `*_label`。
+ * 新增物流帳號（`/erp/logistics/accounts/new`，`logistics:manage`）。可以選的物流服務、寄送方式、連線方式與
+ * 憑證欄位（含「去哪裡找」的 `hint`）全部來自後端 `GET /api/v1/logistics/providers`，前端不另存清單：
+ * - 有 API 連線（`connections` 有 `api`）的物流服務（例如綠界）：名稱與環境 → 寄送方式（勾了大宗寄倉
+ *   `cvs_b2c` 時說明測標並有「已完成 B2C 測標」）→ 憑證（送出前清空輸入，之後只顯示「已設定（末四碼）」）
+ *   → 完成；後端的 `push_reachable` 是 false 時說明「貨態每 6 小時查詢一次」。
+ * - 沒有 API 的（例如黑貓、新竹）：名稱與客代；說明第一版以「上傳單號檔」或「刷單號」帶回單號，並連到
+ *   後端 `/carriers` 給的官方貨態查詢頁。
  */
 const store = useWorkspaceStore();
 
-interface ProviderHelp {
-  title: string;
-  explain: string;
-  /** 寄送方式（建立時送出的值與說明）。 */
-  services: { value: string; title: string; explain: string }[];
-  /** 這個物流服務要設定的 API 憑證（欄位與「去哪裡找」）；沒有時是自行建單、帶回單號。 */
-  credentials: { key: string; title: string; where: string }[] | null;
-}
-
-const ECPAY_BACKEND = "綠界「廠商管理後台」→「系統開發管理」→「系統介接設定」";
-const HELP: Record<string, ProviderHelp> = {
-  ecpay: {
-    title: "綠界科技（超商取貨）",
-    explain: "系統直接向綠界建立寄件單、列印標籤，貨態自動更新。要先有綠界的物流服務帳號。",
-    services: [
-      { value: "cvs_c2c", title: "超商店到店（C2C）", explain: "到超商櫃檯寄件，買家在指定門市取貨。" },
-      { value: "cvs_b2c", title: "超商大宗寄倉（B2C）", explain: "整批送到物流中心再配到門市。要先向綠界申請並完成「測標」（印測試標籤送物流中心驗證），通過後才能正式寄件。" },
-    ],
-    credentials: [
-      { key: "merchant_id", title: "特店編號（MerchantID）", where: `登入綠界廠商管理後台，首頁右上角或${ECPAY_BACKEND}可以看到特店編號。` },
-      { key: "hash_key", title: "HashKey", where: `${ECPAY_BACKEND}的「介接 HashKey」。` },
-      { key: "hash_iv", title: "HashIV", where: `${ECPAY_BACKEND}的「介接 HashIV」，在 HashKey 的下面。` },
-    ],
-  },
-  tcat: {
-    title: "黑貓宅急便",
-    explain: "在黑貓的系統建好託運單後，把單號帶回本系統。",
-    services: [{ value: "home", title: "宅配", explain: "" }],
-    credentials: null,
-  },
-  hct: {
-    title: "新竹物流",
-    explain: "在新竹物流的系統建好託運單後，把單號帶回本系統。",
-    services: [{ value: "home", title: "宅配", explain: "" }],
-    credentials: null,
-  },
-};
-const PROVIDERS = Object.keys(HELP);
-
 type Step = "provider" | "basic" | "credentials" | "done";
 const step = ref<Step>("provider");
+const providers = ref<LogProvider[]>([]);
+const providersLoaded = ref(false);
+const providersError = ref("");
 const provider = ref("");
-const help = computed(() => HELP[provider.value] ?? null);
-const api = computed(() => Boolean(help.value?.credentials));
+const chosen = computed(() => providers.value.find((p) => p.provider === provider.value) ?? null);
+/** 可以用 API 自動建單（後端的連線方式有 `api`）。 */
+const api = computed(() => Boolean(chosen.value?.connections.some((c) => c.value === "api")));
+const credentialFields = computed(() => chosen.value?.credential_fields ?? []);
 
 const form = reactive({ display_name: "", merchant_ref: "", environment: "test", services: [] as string[], b2c_verified: false });
 const basicError = ref("");
@@ -71,11 +37,11 @@ const accountId = ref("");
 const account = ref<LogAccount | null>(null);
 const carriers = ref<LogCarrier[]>([]);
 const trackingUrl = computed(() => carriers.value.find((c) => c.carrier === provider.value)?.tracking_url ?? null);
-const carrierLabel = computed(() => carriers.value.find((c) => c.carrier === provider.value)?.label ?? help.value?.title ?? "");
+const carrierLabel = computed(() => carriers.value.find((c) => c.carrier === provider.value)?.label ?? chosen.value?.label ?? "");
 
-function choose(next: string): void {
-  provider.value = next;
-  form.services = HELP[next].services.length === 1 ? [HELP[next].services[0].value] : [];
+function choose(next: LogProvider): void {
+  provider.value = next.provider;
+  form.services = next.services.length === 1 ? [next.services[0].value] : [];
   form.b2c_verified = false;
   basicError.value = "";
   step.value = "basic";
@@ -90,7 +56,7 @@ async function reloadAccount(): Promise<void> {
 }
 
 async function createAccount(): Promise<void> {
-  if (store.busy || !help.value) return;
+  if (store.busy || !chosen.value) return;
   basicError.value = "";
   if (!form.display_name.trim()) {
     basicError.value = "請填名稱。";
@@ -103,7 +69,7 @@ async function createAccount(): Promise<void> {
   const body: Record<string, unknown> = {
     provider: provider.value,
     display_name: form.display_name.trim(),
-    connection: api.value ? "api" : "file",
+    connection: api.value ? "api" : (chosen.value.connections[0]?.value ?? "file"),
     services: form.services,
   };
   if (api.value) {
@@ -119,7 +85,7 @@ async function createAccount(): Promise<void> {
   }
   accountId.value = res.result;
   await reloadAccount();
-  step.value = api.value ? "credentials" : "done";
+  step.value = credentialFields.value.length ? "credentials" : "done";
 }
 
 // ---- 憑證 ----
@@ -127,19 +93,19 @@ const credValues = reactive<Record<string, string>>({});
 const credError = ref("");
 const credRetype = ref(false);
 const credNotice = ref("");
-const canSaveCred = computed(() => !store.busy && (help.value?.credentials ?? []).every((f) => (credValues[f.key] ?? "").trim() !== ""));
+const canSaveCred = computed(() => !store.busy && credentialFields.value.length > 0 && credentialFields.value.every((f) => (credValues[f.name] ?? "").trim() !== ""));
 
 function clearCredentials(): void {
   for (const k of Object.keys(credValues)) credValues[k] = "";
 }
 
 async function saveCredentials(): Promise<void> {
-  const fields = help.value?.credentials;
-  if (!fields || !canSaveCred.value) return;
+  const fields = credentialFields.value;
+  if (!canSaveCred.value) return;
   credError.value = "";
   credNotice.value = "";
   credRetype.value = false;
-  const values = Object.fromEntries(fields.map((f) => [f.key, credValues[f.key] ?? ""]));
+  const values = Object.fromEntries(fields.map((f) => [f.name, credValues[f.name] ?? ""]));
   // 送出前就清空：值不留在畫面上
   clearCredentials();
   const res = await store.run("PUT", LOG_API.credentials(accountId.value), { values }, { localError: true });
@@ -162,6 +128,10 @@ function finish(): void {
 onBeforeUnmount(clearCredentials);
 
 onMounted(() => {
+  fetchProviders()
+    .then((p) => (providers.value = p))
+    .catch((err) => (providersError.value = erpErrorMessage(err)))
+    .finally(() => (providersLoaded.value = true));
   fetchCarriers()
     .then((c) => (carriers.value = c))
     .catch(() => (carriers.value = []));
@@ -175,22 +145,25 @@ onMounted(() => {
     <!-- 1. 物流服務 -->
     <section v-if="step === 'provider'" class="ppage__section" data-testid="lwiz-provider">
       <h2 class="ppage__section-title">用哪一家物流？</h2>
+      <p v-if="providersError" class="ppage__error" role="alert">{{ providersError }}</p>
+      <p v-else-if="!providersLoaded" class="ppage__meta" role="status">讀取中…</p>
       <div class="lwiz-choices">
-        <button v-for="p in PROVIDERS" :key="p" type="button" class="lwiz-choice" :data-testid="`lwiz-provider-${p}`" @click="choose(p)">
-          <strong>{{ HELP[p].title }}</strong>
-          <span>{{ HELP[p].explain }}</span>
+        <button v-for="p in providers" :key="p.provider" type="button" class="lwiz-choice" :data-testid="`lwiz-provider-${p.provider}`" @click="choose(p)">
+          <strong>{{ p.label }}</strong>
+          <span>{{ p.connections.some((c) => c.value === "api") ? "系統直接建立寄件單，貨態自動更新。" : "在物流商的系統建單後，把單號帶回本系統。" }}</span>
+          <span v-if="p.services.length" class="lwiz-explain">{{ p.services.map((s) => s.label).join("、") }}</span>
         </button>
       </div>
     </section>
 
     <!-- 2. 名稱與寄送方式 -->
-    <section v-else-if="step === 'basic' && help" class="ppage__section" data-testid="lwiz-basic">
-      <h2 class="ppage__section-title">{{ help.title }}</h2>
+    <section v-else-if="step === 'basic' && chosen" class="ppage__section" data-testid="lwiz-basic">
+      <h2 class="ppage__section-title">{{ chosen.label }}</h2>
       <form class="ppage__form lwiz-form" novalidate @submit.prevent="createAccount">
         <label class="field">
           <span class="field__label">名稱 *</span>
           <input v-model="form.display_name" type="text" maxlength="100" data-testid="lwiz-name" />
-          <span class="field__hint">自己看得懂就好，例如「綠界超商」「黑貓宅配」。</span>
+          <span class="field__hint">自己看得懂就好，例如「超商寄件」「宅配」。</span>
         </label>
 
         <template v-if="api">
@@ -199,27 +172,29 @@ onMounted(() => {
             <label class="ppage__check"><input v-model="form.environment" type="radio" value="test" data-testid="lwiz-env-test" /> 測試環境（先試著建單，不會真的寄出）</label>
             <label class="ppage__check"><input v-model="form.environment" type="radio" value="live" data-testid="lwiz-env-live" /> 正式環境</label>
           </fieldset>
-          <p class="field__hint">去哪裡找：綠界的測試帳號與正式帳號是分開的，下一步填的特店編號要和這裡選的環境相同。</p>
-          <fieldset class="ppage__checks">
-            <legend>寄送方式</legend>
-            <label v-for="s in help.services" :key="s.value" class="ppage__check lwiz-service">
-              <input v-model="form.services" type="checkbox" :value="s.value" :data-testid="`lwiz-service-${s.value}`" />
-              <span><strong>{{ s.title }}</strong><span v-if="s.explain" class="lwiz-explain">{{ s.explain }}</span></span>
-            </label>
-          </fieldset>
+          <p class="field__hint">測試帳號與正式帳號是分開的，下一步填的憑證要和這裡選的環境相同。</p>
+        </template>
+        <fieldset class="ppage__checks">
+          <legend>寄送方式</legend>
+          <label v-for="s in chosen.services" :key="s.value" class="ppage__check lwiz-service">
+            <input v-model="form.services" type="checkbox" :value="s.value" :data-testid="`lwiz-service-${s.value}`" />
+            <span>{{ s.label }}</span>
+          </label>
+        </fieldset>
+        <template v-if="api">
           <div v-if="form.services.includes('cvs_b2c')" class="lwiz-b2c" data-testid="lwiz-b2c">
-            <p class="ppage__meta">大宗寄倉（B2C）要先完成綠界的測標驗證：在綠界廠商後台申請，印出測試標籤送到物流中心，綠界通知通過後才可以正式寄件。還沒通過時先不要勾，系統不會用大宗寄倉建正式寄件單。</p>
+            <p class="ppage__meta">大宗寄倉（B2C）要先完成物流商的測標驗證：在物流商後台申請，印出測試標籤送到物流中心，通過後才可以正式寄件。還沒通過時先不要勾，系統不會用大宗寄倉建正式寄件單。</p>
             <label class="ppage__check"><input v-model="form.b2c_verified" type="checkbox" data-testid="lwiz-b2c-verified" /> 已完成 B2C 測標</label>
           </div>
         </template>
         <label v-else class="field">
           <span class="field__label">客代（可以不填）</span>
           <input v-model="form.merchant_ref" type="text" maxlength="100" data-testid="lwiz-merchant-ref" />
-          <span class="field__hint">去哪裡找：{{ help.title }}給你的契約客戶代號，寫在合約或物流商系統的帳號資料裡。</span>
+          <span class="field__hint">去哪裡找：{{ chosen.label }}給你的契約客戶代號，寫在合約或物流商系統的帳號資料裡。</span>
         </label>
 
         <p v-if="!api" class="erp-void" role="note" data-testid="lwiz-file-note">
-          第一版不直接串接{{ help.title }}的系統：在{{ help.title }}建好託運單後，到出貨頁的「宅配」用「上傳單號檔」或「刷單號」把單號帶回來。
+          第一版不直接串接{{ chosen.label }}的系統：在{{ chosen.label }}建好託運單後，到出貨頁的「宅配」用「上傳單號檔」或「刷單號」把單號帶回來。
         </p>
         <p v-if="basicError" class="ppage__error" role="alert" data-testid="lwiz-basic-error">{{ basicError }}</p>
         <div class="ppage__actions">
@@ -229,17 +204,17 @@ onMounted(() => {
       </form>
     </section>
 
-    <!-- 3. 憑證（只有綠界） -->
-    <section v-else-if="step === 'credentials' && help?.credentials" class="ppage__section" data-testid="lwiz-credentials">
-      <h2 class="ppage__section-title">填入綠界的介接資料</h2>
+    <!-- 3. 憑證（後端的 credential_fields） -->
+    <section v-else-if="step === 'credentials' && chosen && credentialFields.length" class="ppage__section" data-testid="lwiz-credentials">
+      <h2 class="ppage__section-title">填入{{ chosen.label }}的介接資料</h2>
       <p class="ppage__meta" data-testid="lwiz-cred-status">
         目前的憑證：{{ account?.credential?.configured ? `已設定（末四碼 ${account.credential.last4 ?? "—"}）` : "尚未設定" }}
       </p>
       <form class="ppage__form lwiz-form" novalidate autocomplete="off" data-testid="lwiz-cred-form" @submit.prevent="saveCredentials">
-        <label v-for="f in help.credentials" :key="f.key" class="field">
-          <span class="field__label">{{ f.title }}（重新輸入才會更新）</span>
-          <input v-model="credValues[f.key]" type="password" maxlength="200" autocomplete="new-password" spellcheck="false" :data-testid="`lwiz-cred-${f.key}`" />
-          <span class="field__hint">去哪裡找：{{ f.where }}</span>
+        <label v-for="f in credentialFields" :key="f.name" class="field">
+          <span class="field__label">{{ f.label }}（重新輸入才會更新）</span>
+          <input v-model="credValues[f.name]" type="password" maxlength="200" autocomplete="new-password" spellcheck="false" :data-testid="`lwiz-cred-${f.name}`" />
+          <span v-if="f.hint" class="field__hint">去哪裡找：{{ f.hint }}</span>
         </label>
         <div class="ppage__actions">
           <button type="submit" class="btn" :disabled="!canSaveCred" data-testid="lwiz-cred-save">儲存憑證</button>
@@ -261,7 +236,7 @@ onMounted(() => {
       </p>
       <template v-if="api">
         <p v-if="account?.push_reachable === false" class="erp-void" role="note" data-testid="lwiz-poll-note">
-          這台系統目前收不到綠界的貨態通知（網址不是對外的 https），貨態每 6 小時查詢一次。
+          這台系統目前收不到{{ chosen?.label ?? "物流商" }}的貨態通知（網址不是對外的 https），貨態每 6 小時查詢一次。
         </p>
         <p class="ppage__meta">到出貨頁的「超商」勾選訂單，就可以建立超商寄件單並列印標籤。</p>
       </template>

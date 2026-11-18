@@ -11,8 +11,9 @@ import ScanMode from "./ScanMode.vue";
 /**
  * 宅配分頁：待出貨的宅配訂單（`GET /logistics/to-ship?group=home`），以及把物流商的託運單號帶回來的
  * 兩種方式（`logistics:write`）：「上傳單號檔」（檔案匯入框架，種類 `logistics_tracking`，參數
- * `{carrier}`）與「刷單號」（`ScanMode`）。物流業者的選項與名稱是後端的 `GET /logistics/carriers`；
- * 單號檔接受哪些業者由後端檢查（不符時照登後端的訊息）。下方是最近的宅配託運單（含官方貨態查詢頁連結）。
+ * `{carrier}`）與「刷單號」（`ScanMode`）。先選方式，再選物流業者：選項與名稱是後端的
+ * `GET /logistics/carriers`，單號檔只列 `tracking_file`、刷單號只列 `attachable` 的業者。
+ * 下方是最近的宅配託運單（含官方貨態查詢頁連結）。
  */
 const props = defineProps<{ carriers: LogCarrier[] }>();
 const emit = defineEmits<{ changed: [] }>();
@@ -26,6 +27,8 @@ const mode = ref<"" | "file" | "scan">("");
 const refreshToken = ref(0);
 
 const carrierLabel = computed(() => props.carriers.find((c) => c.carrier === carrier.value)?.label ?? "");
+/** 這個方式可以選的業者（後端旗標）。 */
+const options = computed(() => props.carriers.filter((c) => (mode.value === "file" ? c.tracking_file : c.attachable)));
 
 async function load(): Promise<void> {
   error.value = "";
@@ -40,6 +43,8 @@ async function load(): Promise<void> {
 
 function open(next: "file" | "scan"): void {
   mode.value = mode.value === next ? "" : next;
+  // 換了方式：原本選的業者不在這個方式的清單裡就清掉
+  if (!options.value.some((c) => c.carrier === carrier.value)) carrier.value = options.value.length === 1 ? options.value[0].carrier : "";
 }
 
 function attached(): void {
@@ -57,18 +62,19 @@ onMounted(() => void load());
       <h2 class="ppage__section-title">帶回託運單號</h2>
       <p class="ppage__lead">在黑貓、新竹等物流商的系統建好託運單後，把單號帶回來：一次很多張用「上傳單號檔」，邊包貨邊刷條碼用「刷單號」。</p>
       <div class="logp__bar">
-        <label class="field logp__carrier">
+        <div class="ppage__actions">
+          <button type="button" class="btn" :class="{ 'btn--primary': mode === 'file' }" data-testid="home-upload" @click="open('file')">上傳單號檔</button>
+          <button type="button" class="btn" :class="{ 'btn--primary': mode === 'scan' }" data-testid="home-scan" @click="open('scan')">刷單號</button>
+        </div>
+        <label v-if="mode" class="field logp__carrier">
           <span class="field__label">物流業者</span>
           <select v-model="carrier" data-testid="home-carrier">
             <option value="" disabled>請選擇</option>
-            <option v-for="c in carriers" :key="c.carrier" :value="c.carrier">{{ c.label }}</option>
+            <option v-for="c in options" :key="c.carrier" :value="c.carrier">{{ c.label }}</option>
           </select>
         </label>
-        <div class="ppage__actions">
-          <button type="button" class="btn" :class="{ 'btn--primary': mode === 'file' }" :disabled="!carrier" data-testid="home-upload" @click="open('file')">上傳單號檔</button>
-          <button type="button" class="btn" :class="{ 'btn--primary': mode === 'scan' }" :disabled="!carrier" data-testid="home-scan" @click="open('scan')">刷單號</button>
-        </div>
       </div>
+      <p v-if="mode && !options.length" class="ppage__meta" data-testid="home-no-carrier">目前沒有可以用這個方式帶回單號的物流業者。</p>
       <ImportWizard v-if="mode === 'file' && carrier" :key="`file-${carrier}`" :kind="TRACKING_IMPORT_KIND" :params="{ carrier }" @done="attached" />
       <ScanMode v-if="mode === 'scan' && carrier" :key="`scan-${carrier}`" :carrier="carrier" :carrier-label="carrierLabel" @attached="attached" @close="mode = ''" />
     </section>

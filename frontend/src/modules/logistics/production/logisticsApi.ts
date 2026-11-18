@@ -1,5 +1,5 @@
 import { ApiError, get, postForBlob } from "../../../api/client";
-import type { LogAccount, LogCarrier, LogConsignment, LogConsignmentPage, LogToShip } from "../../../api/types";
+import type { LogAccount, LogCarrier, LogConsignment, LogConsignmentPage, LogProvider, LogToShip } from "../../../api/types";
 
 /**
  * 出貨頁與物流帳號精靈的 HTTP 路徑（SP5 Task 11 的契約；`batch`、`print` 是 Task 15 的契約，
@@ -14,6 +14,7 @@ export const LOG_API = {
   accounts: `${BASE}/accounts`,
   credentials: (id: string) => `${BASE}/accounts/${seg(id)}/credentials`,
   carriers: `${BASE}/carriers`,
+  providers: `${BASE}/providers`,
   toShip: (group: string) => `${BASE}/to-ship?group=${encodeURIComponent(group)}`,
   consignments: `${BASE}/consignments`,
   scan: `${BASE}/scan`,
@@ -48,6 +49,11 @@ export async function fetchLogAccounts(): Promise<LogAccount[]> {
 
 export async function fetchCarriers(): Promise<LogCarrier[]> {
   const res = await get<LogCarrier[] | null>(LOG_API.carriers);
+  return Array.isArray(res) ? res : [];
+}
+
+export async function fetchProviders(): Promise<LogProvider[]> {
+  const res = await get<LogProvider[] | null>(LOG_API.providers);
   return Array.isArray(res) ? res : [];
 }
 

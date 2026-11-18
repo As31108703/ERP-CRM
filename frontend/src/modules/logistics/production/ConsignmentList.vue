@@ -10,7 +10,8 @@ import PrintGroups from "./PrintGroups.vue";
 
 /**
  * 最近的託運單（`GET /api/v1/logistics/consignments?group=`，新到舊，可以載入更多）：平台訂單編號、
- * 後端的一句話（`label`，例如「已在全家中和店等待取貨」）與官方貨態查詢頁連結。後端說可以作廢
+ * 後端的一句話（`label`，例如「已在全家中和店等待取貨」）、後端的白話錯誤（`last_error`，有時才顯示）
+ * 與官方貨態查詢頁連結。後端說可以作廢
  * （`can_void`）的才有「作廢」按鈕（`logistics:write`），旁邊顯示後端的 `void_hint`，作廢成功後再顯示一次。
  * `printable` 時已建立（`created`）的寄件單可以勾選後列印標籤（依物流業者與寄送方式分組，見 `PrintGroups`），
  * 離開建立進度畫面後也能補印。
@@ -105,6 +106,7 @@ onMounted(() => void load());
         <div class="ppage__main">
           <span class="ppage__name">{{ c.external_order_id ?? c.sales_order?.doc_no ?? "" }}</span>
           <span class="logc__label" data-testid="consignment-label">{{ c.label }}</span>
+          <span v-if="c.last_error" class="logc__error" data-testid="consignment-last-error">{{ c.last_error }}</span>
           <span v-if="showTracking && c.tracking_number" class="ppage__meta">單號 <code>{{ c.tracking_number }}</code></span>
           <a v-if="c.tracking_url" :href="c.tracking_url" target="_blank" rel="noopener noreferrer" class="ppage__meta">到{{ c.carrier_label }}查貨態</a>
         </div>
@@ -127,6 +129,11 @@ onMounted(() => void load());
 .logc__row {
   flex-wrap: wrap;
   gap: 8px;
+}
+.logc__error {
+  color: var(--danger);
+  font-size: 0.9rem;
+  overflow-wrap: anywhere;
 }
 .logc__pick {
   align-self: center;

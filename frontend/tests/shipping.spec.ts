@@ -55,10 +55,34 @@ function logAccount(over: Obj = {}): Obj {
 }
 
 const CARRIERS = [
-  { carrier: "tcat", label: "黑貓宅急便（後端）", tracking_url: "https://www.t-cat.com.tw/inquire/trace.aspx" },
-  { carrier: "hct", label: "新竹物流（後端）", tracking_url: "https://www.hct.com.tw/Search/SearchGoods_n.aspx" },
-  { carrier: "cvs_family", label: "全家（後端）", tracking_url: null },
-  { carrier: "other", label: "其他物流（後端）", tracking_url: null },
+  { carrier: "tcat", label: "黑貓宅急便（後端）", tracking_url: "https://www.t-cat.com.tw/inquire/trace.aspx", attachable: true, tracking_file: true },
+  { carrier: "hct", label: "新竹物流（後端）", tracking_url: "https://www.hct.com.tw/Search/SearchGoods_n.aspx", attachable: true, tracking_file: true },
+  { carrier: "cvs_family", label: "全家（後端）", tracking_url: null, attachable: true, tracking_file: false },
+  { carrier: "platform", label: "平台物流（後端）", tracking_url: null, attachable: false, tracking_file: false },
+  { carrier: "other", label: "其他物流（後端）", tracking_url: null, attachable: true, tracking_file: true },
+];
+
+/** `GET /api/v1/logistics/providers`（T15 修正輪）：選項、名稱、憑證欄位與「去哪裡找」都來自後端。 */
+const PROVIDERS = [
+  {
+    provider: "ecpay",
+    label: "綠界科技（後端）",
+    capabilities: ["create", "cvs_map", "print", "status_poll", "status_push"],
+    services: [
+      { value: "cvs_c2c", label: "超商取貨（店到店）（後端）" },
+      { value: "cvs_b2c", label: "超商取貨（大宗寄倉）（後端）" },
+    ],
+    connections: [
+      { value: "api", label: "API 自動建單（後端）" },
+      { value: "file", label: "自行建單後帶回單號（後端）" },
+    ],
+    credential_fields: [
+      { name: "merchant_id", label: "特店編號（後端）", hint: "綠界廠商後台「廠商專區 → 廠商基本資料」（後端）" },
+      { name: "hash_key", label: "HashKey（後端）", hint: "系統介接設定的 HashKey（後端）" },
+      { name: "hash_iv", label: "HashIV（後端）", hint: null },
+    ],
+  },
+  { provider: "tcat", label: "黑貓宅急便（後端）", capabilities: ["file_tracking"], services: [{ value: "home", label: "宅配（後端）" }], connections: [{ value: "file", label: "自行建單後帶回單號（後端）" }], credential_fields: [] },
 ];
 
 function toShip(n: number, over: Obj = {}): Obj {
@@ -98,6 +122,8 @@ function consignment(id: string, over: Obj = {}): Obj {
     tracking_url: null,
     created_at: "2026-11-19T02:00:00Z",
     closed_at: null,
+    last_error: null,
+    label_printed_at: null,
     can_void: false,
     void_hint: null,
     row_version: 2,
@@ -114,6 +140,7 @@ function base(over: Obj = {}): Obj {
     "/api/v1/workspace/view": logView(),
     [`${API}/accounts`]: { items: [logAccount()] },
     [`${API}/carriers`]: CARRIERS,
+    [`${API}/providers`]: PROVIDERS,
     [`${API}/to-ship?group=cvs`]: { items: [toShip(1)] },
     [`${API}/to-ship?group=home`]: { items: [toShip(7, { group: "home", cvs_store: null })] },
     [`${API}/to-ship?group=platform`]: { items: [toShip(9, { group: "platform", cvs_store: null, account_label: "蝦皮主店", external_order_id: "SP2611190009" })] },
@@ -212,7 +239,7 @@ describe("shipping page", () => {
           json(200, {
             items: [
               voided ? consignment("c1", { status: "void", label: "託運單已作廢（後端）" }) : consignment("c1", { can_void: true, void_hint: HINT }),
-              consignment("c2", { external_order_id: "W0002", can_void: false }),
+              consignment("c2", { external_order_id: "W0002", can_void: false, status: "void", label: "託運單已作廢（後端）", last_error: "綠界已成立這張寄件單，請到綠界後台取消（後端）" }),
             ],
             next_cursor: null,
           }),
@@ -225,8 +252,10 @@ describe("shipping page", () => {
     await mountApp("/erp/logistics/shipping");
     await settleUntil(() => expect(q("[data-testid=consignment-c1]")).not.toBeNull());
     expect(q("[data-testid=consignment-c1] [data-testid=consignment-void-hint]")?.textContent).toBe(HINT);
-    // 後端說不能作廢的沒有按鈕
+    // 後端說不能作廢的沒有按鈕；有白話錯誤時照登
     expect(q("[data-testid=consignment-void-c2]")).toBeNull();
+    expect(q("[data-testid=consignment-c2] [data-testid=consignment-last-error]")?.textContent).toBe("綠界已成立這張寄件單，請到綠界後台取消（後端）");
+    expect(q("[data-testid=consignment-c1] [data-testid=consignment-last-error]")).toBeNull();
     await click("[data-testid=consignment-void-c1]");
     const [post] = callsTo(fetchMock, `${API}/consignments/c1/void`);
     expect(header(post, "If-Match-Record")).toBe("2");
@@ -515,9 +544,9 @@ describe("shipping page", () => {
       }),
     );
     await mountApp("/erp/logistics/shipping?tab=home");
+    await click("[data-testid=home-scan]");
     choose("[data-testid=home-carrier]", "tcat");
     await settle();
-    await click("[data-testid=home-scan]");
     const first = q<HTMLInputElement>("[data-testid=scan-order]")!;
     const second = q<HTMLInputElement>("[data-testid=scan-tracking]")!;
     expect(document.activeElement).toBe(first);
@@ -563,9 +592,9 @@ describe("shipping page", () => {
       }),
     );
     await mountApp("/erp/logistics/shipping?tab=home");
+    await click("[data-testid=home-scan]");
     choose("[data-testid=home-carrier]", "tcat");
     await settle();
-    await click("[data-testid=home-scan]");
     typeInto(q("[data-testid=scan-order]"), "W0001");
     typeInto(q("[data-testid=scan-tracking]"), "T-1");
     enter("[data-testid=scan-tracking]");
@@ -595,9 +624,9 @@ describe("shipping page", () => {
     );
     stubApi(base({ [`POST ${API}/scan`]: receipt("c1") }));
     await mountApp("/erp/logistics/shipping?tab=home");
+    await click("[data-testid=home-scan]");
     choose("[data-testid=home-carrier]", "hct");
     await settle();
-    await click("[data-testid=home-scan]");
     typeInto(q("[data-testid=scan-order]"), "W0007");
     typeInto(q("[data-testid=scan-tracking]"), "8012345678");
     enter("[data-testid=scan-tracking]");
@@ -610,13 +639,19 @@ describe("shipping page", () => {
       stubApi(base());
       return mountApp("/erp/logistics/shipping?tab=home");
     })();
-    // 業者名稱是後端的
-    const options = Array.from(document.querySelectorAll("[data-testid=home-carrier] option")).map((o) => o.textContent);
-    expect(options).toContain("新竹物流（後端）");
+    const optionsNow = () => Array.from(document.querySelectorAll("[data-testid=home-carrier] option")).map((o) => o.textContent).slice(1);
+    // 刷單號只列後端標為 attachable 的業者（名稱是後端的）
+    await click("[data-testid=home-scan]");
+    expect(optionsNow()).toEqual(["黑貓宅急便（後端）", "新竹物流（後端）", "全家（後端）", "其他物流（後端）"]);
+    choose("[data-testid=home-carrier]", "cvs_family");
+    await settle();
+    // 單號檔只列 tracking_file 的業者；原本選的不在清單裡就清掉
+    await click("[data-testid=home-upload]");
+    expect(optionsNow()).toEqual(["黑貓宅急便（後端）", "新竹物流（後端）", "其他物流（後端）"]);
+    expect(q<HTMLSelectElement>("[data-testid=home-carrier]")?.value).toBe("");
     expect(wrapper.findComponent(ImportWizard).exists()).toBe(false);
     choose("[data-testid=home-carrier]", "hct");
     await settle();
-    await click("[data-testid=home-upload]");
     const wizard = wrapper.findComponent(ImportWizard);
     expect(wizard.exists()).toBe(true);
     expect(wizard.props("kind")).toBe("logistics_tracking");
@@ -651,7 +686,10 @@ describe("logistics account wizard", () => {
       }),
     );
     await mountApp("/erp/logistics/accounts/new");
+    // 物流服務與寄送方式來自後端
+    expect(q("[data-testid=lwiz-provider-ecpay]")?.textContent).toContain("綠界科技（後端）");
     await click("[data-testid=lwiz-provider-ecpay]");
+    expect(q("[data-testid=lwiz-basic]")?.textContent).toContain("超商取貨（大宗寄倉）（後端）");
     typeInto(q("[data-testid=lwiz-name]"), "綠界超商");
     expect(q("[data-testid=lwiz-b2c]")).toBeNull();
     // 綠界目前只開放超商取貨的寄件單（Task 15），不提供宅配
@@ -670,9 +708,10 @@ describe("logistics account wizard", () => {
 
     // 每一欄都說明去綠界後台哪裡找
     const form = q("[data-testid=lwiz-cred-form]")!;
-    expect(form.textContent).toContain("特店編號（MerchantID）");
-    expect(form.textContent).toContain("去哪裡找");
-    expect(form.textContent).toContain("廠商管理後台");
+    // 欄位名稱與「去哪裡找」都是後端的（沒有 hint 的欄位不顯示）
+    expect(form.textContent).toContain("特店編號（後端）");
+    expect(form.textContent).toContain("去哪裡找：綠界廠商後台「廠商專區 → 廠商基本資料」（後端）");
+    expect(form.querySelectorAll(".field__hint")).toHaveLength(2);
     expect(q("[data-testid=lwiz-cred-status]")?.textContent).toContain("尚未設定");
     typeInto(q("[data-testid=lwiz-cred-merchant_id]"), "3000001");
     typeInto(q("[data-testid=lwiz-cred-hash_key]"), "secret-key-001");
