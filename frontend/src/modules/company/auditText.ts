@@ -98,8 +98,14 @@ function predicate(entry: AuditEntry, target: string, name: string | null): stri
   }
 }
 
-/** 主詞：系統身分寫「系統」，有代表的帳號時寫「系統（依王小明上傳的檔案）」；其餘是帳號的顯示名稱。 */
+/**
+ * 主詞：系統身分寫「系統」，有代表的帳號時寫「系統（依王小明上傳的檔案）」；
+ * API 金鑰身分寫「API 金鑰『官網』」；其餘是帳號的顯示名稱。
+ */
 function actorText(entry: AuditEntry): string {
+  if (entry.actor_kind === "api_key") {
+    return entry.api_key?.name ? `API 金鑰『${entry.api_key.name}』` : "API 金鑰";
+  }
   if (entry.actor_kind === "system") {
     const who = entry.on_behalf_of?.display_name;
     return who ? `系統（依${who}上傳的檔案）` : "系統";
