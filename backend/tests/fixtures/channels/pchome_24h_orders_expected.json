@@ -1,0 +1,168 @@
+[
+  {
+    "schema_version": 1,
+    "source": {
+      "channel_account_id": "00000000-0000-0000-0000-000000000001",
+      "external_order_id": "20261101123401",
+      "external_shop_id": "shop-001",
+      "origin": "file"
+    },
+    "status": "awaiting_shipment",
+    "status_raw": "待出貨",
+    "placed_at": "2026-11-01T12:00:00+08:00",
+    "paid_at": null,
+    "buyer": {
+      "account_name": null,
+      "name": null,
+      "phone": null,
+      "email": null
+    },
+    "recipient": {
+      "cvs": null,
+      "name": "測試收件人6",
+      "phone": "0900000106",
+      "address": "臺南市中西區測試路 6 號"
+    },
+    "fulfillment": {
+      "tracking_number": null,
+      "cod_amount": null,
+      "kind": "platform_logistics",
+      "carrier": "platform"
+    },
+    "amounts": {
+      "items_total": 100,
+      "seller_discount": 0,
+      "platform_discount": 0,
+      "shipping_fee_buyer": 0,
+      "order_total": 100
+    },
+    "lines": [
+      {
+        "external_line_id": "20261101123401-1",
+        "seller_sku": "A001",
+        "external_item_ref": "DXAA01-A001",
+        "name": "帆布包",
+        "quantity": "1",
+        "unit_price_cents": 10000,
+        "line_discount": 0
+      }
+    ],
+    "invoice_hint": null,
+    "note": null
+  },
+  {
+    "schema_version": 1,
+    "source": {
+      "channel_account_id": "00000000-0000-0000-0000-000000000001",
+      "external_order_id": "20261101123402",
+      "external_shop_id": "shop-001",
+      "origin": "file"
+    },
+    "status": "awaiting_shipment",
+    "status_raw": "待出貨",
+    "placed_at": "2026-11-01T13:00:00+08:00",
+    "paid_at": null,
+    "buyer": {
+      "account_name": null,
+      "name": null,
+      "phone": null,
+      "email": null
+    },
+    "recipient": {
+      "cvs": null,
+      "name": "測試收件人7",
+      "phone": "0900000107",
+      "address": "桃園市桃園區測試路 7 號"
+    },
+    "fulfillment": {
+      "tracking_number": null,
+      "cod_amount": null,
+      "kind": "seller_home",
+      "carrier": null
+    },
+    "amounts": {
+      "items_total": 200,
+      "seller_discount": 0,
+      "platform_discount": 0,
+      "shipping_fee_buyer": 60,
+      "order_total": 260
+    },
+    "lines": [
+      {
+        "external_line_id": "20261101123402-1",
+        "seller_sku": "A002",
+        "external_item_ref": "DXAA02-A001",
+        "name": "筆記本",
+        "quantity": "1",
+        "unit_price_cents": 15000,
+        "line_discount": 0
+      },
+      {
+        "external_line_id": "20261101123402-2",
+        "seller_sku": "A003",
+        "external_item_ref": "DXAA03-A001",
+        "name": "原子筆 紅",
+        "quantity": "1",
+        "unit_price_cents": 5000,
+        "line_discount": 0
+      }
+    ],
+    "invoice_hint": null,
+    "note": null
+  },
+  {
+    "schema_version": 1,
+    "source": {
+      "channel_account_id": "00000000-0000-0000-0000-000000000001",
+      "external_order_id": "20261101123403",
+      "external_shop_id": "shop-001",
+      "origin": "file"
+    },
+    "status": "awaiting_shipment",
+    "status_raw": "待出貨",
+    "placed_at": "2026-11-02T14:00:00+08:00",
+    "paid_at": null,
+    "buyer": {
+      "account_name": null,
+      "name": null,
+      "phone": null,
+      "email": null
+    },
+    "recipient": {
+      "cvs": {
+        "brand": "cvs_family",
+        "store_id": "",
+        "store_name": "測試門市二"
+      },
+      "name": "測試收件人8",
+      "phone": "0900000108",
+      "address": null
+    },
+    "fulfillment": {
+      "tracking_number": null,
+      "cod_amount": null,
+      "kind": "seller_cvs",
+      "carrier": "cvs_family"
+    },
+    "amounts": {
+      "items_total": 100,
+      "seller_discount": 0,
+      "platform_discount": 0,
+      "shipping_fee_buyer": 0,
+      "order_total": 100
+    },
+    "lines": [
+      {
+        "external_line_id": "20261101123403-1",
+        "seller_sku": "A001",
+        "external_item_ref": "DXAA01-A001",
+        "name": "帆布包",
+        "quantity": "1",
+        "unit_price_cents": 10000,
+        "line_discount": 0
+      }
+    ],
+    "invoice_hint": null,
+    "note": null
+  }
+]
