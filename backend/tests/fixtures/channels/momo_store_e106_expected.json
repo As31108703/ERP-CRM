@@ -11,6 +11,7 @@
     "status_raw": "未出貨",
     "placed_at": "2026-11-01T10:15:00+08:00",
     "paid_at": null,
+    "payment_note": null,
     "buyer": {
       "account_name": null,
       "name": null,
@@ -71,6 +72,7 @@
     "status_raw": "已付款",
     "placed_at": "2026-11-01T11:00:00+08:00",
     "paid_at": null,
+    "payment_note": null,
     "buyer": {
       "account_name": null,
       "name": null,
@@ -126,6 +128,7 @@
     "status_raw": "已出貨",
     "placed_at": "2026-11-02T09:00:00+08:00",
     "paid_at": null,
+    "payment_note": null,
     "buyer": {
       "account_name": null,
       "name": null,

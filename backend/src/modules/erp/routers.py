@@ -50,6 +50,7 @@ from src.modules.erp.retail.router import router as retail_router
 from src.modules.erp.sales.channel_router import router as channel_router
 from src.modules.erp.sales.router import router as sales_router
 from src.modules.erp.sales.shipment_router import router as shipment_router
+from src.modules.logistics.router import router as logistics_router
 from src.platform.fileimport.router import router as fileimport_router
 
 ROUTERS: list[APIRouter] = [
@@ -124,4 +125,7 @@ ROUTERS: list[APIRouter] = [
     channels_router,
     # 通路（子專案 5）：平台報表上傳（自動辨識平台與賣場）與預檢摘要；確認沿用檔案匯入框架
     channels_imports_router,
+    # 物流（子專案 5）：物流帳號、待出貨、託運單（帶回單號、刷單號、作廢）與物流業者；
+    # 託運單號檔案沿用檔案匯入框架（匯入種類 logistics_tracking）
+    logistics_router,
 ]

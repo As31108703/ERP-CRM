@@ -17,7 +17,8 @@
 - `GET /api/v1/channels/imports/{batch_id}/summary`（`channels:read`）→ 預檢摘要
   `{batch_id, import_kind, status, label, channel_account: {id, display_name}, headline, sentence,
   orders: {total, new, existing, status_update, older_skipped, attention, skipped}, unparsable_rows,
-  attention_items: [{row_no, external_order_id, code, text: {problem, reason, fix}}],
+  attention_items: [{row_no, external_order_id, level (warning|error), code, text: {problem, reason,
+  fix}}],
   previous_upload: {at, by_name} | null, progress: {status, total, done, failed} | null}`。
   別家公司、過期或不是訂單報表的批次 404 `import_batch_missing`。
 

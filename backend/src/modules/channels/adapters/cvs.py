@@ -14,6 +14,13 @@ CVS_BRANDS: tuple[tuple[str, str], ...] = (
     ("萊爾富", "cvs_hilife"),
     ("ok mart", "cvs_ok"),
 )
+# 超商物流業者代碼 → 畫面上的品牌名稱（物流的託運單句子、物流業者清單共用這一份）
+CVS_LABELS: dict[str, str] = {
+    "cvs_711": "7-ELEVEN",
+    "cvs_family": "全家",
+    "cvs_hilife": "萊爾富",
+    "cvs_ok": "OK超商",
+}
 # 配送方式是超商取貨、但沒寫品牌時的字樣
 CVS_WORDS: tuple[str, ...] = ("超商", "超取")
 

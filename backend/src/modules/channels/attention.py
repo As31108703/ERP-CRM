@@ -16,8 +16,30 @@ from typing import Any
 from src.modules.channels.adapters.base import ChannelAdapter
 from src.modules.einvoice.platforms import platform_name
 
+# 外部條件修好之後按「重新比對」（或「重試」）就會成功的待處理；其他的需要人判斷，只能
+# 「標記已處理」。`resolve` 對任何待處理都可以（例如贈品不出貨）
+# 內容沒變也會在下次同步自動重試的待處理（細部設計 §5.7「下次同步時自動重試」）：外部條件
+# （商品編號、庫存、關帳、倉庫）可能已經修好。`ingest` 也用這一份
+RETRYABLE = frozenset({"sku_missing", "sku_unknown", "stock_insufficient", "sync_failed"})
+REMATCHABLE = RETRYABLE | {"amount_mismatch"}
+ACTION_LABELS: dict[str, str] = {"rematch": "重新比對", "resolve": "標記已處理"}
+
 SKU_REASON = "系統用貨號（＝本系統的商品編號）對商品，不用品名猜。"
 RETRY = "按『重新比對』"
+
+
+# 需要人判斷、重新比對不會改變結果的待處理（說明的「怎麼修」都是按『標記已處理』）
+_JUDGEMENT = frozenset(
+    {
+        "amount_changed_after_accept",
+        "cancelled_after_shipped",
+        "return_requested",
+        "unknown_status",
+        "amount_not_integer",
+        "invoice_hint_invalid",
+        "so_not_open",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -28,6 +50,16 @@ class AttentionText:
 
     def out(self) -> dict[str, str]:
         return asdict(self)
+
+
+def actions(code: str | None) -> list[dict[str, str]]:
+    """待處理可以按的動作 `[{code, label}]`：`rematch` 只給重跑會有結果的代碼（不認得的代碼也給，
+    與通用說明一致），`resolve` 一律可以；沒有待處理時是空清單。"""
+    if code is None:
+        return []
+    known = code in REMATCHABLE or code in _JUDGEMENT
+    codes = ["rematch", "resolve"] if code in REMATCHABLE or not known else ["resolve"]
+    return [{"code": c, "label": ACTION_LABELS[c]} for c in codes]
 
 
 def _hint(adapter: ChannelAdapter | None, platform: str) -> str:

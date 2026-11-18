@@ -1,0 +1,138 @@
+"""物流帳號（子專案 5 Task 11）：只有老闆能管理、路由碼、憑證只回末四碼、修改與暫停、物流業者。"""
+
+from typing import Any
+
+from fastapi.testclient import TestClient
+from sqlalchemy import Engine, text
+
+from tests.erp.helpers import add_member
+from tests.erp.logistics.helpers import LOG, LogUser, fake_ecpay
+from tests.prod_helpers import TAX_IDS
+
+SECRET = "HashKey5ecret7781"
+
+
+def err(res: Any) -> tuple[int, str]:
+    return res.status_code, res.json()["error"]["code"]
+
+
+def _hits(engine: Engine, table: str, needle: str) -> int:
+    with engine.connect() as conn:
+        return conn.execute(
+            text(f"SELECT count(*) FROM {table} t WHERE t::text LIKE :n"), {"n": f"%{needle}%"}
+        ).scalar_one()
+
+
+def test_account_and_credentials_owner_only(
+    shop: LogUser, erp_app: TestClient, prod_engine: Engine
+) -> None:
+    clerk = LogUser(erp_app.app, prod_engine, "warehouse@example.com")
+    add_member(prod_engine, clerk, shop.company_id, "warehouse")
+    res = clerk.new_logistics_account(provider="hct", display_name="新竹物流")
+    assert err(res) == (403, "permission_denied")
+
+    with fake_ecpay():
+        ecpay = shop.ok(
+            shop.new_logistics_account(
+                provider="ecpay",
+                display_name="綠界（特店 3002607）",
+                merchant_ref="3002607",
+                environment="test",
+                connection="api",
+                services=["cvs_c2c", "home"],
+                sender={"name": "甲公司", "phone": "0223456789"},
+            )
+        )["result"]
+        hct = shop.ok(shop.new_logistics_account(provider="hct", display_name="新竹物流"))["result"]
+        tokens = [
+            r["route_token"]
+            for r in shop.rows("SELECT route_token FROM logistics_account ORDER BY seq")
+        ]
+        assert len(tokens) == 2 and len(set(tokens)) == 2
+        assert all(len(t) == 32 for t in tokens)
+
+        items = {a["id"]: a for a in shop.logistics_accounts()}
+        assert list(items) == [ecpay, hct]
+        view = items[ecpay]
+        assert view["credential"] == {"configured": False, "last4": None}
+        assert view["services"] == [
+            {"value": "home", "label": "宅配"},
+            {"value": "cvs_c2c", "label": "超商取貨（店到店）"},
+        ]
+        assert view["sender"] == {"name": "甲公司", "phone": "0223456789"}
+        assert "route_token" not in view
+        assert items[hct]["credential"] is None
+        assert items[hct]["capabilities"] == ["file_tracking"]
+        assert items[hct]["connection_label"] == "自行建單後帶回單號"
+
+        values = {"merchant_id": "3002607", "hash_key": SECRET, "hash_iv": "IvValue1234"}
+        res = clerk.put(f"{LOG}/accounts/{ecpay}/credentials", {"values": values})
+        assert err(res) == (403, "permission_denied")
+        res = shop.put(f"{LOG}/accounts/{ecpay}/credentials", {"values": values})
+        assert res.status_code == 200, res.text
+        assert SECRET not in res.text
+        assert shop.logistics_accounts()[0]["credential"] == {
+            "configured": True,
+            "last4": SECRET[-4:],
+        }
+        for table in ("integration_credential", "audit_log", "receipt"):
+            assert _hits(prod_engine, table, SECRET) == 0, table
+        [entry] = shop.rows(
+            "SELECT changes, target_kind FROM audit_log WHERE event = :e",
+            e="logistics_account.set_credentials",
+        )
+        assert entry == {"changes": {"changed": True}, "target_kind": "logistics_account"}
+        [stored] = shop.rows("SELECT ref FROM integration_credential")
+        assert stored["ref"] == ecpay
+
+        # 沒有 API 的物流商：不能設定憑證、不能選 API 建單
+        res = shop.put(f"{LOG}/accounts/{hct}/credentials", {"values": values})
+        assert err(res) == (422, "logistics_capability_missing")
+        res = shop.patch(f"{LOG}/accounts/{hct}", {"connection": "api"}, record_version=1)
+        assert err(res) == (422, "logistics_capability_missing")
+
+    # 倉管看得到帳號，但看不到寄件人資料
+    seen = {a["id"]: a for a in clerk.logistics_accounts()}
+    assert seen[ecpay]["sender"] is None
+
+
+def test_update_pause_and_isolation(
+    shop: LogUser, erp_app: TestClient, prod_engine: Engine
+) -> None:
+    hct = shop.ok(shop.new_logistics_account(provider="hct", display_name="新竹物流"))["result"]
+    res = shop.patch(f"{LOG}/accounts/{hct}", {"display_name": "新竹（客代 A1）"})
+    assert err(res) == (428, "record_version_required")
+    res = shop.patch(f"{LOG}/accounts/{hct}", {"merchant_ref": "A1"}, record_version=1)
+    assert res.status_code == 200, res.text
+    res = shop.patch(f"{LOG}/accounts/{hct}", {"merchant_ref": "A2"}, record_version=1)
+    assert err(res) == (409, "record_stale")
+    res = shop.patch(f"{LOG}/accounts/{hct}", {"provider": "tcat"}, record_version=2)
+    assert err(res) == (422, "fields_invalid")
+    assert err(shop.new_logistics_account(provider="dhl", display_name="x")) == (
+        422,
+        "fields_invalid",
+    )
+
+    assert shop.post(f"{LOG}/accounts/{hct}/pause", {}).status_code == 200
+    assert err(shop.post(f"{LOG}/accounts/{hct}/pause", {})) == (409, "account_status")
+    assert shop.post(f"{LOG}/accounts/{hct}/resume", {}).status_code == 200
+    [view] = shop.logistics_accounts()
+    assert (view["merchant_ref"], view["status"], view["row_version"]) == ("A1", "active", 4)
+
+    other = LogUser(erp_app.app, prod_engine, "other@example.com")
+    other.ready_channels(tax_id=TAX_IDS[1])
+    assert other.logistics_accounts() == []
+    assert err(other.post(f"{LOG}/accounts/{hct}/pause", {})) == (404, "record_missing")
+    res = other.patch(f"{LOG}/accounts/{hct}", {"merchant_ref": "X"}, record_version=4)
+    assert err(res) == (404, "record_missing")
+
+
+def test_carriers(shop: LogUser) -> None:
+    carriers = {c["carrier"]: c for c in shop.ok(shop.get(f"{LOG}/carriers"))}
+    assert carriers["tcat"] == {
+        "carrier": "tcat",
+        "label": "黑貓宅急便",
+        "tracking_url": "https://www.t-cat.com.tw/inquire/trace.aspx",
+    }
+    assert carriers["hct"]["tracking_url"].startswith("https://www.hct.com.tw/")
+    assert carriers["cvs_family"]["tracking_url"] is None

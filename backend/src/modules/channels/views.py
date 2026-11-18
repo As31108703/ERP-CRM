@@ -2,7 +2,9 @@
 
 - `list_orders(ctx, ...)`：`{items: [{id, channel_account_id, account_label, external_order_id,
   status, status_label, placed_at, order_total, attention, attention_text, sales_order:
-  {id, doc_no} | null, updated_at}], next_cursor}`，依建立時間新到舊。篩選：
+  {id, doc_no} | null, updated_at, row_version, attention_actions: [{code, label}]}],
+  next_cursor}`（`attention_actions` 是這項待處理可以按的動作，見 `attention.actions`），
+  依建立時間新到舊。篩選：
   `channel_account_id`、`status`（`ORDER_STATUSES` 之一）、`attention`（`any` 表示有待處理，
   其他值是待處理代碼）、`q`（平台訂單編號部分相符）；`limit` 1–200，預設 50。
 - `order_detail(ctx, id)`：清單欄位加上 `status_raw`、`attention_params`、`unified`、`timeline`、
@@ -28,6 +30,7 @@ from sqlalchemy import func, select, tuple_
 
 from src.core import clock
 from src.core.problem import Problem, ensure
+from src.modules.channels.attention import actions as attention_actions
 from src.modules.channels.entity import ChannelOrderRevisionRow, ChannelOrderRow
 from src.modules.channels.ingest import ACCEPTED_EVENT, attention_text, load_order
 from src.modules.channels.privacy import masked_unified
@@ -185,12 +188,14 @@ def _summary(
         "order_total": amounts.get("order_total"),
         "attention": row.attention,
         "attention_text": attention_text(row, account),
+        "attention_actions": attention_actions(row.attention),
         "sales_order": (
             {"id": str(row.sales_order_id), "doc_no": doc_no}
             if row.sales_order_id is not None
             else None
         ),
         "updated_at": clock.iso(row.updated_at),
+        "row_version": row.row_version,
     }
 
 
