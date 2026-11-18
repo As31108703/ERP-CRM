@@ -82,8 +82,11 @@ class OpenUser(ChnUser):
         self.token = self.new_key(scopes or ALL_SCOPES)
         return company
 
-    def new_key(self, scopes: list[str]) -> str:
-        res = self.post(f"{DEV}/keys", {"name": "官網", "scopes": scopes})
+    def new_key(self, scopes: list[str], channel_account_id: str | None = None) -> str:
+        body: dict[str, Any] = {"name": "官網", "scopes": scopes}
+        if channel_account_id is not None:
+            body["channel_account_id"] = channel_account_id
+        res = self.post(f"{DEV}/keys", body)
         assert res.status_code == 200, res.text
         return str(res.json()["reveal"]["key"])
 

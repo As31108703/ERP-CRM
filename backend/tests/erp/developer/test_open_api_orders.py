@@ -11,7 +11,7 @@ from src.core import clock
 from tests.erp.developer.helpers import FrozenClock, Receiver
 from tests.erp.developer.open_helpers import OpenUser, order_body, verify_erp_signature
 from tests.erp.einvoice.conftest import _einvoice_hooks, _simulated_provider  # noqa: F401
-from tests.erp.helpers import SALES_ORDERS
+from tests.erp.helpers import SALES_ORDERS, SHIPMENTS
 from tests.prod_helpers import TAX_IDS, error
 
 DOC_PREFIX = "/#/developers?error="
@@ -316,3 +316,146 @@ def test_channels_module_off_and_scope(shop: OpenUser) -> None:
         )
     assert error(shop.api_get("/orders/W1001")) == (403, "module_disabled")
     assert error(shop.create_order()) == (403, "module_disabled")
+
+
+# --- 修正輪 1 -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad", ["2026/11/0001", "W1?x", "W1#2"])
+def test_order_id_rejects_url_characters(shop: OpenUser, bad: str) -> None:
+    """編號會放進網址路徑：`/`、`?`、`#` 一律 422，不會建立查不到的訂單。"""
+    shop.item("A001", qty_on_hand=10, price_cents=15000)
+    res = shop.create_order(order_body(bad))
+    assert error(res) == (422, "payload_invalid")
+    assert res.json()["error"]["detail"]["field"] == "external_order_id"
+    assert shop.channel_order_ids() == []
+    # 其他可見 ASCII 照樣可以，建立後查得到
+    assert shop.create_order(order_body("W-2026.11_0001:a")).status_code == 201
+    assert shop.api_get("/orders/W-2026.11_0001:a").status_code == 200
+
+
+def test_two_websites_isolated(shop: OpenUser) -> None:
+    """同一家公司兩個官網：金鑰只看得到、取消得了自己官網的訂單與事件。"""
+    shop.item("A001", qty_on_hand=10, price_cents=15000)
+    token_a = shop.token
+    second = shop.channel_account("website", "第二官網")
+    token_b = shop.new_key(["orders:write", "orders:read", "events:read"], second)
+    assert shop.create_order(order_body("A-1"), token=token_a).status_code == 201
+    assert shop.create_order(order_body("B-1"), token=token_b).status_code == 201
+    # 同一個編號在兩個官網各自獨立
+    assert shop.create_order(order_body("A-1", note="B 的"), token=token_b).status_code == 201
+
+    assert error(shop.api_get("/orders/B-1", token=token_a)) == (404, "order_missing")
+    assert error(shop.api_post("/orders/B-1/cancel", {}, token=token_a)) == (404, "order_missing")
+    listed = shop.api_get("/orders", token=token_a).json()["items"]
+    assert [o["external_order_id"] for o in listed] == ["A-1"]
+    listed_b = shop.api_get("/orders", token=token_b).json()["items"]
+    assert sorted(o["external_order_id"] for o in listed_b) == ["A-1", "B-1"]
+
+
+def test_cvs_order_created(shop: OpenUser) -> None:
+    shop.item("A001", qty_on_hand=10, price_cents=15000)
+    body = order_body(
+        fulfillment={"kind": "seller_cvs", "carrier": "cvs_711"},
+        recipient={
+            "name": "陳收件",
+            "phone": "0922333444",
+            "cvs": {"brand": "7-11", "store_id": "123456", "store_name": "測試門市"},
+        },
+        payment={"status": "cod"},
+    )
+    res = shop.create_order(body)
+    assert res.status_code == 201, res.text
+    row = shop.channel_row("W1001")
+    unified = row["unified"]
+    assert unified["fulfillment"] == {
+        "kind": "seller_cvs",
+        "carrier": "cvs_711",
+        "tracking_number": None,
+        "cod_amount": 360,
+    }
+    assert unified["recipient"]["cvs"]["store_id"] == "123456"
+    order = shop.doc(SALES_ORDERS, str(row["sales_order_id"]))
+    assert order["payment_status"] == "cod"
+    assert "測試門市" in (order["buyer"] or {}).get("address", "")
+
+
+def test_cod_with_zero_total_is_paid(shop: OpenUser) -> None:
+    shop.item("A001", qty_on_hand=10, price_cents=15000)
+    body = order_body(
+        payment={"status": "cod"},
+        amounts={"items_total": 300, "seller_discount": 300, "order_total": 0},
+    )
+    assert shop.create_order(body).status_code == 201
+    row = shop.channel_row("W1001")
+    order = shop.doc(SALES_ORDERS, str(row["sales_order_id"]))
+    assert order["payment_status"] == "paid"
+
+
+def test_resend_after_shop_id_change_is_same(shop: OpenUser) -> None:
+    """店家改了官網的賣場編號：同一份本文重送仍是 200（內容雜湊只看請求本文）。"""
+    shop.item("A001", qty_on_hand=10, price_cents=15000)
+    first = shop.create_order()
+    assert first.status_code == 201
+    with shop.engine.begin() as conn:
+        conn.execute(
+            text("UPDATE sal_channel_account SET external_shop_id = 'shop-new' WHERE id = :i"),
+            {"i": shop.website_id},
+        )
+    again = shop.create_order()
+    assert again.status_code == 200, again.text
+    assert again.json() == first.json()
+
+
+def test_cancel_after_shipment_voided(shop: OpenUser) -> None:
+    """出貨單作廢後銷售訂單已經沒有出貨：官網訂單退回待出貨，可以取消。"""
+    shop.item("A001", qty_on_hand=10, price_cents=15000)
+    shop.set_einvoice(auto_issue=False)
+    shop.open_hook()
+    Receiver().install()
+    assert shop.create_order().status_code == 201
+    row = shop.channel_row("W1001")
+    shipment = shop.ship_with_tracking(str(row["sales_order_id"]))
+    shop.dispatch()
+    assert shop.channel_row("W1001")["status"] == "shipped"
+    assert error(shop.api_post("/orders/W1001/cancel", {})) == (409, "already_shipped")
+    res = shop.verb(SHIPMENTS, shipment, "void", {"reason": "出錯貨"})
+    assert res.status_code == 200, res.text
+    shop.dispatch()
+    after = shop.api_get("/orders/W1001").json()
+    assert (after["status"], after["version"]) == ("awaiting_shipment", 3)
+    res = shop.api_post("/orders/W1001/cancel", {})
+    assert res.status_code == 200, res.text
+    assert (res.json()["status"], res.json()["version"]) == ("cancelled", 4)
+
+
+def test_cancel_without_sales_order_notifies(shop: OpenUser) -> None:
+    """建立時沒有產生銷售訂單（同步失敗進待處理）的官網訂單取消：直接發 order.cancelled。"""
+    shop.item("A001", qty_on_hand=10, price_cents=15000)
+    house = shop.warehouse("暫停倉")
+    with shop.engine.begin() as conn:
+        conn.execute(
+            text("UPDATE sal_channel_account SET default_warehouse_id = :h WHERE id = :i"),
+            {"h": house, "i": shop.website_id},
+        )
+        conn.execute(
+            text("UPDATE inv_warehouse SET archived_at = now() WHERE id = :h"), {"h": house}
+        )
+    shop.open_hook()
+    receiver = Receiver().install()
+    res = shop.create_order()
+    assert res.status_code == 201, res.text
+    assert res.json()["version"] == 0
+    assert shop.channel_row("W1001")["sales_order_id"] is None
+    res = shop.api_post("/orders/W1001/cancel", {"reason": "買家取消"})
+    assert res.status_code == 200, res.text
+    assert (res.json()["status"], res.json()["version"]) == ("cancelled", 1)
+    shop.dispatch()
+    [body] = receiver.bodies()
+    assert body["type"] == "order.cancelled"
+    assert body["data"]["order"] == {
+        "external_order_id": "W1001",
+        "status": "cancelled",
+        "version": 1,
+        "reason": "買家取消",
+    }

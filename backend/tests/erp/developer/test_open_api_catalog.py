@@ -8,11 +8,11 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
 
-from src.core import clock
+from src.modules.developer import outbound
 from src.modules.developer.open_api.models import OpenOrderIn
 from src.modules.developer.open_api.orders import validate_amounts
-from tests.erp.developer.helpers import Receiver
-from tests.erp.developer.open_helpers import OPEN, OpenUser
+from tests.erp.developer.helpers import FrozenClock, Receiver
+from tests.erp.developer.open_helpers import OPEN, OpenUser, order_body
 from tests.erp.einvoice.conftest import _einvoice_hooks, _simulated_provider  # noqa: F401
 from tests.erp.helpers import WAREHOUSES
 from tests.prod_helpers import error
@@ -38,79 +38,87 @@ def _archive(shop: OpenUser, item_id: str) -> None:
     assert res.status_code == 200, res.text
 
 
-def test_products_inventory_events(shop: OpenUser) -> None:
+def test_products_inventory_events(frozen: FrozenClock, shop: OpenUser) -> None:
     shop.item("A001", qty_on_hand=12, price_cents=15000)
     shop.item("A002", qty_on_hand=0, price_cents=9900)
     old = shop.item("Z999", qty_on_hand=0, price_cents=100)
     _archive(shop, old)
 
     products = shop.api_get("/products").json()
-    codes = [p["code"] for p in products["items"]]
-    # 建立公司時的系統商品（例如運費）也是啟用中的商品；封存的不列
-    assert codes[-2:] == ["A001", "A002"] and "Z999" not in codes
-    a001 = next(p for p in products["items"] if p["code"] == "A001")
-    assert a001 == {
+    # 封存的不列；系統的運費商品也不列（運費填在 amounts.shipping_fee_buyer）
+    assert [p["code"] for p in products["items"]] == ["A001", "A002"]
+    assert products["items"][0] == {
         "code": "A001",
         "name": "A001",
-        "unit": a001["unit"],
+        "unit": products["items"][0]["unit"],
         "unit_price_cents": 15000,
         "tax_type": "taxable",
     }
     assert products["next_cursor"] is None
-    paged: list[str] = []
-    cursor = ""
-    while True:
-        page = shop.api_get(f"/products?limit=1{f'&cursor={cursor}' if cursor else ''}").json()
-        assert len(page["items"]) == 1
-        paged.append(page["items"][0]["code"])
-        if page["next_cursor"] is None:
-            break
-        cursor = page["next_cursor"]
-    assert paged == codes
+    page = shop.api_get("/products?limit=1").json()
+    assert [p["code"] for p in page["items"]] == ["A001"]
+    rest = shop.api_get(f"/products?limit=1&cursor={page['next_cursor']}").json()
+    assert [p["code"] for p in rest["items"]] == ["A002"] and rest["next_cursor"] is None
+    assert shop.api_get("/products?code=SHIPPING").json()["items"] == []
     # 編號以子專案 2 的規則正規化後完全相符；封存的查不到
     assert [p["code"] for p in shop.api_get("/products?code=a001").json()["items"]] == ["A001"]
     assert shop.api_get("/products?code=Z999").json()["items"] == []
     assert error(shop.api_get("/products?limit=0")) == (422, "query_invalid")
 
     inventory = shop.api_get("/inventory?code=A001").json()
-    assert inventory == {"items": [{"code": "A001", "available": "12", "warehouse_code": None}]}
+    assert inventory == {
+        "items": [{"code": "A001", "available": "12", "warehouse_code": None}],
+        "next_cursor": None,
+    }
     houses = shop.ok(shop.get(WAREHOUSES))["items"]
     main = next(h for h in houses if h["name"] == "總倉")
     by_house = shop.api_get(f"/inventory?code=A001&warehouse_code={main['code']}").json()
     assert by_house["items"] == [
         {"code": "A001", "available": "12", "warehouse_code": main["code"]}
     ]
-    all_items = shop.api_get("/inventory").json()["items"]
-    available = {i["code"]: i["available"] for i in all_items}
-    assert (available["A001"], available["A002"]) == ("12", "0") and "Z999" not in available
+    first = shop.api_get("/inventory?limit=1").json()
+    assert first["items"] == [{"code": "A001", "available": "12", "warehouse_code": None}]
+    second = shop.api_get(f"/inventory?limit=1&cursor={first['next_cursor']}").json()
+    assert second == {
+        "items": [{"code": "A002", "available": "0", "warehouse_code": None}],
+        "next_cursor": None,
+    }
     assert error(shop.api_get("/inventory?warehouse_code=NOPE")) == (422, "warehouse_unknown")
+    assert error(shop.api_get("/inventory?cursor=x")) == (422, "query_invalid")
 
     # 事件：只回 30 天內、屬於 webhook 事件的
     shop.open_hook()
     Receiver().install()
     assert shop.create_order().status_code == 201
     shop.dispatch()
+    ref = str(shop.channel_row("W1001")["id"])
     with shop.engine.begin() as conn:
         conn.execute(
             text(
                 "INSERT INTO outbound_event (workspace_id, id, type, payload, dedup_key, "
-                "created_at) VALUES (:w, :i, 'order.accepted', '{}'::jsonb, 'old', :at), "
-                "(:w, :p, 'ping', '{}'::jsonb, 'ping-1', now())"
+                "channel_order_ref, created_at) VALUES "
+                "(:w, :i, 'order.accepted', '{}'::jsonb, 'old', :r, :at), "
+                "(:w, :p, 'ping', '{}'::jsonb, 'ping-1', :r, :now)"
             ),
             {
                 "w": shop.company_id,
                 "i": "evt_" + "0" * 26,
                 "p": "evt_" + "1" * 26,
-                "at": clock.utcnow() - timedelta(days=31),
+                "r": ref,
+                "at": frozen.now - timedelta(days=31),
+                "now": frozen.now,
             },
         )
     reader = shop.new_key(["events:read"])
+    # 剛發布的事件要等提交延遲的視窗過了才列出
+    assert shop.api_get("/events", token=reader).json()["items"] == []
+    frozen.advance(seconds=61)
     got = shop.api_get("/events", token=reader).json()
     assert [e["type"] for e in got["items"]] == ["order.accepted"]
     event = got["items"][0]
     assert set(event) == {"id", "type", "created_at", "data"}
     assert event["data"]["order"]["external_order_id"] == "W1001"
-    old_since = (clock.utcnow() - timedelta(days=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    old_since = (frozen.now - timedelta(days=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
     assert len(shop.api_get(f"/events?since={old_since}", token=reader).json()["items"]) == 1
     future = shop.api_get("/events?since=2999-01-01T00:00:00Z", token=reader).json()
     assert future["items"] == []
@@ -122,6 +130,46 @@ def test_products_inventory_events(shop: OpenUser) -> None:
     assert error(res) == (403, "scope_missing")
     assert res.json()["error"]["detail"] == {"missing": "events:read"}
     assert error(shop.api_get("/products", token=plain)) == (403, "scope_missing")
+
+
+def test_events_scoped_to_website_and_late_commit(frozen: FrozenClock, shop: OpenUser) -> None:
+    """補查事件只列金鑰綁定的官網；游標之前、較晚提交的事件不會被跳過（提交延遲視窗）。"""
+    shop.item("A001", qty_on_hand=10, price_cents=15000)
+    second = shop.channel_account("website", "第二官網")
+    token_b = shop.new_key(["orders:write", "events:read"], second)
+    reader_a = shop.new_key(["events:read"], shop.website_id)
+    shop.open_hook()
+    Receiver().install()
+    assert shop.create_order(order_body("A-1")).status_code == 201
+    assert shop.create_order(order_body("B-1"), token=token_b).status_code == 201
+    shop.dispatch()
+    frozen.advance(seconds=61)
+    mine = shop.api_get("/events", token=reader_a).json()["items"]
+    assert [e["data"]["order"]["external_order_id"] for e in mine] == ["A-1"]
+    theirs = shop.api_get("/events", token=token_b).json()["items"]
+    assert [e["data"]["order"]["external_order_id"] for e in theirs] == ["B-1"]
+
+    # 游標停在 A-1 之後，再出現一筆 id 時間在游標之前、剛提交的事件：它的 id 時間還在視窗內，
+    # 所以游標當時不會越過它；視窗過了之後照樣讀得到
+    cursor = mine[-1]["id"]
+    assert shop.api_get(f"/events?cursor={cursor}", token=reader_a).json()["items"] == []
+    late_at = frozen.now - timedelta(seconds=30)
+    late_id = outbound.event_id_floor(late_at)[:14] + "0000000000000001"
+    ref = str(shop.channel_row("A-1")["id"])
+    with shop.engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO outbound_event (workspace_id, id, type, payload, dedup_key, "
+                "channel_order_ref, created_at) VALUES "
+                "(:w, :i, 'invoice.issued', '{}'::jsonb, 'late', :r, :at)"
+            ),
+            {"w": shop.company_id, "i": late_id, "r": ref, "at": late_at},
+        )
+    assert late_id > cursor
+    assert shop.api_get(f"/events?cursor={cursor}", token=reader_a).json()["items"] == []
+    frozen.advance(seconds=31)
+    after = shop.api_get(f"/events?cursor={cursor}", token=reader_a).json()["items"]
+    assert [e["id"] for e in after] == [late_id]
 
 
 def test_openapi_document(shop: OpenUser) -> None:

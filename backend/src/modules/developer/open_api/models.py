@@ -31,7 +31,9 @@ from src.modules.erp.sales.orders import CARRIER_TYPES, parse_carrier_type
 
 # 單價與金額：非負整數（元或分），不接受 True、"360"、360.0
 Money = StrictInt
-EXTERNAL_ORDER_ID_PATTERN = r"^[\x21-\x7e]{1,64}$"
+# 可見 ASCII，但不含 `#`（0x23）、`/`（0x2f）、`?`（0x3f）：編號會放進網址路徑
+# （`/orders/{external_order_id}`），這三個字元會被當成路徑分隔、查詢字串或錨點
+EXTERNAL_ORDER_ID_PATTERN = r"^[\x21\x22\x24-\x2e\x30-\x3e\x40-\x7e]{1,64}$"
 LINES_MAX = 200
 NOTE_MAX = 500
 TEXT_MAX = 200
@@ -134,7 +136,9 @@ class AmountsIn(_In):
 
     items_total: Money = Field(ge=0, le=MONEY_MAX, description="品項小計（已扣各行折扣）")
     seller_discount: Money = Field(default=0, ge=0, le=MONEY_MAX, description="整張訂單的折扣")
-    shipping_fee_buyer: Money = Field(default=0, ge=0, le=MONEY_MAX, description="買家付的運費")
+    shipping_fee_buyer: Money = Field(
+        default=0, ge=0, le=MONEY_MAX, description="買家付的運費（運費填在這裡，不要當成品項）"
+    )
     order_total: Money = Field(ge=0, le=MONEY_MAX, description="買家應付總額")
 
 
@@ -167,7 +171,7 @@ class OpenOrderIn(_In):
 
     external_order_id: str = Field(
         pattern=EXTERNAL_ORDER_ID_PATTERN,
-        description="官網的訂單編號：1–64 個可見 ASCII 字元（大小寫有分別）",
+        description="官網的訂單編號：1–64 個可見 ASCII 字元（大小寫有分別），不能含 / ? #",
     )
     placed_at: AwareDatetime = Field(description="下單時間（帶時區）")
     payment: PaymentIn
@@ -274,6 +278,7 @@ class InventoryOut(BaseModel):
 
 class InventoryPage(BaseModel):
     items: list[InventoryOut]
+    next_cursor: str | None
 
 
 class EventOut(BaseModel):

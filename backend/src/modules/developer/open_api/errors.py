@@ -188,6 +188,12 @@ ERROR_CODES: tuple[ErrorCode, ...] = (
         "找不到倉庫代號",
         "warehouse_code 要填本系統的倉庫代號；不填時是所有可出貨倉庫的合計",
     ),
+    ErrorCode(
+        "not_available_in_production",
+        404,
+        "這項功能在這個環境沒有開放",
+        "確認呼叫的是正確的環境（正式或沙盒）；功能尚未開放時請聯絡店家",
+    ),
     ErrorCode("not_found", 404, "找不到這個 API", "對照 OpenAPI 文件確認路徑與 /api/open/v1 前綴"),
     ErrorCode("method_invalid", 405, "這個 API 不支援這個方法", "對照 OpenAPI 文件確認 HTTP 方法"),
     ErrorCode(

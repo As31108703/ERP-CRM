@@ -18,10 +18,11 @@
 `OrderOut` 不含收件人與買方資料（會存進收據供回放）。出貨與發票經子專案 2 的 `order_view` 與
 子專案 4 的 `by_source` 查詢（裁定 R-7）；缺貨明細取自 `channel_order.accepted` 事件。
 
-取消（`cancel`）：已取消 → 原樣回傳；平台狀態已出貨或子專案 2 有出貨 → 409 `already_shipped`；
-否則作廢銷售訂單（子專案 2 `cancel_channel_order`），訂單狀態改成 `cancelled`、對外版本加 1，
-寫修訂紀錄與 `channel_order.status_changed`。`order.cancelled` webhook 由事件分派（`dispatch`）
-在 `sales.order_voided` 時發出，帶同一個版本。
+取消（`cancel`）：已取消 → 原樣回傳；子專案 2 有未作廢的出貨單（沒有銷售訂單時看平台狀態）→
+409 `already_shipped`；否則作廢銷售訂單（子專案 2 `cancel_channel_order`），訂單狀態改成
+`cancelled`、對外版本加 1，寫修訂紀錄與 `channel_order.status_changed`。`order.cancelled`
+webhook 由事件分派（`dispatch`）在 `sales.order_voided` 時發出，帶同一個版本；沒有銷售訂單的
+訂單沒有這個事件，在這裡直接發布（dedup `cancelled:co:{channel_order_id}`）。
 
 對外版本（`channel_order.public_version`）：官網看得到的狀態每改變一次加 1（接單、取消、出貨、
 發票）；改變狀態的那一方（這裡或 `dispatch`）負責加，webhook 帶加完的值。
@@ -44,6 +45,7 @@ from src.modules.channels.entity import ChannelOrderRevisionRow, ChannelOrderRow
 from src.modules.channels.ingest import AUDIT_TARGET, STATUS_EVENT
 from src.modules.channels.unified import RowError
 from src.modules.channels.views import accepted_shortages, status_label
+from src.modules.developer import outbound
 from src.modules.developer.open_api.models import OpenOrderIn
 from src.modules.developer.open_api.query import (
     decode_time_cursor,
@@ -366,13 +368,18 @@ def cancel(ctx: CommandContext, external_order_id: str, reason: str | None) -> d
     row = find_order(ctx, external_order_id, lock=True)
     if row.status == CANCELLED:
         return order_out(ctx, row)
-    if row.status in SHIPPED_LIKE:
-        raise _already_shipped()
     text = (reason or "").strip() or DEFAULT_CANCEL_REASON
-    if row.sales_order_id is not None:
+    if row.sales_order_id is None:
+        # 沒有銷售訂單（進件時有待處理）：只看平台狀態
+        if row.status in SHIPPED_LIKE:
+            raise _already_shipped()
+    else:
+        # 以子專案 2 的出貨為準（出貨單作廢後就可以取消）；子專案 2 也會在有出貨時回
+        # 409 already_shipped（照原樣回給官網）
         view = sales_api.order_view(ctx.db, row.workspace_id, row.sales_order_id)
+        if view is not None and any(s.status == "posted" for s in view.shipments):
+            raise _already_shipped()
         if view is not None and view.status != "voided":
-            # 子專案 2 已有出貨時 409 already_shipped（照原樣回給官網）
             sales_api.cancel_channel_order(
                 ctx, row.channel_account_id, row.external_order_id, reason=text
             )
@@ -411,4 +418,24 @@ def cancel(ctx: CommandContext, external_order_id: str, reason: str | None) -> d
         target_id=str(row.id),
         changes=audit.diff({"status": before}, {"status": row.status}, frozenset()),
     )
+    if row.sales_order_id is None:
+        # 沒有銷售訂單就沒有 `sales.order_voided`，事件分派不會通知：在這裡直接發布
+        # （官網自己取消時也通知，細部設計 §5.13）
+        outbound.publish(
+            ctx,
+            "order.cancelled",
+            {"order": public_order(row, reason=text)},
+            dedup_key=f"cancelled:co:{row.id}",
+            channel_order_ref=str(row.id),
+        )
     return order_out(ctx, row)
+
+
+def public_order(row: ChannelOrderRow, **extra: Any) -> dict[str, Any]:
+    """webhook 的 `data.order`：`{external_order_id, status, version}` 加上 `extra`。"""
+    return {
+        "external_order_id": row.external_order_id,
+        "status": row.status,
+        "version": row.public_version,
+        **extra,
+    }

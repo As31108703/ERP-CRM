@@ -45,6 +45,8 @@ VERSION = "1"
 DESCRIPTION = (
     "官網以 API 金鑰（Authorization: Bearer <金鑰>）建立訂單、查詢出貨與發票、讀取商品與可賣量。"
     "寫入請求一定要帶 Idempotency-Key。金額：品項單價是整數「分」，其他金額是新臺幣整數「元」。"
+    "訂單的查詢、清單、取消與補查事件只涵蓋這把金鑰綁定的官網；webhook 端點則是公司層級，"
+    "一家公司有多個官網時，每個端點都會收到所有官網的事件，請以 data.order.external_order_id 過濾。"
 )
 SECURITY = "ApiKey"
 # 建立訂單的本文上限（最多 200 個品項）；其他寫入用命令管線的預設上限
@@ -173,7 +175,8 @@ def list_products(
     limit: str | None = None,
     ctx: CommandContext = _read("products:read"),
 ) -> dict[str, Any]:
-    """啟用中的商品（已封存的不列）；`code` 指定單一商品編號。"""
+    """啟用中的商品（已封存的不列）；`code` 指定單一商品編號。運費不是商品，
+    請填在訂單的 `amounts.shipping_fee_buyer`。"""
     return backend_for(ctx.settings).products(ctx, code, cursor, limit)
 
 
@@ -186,10 +189,14 @@ def list_products(
 def read_inventory(
     code: str | None = None,
     warehouse_code: str | None = None,
+    cursor: str | None = None,
+    limit: str | None = None,
     ctx: CommandContext = _read("inventory:read"),
 ) -> dict[str, Any]:
-    """可賣量（現有庫存扣掉已承諾給訂單的數量），十進位字串；可以指定商品編號與倉庫代號。"""
-    return backend_for(ctx.settings).inventory(ctx, code, warehouse_code)
+    """可賣量（現有庫存扣掉已承諾給訂單的數量），十進位字串；可以指定商品編號與倉庫代號。
+    依商品分頁（`limit` 1–100，預設 50）；勞務不列，所以一頁可能少於 `limit` 筆，
+    `next_cursor` 是 null 才表示結束。"""
+    return backend_for(ctx.settings).inventory(ctx, code, warehouse_code, cursor, limit)
 
 
 @router.get(
@@ -204,7 +211,10 @@ def list_events(
     limit: str | None = None,
     ctx: CommandContext = _read("events:read"),
 ) -> dict[str, Any]:
-    """最近 30 天的通知事件，內容與 webhook 相同；給漏收 webhook 的官網補查。"""
+    """最近 30 天的通知事件，內容與 webhook 相同；給漏收 webhook 的官網補查。
+    只列這把金鑰綁定的官網的訂單事件（webhook 端點是公司層級，會收到同一家公司所有官網的事件）。
+    剛發生的事件要等 60 秒後才列出（確保游標之前的事件都已提交，不會因為晚提交而被跳過）；
+    webhook 照常即時送出。"""
     return backend_for(ctx.settings).events(ctx, since, cursor, limit)
 
 

@@ -38,7 +38,12 @@ class OrderBackend(Protocol):
     ) -> dict[str, Any]: ...
 
     def inventory(
-        self, ctx: CommandContext, code: str | None, warehouse_code: str | None
+        self,
+        ctx: CommandContext,
+        code: str | None,
+        warehouse_code: str | None,
+        cursor: str | None,
+        limit: str | None,
     ) -> dict[str, Any]: ...
 
     def events(
@@ -77,9 +82,14 @@ class ProductionBackend:
         return catalog.products(ctx, code, cursor, limit)
 
     def inventory(
-        self, ctx: CommandContext, code: str | None, warehouse_code: str | None
+        self,
+        ctx: CommandContext,
+        code: str | None,
+        warehouse_code: str | None,
+        cursor: str | None,
+        limit: str | None,
     ) -> dict[str, Any]:
-        return catalog.inventory(ctx, code, warehouse_code)
+        return catalog.inventory(ctx, code, warehouse_code, cursor, limit)
 
     def events(
         self, ctx: CommandContext, since: str | None, cursor: str | None, limit: str | None

@@ -23,6 +23,9 @@
 託運單的 `consignment.tracking_attached`／`consignment.status_changed`（`order.shipped`／
 `order.delivered`／`order.returned`）由 Task 11 加進這張表（裁定 R-18）。
 
+出貨單作廢（`sales.shipment_posted` 的反向事件）而銷售訂單已經沒有出貨時，已出貨的官網訂單
+退回待出貨、對外版本加 1，不發 webhook（沒有對應的事件型別）。
+
 對外版本：接單時已由建立訂單的那一方設為 1（版本為 0 時這裡補成 1）；取消在訂單還沒取消時
 加 1（官網自己取消時已經加過）；出貨、發票、折讓每次加 1。webhook 帶加完的值，與
 `GET /orders/{id}` 的 `version` 相同。`data` 不含任何收件人與買方資料。
@@ -48,6 +51,7 @@ from src.modules.developer import outbound
 from src.modules.developer.entity import OutboundEventRow
 from src.modules.einvoice import api as einvoice_api
 from src.modules.einvoice import events as einvoice_events
+from src.modules.erp.sales import api as sales_api
 from src.modules.erp.sales import orders as sales_orders
 from src.modules.erp.sales import shipments as sales_shipments
 from src.modules.erp.sales.channel_entity import ChannelAccountRow
@@ -147,8 +151,6 @@ def resolve(db: Session, event: BusinessEventRow) -> ChannelOrderRow | None:
             db, company_id, payload.get("channel_account_id"), payload.get("channel_order_no")
         )
     if kind == SHIPMENT_POSTED:
-        if payload.get("reversal"):
-            return None
         shipment = _shipment(db, company_id, event.doc_id)
         if shipment is None or shipment.order_id is None:
             return None
@@ -308,6 +310,18 @@ def _allowance(ctx: CommandContext, row: ChannelOrderRow, event: BusinessEventRo
     return "allowance.issued", f"allowance:{payload.get('allowance_id')}", apply
 
 
+def _unship(ctx: CommandContext, row: ChannelOrderRow) -> None:
+    """出貨單作廢（`sales.shipment_posted` 的反向事件）：銷售訂單已經沒有過帳的出貨單時，
+    狀態從已出貨退回待出貨、對外版本加 1（官網從 `GET /orders` 看得到，也可以再取消）。
+    沒有對應的 webhook 型別，所以不發布。"""
+    if row.status != SHIPPED or row.sales_order_id is None:
+        return
+    view = sales_api.order_view(ctx.db, row.workspace_id, row.sales_order_id)
+    if view is None or any(s.status == "posted" for s in view.shipments):
+        return
+    _set_status(ctx, row, AWAITING)
+
+
 def _plan(ctx: CommandContext, row: ChannelOrderRow, event: BusinessEventRow) -> Planned | None:
     kind = event.event_type
     if kind == ACCEPTED_EVENT:
@@ -329,6 +343,9 @@ def publish(
     """命令 `channel_order.publish` 的內容：鎖住官網訂單，更新狀態與對外版本，發布 webhook。
     回傳事件 id；這件事已經發布過（同一個 `dedup_key`）或沒有要通知的內容時 None。"""
     row = load_order(ctx, channel_order_id, lock=True)
+    if event.event_type == SHIPMENT_POSTED and event.payload.get("reversal"):
+        _unship(ctx, row)
+        return None
     planned = _plan(ctx, row, event)
     if planned is None:
         return None

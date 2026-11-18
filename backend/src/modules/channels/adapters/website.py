@@ -5,9 +5,12 @@
 `to_unified(order_in, account, now)`：開放 API 的訂單（已通過 `OpenOrderIn` 驗證與金額檢查）
 → 統一訂單，一律經 `unified.parse_order`（驗證錯誤是 `RowError`，不會變成 500）：
 - `source`：通路帳號是金鑰綁定的官網，`origin = "open_api"`、`observed_at = now`；
+  `external_shop_id` 一律是 None：內容雜湊（`raw_digest`，同一編號重送時判斷內容是否相同）只由
+  請求本文與金鑰綁定的通路帳號決定，店家之後改了官網的賣場編號，同一份本文重送仍是 200；
 - `status = "awaiting_shipment"`（官網只送已收款或貨到付款的訂單）；
 - 付款：`paid` 的 `paid_at` 沒填時以下單時間記錄；`cod` 的取貨付款金額是訂單總額
-  （子專案 2 據此記為 `cod`）；`method_note` 存成 `payment_note`；
+  （子專案 2 據此記為 `cod`）；`cod` 而訂單總額是 0（全額折抵，取貨時不必付錢）視為已收款，
+  `paid_at` 是下單時間；`method_note` 存成 `payment_note`；
 - 品項：`seller_sku` 是商品編號 `code`（比對的權威鍵），品名沒填時用商品編號，
   `external_line_id` 是品項順序（1 起算）；
 - 官網沒有平台折扣（`platform_discount = 0`）。
@@ -41,14 +44,15 @@ def _blank(value: str | None) -> str | None:
 
 def to_unified(order_in: "OpenOrderIn", account: ChannelAccountRow, now: datetime) -> UnifiedOrder:
     payment = order_in.payment
-    paid = payment.status == "paid"
+    # 貨到付款但總額 0：沒有要收的錢，記為已收款（否則子專案 2 會記成 unpaid）
+    paid = payment.status == "paid" or order_in.amounts.order_total == 0
     recipient = order_in.recipient
     hint = order_in.invoice_hint
     data: dict[str, Any] = {
         "source": {
             "channel_account_id": str(account.id),
             "external_order_id": order_in.external_order_id,
-            "external_shop_id": account.external_shop_id,
+            "external_shop_id": None,
             "origin": "open_api",
             "observed_at": now,
         },
