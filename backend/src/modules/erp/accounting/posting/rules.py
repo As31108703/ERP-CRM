@@ -518,7 +518,12 @@ def store_sale(inp: RuleInput) -> RuleOutput:
     out.cr("output_vat", tax)
     day = _date(p.get("business_date")) or inp.occurred_on
     numbers = p.get("invoice_nos")
-    count = f" {len(numbers)} 筆" if isinstance(numbers, list) and numbers else ""
+    voided = p.get("voided_invoice_nos")
+    # 收銀機標示作廢的發票不是銷售，不算筆數（裁定 R-33；舊的事件沒有這個鍵）
+    valid = set(numbers) if isinstance(numbers, list) else set()
+    if isinstance(voided, list):
+        valid -= set(voided)
+    count = f" {len(valid)} 筆" if valid else ""
     store = _name(inp, "warehouse", "門市")
     summary = (
         f"{store} {md(day)} 門市銷售{count}：收現金 {yuan(cash + other)} 元、"

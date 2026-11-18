@@ -121,9 +121,11 @@ def test_remaining_low_and_estimate(einv_owner: EinvUser, prod_engine: Engine):
     # 最近 14 天開了 140 張（每天 10 張）；14 天以前的、撤回的與外部登錄的不算
     insert = text(
         "INSERT INTO einvoice (id, company_id, origin, provider, kind, tax_type, status, "
-        "number, period, issued_at) SELECT gen_random_uuid(), :c, :origin, 'simulated', 'b2c', "
-        "'1', :status, 'AB' || lpad((:base + n)::text, 8, '0'), :p, "
-        "now() - (n * interval '2 hours') - :age * interval '1 day' "
+        "number, period, issued_at, external_kind) SELECT gen_random_uuid(), :c, :origin, "
+        "'simulated', 'b2c', '1', :status, 'AB' || lpad((:base + n)::text, 8, '0'), :p, "
+        "now() - (n * interval '2 hours') - :age * interval '1 day', "
+        # 外部登錄的發票一定有原本的發票種類（Task 10 migration 000307 的檢查）
+        "CASE WHEN :origin = 'external' THEN 'e_invoice' END "
         "FROM generate_series(0, :count - 1) AS n"
     )
     with prod_engine.begin() as conn:

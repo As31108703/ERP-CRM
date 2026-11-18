@@ -9,7 +9,8 @@
   預檢以 warning 提示）；組合商品依快照展開成各單品；批號商品出庫先到期先出，不夠的部分與退貨
   記在該商品最近的批號；勞務沒有庫存異動。依稅別以 `split_inclusive` 拆出稅額（單據層級）。
   同一張發票的多列合併為一筆 `rtl_store_sale_invoice`；有發票且有門市發票登錄處理器時呼叫
-  `store_invoice_hooks.current().register(...)` 並寫回結果，否則 `invoices_registered = false`；
+  `store_invoice_hooks.current().register(...)` 並寫回結果（處理器有 `enabled(ctx)` 而且回 false
+  時視同沒有處理器，裁定 R-15），否則 `invoices_registered = false`；
   寫一筆 `retail.store_sale_posted`（`occurred_on` 為營業日）；
 - 發票狀態為作廢（`invoice_status = voided`）的列不是銷售：不成為明細、不寫庫存，也不計入
   `gross_by_tax`、`tax_by_tax`、`payments`、`returns_total`；但照原金額寫入
@@ -20,7 +21,8 @@
 
 `retail.store_sale_posted` 的 payload：`{schema: 1, warehouse_id, business_date, gross_by_tax:
 {taxable, zero_rated, exempt}, tax_by_tax: {...}, invoice_nos: [...], invoice_range: {from, to} |
-null, invoices_registered, payments: {cash, card, other}, returns_total, reversal}`（金額為元；
+null, voided_invoice_nos: [...], invoices_registered, payments: {cash, card, other}, returns_total,
+reversal}`（`voided_invoice_nos` 是 `invoice_nos` 中收銀機標示作廢的號碼，裁定 R-33；金額為元；
 `returns_total` 是退貨列的含稅金額合計，正數）。作廢的反向事件金額取負、`reversal: true`。
 """
 
@@ -310,25 +312,48 @@ def post_sale(
             )
         )
     ctx.db.flush()
-    handler = store_invoice_hooks.current()
+    handler = _handler(ctx)
     if invoices and handler is not None:
         _write_registration(doc, handler.register(ctx, doc.id, invoices))
     docs.mark_posted(ctx, doc)
-    _emit_posted(ctx, doc, rows, [inv.invoice_no for inv in invoices])
+    _emit_posted(
+        ctx,
+        doc,
+        rows,
+        [inv.invoice_no for inv in invoices],
+        [inv.invoice_no for inv in invoices if inv.voided],
+    )
     availability.emit_changed(ctx, dl.doc_ref(doc), occurred_on=doc.doc_date)
     return doc
+
+
+def _handler(ctx: CommandContext) -> store_invoice_hooks.StoreInvoiceHandler | None:
+    """門市發票登錄處理器；處理器說這家公司不適用（`enabled(ctx)` 為 false，例如沒有啟用電子發票，
+    裁定 R-15）時視同沒有處理器。"""
+    handler = store_invoice_hooks.current()
+    if handler is None or not getattr(handler, "enabled", lambda _ctx: True)(ctx):
+        return None
+    return handler
 
 
 def _write_registration(doc: StoreSaleRow, result: RegisterResult) -> None:
     doc.invoices_registered = True
     doc.registered_invoice_nos = list(result.registered)
     doc.skipped_invoice_nos = list(result.skipped)
+    doc.skipped_invoice_reasons = {
+        number: reason for number, reason in result.reasons.items() if number in result.skipped
+    }
 
 
 def _emit_posted(
-    ctx: CommandContext, doc: StoreSaleRow, rows: list[StoreSaleLineRow], invoice_nos: list[str]
+    ctx: CommandContext,
+    doc: StoreSaleRow,
+    rows: list[StoreSaleLineRow],
+    invoice_nos: list[str],
+    voided_invoice_nos: list[str],
 ) -> int:
-    """`invoice_nos` 含作廢的發票號碼；金額只計明細（作廢發票的列不在明細中）。"""
+    """`invoice_nos` 含作廢的發票號碼，`voided_invoice_nos` 是其中作廢的（裁定 R-33）；金額只計
+    明細（作廢發票的列不在明細中）。"""
     gross = gross_by_tax(rows)
     numbers = sorted(set(invoice_nos))
     payload = {
@@ -339,6 +364,7 @@ def _emit_posted(
         "tax_by_tax": tax_by_tax(gross),
         "invoice_nos": numbers,
         "invoice_range": {"from": numbers[0], "to": numbers[-1]} if numbers else None,
+        "voided_invoice_nos": sorted(set(voided_invoice_nos)),
         "invoices_registered": doc.invoices_registered,
         "payments": payments_of(rows),
         "returns_total": -sum(r.amount for r in rows if r.qty < 0),
@@ -373,7 +399,7 @@ def void(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int) -
         date_guard.check(ctx, doc.doc_date, KIND)
         ledger.reverse_moves(ctx, KIND, doc.id, allow_negative=True)
         _emit_reversal(ctx, doc)
-        handler = store_invoice_hooks.current()
+        handler = _handler(ctx)
         if handler is not None and _has_invoices(ctx, doc):
             handler.withdraw(ctx, doc.id)
         ctx.db.execute(
@@ -411,24 +437,54 @@ def _void_state(ctx: CommandContext, doc: StoreSaleRow) -> dict[str, Any]:
 # --- 發票（子專案 4） ---------------------------------------------------------------------
 
 
+def _invoice(r: StoreSaleInvoiceRow) -> StoreSaleInvoice:
+    return StoreSaleInvoice(
+        invoice_no=r.invoice_no,
+        invoice_date=r.invoice_date,
+        tax_type=r.tax_type,  # type: ignore[arg-type]
+        total=r.total,
+        buyer_tax_id=r.buyer_tax_id,
+        voided=r.voided,
+    )
+
+
 def invoices_of(ctx_db: Any, company_id: uuid.UUID, sale_id: uuid.UUID) -> list[StoreSaleInvoice]:
+    return invoices_of_many(ctx_db, company_id, [sale_id]).get(sale_id, [])
+
+
+def invoices_of_many(
+    ctx_db: Any, company_id: uuid.UUID, sale_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, list[StoreSaleInvoice]]:
+    """多張門市銷售單的發票（一次查詢），依發票號碼排序。"""
+    if not sale_ids:
+        return {}
     stmt = (
         select(StoreSaleInvoiceRow)
         .where(StoreSaleInvoiceRow.workspace_id == company_id)
-        .where(StoreSaleInvoiceRow.store_sale_id == sale_id)
+        .where(StoreSaleInvoiceRow.store_sale_id.in_(sale_ids))  # type: ignore[attr-defined]
         .order_by(StoreSaleInvoiceRow.invoice_no)
     )
-    return [
-        StoreSaleInvoice(
-            invoice_no=r.invoice_no,
-            invoice_date=r.invoice_date,
-            tax_type=r.tax_type,  # type: ignore[arg-type]
-            total=r.total,
-            buyer_tax_id=r.buyer_tax_id,
-            voided=r.voided,
-        )
-        for r in ctx_db.execute(stmt).scalars()
-    ]
+    out: dict[uuid.UUID, list[StoreSaleInvoice]] = {}
+    for r in ctx_db.execute(stmt).scalars():
+        out.setdefault(r.store_sale_id, []).append(_invoice(r))
+    return out
+
+
+def lock_unregistered(ctx: CommandContext, sale_id: uuid.UUID) -> list[StoreSaleInvoice] | None:
+    """以 `FOR UPDATE` 鎖住門市銷售單，在鎖內重新確認仍是已過帳、還沒登錄發票而且有發票：是的話
+    回傳它的發票，否則 None（例如同時被作廢、或另一個補登已經做完）。鎖的順序與作廢相同：
+    門市銷售單 → 發票。"""
+    company = ctx.require_workspace()
+    doc = ctx.db.execute(
+        select(StoreSaleRow)
+        .where(StoreSaleRow.workspace_id == company.id, StoreSaleRow.id == sale_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if doc is None or doc.status != docs.POSTED or doc.invoices_registered:
+        return None
+    invoices = invoices_of(ctx.db, company.id, sale_id)
+    return invoices or None
 
 
 def record_registration(ctx: CommandContext, sale_id: object, result: RegisterResult) -> None:
@@ -489,6 +545,7 @@ def out(ctx: CommandContext, doc: StoreSaleRow) -> dict[str, Any]:
             "invoices_registered": doc.invoices_registered,
             "registered_invoice_nos": list(doc.registered_invoice_nos),
             "skipped_invoice_nos": list(doc.skipped_invoice_nos),
+            "skipped_invoice_reasons": dict(doc.skipped_invoice_reasons),
             "payments": {k: int(doc.payments.get(k, 0)) for k in PAYMENTS},
             "invoices": [
                 {

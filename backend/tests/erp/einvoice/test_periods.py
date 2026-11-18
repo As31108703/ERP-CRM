@@ -105,7 +105,7 @@ def test_immutability_triggers(einv_owner: EinvUser, prod_engine: Engine):
     _exec(
         prod_engine,
         "UPDATE einvoice SET status = 'issued', number = 'ZZ00000000', random_number = '1234', "
-        "issued_at = now() WHERE id = :i",
+        "issued_at = now(), period = '11512' WHERE id = :i",
         i=issued,
     )
     _rejected(prod_engine, "UPDATE einvoice SET total_amount = 1 WHERE id = :i", i=issued)
@@ -195,7 +195,9 @@ def test_sent_invoice_cannot_roll_back(einv_owner: EinvUser, prod_engine: Engine
     _exec(prod_engine, "UPDATE einvoice SET status = 'queued' WHERE id = :i", i=pending)
 
     # 有號碼的發票即使狀態是 queued 也算已送出：不能改金額、不能動明細
-    numbered = _insert_invoice(prod_engine, company_id, "queued", number="ZZ00000005")
+    numbered = _insert_invoice(
+        prod_engine, company_id, "queued", number="ZZ00000005", period="11512"
+    )
     _rejected(prod_engine, "UPDATE einvoice SET total_amount = 1 WHERE id = :i", i=numbered)
     with pytest.raises(DBAPIError):
         _add_line(prod_engine, numbered, 1)
