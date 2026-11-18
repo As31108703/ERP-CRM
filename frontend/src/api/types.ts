@@ -148,6 +148,11 @@ export interface MutationResult extends Partial<WorkspaceView> {
   result: string | null;
   replayed?: boolean;
   receipt?: { version: number };
+  /**
+   * 只回一次的值（SP5 R-11：例如新建 API 金鑰的 `key`、webhook 密鑰的 `secret`）：只在第一次執行時出現，
+   * 重送（`replayed: true`）時沒有。前端只放在元件的區域狀態，不寫入任何儲存。
+   */
+  reveal?: Record<string, string>;
 }
 
 /** 流程教學（Task 17 端點）。 */
@@ -2136,4 +2141,83 @@ export interface EinvSummary {
   held_count: number;
   current_period: string;
   current_period_label: string;
+}
+
+/** 開發者頁的選項（`GET /api/v1/developer/options`，SP5 R-25）：名稱與預設勾選都來自後端。 */
+export interface DevScopeOption {
+  value: string;
+  label: string;
+  default: boolean;
+}
+export interface DevOptions {
+  scopes: DevScopeOption[];
+  webhook_events: { value: string; label: string }[];
+}
+
+/** 官網連線摘要（`GET /api/v1/developer/summary`，SP5 Task 5）。 */
+export interface DevSummary {
+  orders_24h: number;
+  failures_24h: number;
+  last_order_at: string | null;
+  endpoints_active: number;
+  worker_ok: boolean;
+}
+
+/** API 金鑰清單的一列（`GET /api/v1/developer/keys`）：只有前綴與末四碼，沒有原文。 */
+export interface DevApiKey {
+  id: string;
+  name: string;
+  /** `erp_live_<public_id>`（沙盒是 `erp_test_<public_id>`）。 */
+  prefix: string;
+  last4: string;
+  scopes: string[];
+  ip_allowlist: string[];
+  return_url_hosts: string[];
+  channel_account_id: string | null;
+  expires_at: string | null;
+  last_used_at: string | null;
+  revoked_at: string | null;
+}
+
+/** webhook 端點（`GET /api/v1/developer/webhooks`）；`disabled_reason` 是後端寫好的白話（例如「連續 3 天送不到」）。 */
+export interface DevWebhook {
+  id: string;
+  url: string;
+  events: string[];
+  status: string;
+  status_label?: string;
+  disabled_reason: string | null;
+  consecutive_failure_since: string | null;
+  /** 輪換後舊密鑰到這個時間為止仍有效；沒有重疊期時為 null。 */
+  previous_expires_at: string | null;
+  created_at?: string;
+}
+
+/** 一筆 webhook 投遞（`GET /api/v1/developer/deliveries`）；`last_response_excerpt` 已遮蔽、最多 512 字元。 */
+export interface DevDelivery {
+  id: string | number;
+  event_id: string;
+  event_type: string;
+  attempt: number;
+  status: string;
+  status_label?: string;
+  last_status_code: number | null;
+  last_error: string | null;
+  last_response_excerpt: string | null;
+  next_attempt_at: string | null;
+  delivered_at: string | null;
+  created_at: string;
+}
+
+export interface DevDeliveryPage {
+  items: DevDelivery[];
+  next_cursor: string | null;
+}
+
+/** 開放 API 的錯誤代碼（`GET /api/open/v1/errors`，SP5 R-25／Task 8）。 */
+export interface OpenErrorCode {
+  code: string;
+  status: number;
+  title: string;
+  fix: string;
 }

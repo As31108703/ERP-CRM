@@ -5,9 +5,11 @@ export interface ErpRoute {
   permission: string;
   module: string;
   component: () => Promise<unknown>;
+  /** 傳給頁面元件的 props（例如開發者頁的 `mode`）。 */
+  props?: Record<string, unknown>;
 }
 
-export type ErpGroup = "inventory" | "purchasing" | "sales" | "einvoice" | "retail" | "manufacturing" | "costing" | "money" | "accounting";
+export type ErpGroup = "inventory" | "purchasing" | "sales" | "channels" | "einvoice" | "retail" | "manufacturing" | "costing" | "money" | "accounting";
 
 export interface ErpNavItem {
   key: string;
@@ -112,6 +114,8 @@ export const ERP_ROUTES: ErpRoute[] = [
   { path: "/erp/einvoice/tracks", name: "erp-einv-tracks", title: "字軌", permission: "einvoice:read", module: "einvoice", component: () => import("../../einvoice/production/TracksPage.vue") },
   { path: "/erp/einvoice/channel-modes", name: "erp-einv-channel-modes", title: "通路發票模式", permission: "einvoice:read", module: "einvoice", component: () => import("../../einvoice/production/ChannelModesPage.vue") },
   { path: "/erp/einvoice/external", name: "erp-einv-external", title: "外部發票", permission: "einvoice:register_external", module: "einvoice", component: () => import("../../einvoice/production/ExternalPage.vue") },
+  // SP5 通路（R-24）：開發者頁與模擬模式的 /sandbox/developer 共用同一個元件，以 `mode` 區分
+  { path: "/erp/developer", name: "erp-developer", title: "開發者", permission: "developer:manage", module: "developer", component: () => import("../../developer/DeveloperPage.vue"), props: { mode: "production" } },
   // 老闆看板：有 arap:read 就能看（業務也看得到應收、應付兩張；其他數字由後端依 accounting:read 決定給不給）
   { path: "/erp/money/dashboard", name: "erp-money-dashboard", title: "老闆看板", permission: "arap:read", module: "accounting", component: () => import("../../accounting/production/money/DashboardPage.vue") },
 ];
@@ -158,6 +162,7 @@ export const ERP_NAV: ErpNavItem[] = [
   { key: "erp-einv-tracks", label: "字軌", to: "/erp/einvoice/tracks", permission: "einvoice:read", module: "einvoice", group: "einvoice", icon: "services" },
   { key: "erp-einv-channel-modes", label: "通路發票模式", to: "/erp/einvoice/channel-modes", permission: "einvoice:read", module: "einvoice", group: "einvoice", icon: "services", feature: "channel_accounts" },
   { key: "erp-einv-setup", label: "電子發票設定", to: "/erp/einvoice/setup", permission: "einvoice:manage", module: "einvoice", group: "einvoice", icon: "settings" },
+  { key: "erp-developer", label: "開發者", to: "/erp/developer", permission: "developer:manage", module: "developer", group: "channels", icon: "developer" },
   // 員工每天用的收付款（畫面不出現記帳術語）；頁面由後續任務登記路由
   { key: "erp-money-receipts", label: "收款", to: "/erp/money/receipts", permission: "arap:write", module: "accounting", group: "money", icon: "money" },
   { key: "erp-money-payments", label: "付款", to: "/erp/money/payments", permission: "arap:write", module: "accounting", group: "money", icon: "money" },
@@ -199,6 +204,7 @@ export const ERP_GROUP_LABELS: Record<ErpGroup, ErpGroupInfo> = {
   inventory: { title: "庫存", code: "INV" },
   purchasing: { title: "採購", code: "PUR" },
   sales: { title: "銷售", code: "SAL" },
+  channels: { title: "通路", code: "CHN" },
   einvoice: { title: "電子發票", code: "EIV" },
   retail: { title: "零售", code: "RTL" },
   manufacturing: { title: "製造", code: "MFG" },
