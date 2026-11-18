@@ -92,7 +92,7 @@ AUDIT_TARGET = "consignment"
 ATTACH_KEYS = frozenset({"order_ref", "carrier", "tracking_number"})
 SCAN_KEYS = frozenset({"order_barcode", "tracking_barcode", "carrier"})
 # 手動帶回的物流業者（平台物流的單號隨平台訂單同步，不在這裡帶回）
-ATTACH_CARRIERS = tuple(c for c in labels.CARRIERS if c != "platform")
+ATTACH_CARRIERS = labels.ATTACH_CARRIERS
 # 有自己檔案帶回流程的物流服務；其他業者記成 manual
 FILE_PROVIDERS = frozenset({"tcat", "hct"})
 _TRACKING_RE = re.compile(r"[0-9A-Z][0-9A-Z-]{0,49}", re.ASCII)
@@ -386,7 +386,7 @@ def _draft_first(
     return shipment_id
 
 
-def _ship(
+def ship(
     ctx: CommandContext,
     resolved: order_ref.ResolvedOrder,
     channel: ChannelOrderRow | None,
@@ -442,8 +442,10 @@ def same_order(existing: ConsignmentRow, resolved: order_ref.ResolvedOrder) -> b
     )
 
 
-def _emit_attached(ctx: CommandContext, row: ConsignmentRow) -> None:
-    """事件 `consignment.tracking_attached`（帶回單號、或接回新的出貨單時）。"""
+def emit_attached(ctx: CommandContext, row: ConsignmentRow, tracking: str | None = None) -> None:
+    """事件 `consignment.tracking_attached`（帶回單號、或接回新的出貨單時）。`tracking` 是寫在
+    出貨單上的單號（綠界 7-ELEVEN 交貨便的出貨單記寄貨編號，託運單記寄貨編號加驗證碼；官網的
+    `order.shipped` 以出貨單與它的單號去重，兩邊要一致）；沒給時用託運單的單號。"""
     events.emit(
         ctx,
         TRACKING_ATTACHED,
@@ -455,7 +457,7 @@ def _emit_attached(ctx: CommandContext, row: ConsignmentRow) -> None:
             "sales_order_id": str(row.sales_order_id) if row.sales_order_id else None,
             "shipment_id": str(row.shipment_id),
             "carrier": row.carrier,
-            "tracking_number": row.tracking_number,
+            "tracking_number": tracking or row.tracking_number,
         },
     )
 
@@ -477,13 +479,13 @@ def attach_tracking(ctx: CommandContext, body: dict[str, Any], *, source: str = 
         # 沒有草稿就 ship_order），接回新的出貨單，並以新出貨單再發一次帶回單號的事件
         # （分派的 dedup 鍵帶出貨單 id，官網每張出貨單只收到一次 order.shipped）
         channel = _channel_order(ctx, resolved.channel_order_id)
-        shipment_id = _ship(ctx, resolved, channel, carrier, tracking)
+        shipment_id = ship(ctx, resolved, channel, carrier, tracking)
         existing.shipment_id = shipment_id
         if existing.sales_order_id is None:
             existing.sales_order_id = resolved.sales_order_id
         _bump(ctx, existing)
         ctx.db.flush()
-        _emit_attached(ctx, existing)
+        emit_attached(ctx, existing)
         audit.note(
             ctx,
             target_kind=AUDIT_TARGET,
@@ -492,7 +494,7 @@ def attach_tracking(ctx: CommandContext, body: dict[str, Any], *, source: str = 
         )
         return str(existing.id)
     channel = _channel_order(ctx, resolved.channel_order_id)
-    shipment_id = _ship(ctx, resolved, channel, carrier, tracking)
+    shipment_id = ship(ctx, resolved, channel, carrier, tracking)
     unified = channel.unified if channel is not None else None
     row = ConsignmentRow(
         workspace_id=ctx.require_workspace().id,
@@ -518,7 +520,7 @@ def attach_tracking(ctx: CommandContext, body: dict[str, Any], *, source: str = 
         StatusEvent(None, ATTACHED_CODE, "in_transit", ctx.now, None),
         source,
     )
-    _emit_attached(ctx, row)
+    emit_attached(ctx, row)
     audit.note(
         ctx,
         target_kind=AUDIT_TARGET,
@@ -834,6 +836,9 @@ def consignment_out(
         "tracking_url": labels.TRACKING_URLS.get(row.carrier),
         "created_at": clock.iso(row.created_at),
         "closed_at": clock.iso(row.closed_at) if row.closed_at else None,
+        # 建立失敗的白話原因，或作廢後仍要處理的提醒（例如到綠界後台取消）
+        "last_error": row.last_error,
+        "label_printed_at": clock.iso(row.label_printed_at) if row.label_printed_at else None,
         "can_void": can_void,
         # 可以作廢時畫面顯示的說明（作廢成功後也顯示同一句）
         "void_hint": VOID_HINT if can_void else None,

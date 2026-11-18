@@ -6,7 +6,8 @@ loguru 預設 `diagnose=True`：`logger.exception` 會在追蹤訊息裡標出�
 其他以 `logger.add` 加上的輸出（例如測試攔截日誌）不受影響。
 
 `configure()` 也替 uvicorn 的存取日誌（`uvicorn.access`）裝上過濾器，網址中的權杖記成 `***`：
-- 進站通知 `/api/hooks/{來源}/{路由碼}` 的路由碼（外部服務的識別權杖）；
+- 進站通知 `/api/hooks/{來源}/{路由碼}` 的路由碼（外部服務的識別權杖）；正式模式的選店連結
+  `/api/hooks/cvs-map/{權杖}`（與 `…/reply`）的一次性權杖也由同一條規則遮蔽；
 - 沙盒選店連結 `/api/open/v1/sandbox/cvs-map/{權杖}` 的一次性權杖。
 """
 

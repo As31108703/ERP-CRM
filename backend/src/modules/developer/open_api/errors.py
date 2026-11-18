@@ -201,6 +201,25 @@ ERROR_CODES: tuple[ErrorCode, ...] = (
         "return_url 要是 http(s) 完整網址，網域要加在金鑰的「選店導回網域」",
     ),
     ErrorCode(
+        "logistics_not_configured",
+        409,
+        "店家還沒有設定超商選店",
+        "店家要先在本系統設定綠界物流帳號（API 憑證與超商寄送方式）；請聯絡店家",
+    ),
+    ErrorCode(
+        "public_url_missing",
+        409,
+        "店家的系統還沒有設定對外網址",
+        "超商選店需要店家設定系統的對外網址（APP__PUBLIC_URL）；請聯絡店家",
+    ),
+    ErrorCode(
+        "sub_type_invalid",
+        422,
+        "這個超商類型目前沒有開放",
+        "正式環境的 sub_type 只接受 FAMI、UNIMART、HILIFE、FAMIC2C、UNIMARTC2C、HILIFEC2C、"
+        "OKMARTC2C",
+    ),
+    ErrorCode(
         "cvs_session_expired",
         410,
         "選店連結已經過期或用過",

@@ -57,10 +57,23 @@ def carrier_label(carrier: str | None) -> str:
     return CARRIER_LABELS.get(carrier, carrier)
 
 
+# 可以手動帶回單號（刷單號、輸入）的物流業者：平台物流的單號隨平台訂單同步
+ATTACH_CARRIERS: tuple[str, ...] = tuple(c for c in CARRIERS if c != "platform")
+# 託運單號檔案（`logistics_tracking` 匯入）可以選的物流業者
+TRACKING_FILE_CARRIERS: tuple[str, ...] = ("tcat", "hct", "other")
+
+
 def carriers() -> list[dict[str, Any]]:
-    """`GET /api/v1/logistics/carriers`：`[{carrier, label, tracking_url}]`。"""
+    """`GET /api/v1/logistics/carriers`：`[{carrier, label, tracking_url, attachable,
+    tracking_file}]`（`attachable`：可以手動帶回單號；`tracking_file`：可以用託運單號檔案帶回）。"""
     return [
-        {"carrier": c, "label": carrier_label(c), "tracking_url": TRACKING_URLS.get(c)}
+        {
+            "carrier": c,
+            "label": carrier_label(c),
+            "tracking_url": TRACKING_URLS.get(c),
+            "attachable": c in ATTACH_CARRIERS,
+            "tracking_file": c in TRACKING_FILE_CARRIERS,
+        }
         for c in CARRIERS
     ]
 

@@ -11,7 +11,7 @@
 - `sales.order_voided` → `order.cancelled`，dedup `cancelled:{order_id}`；`order.reason`。
 - `sales.shipment_posted`（出貨單有單號）、`sales.tracking_set` → `order.shipped`，dedup
   `shipped:{shipment_id}:{tracking_number}`；`shipment: {carrier, tracking_number,
-  cvs_payment_no, shipped_on}`。
+  cvs_payment_no, shipped_on}`（`cvs_payment_no` 取自同一張出貨單、同一個寄貨編號的託運單）。
 - `invoice.issued`／`invoice.voided` → 同名，dedup `{type}:{invoice_id}`；`invoice: {number,
   issued_on｜voided_on, total_amount}`（作廢經 `einvoice.api.invoice_ref` 找到訂單）。
 - `invoice.cancelled`（註銷重開）→ `invoice.voided`，dedup `invoice.voided:{invoice_id}`；
@@ -275,6 +275,21 @@ def _cancelled(ctx: CommandContext, row: ChannelOrderRow, event: BusinessEventRo
     return "order.cancelled", f"cancelled:{event.payload.get('order_id')}", apply
 
 
+def _cvs_payment_no(ctx: CommandContext, shipment_id: uuid.UUID, tracking: str) -> str | None:
+    """出貨單的超商寄貨編號：同一張出貨單、同一個單號的託運單（綠界超商寄件單建立後出貨時，
+    出貨單過帳的事件先到，`cvs_payment_no` 取自那張託運單）；沒有時 None。"""
+    return ctx.db.execute(
+        select(ConsignmentRow.cvs_payment_no)
+        .where(
+            ConsignmentRow.workspace_id == ctx.require_workspace().id,
+            ConsignmentRow.shipment_id == shipment_id,
+            ConsignmentRow.cvs_payment_no == tracking,
+            ConsignmentRow.status != "void",
+        )
+        .limit(1)
+    ).scalar_one_or_none()
+
+
 def _shipped(ctx: CommandContext, row: ChannelOrderRow, event: BusinessEventRow) -> Planned | None:
     company_id = ctx.require_workspace().id
     shipment = _shipment(ctx.db, company_id, _shipment_id(event))
@@ -298,7 +313,7 @@ def _shipped(ctx: CommandContext, row: ChannelOrderRow, event: BusinessEventRow)
             "shipment": {
                 "carrier": carrier,
                 "tracking_number": tracking,
-                "cvs_payment_no": None,
+                "cvs_payment_no": _cvs_payment_no(ctx, shipment.id, tracking),
                 "shipped_on": shipment.doc_date.isoformat(),
             },
         }

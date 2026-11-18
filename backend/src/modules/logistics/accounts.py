@@ -2,7 +2,9 @@
 
 命令（模組 `logistics`，權限 `logistics:manage`，只有老闆）：
 - `logistics_account.create {provider, display_name, merchant_ref?, environment?, connection?,
-  services?, b2c_verified?, sender?}`（「新增物流帳號」）：`route_token` 是 32 字元的隨機路由碼
+  services?, b2c_verified?, sender?}`（「新增物流帳號」）：轉接器宣告不能建立帳號的物流服務
+  （平台物流、自行輸入單號）→ 422 `fields_invalid`（`detail.field = provider`）。
+  `route_token` 是 32 字元的隨機路由碼
   （`secrets.token_hex(16)`，全系統唯一；貨態通知網址用它找帳號，不用公司 id）。
   `connection = "api"` 而轉接器沒有 `create` 能力 → 422 `logistics_capability_missing`。
 - `logistics_account.update`（「修改物流帳號」，`If-Match-Record`）：`provider` 不能改。
@@ -11,7 +13,11 @@
   （`ref = str(物流帳號 id)`，裁定 R-1）；轉接器沒有憑證種類 → 422 `logistics_capability_missing`。
   訊息、稽核、收據都不帶任何值（稽核只記 `{"changed": true}`）。
 
-讀取（`logistics:read`）：`GET /api/v1/logistics/accounts` → `{items: [...]}`（見 `account_out`）；
+`GET /api/v1/logistics/providers`（`providers`）：設定畫面的物流服務選項（寄送方式、連線方式、
+憑證欄位與說明），取自轉接器宣告。
+
+讀取（`logistics:read`）：`GET /api/v1/logistics/accounts` → `{items: [...]}`（見 `account_out`；
+`push_reachable` 與通路的判斷相同）；
 憑證只回 `{configured, last4}`；`route_token` 不出現在任何回應；寄件人資料只給有
 `logistics:manage` 的人（其他角色為 null）。
 
@@ -26,6 +32,7 @@ from sqlalchemy import select
 
 from src.core import clock
 from src.core.problem import Problem
+from src.modules.channels import connections
 from src.modules.erp.common import master
 from src.modules.logistics import labels
 from src.modules.logistics.adapters.base import find_logistics_adapter, has_capability
@@ -84,6 +91,12 @@ audit.register_table(
     personal=frozenset({"sender"}),
 )
 audit.register_target(AUDIT_TARGET, "物流帳號")
+
+
+def account_creatable(provider: str) -> bool:
+    """轉接器宣告能建立物流帳號（平台物流與自行輸入單號不能）。"""
+    adapter = find_logistics_adapter(provider)
+    return adapter is not None and bool(getattr(adapter, "account_creatable", True))
 
 
 def record_missing() -> Problem:
@@ -201,6 +214,13 @@ def _touch(ctx: CommandContext, row: LogisticsAccountRow) -> None:
 def create(ctx: CommandContext, _rid: str | None, body: dict[str, Any]) -> str:
     master.only_keys(body, CREATE_KEYS)
     provider = _choice(body.get("provider"), PROVIDERS, "provider", "物流服務不正確")
+    if not account_creatable(provider):
+        raise Problem(
+            422,
+            "fields_invalid",
+            f"{labels.PROVIDER_LABELS.get(provider, provider)}不需要建立物流帳號",
+            detail={"field": "provider"},
+        )
     row = LogisticsAccountRow(
         workspace_id=ctx.require_workspace().id,
         id=uuid.uuid4(),
@@ -297,6 +317,7 @@ def account_out(
     known: dict[tuple[str, str], credentials.CredentialStatus],
     *,
     show_sender: bool,
+    reachable: bool = False,
 ) -> dict[str, Any]:
     adapter = find_logistics_adapter(row.provider)
     kind = adapter.credential_kind if adapter is not None else None
@@ -323,6 +344,9 @@ def account_out(
         "b2c_verified": row.b2c_verified,
         "sender": dict(row.sender or {}) if show_sender else None,
         "capabilities": sorted(adapter.capabilities) if adapter is not None else [],
+        # 物流商能不能把貨態通知送進來（同通路的判斷：APP__PUBLIC_URL 是 https 的公開網址）；
+        # false 時畫面說明「貨態每 6 小時查詢一次」
+        "push_reachable": reachable and has_capability(adapter, "status_push"),
         "credential": credential,
         "updated_at": clock.iso(row.updated_at),
         "row_version": row.row_version,
@@ -338,4 +362,50 @@ def list_accounts(ctx: CommandContext) -> dict[str, Any]:
     ).scalars()
     known = credentials.statuses(ctx.db, company_id)
     show_sender = permissions.has(ctx.roles, MANAGE)
-    return {"items": [account_out(r, known, show_sender=show_sender) for r in rows]}
+    reachable = bool(connections.environment(ctx.settings)["push_reachable"])
+    return {
+        "items": [account_out(r, known, show_sender=show_sender, reachable=reachable) for r in rows]
+    }
+
+
+def providers() -> list[dict[str, Any]]:
+    """`GET /api/v1/logistics/providers`：物流帳號設定畫面的選項，全部取自轉接器的宣告
+    （畫面不另存清單）。每筆 `{provider, label, capabilities, services: [{value, label}],
+    connections: [{value, label}], credential_fields: [{name, label, hint}]}`；沒有 API 憑證的
+    物流服務 `credential_fields` 是空的；`connections` 的 `api` 只給有建單能力的；
+    `account_creatable`：能不能建立物流帳號（取自轉接器宣告，平台物流與自行輸入單號是 false）。"""
+    out: list[dict[str, Any]] = []
+    for provider in PROVIDERS:
+        adapter = find_logistics_adapter(provider)
+        if adapter is None:
+            continue
+        kind = adapter.credential_kind
+        hints: dict[str, str] = getattr(adapter, "credential_hints", {}) or {}
+        fields = (
+            [
+                {"name": f["key"], "label": f["label"], "hint": hints.get(f["key"])}
+                for f in credentials.fields_of(kind)
+            ]
+            if kind is not None
+            else []
+        )
+        services = getattr(adapter, "services", SERVICES)
+        connections = [c for c in CONNECTIONS if c != "api" or has_capability(adapter, "create")]
+        out.append(
+            {
+                "provider": provider,
+                "label": labels.PROVIDER_LABELS.get(provider, provider),
+                "capabilities": sorted(adapter.capabilities),
+                "account_creatable": account_creatable(provider),
+                "services": [
+                    {"value": v, "label": labels.SERVICE_LABELS.get(v, v)}
+                    for v in SERVICES
+                    if v in services
+                ],
+                "connections": [
+                    {"value": c, "label": labels.CONNECTION_LABELS.get(c, c)} for c in connections
+                ],
+                "credential_fields": fields,
+            }
+        )
+    return out
