@@ -140,15 +140,17 @@ def put_credentials(
     raw: bytes = Depends(raw_body),
     pipeline: CommandPipeline = Depends(get_pipeline),
 ) -> dict[str, Any]:
-    env = settings_service.environment_of(environment)
     status: dict[str, Any] = {}
 
     def handler(ctx: CommandContext, body: dict[str, Any]) -> str:
+        # 環境要在登入檢查之後才驗證，未登入的請求一律先回 401
+        env = settings_service.environment_of(environment)
         company_id = _company(ctx)
         status["credential"] = settings_service.put_credentials(ctx, env, body)
         return str(company_id)
 
     response = pipeline.mutate(request, raw, action=CREDENTIAL, handler=handler, module=MODULE)
+    env = settings_service.environment_of(environment)
     if "credential" not in status and response["result"] is not None:
         # 重送同一個 Idempotency-Key：handler 沒有執行，回目前的狀態（結果是公司 id）
         with Session(request.app.state.engine) as db:
