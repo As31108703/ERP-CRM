@@ -121,6 +121,15 @@ def _host(raw: str) -> str:
     return host
 
 
+def host_key(raw: str) -> str | None:
+    """網域的比對鍵（與 `return_url_hosts` 存的寫法相同：casefold、去掉結尾的點、IDNA）；
+    格式不對時 None。選店的 `return_url` 以這個鍵比對金鑰登記的網域。"""
+    try:
+        return _host(raw)
+    except Problem:
+        return None
+
+
 def _return_hosts(value: object) -> list[str]:
     items = common.str_list(value, "選店導回網域", max_items=HOSTS_MAX, max_len=_HOST_MAX)
     return list(dict.fromkeys(_host(h) for h in items))

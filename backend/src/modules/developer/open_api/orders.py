@@ -43,7 +43,7 @@ from src.modules.channels import matching
 from src.modules.channels.adapters import website
 from src.modules.channels.entity import ChannelOrderRevisionRow, ChannelOrderRow
 from src.modules.channels.ingest import AUDIT_TARGET, STATUS_EVENT
-from src.modules.channels.unified import RowError
+from src.modules.channels.unified import RowError, UnifiedOrder
 from src.modules.channels.views import accepted_shortages, status_label
 from src.modules.developer import outbound
 from src.modules.developer.open_api.models import OpenOrderIn
@@ -114,7 +114,7 @@ def validate_amounts(order_in: OpenOrderIn) -> None:
         )
 
 
-def _validate_invoice_hint(order_in: OpenOrderIn) -> None:
+def validate_invoice_hint(order_in: OpenOrderIn) -> None:
     """買方發票資訊：與子專案 2 訂單同一套規則與錯誤（統編、載具配對、長度）。"""
     hint = order_in.invoice_hint
     if hint is None:
@@ -134,6 +134,32 @@ def _channel_required() -> Problem:
     return Problem(
         409, "channel_account_required", "這把金鑰沒有綁定官網，請建立綁定自家官網的金鑰"
     )
+
+
+def order_conflict(external_order_id: str) -> Problem:
+    return Problem(
+        409,
+        "order_conflict",
+        f"訂單 {external_order_id} 已經建立，內容不能用重送修改；"
+        "要修改請先取消再用新的訂單編號送出",
+    )
+
+
+def product_unknown(codes: list[str]) -> Problem:
+    return Problem(
+        422, "product_unknown", "找不到這些商品編號：" + "、".join(codes), detail={"codes": codes}
+    )
+
+
+def parse_unified(order_in: OpenOrderIn, account: ChannelAccountRow, now: datetime) -> UnifiedOrder:
+    """官網訂單 → 統一訂單（`website.to_unified`）；統一訂單的檢查不過時 422 `payload_invalid`
+    （`detail.field` 是欄位）。沙盒後端也經這裡，兩邊的驗證與錯誤相同。"""
+    try:
+        return website.to_unified(order_in, account, now)
+    except RowError as exc:
+        raise Problem(
+            422, "payload_invalid", "請求內容格式不正確", detail={"field": exc.field}
+        ) from None
 
 
 def order_missing() -> Problem:
@@ -272,35 +298,20 @@ def create(
     ctx: CommandContext, order_in: OpenOrderIn, _body_digest: str
 ) -> tuple[int, dict[str, Any]]:
     validate_amounts(order_in)
-    _validate_invoice_hint(order_in)
+    validate_invoice_hint(order_in)
     account = _account(ctx)
-    try:
-        unified = website.to_unified(order_in, account, ctx.now)
-    except RowError as exc:
-        raise Problem(
-            422, "payload_invalid", "請求內容格式不正確", detail={"field": exc.field}
-        ) from None
+    unified = parse_unified(order_in, account, ctx.now)
     company_id = ctx.require_workspace().id
     existing = channels_api.find_by_external(
         ctx.db, company_id, account.id, order_in.external_order_id
     )
     if existing is not None:
         if existing.raw_digest != unified.raw_digest:
-            raise Problem(
-                409,
-                "order_conflict",
-                f"訂單 {order_in.external_order_id} 已經建立，內容不能用重送修改；"
-                "要修改請先取消再用新的訂單編號送出",
-            )
+            raise order_conflict(order_in.external_order_id)
         return 200, order_out(ctx, existing)
     unknown = _unknown_codes(ctx, order_in)
     if unknown:
-        raise Problem(
-            422,
-            "product_unknown",
-            "找不到這些商品編號：" + "、".join(unknown),
-            detail={"codes": unknown},
-        )
+        raise product_unknown(unknown)
     outcome = channels_api.ingest(ctx, unified)
     row = channels_api.get_order(ctx.db, company_id, outcome.channel_order_id)
     if outcome.result == "created" and row.sales_order_id is not None:
@@ -360,7 +371,7 @@ def list_orders(
 # --- 取消 ---------------------------------------------------------------------------------
 
 
-def _already_shipped() -> Problem:
+def already_shipped() -> Problem:
     return Problem(409, "already_shipped", "這張訂單已經出貨，不能取消；請讓買家走退貨流程")
 
 
@@ -372,13 +383,13 @@ def cancel(ctx: CommandContext, external_order_id: str, reason: str | None) -> d
     if row.sales_order_id is None:
         # 沒有銷售訂單（進件時有待處理）：只看平台狀態
         if row.status in SHIPPED_LIKE:
-            raise _already_shipped()
+            raise already_shipped()
     else:
         # 以子專案 2 的出貨為準（出貨單作廢後就可以取消）；子專案 2 也會在有出貨時回
         # 409 already_shipped（照原樣回給官網）
         view = sales_api.order_view(ctx.db, row.workspace_id, row.sales_order_id)
         if view is not None and any(s.status == "posted" for s in view.shipments):
-            raise _already_shipped()
+            raise already_shipped()
         if view is not None and view.status != "voided":
             sales_api.cancel_channel_order(
                 ctx, row.channel_account_id, row.external_order_id, reason=text

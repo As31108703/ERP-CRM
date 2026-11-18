@@ -189,6 +189,31 @@ ERROR_CODES: tuple[ErrorCode, ...] = (
         "warehouse_code 要填本系統的倉庫代號；不填時是所有可出貨倉庫的合計",
     ),
     ErrorCode(
+        "record_limit",
+        422,
+        "資料筆數已達這個環境的上限",
+        "沙盒最多 500 筆訂單：請建立新的模擬工作區再測試；正式環境請聯絡店家",
+    ),
+    ErrorCode(
+        "return_url_not_allowed",
+        422,
+        "選店導回網址的網域沒有登記",
+        "return_url 要是 http(s) 完整網址，網域要加在金鑰的「選店導回網域」",
+    ),
+    ErrorCode(
+        "cvs_session_expired",
+        410,
+        "選店連結已經過期或用過",
+        "選店連結 30 分鐘內有效、只能用一次；請重新建立選店連結",
+    ),
+    ErrorCode(
+        "sandbox_transition",
+        409,
+        "沙盒訂單現在不能模擬這個事件",
+        "出貨要已接單；送達與退回要已出貨且還沒退回（退回後狀態仍是 shipped）；開立發票只能一次。"
+        "detail.allowed 是現在可以模擬的事件",
+    ),
+    ErrorCode(
         "not_available_in_production",
         404,
         "這項功能在這個環境沒有開放",

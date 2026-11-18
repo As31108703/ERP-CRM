@@ -1,16 +1,16 @@
 """開放 API 的後端介面（子專案 5 §5.11、§5.14）。
 
 路由只認 `OrderBackend`：正式模式是 `ProductionBackend`（本檔，業務資料在通路與子專案 2／4），
-模擬模式（沙盒）是 Task 12 的 `SandboxBackend`（同樣的驗證、錯誤碼與輸出形狀）。
-`backend_for(settings)` 依模式選擇；沙盒後端完成之前，模擬模式的開放 API 回 404 `not_found`。
+模擬模式（沙盒）是 `sandbox_backend.SandboxBackend`（同樣的驗證、錯誤碼與輸出形狀）。
+`backend_for(settings)` 依模式選擇。
 """
 
 from typing import Any, Protocol
 
 from src.config.settings import Settings
-from src.core.problem import Problem
 from src.modules.developer.open_api import catalog, events_api, orders
 from src.modules.developer.open_api.models import OpenOrderIn
+from src.modules.developer.open_api.sandbox_backend import SandboxBackend
 from src.platform.context import CommandContext
 
 
@@ -98,10 +98,8 @@ class ProductionBackend:
 
 
 _PRODUCTION = ProductionBackend()
+_SANDBOX = SandboxBackend()
 
 
 def backend_for(settings: Settings) -> OrderBackend:
-    if settings.app.mode == "production":
-        return _PRODUCTION
-    # 沙盒後端在 Task 12；在那之前模擬模式的開放 API 與不存在的路徑相同
-    raise Problem(404, "not_found", "找不到指定的 API")
+    return _PRODUCTION if settings.app.mode == "production" else _SANDBOX

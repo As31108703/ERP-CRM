@@ -1,5 +1,7 @@
 """開放 API 子應用（子專案 5 §5.11、裁定 R-22、R-25）：`create_open_api(settings, engine)` 掛在
-主應用的 `/api/open/v1`（兩種模式都掛；模擬模式由 Task 12 的沙盒後端處理）。
+主應用的 `/api/open/v1`（兩種模式都掛）。路由經 `backend_for` 依模式選後端：正式是
+`ProductionBackend`，模擬模式是沙盒的 `SandboxBackend`；沙盒專用的路由（模擬事件、模擬選店，
+`sandbox_router`）只在模擬模式掛上，正式模式是 404 `not_found`。
 
 - 子應用自己的 `state.settings`、`state.engine`（命令管線讀 `request.app.state`，而掛載後
   `request.app` 是子應用）與錯誤處理器（主應用的處理器不會處理子應用的例外），錯誤另帶
@@ -18,10 +20,11 @@ from typing import Any
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 from sqlalchemy import Engine
 
 from src.config.settings import Settings
-from src.modules.developer.open_api import errors
+from src.modules.developer.open_api import errors, sandbox_router
 from src.modules.developer.open_api.backends import backend_for
 from src.modules.developer.open_api.models import (
     CancelIn,
@@ -241,7 +244,10 @@ def _openapi(app: FastAPI) -> dict[str, Any]:
     )
     components = schema.setdefault("components", {})
     schemas = components.setdefault("schemas", {})
-    for model in (OpenOrderIn, CancelIn):
+    bodies: list[type[BaseModel]] = [OpenOrderIn, CancelIn]
+    if app.state.settings.app.mode != "production":
+        bodies += [sandbox_router.SimulateIn, sandbox_router.CvsMapSessionIn]
+    for model in bodies:
         body = model.model_json_schema(ref_template="#/components/schemas/{model}")
         for name, sub in body.pop("$defs", {}).items():
             schemas.setdefault(name, sub)
@@ -271,6 +277,8 @@ def create_open_api(settings: Settings, engine: Engine) -> FastAPI:
     sub.state.engine = engine
     errors.register_doc_handlers(sub)
     sub.include_router(router)
+    if settings.app.mode != "production":
+        sub.include_router(sandbox_router.build(_write))
     sub.include_router(public)
     sub.openapi = lambda: _openapi(sub)  # type: ignore[method-assign]
     return sub

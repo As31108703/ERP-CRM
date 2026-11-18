@@ -5,8 +5,9 @@ loguru 預設 `diagnose=True`：`logger.exception` 會在追蹤訊息裡標出�
 `diagnose=False`、`backtrace=False`，只保留一般的追蹤訊息（檔案、行號與程式碼）。
 其他以 `logger.add` 加上的輸出（例如測試攔截日誌）不受影響。
 
-`configure()` 也替 uvicorn 的存取日誌（`uvicorn.access`）裝上過濾器：進站通知的網址
-`/api/hooks/{來源}/{路由碼}` 中的路由碼是外部服務的識別權杖，記成 `***`。
+`configure()` 也替 uvicorn 的存取日誌（`uvicorn.access`）裝上過濾器，網址中的權杖記成 `***`：
+- 進站通知 `/api/hooks/{來源}/{路由碼}` 的路由碼（外部服務的識別權杖）；
+- 沙盒選店連結 `/api/open/v1/sandbox/cvs-map/{權杖}` 的一次性權杖。
 """
 
 import logging
@@ -20,13 +21,13 @@ from loguru import logger
 _DEFAULT_HANDLER = 0
 _handler_id: int | None = None
 
-# 進站通知網址的路由碼（`/api/hooks/{來源}/` 之後到 `/`、`?` 為止）
-_HOOK_TOKEN = re.compile(r"^(/api/hooks/[^/?]+/)[^/?]+")
+# 網址中的權杖（前綴之後到 `/`、`?` 為止）：進站通知的路由碼、沙盒選店連結的權杖
+_HOOK_TOKEN = re.compile(r"^(/api/hooks/[^/?]+/|/api/open/v1/sandbox/cvs-map/)[^/?]+")
 _ACCESS_LOGGER = "uvicorn.access"
 
 
 def mask_hook_path(path: str) -> str:
-    """把進站通知網址中的路由碼換成 `***`，其他網址原樣回傳。"""
+    """把進站通知的路由碼與沙盒選店連結的權杖換成 `***`，其他網址原樣回傳。"""
     return _HOOK_TOKEN.sub(r"\1***", path)
 
 
