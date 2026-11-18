@@ -218,6 +218,27 @@ def parse_tax_id(value: object) -> str | None:
     return text
 
 
+def check_carrier_pair(has_carrier_id: bool, carrier_type: str | None) -> None:
+    """有載具號碼時必須有載具類型，否則 422 `carrier_type_invalid`。"""
+    if has_carrier_id and carrier_type is None:
+        raise Problem(422, "carrier_type_invalid", "有載具號碼時請選擇載具類型")
+
+
+def validate_invoice_fields(
+    *,
+    buyer_tax_id: object,
+    carrier_type: object,
+    carrier_id: object,
+    npoban: object,
+) -> None:
+    """買方發票資訊的檢查（統編、載具類型與號碼、愛心碼），規則與 `apply_extra` 相同；不合法時
+    拋出與 `apply_extra` 相同的 Problem。不寫入任何東西（子專案 5 建立通路訂單前預先檢查用）。"""
+    parse_tax_id(buyer_tax_id)
+    kind = parse_carrier_type(carrier_type)
+    check_carrier_pair(_text(carrier_id, "carrier_id", CARRIER_ID_MAX) is not None, kind)
+    _text(npoban, "npoban", NPOBAN_MAX)
+
+
 def apply_extra(ctx: CommandContext, doc: SalesOrderRow, body: dict[str, Any]) -> None:
     """交貨日、買方、發票與付款欄位（body 有出現的才改）。"""
     if "delivery_date" in body:
@@ -232,8 +253,7 @@ def apply_extra(ctx: CommandContext, doc: SalesOrderRow, body: dict[str, Any]) -
         doc.carrier_type = parse_carrier_type(body.get("carrier_type"))
     if "carrier_id" in body:
         doc.carrier_id_enc = encrypt_carrier(ctx, body.get("carrier_id"))
-    if doc.carrier_id_enc is not None and doc.carrier_type is None:
-        raise Problem(422, "carrier_type_invalid", "有載具號碼時請選擇載具類型")
+    check_carrier_pair(doc.carrier_id_enc is not None, doc.carrier_type)
     if "npoban" in body:
         doc.npoban = _text(body.get("npoban"), "npoban", NPOBAN_MAX)
     if "want_paper" in body:

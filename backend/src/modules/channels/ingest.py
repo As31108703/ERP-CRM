@@ -13,7 +13,9 @@
    設 `attention`，停在這裡。已有銷售訂單的取消、出貨不比對（只用銷售訂單的明細）。
 4. **同步子專案 2**（`sync.apply`；子專案 2／4 的 4xx 錯誤在 SAVEPOINT 內轉成待處理）。沒有問題時
    清除先前的 `attention`；`STATUS_FACTS`（退貨、出貨後取消、認不得的狀態、銷售訂單已不能出貨）
-   只在狀態改變的那次設定，標記已處理後不再出現；`invoice_hint_invalid` 保留到標記已處理。
+   只在狀態改變的那次設定，標記已處理後不再出現。`invoice_hint_invalid`（建立時丟掉了不合法的
+   發票資訊）有自己的生命週期：被其他待處理蓋過時記在 `attention_params.invoice_hint_invalid`，
+   其他待處理清除後還原，只有對它本身「標記已處理」才清除。
    內容雜湊相同但有 `RETRYABLE` 的待處理時，照樣重跑第 3–6 步（不寫修訂，結果仍是 `unchanged`）。
    已封存的通路帳號 409 `record_archived`。
 5. **事件**：建立銷售訂單時 `channel_order.accepted {schema, channel_order_id, channel_account_id,
@@ -85,8 +87,9 @@ RETRYABLE = frozenset({"sku_missing", "sku_unknown", "stock_insufficient", "sync
 STATUS_FACTS = frozenset(
     {"return_requested", "cancelled_after_shipped", "unknown_status", sync.SO_NOT_OPEN}
 )
-# 銷售訂單建立後仍成立的提醒（發票資訊被丟掉）：之後沒有新問題時保留，直到標記已處理
-STICKY = frozenset({sync.HINT_INVALID})
+# 「發票資訊已丟掉」的提醒有自己的生命週期：被其他待處理蓋過時存在 `attention_params` 的這個鍵，
+# 其他待處理清除後還原；只有對這個提醒本身按「標記已處理」才清除
+HINT_KEY = "invoice_hint_invalid"
 AUDIT_FIELDS = ("status", "unified", "sales_order_id", "attention")
 PERSONAL = frozenset({"unified"})
 
@@ -309,6 +312,7 @@ def _process(
     不需要比對，先前的比對待處理會被清除。`status_changed` 為假（重新比對、內容沒變的重試、
     狀態沒變的更新）時，`STATUS_FACTS` 的待處理不會重新出現。"""
     prior, prior_params = row.attention, dict(row.attention_params or {})
+    hint = pending_hint(prior, prior_params)
     creating = row.sales_order_id is None and order.status in sync.CREATE_ON
     problems = matching.match_lines(ctx, order) if creating else []
     attention: str | None = None
@@ -321,6 +325,7 @@ def _process(
     else:
         result = sync.apply(ctx, row, order, account)
         attention, params = result.attention, dict(result.params)
+        hint = result.hint_invalid or hint
         if result.accepted is not None and row.sales_order_id is not None:
             shortages = _shortages(ctx, result.accepted.shortages)
             events.emit(
@@ -341,14 +346,33 @@ def _process(
     if attention in STATUS_FACTS and not status_changed:
         # 已標記處理（或本來就沒有）就不再出現；還沒處理的照舊保留
         attention, params = (prior, prior_params) if prior == attention else (None, {})
-    elif attention is None and prior in STICKY:
-        attention, params = prior, prior_params
+    attention, params = with_hint(attention, params, hint)
     row.attention = attention
     row.attention_params = params
     ctx.db.add(row)
     ctx.db.flush()
     for fn in list(_AFTER_INGEST):
         fn(ctx, row, order)
+
+
+def pending_hint(attention: str | None, params: dict[str, Any]) -> str | None:
+    """還沒處理的「發票資訊已丟掉」提醒（錯誤碼）：正在顯示，或被其他待處理蓋過而記在 params。"""
+    if attention == sync.HINT_INVALID:
+        return params.get("code")
+    value = params.get(HINT_KEY)
+    return value if isinstance(value, str) else None
+
+
+def with_hint(
+    attention: str | None, params: dict[str, Any], hint: str | None
+) -> tuple[str | None, dict[str, Any]]:
+    """把還沒處理的發票資訊提醒放回去：沒有其他待處理時顯示它；有時記在 params，等清除後還原。"""
+    params = {k: v for k, v in params.items() if k != HINT_KEY}
+    if hint is None or attention == sync.HINT_INVALID:
+        return attention, params
+    if attention is None:
+        return sync.HINT_INVALID, {"code": hint}
+    return attention, {**params, HINT_KEY: hint}
 
 
 def _state(row: ChannelOrderRow) -> dict[str, Any]:
@@ -463,8 +487,13 @@ def resolve(ctx: CommandContext, rid: str | None, body: dict[str, Any], header: 
     before = _snapshot(row)
     if row.attention == "amount_changed_after_accept":
         row.accepted_money_digest = row.money_digest
-    row.attention = None
-    row.attention_params = {}
+    # 處理的是目前顯示的那一項；被它蓋住的發票資訊提醒要另外處理，所以還原它
+    hint = (
+        None
+        if row.attention == sync.HINT_INVALID
+        else pending_hint(row.attention, row.attention_params or {})
+    )
+    row.attention, row.attention_params = with_hint(None, {}, hint)
     _revision(
         ctx,
         row,

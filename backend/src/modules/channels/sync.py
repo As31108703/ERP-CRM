@@ -30,7 +30,8 @@
 - 其他 → `sync_failed {code, step, label}`：只存錯誤碼與步驟名稱，不存訊息（訊息可能帶著輸入值）；
 - 5xx 與其他例外回滾後照常拋出（整個命令回滾）。
 買方發票資訊（統編、載具、愛心碼）先以子專案 2 自己的解析函式檢查，不合法時整組不帶、照常建立
-銷售訂單，待處理 `invoice_hint_invalid {code}`。銷售訂單已被手動作廢、或結案時還有沒出的數量，
+銷售訂單，以 `SyncResult.hint_invalid` 回報（`ingest` 讓這個提醒保留到使用者標記已處理）。
+銷售訂單已被手動作廢、或結案時還有沒出的數量，
 而平台說已出貨 → `so_not_open {so_status}`。
 """
 
@@ -44,9 +45,7 @@ from src.core.problem import Problem
 from src.modules.channels.entity import ChannelOrderRow
 from src.modules.channels.unified import UnifiedOrder
 from src.modules.einvoice import api as einvoice_api
-from src.modules.erp.common import master
 from src.modules.erp.sales import api as sales_api
-from src.modules.erp.sales import orders as sales_orders
 from src.modules.erp.sales.channel_entity import ChannelAccountRow
 from src.modules.erp.sales.orders import BUYER_KEYS, CLOSED, OPEN, TEXT_MAX
 from src.platform.context import CommandContext
@@ -82,6 +81,8 @@ class SyncResult:
     # 這次建立的銷售訂單（`channel_order.accepted` 用）
     accepted: sales_api.ChannelOrderResult | None = None
     shipment_id: uuid.UUID | None = None
+    # 這次建立銷售訂單時丟掉的買方發票資訊（錯誤碼）；與 `attention` 分開，由 `ingest` 決定顯示
+    hint_invalid: str | None = None
 
 
 def _text(value: str | None) -> str | None:
@@ -122,20 +123,18 @@ def _payment_status(order: UnifiedOrder) -> str:
 
 
 def hint_problem(order: UnifiedOrder) -> Problem | None:
-    """以子專案 2 自己的解析函式預先檢查買方發票資訊（統編、載具類型與號碼、愛心碼）；
+    """以子專案 2 的 `validate_invoice_fields`（與訂單表頭同一套規則）預先檢查買方發票資訊；
     不合法時回傳子專案 2 的錯誤（只用錯誤碼，不保存輸入值）。"""
     hint = order.invoice_hint
     if hint is None:
         return None
     try:
-        sales_orders.parse_tax_id(hint.buyer_tax_id)
-        carrier_type = sales_orders.parse_carrier_type(hint.carrier_type)
-        carrier_id = master.text_value(
-            hint.carrier_id, field="carrier_id", max_len=sales_orders.CARRIER_ID_MAX
+        sales_api.validate_invoice_fields(
+            buyer_tax_id=hint.buyer_tax_id,
+            carrier_type=hint.carrier_type,
+            carrier_id=hint.carrier_id,
+            npoban=hint.npoban,
         )
-        if carrier_id is not None and carrier_type is None:
-            raise Problem(422, "carrier_type_invalid", "有載具號碼時請選擇載具類型")
-        master.text_value(hint.npoban, field="npoban", max_len=sales_orders.NPOBAN_MAX)
     except Problem as exc:
         return exc
     return None
@@ -242,9 +241,8 @@ def _create(
     row.accepted_money_digest = row.money_digest
     ctx.db.add(row)
     accepted = result if result.created else None
-    if bad_hint is not None and result.created:
-        return SyncResult(HINT_INVALID, {"code": bad_hint.code}, accepted=accepted)
-    return SyncResult(accepted=accepted)
+    hint = bad_hint.code if bad_hint is not None and result.created else None
+    return SyncResult(accepted=accepted, hint_invalid=hint)
 
 
 def _ship(
@@ -315,8 +313,7 @@ def apply(
             return created
         shipped = _ship(ctx, row, order, account)
         shipped.accepted = created.accepted
-        if shipped.attention is None and created.attention is not None:
-            shipped.attention, shipped.params = created.attention, created.params
+        shipped.hint_invalid = created.hint_invalid
         return shipped
     if status == "cancelled":
         return _cancel(ctx, row, account)

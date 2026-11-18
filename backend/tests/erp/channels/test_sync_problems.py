@@ -258,3 +258,69 @@ def test_archived_channel_account_rejected(shop: ChnUser):
         ).scalar_one()
     assert n == 0
     assert uuid.UUID(account)
+
+
+def _hint_line(sku: str) -> dict[str, Any]:
+    return {
+        "invoice_hint": {"buyer_tax_id": BAD_TAX_ID},
+        "lines": [
+            {
+                "external_line_id": "1",
+                "seller_sku": sku,
+                "name": sku,
+                "quantity": "1",
+                "unit_price_cents": 10000,
+            }
+        ],
+        "amounts": {"items_total": 100, "order_total": 160},
+    }
+
+
+def test_hint_notice_survives_shortage_on_first_ship(shop: ChnUser):
+    """一開始就是已出貨、統編錯、缺貨：缺貨蓋過發票提醒，補貨重試後發票提醒回來。"""
+    item = shop.item("S001")
+    shop.ingest(shop.unified(status="shipped", fulfillment=SHIPPED, **_hint_line("S001")))
+    outcome = shop.last_outcome
+    order_id = str(outcome.channel_order_id)
+    assert outcome.attention == "stock_insufficient"
+    params = shop.channel_order(order_id)["attention_params"]
+    assert params["invoice_hint_invalid"] == "tax_id_invalid"
+
+    shop.stock(item, shop.main_warehouse(), "3")
+    assert shop.order_cmd(order_id, "rematch").status_code == 200
+    detail = shop.channel_order(order_id)
+    assert detail["attention"] == "invoice_hint_invalid"
+    assert detail["attention_params"] == {"code": "tax_id_invalid"}
+    assert _so(shop, outcome.sales_order_id)["status"] == "shipped"
+    # 只有對發票提醒本身標記已處理才清除
+    assert shop.order_cmd(order_id, "resolve", {"note": "已補統編"}).status_code == 200
+    assert shop.channel_order(order_id)["attention"] is None
+
+
+def test_hint_notice_returns_after_other_items_clear(shop: ChnUser):
+    """待出貨時設了發票提醒，之後被缺貨與金額改變蓋過；那些清除後發票提醒回來。"""
+    item = shop.item("S002")
+    waiting = shop.unified(**_hint_line("S002"))
+    shop.ingest(waiting)
+    order_id = str(shop.last_outcome.channel_order_id)
+    assert shop.last_outcome.attention == "invoice_hint_invalid"
+
+    # 平台出貨但缺貨 → 缺貨；補貨後同內容重送（自動重試）→ 發票提醒回來
+    shipped = _changed(waiting, status="shipped", fulfillment=SHIPPED)
+    shop.ingest(shipped)
+    assert shop.last_outcome.attention == "stock_insufficient"
+    shop.stock(item, shop.main_warehouse(), "3")
+    shop.ingest(shipped)
+    assert shop.last_outcome.attention == "invoice_hint_invalid"
+
+    # 平台改金額 → 金額改變；處理掉金額改變後，發票提醒回來
+    repriced = _changed(shipped, amounts={"items_total": 90, "order_total": 150})
+    repriced = _changed(
+        repriced, lines=[{**shipped.model_dump()["lines"][0], "unit_price_cents": 9000}]
+    )
+    shop.ingest(repriced)
+    assert shop.last_outcome.attention == "amount_changed_after_accept"
+    assert shop.order_cmd(order_id, "resolve", {"note": "已確認新金額"}).status_code == 200
+    detail = shop.channel_order(order_id)
+    assert detail["attention"] == "invoice_hint_invalid"
+    assert detail["attention_params"] == {"code": "tax_id_invalid"}
