@@ -7,7 +7,7 @@ from collections.abc import Iterable
 
 from src.modules.channels.adapters.momo_supplier import SETTLEMENT
 from src.modules.settlement_inbox.parsers.base import (
-    ParsedSettlement,
+    ParseOutcome,
     Sheet,
     SheetRow,
     parse_payouts,
@@ -18,7 +18,5 @@ FEE_COLUMNS: dict[str, str] = dict(REPORT.fee_columns)
 KNOWN_COLUMNS: frozenset[str] = REPORT.known_columns
 
 
-def parse(
-    sheet: Sheet, rows: Iterable[SheetRow], channel_account_id: uuid.UUID
-) -> list[ParsedSettlement]:
+def parse(sheet: Sheet, rows: Iterable[SheetRow], channel_account_id: uuid.UUID) -> ParseOutcome:
     return parse_payouts(REPORT, sheet, rows, channel_account_id)

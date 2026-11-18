@@ -20,7 +20,7 @@ from src.modules.channels.adapters.momo_store import H101
 from src.modules.channels.unified import RowError
 from src.modules.erp.accounting.recon.api import InvoiceSplitIn, PayoutLineIn, PayoutStatementIn
 from src.modules.settlement_inbox.parsers.base import (
-    ParsedSettlement,
+    ParseOutcome,
     Sheet,
     SheetRow,
     amount,
@@ -40,15 +40,13 @@ POINTS_LABEL = "mo 點／mo 幣折抵"
 COUPON_LABEL = "抵用券"
 
 
-def parse(
-    sheet: Sheet, rows: Iterable[SheetRow], channel_account_id: uuid.UUID
-) -> list[ParsedSettlement]:
+def parse(sheet: Sheet, rows: Iterable[SheetRow], channel_account_id: uuid.UUID) -> ParseOutcome:
     splits: dict[int, tuple[int, int, int]] = {}
 
     def line_of(row: SheetRow) -> PayoutLineIn:
         order_no = optional(row, "order_id")
         gross = amount(REPORT, row, "goods") + amount(REPORT, row, "shipping_collected")
-        fees, detail = fees_of(REPORT, sheet, row)
+        fees, detail = fees_of(REPORT, row)
         splits[row.row_no] = (
             amount(REPORT, row, "collected"),
             amount(REPORT, row, "points"),
@@ -95,4 +93,4 @@ def parse(
             source_ref=sheet.source_ref,
         )
 
-    return group_statements(rows, line_of, group_of, build)
+    return group_statements(REPORT, sheet, rows, line_of, group_of, build)

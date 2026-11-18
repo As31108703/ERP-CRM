@@ -10,7 +10,12 @@ from typing import Any
 from src.modules.channels.adapters.base import find_adapter
 from src.modules.channels.imports.detect import detect_table
 from src.modules.settlement_inbox.parsers import PARSERS
-from src.modules.settlement_inbox.parsers.base import ParsedSettlement, Sheet, SheetRow
+from src.modules.settlement_inbox.parsers.base import (
+    ParsedSettlement,
+    ParseOutcome,
+    Sheet,
+    SheetRow,
+)
 from src.platform.fileimport import reader
 from src.platform.fileimport.header import normalize_header
 from src.platform.fileimport.values import parse_date
@@ -55,9 +60,14 @@ def sheet_of(data: bytes, file_name: str) -> tuple[str, Sheet, list[SheetRow]]:
     return fk.import_kind, Sheet(list(found.headers), mapping, sha), rows
 
 
+def outcome_of(data: bytes, file_name: str) -> ParseOutcome:
+    kind, sheet, rows = sheet_of(data, file_name)
+    return PARSERS[kind].parse(sheet, rows, ACCOUNT)  # type: ignore[no-any-return]
+
+
 def parse_bytes(data: bytes, file_name: str) -> tuple[list[ParsedSettlement], Sheet, str]:
     kind, sheet, rows = sheet_of(data, file_name)
-    return PARSERS[kind].parse(sheet, rows, ACCOUNT), sheet, kind
+    return PARSERS[kind].parse(sheet, rows, ACCOUNT).settlements, sheet, kind
 
 
 def parse_fixture(kind: str) -> tuple[list[ParsedSettlement], Sheet]:

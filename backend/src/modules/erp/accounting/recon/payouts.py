@@ -18,10 +18,11 @@ from dataclasses import asdict
 from datetime import date
 from typing import Any, Literal
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlmodel import Session
 
 from src.core.problem import Problem
+from src.modules.erp.accounting.recon import api as recon_api
 from src.modules.erp.accounting.recon.api import (
     FEE_KINDS,
     ISSUE_VIA,
@@ -52,13 +53,13 @@ STATUS_LABELS: dict[str, str] = {
     NEEDS_REDO: "有新版本，要重做入帳",
     SUPERSEDED: "已有新版本",
 }
-KIND_LABELS: dict[str, str] = {"payout": "撥款", "monthly_settlement": "月結對帳單"}
+KIND_LABELS: dict[str, str] = recon_api.KIND_LABELS
 LINE_KIND_LABELS: dict[str, str] = {"order": "訂單", "refund": "退款", "adjustment": "平台調整"}
 # 平台檔案沒有撥款編號時，子專案 5 產生的 statement_key 前綴（`file:<sha256>:<撥款日>`）
 NO_KEY_PREFIX = "file:"
 KEY_MAX = 200
 TEXT_MAX = 200
-LINES_MAX = 5000
+LINES_MAX = recon_api.LINES_MAX
 AMOUNT_MAX = 10**12
 
 
@@ -132,8 +133,8 @@ def validate(stmt: PayoutStatementIn) -> None:
         not isinstance(stmt.source_ref, str) or len(stmt.source_ref) > TEXT_MAX
     ):
         raise invalid(f"來源參照最多 {TEXT_MAX} 字")
-    if len(stmt.lines) > LINES_MAX:
-        raise invalid(f"一份撥款資料最多 {LINES_MAX} 列")
+    if len(stmt.lines) > recon_api.LINES_MAX:
+        raise invalid(f"一份撥款資料最多 {recon_api.LINES_MAX} 列")
     seqs: set[int] = set()
     for line in stmt.lines:
         seq = _int(line.line_seq, "列號")
@@ -289,6 +290,23 @@ def latest(
         .limit(1)
     )
     return db.execute(stmt).scalars().first()
+
+
+def file_keyed_statements(
+    db: Session, company_id: uuid.UUID, channel_id: uuid.UUID, payout_date: date
+) -> list[recon_api.FileKeyedStatement]:
+    stmt = (
+        select(PayoutStatementRow.statement_key, func.min(PayoutStatementRow.created_at))
+        .where(
+            PayoutStatementRow.company_id == company_id,
+            PayoutStatementRow.channel_account_id == channel_id,
+            PayoutStatementRow.payout_date == payout_date,
+            PayoutStatementRow.statement_key.startswith(NO_KEY_PREFIX),  # type: ignore[attr-defined]
+        )
+        .group_by(PayoutStatementRow.statement_key)
+        .order_by(func.min(PayoutStatementRow.created_at))
+    )
+    return [recon_api.FileKeyedStatement(key, at) for key, at in db.execute(stmt).all()]
 
 
 def payout_status(

@@ -5,9 +5,9 @@
   import_kind?}`（`settlement_import.upload`，`recon:write`，「上傳撥款報表」）：使用者不必先選
   平台。管線的 `before_lock` 在公司列鎖之外解碼、讀檔（`detect.read_report`，有列數上限）、辨識
   （`detect.detect_table`），再以框架的 `prepare_upload` 準備批次：
-  - 辨識不出 → 422 `file_kind_unknown`；多個報表格式都符合 → 409 `file_kind_ambiguous`
-    （`detail.candidates = [{import_kind, adapter_kind, kind, label}]`），使用者選定後帶
-    `import_kind` 重送；選的不是撥款報表 422 `payload_invalid`、檔案不符 422
+  - 辨識不出 → 422 `file_kind_unknown`；多個撥款報表格式都符合 → 409 `file_kind_ambiguous`
+    （`detail.candidates = [{import_kind, adapter_kind, kind, label}]`，只列撥款報表），
+    使用者選定後帶 `import_kind` 重送；選的不是撥款報表 422 `payload_invalid`、檔案不符 422
     `file_kind_mismatch`；
   - 是訂單報表 → 409 `file_is_orders`「這是訂單報表，請到『通路』頁上傳」。
   鎖內 `detect.resolve_account` 決定賣場（給了別家公司的通路帳號 404 `record_missing`），再以
@@ -15,10 +15,14 @@
   `{batch_id, import_kind, label, channel_account_id}`。
 - `GET /api/v1/settlement-inbox/imports/{batch_id}/summary`（`recon:write`）→ `{batch_id,
   import_kind, status, label, channel_account: {id, display_name}, headline, statements:
-  [{statement_key, key_from_file, key_note, kind, payout_date, period_from, period_to, lines,
-  net_amount, mismatched_lines: [row_no], status: "new"|"unchanged"|"new_version"|null}],
-  other_fee_columns: [name], notices, unparsable_rows, previous_upload, results}`。`status` 在
-  確認前是子專案 3 `payout_status` 的結果，確認後是 null（看 `results`）。別家公司、過期或不是
+  [{statement_key, key_from_file, key_note, kind, kind_label, payout_date, period_from, period_to,
+  lines, net_amount, mismatched_lines: [row_no], status: "new"|"unchanged"|"new_version"|null,
+  status_label, problem: {code, message} | null, warnings: [{code, label}]}], other_fee_columns:
+  [name], notices, unparsable_rows, previous_upload, details_purged, results: [{statement_key, kind,
+  kind_label, status, status_label, statement_id, mismatched_lines}]}`。`status` 在確認前是子專案 3
+  `payout_status` 的結果（它拒絕這份撥款資料時是 null，原因在 `problem`），確認後是 null（看
+  `results`）。確認超過 7 天、檔案明細已清除時 `details_purged` 為 true，`headline` 改由 `results`
+  組成。別家公司、過期或不是
   撥款報表的批次 404 `import_batch_missing`。
 
 確認與略過列沿用框架的 `POST /api/v1/imports/batches/{id}/confirm|skip`（命令
@@ -103,17 +107,18 @@ def _pick(found: detect.DetectResult, chosen: FileKind | None) -> FileKind:
             "認不出這份檔案是哪個平台的哪種報表。請確認下載的是平台後台的『撥款／對帳報表』，"
             "而且沒有改過第一列的欄位名稱",
         )
-    if len(found.candidates) > 1:
+    # 只考慮撥款報表（訂單報表不能在這裡選，裁定 T14 M-1）
+    settlements = [fk for fk in found.candidates if fk.kind == "settlement"]
+    if not settlements:
+        raise Problem(409, "file_is_orders", "這是訂單報表，請到『通路』頁上傳")
+    if len(settlements) > 1:
         raise Problem(
             409,
             "file_kind_ambiguous",
             "這份檔案有不只一個平台的報表格式都符合，請選擇是哪一種",
-            detail={"candidates": [_candidate(fk) for fk in found.candidates]},
+            detail={"candidates": [_candidate(fk) for fk in settlements]},
         )
-    fk = found.candidates[0]
-    if fk.kind != "settlement":
-        raise Problem(409, "file_is_orders", "這是訂單報表，請到『通路』頁上傳")
-    return fk
+    return settlements[0]
 
 
 def _given(value: Any) -> str | None:

@@ -3,7 +3,8 @@
 
 - 每列：訂單金額 0、費用「扣款金額」（`FEE_COLUMNS` 宣告為 `other`：扣款名稱由 momo 決定、種類
   很多，不比對文字），淨額是負的扣款金額；`detail = {"欄位": <扣款名稱>}`，子專案 3 的畫面照登並
-  標「請確認」。
+  標「請確認」。檔案裡的未知數字欄一律不併進費用（淨額由費用推算，併進去會靜默改掉淨額），
+  只給提示。
 - 依（扣款單號, 扣款日期）分成多份；沒有扣款單號時 `file:<sha256>:<扣款日期>`。
 """
 
@@ -15,7 +16,7 @@ from src.modules.channels.adapters.momo_store import H102
 from src.modules.channels.unified import RowError
 from src.modules.erp.accounting.recon.api import PayoutLineIn, PayoutStatementIn
 from src.modules.settlement_inbox.parsers.base import (
-    ParsedSettlement,
+    ParseOutcome,
     Sheet,
     SheetRow,
     day,
@@ -31,12 +32,10 @@ FEE_COLUMNS: dict[str, str] = dict(REPORT.fee_columns)
 KNOWN_COLUMNS: frozenset[str] = REPORT.known_columns
 
 
-def parse(
-    sheet: Sheet, rows: Iterable[SheetRow], channel_account_id: uuid.UUID
-) -> list[ParsedSettlement]:
+def parse(sheet: Sheet, rows: Iterable[SheetRow], channel_account_id: uuid.UUID) -> ParseOutcome:
     def line_of(row: SheetRow) -> PayoutLineIn:
         name = text(row, "deduction_name")
-        fees, detail = fees_of(REPORT, sheet, row, other_name=lambda _column: name)
+        fees, detail = fees_of(REPORT, row, other_name=lambda _column: name)
         return PayoutLineIn(
             line_seq=row.row_no,
             line_kind="adjustment",
@@ -70,4 +69,5 @@ def parse(
             source_ref=sheet.source_ref,
         )
 
-    return group_statements(rows, line_of, group_of, build)
+    # 淨額由扣款金額推算：未知欄一律不併進費用，只給提示（裁定 T14 I-1）
+    return group_statements(REPORT, sheet, rows, line_of, group_of, build, fold_unknown=False)
