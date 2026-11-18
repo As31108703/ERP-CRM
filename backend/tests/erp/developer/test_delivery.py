@@ -349,6 +349,21 @@ def test_health_job_noop_when_inactive(
     )
     assert health == [{"status": "done"}]
     assert outbox == []
+    # 這段連續失敗的起點已清除；恢復之後再失敗會排入新的檢查工作
+    assert dev.endpoint(endpoint_id)["consecutive_failure_since"] is None
+    _set_company(prod_engine, dev.company_id, "modules = array_append(modules, 'developer')")
+    dev.publish()
+    dev.run_jobs()
+    assert dev.endpoint(endpoint_id)["consecutive_failure_since"] == frozen.now
+    health = rows(
+        prod_engine,
+        "SELECT status FROM bg_job WHERE kind = :k ORDER BY id",
+        k=delivery.HEALTH_KIND,
+    )
+    assert health == [{"status": "done"}, {"status": "queued"}]
+    frozen.advance(days=3, seconds=1)
+    dev.run_jobs()
+    assert dev.endpoint(endpoint_id)["status"] == "disabled"
 
 
 def test_redeliver_starts_fresh_schedule(frozen: FrozenClock, dev: DevUser) -> None:

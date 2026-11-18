@@ -312,6 +312,15 @@ def endpoint_health_job(jc: JobContext) -> None:
             failing = webhooks.still_failing(db.get(WebhookEndpointRow, key), since)
             db.rollback()
         if inactive:
+            # 這段連續失敗不再追蹤：清除起點，恢復之後再失敗時會排入新的檢查工作
+            if failing:
+                with Session(jc.engine) as db:
+                    row = db.get(
+                        WebhookEndpointRow, key, with_for_update=True, populate_existing=True
+                    )
+                    if row is not None and webhooks.still_failing(row, since):
+                        row.consecutive_failure_since = None
+                    db.commit()
             return
         if failing:
             jc.run_system(
