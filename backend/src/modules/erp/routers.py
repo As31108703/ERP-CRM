@@ -6,6 +6,7 @@
 
 from fastapi import APIRouter
 
+from src.modules.channels.router import router as channels_router
 from src.modules.einvoice.router import router as einvoice_router
 from src.modules.einvoice.settings_router import router as einvoice_settings_router
 from src.modules.erp import date_guard as _date_guard  # noqa: F401
@@ -118,4 +119,6 @@ ROUTERS: list[APIRouter] = [
     einvoice_router,
     # 電子發票（子專案 4）：設定精靈（賣方資料、金鑰、連線測試、試開、啟用與暫停）與累積待送
     einvoice_settings_router,
+    # 通路（子專案 5）：通路帳號的連線方式、暫停與恢復、平台憑證、平台能力與連線環境
+    channels_router,
 ]

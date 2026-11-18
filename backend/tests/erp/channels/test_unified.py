@@ -1,0 +1,111 @@
+"""統一訂單格式（子專案 5 Task 3，細部設計 §5.3）：內容雜湊、金額與時間的解析規則。"""
+
+from datetime import UTC, datetime
+from decimal import Decimal
+
+import pytest
+
+from src.modules.channels.unified import (
+    ORDER_STATUSES,
+    STATUS_LABELS,
+    STATUS_RANK,
+    RowError,
+    UnifiedOrder,
+    money_digest,
+    parse_amount,
+    parse_platform_time,
+    raw_digest,
+    with_digest,
+)
+
+ACCOUNT = "7f2a3c1e-0000-4000-8000-000000000001"
+
+
+def _order(**changes) -> UnifiedOrder:
+    data = {
+        "source": {
+            "channel_account_id": ACCOUNT,
+            "external_order_id": "2411030ABC",
+            "origin": "file",
+            "observed_at": datetime(2026, 11, 3, 6, 0, tzinfo=UTC),
+        },
+        "status": "awaiting_shipment",
+        "placed_at": datetime(2026, 11, 3, 5, 0, tzinfo=UTC),
+        "fulfillment": {"kind": "platform_logistics", "carrier": "platform"},
+        "amounts": {"items_total": 300, "shipping_fee_buyer": 60, "order_total": 360},
+        "lines": [
+            {
+                "external_line_id": "1",
+                "seller_sku": "A001",
+                "name": "商品甲",
+                "quantity": Decimal("2"),
+                "unit_price_cents": 15000,
+            }
+        ],
+    }
+    data.update(changes)
+    return with_digest(UnifiedOrder.model_validate(data))
+
+
+def test_digest_ignores_observed_and_origin():
+    base = _order()
+    assert base.raw_digest == raw_digest(base) and len(base.raw_digest) == 64
+    moved = _order(
+        source={
+            "channel_account_id": ACCOUNT,
+            "external_order_id": "2411030ABC",
+            "origin": "api",
+            "observed_at": datetime(2026, 11, 5, 1, 0, tzinfo=UTC),
+        }
+    )
+    assert moved.raw_digest == base.raw_digest
+
+    line = base.lines[0].model_copy(update={"quantity": Decimal("3")})
+    changed = with_digest(base.model_copy(update={"lines": [line]}))
+    assert changed.raw_digest != base.raw_digest
+    assert money_digest(changed) != money_digest(base)
+
+    # Decimal 的寫法不影響雜湊
+    line = base.lines[0].model_copy(update={"quantity": Decimal("2.0")})
+    same = with_digest(base.model_copy(update={"lines": [line]}))
+    assert same.raw_digest == base.raw_digest
+    assert money_digest(same) == money_digest(base)
+    # 備註不影響金額雜湊，但內容雜湊會變
+    noted = with_digest(base.model_copy(update={"note": "請小心包裝"}))
+    assert noted.raw_digest != base.raw_digest
+    assert money_digest(noted) == money_digest(base)
+
+
+def test_amount_and_time_rules():
+    with pytest.raises(RowError) as caught:
+        parse_amount("199.5", row_no=18, field="order_total")
+    assert (caught.value.code, caught.value.row_no, caught.value.field) == (
+        "amount_not_integer",
+        18,
+        "order_total",
+    )
+    assert caught.value.params == {"value": "199.5"}
+    assert parse_amount("NT$1,234", row_no=1, field="order_total") == 1234
+    assert parse_amount("１２０.００", row_no=1, field="order_total") == 120
+    with pytest.raises(RowError) as bad:
+        parse_amount("免運", row_no=2, field="shipping_fee_buyer")
+    assert bad.value.code == "amount_invalid"
+
+    assert parse_platform_time("2026-11-03 14:20") == datetime(2026, 11, 3, 6, 20, tzinfo=UTC)
+    assert parse_platform_time("2026/11/3 14:20:05") == datetime(2026, 11, 3, 6, 20, 5, tzinfo=UTC)
+    assert parse_platform_time("2026-11-03T14:20:00+00:00") == datetime(
+        2026, 11, 3, 14, 20, tzinfo=UTC
+    )
+    with pytest.raises(ValueError):
+        parse_platform_time("昨天")
+
+
+def test_statuses():
+    assert set(STATUS_RANK) == set(ORDER_STATUSES) == set(STATUS_LABELS)
+    assert STATUS_LABELS["unknown"] == "無法辨識的平台狀態"
+    assert STATUS_RANK["shipped"] > STATUS_RANK["awaiting_shipment"]
+    with pytest.raises(ValueError):
+        _order(status="closed")
+    with pytest.raises(ValueError):
+        # 時間一定要有時區
+        _order(placed_at=datetime(2026, 11, 3, 5, 0))

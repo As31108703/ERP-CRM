@@ -286,6 +286,22 @@ def test_scope_missing(prod_app: TestClient, owner: User, prod_engine: Engine):
     assert _CALLS == []
 
 
+def test_module_gate(prod_app: TestClient, owner: User, prod_engine: Engine):
+    """子專案 5 Task 3 起 `channels` 有正式版 ModuleSpec：探針命令（宣告在 channels）受模組閘
+    管制，範本預設的公司有 channels 可以呼叫，拿掉 channels 後 403 module_disabled。"""
+    assert owner.company_id is not None
+    assert "channels" in owner.view()["modules"]
+    _, token = make_key(prod_engine, owner.company_id)
+    assert call(prod_app, token, key="gate-0001").status_code == 201
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE workspace SET modules = array_remove(modules, 'channels') WHERE id = :c"),
+            {"c": owner.company_id},
+        )
+    assert err(call(prod_app, token, key="gate-0002")) == (403, "module_disabled")
+    assert len(_CALLS) == 1
+
+
 # --- 收據 ------------------------------------------------------------------------------
 
 

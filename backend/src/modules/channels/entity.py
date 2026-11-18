@@ -1,0 +1,81 @@
+"""通路的資料列（migration `20261104000403_channels_core.sql`）。
+
+- `ChannelConnectionRow`：通路帳號一對一的附表；沒有資料列時視為 `file`、`active`。
+- `ChannelOrderRow`：一張平台訂單一列（`(workspace_id, channel_account_id, external_order_id)`
+  唯一）。
+- `ChannelOrderRevisionRow`：只能新增的修訂紀錄（資料庫 trigger 拒絕刪除，只允許改 `unified`）。
+"""
+
+import uuid
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import BigInteger, Column
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlmodel import Field, SQLModel
+
+from src.modules.erp.common.master import tz
+
+CONNECTIONS = ("file", "api")
+CONNECTION_STATUSES = ("active", "paused", "disconnected")
+DEFAULT_CONNECTION = "file"
+DEFAULT_STATUS = "active"
+
+
+class ChannelConnectionRow(SQLModel, table=True):
+    __tablename__ = "channel_connection"
+
+    workspace_id: uuid.UUID = Field(primary_key=True)
+    channel_account_id: uuid.UUID = Field(primary_key=True)
+    connection: str = DEFAULT_CONNECTION
+    status: str = DEFAULT_STATUS
+    authorized_until: datetime | None = tz(nullable=True)  # type: ignore[assignment]
+    last_synced_at: datetime | None = tz(nullable=True)  # type: ignore[assignment]
+    last_import_at: datetime | None = tz(nullable=True)  # type: ignore[assignment]
+    last_push_at: datetime | None = tz(nullable=True)  # type: ignore[assignment]
+    backoff_until: datetime | None = tz(nullable=True)  # type: ignore[assignment]
+    row_version: int = 1
+    updated_at: datetime = tz(nullable=False)  # type: ignore[assignment]
+
+
+class ChannelOrderRow(SQLModel, table=True):
+    __tablename__ = "channel_order"
+
+    workspace_id: uuid.UUID = Field(primary_key=True)
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    channel_account_id: uuid.UUID
+    external_order_id: str
+    status: str
+    status_raw: str | None = None
+    observed_at: datetime = tz(nullable=False)  # type: ignore[assignment]
+    raw_digest: str
+    unified: dict[str, Any] = Field(sa_column=Column(JSONB, nullable=False))
+    money_digest: str
+    sales_order_id: uuid.UUID | None = None
+    accepted_money_digest: str | None = None
+    attention: str | None = None
+    attention_params: dict[str, Any] = Field(
+        default_factory=dict, sa_column=Column(JSONB, nullable=False)
+    )
+    public_version: int = 0
+    pii_masked_at: datetime | None = tz(nullable=True)  # type: ignore[assignment]
+    row_version: int = 1
+    created_at: datetime = tz(nullable=False)  # type: ignore[assignment]
+    updated_at: datetime = tz(nullable=False)  # type: ignore[assignment]
+
+
+class ChannelOrderRevisionRow(SQLModel, table=True):
+    __tablename__ = "channel_order_revision"
+
+    id: int | None = Field(
+        default=None, sa_column=Column(BigInteger, primary_key=True, autoincrement=True)
+    )
+    workspace_id: uuid.UUID
+    channel_order_id: uuid.UUID
+    at: datetime = tz(nullable=False)  # type: ignore[assignment]
+    origin: str
+    raw_digest: str
+    status_before: str | None = None
+    status_after: str
+    unified: dict[str, Any] = Field(sa_column=Column(JSONB, nullable=False))
+    note: str | None = None
