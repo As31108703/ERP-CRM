@@ -201,3 +201,12 @@ def test_parse_settings_variants():
     [setting] = tracks.parse_settings(result, 6)
     assert (setting.header, setting.used_count, setting.status) == ("AB", 0, "not_enabled")
     assert tracks.parse_settings(result, 5) == []
+    # T13 M-7：沒有 UseStatus（缺欄位、空字串）時沒有狀態（可開立）；不認得的非空值才是 unknown
+    for raw, expected in ((None, None), ("", None), (" ", None), ("9", "unknown"), (2, "in_use")):
+        info = dict(result["InvoiceInfo"])
+        if raw is None:
+            info.pop("UseStatus")
+        else:
+            info["UseStatus"] = raw
+        [setting] = tracks.parse_settings({**result, "InvoiceInfo": info}, 6)
+        assert setting.status == expected, raw

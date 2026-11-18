@@ -13,6 +13,9 @@
   `vat_payable` 111。金額是 0 的列不寫；整張都是 0 時不產生傳票。`mixed_exempt` 為 true 時不產生
   傳票、回 None（畫面提示請以手動傳票記錄）。
 - 同一個交易存下進銷項媒體檔（`media_snapshot`；資料寫不進格式時 409 `vat_file_invalid`）。
+- 銷項來源提供 `filing_warnings`（`output_sources`）時，標記當下再檢查一次：有句子就放進寫入回應
+  的 `warnings`（`{code: "vat_filing_uncertain", label}`），只提醒、不擋（準備之後才出現的
+  「還沒確定是否已開出」也看得到；子專案 4 Task 13 c3）。
 
 **`reopen(ctx, period, reason)`**（`vat_period.reopen`，`accounting:reopen`）：狀態要是 `filed`；
 下一期已申報時 409 `vat_period_filed`（要先重開下一期）；沖回這一期還沒沖回的營業稅結轉傳票
@@ -32,7 +35,7 @@ from src.core import clock
 from src.core.problem import Problem
 from src.modules.erp.accounting.coa.service import RoleAccounts
 from src.modules.erp.accounting.vat import files as vat_files
-from src.modules.erp.accounting.vat import periods, vat_periods
+from src.modules.erp.accounting.vat import output_sources, periods, vat_periods
 from src.modules.erp.accounting.vat.vat_periods import FILED, OPEN, PREPARED
 from src.modules.erp.accounting.voucher import corrections, messages
 from src.modules.erp.accounting.voucher import service as voucher_service
@@ -284,7 +287,21 @@ def mark_filed_command(ctx: CommandContext, body: dict[str, Any], period_value: 
     filed_on = _filed_on(body.get("filed_on"))
     filing_ref = _filing_ref(body.get("filing_ref"))
     mark_filed(ctx, period, filed_on=filed_on, filing_ref=filing_ref)
+    _filing_warnings(ctx, company_id, period)
     return period
+
+
+FILING_UNCERTAIN = "vat_filing_uncertain"
+
+
+def _filing_warnings(ctx: CommandContext, company_id: uuid.UUID, period: str) -> None:
+    """標記已申報時再檢查一次銷項來源的提醒（只提醒，不擋）。"""
+    source = output_sources.for_company(ctx.db, company_id)
+    check = getattr(source, "filing_warnings", None) if source is not None else None
+    if check is None:
+        return
+    for sentence in check(ctx.db, company_id, period):
+        ctx.warnings.append({"code": FILING_UNCERTAIN, "label": sentence})
 
 
 def reopen_command(ctx: CommandContext, body: dict[str, Any], period_value: str) -> str:

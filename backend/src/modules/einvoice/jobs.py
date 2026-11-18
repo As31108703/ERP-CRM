@@ -43,6 +43,7 @@ from typing import Any
 from sqlmodel import Session, select
 
 from src.core import clock
+from src.core.problem import Problem
 from src.modules.einvoice import allowances, issuing, reconcile, voiding
 from src.modules.einvoice.entity import (
     EinvoiceAllowanceLineRow,
@@ -219,7 +220,8 @@ def issue_job(jctx: JobContext) -> None:
 
 def query_job(jctx: JobContext) -> None:
     """存證確認（Task 13 的 `einvoice.store_sweep` 排入）：payload 有 `allowance_id` 時查折讓，
-    否則查發票。查詢失敗不重試（下一個 30 分鐘時段的掃描會再排入），查到已上傳才寫入。"""
+    否則查發票。查詢失敗不重試（下一個 30 分鐘時段的掃描會再排入），查到已上傳才寫入。
+    沒有加值中心可用（設定或金鑰不存在）時直接結束，不重試。"""
     payload = jctx.job.payload
     company_id = uuid.UUID(str(payload["company_id"]))
     allowance_id = payload.get("allowance_id")
@@ -236,7 +238,11 @@ def query_job(jctx: JobContext) -> None:
             return
         if row is None and inv.status != "issued":
             return
-        provider = factory.get_provider(jctx.settings, db, company_id, environment="live")
+        try:
+            provider = factory.get_provider(jctx.settings, db, company_id, environment="live")
+        except (RuntimeError, Problem):
+            # 設定或金鑰不存在：重試也不會好，直接結束（下一個時段的掃描只排 live 的公司，T13 M-5）
+            return
         db.expunge_all()  # 保留已讀的值，結束讀取的交易後才呼叫加值中心
         db.rollback()
     try:

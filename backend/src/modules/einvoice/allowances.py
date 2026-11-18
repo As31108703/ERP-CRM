@@ -620,6 +620,7 @@ def record_issued(
     issued_on = taipei_date(result.issued_at)
     row.provider_allowance_no = result.provider_allowance_no or row.provider_allowance_no
     row.issued_at = result.issued_at
+    row.recorded_at = ctx.now
     row.period = invoice_period(issued_on)
     row.store_deadline_at = store_deadline(result.issued_at, inv.kind)  # type: ignore[arg-type]
     row.status = "issued"

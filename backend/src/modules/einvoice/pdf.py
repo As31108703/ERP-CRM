@@ -137,6 +137,11 @@ def _price(minor: int) -> str:
     return f"{Decimal(minor) / 100:,.2f}".rstrip("0").rstrip(".")
 
 
+def barcode_of(value: str) -> code39.Standard39:
+    """一維條碼（Code 39）：19 碼本身，不加檢查碼（reportlab 預設會加 mod-43 檢查碼，T13 I-2）。"""
+    return code39.Standard39(value, barHeight=8 * mm, barWidth=0.25 * mm, stop=1, checksum=0)
+
+
 def render_b2b_proof(
     inv: EinvoiceRow,
     lines: list[EinvoiceLineRow],
@@ -184,8 +189,10 @@ def render_b2b_proof(
     )
     head.setStyle(TableStyle([("FONTNAME", (0, 0), (-1, -1), font)]))
     story += [head, Spacer(1, 2 * mm)]
-    barcode = code39.Standard39(f["barcode"], barHeight=8 * mm, barWidth=0.25 * mm, stop=1)
-    story += [Table([["", barcode]], colWidths=[width * 0.6, width * 0.4]), Spacer(1, 3 * mm)]
+    story += [
+        Table([["", barcode_of(f["barcode"])]], colWidths=[width * 0.6, width * 0.4]),
+        Spacer(1, 3 * mm),
+    ]
     seller = (
         f"營業人蓋統一發票專用章　賣方：{f['seller_name']}　統一編號：{f['seller_tax_id']}　"
         f"地址：{f['seller_address']}　{STAMP_NOTE}"

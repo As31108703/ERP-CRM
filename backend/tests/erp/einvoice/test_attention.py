@@ -102,7 +102,7 @@ def test_store_overdue_and_sweep(einv_owner: EinvUser, monkeypatch: pytest.Monke
     o.login()
     o.ready_einvoice()
     _s1, rid1 = o.sell()
-    _s2, rid2 = o.sell()
+    shipment2, rid2 = o.sell()
     o.run_jobs()
     first, second = o.invoice_of(rid1), o.invoice_of(rid2)
     original = SimulatedProvider.query
@@ -354,3 +354,186 @@ def test_invoice_list_by_vat_period(einv_owner: EinvUser, monkeypatch: pytest.Mo
     assert error(o.get(f"{url}?vat_period=11511&period=11512")) == (422, "query_invalid")
     backlog = o.ok(o.get(f"{EINV}/backlog"))
     assert backlog["actions"] == {"send_held": True, "register_store_sales": True}
+
+
+def test_stored_invoice_voiding_not_overdue(einv_owner: EinvUser, monkeypatch: pytest.MonkeyPatch):
+    """T13 I-1：已存證的發票作廢卡住（void_pending）時，過了存證期限也不列「已超過存證期限」。"""
+    o = einv_owner
+    clk = PinnedClock(monkeypatch, tpe(2026, 11, 5))
+    o.login()
+    o.ready_einvoice()
+    shipment, rid = o.sell()
+    o.run_jobs()
+    inv = o.invoice_of(rid)
+    clk.set(tpe(2026, 11, 5, 11, 10), o)
+    sweep(o)
+    clk.set(tpe(2026, 11, 5, 11, 40), o)
+    sweep(o)
+    assert o.invoice(inv["id"])["status"] == "stored"
+
+    def down(self: SimulatedProvider, req: object) -> object:
+        raise ProviderError("retryable", "SIM_DOWN", "加值中心暫時無法連線")
+
+    monkeypatch.setattr(SimulatedProvider, "void", down)
+    o.return_shipment(shipment, "1")  # 同期全數退回：系統自動作廢
+    o.run_jobs()
+    voiding = o.invoice(inv["id"])
+    assert voiding["status"] == "void_pending" and voiding["stored_at"] is not None
+    clk.set(tpe(2026, 11, 9), o)
+    data = attention(o)
+    assert codes_of(data, inv["id"]) == [] and data["count"] == 0
+
+
+def test_late_confirmation_after_filing(einv_owner: EinvUser, monkeypatch: pytest.MonkeyPatch):
+    """T13 c3：送出後沒有確定結果的發票，標記已申報時提醒；申報之後才確認已開出、開立時間落在
+    已申報期別的，需要處理清單列出（再次申報後不再列）。"""
+    from types import SimpleNamespace
+
+    from src.modules.einvoice.vat_source import EInvoiceVatSource
+    from src.modules.erp.accounting.vat import filing
+
+    o = einv_owner
+    clk = PinnedClock(monkeypatch, tpe(2026, 11, 5))
+    o.login()
+    company = o.ready_einvoice()
+    original = SimulatedProvider.issue
+
+    def lost(self: SimulatedProvider, req: IssueRequest) -> IssueResult:
+        original(self, req)  # 加值中心開出了，回應卻沒有收到
+        raise ProviderError("ambiguous", "SIM_TIMEOUT", "加值中心沒有回應")
+
+    monkeypatch.setattr(SimulatedProvider, "issue", lost)
+    _s, rid = o.sell()
+    o.run_jobs()
+    inv = o.invoice_of(rid)
+    assert (inv["status"], inv["needs_query"]) == ("issuing", True)
+    monkeypatch.setattr(SimulatedProvider, "issue", original)
+
+    # 標記已申報時再檢查（只提醒）
+    with Session(o.engine) as db:
+        ctx = SimpleNamespace(db=db, warnings=[])
+        filing._filing_warnings(ctx, uuid.UUID(company), "11512")  # type: ignore[arg-type]
+    assert [w["code"] for w in ctx.warnings] == ["vat_filing_uncertain"]
+    assert ctx.warnings[0]["label"].startswith("本期有 1 張發票送出後還沒確定")
+
+    filed_at = tpe(2027, 1, 15)
+    with o.engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO acc_vat_period (company_id, period, cycle, status, result_json,"
+                " filed_on, filed_at, created_at, updated_at) VALUES (:c, '11512', 'bimonthly',"
+                " 'filed', '{}'::jsonb, '2027-01-15', :f, :f, :f)"
+            ),
+            {"c": company, "f": filed_at},
+        )
+    # 申報之後才查到已開出
+    clk.set(tpe(2027, 1, 20), o)
+    o.make_due()
+    o.run_jobs()
+    issued = o.invoice(inv["id"])
+    assert issued["status"] == "issued" and issued["recorded_at"] is not None
+    data = attention(o)
+    [item] = [i for i in data["items"] if i["code"] == "filed_period_changed"]
+    assert item["invoice_id"] == str(inv["id"])
+    assert item["title"] == (
+        f"發票 {issued['number']} 在營業稅已申報之後才確認已開出，已申報的 401 沒有包含它"
+    )
+    # 重新申報（申報時間晚於確認）後不再列出
+    with o.engine.begin() as conn:
+        conn.execute(
+            text("UPDATE acc_vat_period SET filed_at = :f WHERE company_id = :c"),
+            {"c": company, "f": tpe(2027, 1, 21)},
+        )
+    codes = [i["code"] for i in attention(o)["items"]]
+    assert "filed_period_changed" not in codes
+
+    # 折讓作廢沒有確定結果的也在申報前提醒（M-6）
+    clk.set(tpe(2026, 11, 6), o)
+    assert o.manual_allowance(inv["id"], 100).status_code == 200
+    o.run_jobs()
+    [row] = o.allowances_of(inv["id"])
+    with o.engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE einvoice_allowance SET last_error_code = 'allowance_void_unconfirmed'"
+                " WHERE id = :i"
+            ),
+            {"i": row["id"]},
+        )
+    with Session(o.engine) as db:
+        warnings = EInvoiceVatSource().filing_warnings(db, uuid.UUID(company), "11512")
+    assert any(w.startswith("本期有 1 張折讓單送出作廢後還沒確定") for w in warnings)
+
+
+def test_requests_carry_issue_api(einv_owner: EinvUser, monkeypatch: pytest.MonkeyPatch):
+    """T13 M-2：開立記下 API，之後的作廢、折讓、折讓作廢與存證查詢都帶 `issued_via`。"""
+    from dataclasses import replace
+
+    o = einv_owner
+    clk = PinnedClock(monkeypatch, tpe(2026, 11, 5))
+    o.login()
+    o.ready_einvoice()
+    seen: dict[str, list[object]] = {}
+    for name in ("void", "allowance", "void_allowance", "query"):
+        method = getattr(SimulatedProvider, name)
+
+        def capture(self: SimulatedProvider, req: object, _m=method, _n=name) -> object:
+            seen.setdefault(_n, []).append(req.issued_via)  # type: ignore[attr-defined]
+            return _m(self, req)
+
+        monkeypatch.setattr(SimulatedProvider, name, capture)
+    original = SimulatedProvider.issue
+    monkeypatch.setattr(
+        SimulatedProvider, "issue", lambda self, req: replace(original(self, req), api="b2c")
+    )
+    _s1, rid1 = o.sell()
+    shipment2, rid2 = o.sell()
+    o.run_jobs()
+    first, second = o.invoice_of(rid1), o.invoice_of(rid2)
+    [row] = o.rows("SELECT issue_api FROM einvoice WHERE id = :i", i=first["id"])
+    assert row["issue_api"] == "b2c"
+    assert o.manual_allowance(first["id"], 100).status_code == 200
+    o.run_jobs()
+    [allowance] = o.allowances_of(first["id"])
+    assert o.void_allowance(allowance["id"]).status_code == 200
+    o.run_jobs()
+    o.return_shipment(shipment2, "1")  # 同期全數退回：系統自動作廢
+    o.run_jobs()
+    assert o.invoice(second["id"])["status"] == "voided"
+    clk.set(tpe(2026, 11, 5, 11, 10), o)
+    sweep(o)
+    assert {name: set(values) for name, values in seen.items()} == {
+        "allowance": {"b2c"},
+        "void_allowance": {"b2c"},
+        "void": {"b2c"},
+        "query": {"b2c"},
+    }
+
+
+def test_sweep_only_live_capped_and_no_provider(
+    einv_owner: EinvUser, monkeypatch: pytest.MonkeyPatch
+):
+    """T13 c6、M-5：只掃 live 的公司、每次有上限；沒有加值中心可用時查詢直接結束、不重試。"""
+    from src.modules.einvoice.providers import factory
+
+    o = einv_owner
+    clk = PinnedClock(monkeypatch, tpe(2026, 11, 5))
+    o.login()
+    o.ready_einvoice()
+    o.sell()
+    o.sell()
+    o.run_jobs()
+    clk.set(tpe(2026, 11, 5, 11, 10), o)
+    o.set_einvoice(status="suspended")
+    sweep(o)
+    assert o.jobs_of("einvoice.query") == []
+    o.set_einvoice(status="live")
+    monkeypatch.setattr(reconcile, "SWEEP_BATCH", 1)
+
+    def missing(*_a: object, **_k: object) -> object:
+        raise RuntimeError("公司沒有電子發票設定（einvoice_setting）")
+
+    monkeypatch.setattr(factory, "get_provider", missing)
+    sweep(o)
+    [job] = o.jobs_of("einvoice.query")
+    assert (job["status"], job["attempts"]) == ("done", 1), job

@@ -77,6 +77,9 @@ def _missing(res: object) -> list[str]:
     """`detail.missing` 的鍵；每項都帶精靈步驟與說明（Task 13 附錄 9）。"""
     items = res.json()["error"]["detail"]["missing"]  # type: ignore[attr-defined]
     assert all(set(i) == {"key", "step", "label"} and i["label"] for i in items)
+    # 正式金鑰的表單在「啟用」那一步（T13 M-8）
+    steps = {i["key"]: i["step"] for i in items}
+    assert steps.get("live_credentials", "live") == "live"
     return [i["key"] for i in items]
 
 

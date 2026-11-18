@@ -31,7 +31,8 @@
   zero_tax_reason?, customs_clearance_mark?}`（`einvoice.fix_rejected`）。
 - `POST …/invoices/{id}/issue-draft {buyer_tax_id?, buyer_name?, buyer_email?, buyer_address?,
   remark?}`（`einvoice.draft.issue`）、`POST …/invoices/{id}/refresh-draft {}`
-  （`einvoice.draft.refresh`，裁定 R-34）。
+  （`einvoice.draft.refresh`，裁定 R-34）、`POST …/platform-requests/{request_id}/rebuild-draft {}`
+  （`einvoice.draft.rebuild`，彙總發票作廢或草稿撤回後依目前的結算單據重建，Task 13 c1）。
 - `POST /api/v1/einvoice/allowances/{id}/resolve {outcome: "issued"|"not_issued", reason,
   provider_allowance_no?, issued_on?}`（`einvoice.allowance.resolve`）、
   `POST …/allowances/{id}/resolve-void {outcome: "voided"|"not_voided", reason, voided_on?}`
@@ -41,7 +42,8 @@
 
 需要處理、首頁卡片與證明聯（Task 13；`einvoice:read`，規則見 `attention`、`pdf`）：
 - `GET /api/v1/einvoice/attention` → `{items: [{code, invoice_id, allowance_id, number,
-  source_doc_no, title, next_step, deadline_at}], count}`（`count` 是發票異常的不重複張數）。
+  source_doc_no, title, next_step, deadline_at, request_id, actions}], count}`（`count` 是發票
+  異常的不重複張數；`actions` 依角色計算，例如通路彙總的 `rebuild_draft`）。
 - `GET /api/v1/einvoice/summary` → `{status, status_label, headline, attention_count, held_count,
   current_period, current_period_label}`。
 - `GET /api/v1/einvoice/invoices/{id}/proof.pdf` → A4 證明聯；B2C 409 `not_b2b`；不是
@@ -117,6 +119,7 @@ from src.modules.einvoice.entity import (
     EinvoiceSettingRow,
 )
 from src.modules.einvoice.periods import TAIPEI, as_taipei, taipei_date
+from src.modules.erp.common import routes
 from src.platform import audit, commands, permissions
 from src.platform.commands import Command
 from src.platform.context import CommandContext
@@ -166,6 +169,8 @@ commands.register_production(
         "transition",
         label="依最新撥款資料更新彙總發票草稿",
     ),
+    # Task 13 c1
+    Command(drafts.REBUILD_ACTION, ISSUE, "create", label="重建彙總發票草稿"),
     Command(
         "einvoice.allowance.resolve",
         VOID,
@@ -447,6 +452,28 @@ def refresh_draft(ctx: CommandContext, body: dict[str, Any], rid: str, version: 
     inv = _invoice(ctx, rid, version)
     drafts.refresh(ctx, inv)
     return str(inv.id)
+
+
+@router.post("/platform-requests/{rid}/rebuild-draft", name=drafts.REBUILD_ACTION)
+def rebuild_draft(
+    rid: str,
+    request: Request,
+    raw: bytes = Depends(raw_body),
+    pipeline: CommandPipeline = Depends(get_pipeline),
+) -> MutationResponse:
+    """以發票請求 id 定位（請求只能新增、沒有版本），不需要 `If-Match-Record`；同一個請求以
+    鎖住請求列與「沒有有效發票」的檢查避免重複重建。"""
+
+    def handler(ctx: CommandContext, body: dict[str, Any]) -> str:
+        _only(body, set())
+        _company(ctx)
+        if not rid.isascii() or not rid.isdigit() or len(rid) > 18:
+            raise Problem(404, "doc_missing", drafts.MSG_NO_REQUEST)
+        return drafts.rebuild(ctx, int(rid))
+
+    return pipeline.mutate(
+        request, raw, action=drafts.REBUILD_ACTION, handler=handler, module=MODULE
+    )
 
 
 # --- 人工確認沒有確定結果的折讓（Task 7）-------------------------------------------------
@@ -777,7 +804,9 @@ def attention_list(ctx: CommandContext = Depends(company_read(READ))) -> dict[st
     company_id = _company(ctx)
     found = attention.items(ctx.db, company_id, ctx.now)
     return {
-        "items": [attention.item_out(item) for item in found],
+        "items": [
+            attention.item_out(item, lambda action: routes.may_run(ctx, action)) for item in found
+        ],
         "count": attention.distinct_count(found),
     }
 

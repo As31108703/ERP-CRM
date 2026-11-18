@@ -29,6 +29,13 @@
   同一個項目改成新的金額、新的項目新增；新版沒有的項目金額改成 0（「沒有要開的」，清單不列出），
   已登錄的提醒不動。
   草稿已經開出後要更正，改用折讓或作廢。
+- `rebuild(ctx, request_id)`（`einvoice.draft.rebuild`「重建彙總發票草稿」，Task 13 c1）：這個月的
+  彙總發票已作廢、草稿已撤回，或整筆都是平台加值中心開立（沒有草稿）時，`refresh` 無從套用。
+  這個命令以目前的結算單據重建：有更新的月結對帳單時先經 `channel_settlement.refresh` 更新結算
+  單據（同 `refresh`），沒有時用結算單據現在的內容；再建一張新的草稿（`build_from_content`，同
+  `accept`）並更新平台加值中心的提醒（同 `refresh`）。這個月還有有效的發票或草稿 → 409
+  `invoice_status`（改用 `refresh` 或折讓）；沒有作廢的發票、撥款資料也沒有更新 → 409
+  `draft_up_to_date`；新內容沒有要由系統開的金額時只更新提醒。發票請求本身不改（只能新增）。
 - `reminders(db, company_id, status)`：`GET /platform-reminders` 的資料，`text` 為「請到{平台}加值
   中心開立『{label}』{amount:,} 元的發票給{平台}，開完後在這裡登錄號碼」（平台名稱見
   `platforms`）。
@@ -67,6 +74,7 @@ from src.platform import audit
 from src.platform.context import CommandContext
 
 KIND = "platform_periodic"
+REBUILD_ACTION = "einvoice.draft.rebuild"
 SYSTEM = "system"
 VALUE_CENTER = "platform_value_center"
 DRAFT_REMARK = "對帳號碼 {statement_key}"
@@ -91,6 +99,10 @@ NOTE_NOTHING = "nothing_to_issue"
 # 提醒 id 的命名空間（uuid5；固定值，改了會找不到舊提醒）
 REMINDER_NAMESPACE = uuid.UUID("6f1d3c52-8a0e-4c47-9a53-2f4e6b1d7c90")
 MSG_OUTDATED = "撥款資料已經更新，請先按「依最新撥款資料更新」再確認開立"
+MSG_NO_REQUEST = "找不到這個月的通路彙總發票請求"
+MSG_REBUILD_LIVE = "這個月已經有有效的彙總發票或草稿，請改用「依最新撥款資料更新」或折讓"
+MSG_REBUILD_NOTHING = "這個月的彙總發票沒有作廢，撥款資料也沒有更新，不需要重建"
+_GONE = ("voided", "withdrawn", "cancelled")
 
 
 def not_live() -> Problem:
@@ -366,16 +378,22 @@ def refresh(ctx: CommandContext, inv: EinvoiceRow) -> None:
 
 def _refresh_reminders(ctx: CommandContext, inv: EinvoiceRow, content: dict[str, Any]) -> None:
     assert inv.request_id is not None
+    _update_reminders(ctx, inv.company_id, inv.request_id, content)
+
+
+def _update_reminders(
+    ctx: CommandContext, company_id: uuid.UUID, request_id: int, content: dict[str, Any]
+) -> None:
     items = {
-        reminder_id(inv.request_id, label, ordinal): (label, amount, ordinal)
+        reminder_id(request_id, label, ordinal): (label, amount, ordinal)
         for label, amount, ordinal in _value_center_items(content)
     }
     rows = list(
         ctx.db.execute(
             select(EinvoicePlatformReminderRow)
             .where(
-                EinvoicePlatformReminderRow.company_id == inv.company_id,
-                EinvoicePlatformReminderRow.request_id == inv.request_id,
+                EinvoicePlatformReminderRow.company_id == company_id,
+                EinvoicePlatformReminderRow.request_id == request_id,
             )
             .order_by(EinvoicePlatformReminderRow.id)  # type: ignore[arg-type]
             .with_for_update()
@@ -390,8 +408,80 @@ def _refresh_reminders(ctx: CommandContext, inv: EinvoiceRow, content: dict[str,
         ctx.db.add(row)
     for rid, item in items.items():
         if rid not in existing and item[1] > 0:
-            ctx.db.add(_reminder(inv.request_id, inv.company_id, item, ctx.now))
+            ctx.db.add(_reminder(request_id, company_id, item, ctx.now))
     ctx.db.flush()
+
+
+# --- 作廢或撤回後重建（Task 13 c1）--------------------------------------------------------
+
+
+def rebuild(ctx: CommandContext, request_id: int) -> str:
+    """見模組說明。回傳新草稿的 id；新內容沒有草稿時回傳請求 id。"""
+    from src.modules.erp.accounting.recon import channel_settlement, payouts
+
+    company_id = ctx.require_workspace().id
+    request = ctx.db.execute(
+        select(InvoiceRequestRow)
+        .where(
+            InvoiceRequestRow.company_id == company_id,
+            InvoiceRequestRow.id == request_id,
+            InvoiceRequestRow.kind == KIND,
+        )
+        .with_for_update()
+    ).scalar_one_or_none()
+    if request is None or request.status != "accepted":
+        raise Problem(404, "doc_missing", MSG_NO_REQUEST)
+    invs = list(
+        ctx.db.execute(
+            select(EinvoiceRow)
+            .where(EinvoiceRow.company_id == company_id, EinvoiceRow.request_id == request.id)
+            .order_by(EinvoiceRow.created_at, EinvoiceRow.id)  # type: ignore[arg-type]
+        ).scalars()
+    )
+    if any(inv.status not in _GONE for inv in invs):
+        raise invoice_status(MSG_REBUILD_LIVE)
+    settlement_id = _uuid(request.source_id)
+    row = channel_settlement.get(ctx.db, company_id, settlement_id) if settlement_id else None
+    if row is None:
+        raise Problem(404, "doc_missing", MSG_NO_SETTLEMENT)
+    statement = channel_settlement.newer_statement(ctx.db, row)
+    voided = any(inv.status == "voided" for inv in invs)
+    if statement is None and not voided:
+        raise Problem(409, "draft_up_to_date", MSG_REBUILD_NOTHING)
+    setting = ctx.db.get(EinvoiceSettingRow, company_id)
+    if setting is None:
+        raise not_live()
+    if statement is not None:
+        content = channel_settlement.refresh(ctx, row, statement)
+    else:
+        channel = payouts.channel_of(ctx.db, company_id, row.channel_account_id)
+        content = channel_settlement.content(ctx, channel, row.invoice_split, row.statement_key)
+    _update_reminders(ctx, company_id, request.id, content)
+    built = None
+    if content.get("lines"):
+        built = build_from_content(
+            ctx, _draft_content(content), setting, source_of(request), draft=True
+        )
+    result = str(request.id)
+    if built is not None:
+        invoice, lines = built
+        if content.get("statement_key"):
+            invoice.remark = DRAFT_REMARK.format(statement_key=content["statement_key"])
+        ctx.db.add(invoice)
+        ctx.db.flush()
+        _write_lines(ctx, invoice, lines)
+        result = str(invoice.id)
+    audit.note(
+        ctx,
+        target_kind="einvoice",
+        target_id=result,
+        changes={
+            "rebuilt_request_id": request.id,
+            "total_amount": built[0].total_amount if built is not None else 0,
+            "refreshed_from_statement_id": str(statement.id) if statement is not None else None,
+        },
+    )
+    return result
 
 
 # --- 提醒清單 -----------------------------------------------------------------------------

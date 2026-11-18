@@ -77,6 +77,17 @@ STATUS_AUTHORIZED = "authorized"
 # 不認得的 UseStatus：不當成可以開立（`entity.track_usable` 只認使用中與沒有狀態，T9 RM-1）
 STATUS_UNKNOWN = "unknown"
 ENABLE = 2
+
+
+def _status(raw: object) -> str | None:
+    """沒有 UseStatus（缺欄位或空字串）時 None（可開立，與以前相同）；只有不認得的非空值才是
+    `unknown`（T13 M-7）。"""
+    value = str(raw if raw is not None else "").strip()
+    if not value:
+        return None
+    return STATUSES.get(value, STATUS_UNKNOWN)
+
+
 ALL = 0
 BOOK = 50
 
@@ -169,7 +180,7 @@ def parse_settings(result: dict[str, Any], term: int) -> list[Setting]:
                 start=start,
                 end=end,
                 invoice_type=str(info.get("InvType") or "07").strip() or "07",
-                status=STATUSES.get(str(info.get("UseStatus") or "").strip(), STATUS_UNKNOWN),
+                status=_status(info.get("UseStatus")),
                 used_count=used,
             )
         )

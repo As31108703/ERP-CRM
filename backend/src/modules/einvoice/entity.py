@@ -171,6 +171,8 @@ class EinvoiceRow(SQLModel, table=True):
     reissued_to_id: uuid.UUID | None = None
     # 開出這張發票的加值中心 API（migration 000308；綠界 `b2c`／`b2b_storage`，模擬加值中心 None）
     issue_api: str | None = None
+    # 系統記下開立結果的時間（Task 13 c3；申報後才查到已開出的要提醒）
+    recorded_at: datetime | None = tz(nullable=True)  # type: ignore[assignment]
     created_by: uuid.UUID | None = None
     created_at: datetime = tz(nullable=False)  # type: ignore[assignment]
     updated_at: datetime = tz(nullable=False)  # type: ignore[assignment]
@@ -212,6 +214,7 @@ class EinvoiceAllowanceRow(SQLModel, table=True):
     status: str
     store_deadline_at: datetime | None = tz(nullable=True)  # type: ignore[assignment]
     stored_at: datetime | None = tz(nullable=True)  # type: ignore[assignment]
+    recorded_at: datetime | None = tz(nullable=True)  # type: ignore[assignment]
     needs_query: bool = False
     send_generation: int = 0
     attempts: int = 0

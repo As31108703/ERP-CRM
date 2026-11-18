@@ -195,6 +195,7 @@ def record_issued(ctx: CommandContext, inv: EinvoiceRow, result: IssueResult) ->
     inv.issued_at = result.issued_at
     inv.period = period
     inv.issue_api = result.api
+    inv.recorded_at = ctx.now
     inv.store_deadline_at = store_deadline(result.issued_at, inv.kind)  # type: ignore[arg-type]
     inv.void_deadline_at = void_deadline(period)
     inv.status = "issued"

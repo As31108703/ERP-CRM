@@ -338,3 +338,84 @@ def _late_voided(o: EinvUser, request_id: int, number: str) -> None:
         payload={"request_id": request_id, "invoice_no": number},
         key=_uuid.uuid4().hex,
     )
+
+
+def _rebuild(o: EinvUser, request_id: int) -> Any:
+    return o.post(f"{EINV}/platform-requests/{request_id}/rebuild-draft", {})
+
+
+def _attention_item(o: EinvUser, code: str) -> dict[str, Any]:
+    [item] = [i for i in o.ok(o.get(f"{EINV}/attention"))["items"] if i["code"] == code]
+    return item
+
+
+def test_rebuild_after_void(einv_owner: EinvUser):
+    """T13 c1：彙總發票作廢、這個月沒有有效發票 → 需要處理有「重建彙總發票草稿」，依目前的
+    結算單據重建草稿。"""
+    o = einv_owner
+    _v1, draft = _momo_draft(o, [("代收金額", 1050, "system")])
+    request = _request(o)
+    # 還有有效的草稿：不能重建
+    assert error(_rebuild(o, request["id"])) == (409, "invoice_status")
+    res = _issue_draft(o, draft["id"], {**BUYER, "buyer_tax_id": "12345675"})
+    assert res.status_code == 200, res.text
+    o.run_jobs()
+    res = o.void_invoice(draft["id"], {"reason": "開錯月份", "buyer_contacted": True})
+    assert res.status_code == 200, res.text
+    o.run_jobs()
+    item = _attention_item(o, "platform_voided")
+    assert (item["request_id"], item["actions"]) == (request["id"], {"rebuild_draft": True})
+    assert item["next_step"].startswith("按『重建彙總發票草稿』")
+    res = _rebuild(o, request["id"])
+    assert res.status_code == 200, res.text
+    new_id = res.json()["result"]
+    assert new_id != str(draft["id"])
+    fresh = o.invoice(new_id)
+    assert (fresh["status"], fresh["total_amount"], fresh["request_id"]) == (
+        "draft",
+        1050,
+        request["id"],
+    )
+    codes = [i["code"] for i in o.ok(o.get(f"{EINV}/attention"))["items"]]
+    assert "platform_voided" not in codes and "draft_waiting" in codes
+    # 已經有新的草稿：不能再重建
+    assert error(_rebuild(o, request["id"])) == (409, "invoice_status")
+    [audit] = o.rows("SELECT * FROM audit_log WHERE event = 'einvoice.draft.rebuild'")
+    assert audit["changes"]["rebuilt_request_id"] == request["id"]
+    # 不是這家公司的請求、或不是數字
+    assert error(_rebuild(o, request["id"] + 999)) == (404, "doc_missing")
+    assert error(o.post(f"{EINV}/platform-requests/abc/rebuild-draft", {})) == (404, "doc_missing")
+
+
+def test_rebuild_after_withdrawn_with_new_settlement(einv_owner: EinvUser):
+    """T13 c1：更新撥款資料讓草稿撤回後又有新的撥款資料 → 重建依最新的撥款資料。"""
+    o = einv_owner
+    _v1, draft = _momo_draft(
+        o, [("代收金額", 1050, "system"), ("點數", 100, "platform_value_center")]
+    )
+    request = _request(o)
+    momo = request["content"]["channel_account_id"]
+    # 第二版全部由平台加值中心開立：更新草稿後撤回
+    v2 = o.ingest_payout(_monthly(momo, "H101-202611", [("點數", 300, "platform_value_center")]))
+    assert o.payout_verb(v2, "redo", {}).status_code == 200
+    res = o.post(f"{INVOICES}/{draft['id']}/refresh-draft", {}, record_version=draft["row_version"])
+    assert res.status_code == 200, res.text
+    assert o.invoice(draft["id"])["status"] == "withdrawn"
+    # 撥款資料沒有再更新：沒有可以重建的
+    assert error(_rebuild(o, request["id"])) == (409, "draft_up_to_date")
+    # 第三版又有系統開立的金額
+    split = [("代收金額", 2100, "system"), ("點數", 50, "platform_value_center")]
+    v3 = o.ingest_payout(_monthly(momo, "H101-202611", split))
+    assert o.payout_verb(v3, "redo", {}).status_code == 200
+    item = _attention_item(o, "settlement_unapplied")
+    assert item["request_id"] == request["id"] and item["actions"] == {"rebuild_draft": True}
+    res = _rebuild(o, request["id"])
+    assert res.status_code == 200, res.text
+    fresh = o.invoice(res.json()["result"])
+    assert (fresh["status"], fresh["total_amount"]) == ("draft", 2100)
+    [settlement] = o.rows("SELECT * FROM acc_channel_settlement")
+    assert str(settlement["payout_statement_id"]) == v3
+    [reminder] = o.ok(o.get(f"{EINV}/platform-reminders"))["items"]
+    assert (reminder["label"], reminder["amount"]) == ("點數", 50)
+    codes = [i["code"] for i in o.ok(o.get(f"{EINV}/attention"))["items"]]
+    assert "settlement_unapplied" not in codes and "draft_waiting" in codes

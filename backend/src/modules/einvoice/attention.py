@@ -13,14 +13,19 @@
   {錯誤}。系統會繼續重試，也可以按『重試』」。
 - `deadline_near`：距離存證期限不到 24 小時、還沒存證；`store_overdue`：過了存證期限仍未存證（
   已開出的：「加值中心還沒把這張發票上傳到財政部，已超過存證期限。請聯絡綠界客服確認」）。
-  發票與折讓都看；暫停中（`held_reason`）的發票還沒開立，不看期限（開出時重算）。
+  發票與折讓都看；暫停中（`held_reason`）的發票還沒開立，不看期限（開出時重算）；已確認存證
+  （`stored_at`）的不看（作廢或註銷處理中的發票仍是 `void_pending`／`cancel_pending`，T13 I-1）。
 - `needs_manual_check`：送出後沒有確定結果（`issuing` + `needs_query`）而送出工作已經停止重試
   （工作 `dead` 或不存在）：系統無法自動復原（T3／T6 交接）。
 - `allowance_unconfirmed`、`allowance_void_unconfirmed`：折讓或折讓作廢沒有確定結果，等人到加值
   中心後台確認（Task 5、Task 7 的確認命令）。
 
+查詢只取可能有異常的列（條件寫在 SQL 裡，T13 I-3）：已存證、沒有錯誤的折讓與暫停中的發票不載入。
+
 **其他提醒**（不計入發票異常）：
 - `reconcile_mismatch`：最近一次每日字軌比對不符（`reconcile`），`title` 是比對的句子。
+- `reconcile_failed`：電子發票啟用中，最近一次比對之後有比對工作重試多次仍然失敗（`dead`）；
+  `reconcile_stale`：最近一次比對已經是 `STALE_DAYS` 天以前（T13 M-4）。
 - `track_low`：本期能開立的字軌少於一成（`tracks.period_stat`），每段字軌一項：「字軌 {track} 本期
   只剩 {remaining} 張，請向國稅局申請增加並在大平台取號」。
 - `held_not_live`：暫停送出的發票（設定還沒啟用、電子發票暫停、關閉自動開立），依原因各一項。
@@ -30,10 +35,16 @@
   accepted 卻沒有任何作廢或折讓紀錄（T5 複審）。
 - `platform_voided`：通路彙總發票已作廢、這個月沒有有效的發票開給平台（T7 RM-3）；
   `settlement_unapplied`：撥款資料已更新，但草稿已撤回、或整筆都是平台加值中心開立而沒有草稿，
-  系統無法套用新的撥款資料（T7 M-2）。
+  系統無法套用新的撥款資料（T7 M-2）。這兩項帶 `request_id`（通路彙總發票請求）與
+  `actions.rebuild_draft`（`einvoice.draft.rebuild`，依目前的撥款資料重建草稿，T13 c1）。
 - `store_skipped`：門市銷售單有稅別合計是負數而沒有登錄的發票（T10 M-5）。
 - `filed_period_changed`：已申報的營業稅期在申報之後才登錄（外部發票、門市補登）或撤回（門市
-  銷售單作廢）的發票（T10 c6、M-4）；記帳士重新開啟並再次申報後（申報時間晚於變動）不再列出。
+  銷售單作廢）的發票（T10 c6、M-4），以及申報之後才記下開立結果（`recorded_at`；送出後沒有確定
+  結果、之後才查到已開出）而開立時間落在已申報期別的系統發票與折讓（T13 c3）；記帳士重新開啟並
+  再次申報後（申報時間晚於變動）不再列出。
+
+每一項另有 `request_id`（只有通路彙總的兩項有值）與 `actions`（`{動作: 目前角色能不能執行}`，
+大部分是空的）。
 
 `count(db, company_id)`（記帳士待辦 `extra` 的「發票異常」，裁定 R-2）與 `summary(db, company_id,
 now)`（`GET /summary`：`{status, status_label, headline, attention_count, held_count,
@@ -44,12 +55,12 @@ current_period, current_period_label}`）。`status_label` 是首頁卡片的狀
 """
 
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import and_, or_, text
 from sqlmodel import Session, select
 
 from src.core import clock
@@ -115,6 +126,13 @@ ALLOWANCE_REJECTED_NEXT = "確認折讓內容後重新開立折讓單；由退�
 TRACK_LOW = "字軌 {track} 本期只剩 {remaining} 張，請向國稅局申請增加並在大平台取號"
 TRACK_LOW_NEXT = "取號後在『字軌』頁新增字軌區間"
 RECONCILE_NEXT = "請到綠界廠商後台核對字軌的已用張數，找出系統沒有記錄的發票"
+RECONCILE_FAILED = "每日發票比對重試多次仍然失敗，最近的比對結果可能不是最新的"
+RECONCILE_FAILED_NEXT = (
+    "請確認加值中心的金鑰與連線；系統明天 04:00 會再比對，持續失敗請聯絡系統管理員"
+)
+RECONCILE_STALE = "最近一次完成的每日發票比對是 {run_on}，之後沒有新的比對結果"
+RECONCILE_STALE_NEXT = "請確認電子發票設定與加值中心的連線；持續沒有比對請聯絡系統管理員"
+STALE_DAYS = 3
 HELD_TITLES = {
     "not_live": "有 {n} 張發票等電子發票啟用後才會送出",
     "suspended": "電子發票已暫停，有 {n} 張發票暫停送出",
@@ -134,19 +152,30 @@ RETURN_WAITING_NEXT = "先處理原發票；原發票開出後不必再做什麼
 RETURN_STUCK = "銷貨退回 {doc_no} 的原發票已開立，但系統沒有建立作廢或折讓"
 RETURN_STUCK_NEXT = "請在原發票按『折讓』手動開立，或聯絡系統管理員"
 PLATFORM_VOIDED = "通路彙總發票 {number} 已作廢，這個月還沒有開給平台的有效發票"
-PLATFORM_VOIDED_NEXT = "請以『手動開立』重新開給平台，並請記帳士確認營業稅的差異說明"
+PLATFORM_VOIDED_NEXT = (
+    "按『重建彙總發票草稿』依目前的撥款資料重建草稿後確認開立，並請記帳士確認營業稅的差異說明"
+)
 SETTLEMENT_WITHDRAWN = (
     "撥款資料已經更新，但這個月的通路彙總發票草稿已撤回，系統無法套用新的撥款資料"
 )
 SETTLEMENT_NO_DRAFT = (
     "撥款資料已經更新，但這個月沒有彙總發票草稿，平台加值中心的開立提醒仍是舊的金額"
 )
-SETTLEMENT_NEXT = "請依最新的撥款資料以『手動開立』或到平台加值中心開立，並請記帳士確認差異"
+SETTLEMENT_NEXT = (
+    "按『重建彙總發票草稿』依最新的撥款資料重建草稿與平台加值中心的開立提醒，並請記帳士確認差異"
+)
 STORE_SKIPPED = "門市銷售單 {doc_no} 的發票 {numbers} 有稅別合計是負數，系統沒有登錄"
 STORE_SKIPPED_NEXT = "請記帳士確認這幾張發票要怎麼申報，需要時以『外部發票』單張登錄"
 FILED_REGISTERED = "發票 {number} 在營業稅已申報之後才登錄，已申報的 401 沒有包含它"
 FILED_WITHDRAWN = "發票 {number} 在營業稅已申報之後才撤回（門市銷售單作廢），已申報的 401 仍包含它"
+FILED_CONFIRMED = "發票 {number} 在營業稅已申報之後才確認已開出，已申報的 401 沒有包含它"
+FILED_ALLOWANCE = (
+    "折讓單 {no}（發票 {number}）在營業稅已申報之後才確認已開出，已申報的 401 的退回及折讓沒有"
+    "包含它"
+)
 FILED_NEXT = "請記帳士重新開啟該期營業稅、重新準備並更正申報"
+# 項目上的動作 → 命令（`item_out` 依角色算 True／False）
+ACTIONS = {"rebuild_draft": drafts.REBUILD_ACTION}
 
 
 @dataclass
@@ -159,13 +188,16 @@ class AttentionItem:
     title: str
     next_step: str
     deadline_at: datetime | None
+    request_id: int | None = None
+    actions: tuple[str, ...] = ()
 
 
-def item_out(item: AttentionItem) -> dict[str, Any]:
+def item_out(item: AttentionItem, may_run: Callable[[str], bool] | None = None) -> dict[str, Any]:
     data = asdict(item)
     for key in ("invoice_id", "allowance_id"):
         data[key] = str(data[key]) if data[key] is not None else None
     data["deadline_at"] = clock.iso(item.deadline_at) if item.deadline_at is not None else None
+    data["actions"] = {key: may_run is not None and may_run(ACTIONS[key]) for key in item.actions}
     return data
 
 
@@ -229,13 +261,28 @@ def _dead_issue_jobs(db: Session, company_id: uuid.UUID, invs: list[EinvoiceRow]
 
 
 def _invoice_anomalies(db: Session, company_id: uuid.UUID, now: datetime) -> list[AttentionItem]:
+    e = EinvoiceRow
     invs = list(
         db.execute(
             select(EinvoiceRow)
             .where(
-                EinvoiceRow.company_id == company_id,
-                EinvoiceRow.origin == "system",
-                EinvoiceRow.status.in_(_DEADLINE_STATUSES),  # type: ignore[attr-defined]
+                e.company_id == company_id,
+                e.origin == "system",
+                e.status.in_(_DEADLINE_STATUSES),  # type: ignore[attr-defined]
+                or_(
+                    e.status == "rejected",
+                    e.needs_query.is_(True),  # type: ignore[attr-defined]
+                    and_(
+                        e.status.in_(_UNISSUED),  # type: ignore[attr-defined]
+                        e.number.is_(None),  # type: ignore[union-attr]
+                        e.attempts > RETRY_LIMIT,
+                    ),
+                    and_(
+                        e.held_reason.is_(None),  # type: ignore[union-attr]
+                        e.stored_at.is_(None),  # type: ignore[union-attr]
+                        e.store_deadline_at < now + NEAR,  # type: ignore[operator]
+                    ),
+                ),
             )
             .order_by(EinvoiceRow.created_at, EinvoiceRow.id)  # type: ignore[arg-type]
         ).scalars()
@@ -259,7 +306,7 @@ def _invoice_anomalies(db: Session, company_id: uuid.UUID, now: datetime) -> lis
             out.append(AttentionItem("retry_exceeded", *base, title, RETRY_NEXT, None))
         if str(inv.id) in stuck:
             out.append(AttentionItem("needs_manual_check", *base, MANUAL_TITLE, MANUAL_NEXT, None))
-        if inv.held_reason is None:
+        if inv.held_reason is None and inv.stored_at is None:
             item = _deadline_item(inv, inv.store_deadline_at, now, unissued)
             if item is not None:
                 out.append(item)
@@ -267,13 +314,26 @@ def _invoice_anomalies(db: Session, company_id: uuid.UUID, now: datetime) -> lis
 
 
 def _allowance_anomalies(db: Session, company_id: uuid.UUID, now: datetime) -> list[AttentionItem]:
+    a = EinvoiceAllowanceRow
     rows = db.execute(
         select(EinvoiceAllowanceRow, EinvoiceRow)
         .join(EinvoiceRow, EinvoiceRow.id == EinvoiceAllowanceRow.invoice_id)  # type: ignore[arg-type]
         .where(
-            EinvoiceAllowanceRow.company_id == company_id,
-            EinvoiceAllowanceRow.status.in_(  # type: ignore[attr-defined]
-                ("queued", "issuing", "issued", "stored", "rejected")
+            a.company_id == company_id,
+            or_(
+                and_(
+                    a.status == "rejected",
+                    a.last_error_code.is_distinct_from(alw.NOT_ISSUED),  # type: ignore[union-attr]
+                ),
+                and_(
+                    a.status.in_(_ALLOWANCE_DEADLINE),  # type: ignore[attr-defined]
+                    a.stored_at.is_(None),  # type: ignore[union-attr]
+                    a.store_deadline_at < now + NEAR,  # type: ignore[operator]
+                ),
+                and_(
+                    a.status.in_(alw.ISSUED_STATUSES),  # type: ignore[attr-defined]
+                    a.last_error_code == alw.VOID_UNCONFIRMED,
+                ),
             ),
         )
         .order_by(EinvoiceAllowanceRow.created_at, EinvoiceAllowanceRow.id)  # type: ignore[arg-type]
@@ -295,7 +355,7 @@ def _allowance_anomalies(db: Session, company_id: uuid.UUID, now: datetime) -> l
             )
         elif row.status == "rejected" and row.last_error_code != alw.NOT_ISSUED:
             out.append(AttentionItem("rejected", *ref, message, ALLOWANCE_REJECTED_NEXT, None))
-        if row.status in _ALLOWANCE_DEADLINE:
+        if row.status in _ALLOWANCE_DEADLINE and row.stored_at is None:
             item = _deadline_item(
                 inv,
                 row.store_deadline_at,
@@ -333,19 +393,67 @@ def count(db: Session, company_id: uuid.UUID | str) -> int:
 # --- 其他提醒 -------------------------------------------------------------------------------
 
 
-def _reconcile(db: Session, company_id: uuid.UUID) -> list[AttentionItem]:
+def _reconcile_health(
+    db: Session, company_id: uuid.UUID, latest: EinvoiceReconcileRunRow | None, now: datetime
+) -> list[AttentionItem]:
+    """比對工作失敗（dead）或比對結果太舊（T13 M-4）：只看啟用中的公司。"""
+    from src.modules.einvoice.reconcile import RECONCILE_KIND
+
+    setting = db.get(EinvoiceSettingRow, company_id)
+    if setting is None or setting.status != "live":
+        return []
+    since = latest.created_at if latest is not None else None
+    dead = db.execute(
+        text(
+            "SELECT 1 FROM bg_job WHERE company_id = :c AND kind = :k AND status = 'dead'"
+            " AND (CAST(:since AS timestamptz) IS NULL OR finished_at > :since) LIMIT 1"
+        ),
+        {"c": company_id, "k": RECONCILE_KIND, "since": since},
+    ).first()
+    if dead is not None:
+        return [
+            AttentionItem(
+                "reconcile_failed",
+                None,
+                None,
+                None,
+                None,
+                RECONCILE_FAILED,
+                RECONCILE_FAILED_NEXT,
+                None,
+            )
+        ]
+    if latest is not None and (taipei_date(now) - latest.run_on).days >= STALE_DAYS:
+        return [
+            AttentionItem(
+                "reconcile_stale",
+                None,
+                None,
+                None,
+                None,
+                RECONCILE_STALE.format(run_on=latest.run_on.isoformat()),
+                RECONCILE_STALE_NEXT,
+                None,
+            )
+        ]
+    return []
+
+
+def _reconcile(db: Session, company_id: uuid.UUID, now: datetime) -> list[AttentionItem]:
     latest = db.execute(
         select(EinvoiceReconcileRunRow)
         .where(EinvoiceReconcileRunRow.company_id == company_id)
         .order_by(EinvoiceReconcileRunRow.run_on.desc())  # type: ignore[attr-defined]
         .limit(1)
     ).scalar_one_or_none()
+    out = _reconcile_health(db, company_id, latest, now)
     if latest is None or latest.ok:
-        return []
+        return out
     sentences = [str(s) for s in (latest.detail or {}).get("mismatches") or []]
     title = "；".join(sentences) or "最近一次每日發票比對不符"
     return [
-        AttentionItem("reconcile_mismatch", None, None, None, None, title, RECONCILE_NEXT, None)
+        AttentionItem("reconcile_mismatch", None, None, None, None, title, RECONCILE_NEXT, None),
+        *out,
     ]
 
 
@@ -492,6 +600,8 @@ def _platform(db: Session, company_id: uuid.UUID) -> list[AttentionItem]:
                     PLATFORM_VOIDED.format(number=last.number or ""),
                     PLATFORM_VOIDED_NEXT,
                     None,
+                    request_id=int(request_id),
+                    actions=("rebuild_draft",),
                 )
             )
             continue
@@ -508,6 +618,8 @@ def _platform(db: Session, company_id: uuid.UUID) -> list[AttentionItem]:
                 SETTLEMENT_WITHDRAWN if withdrawn else SETTLEMENT_NO_DRAFT,
                 SETTLEMENT_NEXT,
                 None,
+                request_id=int(request_id),
+                actions=("rebuild_draft",),
             )
         )
     return out
@@ -614,7 +726,8 @@ def _store_skipped(db: Session, company_id: uuid.UUID) -> list[AttentionItem]:
 
 
 def _filed_changes(db: Session, company_id: uuid.UUID) -> list[AttentionItem]:
-    """已申報的營業稅期在申報之後才登錄或撤回的外部發票（T10 c6、M-4）。"""
+    """已申報的營業稅期在申報之後才登錄或撤回的外部發票（T10 c6、M-4），以及申報之後才記下
+    開立結果的系統發票與折讓（T13 c3）。"""
     if not _accounting(db, company_id):
         return []
     from src.modules.einvoice import adjust
@@ -671,6 +784,75 @@ def _filed_changes(db: Session, company_id: uuid.UUID) -> list[AttentionItem]:
                 None,
             )
         )
+    out.extend(_filed_late_records(db, company_id, filed, since, cycle))
+    return out
+
+
+def _filed_late_records(
+    db: Session,
+    company_id: uuid.UUID,
+    filed: dict[str, datetime],
+    since: datetime,
+    cycle: str,
+) -> list[AttentionItem]:
+    """申報之後才記下開立結果、開立時間落在已申報期別的系統發票與折讓（T13 c3）。"""
+    from src.modules.erp.accounting.vat import periods as vat_periods
+
+    def filed_before(issued_at: datetime | None, recorded_at: datetime | None) -> bool:
+        if issued_at is None or recorded_at is None:
+            return False
+        filed_at = filed.get(vat_periods.period_of(taipei_date(issued_at), cycle))
+        return filed_at is not None and recorded_at > filed_at
+
+    out: list[AttentionItem] = []
+    invs = db.execute(
+        select(EinvoiceRow)
+        .where(
+            EinvoiceRow.company_id == company_id,
+            EinvoiceRow.origin == "system",
+            EinvoiceRow.recorded_at > since,  # type: ignore[operator]
+            EinvoiceRow.status != "withdrawn",
+        )
+        .order_by(EinvoiceRow.issued_at, EinvoiceRow.number)  # type: ignore[arg-type]
+    ).scalars()
+    for inv in invs:
+        if filed_before(inv.issued_at, inv.recorded_at):
+            out.append(
+                AttentionItem(
+                    "filed_period_changed",
+                    inv.id,
+                    None,
+                    inv.number,
+                    inv.source_doc_no,
+                    FILED_CONFIRMED.format(number=inv.number or ""),
+                    FILED_NEXT,
+                    None,
+                )
+            )
+    rows = db.execute(
+        select(EinvoiceAllowanceRow, EinvoiceRow)
+        .join(EinvoiceRow, EinvoiceRow.id == EinvoiceAllowanceRow.invoice_id)  # type: ignore[arg-type]
+        .where(
+            EinvoiceAllowanceRow.company_id == company_id,
+            EinvoiceAllowanceRow.recorded_at > since,  # type: ignore[operator]
+            EinvoiceAllowanceRow.status.in_(alw.ISSUED_STATUSES),  # type: ignore[attr-defined]
+        )
+        .order_by(EinvoiceAllowanceRow.issued_at, EinvoiceAllowanceRow.allowance_number)  # type: ignore[arg-type]
+    ).all()
+    for row, inv in rows:
+        if filed_before(row.issued_at, row.recorded_at):
+            out.append(
+                AttentionItem(
+                    "filed_period_changed",
+                    inv.id,
+                    row.id,
+                    inv.number,
+                    inv.source_doc_no,
+                    FILED_ALLOWANCE.format(no=row.allowance_number, number=inv.number or ""),
+                    FILED_NEXT,
+                    None,
+                )
+            )
     return out
 
 
@@ -678,7 +860,7 @@ def items(db: Session, company_id: uuid.UUID | str, now: datetime) -> list[Atten
     cid = _cid(company_id)
     return [
         *anomalies(db, cid, now),
-        *_reconcile(db, cid),
+        *_reconcile(db, cid, now),
         *_track_low(db, cid, now),
         *_returns(db, cid),
         *_platform(db, cid),

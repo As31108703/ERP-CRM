@@ -3,6 +3,8 @@
 
 - `einvoice.store_sweep`（每 30 分鐘，`sweep`）：開立超過 1 小時、仍是 `issued`（還沒確認存證）的
   系統發票與折讓，各排入一筆 `einvoice.query`（`dedup_key` 含 30 分鐘時段，同一時段不重複排入）。
+  只看電子發票設定為 `live`、有啟用電子發票模組的公司；以部分索引（`status = 'issued'`）依開立
+  時間由舊到新取，每次發票與折讓各最多 `SWEEP_BATCH` 筆（T13 c6、M-5），其餘下一個時段再排。
   查到加值中心已上傳大平台時記為 `stored`、寫 `stored_at`（`jobs.query_job`）。作廢被退件回到
   `issued` 的發票與折讓（T5 M-5）也由這裡重新確認。
 - `einvoice.daily_reconcile`（每日 04:00，`schedule_reconcile`）：每家設定為 `live` 的公司排入一筆
@@ -12,7 +14,9 @@
   快照、比對每段字軌加值中心的已用張數（`used_count`）與系統內號碼落在該段的發票數（含作廢、
   註銷；不含外部登錄與撤回），寫一筆 `einvoice_reconcile_run`（同一天重跑時更新那一列）。
   不符時 `detail.mismatches` 是「加值中心顯示字軌 AB 已用 120 張，系統只有 118 張」這樣的句子，
-  「需要處理」清單列出最近一次不符的結果（`reconcile_mismatch`）。
+  「需要處理」清單列出最近一次不符的結果（`reconcile_mismatch`）。查加值中心之前先記下時間
+  （`snapshot_at`）：比對時開立時間晚於它的發票可能不在加值中心的快照裡，「系統只有」以全部計、
+  「系統卻有」只計快照之前開立的（T13 M-4，比對時剛好開出的發票不會被誤判）。
 """
 
 import uuid
@@ -42,6 +46,7 @@ RECONCILE_KIND = "einvoice.reconcile"
 ACTION_RECONCILE = "einvoice.job.reconcile"
 SWEEP_EVERY = timedelta(minutes=30)
 SWEEP_AFTER = timedelta(hours=1)
+SWEEP_BATCH = 500
 MSG_LESS = "加值中心顯示字軌 {track} 已用 {used} 張，系統只有 {count} 張"
 MSG_MORE = "加值中心顯示字軌 {track} 已用 {used} 張，系統卻有 {count} 張"
 
@@ -54,13 +59,18 @@ def _slot(now: datetime) -> str:
 
 # --- 存證確認 -------------------------------------------------------------------------------
 
+_LIVE = (
+    " AND EXISTS (SELECT 1 FROM einvoice_setting s JOIN workspace w ON w.id = s.company_id"
+    " WHERE s.company_id = t.company_id AND s.status = 'live' AND 'einvoice' = ANY(w.modules))"
+)
 _SWEEP_INVOICES = text(
-    "SELECT company_id, id FROM einvoice WHERE status = 'issued' AND origin = 'system'"
-    " AND number IS NOT NULL AND issued_at <= :before ORDER BY company_id, issued_at, id"
+    "SELECT t.company_id, t.id FROM einvoice t WHERE t.status = 'issued' AND t.origin = 'system'"
+    " AND t.number IS NOT NULL AND t.issued_at <= :before" + _LIVE + " ORDER BY t.issued_at, t.id"
+    " LIMIT :n"
 )
 _SWEEP_ALLOWANCES = text(
-    "SELECT company_id, id FROM einvoice_allowance WHERE status = 'issued'"
-    " AND issued_at <= :before ORDER BY company_id, issued_at, id"
+    "SELECT t.company_id, t.id FROM einvoice_allowance t WHERE t.status = 'issued'"
+    " AND t.issued_at <= :before" + _LIVE + " ORDER BY t.issued_at, t.id LIMIT :n"
 )
 
 
@@ -69,7 +79,7 @@ def sweep(engine: Any, now: datetime) -> int:
     slot = _slot(now)
     count = 0
     with Session(engine) as db:
-        params = {"before": now - SWEEP_AFTER}
+        params = {"before": now - SWEEP_AFTER, "n": SWEEP_BATCH}
         for company_id, invoice_id in db.execute(_SWEEP_INVOICES, params).all():
             inserted = jobs.insert_job(
                 db,
@@ -139,13 +149,16 @@ def periods_for(now: datetime) -> list[str]:
 
 
 _SYSTEM_COUNT = text(
-    "SELECT count(*) FROM einvoice WHERE company_id = :c AND period = :p AND origin = 'system'"
+    "SELECT count(*) AS total, count(*) FILTER (WHERE issued_at <= :at) AS before"
+    " FROM einvoice WHERE company_id = :c AND period = :p AND origin = 'system'"
     " AND status <> 'withdrawn' AND number IS NOT NULL AND left(number, 2) = :t"
     " AND CAST(substr(number, 3) AS integer) BETWEEN :s AND :e"
 )
 
 
-def compare(ctx: CommandContext, periods: list[str]) -> tuple[bool, dict[str, Any]]:
+def compare(
+    ctx: CommandContext, periods: list[str], snapshot_at: datetime
+) -> tuple[bool, dict[str, Any]]:
     company_id = ctx.require_workspace().id
     rows = list(
         ctx.db.execute(
@@ -168,18 +181,20 @@ def compare(ctx: CommandContext, periods: list[str]) -> tuple[bool, dict[str, An
     ranges: list[dict[str, Any]] = []
     mismatches: list[str] = []
     for row in rows:
-        system = int(
-            ctx.db.execute(
-                _SYSTEM_COUNT,
-                {
-                    "c": company_id,
-                    "p": row.period,
-                    "t": row.track,
-                    "s": row.start_no,
-                    "e": row.end_no,
-                },
-            ).scalar_one()
-        )
+        counted = ctx.db.execute(
+            _SYSTEM_COUNT,
+            {
+                "c": company_id,
+                "p": row.period,
+                "t": row.track,
+                "s": row.start_no,
+                "e": row.end_no,
+                "at": snapshot_at,
+            },
+        ).one()
+        total, before = int(counted.total), int(counted.before)
+        # 快照之後才開出的可能不在加值中心的已用張數裡（M-4）
+        system = total if total < row.used_count else min(total, max(before, row.used_count))
         ranges.append(
             {
                 "period": row.period,
@@ -196,15 +211,22 @@ def compare(ctx: CommandContext, periods: list[str]) -> tuple[bool, dict[str, An
                 name = f"{row.track}（{row.start_no:08d}–{row.end_no:08d}）"
             template = MSG_LESS if system < row.used_count else MSG_MORE
             mismatches.append(template.format(track=name, used=row.used_count, count=system))
-    detail = {"periods": periods, "ranges": ranges, "mismatches": mismatches}
+    detail = {
+        "periods": periods,
+        "snapshot_at": clock.iso(snapshot_at),
+        "ranges": ranges,
+        "mismatches": mismatches,
+    }
     return not mismatches, detail
 
 
-def record(ctx: CommandContext, prepared: tracks.PreparedSync, run_on: str) -> str:
+def record(
+    ctx: CommandContext, prepared: tracks.PreparedSync, run_on: str, snapshot_at: datetime
+) -> str:
     """系統命令 `einvoice.job.reconcile`：寫入字軌快照、比對、寫比對紀錄（同一天更新）。"""
     company_id = ctx.require_workspace().id
     tracks.record_sync(ctx, prepared)
-    ok, detail = compare(ctx, list(prepared.periods))
+    ok, detail = compare(ctx, list(prepared.periods), snapshot_at)
     stmt = insert(EinvoiceReconcileRunRow.__table__).values(  # type: ignore[attr-defined]
         company_id=company_id,
         run_on=date.fromisoformat(run_on),
@@ -228,11 +250,12 @@ def run_reconcile(jctx: JobContext) -> None:
     run_on = str(payload.get("run_on") or taipei_date(jctx.now).isoformat())
     periods = periods_for(jctx.now)
     provider = tracks._provider(jctx.engine, jctx.settings, company_id)
+    snapshot_at = clock.utcnow()
     prepared = tracks.PreparedSync(tuple(periods), tracks._fetch(provider, periods, jctx.settings))
     jctx.run_system(
         company_id=company_id,
         action=ACTION_RECONCILE,
-        handler=lambda ctx, _p: record(ctx, prepared, run_on),
+        handler=lambda ctx, _p: record(ctx, prepared, run_on, snapshot_at),
         payload={"run_on": run_on},
         key=f"{RECONCILE_KIND}:{run_on}:{jctx.job.id}:{jctx.job.attempts}",
     )

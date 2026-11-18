@@ -93,11 +93,11 @@ STEP_LABELS = {
 }
 TEST_CREDENTIALS = "test_credentials"
 LIVE_CREDENTIALS = "live_credentials"
-# 啟用與恢復缺的項目：鍵 → （精靈步驟鍵, 說明）。正式金鑰沒有獨立的精靈步驟，歸在「金鑰」那一步
+# 啟用與恢復缺的項目：鍵 → （精靈步驟鍵, 說明）。正式金鑰的表單在「啟用」那一步（T13 M-8）
 MISSING: dict[str, tuple[str, str]] = {
     "seller": ("seller", "賣方名稱、地址、負責人與電話"),
     TEST_CREDENTIALS: ("credentials", "測試環境的特店編號與金鑰，並完成測試環境連線測試"),
-    LIVE_CREDENTIALS: ("credentials", "正式環境的特店編號與金鑰，並完成正式環境連線測試"),
+    LIVE_CREDENTIALS: ("live", "正式環境的特店編號與金鑰，並完成正式環境連線測試"),
     "trial": ("trial", "B2C 與 B2B 各試開一張並作廢"),
     "confirm": ("live", "勾選確認啟用"),
 }
