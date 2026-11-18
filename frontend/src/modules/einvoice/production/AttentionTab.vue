@@ -4,7 +4,7 @@ import { RouterLink } from "vue-router";
 import type { EinvAttentionItem } from "../../../api/types";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import { erpErrorMessage } from "../../shared/production/errors";
-import { EINV_API, fetchAttention, invoicePath } from "./api";
+import { EINV_API, fetchAttention, fetchInvoice, invoicePath } from "./api";
 import { countdownText } from "./countdown";
 import "./einvoice.css";
 
@@ -13,6 +13,10 @@ import "./einvoice.css";
  * 原因與下一步都是後端的白話，照登；點號碼到發票明細處理。新的代碼（例如每日比對失敗）照樣只顯示這兩句。
  * 通路彙總發票作廢或草稿撤回時，後端的 `actions.rebuild_draft` 為 true 就顯示「重建彙總發票草稿」
  * （`POST /platform-requests/{request_id}/rebuild-draft {}`，不帶 `If-Match-Record`），結果照登。
+ * 作廢或註銷、折讓作廢的送出工作停住時，照後端的 `actions.retry_void`、`actions.retry_allowance_void` 顯示
+ * 「重新送出作廢」（`POST …/invoices/{id}/retry-void`、`…/allowances/{id}/retry-void`，`{}`）。這兩個命令要帶
+ * `If-Match-Record`，需要處理清單沒有版本號，所以送出前先讀一次發票明細取得發票或折讓單的 `row_version`。
+ * 不依代碼另寫說明：按鈕只看 `actions`，原因與下一步照登。失敗（例如 409 已經不卡了）照登後端訊息並重新讀取清單。
  */
 const emit = defineEmits<{ loaded: [count: number] }>();
 
@@ -36,6 +40,42 @@ async function rebuild(item: EinvAttentionItem, k: string): Promise<void> {
     return;
   }
   notice.value = "已重建彙總發票草稿，請到發票明細確認後開立。";
+  await load();
+}
+
+/** 重新送出作廢：先讀發票明細拿版本號（清單沒有），再送出。 */
+async function retryVoid(item: EinvAttentionItem, k: string, which: "invoice" | "allowance"): Promise<void> {
+  if (store.busy || !item.invoice_id) return;
+  notice.value = "";
+  failures.value = {};
+  let path: string;
+  let version: number;
+  try {
+    const d = await fetchInvoice(item.invoice_id);
+    if (which === "invoice") {
+      path = EINV_API.invoiceRetryVoid(d.id);
+      version = d.row_version;
+    } else {
+      const a = d.allowances.find((x) => x.id === item.allowance_id);
+      if (!a) {
+        failures.value = { [k]: "找不到這張折讓單，請重新整理後再試。" };
+        await load();
+        return;
+      }
+      path = EINV_API.allowanceRetryVoid(a.id);
+      version = a.row_version;
+    }
+  } catch (err) {
+    failures.value = { [k]: erpErrorMessage(err) };
+    return;
+  }
+  const res = await store.run("POST", path, {}, { recordVersion: version, localError: true });
+  if (res === null) {
+    failures.value = { [k]: store.lastError ? erpErrorMessage(store.lastError) : store.error };
+    await load();
+    return;
+  }
+  notice.value = "已重新送出作廢。";
   await load();
 }
 
@@ -81,6 +121,12 @@ defineExpose({ reload: load });
           <p v-if="item.deadline_at" class="einv-attention__due" data-testid="einv-attention-countdown">{{ countdownText(item.deadline_at, now) }}</p>
           <p v-if="item.actions?.rebuild_draft && item.request_id != null" class="ppage__actions">
             <button type="button" class="btn btn--sm btn--primary" :disabled="store.busy" data-testid="einv-attention-rebuild" @click="rebuild(item, key(item, i))">重建彙總發票草稿</button>
+          </p>
+          <p v-if="item.actions?.retry_void && item.invoice_id" class="ppage__actions">
+            <button type="button" class="btn btn--sm btn--primary" :disabled="store.busy" data-testid="einv-attention-retry-void" @click="retryVoid(item, key(item, i), 'invoice')">重新送出作廢</button>
+          </p>
+          <p v-if="item.actions?.retry_allowance_void && item.invoice_id && item.allowance_id" class="ppage__actions">
+            <button type="button" class="btn btn--sm btn--primary" :disabled="store.busy" data-testid="einv-attention-retry-allowance-void" @click="retryVoid(item, key(item, i), 'allowance')">重新送出折讓單作廢</button>
           </p>
           <p v-if="failures[key(item, i)]" class="ppage__error" role="alert" data-testid="einv-attention-error-item">{{ failures[key(item, i)] }}</p>
         </div>

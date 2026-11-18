@@ -14,6 +14,8 @@ export const EINV_API = {
   invoice: (id: string) => `${BASE}/invoices/${seg(id)}`,
   invoiceVerb: (id: string, verb: string) => `${BASE}/invoices/${seg(id)}/${verb}`,
   allowanceVerb: (id: string, verb: string) => `${BASE}/allowances/${seg(id)}/${verb}`,
+  invoiceRetryVoid: (id: string) => `${BASE}/invoices/${seg(id)}/retry-void`,
+  allowanceRetryVoid: (id: string) => `${BASE}/allowances/${seg(id)}/retry-void`,
   proofPdf: (id: string) => `${BASE}/invoices/${seg(id)}/proof.pdf`,
   attention: `${BASE}/attention`,
   bySource: `${BASE}/by-source`,

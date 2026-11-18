@@ -889,6 +889,119 @@ describe("einvoice invoices", () => {
     expect(optionCalls()).toBe(1);
   });
 
+  it("retry void on the invoice and on an allowance follows backend actions; 409 shown verbatim and reloads", async () => {
+    const AL = "22222222-bbbb-4bbb-8bbb-000000000009";
+    let stuck = true;
+    const allowance = {
+      id: AL,
+      allowance_number: "AL-202611-0009",
+      provider_allowance_no: null,
+      source_kind: "manual",
+      issued_at: "2026-11-05T10:00:00+08:00",
+      period: "11512",
+      tax_type_label: "應稅（後端）",
+      amount: 100,
+      tax_amount: 5,
+      total: 105,
+      reason: "瑕疵",
+      status: "void_pending",
+      status_label: "作廢中（後端）",
+      last_error: null,
+      row_version: 7,
+      actions: { void: false, resolve_issue: false, resolve_void: false, retry_void: true },
+    };
+    const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+    const fetchMock = stubApi(
+      einvBase({
+        [`${API}/invoices/${INV}`]: () => json(detail({ status: "voiding", status_label: "作廢中（後端）", allowances: [allowance], actions: actions({ retry_void: stuck }) })),
+        [`POST ${API}/invoices/${INV}/retry-void`]: () => {
+          stuck = false;
+          return json({ result: INV });
+        },
+        [`POST ${API}/allowances/${AL}/retry-void`]: () => json({ error: { code: "allowance_status", message: "這張折讓單的作廢沒有卡住（後端）" } }, 409),
+      }),
+    );
+    const { wrapper } = await mountApp(`/erp/einvoice/invoices/${INV}`);
+    await wrapper.get("[data-testid=einv-action-retry-void]").trigger("click");
+    await settle();
+    const calls = callsTo(fetchMock, `${API}/invoices/${INV}/retry-void`);
+    expect(calls).toHaveLength(1);
+    expect(bodyOf(calls[0])).toEqual({});
+    expect(header(calls[0], "If-Match-Record")).toBe("4");
+    expect(wrapper.get("[data-testid=einv-notice]").text()).toBe("已送出：重新送出作廢。");
+    // 重新讀取後照新的 actions，按鈕不見了
+    expect(wrapper.find("[data-testid=einv-action-retry-void]").exists()).toBe(false);
+
+    const gets = callsTo(fetchMock, `${API}/invoices/${INV}`, "GET").length;
+    await wrapper.get(`[data-testid=einv-allowance-retry-void-${AL}]`).trigger("click");
+    await settle();
+    const al = callsTo(fetchMock, `${API}/allowances/${AL}/retry-void`);
+    expect(al).toHaveLength(1);
+    expect(bodyOf(al[0])).toEqual({});
+    expect(header(al[0], "If-Match-Record")).toBe("7");
+    expect(wrapper.get("[data-testid=einv-error]").text()).toBe("這張折讓單的作廢沒有卡住（後端）");
+    expect(callsTo(fetchMock, `${API}/invoices/${INV}`, "GET")).toHaveLength(gets + 1);
+  });
+
+  it("attention retry void buttons follow actions and read the version from the detail", async () => {
+    const AL = "22222222-bbbb-4bbb-8bbb-000000000010";
+    const item = (code: string, over: Obj) => ({ code, invoice_id: INV, allowance_id: null, number: "ZZ00000001", source_doc_no: null, title: `${code} 的原因（後端）`, next_step: `${code} 的下一步（後端）`, deadline_at: null, request_id: null, actions: {}, ...over });
+    let open = true;
+    const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+    const fetchMock = stubApi(
+      einvBase({
+        [`${API}/attention`]: () =>
+          json({
+            items: open
+              ? [
+                  item("void_rejected", {}),
+                  item("void_stuck", { actions: { retry_void: true } }),
+                  item("allowance_void_stuck", { allowance_id: AL, actions: { retry_allowance_void: true } }),
+                ]
+              : [],
+            count: open ? 3 : 0,
+          }),
+        [`${API}/invoices/${INV}`]: detail({ row_version: 8, allowances: [{ id: AL, allowance_number: "AL-1", row_version: 3, actions: { void: false, resolve_issue: false, resolve_void: false, retry_void: true } }] }),
+        [`POST ${API}/invoices/${INV}/retry-void`]: () => json({ error: { code: "void_status", message: "這張發票的作廢沒有卡住（後端）" } }, 409),
+        [`POST ${API}/allowances/${AL}/retry-void`]: () => {
+          open = false;
+          return json({ result: AL });
+        },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/einvoice/invoices?tab=attention");
+    // 原因與下一步照登；按鈕只看 actions
+    const rejected = wrapper.get("[data-testid=einv-attention-void_rejected]");
+    expect(rejected.get("[data-testid=einv-attention-title]").text()).toBe("void_rejected 的原因（後端）");
+    expect(rejected.get("[data-testid=einv-attention-next]").text()).toBe("void_rejected 的下一步（後端）");
+    expect(rejected.find("button").exists()).toBe(false);
+    const stuck = wrapper.get("[data-testid=einv-attention-void_stuck]");
+    expect(stuck.get("[data-testid=einv-attention-title]").text()).toBe("void_stuck 的原因（後端）");
+    expect(stuck.find("[data-testid=einv-attention-retry-allowance-void]").exists()).toBe(false);
+
+    // 發票：版本號從明細讀，409 照登並重新讀取清單
+    const lists = fetchMock.mock.calls.filter((c) => c[0] === `${API}/attention`).length;
+    await stuck.get("[data-testid=einv-attention-retry-void]").trigger("click");
+    await settle();
+    const inv = callsTo(fetchMock, `${API}/invoices/${INV}/retry-void`);
+    expect(inv).toHaveLength(1);
+    expect(bodyOf(inv[0])).toEqual({});
+    expect(header(inv[0], "If-Match-Record")).toBe("8");
+    expect(wrapper.get("[data-testid=einv-attention-void_stuck]").get("[data-testid=einv-attention-error-item]").text()).toBe("這張發票的作廢沒有卡住（後端）");
+    expect(fetchMock.mock.calls.filter((c) => c[0] === `${API}/attention`)).toHaveLength(lists + 1);
+
+    // 折讓單：用折讓單自己的版本號
+    const allowanceItem = wrapper.get("[data-testid=einv-attention-allowance_void_stuck]");
+    expect(allowanceItem.find("[data-testid=einv-attention-retry-void]").exists()).toBe(false);
+    await allowanceItem.get("[data-testid=einv-attention-retry-allowance-void]").trigger("click");
+    await settle();
+    const al = callsTo(fetchMock, `${API}/allowances/${AL}/retry-void`);
+    expect(al).toHaveLength(1);
+    expect(header(al[0], "If-Match-Record")).toBe("3");
+    expect(wrapper.get("[data-testid=einv-attention-notice]").text()).toBe("已重新送出作廢。");
+    expect(wrapper.find("[data-testid=einv-attention-allowance_void_stuck]").exists()).toBe(false);
+  });
+
   it("invoice panel hidden without einvoice module", async () => {
     const fetchMock = stubApi(
       einvBase({
