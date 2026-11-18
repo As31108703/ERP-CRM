@@ -15,7 +15,6 @@ from src.modules.channels.adapters import base
 from src.modules.channels.adapters.base import BaseAdapter, ChannelAdapter, FileKind
 from src.modules.channels.unified import UnifiedOrder, with_digest
 from src.platform import pipeline
-from src.platform.context import CommandContext
 from tests.erp.einvoice.helpers import EinvUser
 from tests.erp.helpers import CHANNELS
 
@@ -71,6 +70,7 @@ class ChnUser(EinvUser):
     """正式模式的使用者，加上通路的操作。"""
 
     last_channel_account_id: str | None = None
+    last_outcome: Any = None
 
     def ready_channels(self, industry: str = "retail", **kw: Any) -> str:
         """建立公司（範本預設模組含 channels、logistics、developer、settlement_inbox，電子發票
@@ -163,23 +163,29 @@ class ChnUser(EinvUser):
         data = _merge(default, overrides)
         return with_digest(UnifiedOrder.model_validate(data))
 
-    def ingest(self, order: UnifiedOrder, key: str) -> pipeline.SystemResult:
-        """以系統身分執行 `channels.ingest_order`（Task 6 起可用）。"""
-        from src.modules.channels import ingest as ingest_module  # type: ignore[attr-defined]
+    def ingest(
+        self,
+        order: UnifiedOrder,
+        key: str | None = None,
+        *,
+        on_behalf_of: str | uuid.UUID | None = None,
+    ) -> pipeline.SystemResult:
+        """以系統身分執行 `channels.ingest_order`（Task 6）：handler 是內含 `order` 的閉包，
+        `payload` 只放識別用的鍵。這次執行的 `IngestOutcome` 存在 `last_outcome`（重送同一把
+        key 時是 None）。"""
+        from src.modules.channels import api as channels_api
 
-        def handler(ctx: CommandContext, payload: dict[str, Any]) -> str | None:
-            outcome = ingest_module.ingest(ctx, UnifiedOrder.model_validate(payload["order"]))
-            return str(outcome.channel_order_id)
-
-        return pipeline.run_system(
+        result, outcome = channels_api.run_ingest(
             self.engine,
             self.app_settings,
             company_id=uuid.UUID(self.company_id),
-            action="channels.ingest_order",
-            handler=handler,
-            payload={"order": order.model_dump(mode="json")},
-            key=key,
+            order=order,
+            source="test",
+            key=key or uuid.uuid4().hex,
+            on_behalf_of_account_id=uuid.UUID(str(on_behalf_of)) if on_behalf_of else None,
         )
+        self.last_outcome = outcome
+        return result
 
     # --- Task 3 ------------------------------------------------------------------------
 
@@ -206,3 +212,32 @@ class ChnUser(EinvUser):
             found = [a for a in self.channel_accounts() if a["channel_account_id"] == account_id]
             record_version = found[0]["row_version"] if found else 0
         return self.send(method, path, body or {}, record_version=record_version)
+
+    # --- Task 6 ------------------------------------------------------------------------
+
+    def channel_orders(self, **query: str) -> dict[str, Any]:
+        """`GET /channels/orders`（`query` 是篩選條件）。"""
+        params = "&".join(f"{k}={v}" for k, v in query.items())
+        return self.ok(self.get(f"{CHN}/orders" + (f"?{params}" if params else "")))
+
+    def channel_order(self, order_id: str) -> dict[str, Any]:
+        return self.ok(self.get(f"{CHN}/orders/{order_id}"))
+
+    def order_cmd(
+        self,
+        order_id: str,
+        verb: str,
+        body: dict[str, Any] | None = None,
+        *,
+        record_version: int | None = None,
+    ) -> Any:
+        """`POST /channels/orders/{id}/{rematch|resolve}`；沒給版本時取詳情目前的 `row_version`
+        （看不到時用 1）。"""
+        if record_version is None:
+            res = self.get(f"{CHN}/orders/{order_id}")
+            record_version = res.json()["row_version"] if res.status_code == 200 else 1
+        path = f"{CHN}/orders/{order_id}/{verb}"
+        return self.post(path, body or {}, record_version=record_version)
+
+    def attention_count(self) -> dict[str, Any]:
+        return self.ok(self.get(f"{CHN}/attention/count"))
