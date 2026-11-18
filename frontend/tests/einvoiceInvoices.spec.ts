@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { bodyOf, callsTo, header, mountApp, resetClient, settle, stubApi } from "./authHarness";
+import { hold } from "./quiet";
 import { docOut } from "./erpDocHarness";
 import { einvBase } from "./einvoiceHarness";
 import { countdownText } from "../src/modules/einvoice/production/countdown";
@@ -153,7 +154,7 @@ describe("einvoice invoices", () => {
     expect(wrapper.get("[data-testid=einv-tab-attention]").text()).toContain("（1）");
   });
 
-  it("void dialog explains allowance for previous period", async () => {
+  it("void dialog explains full allowance for previous period", async () => {
     const explanation = "這張發票是上一期的，不能作廢，系統會改開一張全額折讓單（後端）";
     const fetchMock = stubApi(
       einvBase({
@@ -170,6 +171,10 @@ describe("einvoice invoices", () => {
     const first = dialog.querySelector("p");
     expect(first?.getAttribute("data-testid")).toBe("einv-dialog-explanation");
     expect(first?.textContent).toBe(explanation);
+    // 標題寫明是開立全額折讓單，並說出剩餘可折讓額；不用自己填明細
+    expect(document.querySelector(".dialog, [role=dialog]")?.textContent).toContain("開立全額折讓單");
+    expect(document.querySelector("[data-testid=einv-dialog-remaining]")?.textContent).toContain("這張發票還能折讓 1,050 元（含稅）");
+    expect(document.querySelector("[data-testid=einv-allowance-rows]")).toBeNull();
     // 原因必填
     const submit = document.querySelector("[data-testid=einv-dialog-submit]") as HTMLButtonElement;
     expect(submit.disabled).toBe(true);
@@ -183,15 +188,10 @@ describe("einvoice invoices", () => {
     expect(callsTo(fetchMock, `${API}/invoices/${INV}/void`)).toHaveLength(0);
     const calls = callsTo(fetchMock, `${API}/invoices/${INV}/allowances`);
     expect(calls).toHaveLength(1);
-    expect(bodyOf(calls[0])).toEqual({
-      reason: "客戶要求取消",
-      lines: [
-        { description: "綠茶", qty: "1", unit_price_minor: 60000, tax_type: "1" },
-        { description: "紅茶", qty: "1", unit_price_minor: 45000, tax_type: "1" },
-      ],
-    });
+    // 明細由後端依剩餘可折讓額組（SP4 Task 13 的 `full: true`）
+    expect(bodyOf(calls[0])).toEqual({ reason: "客戶要求取消", full: true });
     expect(header(calls[0], "If-Match-Record")).toBe("4");
-    expect(wrapper.get("[data-testid=einv-notice]").text()).toContain("作廢發票");
+    expect(wrapper.get("[data-testid=einv-notice]").text()).toBe("已送出：開立全額折讓單。");
   });
 
   it("b2b void requires buyer contacted", async () => {
@@ -338,15 +338,16 @@ describe("einvoice invoices", () => {
 
   it("shipment page shows invoice panel and platform label", async () => {
     const bySource = (kind: string, id: string) => `${API}/by-source?source_kind=${kind}&source_id=${id}`;
-    stubApi(
+    const fetchMock = stubApi(
       einvBase({
         "/api/v1/sales/shipments/s1": docOut("sal_shipment", "s1", { status: "posted", invoice_by: "merchant", order_id: null }),
         [bySource("shipment", "s1")]: { items: [{ invoice_id: INV, number: "AB12345678", status: "issued", status_label: "已開立", issued_on: "2026-11-05" }] },
-        "/api/v1/sales/shipments/s2": docOut("sal_shipment", "s2", { status: "posted", invoice_by: "platform_periodic", order_id: "o2" }),
+        "/api/v1/sales/shipments/s2": docOut("sal_shipment", "s2", { status: "posted", invoice_by: "platform_periodic", order_id: "o2", channel_account_id: "ch1", doc_date: "2026-11-06" }),
         [bySource("shipment", "s2")]: { items: [] },
         "/api/v1/sales/sales-orders/o2": docOut("sal_order", "o2", { status: "confirmed", invoice_by: "platform_periodic", channel_account_id: "ch1", channel_order_no: "M123", doc_date: "2026-11-05" }),
         [bySource("sales_order", "o2")]: { items: [] },
         [`${API}/responsibility?channel_account_id=ch1&at=2026-11-05`]: { responsibility: "platform_periodic", responsibility_label: "平台開給消費者（後端）", issuer_label: "由momo開立，不需要你開" },
+        [`${API}/responsibility?channel_account_id=ch1&at=2026-11-06`]: { responsibility: "platform_periodic", responsibility_label: "平台開給消費者（後端）", issuer_label: "由momo開立，不需要你開（出貨單）" },
       }),
     );
     const { wrapper, router } = await mountApp("/erp/sales/shipments/s1");
@@ -360,10 +361,140 @@ describe("einvoice invoices", () => {
     await settle();
     expect(wrapper.get("[data-testid=invoice-panel-issuer]").text()).toBe("由momo開立，不需要你開");
 
-    // momo 訂單的出貨單：從訂單找到通路帳號
+    // momo 訂單的出貨單：通路帳號由出貨單自己帶（SP4 Task 13），不再多讀一次訂單
+    const orderReads = callsTo(fetchMock, "/api/v1/sales/sales-orders/o2", "GET").length;
     await router.push("/erp/sales/shipments/s2");
     await settle();
-    expect(wrapper.get("[data-testid=invoice-panel-issuer]").text()).toBe("由momo開立，不需要你開");
+    expect(wrapper.get("[data-testid=invoice-panel-issuer]").text()).toBe("由momo開立，不需要你開（出貨單）");
+    expect(callsTo(fetchMock, "/api/v1/sales/sales-orders/o2", "GET")).toHaveLength(orderReads);
+  });
+
+  it("automatic void warning and source come from backend", async () => {
+    stubApi(
+      einvBase({
+        [`${API}/invoices/${INV}`]: detail({
+          kind: "b2b",
+          buyer_tax_id: "12345675",
+          status: "voided",
+          status_label: "已作廢（後端）",
+          warnings: [{ code: "b2b_contact_buyer", label: "這張有統編的發票因銷貨退回自動作廢，請聯絡買方（後端）" }],
+          voids: [{ id: "v1", kind: "void", kind_label: "作廢（後端）", source: "return", source_label: "銷貨退回自動作廢（後端）", reason: "整筆退貨", status: "done", status_label: "已完成（後端）", done_at: "2026-11-06T10:00:00+08:00", last_error: null }],
+        }),
+      }),
+    );
+    const { wrapper } = await mountApp(`/erp/einvoice/invoices/${INV}`);
+    expect(wrapper.get("[data-testid=einv-warnings]").text()).toBe("這張有統編的發票因銷貨退回自動作廢，請聯絡買方（後端）");
+    expect(wrapper.get("[data-testid=einv-void-source]").text()).toBe("銷貨退回自動作廢（後端）");
+    // 前端不再依狀態自己加提醒
+    expect(wrapper.find("[data-testid=einv-b2b-contact]").exists()).toBe(false);
+    // 有統編的品項金額是未稅
+    expect(wrapper.get("[data-testid=einv-lines-amount-head]").text()).toBe("金額（元，未稅）");
+  });
+
+  it("allowance amounts are whole yuan and line column says tax included", async () => {
+    const fetchMock = stubApi(
+      einvBase({
+        [`${API}/invoices/${INV}`]: detail({ actions: actions({ allowance: { allowed: true, remaining: 1050 } }) }),
+        [`POST ${API}/invoices/${INV}/allowances`]: { result: "al1" },
+      }),
+    );
+    const { wrapper } = await mountApp(`/erp/einvoice/invoices/${INV}`);
+    expect(wrapper.get("[data-testid=einv-lines-amount-head]").text()).toBe("金額（元，含稅）");
+    await wrapper.get("[data-testid=einv-action-allowance]").trigger("click");
+    await settle();
+    expect(document.querySelector("[data-testid=einv-dialog-explanation]")?.textContent).toContain("這張發票還能折讓 1,050 元（含稅）");
+    const set = (id: string, value: string) => {
+      const el = document.querySelector(`[data-testid=${id}]`) as HTMLInputElement;
+      el.value = value;
+      el.dispatchEvent(new Event("input"));
+    };
+    set("einv-dialog-reason", "瑕疵");
+    set("einv-allowance-amount-0", "10.5");
+    await settle();
+    const submit = document.querySelector("[data-testid=einv-dialog-submit]") as HTMLButtonElement;
+    submit.click();
+    await settle();
+    expect(document.querySelector("[data-testid=einv-dialog-error]")?.textContent).toBe("第 1 列的金額請填大於 0 的整數元。");
+    expect(callsTo(fetchMock, `${API}/invoices/${INV}/allowances`)).toHaveLength(0);
+    set("einv-allowance-amount-0", "100");
+    await settle();
+    submit.click();
+    await settle();
+    const calls = callsTo(fetchMock, `${API}/invoices/${INV}/allowances`);
+    expect(calls).toHaveLength(1);
+    expect(bodyOf(calls[0])).toEqual({ reason: "瑕疵", lines: [{ description: "綠茶", qty: "1", unit_price_minor: 10000, tax_type: "1" }] });
+  });
+
+  it("proof download ignores a second click while downloading", async () => {
+    vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: vi.fn(() => "blob:proof"), revokeObjectURL: vi.fn() }));
+    let release = () => {};
+    const gate = hold(new Promise<void>((r) => (release = r)));
+    const fetchMock = stubApi(
+      einvBase({
+        [`${API}/invoices/${INV}`]: detail({ kind: "b2b", buyer_tax_id: "12345675", actions: actions({ proof_pdf: true }) }),
+        [`${API}/invoices/${INV}/proof.pdf`]: async () => {
+          await gate;
+          return new Response(new Blob(["%PDF-1.4"]), { status: 200, headers: { "Content-Type": "application/pdf" } });
+        },
+      }),
+    );
+    const { wrapper } = await mountApp(`/erp/einvoice/invoices/${INV}`);
+    const button = wrapper.get("[data-testid=einv-action-proof]");
+    await button.trigger("click");
+    await settle();
+    expect((button.element as HTMLButtonElement).disabled).toBe(true);
+    await button.trigger("click");
+    release();
+    await settle();
+    expect(fetchMock.mock.calls.filter((c) => c[0] === `${API}/invoices/${INV}/proof.pdf`)).toHaveLength(1);
+    expect((button.element as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("attention count shows before opening the tab", async () => {
+    const fetchMock = stubApi(
+      einvBase({
+        [`${API}/invoices`]: { items: [listItem()], next_cursor: null },
+        [`${API}/summary`]: { status: "live", attention_count: 3, held_count: 0, current_period: "11512" },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/einvoice/invoices");
+    expect(wrapper.get("[data-testid=einv-tab-attention]").text()).toBe("需要處理（3）");
+    expect(fetchMock.mock.calls.some((c) => c[0] === `${API}/attention`)).toBe(false);
+  });
+
+  it("search keeps applied text for more and resets the cursor", async () => {
+    const fetchMock = stubApi(
+      einvBase({
+        [`${API}/invoices`]: { items: [listItem()], next_cursor: "c1" },
+        [`${API}/invoices?cursor=c1`]: { items: [listItem({ id: "x2", number: "ZZ00000002" })], next_cursor: null },
+        [`${API}/invoices?q=ZZ9`]: { items: [], next_cursor: null },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/einvoice/invoices");
+    // 改了搜尋字但還沒按查詢：載入更多仍用原本的條件
+    await wrapper.get("[data-testid=einv-q]").setValue("ZZ9");
+    await wrapper.get("[data-testid=einv-more]").trigger("click");
+    await settle();
+    expect(fetchMock.mock.calls.some((c) => c[0] === `${API}/invoices?q=ZZ9&cursor=c1`)).toBe(false);
+    expect(wrapper.findAll("[data-testid=einv-row]")).toHaveLength(2);
+    // 按查詢：從第一頁重新讀，沒有結果時說找不到
+    await wrapper.get("form[role=search]").trigger("submit");
+    await settle();
+    expect(fetchMock.mock.calls.some((c) => c[0] === `${API}/invoices?q=ZZ9`)).toBe(true);
+    expect(wrapper.get("[data-testid=einv-empty]").text()).toBe("找不到符合的發票。");
+    expect(wrapper.find("[data-testid=einv-more]").exists()).toBe(false);
+  });
+
+  it("current period from the url is not listed twice", async () => {
+    const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Taipei", year: "numeric", month: "numeric" }).formatToParts(new Date());
+    const month = Number(parts.find((p) => p.type === "month")?.value);
+    const current = `${Number(parts.find((p) => p.type === "year")?.value) - 1911}${String(month % 2 ? month + 1 : month).padStart(2, "0")}`;
+    const fetchMock = stubApi(einvBase({ [`${API}/invoices`]: { items: [], next_cursor: null } }));
+    const { wrapper } = await mountApp(`/erp/einvoice/invoices?period=${current}`);
+    const select = wrapper.get("[data-testid=einv-period]").element as HTMLSelectElement;
+    expect(select.value).toBe("");
+    expect([...select.options].filter((o) => o.value === current)).toHaveLength(0);
+    expect(fetchMock.mock.calls.some((c) => c[0] === `${API}/invoices`)).toBe(true);
   });
 
   it("invoice panel hidden without einvoice module", async () => {

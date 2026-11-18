@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
 import { RouterLink } from "vue-router";
-import { get } from "../../../api/client";
 import type { EinvStatusView } from "../../../api/types";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import { erpErrorMessage } from "../../shared/production/errors";
@@ -10,7 +9,7 @@ import { fetchBySource, fetchResponsibility, invoicePath } from "./api";
 /**
  * 單據（出貨單、訂單）上的電子發票：每張發票的號碼與狀態（後端的 `status_label`），點號碼到發票明細。
  * 這張單據沒有發票、而且訂單的 `invoice_by` 不是 `merchant`（通路開立）時，顯示後端的 `issuer_label`
- * （例如「由momo開立，不需要你開」）。通路帳號取自訂單；出貨單只知道訂單 id 時先讀訂單。
+ * （例如「由momo開立，不需要你開」）。通路帳號由單據自己的輸出帶來（訂單與出貨單都有 `channel_account_id`）。
  * 公司沒有啟用電子發票模組、或沒有 `einvoice:read` 時不顯示。
  */
 const props = defineProps<{
@@ -18,10 +17,9 @@ const props = defineProps<{
   sourceId: string;
   /** 單據的 `invoice_by`（`merchant` 是自己開）。 */
   invoiceBy?: string | null;
-  /** 訂單的通路帳號；沒給時用 `orderId` 讀訂單。 */
+  /** 單據的通路帳號（不是通路訂單時沒有）。 */
   channelAccountId?: string | null;
-  orderId?: string | null;
-  /** 通路責任的判斷時間（訂單日期）；沒給時是現在。 */
+  /** 通路責任的判斷時間（單據日期）；沒給時是現在。 */
   at?: string | null;
   /** 沒有發票、也不是通路開立時整塊不顯示（例如訂單：發票通常開在出貨單上）。 */
   hideEmpty?: boolean;
@@ -39,13 +37,6 @@ const loaded = ref(false);
 const error = ref("");
 let seq = 0;
 
-async function channelOf(): Promise<{ id: string | null; at: string | null }> {
-  if (props.channelAccountId) return { id: props.channelAccountId, at: props.at ?? null };
-  if (!props.orderId) return { id: null, at: null };
-  const order = await get<{ channel_account_id?: string | null; doc_date?: string | null }>(`/api/v1/sales/sales-orders/${encodeURIComponent(props.orderId)}`);
-  return { id: order.channel_account_id ?? null, at: props.at ?? order.doc_date ?? null };
-}
-
 async function load(): Promise<void> {
   if (!enabled.value || !props.sourceId) return;
   const mine = ++seq;
@@ -55,12 +46,9 @@ async function load(): Promise<void> {
     const views = await fetchBySource(props.sourceKind, props.sourceId);
     if (mine !== seq) return;
     items.value = views;
-    if (!views.length && props.invoiceBy && props.invoiceBy !== "merchant") {
-      const channel = await channelOf();
-      if (channel.id) {
-        const res = await fetchResponsibility(channel.id, channel.at);
-        if (mine === seq) issuer.value = res.issuer_label;
-      }
+    if (!views.length && props.invoiceBy && props.invoiceBy !== "merchant" && props.channelAccountId) {
+      const res = await fetchResponsibility(props.channelAccountId, props.at ?? null);
+      if (mine === seq) issuer.value = res.issuer_label;
     }
   } catch (err) {
     if (mine === seq) error.value = erpErrorMessage(err);
@@ -69,7 +57,7 @@ async function load(): Promise<void> {
   }
 }
 
-watch(() => [props.sourceKind, props.sourceId, props.invoiceBy, props.channelAccountId, props.orderId, enabled.value], () => void load());
+watch(() => [props.sourceKind, props.sourceId, props.invoiceBy, props.channelAccountId, props.at, enabled.value], () => void load());
 onMounted(() => void load());
 </script>
 

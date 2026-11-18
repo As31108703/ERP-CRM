@@ -23,6 +23,12 @@ import "./money/money.css";
  */
 const route = useRoute();
 const store = useWorkspaceStore();
+/** 銷項那一步連到這一期的發票清單（SP4 Task 14；公司有電子發票模組、看得到發票時才有）。 */
+const invoicesLink = computed(() => {
+  const view = store.companyView;
+  if (!view?.modules.includes("einvoice") || !view.permissions.includes("einvoice:read") || !period.value) return null;
+  return `/erp/einvoice/invoices?period=${encodeURIComponent(period.value)}`;
+});
 
 const period = computed(() => (typeof route.params.period === "string" ? route.params.period : ""));
 
@@ -234,6 +240,7 @@ const vatPath = (p: string) => `/erp/accounting/vat/${encodeURIComponent(p)}`;
           <template #step="{ step }">
             <p v-for="n in noticesOf(step.key)" :key="n" class="money-note" :data-testid="`vat-notice-${step.key}`">{{ n }}</p>
             <AccTableView v-if="data.tables?.[step.key]" :table="data.tables[step.key]" :testid="`vat-table-${step.key}`" />
+            <p v-if="step.key === 'output' && invoicesLink"><RouterLink :to="invoicesLink" class="btn btn--sm" data-testid="vat-invoices-link">看這一期開出的發票</RouterLink></p>
 
             <ul v-if="step.key === 'differences' && data.differences.length" class="ppage__list" data-testid="vat-differences">
               <li v-for="(d, i) in data.differences" :key="i" class="ppage__row" data-testid="vat-difference">

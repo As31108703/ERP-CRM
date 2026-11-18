@@ -429,3 +429,24 @@ describe("input invoices", () => {
     expect(body.amount).toBe(8400);
   });
 });
+
+describe("vat output step links to invoices (SP4 Task 14)", () => {
+  it("output step links to this period's invoices when einvoice is on", async () => {
+    const view = roleView("owner", C1, "csrf-view", [...ACC_MODULES, "einvoice"]);
+    stubApi(
+      base("owner", {
+        "/api/v1/workspace/view": { ...view, permissions: [...view.permissions, "einvoice:read"] },
+        [PAGE]: vatPeriod(),
+      }),
+    );
+    const { wrapper } = await mountApp(`/erp/accounting/vat/${P}`);
+    const link = wrapper.get("[data-testid=vat-steps-step-output]").get("[data-testid=vat-invoices-link]");
+    expect(link.attributes("href")).toContain(`/erp/einvoice/invoices?period=${P}`);
+  });
+
+  it("no invoices link without the einvoice module", async () => {
+    stubApi(base("owner", { [PAGE]: vatPeriod() }));
+    const { wrapper } = await mountApp(`/erp/accounting/vat/${P}`);
+    expect(wrapper.find("[data-testid=vat-invoices-link]").exists()).toBe(false);
+  });
+});

@@ -5,7 +5,7 @@ import type { EinvListItem } from "../../../api/types";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import PageHead from "../../shared/PageHead.vue";
 import { erpErrorMessage } from "../../shared/production/errors";
-import { fetchInvoices, invoicePath, yuan } from "./api";
+import { fetchInvoices, fetchSummary, invoicePath, PERIOD_RE, periodLabel, periodsFrom, yuan } from "./api";
 import AttentionTab from "./AttentionTab.vue";
 import { countdownText } from "./countdown";
 import "./einvoice.css";
@@ -13,15 +13,18 @@ import "./einvoice.css";
 /**
  * 發票清單（預設本期）與「需要處理」分頁（`?tab=attention`）。狀態徽章照後端的 `status_label`，
  * 有折讓的寫「已折讓 N 元」；模擬加值中心開的加「模擬」標籤與「不是真的發票」。
- * 期別可以用網址指定（`?period=11512`，例如營業稅頁連過來）。760px 以下清單改成卡片。
+ * 期別可以用網址指定（`?period=11512`，例如營業稅頁連過來）；剛好是本期時當成「本期」。760px 以下清單改成卡片。
+ * 「需要處理」分頁的筆數在打開清單時就從首頁摘要（`summary.attention_count`）讀一次；點開分頁後以清單的 `count` 為準。
+ * 搜尋字要按「查詢」才套用，「載入更多」只用已套用的搜尋字。
  */
 const route = useRoute();
 const router = useRouter();
 const store = useWorkspaceStore();
 
 const tab = computed(() => (route.query.tab === "attention" ? "attention" : "list"));
-const period = ref(typeof route.query.period === "string" ? route.query.period : "");
 const q = ref("");
+/** 目前清單用的搜尋字（按「查詢」時才更新；載入更多也用它）。 */
+const appliedQ = ref("");
 const items = ref<EinvListItem[]>([]);
 const cursor = ref<string | null>(null);
 const loading = ref(false);
@@ -31,33 +34,16 @@ const now = ref(new Date());
 const canIssue = computed(() => (store.companyView?.permissions ?? []).includes("einvoice:issue"));
 let seq = 0;
 
-/** 期別（雙月）：民國年加雙月的第二個月，例如 115 年 11–12 月是 `11512`。 */
-const PERIOD_RE = /^(\d{3})(0[2468]|1[02])$/;
-function periodLabel(code: string): string {
-  const m = PERIOD_RE.exec(code);
-  if (!m) return code;
-  const end = Number(m[2]);
-  return `${Number(m[1])}年${end - 1}-${end}月`;
+/** 網址帶的期別；剛好是本期時用「本期」（空字串，由後端決定本期），下拉選單不會出現兩個本期。 */
+function fromQuery(value: unknown): string {
+  if (typeof value !== "string") return "";
+  return value === periodsFrom(new Date(), 1, -1)[0] ? "" : value;
 }
-function periodCode(rocYear: number, month: number): string {
-  const end = month % 2 === 0 ? month : month + 1;
-  return `${rocYear}${String(end).padStart(2, "0")}`;
-}
+const period = ref(fromQuery(route.query.period));
+
 /** 本期與前五期（以臺灣日期計算）；第一個是「本期」，不帶期別參數，由後端決定本期。 */
 const periods = computed(() => {
-  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Taipei", year: "numeric", month: "numeric" }).formatToParts(now.value);
-  let year = Number(parts.find((p) => p.type === "year")?.value) - 1911;
-  let month = Number(parts.find((p) => p.type === "month")?.value);
-  const out: { value: string; label: string }[] = [];
-  for (let i = 0; i < 6; i++) {
-    const code = periodCode(year, month);
-    out.push({ value: i === 0 ? "" : code, label: i === 0 ? `本期（${periodLabel(code)}）` : periodLabel(code) });
-    month -= 2;
-    if (month < 1) {
-      month += 12;
-      year -= 1;
-    }
-  }
+  const out = periodsFrom(now.value, 6, -1).map((code, i) => ({ value: i === 0 ? "" : code, label: i === 0 ? `本期（${periodLabel(code)}）` : periodLabel(code) }));
   if (period.value && !out.some((o) => o.value === period.value) && PERIOD_RE.test(period.value)) out.push({ value: period.value, label: periodLabel(period.value) });
   return out;
 });
@@ -66,8 +52,9 @@ async function load(more = false): Promise<void> {
   const mine = ++seq;
   loading.value = true;
   error.value = "";
+  if (!more) cursor.value = null;
   try {
-    const page = await fetchInvoices({ period: period.value || undefined, q: q.value, cursor: more ? cursor.value : null });
+    const page = await fetchInvoices({ period: period.value || undefined, q: appliedQ.value, cursor: more ? cursor.value : null });
     if (mine !== seq) return;
     items.value = more ? [...items.value, ...page.items] : page.items;
     cursor.value = page.next_cursor;
@@ -76,6 +63,22 @@ async function load(more = false): Promise<void> {
     if (mine === seq) error.value = erpErrorMessage(err);
   } finally {
     if (mine === seq) loading.value = false;
+  }
+}
+
+/** 按「查詢」：套用搜尋字，從第一頁重新讀。 */
+function search(): void {
+  appliedQ.value = q.value.trim();
+  void load();
+}
+
+/** 「需要處理」的筆數先從首頁摘要讀（不用點開分頁就看得到）；讀不到就等分頁自己報。 */
+async function loadCount(): Promise<void> {
+  try {
+    const summary = await fetchSummary();
+    if (attentionCount.value === null && typeof summary.attention_count === "number") attentionCount.value = summary.attention_count;
+  } catch {
+    // 只是分頁上的數字：讀不到就不顯示
   }
 }
 
@@ -92,10 +95,14 @@ watch(period, () => void load());
 watch(
   () => route.query.period,
   (value) => {
-    if (typeof value === "string" && value !== period.value) period.value = value;
+    const next = fromQuery(value);
+    if (typeof value === "string" && next !== period.value) period.value = next;
   },
 );
-onMounted(() => void load());
+onMounted(() => {
+  void load();
+  void loadCount();
+});
 </script>
 
 <template>
@@ -116,7 +123,7 @@ onMounted(() => void load());
     </section>
 
     <section v-else class="ppage__section">
-      <form class="einv-filters" role="search" @submit.prevent="load()">
+      <form class="einv-filters" role="search" @submit.prevent="search">
         <label class="field">
           <span class="field__label">期別</span>
           <select v-model="period" data-testid="einv-period">
@@ -132,7 +139,7 @@ onMounted(() => void load());
 
       <p v-if="error" class="ppage__error" role="alert" data-testid="einv-list-error">{{ error }}</p>
       <p v-else-if="loading && !items.length" class="ppage__meta" role="status">讀取中…</p>
-      <p v-else-if="!items.length" class="ppage__empty" data-testid="einv-empty">這一期還沒有發票。</p>
+      <p v-else-if="!items.length" class="ppage__empty" data-testid="einv-empty">{{ appliedQ ? "找不到符合的發票。" : "這一期還沒有發票。" }}</p>
 
       <table v-if="items.length" class="einv-table einv-table--cards" data-testid="einv-list">
         <thead>

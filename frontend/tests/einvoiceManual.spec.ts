@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { bodyOf, callsTo, mountApp, resetClient, settle, stubApi } from "./authHarness";
+import { bodyOf, callsTo, mountApp, resetClient, settle, stubApi, waitFor } from "./authHarness";
+import { json } from "./overviewHarness";
+import { hold } from "./quiet";
 import { err } from "./erpDocHarness";
 import { einvBase } from "./einvoiceHarness";
 import "../src/modules/einvoice/production/ManualIssuePage.vue";
@@ -18,6 +20,8 @@ describe("einvoice manual issue", () => {
     const fetchMock = stubApi(
       einvBase({
         [`POST ${API}/verify`]: { valid: false, message: "加值中心查不到這個手機條碼，請確認後再輸入（後端）" },
+        [`POST ${API}/invoices`]: { result: "inv9" },
+        [`${API}/invoices/inv9`]: () => undefined,
       }),
     );
     const { wrapper } = await mountApp("/erp/einvoice/issue");
@@ -29,13 +33,19 @@ describe("einvoice manual issue", () => {
     expect((options.element as HTMLDetailsElement).open).toBe(false);
     (options.element as HTMLDetailsElement).open = true;
 
+    // 載具類別的選項與名稱來自後端（/erp/options 的 einvoice_carrier_types）
+    const type = wrapper.get("[data-testid=einv-consumer-carrier-type]");
+    expect(type.findAll("option").map((o) => o.text())).toEqual(["（不用載具）", "手機條碼（後端）", "自然人憑證（後端）", "會員載具（後端）"]);
+    await type.setValue("3J0002");
+    await settle();
+
     await wrapper.get("[data-testid=einv-consumer-barcode]").setValue("/AB12");
     await settle();
     expect(wrapper.get("[data-testid=einv-consumer-barcode-check]").text()).toBe("手機條碼是 8 碼、以 / 開頭");
     expect(callsTo(fetchMock, `${API}/verify`)).toHaveLength(0);
 
     await wrapper.get("[data-testid=einv-consumer-barcode]").setValue("/ABC1234");
-    await settle();
+    await waitFor(() => callsTo(fetchMock, `${API}/verify`).length > 0);
     const calls = callsTo(fetchMock, `${API}/verify`);
     expect(calls).toHaveLength(1);
     expect(bodyOf(calls[0])).toEqual({ kind: "mobile_barcode", code: "/ABC1234" });
@@ -46,6 +56,69 @@ describe("einvoice manual issue", () => {
     await settle();
     expect(wrapper.get("[data-testid=einv-consumer-love-check]").text()).toBe("捐贈碼是 3 到 7 位數字");
     expect(callsTo(fetchMock, `${API}/verify`)).toHaveLength(1);
+    await wrapper.get("[data-testid=einv-consumer-love]").setValue("");
+    await settle();
+
+    // 送出時帶使用者選的載具類別
+    await wrapper.get("[data-testid=einv-line-desc-0]").setValue("維修");
+    await wrapper.get("[data-testid=einv-line-price-0]").setValue("500");
+    await wrapper.get("[data-testid=einv-issue-form]").trigger("submit");
+    await settle();
+    const issued = callsTo(fetchMock, `${API}/invoices`);
+    expect(issued).toHaveLength(1);
+    expect(bodyOf(issued[0])).toMatchObject({ carrier_type: "3J0002", carrier_id: "/ABC1234" });
+  });
+
+  it("love code verify waits for typing to stop", async () => {
+    const fetchMock = stubApi(
+      einvBase({
+        [`POST ${API}/verify`]: (_url: string, init: RequestInit) => json(200, { valid: true, message: null, echo: init.body }),
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/einvoice/issue");
+    await wrapper.get("[data-testid=einv-buyer-b2c]").setValue(true);
+    await settle();
+    (wrapper.get("[data-testid=einv-consumer]").element as HTMLDetailsElement).open = true;
+    const love = wrapper.get("[data-testid=einv-consumer-love]");
+    // 一個字一個字打：3 到 7 碼都是合法長度，但只在停下來後問一次
+    for (const code of ["123", "1234", "12345", "123456", "1234567"]) await love.setValue(code);
+    await waitFor(() => callsTo(fetchMock, `${API}/verify`).length > 0);
+    const calls = callsTo(fetchMock, `${API}/verify`);
+    expect(calls).toHaveLength(1);
+    expect(bodyOf(calls[0])).toEqual({ kind: "love_code", code: "1234567" });
+    expect(wrapper.get("[data-testid=einv-consumer-love-check]").text()).toBe("加值中心確認有這個捐贈碼。");
+  });
+
+  it("slow old verify answer does not replace the newer one", async () => {
+    let releaseOld = () => {};
+    const gate = hold(new Promise<void>((r) => (releaseOld = r)));
+    const fetchMock = stubApi(
+      einvBase({
+        [`POST ${API}/verify`]: async (_url: string, init: RequestInit) => {
+          const code = (JSON.parse(String(init.body)) as { code: string }).code;
+          if (code === "/AAA1111") {
+            await gate;
+            return json(200, { valid: false, message: "舊的回答（後端）" });
+          }
+          return json(200, { valid: true, message: null });
+        },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/einvoice/issue");
+    await wrapper.get("[data-testid=einv-buyer-b2c]").setValue(true);
+    await settle();
+    (wrapper.get("[data-testid=einv-consumer]").element as HTMLDetailsElement).open = true;
+    await wrapper.get("[data-testid=einv-consumer-carrier-type]").setValue("3J0002");
+    await settle();
+    const barcode = wrapper.get("[data-testid=einv-consumer-barcode]");
+    await barcode.setValue("/AAA1111");
+    await waitFor(() => callsTo(fetchMock, `${API}/verify`).length === 1);
+    await barcode.setValue("/BBB2222");
+    await waitFor(() => callsTo(fetchMock, `${API}/verify`).length === 2);
+    expect(wrapper.get("[data-testid=einv-consumer-barcode-check]").text()).toBe("加值中心確認有這個手機條碼。");
+    releaseOld();
+    await settle();
+    expect(wrapper.get("[data-testid=einv-consumer-barcode-check]").text()).toBe("加值中心確認有這個手機條碼。");
   });
 
   it("manual issue sends cents and tax mode", async () => {

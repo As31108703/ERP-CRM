@@ -1889,6 +1889,9 @@ export interface EinvVoidRecord {
   id: string;
   kind: string;
   kind_label: string;
+  /** 作廢的來源（例如銷貨退回自動作廢，SP4 Task 13）；手動作廢可能沒有。 */
+  source?: string | null;
+  source_label?: string | null;
   reason: string;
   status: string;
   status_label: string;
@@ -1982,4 +1985,130 @@ export interface EinvResponsibility {
 export interface EinvVerify {
   valid: boolean | null;
   message: string | null;
+}
+
+// --- 電子發票（SP4 Task 14）：設定精靈、字軌、通路發票模式、累積待送、外部發票與首頁卡片 ---------
+
+/** 金鑰狀態：只有是否已設定、末四碼與更新時間（金鑰本身不會回到前端）。 */
+export interface EinvCredentialStatus {
+  configured: boolean;
+  last4: string | null;
+  updated_at: string | null;
+}
+
+/** 試開的測試發票（只寫在 `einvoice_trial`，不進發票清單與營業稅）。 */
+export interface EinvTrialItem {
+  id: string;
+  kind: string;
+  number: string | null;
+  issued_at: string | null;
+  status: string;
+}
+
+/**
+ * 電子發票設定（`GET /api/v1/einvoice/settings`，SP4 Task 8）。只有 `einvoice:read` 的角色拿不到
+ * 特店編號、金鑰狀態、負責人、電話與每張試開發票，所以這些欄位是選填。
+ */
+export interface EinvSettings {
+  provider: string;
+  status: string;
+  seller_name: string | null;
+  seller_address: string | null;
+  person_in_charge?: string | null;
+  phone?: string | null;
+  default_carrier_policy: string | null;
+  auto_issue: boolean;
+  default_zero_tax_reason: string | null;
+  default_customs_clearance_mark: string | null;
+  wizard_acks: { apply_tracks: boolean; contract: boolean };
+  merchant_id_test?: string | null;
+  merchant_id_live?: string | null;
+  credentials?: { test: EinvCredentialStatus; live: EinvCredentialStatus };
+  test_ok_at: string | null;
+  live_ok_at: string | null;
+  activated_at: string | null;
+  suspended_reason: string | null;
+  trial: { b2c_issued: boolean; b2b_issued: boolean; b2c_voided?: boolean; b2b_voided?: boolean; all_voided: boolean; items?: EinvTrialItem[] };
+  /** 精靈七步的完成狀態（依步驟順序）。 */
+  steps: { key: string; done: boolean }[];
+  /** 連的是綠界測試替身（不是綠界本身）。 */
+  stub: boolean;
+  row_version: number;
+}
+
+/** 累積待送（`GET /api/v1/einvoice/backlog`）。 */
+export interface EinvBacklog {
+  pending_requests: { request_id: number; kind: string; source_doc_no: string | null; total: number | null; occurred_at: string | null }[];
+  held_invoices: { invoice_id: string; source_doc_no: string | null; total_amount: number; held_reason: string }[];
+  pending_requests_next_cursor: string | null;
+  held_invoices_next_cursor: string | null;
+  store_sales: { store_sale_id: string; doc_no: string; business_date: string; invoice_count: number }[];
+}
+
+/** 字軌的一段（`GET /api/v1/einvoice/tracks`）。 */
+export interface EinvTrack {
+  period: string;
+  period_label: string;
+  track: string;
+  start_no: number;
+  end_no: number;
+  status: string | null;
+  status_label: string | null;
+  usable: boolean;
+  used_count: number;
+  remaining: number;
+  low: boolean;
+  estimated_run_out: string | null;
+  enough_for_period: boolean;
+  run_out_label: string | null;
+}
+
+export interface EinvWarning {
+  code: string;
+  label: string;
+  [k: string]: unknown;
+}
+
+export interface EinvTracks {
+  items: EinvTrack[];
+  synced_at: string | null;
+  warnings: EinvWarning[];
+  actions: { sync: boolean; add: boolean };
+}
+
+/** 一個通路帳號的發票模式（`GET /api/v1/einvoice/channel-modes`）。 */
+export interface EinvChannelMode {
+  channel_account_id: string;
+  name: string;
+  kind: string;
+  kind_label: string;
+  mode: string;
+  mode_label: string;
+  responsibility: string;
+  responsibility_label: string;
+  issuer_label: string | null;
+  upcoming: { mode: string; mode_label: string; effective_from: string } | null;
+  options: { mode: string; label: string }[];
+  history: { mode: string; mode_label: string; effective_from: string; pending: boolean; set_by_name: string | null }[];
+  actions: { update: boolean };
+}
+
+/** 平台開立提醒（`GET /api/v1/einvoice/platform-reminders`）：`text` 是後端寫好的一句話。 */
+export interface EinvReminder {
+  id: string;
+  label: string;
+  /** 整數元。 */
+  amount: number;
+  status: string;
+  request_id: number | null;
+  source_doc_no: string | null;
+  text: string;
+}
+
+/** 首頁卡片（`GET /api/v1/einvoice/summary`，SP4 Task 13 的契約）。 */
+export interface EinvSummary {
+  status: string;
+  attention_count: number;
+  held_count: number;
+  current_period: string;
 }

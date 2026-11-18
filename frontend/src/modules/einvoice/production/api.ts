@@ -1,5 +1,5 @@
 import { get, preference } from "../../../api/client";
-import type { EinvAttention, EinvDetail, EinvListPage, EinvResponsibility, EinvStatusView, EinvVerify } from "../../../api/types";
+import type { EinvAttention, EinvBacklog, EinvChannelMode, EinvDetail, EinvListPage, EinvReminder, EinvResponsibility, EinvSettings, EinvStatusView, EinvSummary, EinvTracks, EinvVerify } from "../../../api/types";
 import { downloadFile } from "../../../lib/download";
 
 /**
@@ -18,11 +18,30 @@ export const EINV_API = {
   bySource: `${BASE}/by-source`,
   responsibility: `${BASE}/responsibility`,
   verify: `${BASE}/verify`,
+  summary: `${BASE}/summary`,
+  settings: `${BASE}/settings`,
+  credentials: (env: "test" | "live") => `${BASE}/credentials/${env}`,
+  testConnection: `${BASE}/settings/test-connection`,
+  trials: `${BASE}/trials`,
+  trialVoid: (id: string) => `${BASE}/trials/${seg(id)}/void`,
+  settingsVerb: (verb: "activate" | "suspend" | "resume") => `${BASE}/settings/${verb}`,
+  backlog: `${BASE}/backlog`,
+  backlogRelease: `${BASE}/backlog/release`,
+  backlogStoreSales: `${BASE}/backlog/store-sales`,
+  tracks: `${BASE}/tracks`,
+  tracksSync: `${BASE}/tracks/sync`,
+  channelModes: `${BASE}/channel-modes`,
+  external: `${BASE}/external`,
+  reminders: `${BASE}/platform-reminders`,
 } as const;
 
-/** 電子發票設定精靈（SP4 Task 14 的頁面）。 */
+/** 電子發票的頁面。 */
 export const SETUP_PATH = "/erp/einvoice/setup";
 export const INVOICES_PATH = "/erp/einvoice/invoices";
+export const ATTENTION_PATH = "/erp/einvoice/invoices?tab=attention";
+export const TRACKS_PATH = "/erp/einvoice/tracks";
+export const CHANNEL_MODES_PATH = "/erp/einvoice/channel-modes";
+export const EXTERNAL_PATH = "/erp/einvoice/external";
 export const invoicePath = (id: string) => `${INVOICES_PATH}/${seg(id)}`;
 
 function qs(params: Record<string, string | null | undefined>): string {
@@ -58,6 +77,37 @@ export async function fetchBySource(sourceKind: string, sourceId: string): Promi
   return res.items ?? [];
 }
 
+export function fetchSummary(): Promise<EinvSummary> {
+  return get(EINV_API.summary);
+}
+
+export function fetchSettings(): Promise<EinvSettings> {
+  return get(EINV_API.settings);
+}
+
+export interface BacklogCursors {
+  requests?: string | null;
+  invoices?: string | null;
+}
+
+export function fetchBacklog(cursors: BacklogCursors = {}): Promise<EinvBacklog> {
+  return get(`${EINV_API.backlog}${qs({ requests_cursor: cursors.requests, invoices_cursor: cursors.invoices })}`);
+}
+
+export function fetchTracks(): Promise<EinvTracks> {
+  return get(EINV_API.tracks);
+}
+
+export async function fetchChannelModes(): Promise<EinvChannelMode[]> {
+  const res = await get<{ items?: EinvChannelMode[] }>(EINV_API.channelModes);
+  return res.items ?? [];
+}
+
+export async function fetchReminders(): Promise<EinvReminder[]> {
+  const res = await get<{ items?: EinvReminder[] }>(`${EINV_API.reminders}?status=open`);
+  return res.items ?? [];
+}
+
 export function fetchResponsibility(channelAccountId: string, at?: string | null): Promise<EinvResponsibility> {
   return get(`${EINV_API.responsibility}${qs({ channel_account_id: channelAccountId, at })}`);
 }
@@ -72,34 +122,25 @@ export function downloadProof(id: string, number: string | null): Promise<string
   return downloadFile(EINV_API.proofPdf(id), `${number ?? "發票"}-證明聯.pdf`);
 }
 
-/**
- * 全額折讓的明細（作廢改開全額折讓單時用）：還沒有任何折讓時，照發票明細逐列折讓（數量 1、單價＝該列金額，
- * 金額口徑與發票相同：B2C 含稅、B2B 未稅）；已有折讓、只剩一個稅別的 B2C 發票，折讓剩下的含稅金額。
- * 其他情況（已有折讓的 B2B 或混合稅別）沒辦法在前端拆出各列的剩餘金額，回 null，由使用者自己填折讓明細。
- */
-export function fullAllowanceLines(inv: EinvDetail): { description: string; qty: string; unit_price_minor: number; tax_type: string }[] | null {
-  const remaining = inv.actions.allowance.remaining;
-  if (remaining <= 0 || !inv.lines.length) return null;
-  if (inv.allowance_total === 0) {
-    return inv.lines.filter((l) => l.amount > 0).map((l) => ({ description: l.description, qty: "1", unit_price_minor: l.amount * 100, tax_type: l.tax_type }));
-  }
-  const types = new Set(inv.lines.map((l) => l.tax_type));
-  if (inv.kind !== "b2c" || types.size !== 1) return null;
-  return [{ description: inv.lines[0].description, qty: "1", unit_price_minor: remaining * 100, tax_type: inv.lines[0].tax_type }];
-}
-
 
 /**
- * 消費者選項（手機條碼、捐贈碼、紙本）。格式檢查與後端 `request_mapping` 相同，輸入時就能告訴使用者，
- * 格式對了才問加值中心（`verifyCode`）。手機條碼欄位送出時的載具類別是後端的手機條碼代碼。
+ * 消費者選項（載具、捐贈碼、紙本）。載具類別的選項與名稱來自後端（`/erp/options` 的
+ * `einvoice_carrier_types`），前端不存代碼。格式檢查與後端 `request_mapping` 相同、依輸入的形狀判斷：
+ * 以「/」開頭的是手機條碼（8 碼），格式對了才問加值中心（`verifyCode`）；捐贈碼是 3 到 7 位數字。
  */
 export const MOBILE_BARCODE_RE = /^\/[0-9A-Z.+-]{7}$/;
 export const LOVE_CODE_RE = /^\d{3,7}$/;
 export const MSG_MOBILE_FORMAT = "手機條碼是 8 碼、以 / 開頭";
 export const MSG_LOVE_FORMAT = "捐贈碼是 3 到 7 位數字";
-const MOBILE_BARCODE_TYPE = "3J0002";
+
+/** 載具號碼看起來是手機條碼（以「/」開頭）：要檢查格式並問加值中心。 */
+export function looksLikeBarcode(code: string): boolean {
+  return code.trim().startsWith("/");
+}
 
 export interface ConsumerValues {
+  /** 載具類別（後端選項的 `value`）；空字串表示不用載具。 */
+  carrier_type: string;
   carrier_id: string;
   npoban: string;
   want_paper: boolean;
@@ -108,26 +149,27 @@ export interface ConsumerValues {
 }
 
 export function emptyConsumer(): ConsumerValues {
-  return { carrier_id: "", npoban: "", want_paper: false, buyer_name: "", buyer_address: "" };
+  return { carrier_type: "", carrier_id: "", npoban: "", want_paper: false, buyer_name: "", buyer_address: "" };
 }
 
 /** 消費者選項的格式問題（送出前擋下）；沒有問題回 null。 */
 export function consumerProblem(v: ConsumerValues): string | null {
-  const barcode = v.carrier_id.trim();
+  const carrier = v.carrier_id.trim();
   const love = v.npoban.trim();
-  if (barcode && !MOBILE_BARCODE_RE.test(barcode)) return MSG_MOBILE_FORMAT;
+  if (carrier && looksLikeBarcode(carrier) && !MOBILE_BARCODE_RE.test(carrier)) return MSG_MOBILE_FORMAT;
+  if (carrier && !v.carrier_type) return "請選擇載具類別";
   if (love && !LOVE_CODE_RE.test(love)) return MSG_LOVE_FORMAT;
-  if (barcode && love) return "手機條碼與捐贈碼只能擇一";
+  if ((v.carrier_type || carrier) && love) return "載具與捐贈碼只能擇一";
   return null;
 }
 
 /** 消費者選項 → 開立或更正的欄位（只放有填的）。 */
 export function consumerBody(v: ConsumerValues): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  const barcode = v.carrier_id.trim();
-  if (barcode) {
-    out.carrier_type = MOBILE_BARCODE_TYPE;
-    out.carrier_id = barcode;
+  const carrier = v.carrier_id.trim();
+  if (v.carrier_type) {
+    out.carrier_type = v.carrier_type;
+    if (carrier) out.carrier_id = carrier;
   }
   if (v.npoban.trim()) out.npoban = v.npoban.trim();
   if (v.want_paper) out.want_paper = true;
@@ -141,4 +183,56 @@ const GROUP = /\B(?=(\d{3})+(?!\d))/g;
 export function yuan(n: number): string {
   const s = Math.abs(Math.trunc(n)).toString().replace(GROUP, ",");
   return n < 0 ? `-${s}` : s;
+}
+
+/** 金額欄位（整數元，0 以上）；不是整數時回 null。 */
+export function wholeYuan(text: string): number | null {
+  const t = text.trim().replace(/,/g, "");
+  return /^\d+$/.test(t) ? Number(t) : null;
+}
+
+/** 期別（雙月）：民國年加雙月的第二個月，例如 115 年 11–12 月是 `11512`。 */
+export const PERIOD_RE = /^(\d{3})(0[2468]|1[02])$/;
+
+export function periodLabel(code: string): string {
+  const m = PERIOD_RE.exec(code);
+  if (!m) return code;
+  const end = Number(m[2]);
+  return `${Number(m[1])}年${end - 1}-${end}月`;
+}
+
+/** 從某一期往前（`step = -1`）或往後（`step = 1`）數 `count` 期（含這一期），以臺灣日期計算本期。 */
+export function periodsFrom(now: Date, count: number, step: 1 | -1): string[] {
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Taipei", year: "numeric", month: "numeric" }).formatToParts(now);
+  let year = Number(parts.find((p) => p.type === "year")?.value) - 1911;
+  let month = Number(parts.find((p) => p.type === "month")?.value);
+  if (month % 2) month += 1;
+  const out: string[] = [];
+  for (let i = 0; i < count; i++) {
+    out.push(`${year}${String(month).padStart(2, "0")}`);
+    month += 2 * step;
+    if (month < 1) {
+      month += 12;
+      year -= 1;
+    } else if (month > 12) {
+      month -= 12;
+      year += 1;
+    }
+  }
+  return out;
+}
+
+/** 時間的白話（臺灣時間，到分鐘）。 */
+export function taipeiTime(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Taipei", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }).format(d);
+}
+
+/** 寫入回應的提醒（`warnings[].label`，後端的白話）；沒有時是空陣列。 */
+export function mutationWarnings(res: unknown): string[] {
+  const list = (res as { warnings?: unknown } | null)?.warnings;
+  if (!Array.isArray(list)) return [];
+  return list.map((w) => (w && typeof w === "object" ? (w as { label?: unknown }).label : null)).filter((l): l is string => typeof l === "string" && l.trim() !== "");
 }

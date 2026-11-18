@@ -3,16 +3,17 @@ import { computed, ref, watch } from "vue";
 import type { EinvAllowance, EinvDetail } from "../../../api/types";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import Dialog from "../../../ui/Dialog.vue";
-import { dollarsToMinor } from "../../shared/production/qty";
 import { erpErrorMessage } from "../../shared/production/errors";
-import { consumerBody, consumerProblem, EINV_API, emptyConsumer, fullAllowanceLines, yuan } from "./api";
+import { consumerBody, consumerProblem, EINV_API, emptyConsumer, wholeYuan, yuan } from "./api";
 import ConsumerOptions from "./ConsumerOptions.vue";
 
 /**
  * 發票明細的動作對話框。要不要顯示、第一句說明一律照後端的 `actions`（`explanation`）；
  * 錯誤照登後端訊息（`erpErrorMessage`）。作廢、註銷重開、折讓與折讓作廢的原因必填；
  * B2B 發票作廢或註銷重開時多一個「我已聯絡買方」，沒勾不能送出。
- * 作廢在跨期時（`actions.void.mode = "allowance"`）改送全額折讓單（`POST …/allowances`）。
+ * 作廢在跨期時（`actions.void.mode = "allowance"`）改開全額折讓單：送 `POST …/allowances {reason, full: true}`，
+ * 明細由後端依剩餘可折讓額組成（SP4 Task 13），標題與完成訊息也改成「開立全額折讓單」。
+ * 折讓金額只收整數元（後端以元為單位）。
  */
 export type ActionKind = "void" | "cancel" | "allowance" | "fix" | "issue_draft" | "allowance_void" | "resolve_issue" | "resolve_void";
 
@@ -30,6 +31,7 @@ const TITLES: Record<ActionKind, string> = {
   resolve_issue: "確認折讓單是否已開立",
   resolve_void: "確認折讓單是否已作廢",
 };
+const FULL_ALLOWANCE = "開立全額折讓單";
 
 const reason = ref("");
 const contacted = ref(false);
@@ -44,9 +46,12 @@ const error = ref("");
 
 const inv = computed(() => props.invoice);
 const isB2b = computed(() => inv.value.kind === "b2b");
-/** 作廢改開全額折讓單時的明細；前端拆不出剩餘金額時是 null，改讓使用者自己填折讓明細。 */
-const fullLines = computed(() => (props.kind === "void" && inv.value.actions.void.mode === "allowance" ? fullAllowanceLines(inv.value) : null));
-const needsLines = computed(() => props.kind === "allowance" || (props.kind === "void" && inv.value.actions.void.mode === "allowance" && fullLines.value === null));
+/** 作廢改開全額折讓單（跨期）：明細由後端組。 */
+const fullAllowance = computed(() => props.kind === "void" && inv.value.actions.void.mode === "allowance");
+const title = computed(() => (fullAllowance.value ? FULL_ALLOWANCE : props.kind ? TITLES[props.kind] : ""));
+const needsLines = computed(() => props.kind === "allowance");
+/** 剩餘可折讓額的一句話（金額口徑：有統編是未稅、沒有統編是含稅）。 */
+const remainingText = computed(() => `這張發票還能折讓 ${yuan(inv.value.actions.allowance.remaining)} 元${isB2b.value ? "（未稅）" : "（含稅）"}。`);
 const needsReason = computed(() => props.kind !== "fix" && props.kind !== "issue_draft");
 const needsContact = computed(() => isB2b.value && ((props.kind === "void" && inv.value.actions.void.mode === "void") || props.kind === "cancel"));
 
@@ -54,7 +59,7 @@ const explanation = computed(() => {
   const a = inv.value.actions;
   if (props.kind === "void") return a.void.explanation;
   if (props.kind === "cancel") return a.cancel_reissue.explanation;
-  if (props.kind === "allowance") return `這張發票還能折讓 ${yuan(a.allowance.remaining)} 元。${isB2b.value ? "有統編的發票請填未稅金額。" : "請填含稅金額。"}`;
+  if (props.kind === "allowance") return `${remainingText.value}${isB2b.value ? "有統編的發票請填未稅金額。" : "請填含稅金額。"}`;
   if (props.kind === "fix") return inv.value.last_error?.message ?? "修改下面的欄位後重新送出；都不改就是原樣重新送出。";
   if (props.kind === "issue_draft") return "確認買方資料後開立這張彙總發票。";
   if (props.kind === "allowance_void") return `折讓單 ${props.allowance?.allowance_number ?? ""} 會作廢，作廢後不能復原。`;
@@ -106,10 +111,10 @@ function allowanceLines(): { description: string; qty: string; unit_price_minor:
   for (const [i, r] of rows.value.entries()) {
     if (!r.amount.trim()) continue;
     const line = inv.value.lines.find((l) => l.seq === r.line);
-    const minor = dollarsToMinor(r.amount);
+    const whole = wholeYuan(r.amount);
     if (!line) return `第 ${i + 1} 列請選擇要折讓的品項。`;
-    if (minor === null || minor <= 0) return `第 ${i + 1} 列的金額請填大於 0 的數字（最多兩位小數）。`;
-    out.push({ description: line.description, qty: "1", unit_price_minor: minor, tax_type: line.tax_type });
+    if (whole === null || whole <= 0) return `第 ${i + 1} 列的金額請填大於 0 的整數元。`;
+    out.push({ description: line.description, qty: "1", unit_price_minor: whole * 100, tax_type: line.tax_type });
   }
   return out.length ? out : "請至少填一列折讓金額。";
 }
@@ -121,11 +126,7 @@ function request(): { method: "POST" | "PATCH"; path: string; body: Record<strin
   const a = props.allowance;
   switch (props.kind) {
     case "void": {
-      if (inv.value.actions.void.mode === "allowance") {
-        const lines = fullLines.value ?? allowanceLines();
-        if (typeof lines === "string") return lines;
-        return { method: "POST", path: EINV_API.invoiceVerb(id, "allowances"), body: { reason: why, lines }, version };
-      }
+      if (fullAllowance.value) return { method: "POST", path: EINV_API.invoiceVerb(id, "allowances"), body: { reason: why, full: true }, version };
       return { method: "POST", path: EINV_API.invoiceVerb(id, "void"), body: { reason: why, ...(isB2b.value ? { buyer_contacted: contacted.value } : {}) }, version };
     }
     case "cancel": {
@@ -179,20 +180,16 @@ async function submit(): Promise<void> {
     error.value = store.lastError ? erpErrorMessage(store.lastError) : store.error;
     return;
   }
-  emit("done", `已送出：${TITLES[props.kind]}。`);
+  emit("done", `已送出：${title.value}。`);
 }
 </script>
 
 <template>
-  <Dialog :open="open && kind !== null" :title="kind ? TITLES[kind] : ''" :wide="needsLines" @close="emit('close')">
+  <Dialog :open="open && kind !== null" :title="title" :wide="needsLines" @close="emit('close')">
     <form v-if="kind" class="einv-dialog" novalidate data-testid="einv-dialog" @submit.prevent="submit">
       <p v-if="explanation" class="einv-dialog__lead" data-testid="einv-dialog-explanation">{{ explanation }}</p>
 
-      <template v-if="kind === 'void' && fullLines">
-        <ul class="einv-dialog__lines" data-testid="einv-dialog-full-lines">
-          <li v-for="(l, i) in fullLines" :key="i">{{ l.description }}：{{ yuan(l.unit_price_minor / 100) }} 元</li>
-        </ul>
-      </template>
+      <p v-if="fullAllowance" class="ppage__meta" data-testid="einv-dialog-remaining">{{ remainingText }}會全部折讓，明細由系統依發票內容組成。</p>
 
       <fieldset v-if="needsLines" class="einv-dialog__rows" data-testid="einv-allowance-rows">
         <legend>折讓明細</legend>
@@ -204,8 +201,8 @@ async function submit(): Promise<void> {
             </select>
           </label>
           <label class="field">
-            <span class="field__label">金額（元）</span>
-            <input v-model="r.amount" type="text" inputmode="decimal" :data-testid="`einv-allowance-amount-${i}`" />
+            <span class="field__label">金額（整數元）</span>
+            <input v-model="r.amount" type="text" inputmode="numeric" :data-testid="`einv-allowance-amount-${i}`" />
           </label>
         </div>
         <button type="button" class="btn btn--sm" data-testid="einv-allowance-add" @click="rows.push({ line: invoice.lines[0]?.seq ?? 0, amount: '' })">再加一列</button>
@@ -258,10 +255,6 @@ async function submit(): Promise<void> {
 .einv-dialog__lead {
   margin: 0;
   font-weight: 600;
-}
-.einv-dialog__lines {
-  margin: 0;
-  padding-left: 1.2em;
 }
 .einv-dialog__rows {
   display: grid;
