@@ -81,8 +81,11 @@ const PROVIDERS = [
       { name: "hash_key", label: "HashKey（後端）", hint: "系統介接設定的 HashKey（後端）" },
       { name: "hash_iv", label: "HashIV（後端）", hint: null },
     ],
+    account_creatable: true,
   },
-  { provider: "tcat", label: "黑貓宅急便（後端）", capabilities: ["file_tracking"], services: [{ value: "home", label: "宅配（後端）" }], connections: [{ value: "file", label: "自行建單後帶回單號（後端）" }], credential_fields: [] },
+  { provider: "tcat", label: "黑貓宅急便（後端）", capabilities: ["file_tracking"], services: [{ value: "home", label: "宅配（後端）" }], connections: [{ value: "file", label: "自行建單後帶回單號（後端）" }], credential_fields: [], account_creatable: true },
+  { provider: "platform", label: "平台物流（後端）", capabilities: ["file_tracking"], services: [], connections: [{ value: "file", label: "自行建單後帶回單號（後端）" }], credential_fields: [], account_creatable: false },
+  { provider: "manual", label: "自行輸入單號（後端）", capabilities: ["file_tracking"], services: [], connections: [{ value: "file", label: "自行建單後帶回單號（後端）" }], credential_fields: [], account_creatable: false },
 ];
 
 function toShip(n: number, over: Obj = {}): Obj {
@@ -688,6 +691,8 @@ describe("logistics account wizard", () => {
     await mountApp("/erp/logistics/accounts/new");
     // 物流服務與寄送方式來自後端
     expect(q("[data-testid=lwiz-provider-ecpay]")?.textContent).toContain("綠界科技（後端）");
+    // 後端標為不能建立物流帳號的（平台物流、自行輸入單號）不列出
+    expect(Array.from(document.querySelectorAll("[data-testid^=lwiz-provider-]")).map((b) => b.getAttribute("data-testid"))).toEqual(["lwiz-provider-ecpay", "lwiz-provider-tcat"]);
     await click("[data-testid=lwiz-provider-ecpay]");
     expect(q("[data-testid=lwiz-basic]")?.textContent).toContain("超商取貨（大宗寄倉）（後端）");
     typeInto(q("[data-testid=lwiz-name]"), "綠界超商");

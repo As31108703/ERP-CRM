@@ -129,7 +129,8 @@ onBeforeUnmount(clearCredentials);
 
 onMounted(() => {
   fetchProviders()
-    .then((p) => (providers.value = p))
+    // 只列後端標為可以建立物流帳號的物流服務
+    .then((p) => (providers.value = p.filter((x) => x.account_creatable)))
     .catch((err) => (providersError.value = erpErrorMessage(err)))
     .finally(() => (providersLoaded.value = true));
   fetchCarriers()

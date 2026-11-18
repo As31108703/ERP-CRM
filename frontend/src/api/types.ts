@@ -2408,6 +2408,8 @@ export interface LogProvider {
   connections: { value: string; label: string }[];
   /** 要設定的 API 憑證（`hint` 是去哪裡找）；沒有 API 的物流服務是空的。 */
   credential_fields: { name: string; label: string; hint: string | null }[];
+  /** 可以建立物流帳號（平台物流、自行輸入單號是 false）。 */
+  account_creatable: boolean;
 }
 
 /** 超商門市（品牌是物流業者代碼，名稱以 `carriers` 的 `label` 顯示）。 */
