@@ -32,6 +32,7 @@ from src.modules.company.router import router as company_router
 # 匯入時登記 crm 紀錄在稽核紀錄中的個資欄位
 from src.modules.crm import personal as _crm_audit_fields  # noqa: F401
 from src.modules.crm.router import router as crm_router
+from src.modules.developer.router import router as developer_router
 from src.modules.erp.routers import ROUTERS as ERP_ROUTERS
 from src.modules.firm.router import router as firm_router
 from src.modules.guide.router import router as guide_router
@@ -105,6 +106,8 @@ ROUTERS: list[APIRouter] = [
     backup_router,
     learning_router,
     guide_router,
+    # 開發者頁（子專案 5）：正式模式是 developer 模組，模擬模式是沙盒的平台功能（裁定 R-17）
+    developer_router,
 ]
 
 
