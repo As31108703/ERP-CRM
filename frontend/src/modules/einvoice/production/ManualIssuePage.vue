@@ -14,12 +14,14 @@ import "./einvoice.css";
 
 /**
  * 手動開立（給沒有訂單的銷售，例如服務收入）。只問「買方有沒有統編」、品項與金額、單價含稅或未稅；
- * 載具與捐贈收在「消費者選項」。單價以「分」送出；稅別選項與名稱來自後端（`/erp/options`）。
- * 檢查不通過時後端直接回 422，訊息照登；電子發票還沒啟用（409 `einvoice_not_live`）時另給設定連結。
+ * 載具與捐贈收在「消費者選項」（載具類別由這頁讀一次後傳入）。單價以「分」送出；稅別選項與名稱來自後端（`/erp/options`）。
+ * 檢查不通過時後端直接回 422，訊息照登；電子發票還沒啟用（409 `einvoice_not_live`）時，有 `einvoice:manage` 的另給設定連結。
  */
 const router = useRouter();
 const store = useWorkspaceStore();
 const { options } = useErpOptions();
+/** 設定精靈要 `einvoice:manage`（與路由的權限相同）；沒有權限時不給連結，免得點了被擋回來。 */
+const canManage = computed(() => (store.companyView?.permissions ?? []).includes("einvoice:manage"));
 
 type Row = { description: string; qty: string; price: string; tax_type: string };
 const hasTaxId = ref<"" | "yes" | "no">("");
@@ -157,13 +159,13 @@ async function submit(): Promise<void> {
         <button type="button" class="btn btn--sm" data-testid="einv-line-add" @click="addRow">再加一列</button>
       </fieldset>
 
-      <ConsumerOptions v-if="hasTaxId === 'no'" v-model="consumer" testid="einv-consumer" />
+      <ConsumerOptions v-if="hasTaxId === 'no'" v-model="consumer" :types="options.einvoice_carrier_types" testid="einv-consumer" />
 
       <label class="field"><span class="field__label">備註（可不填）</span><input v-model="remark" type="text" maxlength="200" data-testid="einv-remark" /></label>
 
       <div v-if="error" class="ppage__error" role="alert" data-testid="einv-issue-error">
         <p>{{ error }}</p>
-        <RouterLink v-if="errorCode === 'einvoice_not_live'" :to="SETUP_PATH" data-testid="einv-setup-link">電子發票設定</RouterLink>
+        <RouterLink v-if="errorCode === 'einvoice_not_live' && canManage" :to="SETUP_PATH" data-testid="einv-setup-link">電子發票設定</RouterLink>
       </div>
       <div class="einv-issue__submit">
         <button type="submit" class="btn btn--primary" :disabled="store.busy" data-testid="einv-issue-submit">開立發票</button>

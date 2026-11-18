@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { RouterLink } from "vue-router";
 import { ApiError } from "../../../api/client";
 import type { EinvMissing, EinvSettings } from "../../../api/types";
@@ -22,6 +22,8 @@ import "./einvoice.css";
  * 金鑰只顯示「已設定（末四碼）」。連的是綠界測試替身時頂端提醒。試開成功後提醒「這張是測試發票，不會列入
  * 營業稅」，試開發票的狀態與作廢照後端。命令失敗時也重新讀取設定（例如別人剛改過的 409），勾選框改回原值。
  * 累積待送（`BacklogPanel`）照它自己的 `actions`，空的時不顯示。
+ * 賣方資料與預設值的表單只在第一次讀到設定、或那張表單自己儲存成功時改成後端的值；其他命令後的重新讀取
+ * （同步字軌、勾選、儲存失敗）不會蓋掉還沒儲存的輸入。
  */
 const store = useWorkspaceStore();
 
@@ -55,20 +57,30 @@ const confirm = ref(false);
 const suspendReason = ref("");
 const { options } = useErpOptions();
 
+/** 把賣方資料表單改成後端的值。 */
+function seedSeller(s: EinvSettings): void {
+  seller.value = { seller_name: s.seller_name ?? "", seller_address: s.seller_address ?? "", person_in_charge: s.person_in_charge ?? "", phone: s.phone ?? "" };
+}
+/** 把預設值表單改成後端的值。 */
+function seedDefaults(s: EinvSettings): void {
+  defaults.value = { default_carrier_policy: s.default_carrier_policy ?? "", default_zero_tax_reason: s.default_zero_tax_reason ?? "", default_customs_clearance_mark: s.default_customs_clearance_mark ?? "" };
+}
+
 async function load(): Promise<void> {
   loadError.value = "";
   try {
-    settings.value = await fetchSettings();
+    const first = settings.value === null;
+    const s = await fetchSettings();
+    settings.value = s;
     missing.value = [];
+    if (first) {
+      seedSeller(s);
+      seedDefaults(s);
+    }
   } catch (err) {
     loadError.value = erpErrorMessage(err);
   }
 }
-watch(settings, (s) => {
-  if (!s) return;
-  seller.value = { seller_name: s.seller_name ?? "", seller_address: s.seller_address ?? "", person_in_charge: s.person_in_charge ?? "", phone: s.phone ?? "" };
-  defaults.value = { default_carrier_policy: s.default_carrier_policy ?? "", default_zero_tax_reason: s.default_zero_tax_reason ?? "", default_customs_clearance_mark: s.default_customs_clearance_mark ?? "" };
-});
 
 const companyTaxId = computed(() => store.companyView?.company?.tax_id ?? null);
 const steps = computed(() => settings.value?.steps ?? []);
@@ -115,15 +127,15 @@ function patch(step: string, body: Record<string, unknown>, done: string[] = [])
   return run(step, "PATCH", EINV_API.settings, body, done, settings.value?.row_version);
 }
 
-function saveSeller(): void {
+async function saveSeller(): Promise<void> {
   const body: Record<string, string | null> = {};
   for (const [k, v] of Object.entries(seller.value)) body[k] = v.trim() || null;
-  void patch("seller", body, ["賣方資料已儲存。"]);
+  if ((await patch("seller", body, ["賣方資料已儲存。"])) && settings.value) seedSeller(settings.value);
 }
 
-function saveDefaults(): void {
+async function saveDefaults(): Promise<void> {
   const d = defaults.value;
-  void patch("defaults", { default_carrier_policy: d.default_carrier_policy || undefined, default_zero_tax_reason: d.default_zero_tax_reason || null, default_customs_clearance_mark: d.default_customs_clearance_mark || null }, ["預設值已儲存。"]);
+  if ((await patch("defaults", { default_carrier_policy: d.default_carrier_policy || undefined, default_zero_tax_reason: d.default_zero_tax_reason || null, default_customs_clearance_mark: d.default_customs_clearance_mark || null }, ["預設值已儲存。"])) && settings.value) seedDefaults(settings.value);
 }
 
 /** 勾選框：送出後失敗就把畫面改回後端的值（`:checked` 沒變時 Vue 不會自己改回去）。 */

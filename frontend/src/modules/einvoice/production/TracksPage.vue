@@ -5,7 +5,7 @@ import type { EinvTrack, EinvTracks } from "../../../api/types";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import PageHead from "../../shared/PageHead.vue";
 import { erpErrorMessage } from "../../shared/production/errors";
-import { EINV_API, fetchTracks, mutationWarnings, periodLabel, periodsFrom, SETUP_PATH, taipeiTime, yuan } from "./api";
+import { count, EINV_API, fetchTracks, mutationWarnings, periodLabel, periodsFrom, SETUP_PATH, taipeiTime } from "./api";
 import "./einvoice.css";
 
 /**
@@ -14,6 +14,8 @@ import "./einvoice.css";
  * 「同步字軌」與「新增字軌區間」照後端的 `actions` 顯示；新增時的區間檢查由後端回覆，訊息照登。
  */
 const store = useWorkspaceStore();
+/** 設定精靈要 `einvoice:manage`（與路由的權限相同）；沒有權限時不給連結。 */
+const canManage = computed(() => (store.companyView?.permissions ?? []).includes("einvoice:manage"));
 
 const data = ref<EinvTracks | null>(null);
 const loadError = ref("");
@@ -82,7 +84,7 @@ onMounted(() => void load());
 <template>
   <div class="ppage" data-testid="page-einv-tracks">
     <PageHead code="EIV" title="字軌" lead="發票號碼來自財政部配給你的字軌。這裡看本期與下期還剩多少號碼、大概什麼時候用完。">
-      <RouterLink :to="SETUP_PATH" class="btn">電子發票設定</RouterLink>
+      <RouterLink v-if="canManage" :to="SETUP_PATH" class="btn" data-testid="tracks-setup-link">電子發票設定</RouterLink>
     </PageHead>
     <p v-if="loadError" class="ppage__error" role="alert" data-testid="tracks-load-error">{{ loadError }}</p>
     <p v-else-if="!data" class="ppage__meta" role="status">讀取中…</p>
@@ -120,8 +122,8 @@ onMounted(() => void load());
                 <td data-label="字軌">{{ t.track }}</td>
                 <td data-label="號碼區間" class="num">{{ pad(t.start_no) }}–{{ pad(t.end_no) }}</td>
                 <td data-label="狀態">{{ t.status_label ?? "" }}</td>
-                <td data-label="已用" class="num">{{ yuan(t.used_count) }}</td>
-                <td data-label="剩餘" class="num" data-testid="tracks-remaining">{{ yuan(t.remaining) }}</td>
+                <td data-label="已用" class="num">{{ count(t.used_count) }}</td>
+                <td data-label="剩餘" class="num" data-testid="tracks-remaining">{{ count(t.remaining) }}</td>
               </tr>
             </tbody>
           </table>

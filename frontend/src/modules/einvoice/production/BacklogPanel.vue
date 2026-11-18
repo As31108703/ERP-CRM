@@ -11,6 +11,7 @@ import "./einvoice.css";
  * 可以逐筆勾選或全選後送出；發票請求與暫停的發票一起送（`POST /backlog/release {request_ids, invoice_ids}`），
  * 門市銷售單另外補登（`POST /backlog/store-sales {store_sale_ids}`）。能不能送出、補登照後端的
  * `actions {send_held, register_store_sales}`；請求種類與暫停原因照登 `kind_label`、`held_reason_label`。
+ * 後端沒有給不能送出的原因，所以不能時只寫「目前不能送出」，不猜原因。
  * 三份清單都是空的時整塊不顯示。
  */
 const store = useWorkspaceStore();
@@ -149,7 +150,7 @@ defineExpose({ reload: load });
 
     <div v-if="pendingRequests.length || heldInvoices.length" class="ppage__actions">
       <button v-if="canSend" type="button" class="btn btn--primary" :disabled="store.busy || !releaseCount" data-testid="backlog-release" @click="release">送出勾選的 {{ releaseCount }} 筆</button>
-      <p v-else class="ppage__meta" data-testid="backlog-cannot-send">電子發票啟用後才能送出（要有設定電子發票的權限）。</p>
+      <p v-else class="ppage__meta" data-testid="backlog-cannot-send">目前不能送出。</p>
       <button v-if="hasMore" type="button" class="btn" data-testid="backlog-more" @click="load(true)">載入更多</button>
     </div>
 
@@ -168,7 +169,7 @@ defineExpose({ reload: load });
       </ul>
       <div class="ppage__actions">
         <button v-if="canRegister" type="button" class="btn btn--primary" :disabled="store.busy || !sales.size" data-testid="backlog-register-sales" @click="registerSales">補登勾選的 {{ sales.size }} 張</button>
-        <p v-else class="ppage__meta" data-testid="backlog-cannot-register">要有登錄外部發票的權限、而且電子發票已設定，才能補登。</p>
+        <p v-else class="ppage__meta" data-testid="backlog-cannot-register">目前不能補登。</p>
       </div>
     </template>
 

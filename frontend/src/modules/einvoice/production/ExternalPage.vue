@@ -5,6 +5,7 @@ import type { EinvReminder } from "../../../api/types";
 import PageHead from "../../shared/PageHead.vue";
 import { erpErrorMessage } from "../../shared/production/errors";
 import ImportWizard, { type Batch } from "../../shared/production/ImportWizard.vue";
+import { useErpOptions } from "../../shared/production/useErpOptions";
 import { fetchReminders, INVOICES_PATH } from "./api";
 import ExternalRegisterForm from "./ExternalRegisterForm.vue";
 import PlatformReminders from "./PlatformReminders.vue";
@@ -13,8 +14,11 @@ import "./einvoice.css";
 /**
  * 外部發票（§5.7）：不是本系統開的發票也要算進營業稅。三種登錄方式：
  * 檔案匯入（共用的匯入精靈，種類 `einvoice_external`）、單張登錄，以及平台開立提醒（到平台加值中心開完後登錄號碼）。
+ * 登錄表單的選項在這頁讀一次，傳給兩張表單；提醒第一次讀到之前顯示「讀取中…」，不先說「沒有」。
  */
+const { options } = useErpOptions();
 const reminders = ref<EinvReminder[]>([]);
+const remindersLoaded = ref(false);
 const reminderError = ref("");
 const chosen = ref<EinvReminder | null>(null);
 const notice = ref("");
@@ -32,6 +36,8 @@ async function loadReminders(): Promise<void> {
     reminders.value = await fetchReminders();
   } catch (err) {
     reminderError.value = erpErrorMessage(err);
+  } finally {
+    remindersLoaded.value = true;
   }
 }
 
@@ -62,17 +68,17 @@ onMounted(() => void loadReminders());
 
     <section class="ppage__section" data-testid="external-reminders">
       <h2 class="ppage__section-title">要到平台開立的發票</h2>
-      <PlatformReminders :items="reminders" :error="reminderError" @register="pick" />
+      <PlatformReminders :items="reminders" :error="reminderError" :loaded="remindersLoaded" @register="pick" />
       <div v-if="chosen" class="einv-ext-chosen" data-testid="external-reminder-form">
         <h3 class="ppage__section-title">登錄平台開立的發票</h3>
-        <ExternalRegisterForm :reminder="chosen" @done="registered" @cancel="chosen = null" />
+        <ExternalRegisterForm :options="options" :reminder="chosen" testid="reminder-ext" @done="registered" @cancel="chosen = null" />
       </div>
     </section>
 
     <section class="ppage__section">
       <h2 class="ppage__section-title">單張登錄</h2>
       <p class="ppage__meta">登錄一張不是這個系統開的發票（其他加值中心的電子發票、手開或收銀機發票）。很多張時用下面的檔案匯入比較快。</p>
-      <ExternalRegisterForm @done="registered" />
+      <ExternalRegisterForm :options="options" @done="registered" />
     </section>
 
     <p v-if="notice" class="ppage__ok" role="status" data-testid="external-notice">{{ notice }}</p>
