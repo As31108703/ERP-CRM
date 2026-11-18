@@ -6,6 +6,10 @@
 - 轉接器沒有平台名稱（裁定 R-9）：通路種類的名稱用子專案 2 的 `kind_label`，句子裡的平台名稱
   用 `einvoice.platforms.platform_name`；只有 `FileKind.label`（例如「蝦皮訂單報表」）是轉接器
   自己的報表名稱。
+- 檔案報表（Task 7）：`file_kinds()` 宣告報表、`detect(表頭, 檔名)` 以「必要欄名全部出現」判斷、
+  `fields(file_kind)` 是這份報表給檔案匯入框架的欄位定義（`FieldDef.label` 就是平台欄名，框架的
+  表頭完全相符就自動對上；使用者改過的欄位位置存在 `imp_format`）、`parse_orders(rows, account,
+  observed_at=上傳時間)` 把 `(列號, 欄位鍵 → 原值)` 的列轉成統一訂單或 `RowError`。
 - `BaseAdapter` 給轉接器繼承：沒有宣告的方法一律拋 RuntimeError（能力不足）。
 """
 
@@ -17,6 +21,7 @@ from typing import Any, ClassVar, Literal, Protocol, runtime_checkable
 from src.modules.channels.unified import ParsedOrder, UnifiedOrder
 from src.modules.erp.sales.channel_entity import ChannelAccountRow
 from src.modules.erp.sales.channels import KINDS
+from src.platform.fileimport.kinds import FieldDef
 from src.platform.integrations.inbound import VerifiedInbound
 
 CAPABILITIES = frozenset(
@@ -87,8 +92,10 @@ class ChannelAdapter(Protocol):
 
     def detect(self, header: Sequence[str], filename: str) -> FileKind | None: ...
 
+    def fields(self, file_kind: FileKind) -> tuple[FieldDef, ...]: ...
+
     def parse_orders(
-        self, rows: Iterable[Row], account: ChannelAccountRow
+        self, rows: Iterable[Row], account: ChannelAccountRow, *, observed_at: datetime
     ) -> Iterator[ParsedOrder]: ...
 
     def parse_settlement(
@@ -131,8 +138,11 @@ class BaseAdapter:
     def detect(self, header: Sequence[str], filename: str) -> FileKind | None:
         return None
 
+    def fields(self, file_kind: FileKind) -> tuple[FieldDef, ...]:
+        return ()
+
     def parse_orders(
-        self, rows: Iterable[Row], account: ChannelAccountRow
+        self, rows: Iterable[Row], account: ChannelAccountRow, *, observed_at: datetime
     ) -> Iterator[ParsedOrder]:
         raise _unsupported(self, "file_orders")
 

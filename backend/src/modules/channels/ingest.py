@@ -254,6 +254,11 @@ def _decide(row: ChannelOrderRow, order: UnifiedOrder, digest: str) -> Result | 
     return None
 
 
+def decide(row: ChannelOrderRow, order: UnifiedOrder) -> Result | None:
+    """`_decide` 的唯讀版本（檔案匯入的預檢用）：雜湊由內容重算。"""
+    return _decide(row, order, raw_digest(order))
+
+
 def _adopt(ctx: CommandContext, row: ChannelOrderRow, order: UnifiedOrder, digest: str) -> None:
     row.status = order.status
     row.status_raw = order.status_raw
@@ -527,6 +532,7 @@ __all__ = [
     "REMATCH",
     "RESOLVE",
     "attention_text",
+    "decide",
     "ingest",
     "load_order",
     "record_missing",
