@@ -231,6 +231,56 @@ def test_create_validation(adapter: EcpayLogisticsAdapter, stub: EcpayLogisticsS
     assert stub.received == []
 
 
+def test_c2c_needs_goods_name_and_sender_cell(
+    adapter: EcpayLogisticsAdapter, stub: EcpayLogisticsStub
+):
+    seven = {"sub_type": "UNIMARTC2C", "cvs_store_id": "131386"}
+    with pytest.raises(Problem) as no_name:
+        adapter.create(_account(), _consignment(goods_name="#@!*", **seven))
+    assert (no_name.value.status, no_name.value.code) == (422, "goods_name_missing")
+    landline = _account(sender={"name": "王小明", "phone": "0223456789"})
+    for sub_type in ("UNIMARTC2C", "HILIFEC2C", "OKMARTC2C"):
+        with pytest.raises(Problem) as no_cell:
+            adapter.create(landline, _consignment(sub_type=sub_type))
+        assert (no_cell.value.status, no_cell.value.code) == (422, "sender_cell_phone_missing")
+    assert stub.received == []
+    # 全家 C2C 不受這條限制（綠界會改帶廠商後台的手機）
+    adapter.create(landline, _consignment())
+    assert stub.forms_of("/Express/Create")[0]["SenderPhone"] == "0223456789"
+
+
+def test_unreadable_replies(adapter: EcpayLogisticsAdapter, stub: EcpayLogisticsStub):
+    """只有 `0|…` 才是拒絕或查無資料；其他看不懂的 200 本文：建單 ambiguous、查詢 retryable。"""
+    maintenance = "<html><body>系統維護中</body></html>"
+    c = _consignment()
+    stub.reply_raw_next(maintenance)
+    with pytest.raises(EcpayLogisticsError) as create:
+        adapter.create(_account(), c)
+    assert (create.value.kind, create.value.code) == ("ambiguous", "ecpay_unreadable")
+    stub.reply_raw_next(maintenance)
+    with pytest.raises(EcpayLogisticsError) as query:
+        adapter.query(_account(), c.merchant_trade_no)
+    assert (query.value.kind, query.value.code) == ("retryable", "ecpay_unreadable")
+    stub.reply_raw_next("1|")
+    with pytest.raises(EcpayLogisticsError) as no_id:
+        adapter.create(_account(), c)
+    assert no_id.value.kind == "ambiguous"
+    # 綠界的 0|… 才是查無資料、明確拒絕
+    assert adapter.query(_account(), c.merchant_trade_no) is None
+    stub.reject_next("收件人姓名錯誤")
+    with pytest.raises(EcpayLogisticsError) as rejected:
+        adapter.create(_account(), c)
+    assert rejected.value.kind == "rejected"
+    # 查詢的檢查碼不符仍是錯誤，不是查無資料
+    stub.reply_raw_next(
+        f"AllPayLogisticsID=2000009&MerchantTradeNo={c.merchant_trade_no}"
+        "&LogisticsStatus=300&CheckMacValue=0123456789ABCDEF0123456789ABCDEF"
+    )
+    with pytest.raises(EcpayLogisticsError) as mismatch:
+        adapter.query(_account(), c.merchant_trade_no)
+    assert (mismatch.value.kind, mismatch.value.code) == ("rejected", "checkmac_mismatch")
+
+
 def test_create_needs_public_url(prod_settings: Settings, stub: EcpayLogisticsStub):
     with pytest.raises(Problem) as refused:
         EcpayLogisticsAdapter(prod_settings).create(_account(), _consignment())

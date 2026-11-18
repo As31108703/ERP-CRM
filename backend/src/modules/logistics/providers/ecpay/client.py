@@ -44,6 +44,8 @@ MSG_RETRY = "綠界物流這次沒有回應（{reason}），系統會稍後重�
 MSG_THROTTLED = "呼叫綠界物流太頻繁，綠界要求暫停一段時間；系統會稍後重試。"
 MSG_HTTP = "綠界物流回應 HTTP {status}，沒有受理這次請求。請確認物流帳號的設定，或聯絡綠界客服。"
 MSG_REJECTED = "綠界物流沒有受理：{message}"
+# 看不懂的回應（不是 `1|…`、`0|…` 或帶檢查碼的查詢結果）
+UNREADABLE = "ecpay_unreadable"
 MSG_CHECKMAC = "綠界物流回應的檢查碼不符。請確認物流帳號的特店編號、HashKey 與 HashIV。"
 # 個資至少這麼長才遮蔽（太短會把一般文字也換掉）
 _PII_MIN = 2
@@ -158,17 +160,28 @@ class EcpayLogisticsClient:
         )
 
     def pipe(self, text: str, *, pii: Sequence[str] = ()) -> dict[str, str]:
-        """`1|名稱=值&…` → 字典；`0|訊息` 或其他格式 → `rejected`。"""
+        """建單的回應：`1|名稱=值&…` → 字典；只有 `0|訊息` 才是綠界明確拒絕（`rejected`）。
+        其他看不懂的本文（維護頁、WAF 頁、被截斷）不知道綠界有沒有成立 → `ambiguous`，
+        下一次先查詢。"""
         head, sep, rest = text.strip().partition("|")
         if sep and head.strip() == "1":
             return parse_pairs(rest)
-        raise self.rejected(rest if sep else text, pii)
+        if sep and head.strip() == "0":
+            raise self.rejected(rest, pii)
+        raise EcpayLogisticsError("ambiguous", UNREADABLE, MSG_AMBIGUOUS)
 
     def verified_pairs(self, text: str) -> dict[str, Any]:
-        """`名稱=值&…`（帶 CheckMacValue）→ 字典；檢查碼不符拋 `rejected`。"""
+        """查詢的回應：`名稱=值&…`（帶 CheckMacValue）→ 字典。`0|訊息` → `rejected`（呼叫端當成
+        查無資料）；其他沒有檢查碼的本文 → `retryable`（不能當成查無資料）；檢查碼不符 →
+        `rejected`（`checkmac_mismatch`）。"""
+        head, sep, rest = text.strip().partition("|")
+        if sep and head.strip() == "0":
+            raise self.rejected(rest)
         pairs = parse_pairs(text)
         if checkmac.FIELD not in pairs:
-            raise self.rejected(text)
+            raise EcpayLogisticsError(
+                "retryable", UNREADABLE, MSG_RETRY.format(reason="回應格式看不懂")
+            )
         if not self.verify(pairs):
             raise EcpayLogisticsError("rejected", "checkmac_mismatch", MSG_CHECKMAC)
         return pairs

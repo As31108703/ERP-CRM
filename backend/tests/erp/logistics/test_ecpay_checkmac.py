@@ -51,6 +51,17 @@ def test_verify_constant_time_and_tamper():
     assert not checkmac.verify(OFFICIAL_PARAMS, OFFICIAL_KEY, OFFICIAL_IV)
 
 
+def test_sort_is_case_insensitive():
+    """排序依官方 SDK 的 `strcasecmp`（不分大小寫）：`CollectionAmount` 在 `CVSPaymentNo` 前面
+    （分大小寫時 `CVS…` 會排在前面）。"""
+    params = {"CVSPaymentNo": "1", "CollectionAmount": "2"}
+    raw = "hashkey%3dk%26collectionamount%3d2%26cvspaymentno%3d1%26hashiv%3dv"
+    expected = hashlib.md5(raw.encode()).hexdigest().upper()  # noqa: S324
+    assert checkmac.compute(params, "K", "V") == expected
+    ordinal = "hashkey%3dk%26cvspaymentno%3d1%26collectionamount%3d2%26hashiv%3dv"
+    assert checkmac.compute(params, "K", "V") != hashlib.md5(ordinal.encode()).hexdigest().upper()  # noqa: S324
+
+
 def test_dotnet_url_encoding():
     """轉換表（https://developers.ecpay.com.tw/7446.md）的「.NET 編碼(ecpay)」欄：`-_.!*()` 不編碼、
     空白變 `+`、`~` 編成 `%7e`。"""

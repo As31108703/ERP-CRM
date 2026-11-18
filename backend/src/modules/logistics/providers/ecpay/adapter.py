@@ -76,6 +76,10 @@ MSG_LABEL_MIXED = "不同超商或不同寄送方式的託運單要分開列印�
 MSG_LABEL_COUNT = "一次最多列印 100 張託運單。"
 MSG_LABEL_MISSING = "託運單還沒有綠界的物流交易編號，不能列印。"
 MSG_STORE_REPLY = "選店結果的欄位不正確。"
+MSG_GOODS_NAME = "這種超商寄件要有商品名稱（不能只有符號）。請修改商品名稱後再建立。"
+MSG_SENDER_CELL = (
+    "這種超商寄件要有寄件人手機（09 開頭 10 碼）。請在物流帳號的寄件人資料填入手機號碼。"
+)
 MSG_NO_ID = "綠界物流回覆成功但沒有物流交易編號；系統會先查詢再決定。"
 MSG_SPEC = "綠界物流轉接器要以 EcpayLogisticsAdapter(settings) 建立後才能呼叫綠界。"
 
@@ -292,6 +296,12 @@ class EcpayLogisticsAdapter(EcpayLogisticsSpec):
             params["SenderCellPhone"] = phone
         elif phone:
             params["SenderPhone"] = phone
+        # 7-ELEVEN、萊爾富、OK 的 C2C：商品名稱與寄件人手機不可空白（/8809.md），先擋下
+        if sub_type in codes.NEEDS_GOODS_NAME:
+            if not params["GoodsName"]:
+                raise Problem(422, "goods_name_missing", MSG_GOODS_NAME)
+            if "SenderCellPhone" not in params:
+                raise Problem(422, "sender_cell_phone_missing", MSG_SENDER_CELL)
         if c.cod_amount:
             params["IsCollection"] = "Y"
             params["CollectionAmount"] = str(c.cod_amount)
@@ -320,8 +330,8 @@ class EcpayLogisticsAdapter(EcpayLogisticsSpec):
         return pairs if pairs.get("AllPayLogisticsID") else None
 
     def query(self, account: Any, merchant_trade_no: str) -> ConsignmentCreated | None:
-        """以 `MerchantTradeNo` 查詢；查無資料回 None（綠界回的不是帶檢查碼的查詢結果時，一律視為
-        查無資料：綠界以 MerchantTradeNo 去重，重新建單不會建出第二張）。"""
+        """以 `MerchantTradeNo` 查詢；綠界回 `0|…` 時視為查無資料回 None（其他看不懂的回應拋
+        `retryable`，不當成查無資料）。"""
         pairs = self._query_pairs(account, {"MerchantTradeNo": merchant_trade_no})
         if pairs is None:
             return None

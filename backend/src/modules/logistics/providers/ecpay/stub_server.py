@@ -78,7 +78,8 @@ def main(argv: list[str] | None = None) -> None:
     import uvicorn
 
     parser = argparse.ArgumentParser(description="綠界物流替身")
-    parser.add_argument("--host", default="0.0.0.0")  # noqa: S104  (容器內對其他服務開放)
+    # 預設只聽本機；容器內（T18 的 compose）以 `--host 0.0.0.0` 執行
+    parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
     args = parser.parse_args(argv)
     uvicorn.run(create_app(), host=args.host, port=args.port)

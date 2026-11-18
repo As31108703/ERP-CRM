@@ -12,7 +12,7 @@
   門市；7-ELEVEN、全家、OK 的門市代號取自 /8809.md 的測試門市，萊爾富與門市名稱、地址是自編的）。
 - 模式：`ok`；`down`（一律拋 `httpx.ConnectError`，直到改回 `ok`）；`timeout_after_accept`（下一個
   建單照常處理、記下後拋 `httpx.ReadTimeout`，只一次）。`reject_next(message)`：下一個建單以指定
-  訊息退回。
+  訊息退回；`reply_raw_next(body)`：下一個請求原樣回 `body`（看不懂的回應）。
 - `notify(url, account, code)`：以該特店的金鑰簽好貨態通知（`notify_form`）並 POST 到 `url`；
   `set_status` 只改替身裡的狀態（給「沒有推播、靠查詢補漏」的測試）。
 - `received` 依序記下每個請求 `{"path", "form"}`。
@@ -69,6 +69,7 @@ class EcpayLogisticsStub:
             }
             self.mode: Mode = "ok"
             self.reject_message: str | None = None
+            self.raw_next: str | None = None
             self.orders: dict[tuple[str, str], dict[str, str]] = {}
             self.received: list[dict[str, Any]] = []
             self._next = 0
@@ -88,6 +89,11 @@ class EcpayLogisticsStub:
     def reject_next(self, message: str) -> None:
         with self._lock:
             self.reject_message = message
+
+    def reply_raw_next(self, body: str) -> None:
+        """下一個請求（任何路徑）原樣回 HTTP 200 的 `body`（模擬維護頁、被截斷的本文）。"""
+        with self._lock:
+            self.raw_next = body
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self.handle)
@@ -170,6 +176,9 @@ class EcpayLogisticsStub:
             if self.mode == "down":
                 raise httpx.ConnectError("替身：連不上", request=request)
             self.received.append({"path": path, "form": form})
+            if self.raw_next is not None:
+                body, self.raw_next = self.raw_next, None
+                return _text(200, body)
             keys = self.merchants.get(form.get("MerchantID", ""))
             if keys is None or not checkmac.verify(form, *keys):
                 return _text(200, f"0|{CHECKMAC_MESSAGE}")

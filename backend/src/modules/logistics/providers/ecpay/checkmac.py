@@ -9,8 +9,9 @@
    的「.NET 編碼(ecpay)」欄：空白變 `+`，`-_.!*()` 不編碼，`~` 編成 `%7e`；
 4. 轉小寫；5. MD5；6. 轉大寫。
 
-文件的範例（官方的值與結果抄在 `tests/erp/logistics/test_ecpay_checkmac.py`）的排序是不分大小寫的
-（`GoodsAmount`、`IsCollection`、`LogisticsSubType`…），所以排序鍵用 casefold。
+排序不分大小寫：文件沒有寫明（範例的鍵分不分大小寫排出來都一樣），根據是綠界官方 PHP SDK
+（ECPay/ECPay-API-Skill `scripts/SDK_PHP/src/Services/ArrayService.php` 的 `naturalSort` 以
+`strcasecmp` 排鍵名），所以排序鍵用 casefold；`CollectionAmount` 排在 `CVSPaymentNo` 前面。
 Python 的 `quote_plus` 不編碼 `~`（.NET 會），另外補上。
 """
 
