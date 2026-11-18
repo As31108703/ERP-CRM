@@ -42,6 +42,22 @@ def _split(period: str) -> tuple[int, int]:
     return int(m.group(1)) + ROC_OFFSET, int(m.group(2))
 
 
+def is_period(value: object) -> bool:
+    """是不是發票期別（民國年三碼＋雙數月）。"""
+    return isinstance(value, str) and _PERIOD_RE.fullmatch(value) is not None
+
+
+def next_period(period: str) -> str:
+    """下一期。"""
+    return invoice_period(period_range(period)[1] + timedelta(days=1))
+
+
+def period_label(period: str) -> str:
+    """畫面用的期別，例如 `"11512"` → 「115 年 11–12 月」。"""
+    year, month = _split(period)
+    return f"{year - ROC_OFFSET} 年 {month - 1}–{month} 月"
+
+
 def period_range(period: str) -> tuple[date, date]:
     """期別的第一天與最後一天。"""
     year, month = _split(period)

@@ -46,6 +46,22 @@
   amount, status, request_id, source_doc_no, text}]}`。
 - `POST /api/v1/einvoice/verify {kind: "mobile_barcode"|"love_code", code}` → `{valid, message}`
   （`einvoice:issue`；不寫入、不是命令，仍檢查 csrf）。
+
+字軌與通路發票責任（Task 9；命令 `einvoice:manage`，規則見 `tracks`、`channel_modes`）：
+- `POST /api/v1/einvoice/tracks/sync {period?}`（`einvoice.track.sync`）：沒給期別時同步本期與
+  下期；呼叫加值中心在取得公司寫入鎖之前。失敗 502 `provider_error`。
+- `POST /api/v1/einvoice/tracks {period, track, start_no, end_no}`（`einvoice.track.add`）：區間
+  不對 422 `track_range_invalid`；加值中心退回 422 `track_rejected`；新增後同步該期。
+- `GET /api/v1/einvoice/tracks?period=` → `{items: [{period, period_label, track, start_no, end_no,
+  status, status_label, used_count, remaining, low, estimated_run_out}], synced_at, warnings,
+  actions: {sync, add}}`；沒給期別時是本期與下期。
+- `POST /api/v1/einvoice/channel-modes {channel_account_id, invoice_mode, effective_from?}`
+  （`einvoice.channel_mode.update`，只新增一列）→ `{result: 新列 id}`。
+- `GET /api/v1/einvoice/channel-modes` → `{items: [{channel_account_id, name, kind, kind_label,
+  mode, mode_label, responsibility, responsibility_label, issuer_label, options: [{mode, label}],
+  history: [{mode, mode_label, effective_from, pending, set_by_name}], actions: {update}}]}`。
+- `GET /api/v1/einvoice/responsibility?channel_account_id=&at=` → `{responsibility,
+  responsibility_label, issuer_label}`；`at` 預設現在；通路帳號不屬於本公司 404 `record_missing`。
 """
 
 import re
@@ -57,7 +73,18 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 
 from src.core.problem import Problem, ensure
-from src.modules.einvoice import adjust, allowances, api, drafts, issuing, manual, views, voiding
+from src.modules.einvoice import (
+    adjust,
+    allowances,
+    api,
+    channel_modes,
+    drafts,
+    issuing,
+    manual,
+    tracks,
+    views,
+    voiding,
+)
 from src.modules.einvoice.entity import EinvoiceAllowanceRow, EinvoiceRow
 from src.modules.einvoice.periods import TAIPEI, taipei_date
 from src.platform import audit, commands
@@ -78,6 +105,7 @@ MODULE = "einvoice"
 READ = "einvoice:read"
 ISSUE = "einvoice:issue"
 VOID = "einvoice:void"
+MANAGE = "einvoice:manage"
 REASON_MAX = 200
 MSG_USE_RETURN = adjust.MSG_USE_RETURN
 MSG_DEPOSIT_APPLIED = adjust.MSG_DEPOSIT_APPLIED
@@ -122,6 +150,10 @@ commands.register_production(
         label="確認折讓單是否已作廢",
         allowed_when_read_only=True,
     ),
+    # Task 9
+    Command(tracks.SYNC, MANAGE, "system", label="同步字軌"),
+    Command(tracks.ADD, MANAGE, "create", label="新增字軌區間"),
+    Command(channel_modes.UPDATE, MANAGE, "update", label="設定通路發票模式"),
 )
 _REQUEST_ID_RE = re.compile(r"[0-9]{1,18}", re.ASCII)
 _SOURCE_KIND_MAX = 40
@@ -550,3 +582,109 @@ def verify(
     ):
         raise _invalid("請送出要驗證的種類與號碼")
     return views.verify(ctx, kind, code.strip())
+
+
+# --- 字軌與通路發票責任（Task 9）---------------------------------------------------------
+
+
+@router.get("/tracks")
+def list_tracks(
+    period: str | None = None, ctx: CommandContext = Depends(company_read(READ))
+) -> dict[str, Any]:
+    _company(ctx)
+    return tracks.listing(ctx, period)
+
+
+def _track_command(
+    request: Request,
+    raw: bytes,
+    pipeline: CommandPipeline,
+    action: str,
+    prepare: Callable[..., tracks.PreparedSync],
+) -> MutationResponse:
+    prepared: dict[str, tracks.PreparedSync] = {}
+
+    def before_lock(company_id: uuid.UUID) -> None:
+        prepared["sync"] = prepare(
+            request.app.state.engine, request.app.state.settings, company_id, parse_body(raw)
+        )
+
+    def handler(ctx: CommandContext, body: dict[str, Any]) -> str:
+        _company(ctx)
+        sync = prepared.get("sync")
+        if sync is None:
+            raise RuntimeError("字軌同步必須先經過 before_lock")
+        return tracks.record_sync(ctx, sync)
+
+    return pipeline.mutate(
+        request, raw, action=action, handler=handler, module=MODULE, before_lock=before_lock
+    )
+
+
+@router.post("/tracks/sync", name=tracks.SYNC)
+def sync_tracks(
+    request: Request,
+    raw: bytes = Depends(raw_body),
+    pipeline: CommandPipeline = Depends(get_pipeline),
+) -> MutationResponse:
+    return _track_command(request, raw, pipeline, tracks.SYNC, tracks.prepare_sync)
+
+
+@router.post("/tracks", name=tracks.ADD)
+def add_track(
+    request: Request,
+    raw: bytes = Depends(raw_body),
+    pipeline: CommandPipeline = Depends(get_pipeline),
+) -> MutationResponse:
+    return _track_command(request, raw, pipeline, tracks.ADD, tracks.prepare_add)
+
+
+@router.post("/channel-modes", name=channel_modes.UPDATE)
+def update_channel_mode(
+    request: Request,
+    raw: bytes = Depends(raw_body),
+    pipeline: CommandPipeline = Depends(get_pipeline),
+) -> MutationResponse:
+    def handler(ctx: CommandContext, body: dict[str, Any]) -> str:
+        _company(ctx)
+        return channel_modes.update(ctx, body)
+
+    return pipeline.mutate(
+        request, raw, action=channel_modes.UPDATE, handler=handler, module=MODULE
+    )
+
+
+@router.get("/channel-modes")
+def list_channel_modes(ctx: CommandContext = Depends(company_read(READ))) -> dict[str, Any]:
+    _company(ctx)
+    return channel_modes.listing(ctx)
+
+
+_AT_MAX = 40
+
+
+def _at(value: str) -> datetime:
+    """查詢的時間點；不帶時區時視為臺灣時間。"""
+    if len(value) > _AT_MAX:
+        raise _query_invalid()
+    try:
+        when = datetime.fromisoformat(value)
+    except ValueError:
+        raise _query_invalid() from None
+    if when.tzinfo is None or when.utcoffset() is None:
+        when = when.replace(tzinfo=TAIPEI)
+    return when
+
+
+@router.get("/responsibility")
+def responsibility(
+    channel_account_id: str | None = None,
+    at: str | None = None,
+    ctx: CommandContext = Depends(company_read(READ)),
+) -> dict[str, Any]:
+    company_id = _company(ctx)
+    if not channel_account_id:
+        raise _query_invalid()
+    when = _at(at) if at else ctx.now
+    account_id = _uuid(channel_account_id, "通路帳號")
+    return channel_modes.responsibility_out(ctx.db, company_id, account_id, when)

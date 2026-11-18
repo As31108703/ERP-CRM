@@ -8,18 +8,24 @@
   後是新的那張）的狀態與白話；發票被暫停（`held_reason`）時優先顯示暫停原因。訂金已涵蓋整張
   出貨而不開發票的請求回 `status = "covered_by_deposit"`（裁定 R-20）。
 - `by_source(db, company_id, source_kind, source_id)`：一張來源單據的所有發票狀態。
+- `responsibility(ctx, channel_account_id, at) -> Responsibility`（藍圖 #37，Task 9）：通路帳號在
+  `at` 當時由誰開發票（規則見 `channel_modes`）；子專案 5 建立通路訂單前呼叫，結果填進子專案 2
+  訂單的 `invoice_by`。通路帳號不屬於本公司 404 `record_missing`。
 """
 
 import uuid
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 
 from sqlmodel import Session, select
 
+from src.modules.einvoice import channel_modes
+from src.modules.einvoice.channel_modes import Responsibility
 from src.modules.einvoice.entity import EinvoiceRow
 from src.modules.einvoice.periods import taipei_date
 from src.modules.einvoice.request_mapping import invoice_amounts
 from src.modules.erp.invoice_requests import InvoiceRequestRow
+from src.platform.context import CommandContext
 
 STATUS_LABELS: dict[str, str] = {
     "queued": "等待送出",
@@ -152,3 +158,11 @@ def by_source(
     ).scalars()
     out.extend(view_of(inv) for inv in loose)
     return out
+
+
+def responsibility(
+    ctx: CommandContext, channel_account_id: uuid.UUID, at: datetime
+) -> Responsibility:
+    """通路帳號在 `at` 當時的發票責任；通路帳號不屬於本公司 404 `record_missing`。"""
+    company_id = ctx.require_workspace().id
+    return channel_modes.responsibility(ctx.db, company_id, channel_account_id, at)

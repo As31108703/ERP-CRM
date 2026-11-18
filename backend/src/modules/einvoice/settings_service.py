@@ -11,7 +11,7 @@
   - `apply_tracks`、`contract`：使用者在精靈勾選「已向國稅局申請」「已與綠界簽約」
     （`wizard_acks`，系統無法代辦也無法查證）；
   - `credentials`：測試環境的特店編號與金鑰已設定，而且測試連線成功過；
-  - `tracks`：本期已有字軌（`einvoice_track`，Task 9 同步）；
+  - `tracks`：本期已有字軌（`einvoice_track`，Task 9 同步；最近一次同步時加值中心沒列出的不算）；
   - `trial`：至少有一張已作廢的 B2C 試開發票與一張已作廢的 B2B 試開發票（§5.4「開一張 B2C 與一張
     B2B，再作廢」）；作廢不了的舊試開（例如換過測試特店）不擋啟用，`all_voided` 只當畫面提示；
   - `live`：已啟用。
@@ -56,6 +56,7 @@ from src.modules.einvoice.entity import (
     NOT_CONFIGURED,
     SUSPENDED,
     TESTING,
+    TRACK_ABSENT,
     EinvoiceSettingRow,
     EinvoiceTrackRow,
     EinvoiceTrialRow,
@@ -220,7 +221,11 @@ def _has_tracks(db: Session, company_id: uuid.UUID, now: datetime) -> bool:
     count = db.execute(
         select(func.count())
         .select_from(EinvoiceTrackRow)
-        .where(EinvoiceTrackRow.company_id == company_id, EinvoiceTrackRow.period == period)
+        .where(
+            EinvoiceTrackRow.company_id == company_id,
+            EinvoiceTrackRow.period == period,
+            EinvoiceTrackRow.provider_status.is_distinct_from(TRACK_ABSENT),  # type: ignore[union-attr]
+        )
     ).scalar_one()
     return bool(count)
 

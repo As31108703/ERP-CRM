@@ -82,6 +82,11 @@ class EinvoiceSettingRow(SQLModel, table=True):
     updated_at: datetime = tz(nullable=False)  # type: ignore[assignment]
 
 
+# 字軌的 `provider_status`：最近一次同步時加值中心沒有列出這一段（字軌不能刪除，以狀態標記；
+# 畫面與號碼統計都略過）。其他值是轉接器的狀態代碼（`TrackRange.status`）。
+TRACK_ABSENT = "absent"
+
+
 class EinvoiceTrackRow(SQLModel, table=True):
     __tablename__ = "einvoice_track"
 
