@@ -1808,3 +1808,178 @@ export interface ClientAccounting {
   /** 其他計數（`key` 是代碼，`label` 是後端給的名稱，例如「發票異常」）。 */
   extra: { key: string; label: string; count: number }[];
 }
+
+// --- 電子發票（SP4 Task 11）：發票清單、明細、需要處理與單據上的發票狀態 ---------------------
+
+/** 發票的來源單據（手動開立是 null）；`doc_no` 是來源單號。 */
+export interface EinvSource {
+  kind: string;
+  id: string;
+  doc_no: string | null;
+}
+
+/** 發票清單的一列（`GET /api/v1/einvoice/invoices`）。 */
+export interface EinvListItem {
+  id: string;
+  /** 還沒開出時是 null。 */
+  number: string | null;
+  issued_at: string | null;
+  /** 「消費者」或買方名稱（後端組好）。 */
+  buyer_label: string;
+  total_amount: number;
+  status: string;
+  status_label: string;
+  /** 仍然有效的折讓含稅合計（元）。 */
+  allowance_total: number;
+  source: EinvSource | null;
+  /** 存證期限；已存證、作廢等不用盯的是 null。 */
+  deadline_at: string | null;
+  /** 模擬加值中心開的（不是真的發票）。 */
+  simulated: boolean;
+}
+
+export interface EinvListPage {
+  items: EinvListItem[];
+  next_cursor: string | null;
+}
+
+export interface EinvError {
+  code: string;
+  message: string | null;
+}
+
+/** 作廢：`mode` 是 `void`（可以作廢）、`allowance`（改開全額折讓單）或 null（不行，看 `explanation`）。 */
+export interface EinvVoidAction {
+  allowed: boolean;
+  mode: "void" | "allowance" | null;
+  explanation: string | null;
+}
+
+export interface EinvActions {
+  void: EinvVoidAction;
+  cancel_reissue: { allowed: boolean; explanation: string | null };
+  allowance: { allowed: boolean; remaining: number };
+  retry: boolean;
+  fix: boolean;
+  issue_draft: boolean;
+  refresh_draft: boolean;
+  proof_pdf: boolean;
+}
+
+export interface EinvAllowance {
+  id: string;
+  allowance_number: string;
+  provider_allowance_no: string | null;
+  source_kind: string;
+  issued_at: string | null;
+  period: string | null;
+  tax_type_label: string;
+  amount: number;
+  tax_amount: number;
+  total: number;
+  reason: string | null;
+  status: string;
+  status_label: string;
+  last_error: EinvError | null;
+  row_version: number;
+  actions: { void: boolean; resolve_issue: boolean; resolve_void: boolean };
+}
+
+export interface EinvVoidRecord {
+  id: string;
+  kind: string;
+  kind_label: string;
+  reason: string;
+  status: string;
+  status_label: string;
+  done_at: string | null;
+  last_error: EinvError | null;
+}
+
+export interface EinvLine {
+  seq: number;
+  description: string;
+  qty: string;
+  unit_price_minor: number;
+  /** B2C 含稅、B2B 未稅（元）。 */
+  amount: number;
+  /** 課稅別代碼（後端定義）。 */
+  tax_type: string;
+  tax_type_label: string;
+  remark: string | null;
+}
+
+/** 發票明細（`GET /api/v1/einvoice/invoices/{id}`）。 */
+export interface EinvDetail extends EinvListItem {
+  kind: string;
+  period: string | null;
+  random_number: string | null;
+  buyer_tax_id: string | null;
+  buyer_name: string | null;
+  /** 載具只有遮罩後的號碼。 */
+  carrier: { type_label: string; masked: string | null } | null;
+  donate_npoban: string | null;
+  print_mark: string | null;
+  tax_type_label: string;
+  remark: string | null;
+  amounts: {
+    sales_amount: number;
+    zero_tax_sales_amount: number;
+    free_tax_sales_amount: number;
+    tax_amount: number;
+    total_amount: number;
+    net: number;
+    tax: number;
+  };
+  lines: EinvLine[];
+  allowances: EinvAllowance[];
+  voids: EinvVoidRecord[];
+  reissued_from: { id: string; number: string | null } | null;
+  reissued_to: { id: string; number: string | null } | null;
+  last_error: EinvError | null;
+  row_version: number;
+  actions: EinvActions;
+  warnings: { code: string; label: string }[];
+}
+
+/** 需要處理的一筆（`GET /api/v1/einvoice/attention`，SP4 Task 13 的契約）。 */
+export interface EinvAttentionItem {
+  code: string;
+  invoice_id: string | null;
+  allowance_id: string | null;
+  number: string | null;
+  source_doc_no: string | null;
+  /** 原因（一句白話）。 */
+  title: string;
+  /** 下一步怎麼做。 */
+  next_step: string | null;
+  deadline_at: string | null;
+}
+
+export interface EinvAttention {
+  items: EinvAttentionItem[];
+  count: number;
+}
+
+/** 單據上的發票狀態（`GET /api/v1/einvoice/by-source`）。 */
+export interface EinvStatusView {
+  invoice_id: string | null;
+  number: string | null;
+  status: string;
+  status_label: string;
+  issued_on: string | null;
+}
+
+/** 通路訂單的發票責任（`GET /api/v1/einvoice/responsibility`）。 */
+export interface EinvResponsibility {
+  responsibility: string;
+  responsibility_label: string;
+  /** 「由{平台}開立，不需要你開」；商家自己開時是 null。 */
+  issuer_label: string | null;
+}
+
+/** 手機條碼、捐贈碼的驗證（`POST /api/v1/einvoice/verify`）：`valid` 為 null 表示加值中心暫時無法回答。 */
+export interface EinvVerify {
+  valid: boolean | null;
+  message: string | null;
+}

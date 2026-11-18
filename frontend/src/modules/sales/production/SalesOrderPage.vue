@@ -5,6 +5,7 @@ import DocWorkbench from "../../shared/production/DocWorkbench.vue";
 import EstimatedMargin from "../../shared/production/EstimatedMargin.vue";
 import PartyBalanceBadge from "../../crm/PartyBalanceBadge.vue";
 import { DATE_FIELD, NOTES_FIELD, PRICE_COLUMN, QTY_COLUMN } from "../../shared/production/docColumns";
+import InvoicePanel from "../../einvoice/production/InvoicePanel.vue";
 
 const cfg: DocConfig = {
   base: "/api/v1/sales/sales-orders",
@@ -62,6 +63,15 @@ async function setDeposit(run: (verb: string, body?: Record<string, unknown>) =>
     <template #header-extra="{ doc }">
       <PartyBalanceBadge v-if="doc && typeof doc.customer_id === 'string' && doc.customer_id" party-kind="customer" :party-id="doc.customer_id" />
       <p v-if="doc && doc.channel_order_no" class="ppage__meta" data-testid="order-channel">通路訂單 {{ doc.channel_order_no }}</p>
+      <InvoicePanel
+        v-if="doc && typeof doc.id === 'string' && doc.status !== 'draft'"
+        source-kind="sales_order"
+        :source-id="doc.id"
+        :invoice-by="typeof doc.invoice_by === 'string' ? doc.invoice_by : null"
+        :channel-account-id="typeof doc.channel_account_id === 'string' ? doc.channel_account_id : null"
+        :at="typeof doc.doc_date === 'string' ? doc.doc_date : null"
+        hide-empty
+      />
       <div v-if="doc && Array.isArray(doc.shortages) && doc.shortages.length" class="erp-void" role="status" data-testid="order-shortages">
         <p>以下商品的可賣量不足，仍可確認訂單，但出貨前要先補貨：</p>
         <ul>
