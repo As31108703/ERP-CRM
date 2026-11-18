@@ -265,6 +265,8 @@ def _adopt(ctx: CommandContext, row: ChannelOrderRow, order: UnifiedOrder, diges
     row.raw_digest = digest
     row.unified = order.model_dump(mode="json")
     row.money_digest = money_digest(order)
+    # 遮蔽過個資的訂單又採用了新內容（含個資）：等結案 180 天後重新遮蔽（Task 17）
+    row.pii_masked_at = None
 
 
 # --- 第 3–6 步 ----------------------------------------------------------------------------

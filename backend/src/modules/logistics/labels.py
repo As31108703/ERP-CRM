@@ -109,6 +109,9 @@ def consignment_label(c: ConsignmentRow) -> str:
     if status == "returned":
         return f"已退回（{ref}）"
     if status == "failed":
+        if c.provider_ref:
+            # 記成失敗之後綠界才成立（create_job.FAILED_BUT_CREATED）
+            return f"寄件單建立失敗，但綠界已建立（{ref}），請到綠界後台取消"
         return f"寄件單建立失敗（{carrier}）"
     if status == "void":
         return f"託運單已作廢（{ref}）"

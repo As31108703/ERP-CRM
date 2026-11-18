@@ -1,0 +1,238 @@
+"""通路資料的保存期限（細部設計 §5.17，子專案 5 Task 17）。全部是平台層的排程工作（台北時間）：
+
+- `channels.purge_pii`（每日 03:30）：`status` 是 `completed`、`cancelled`、`delivered`，
+  `updated_at` 早於 180 天、還沒遮蔽（`pii_masked_at` 為空）的平台訂單，一張一個系統命令
+  `channel_order.mask_pii`（稽核記「訂單內容已變更」與遮蔽時間）：把 `unified` 與它所有修訂的
+  買方、收件人改成 `privacy.mask_person`（姓名留第一個字加「○○」、電話只留末三碼、Email 與地址
+  清空、超商門市保留），買家備註與發票載具號碼清空，寫 `pii_masked_at`。不能還原；只動平台訂單
+  自己的內容，銷售訂單、出貨單、發票與傳票（帳務與法定紀錄）一律不動。`raw_digest` 不變：平台
+  之後再送同樣的內容只是 `unchanged`，不會把個資寫回來；內容真的改變而重新採用時，`ingest` 會
+  清除 `pii_masked_at`，等結案 180 天後再遮蔽一次。
+- `channels.purge_blobs`（每日 03:40，裁定 R-5）：原始上傳檔由檔案匯入框架在確認時清除（批次的
+  `file_sha256` 保留，「同一份檔案」的提示照常）；這裡只刪除確認匯入的暫存 `channel_import_order`
+  （含收件人個資的作業紀錄，不是正式資料）：所屬批次已寫完（`channel_import_progress.status =
+  'done'`）而且完成超過 7 天。
+- `channels.import_sweep`（每 10 分鐘，T7 M-3）：確認匯入的背景工作因為租期逾時且次數用完而變成
+  `dead` 時，進度會停在 `running`。進度還沒完成、而這個批次已經沒有任何還會執行的工作
+  （`queued`／`running`／`failed`）的，把剩下的訂單記成失敗（`import_aborted`），進度改成 `done`
+  （有失敗的完成）。只動作業紀錄；已經寫入的訂單不受影響。
+
+這些作業紀錄由工作直接以短交易寫入（計畫裁定 7）；平台訂單的遮蔽一律經命令管線。
+"""
+
+import uuid
+from datetime import datetime, time, timedelta
+from typing import Any
+
+from loguru import logger
+from sqlalchemy import text
+from sqlmodel import Session, select
+
+from src.core import clock
+from src.core.problem import Problem
+from src.modules.channels.entity import ChannelOrderRevisionRow, ChannelOrderRow
+from src.modules.channels.imports import commit_job
+from src.modules.channels.ingest import AUDIT_TARGET, MODULE, PERSONAL, WRITE, load_order
+from src.modules.channels.privacy import mask_person, masked_for_storage
+from src.platform import audit, commands, jobs
+from src.platform.commands import Command
+from src.platform.context import CommandContext
+
+PII_KIND = "channels.purge_pii"
+BLOBS_KIND = "channels.purge_blobs"
+SWEEP_KIND = "channels.import_sweep"
+MASK = "channel_order.mask_pii"
+PII_AFTER = timedelta(days=180)
+CLOSED = ("completed", "cancelled", "delivered")
+# 一次排程最多遮蔽幾張（其餘下一天繼續）
+PII_MAX = 5000
+STAGING_AFTER = timedelta(days=7)
+SWEEP_EVERY = timedelta(minutes=10)
+# 進度最後更新後至少過了這麼久才清理（與工作的租期相同，避免與剛排入的工作競爭）
+SWEEP_AFTER = jobs.LEASE
+ABORTED = "import_aborted: 背景寫入中斷，這張訂單沒有寫入，請重新上傳這份報表"
+
+commands.register_production(
+    MODULE,
+    Command(
+        MASK,
+        WRITE,
+        "system",
+        allow_system=True,
+        allowed_when_read_only=True,
+        label="遮蔽平台訂單個資",
+    ),
+)
+
+__all__ = ["mask_person", "masked_for_storage", "purge_blobs", "purge_pii", "sweep_imports"]
+
+
+# --- 個資遮蔽 -------------------------------------------------------------------------------
+
+
+def _expired(row: ChannelOrderRow, cutoff: datetime) -> bool:
+    return row.pii_masked_at is None and row.status in CLOSED and row.updated_at < cutoff
+
+
+def mask_handler(channel_order_id: uuid.UUID, cutoff: datetime) -> Any:
+    def handler(ctx: CommandContext, _payload: dict[str, Any]) -> str:
+        row = load_order(ctx, channel_order_id, lock=True)
+        if not _expired(row, cutoff):
+            # 排程讀到之後狀態又改變（例如退貨）或已經遮蔽過：不動
+            return str(row.id)
+        row.unified = masked_for_storage(row.unified)
+        row.pii_masked_at = ctx.now
+        # 內容變了：畫面上開著的舊版本不能再拿來操作；updated_at 不動（結案時間的依據）
+        row.row_version += 1
+        ctx.db.add(row)
+        revisions = ctx.db.exec(
+            select(ChannelOrderRevisionRow).where(
+                ChannelOrderRevisionRow.workspace_id == row.workspace_id,
+                ChannelOrderRevisionRow.channel_order_id == row.id,
+            )
+        ).all()
+        for revision in revisions:
+            masked = masked_for_storage(revision.unified)
+            if masked != revision.unified:
+                revision.unified = masked
+                ctx.db.add(revision)
+        ctx.db.flush()
+        # 訂單內容是個資欄位：只記「已變更」，不留前後的值
+        changes = {
+            **{name: {"changed": True} for name in PERSONAL},
+            "pii_masked_at": {"from": None, "to": clock.iso(ctx.now)},
+        }
+        audit.note(ctx, target_kind=AUDIT_TARGET, target_id=str(row.id), changes=changes)
+        return str(row.id)
+
+    return handler
+
+
+def purge_pii(job: jobs.JobContext) -> int:
+    """遮蔽結案超過 180 天的平台訂單，回傳遮蔽的張數。"""
+    now = clock.utcnow()
+    cutoff = now - PII_AFTER
+    with Session(job.engine) as db:
+        targets = list(
+            db.execute(
+                select(ChannelOrderRow.workspace_id, ChannelOrderRow.id)
+                .where(
+                    ChannelOrderRow.pii_masked_at.is_(None),  # type: ignore[union-attr]
+                    ChannelOrderRow.status.in_(CLOSED),  # type: ignore[attr-defined]
+                    ChannelOrderRow.updated_at < cutoff,  # type: ignore[operator]
+                )
+                .order_by(ChannelOrderRow.workspace_id, ChannelOrderRow.updated_at)  # type: ignore[arg-type]
+                .limit(PII_MAX)
+            ).all()
+        )
+    skipped: set[uuid.UUID] = set()
+    done = 0
+    for company_id, order_id in targets:
+        if job.lease_lost:
+            break
+        if company_id in skipped:
+            continue
+        try:
+            job.run_system(
+                company_id=company_id,
+                action=MASK,
+                handler=mask_handler(order_id, cutoff),
+                payload={"channel_order_id": str(order_id)},
+                key=f"mask_pii:{order_id}",
+            )
+        except Problem as exc:
+            # 只記公司 id 與錯誤碼。公司停用通路模組（403）：這家公司這次全部略過
+            logger.info("channels purge_pii: company {} skipped ({})", company_id, exc.code)
+            if exc.status == 403:
+                skipped.add(company_id)
+            continue
+        done += 1
+        if done % 100 == 0:
+            job.extend_lease()
+    return done
+
+
+# --- 確認匯入的暫存 ---------------------------------------------------------------------------
+
+_PURGE_STAGING = text(
+    "DELETE FROM channel_import_order o USING channel_import_progress p "
+    "WHERE o.batch_id = p.batch_id AND p.status = 'done' AND p.finished_at < :cutoff"
+)
+
+
+def purge_blobs(job: jobs.JobContext) -> int:
+    """刪除寫完超過 7 天的確認匯入暫存列，回傳刪除的列數。"""
+    with Session(job.engine) as db:
+        deleted = db.execute(_PURGE_STAGING, {"cutoff": clock.utcnow() - STAGING_AFTER}).rowcount
+        db.commit()
+    return deleted
+
+
+# --- 確認匯入的進度清理 -------------------------------------------------------------------------
+
+_LIVE_JOB = (
+    "EXISTS (SELECT 1 FROM bg_job j WHERE j.kind = :kind "
+    "AND j.payload ->> 'batch_id' = p.batch_id::text "
+    "AND j.status IN ('queued', 'running', 'failed'))"
+)
+_STALLED = text(
+    "SELECT p.batch_id FROM channel_import_progress p "
+    f"WHERE p.status <> 'done' AND p.updated_at < :before AND NOT {_LIVE_JOB} "
+    "ORDER BY p.updated_at LIMIT 100"
+)
+_LOCK_STALLED = text(
+    "SELECT p.batch_id FROM channel_import_progress p "
+    f"WHERE p.batch_id = :batch AND p.status <> 'done' AND NOT {_LIVE_JOB} FOR UPDATE"
+)
+_FAIL_PENDING = text(
+    "UPDATE channel_import_order SET status = 'failed', error = :error, updated_at = :now "
+    "WHERE batch_id = :batch AND status = 'pending'"
+)
+_FINISH = text(
+    "UPDATE channel_import_progress SET failed = failed + :n, status = 'done', "
+    "updated_at = :now, finished_at = :now WHERE batch_id = :batch"
+)
+
+
+def sweep_imports(job: jobs.JobContext) -> int:
+    """把已經沒有工作在跑的確認匯入進度結束掉，回傳處理的批次數。"""
+    now = clock.utcnow()
+    params = {"kind": commit_job.JOB_KIND}
+    with Session(job.engine) as db:
+        batches = list(db.execute(_STALLED, {**params, "before": now - SWEEP_AFTER}).scalars())
+    swept = 0
+    for batch_id in batches:
+        with Session(job.engine) as db:
+            # 鎖住進度後再確認一次：沒有工作會再動這個批次
+            if db.execute(_LOCK_STALLED, {**params, "batch": batch_id}).first() is None:
+                db.rollback()
+                continue
+            failed = db.execute(
+                _FAIL_PENDING, {"batch": batch_id, "error": ABORTED, "now": now}
+            ).rowcount
+            db.execute(_FINISH, {"batch": batch_id, "n": failed, "now": now})
+            db.commit()
+        # 只記批次 id 與筆數
+        logger.warning("channels import {} stalled; {} orders marked failed", batch_id, failed)
+        swept += 1
+    return swept
+
+
+def _run_pii(job: jobs.JobContext) -> None:
+    purge_pii(job)
+
+
+def _run_blobs(job: jobs.JobContext) -> None:
+    purge_blobs(job)
+
+
+def _run_sweep(job: jobs.JobContext) -> None:
+    sweep_imports(job)
+
+
+jobs.register_kind(PII_KIND, _run_pii, max_attempts=3)
+jobs.schedule(PII_KIND, daily_at=time(3, 30))
+jobs.register_kind(BLOBS_KIND, _run_blobs, max_attempts=3)
+jobs.schedule(BLOBS_KIND, daily_at=time(3, 40))
+jobs.register_kind(SWEEP_KIND, _run_sweep, max_attempts=3)
+jobs.schedule(SWEEP_KIND, every=SWEEP_EVERY)

@@ -12,6 +12,10 @@
 - 處理工作呼叫來源的 `processor`；成功寫 `processed_at`，失敗把遮蔽、截斷過的錯誤寫進 `error` 並
   拋出，由背景工作依退避重試。processor 要寫業務資料時一律經 `JobContext.run_system`。
 
+保存期限（子專案 5 Task 17）：排程 `integrations.purge_inbound` 每日 03:45（台北）刪除收到超過
+`EVENT_RETENTION`（30 天）的 `inbound_event`（綠界最多重送 3 天，之後去重已不需要），以及超過
+`REJECT_RETENTION`（90 天）的 `inbound_reject` 計數。
+
 來源以 `register_source(InboundSource(...))` 在模組匯入時登記。`verify(db, settings, route_token,
 fields, raw_body)` 的 `fields`：`application/x-www-form-urlencoded` 的請求是表單欄位，其他請求是
 請求標頭（鍵一律小寫）。`verify` 回傳的 `VerifiedInbound.body` 會原樣存進資料庫，來源要先移除或
@@ -23,7 +27,7 @@ import re
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from typing import Any
 from urllib.parse import parse_qsl
 
@@ -41,6 +45,9 @@ from src.core.problem import Problem
 from src.platform import jobs, redact
 
 PROCESS_KIND = "integrations.process_inbound"
+PURGE_KIND = "integrations.purge_inbound"
+EVENT_RETENTION = timedelta(days=30)
+REJECT_RETENTION = timedelta(days=90)
 PROCESS_MAX_ATTEMPTS = 8
 # 路由碼只接受這些字元與長度；其他一律當成不存在的路由（也不寫進速率計數）
 _ROUTE_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,128}", re.ASCII)
@@ -308,3 +315,29 @@ def process_job(ctx: jobs.JobContext) -> None:
 
 
 jobs.register_kind(PROCESS_KIND, process_job, max_attempts=PROCESS_MAX_ATTEMPTS)
+
+
+# --- 保存期限 --------------------------------------------------------------------------------
+
+
+def purge(db: Session, now: datetime) -> tuple[int, int]:
+    """刪除過期的通知與拒絕計數，回傳 (通知筆數, 計數筆數)。呼叫端負責提交。"""
+    events = db.execute(
+        text("DELETE FROM inbound_event WHERE received_at < :cutoff"),
+        {"cutoff": now - EVENT_RETENTION},
+    ).rowcount
+    rejects = db.execute(
+        text("DELETE FROM inbound_reject WHERE day < :day"),
+        {"day": (now - REJECT_RETENTION).astimezone(jobs.TAIPEI).date()},
+    ).rowcount
+    return events, rejects
+
+
+def purge_job(ctx: jobs.JobContext) -> None:
+    with Session(ctx.engine) as db:
+        purge(db, clock.utcnow())
+        db.commit()
+
+
+jobs.register_kind(PURGE_KIND, purge_job, max_attempts=3)
+jobs.schedule(PURGE_KIND, daily_at=time(3, 45))
