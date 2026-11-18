@@ -111,8 +111,9 @@ def prepare_issue(
     engine = request.app.state.engine
     with Session(engine) as db:
         try:
-            account = auth_service.current_account(request, db)
-            email = account.email if account is not None else ""
+            # 只讀取、不更新工作階段；工作階段剛失效時 401 auth_required
+            account, _session = auth_service.require_account(request, db, touch_session=False)
+            email = account.email
             company = db.get(WorkspaceRow, company_id)
             setting = get_setting(db, company_id)
             seller_name = setting.seller_name or (company.company_name if company else "")
@@ -220,7 +221,8 @@ def _already_voided(provider: Any, req: VoidRequest) -> bool:
 
 
 def record_void(ctx: CommandContext, prepared: PreparedVoid | None, rid: str) -> str:
-    """鎖內記下作廢。`prepared` 是 None 表示沒有經過 `before_lock`（不應發生）。"""
+    """鎖內記下作廢。`prepared` 是 None 表示沒有經過 `before_lock`（不應發生）。這中間已被並行
+    的另一個作廢記下時 409 `trial_status`（不重複寫稽核）。"""
     company_id = ctx.require_workspace().id
     trial_id = _trial_id(rid)
     row = ctx.db.execute(
@@ -233,10 +235,12 @@ def record_void(ctx: CommandContext, prepared: PreparedVoid | None, rid: str) ->
         raise Problem(404, "record_missing", "找不到這張測試發票")
     if prepared is None or prepared.trial_id != trial_id:
         raise RuntimeError("作廢測試發票必須先經過 before_lock")
-    if row.status == "issued":
-        row.status = "voided"
-        ctx.db.add(row)
-        ctx.db.flush()
+    if row.status != "issued":
+        # 並行的另一個作廢已經記下：這次回 409、整筆回滾，稽核只有先到的那一筆
+        raise Problem(409, "trial_status", MSG_TRIAL_STATUS)
+    row.status = "voided"
+    ctx.db.add(row)
+    ctx.db.flush()
     audit.note(
         ctx,
         target_kind="einvoice_trial",

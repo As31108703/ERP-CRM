@@ -5,13 +5,15 @@
 （暫停與恢復）。
 
 - `settings_out`：設定、金鑰狀態（只有是否已設定、末四碼與更新時間）、試開摘要與精靈七步的
-  完成狀態。七步（`STEP_KEYS`）：
+  完成狀態。只有 `einvoice:read` 的角色只看得到狀態、旗標與精靈進度：特店編號、金鑰狀態、
+  負責人、電話與每張試開發票要 `einvoice:manage`（裁定 T8-c2，`MANAGE_ONLY`）。七步（`STEP_KEYS`）：
   - `seller`：賣方名稱、地址、負責人、電話都有值；
   - `apply_tracks`、`contract`：使用者在精靈勾選「已向國稅局申請」「已與綠界簽約」
     （`wizard_acks`，系統無法代辦也無法查證）；
   - `credentials`：測試環境的特店編號與金鑰已設定，而且測試連線成功過；
   - `tracks`：本期已有字軌（`einvoice_track`，Task 9 同步）；
-  - `trial`：B2C 與 B2B 都試開過，而且試開的發票都已作廢；
+  - `trial`：至少有一張已作廢的 B2C 試開發票與一張已作廢的 B2B 試開發票（§5.4「開一張 B2C 與一張
+    B2B，再作廢」）；作廢不了的舊試開（例如換過測試特店）不擋啟用，`all_voided` 只當畫面提示；
   - `live`：已啟用。
 - `update`：修改賣方資料、預設值、`auto_issue`、`wizard_acks`（`If-Match-Record`）。格式不對
   422 `payload_invalid`，訊息不帶輸入值。`auto_issue` 由 false 改成 true 時，因關閉自動開立而
@@ -26,9 +28,11 @@
   的密鑰。成功時在鎖內寫 `test_ok_at`／`live_ok_at`；這中間金鑰被換掉時 409 `credential_changed`。
 - `activate`：缺任何前置 → 409 `einvoice_not_ready`，`detail.missing` 是缺的步驟鍵（依步驟順序）：
   賣方四欄（`seller`）、正式環境的特店編號與金鑰且正式連線測試成功（`credentials`）、B2C 與 B2B
-  試開且都已作廢（`trial`）、`confirm: true`（`live`）。啟用後不自動送出累積的發票，由使用者在
+  各有一張已作廢的試開（`trial`）、`confirm: true`（`live`）。啟用後不自動送出累積的發票，由使用者在
   累積待送清單選擇（§5.4）。
 - `suspend`／`resume`：暫停時還沒送出的發票一併暫停（`suspended`）；恢復時這些發票依設定排入。
+  恢復與啟用一樣要正式環境可用（特店編號、金鑰、`live_ok_at`；暫停期間換過金鑰就要再測一次），
+  否則 409 `einvoice_not_ready`、`detail.missing = ["credentials"]`。
 """
 
 import unicodedata
@@ -60,7 +64,7 @@ from src.modules.einvoice.periods import invoice_period, taipei_date
 from src.modules.einvoice.providers import factory
 from src.modules.einvoice.providers.base import EInvoiceProvider, ProviderError
 from src.modules.einvoice.providers.ecpay.provider import CREDENTIAL_KINDS
-from src.platform import audit, credentials, redact
+from src.platform import audit, credentials, permissions, redact
 from src.platform.context import CommandContext
 from src.platform.records import parse_record_version
 
@@ -77,6 +81,11 @@ SELLER_FIELDS: dict[str, tuple[str, int]] = {
     "phone": ("電話", 26),
 }
 PERSONAL_FIELDS = frozenset({"person_in_charge", "phone"})
+MANAGE = "einvoice:manage"
+# 只有 `einvoice:manage` 看得到的欄位（裁定 T8-c2）；`trial.items` 另外拿掉
+MANAGE_ONLY = frozenset(
+    {"merchant_id_test", "merchant_id_live", "credentials", "person_in_charge", "phone"}
+)
 EDITABLE = frozenset(
     {
         *SELLER_FIELDS,
@@ -100,6 +109,9 @@ MSG_ACTIVE = "電子發票已經啟用。"
 MSG_USE_RESUME = "電子發票目前暫停中，請改用「恢復」。"
 MSG_NOT_LIVE = "電子發票目前不是啟用中，不能暫停。"
 MSG_NOT_SUSPENDED = "電子發票目前沒有暫停。"
+MSG_RESUME_KEYS = (
+    "正式環境的特店編號或金鑰還沒設定、或換過金鑰還沒測試連線；請先測試正式環境的連線再恢復。"
+)
 
 
 def _invalid(message: str) -> Problem:
@@ -158,8 +170,9 @@ def credential_status(
 
 
 def trial_summary(db: Session, company_id: uuid.UUID) -> dict[str, Any]:
-    """試開摘要：`b2c_issued`／`b2b_issued`（試開成功過，含已作廢）、`all_voided`（至少試開過
-    一張，而且都已作廢）與每張試開發票（作廢時要用它的 id）。"""
+    """試開摘要：`b2c_issued`／`b2b_issued`（試開成功過，含已作廢）、`b2c_voided`／`b2b_voided`
+    （各有一張已作廢，`trial` 步驟以這兩個判斷）、`all_voided`（至少試開過一張，而且都已作廢；
+    畫面提示用）與每張試開發票（作廢時要用它的 id）。"""
     rows = list(
         db.execute(
             select(EinvoiceTrialRow)
@@ -171,6 +184,8 @@ def trial_summary(db: Session, company_id: uuid.UUID) -> dict[str, Any]:
     return {
         "b2c_issued": any(r.kind == "b2c" for r in opened),
         "b2b_issued": any(r.kind == "b2b" for r in opened),
+        "b2c_voided": any(r.kind == "b2c" and r.status == "voided" for r in rows),
+        "b2b_voided": any(r.kind == "b2b" and r.status == "voided" for r in rows),
         "all_voided": bool(opened) and all(r.status == "voided" for r in opened),
         "items": [
             {
@@ -197,7 +212,7 @@ def _env_ready(db: Session, row: EinvoiceSettingRow, environment: Environment) -
 
 
 def _trial_done(trial: dict[str, Any]) -> bool:
-    return bool(trial["b2c_issued"] and trial["b2b_issued"] and trial["all_voided"])
+    return bool(trial["b2c_voided"] and trial["b2b_voided"])
 
 
 def _has_tracks(db: Session, company_id: uuid.UUID, now: datetime) -> bool:
@@ -230,7 +245,7 @@ def settings_out(ctx: CommandContext) -> dict[str, Any]:
     company_id = ctx.require_workspace().id
     row = get_setting(ctx.db, company_id)
     trial = trial_summary(ctx.db, company_id)
-    return {
+    out = {
         "provider": row.provider,
         "status": row.status,
         **{name: getattr(row, name) for name in SELLER_FIELDS},
@@ -251,6 +266,10 @@ def settings_out(ctx: CommandContext) -> dict[str, Any]:
         "stub": bool(ctx.settings.einvoice.ecpay_base_url_override),
         "row_version": row.row_version,
     }
+    if permissions.has(ctx.roles, MANAGE):
+        return out
+    out["trial"] = {k: v for k, v in trial.items() if k != "items"}
+    return {k: v for k, v in out.items() if k not in MANAGE_ONLY}
 
 
 # --- 修改設定 -----------------------------------------------------------------------------
@@ -553,6 +572,10 @@ def resume(ctx: CommandContext, body: dict[str, Any]) -> str:
     row = lock_setting(ctx)
     if row.status != SUSPENDED:
         raise Problem(409, "einvoice_status", MSG_NOT_SUSPENDED)
+    if not _env_ready(ctx.db, row, "live"):
+        raise Problem(
+            409, "einvoice_not_ready", MSG_RESUME_KEYS, detail={"missing": ["credentials"]}
+        )
     row.status = LIVE
     row.suspended_reason = None
     _touch(ctx, row)

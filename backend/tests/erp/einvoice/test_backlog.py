@@ -1,5 +1,6 @@
 """啟用前累積的發票與暫停的發票（Task 8）；發票請求清單的分頁（裁定 R-32）。"""
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine
 
@@ -14,13 +15,13 @@ RELEASE = f"{BACKLOG}/release"
 REQUESTS = "/api/v1/erp/invoice-requests"
 
 
+@pytest.mark.usefixtures("without_einvoice_hooks")
 def test_pending_requests_released_after_activation(
     einv_owner: EinvUser, prod_engine: Engine, erp_app: TestClient
 ):
     o = einv_owner
     company = o.ready_einvoice(live=False)
-    # 上線前沒有處理器：請求停在 pending
-    invoice_hooks.clear()
+    # 上線前沒有處理器（`without_einvoice_hooks`）：請求停在 pending
     _s1, first = o.sell()
     _s2, second = o.sell()
     assert o.invoices_of(first) == [] and o.invoices_of(second) == []
@@ -59,6 +60,9 @@ def test_pending_requests_released_after_activation(
     assert [r["request_id"] for r in nxt["pending_requests"]] == [second]
     assert nxt["pending_requests_next_cursor"] is None
     assert error(o.get(f"{BACKLOG}?limit=201")) == (422, "query_invalid")
+    # 兩個游標不正確都是同一個錯誤碼
+    assert error(o.get(f"{BACKLOG}?requests_cursor=abc")) == (422, "cursor_invalid")
+    assert error(o.get(f"{BACKLOG}?invoices_cursor=abc")) == (422, "cursor_invalid")
 
     sales = EinvUser(erp_app.app, prod_engine, "sales@example.com")
     add_member(prod_engine, sales, company, "sales")
@@ -101,6 +105,21 @@ def test_paused_auto_issue_resumes(einv_owner: EinvUser):
     inv = o.invoice_of(rid)
     assert (inv["status"], inv["held_reason"]) == ("issued", None)
     assert o.ok(o.get(BACKLOG))["held_invoices"] == []
+
+
+@pytest.mark.usefixtures("without_einvoice_hooks")
+def test_released_request_ignores_auto_issue(einv_owner: EinvUser):
+    """關閉自動開立時放行 pending 請求：與放行發票一致，使用者選了就送出（修正回合 M-5）。"""
+    o = einv_owner
+    o.ready_einvoice(live=False)
+    _shipment, rid = o.sell()
+    invoice_hooks.register(EInvoiceRequestHandler())
+    o.go_live()
+    assert o.patch_einvoice({"auto_issue": False}).status_code == 200
+    assert o.ok(o.post(RELEASE, {"request_ids": [rid]}))["result"] == "1"
+    o.run_jobs()
+    inv = o.invoice_of(rid)
+    assert (inv["status"], inv["held_reason"]) == ("issued", None)
 
 
 def test_invoice_requests_pagination(einv_owner: EinvUser):

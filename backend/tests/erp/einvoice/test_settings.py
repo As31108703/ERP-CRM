@@ -4,7 +4,7 @@ from collections.abc import Iterator
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine
+from sqlalchemy import Engine, text
 
 from src.modules.einvoice.providers import factory
 from src.modules.einvoice.providers.ecpay import tracks
@@ -14,6 +14,7 @@ from src.modules.einvoice.providers.ecpay.stub import (
     STUB_MERCHANT_ID,
     EcpayStub,
 )
+from src.modules.einvoice.providers.simulated import SimulatedProvider
 from src.platform import http
 from tests.erp.einvoice.helpers import EINV, SELLER, EinvUser
 from tests.erp.helpers import add_member
@@ -93,7 +94,18 @@ def test_credentials_flow(einv_owner: EinvUser, prod_engine: Engine, erp_app: Te
     # 業務角色：看得到設定，但不能改金鑰
     sales = EinvUser(erp_app.app, prod_engine, "sales@example.com")
     add_member(prod_engine, sales, company, "sales")
-    assert sales.get(SETTINGS).status_code == 200
+    o.patch_einvoice(SELLER)
+    res = sales.get(SETTINGS)
+    assert res.status_code == 200
+    seen = res.json()
+    # 只有 einvoice:read：看得到狀態、旗標與精靈進度，看不到特店編號、金鑰狀態、負責人與電話
+    # （裁定 T8-c2）
+    for key in ("merchant_id_test", "merchant_id_live", "credentials", "person_in_charge", "phone"):
+        assert key not in seen
+    assert "items" not in seen["trial"]
+    assert seen["status"] == "testing" and seen["steps"]
+    assert "MERCHANT1" not in res.text and HASH_KEY[-4:] not in res.text
+    assert SELLER["person_in_charge"] not in res.text and SELLER["phone"] not in res.text
     assert error(sales.put_keys("test", "M1", HASH_KEY, HASH_IV)) == (403, "permission_denied")
     assert error(sales.check_connection("test")) == (403, "permission_denied")
 
@@ -163,6 +175,56 @@ def test_test_connection_with_stub(einv_owner: EinvUser, stub: EcpayStub):
         422,
         "payload_invalid",
     )
+
+
+def test_connection_credential_changed_race(einv_owner: EinvUser):
+    """連線測試呼叫加值中心期間有人換了金鑰：409 credential_changed，不記下測試成功。"""
+    o = einv_owner
+    o.ready_books()
+    assert o.put_keys("test", "MERCHANT1", HASH_KEY, HASH_IV).status_code == 200
+
+    class _Racing(SimulatedProvider):
+        def list_tracks(self, period):  # type: ignore[no-untyped-def]
+            with o.engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "UPDATE integration_credential SET updated_at = updated_at + "
+                        "interval '1 second' WHERE company_id = :c"
+                    ),
+                    {"c": o.company_id},
+                )
+            return super().list_tracks(period)
+
+    with factory.override(lambda cid, _env: _Racing(cid)):
+        assert error(o.check_connection("test")) == (409, "credential_changed")
+    assert o.einv_settings()["test_ok_at"] is None
+
+
+def test_provider_not_called_without_idempotency_key(einv_owner: EinvUser):
+    """呼叫加值中心的命令沒有 Idempotency-Key 時先擋下（422 key_required），不會在外部留下發票。"""
+    o = einv_owner
+    o.ready_einvoice(live=False)
+    calls: list[str] = []
+
+    class _Counting(SimulatedProvider):
+        def issue(self, req):  # type: ignore[no-untyped-def]
+            calls.append("issue")
+            return super().issue(req)
+
+        def list_tracks(self, period):  # type: ignore[no-untyped-def]
+            calls.append("list_tracks")
+            return super().list_tracks(period)
+
+    headers = {k: v for k, v in o.headers().items() if k != "Idempotency-Key"}
+    with factory.override(lambda cid, _env: _Counting(cid)):
+        res = o.client.post(f"{EINV}/trials", json={"kind": "b2c"}, headers=headers)
+        assert error(res) == (422, "key_required")
+        res = o.client.post(
+            f"{SETTINGS}/test-connection", json={"environment": "test"}, headers=headers
+        )
+        assert error(res) == (422, "key_required")
+    assert calls == []
+    assert o.rows("SELECT id FROM einvoice_trial") == []
 
 
 def test_routes_404_in_simulation(client: TestClient):

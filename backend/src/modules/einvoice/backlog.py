@@ -8,12 +8,14 @@
 
 - `page(ctx, query)`：兩份清單各自以游標分頁（裁定 R-32）：`requests_cursor`（上一頁最後一筆
   請求的 id）、`invoices_cursor`（上一頁最後一張發票的 `(created_at, id)`，格式同發票清單）、
-  `limit`（預設 50、最多 200，兩份清單共用）。依建立順序。這裡不讀通路平台的提醒
-  （`einvoice_platform_reminder`），金額 0 的提醒（修正回合 M-4）不會出現在累積待送裡。
+  `limit`（預設 50、最多 200，兩份清單共用）。兩個游標不正確都回 422 `cursor_invalid`。
+  依建立順序。這裡不讀通路平台的提醒（`einvoice_platform_reminder`），金額 0 的提醒
+  （T7 修正回合 M-4）不會出現在累積待送裡。
 - `release(ctx, body)`：設定必須是 `live`（否則 409 `einvoice_not_live`）。請求依 id 順序逐筆
   鎖住後交給處理器（`invoice_requests.accept_pending`）；發票依 id 順序鎖住，清掉
   `held_reason` 並排入送出。已經不是 `pending` 的請求、不是暫停中的發票（例如同時有人放行）
-  略過不算。回傳處理的筆數。使用者明確選擇送出，所以不看 `auto_issue`。
+  略過不算。回傳處理的筆數。使用者明確選擇送出，所以兩者都不看 `auto_issue`：放行的請求若被
+  處理器建成 `paused` 的發票，同樣清掉暫停原因並排入送出（修正回合 M-5）。
 - `hold_queued(ctx, reason)`：暫停電子發票時，把還沒送出、也沒有暫停的 `queued` 發票標示為
   `reason`（送出工作的開始段會略過暫停中的發票）。
 - `requeue(ctx, setting, reasons)`：恢復或重新開啟自動開立時，`held_reason` 在 `reasons` 裡的
@@ -59,10 +61,11 @@ def _limit(value: str | None) -> int:
 
 
 def _request_cursor(value: str | None) -> int | None:
+    """請求清單的游標（上一頁最後一筆的 id）；不正確時與發票游標同一個錯誤碼 `cursor_invalid`。"""
     if not value:
         return None
     if not value.isascii() or not value.isdigit() or len(value) > 18:
-        raise _query_invalid()
+        raise Problem(422, "cursor_invalid", "分頁位置無效，請重新載入清單")
     return int(value)
 
 
@@ -171,6 +174,8 @@ def release(ctx: CommandContext, setting: EinvoiceSettingRow, body: dict[str, An
     for request_id in request_ids:
         row = invoice_requests.lock(ctx, request_id)
         if row is not None and invoice_requests.accept_pending(ctx, row):
+            # 處理器依 `auto_issue` 建成 `paused` 的發票：使用者明確選擇送出，與放行發票一致
+            _send_paused(ctx, request_id)
             done += 1
     for invoice_id in invoice_ids:
         inv = issuing.lock_invoice(ctx, invoice_id)
@@ -181,6 +186,20 @@ def release(ctx: CommandContext, setting: EinvoiceSettingRow, body: dict[str, An
         issuing.enqueue_issue(ctx, inv)
         done += 1
     return done
+
+
+def _send_paused(ctx: CommandContext, request_id: int) -> None:
+    rows = _locked(
+        ctx,
+        _held_stmt(ctx.require_workspace().id).where(
+            EinvoiceRow.request_id == request_id,
+            EinvoiceRow.held_reason == "paused",
+        ),
+    )
+    for inv in rows:
+        inv.held_reason = None
+        issuing.touch(ctx, inv)
+        issuing.enqueue_issue(ctx, inv)
 
 
 # --- 暫停與恢復 ---------------------------------------------------------------------------

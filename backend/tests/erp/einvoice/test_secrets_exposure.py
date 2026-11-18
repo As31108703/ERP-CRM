@@ -63,6 +63,16 @@ def test_secrets_never_in_logs_errors_audit_api(
             responses.append(res.text)
             res = o.check_connection(environment)
             assert res.status_code == 200, res.text
+        # 試開被退回、訊息帶著金鑰：502 的訊息要遮蔽
+        stub.set_mode(
+            "reject_next",
+            code=UNKNOWN_CODE,
+            message=f"簽章錯誤 HashKey={STUB_HASH_KEY} HashIV={STUB_HASH_IV}",
+        )
+        res = o.trial("b2c")
+        assert res.status_code == 502, res.text
+        assert "***" in res.json()["error"]["message"]
+        responses.append(res.text)
         for kind in ("b2c", "b2b"):
             res = o.trial(kind)
             assert res.status_code == 200, res.text
