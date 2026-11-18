@@ -90,7 +90,27 @@ const CLOUD_ONLY = new Set<string>([
 ]);
 
 /** 模擬模式專用的頁面：正式模式前往時回到首頁。 */
-const SIMULATION_ONLY = new Set<string>(["build", "custom", "learning", "capabilities", "blueprint", "administration", "reports", "settings"]);
+const SIMULATION_ONLY = new Set<string>(["build", "custom", "learning", "capabilities", "blueprint", "administration", "reports", "settings", "sandbox-developer"]);
+
+const DeveloperPage = () => import("./modules/developer/DeveloperPage.vue");
+/**
+ * 公開串接文件（`meta.docs`，R-23）：兩種模式都不需要登入、公司或工作區，每個守衛都直接放行，
+ * App 也不套工作台外殼。後端錯誤的 `doc_url` 是 `/#/developers?error=<code>`。
+ */
+const docsRoute: RouteRecordRaw = {
+  path: "/developers",
+  name: "developers",
+  component: () => import("./modules/developer/docs/DevelopersDocsPage.vue"),
+  meta: { title: "串接文件", docs: true },
+};
+/** 模擬模式的開發者頁（沙盒）：與正式的 `/erp/developer` 同一個元件，照模擬模式既有的守衛（需要工作區）。 */
+const sandboxDeveloperRoute: RouteRecordRaw = {
+  path: "/sandbox/developer",
+  name: "sandbox-developer",
+  component: DeveloperPage,
+  props: { mode: "sandbox" },
+  meta: { title: "開發者" },
+};
 /** 正式模式開放的模組頁（其餘模組留到之後的子專案）。 */
 const PRODUCTION_MODULES = new Set<string>(["crm"]);
 
@@ -127,12 +147,15 @@ export const routes: RouteRecordRaw[] = [
     component,
     meta: { title, production: true, permission },
   })),
-  ...ERP_ROUTES.map(({ path, name, title, permission, module, component }) => ({
+  ...ERP_ROUTES.map(({ path, name, title, permission, module, component, props }) => ({
     path,
     name,
     component,
+    ...(props ? { props } : {}),
     meta: { title, production: true, permission, module },
   })),
+  docsRoute,
+  sandboxDeveloperRoute,
   ...named.map(({ name, title }) => ({
     path: `/${name}`,
     name,
@@ -161,7 +184,7 @@ export function createAppRouter(history: RouterHistory = createWebHashHistory())
     if (!relevant) return;
     const current = router.currentRoute.value;
     const access = current.meta.auth as AuthAccess | undefined;
-    if (access === "guest" || access === "public") return;
+    if (access === "guest" || access === "public" || current.meta.docs) return;
     void router.replace(loginLocation(current));
   });
 
@@ -213,6 +236,8 @@ export function createAppRouter(history: RouterHistory = createWebHashHistory())
   });
 
   router.beforeEach(async (to) => {
+    // 公開串接文件：不看模式、登入、公司或工作區
+    if (to.meta.docs) return true;
     const auth = useAuthStore();
     await auth.ready().catch(() => undefined);
     const access = to.meta.auth as AuthAccess | undefined;

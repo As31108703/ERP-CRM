@@ -18,6 +18,8 @@ const ui = useUiStore();
 const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
+/** 公開串接文件（`meta.docs`）：兩種模式都不用工作台外殼，也不等登入狀態與公司資料。 */
+const docs = computed(() => route.meta.docs === true);
 /** 正式模式的登入、註冊與信件連結頁：不用工作台外殼。 */
 const bare = computed(() => auth.isProduction && (route.meta.auth === "guest" || route.meta.auth === "public"));
 /** 帳號設定、建立公司：需要登入但不需要公司資料，不等 view。 */
@@ -69,7 +71,8 @@ function clearTarget(): void {
 </script>
 
 <template>
-  <AuthLayout v-if="bare || checkBlocked">
+  <RouterView v-if="docs" />
+  <AuthLayout v-else-if="bare || checkBlocked">
     <section v-if="checkBlocked" class="auth-check" role="alert" data-testid="auth-check-failed">
       <p>{{ auth.checkError }}。伺服器可能暫時忙碌，或網路不穩。</p>
       <button type="button" class="btn btn--primary" :disabled="checking" data-testid="auth-check-retry" @click="retryCheck">

@@ -1,0 +1,374 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { bodyOf, callsTo, mountApp, PROD_HEALTH, resetClient, session, settle, stubApi } from "./authHarness";
+import { err } from "./erpDocHarness";
+import { workspace } from "./pageHarness";
+import { C1, roleView } from "./prodHarness";
+import "../src/modules/developer/DeveloperPage.vue";
+
+beforeEach(resetClient);
+afterEach(() => {
+  vi.unstubAllGlobals();
+  document.body.innerHTML = "";
+});
+
+const API = "/api/v1/developer";
+type Obj = Record<string, unknown>;
+
+/** 啟用通路與開發者模組的公司（SP5 Task 3 的模組 `developer`，權限 `developer:manage`）。 */
+const DEV_MODULES = ["crm", "inventory", "purchasing", "sales", "channels", "developer"];
+function devView(perms: string[] = ["developer:manage"]) {
+  const view = roleView("owner", C1, "csrf-view", DEV_MODULES);
+  return { ...view, permissions: [...view.permissions, ...perms] };
+}
+
+/** `GET /api/v1/developer/options`（R-25）：權限範圍與 webhook 事件的名稱與預設都來自後端。 */
+const OPTIONS = {
+  scopes: [
+    { value: "orders:write", label: "建立與取消訂單（後端）", default: true },
+    { value: "orders:read", label: "查詢訂單（後端）", default: true },
+    { value: "products:read", label: "查詢商品（後端）", default: true },
+    { value: "inventory:read", label: "查詢可賣量（後端）", default: true },
+    { value: "logistics:cvs_map", label: "超商選店（後端）", default: false },
+    { value: "events:read", label: "補查事件（後端）", default: false },
+  ],
+  webhook_events: [
+    { value: "order.accepted", label: "訂單成立（後端）" },
+    { value: "order.shipped", label: "已出貨（後端）" },
+  ],
+};
+
+const SUMMARY = { orders_24h: 35, failures_24h: 0, last_order_at: "2026-11-18T09:00:00+08:00", endpoints_active: 1, worker_ok: true };
+const DELIVERIES_URL = `${API}/deliveries?limit=50`;
+const SECRET_KEY = `erp_live_AbCdEfGhIjKl_${"q".repeat(39)}WxYz`;
+
+function keyRow(over: Obj = {}): Obj {
+  return {
+    id: "k1",
+    name: "官網",
+    prefix: "erp_live_AbCdEfGhIjKl",
+    last4: "WxYz",
+    scopes: ["orders:write", "orders:read", "products:read", "inventory:read"],
+    ip_allowlist: [],
+    return_url_hosts: [],
+    channel_account_id: "ca1",
+    expires_at: null,
+    last_used_at: null,
+    revoked_at: null,
+    ...over,
+  };
+}
+
+function endpoint(over: Obj = {}): Obj {
+  return {
+    id: "w1",
+    url: "https://shop.example.com/erp-hook",
+    events: ["order.accepted", "order.shipped"],
+    status: "active",
+    status_label: "啟用中（後端）",
+    disabled_reason: null,
+    consecutive_failure_since: null,
+    previous_expires_at: null,
+    created_at: "2026-11-10T10:00:00+08:00",
+    ...over,
+  };
+}
+
+function delivery(over: Obj = {}): Obj {
+  return {
+    id: 1,
+    event_id: "evt_01JABCDEFGHJKMNPQRSTVWXYZ0",
+    event_type: "order.accepted",
+    attempt: 1,
+    status: "delivered",
+    status_label: "已送達（後端）",
+    last_status_code: 200,
+    last_error: null,
+    last_response_excerpt: "ok",
+    next_attempt_at: null,
+    delivered_at: "2026-11-18T09:00:01+08:00",
+    created_at: "2026-11-18T09:00:00+08:00",
+    ...over,
+  };
+}
+
+function prodBase(over: Obj = {}, health: Obj = PROD_HEALTH): Obj {
+  return {
+    "/api/health": health,
+    "/api/v1/auth/me": session(),
+    "/api/v1/workspace/view": devView(),
+    [`${API}/options`]: OPTIONS,
+    [`${API}/summary`]: SUMMARY,
+    [`${API}/keys`]: { items: [] },
+    [`${API}/webhooks`]: { items: [] },
+    [DELIVERIES_URL]: { items: [], next_cursor: null },
+    ...over,
+  };
+}
+
+const q = <T extends Element = HTMLElement>(sel: string) => document.querySelector(sel) as T | null;
+const typeInto = (el: Element | null, value: string) => {
+  const input = el as HTMLInputElement;
+  input.value = value;
+  input.dispatchEvent(new Event("input"));
+};
+async function click(sel: string): Promise<void> {
+  const el = q(sel);
+  if (!el) throw new Error(`找不到 ${sel}`);
+  el.click();
+  await settle();
+}
+async function submit(sel: string): Promise<void> {
+  const form = q<HTMLFormElement>(sel);
+  if (!form) throw new Error(`找不到 ${sel}`);
+  form.dispatchEvent(new Event("submit", { cancelable: true }));
+  await settle();
+}
+
+describe("developer page", () => {
+  it("key shown once with copy and confirm", async () => {
+    let created = false;
+    const writeText = vi.fn(async () => undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    const fetchMock = stubApi(
+      prodBase({
+        [`${API}/keys`]: (_url: string, init: RequestInit) => {
+          if ((init.method ?? "GET") === "POST") {
+            created = true;
+            return new Response(JSON.stringify({ result: "k1", reveal: { key: SECRET_KEY }, replayed: false, version: 3, csrf: "csrf-view", receipt: { version: 3 } }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ items: created ? [keyRow()] : [] }), { status: 200 });
+        },
+      }),
+    );
+    await mountApp("/erp/developer");
+    await click("[data-testid=dev-advanced-toggle]");
+    await click("[data-testid=key-new]");
+    typeInto(q("[data-testid=key-name]"), "官網");
+    typeInto(q("[data-testid=key-ip]"), "203.0.113.5\n198.51.100.0/24");
+    await submit("[data-testid=key-create-form]");
+
+    const [post] = callsTo(fetchMock, `${API}/keys`, "POST");
+    expect(bodyOf(post)).toEqual({ name: "官網", scopes: ["orders:write", "orders:read", "products:read", "inventory:read"], ip_allowlist: ["203.0.113.5", "198.51.100.0/24"], return_url_hosts: [] });
+
+    // 金鑰只顯示這一次：原文、複製與必勾的「我已妥善保存」
+    expect(q("[data-testid=secret-value]")?.textContent).toBe(SECRET_KEY);
+    const close = q<HTMLButtonElement>("[data-testid=secret-close]")!;
+    expect(close.disabled).toBe(true);
+    // 沒勾就按 Esc 或右上角的關閉也關不掉
+    q("[role=dialog]")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await settle();
+    expect(q("[data-testid=secret-value]")).not.toBeNull();
+
+    await click("[data-testid=secret-copy]");
+    expect(writeText).toHaveBeenCalledWith(SECRET_KEY);
+
+    const saved = q<HTMLInputElement>("[data-testid=secret-saved]")!;
+    saved.checked = true;
+    saved.dispatchEvent(new Event("change"));
+    await settle();
+    expect(close.disabled).toBe(false);
+    await click("[data-testid=secret-close]");
+
+    // 關閉後原文不在畫面、也不在瀏覽器儲存；清單只看到前綴、••• 與末四碼
+    expect(document.body.innerHTML).not.toContain(SECRET_KEY);
+    expect(JSON.stringify({ ...window.sessionStorage })).not.toContain(SECRET_KEY);
+    expect(JSON.stringify({ ...window.localStorage })).not.toContain(SECRET_KEY);
+    expect(q("[data-testid=key-k1]")?.textContent).toContain("erp_live_AbCdEfGhIjKl_•••WxYz");
+  });
+
+  it("key replay says it is shown only once", async () => {
+    stubApi(prodBase({ [`POST ${API}/keys`]: { result: "k1", replayed: true, version: 3, csrf: "csrf-view", receipt: { version: 3 } } }));
+    await mountApp("/erp/developer");
+    await click("[data-testid=dev-advanced-toggle]");
+    await click("[data-testid=key-new]");
+    typeInto(q("[data-testid=key-name]"), "官網");
+    await submit("[data-testid=key-create-form]");
+    expect(q("[data-testid=secret-value]")).toBeNull();
+    expect(q("[data-testid=key-replayed]")?.textContent).toContain("金鑰只在第一次建立時顯示");
+  });
+
+  it("scope defaults", async () => {
+    stubApi(prodBase());
+    await mountApp("/erp/developer");
+    await click("[data-testid=dev-advanced-toggle]");
+    await click("[data-testid=key-new]");
+    const checked = (v: string) => q<HTMLInputElement>(`[data-testid="key-scope-${v}"]`)!.checked;
+    for (const v of ["orders:write", "orders:read", "products:read", "inventory:read"]) expect(checked(v)).toBe(true);
+    for (const v of ["logistics:cvs_map", "events:read"]) expect(checked(v)).toBe(false);
+    // 名稱照後端
+    expect(q("[data-testid=key-create-form]")?.textContent).toContain("超商選店（後端）");
+  });
+
+  it("key create error shown verbatim and revoke", async () => {
+    const fetchMock = stubApi(
+      prodBase({
+        [`${API}/keys`]: { items: [keyRow({ last_used_at: "2026-11-18T08:30:00+08:00" })] },
+        [`POST ${API}/keys`]: err(409, "channel_account_required", "請先建立一個官網通路帳號（後端）"),
+        [`POST ${API}/keys/k1/revoke`]: { result: "k1", version: 4, csrf: "csrf-view", receipt: { version: 4 } },
+      }),
+    );
+    await mountApp("/erp/developer");
+    await click("[data-testid=dev-advanced-toggle]");
+    expect(q("[data-testid=key-k1]")?.textContent).toContain("2026-11-18 08:30");
+    await click("[data-testid=key-new]");
+    typeInto(q("[data-testid=key-name]"), "官網");
+    await submit("[data-testid=key-create-form]");
+    expect(q("[data-testid=key-create-error]")?.textContent).toBe("請先建立一個官網通路帳號（後端）");
+
+    await click("[data-testid=key-create-cancel]");
+    await click("[data-testid=key-revoke-k1]");
+    await click("[data-testid=key-revoke-confirm-k1]");
+    expect(callsTo(fetchMock, `${API}/keys/k1/revoke`)).toHaveLength(1);
+  });
+
+  it("webhook test event and deliveries", async () => {
+    const fetchMock = stubApi(
+      prodBase({
+        [`${API}/webhooks`]: { items: [endpoint()] },
+        [DELIVERIES_URL]: {
+          items: [
+            delivery({ id: 2, status: "failed", status_label: "送不到（後端）", last_status_code: 500, last_response_excerpt: "Internal Server Error", attempt: 9, delivered_at: null }),
+            delivery(),
+          ],
+          next_cursor: null,
+        },
+        [`POST ${API}/webhooks/w1/test`]: { result: "evt_1", version: 4, csrf: "csrf-view", receipt: { version: 4 } },
+        [`POST ${API}/deliveries/2/redeliver`]: { result: "2", version: 5, csrf: "csrf-view", receipt: { version: 5 } },
+      }),
+    );
+    await mountApp("/erp/developer");
+    await click("[data-testid=dev-advanced-toggle]");
+
+    expect(q("[data-testid=webhook-w1]")?.textContent).toContain("訂單成立（後端）");
+    await click("[data-testid=webhook-test-w1]");
+    expect(callsTo(fetchMock, `${API}/webhooks/w1/test`)).toHaveLength(1);
+    // 送出測試事件後重新讀取投遞紀錄
+    expect(callsTo(fetchMock, DELIVERIES_URL, "GET").length).toBeGreaterThanOrEqual(2);
+
+    const ok = q("[data-testid=delivery-1]")!;
+    expect(ok.querySelector("[data-testid=delivery-code]")?.textContent).toBe("200");
+    expect(ok.textContent).toContain("ok");
+    expect(ok.querySelector("[data-testid=delivery-redeliver-1]")).toBeNull();
+
+    const failed = q("[data-testid=delivery-2]")!;
+    expect(failed.querySelector("[data-testid=delivery-code]")?.textContent).toBe("500");
+    expect(failed.textContent).toContain("Internal Server Error");
+    expect(failed.textContent).toContain("送不到（後端）");
+    await click("[data-testid=delivery-redeliver-2]");
+    expect(callsTo(fetchMock, `${API}/deliveries/2/redeliver`)).toHaveLength(1);
+  });
+
+  it("webhook secret once, rotate overlap and disabled reason", async () => {
+    const WHSEC = "whsec_" + "a".repeat(43);
+    const ROTATED = "whsec_" + "b".repeat(43);
+    const fetchMock = stubApi(
+      prodBase({
+        [`${API}/webhooks`]: { items: [endpoint(), endpoint({ id: "w2", status: "disabled", status_label: "已停用（後端）", disabled_reason: "連續 3 天送不到" })] },
+        [`POST ${API}/webhooks`]: { result: "w3", reveal: { secret: WHSEC }, version: 4, csrf: "csrf-view", receipt: { version: 4 } },
+        [`POST ${API}/webhooks/w1/rotate-secret`]: { result: "w1", reveal: { secret: ROTATED }, version: 5, csrf: "csrf-view", receipt: { version: 5 } },
+        [`POST ${API}/webhooks/w2/enable`]: { result: "w2", version: 6, csrf: "csrf-view", receipt: { version: 6 } },
+      }),
+    );
+    await mountApp("/erp/developer");
+    await click("[data-testid=dev-advanced-toggle]");
+    expect(q("[data-testid=webhook-w2]")?.textContent).toContain("已停用：連續 3 天送不到");
+
+    await click("[data-testid=webhook-new]");
+    typeInto(q("[data-testid=webhook-url]"), "https://shop.example.com/hook");
+    const ev = q<HTMLInputElement>('[data-testid="webhook-event-order.accepted"]')!;
+    ev.checked = true;
+    ev.dispatchEvent(new Event("change"));
+    await settle();
+    await submit("[data-testid=webhook-create-form]");
+    expect(bodyOf(callsTo(fetchMock, `${API}/webhooks`, "POST")[0])).toEqual({ url: "https://shop.example.com/hook", events: ["order.accepted"] });
+    expect(q("[data-testid=secret-value]")?.textContent).toBe(WHSEC);
+    const saved = q<HTMLInputElement>("[data-testid=secret-saved]")!;
+    saved.checked = true;
+    saved.dispatchEvent(new Event("change"));
+    await settle();
+    await click("[data-testid=secret-close]");
+    expect(document.body.innerHTML).not.toContain(WHSEC);
+
+    await click("[data-testid=webhook-rotate-w1]");
+    expect(q("[data-testid=webhook-rotate-explain-w1]")?.textContent).toContain("新舊密鑰在 24 小時內都有效");
+    await click("[data-testid=webhook-rotate-confirm-w1]");
+    expect(q("[data-testid=secret-value]")?.textContent).toBe(ROTATED);
+
+    // 重新啟用
+    const saved2 = q<HTMLInputElement>("[data-testid=secret-saved]")!;
+    saved2.checked = true;
+    saved2.dispatchEvent(new Event("change"));
+    await settle();
+    await click("[data-testid=secret-close]");
+    await click("[data-testid=webhook-enable-w2]");
+    expect(callsTo(fetchMock, `${API}/webhooks/w2/enable`)).toHaveLength(1);
+  });
+
+  it("boss summary first advanced collapsed", async () => {
+    stubApi(prodBase());
+    const { wrapper } = await mountApp("/erp/developer");
+    expect(q("[data-testid=dev-summary]")?.textContent).toContain("官網連線正常，最近 24 小時送來 35 張訂單，0 次通知失敗");
+    expect(q("[data-testid=dev-docs-link]")?.getAttribute("href")).toContain("/developers");
+    expect(q("[data-testid=dev-keys]")).toBeNull();
+    expect(q("[data-testid=dev-webhooks]")).toBeNull();
+    await click("[data-testid=dev-advanced-toggle]");
+    expect(q("[data-testid=dev-keys]")).not.toBeNull();
+    expect(wrapper.text()).toContain("進階");
+  });
+
+  it("summary with failures asks to hand advanced to the engineer", async () => {
+    stubApi(prodBase({ [`${API}/summary`]: { ...SUMMARY, failures_24h: 3 } }));
+    await mountApp("/erp/developer");
+    expect(q("[data-testid=dev-summary]")?.textContent).toContain("有 3 次通知送不到官網，請把下面的『進階』交給官網工程師");
+  });
+
+  it("sandbox banner and nav in simulation", async () => {
+    const SIM_HEALTH = { name: "erpcrm", version: "0.1.0", simulation: true, real_finance: false, currency: "SIM" };
+    const fetchMock = stubApi({
+      "/api/health": SIM_HEALTH,
+      "/api/v1/workspace/view": { workspace: workspace(), csrf: "c", version: 7, report: null },
+      [`${API}/options`]: OPTIONS,
+      [`${API}/summary`]: SUMMARY,
+      [`${API}/keys`]: { items: [] },
+      [`${API}/webhooks`]: { items: [] },
+      [DELIVERIES_URL]: { items: [], next_cursor: null },
+    });
+    const { router } = await mountApp("/sandbox/developer");
+    expect(router.currentRoute.value.path).toBe("/sandbox/developer");
+    const link = Array.from(document.querySelectorAll("nav a")).find((a) => a.textContent?.includes("開發者"));
+    expect(link?.getAttribute("href")).toContain("/sandbox/developer");
+    expect(q("[data-testid=sandbox-banner]")?.textContent).toContain("這是沙盒，資料會被清除。沙盒工作區閒置會被清除，金鑰也會一起失效");
+    expect(callsTo(fetchMock, `${API}/summary`, "GET")).toHaveLength(1);
+
+    // 正式模式的開發者頁沒有沙盒說明；模擬模式前往 /erp/developer 回到工作總覽
+    await router.push("/erp/developer");
+    await settle();
+    expect(router.currentRoute.value.path).toBe("/overview");
+  });
+
+  it("production page has no sandbox banner", async () => {
+    stubApi(prodBase());
+    const { router } = await mountApp("/erp/developer");
+    expect(router.currentRoute.value.path).toBe("/erp/developer");
+    expect(document.body.textContent).not.toContain("這是沙盒");
+    expect(q("[data-testid=nav-group-channels]")?.textContent).toContain("通路");
+    expect(q("[data-testid=nav-group-channels]")?.textContent).toContain("開發者");
+    // 正式模式沒有 /sandbox/developer
+    await router.push("/sandbox/developer");
+    await settle();
+    expect(router.currentRoute.value.path).toBe("/overview");
+  });
+
+  it("without developer:manage the page is not reachable", async () => {
+    stubApi(prodBase({ "/api/v1/workspace/view": devView([]) }));
+    const { router } = await mountApp("/erp/developer");
+    expect(router.currentRoute.value.path).toBe("/overview");
+    expect(q("[data-testid=nav-group-channels]")).toBeNull();
+  });
+
+  it("worker paused banner", async () => {
+    stubApi(prodBase({}, { ...PROD_HEALTH, worker_ok: false }));
+    await mountApp("/erp/developer");
+    expect(document.body.textContent).toContain("背景同步暫停中，請聯絡系統管理員");
+  });
+});
