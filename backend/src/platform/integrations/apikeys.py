@@ -102,6 +102,10 @@ class ApiKeyRow(SQLModel, table=True):
     rate_window_start: datetime | None = Field(default=None, sa_column=_tz())
     rate_count: int = 0
 
+    def __repr_args__(self) -> Any:
+        # 雜湊也不出現在 repr（例如 CommandContext 的 repr 會帶出 ctx.api_key）
+        return [(k, v) for k, v in super().__repr_args__() if k != "secret_hash"]
+
 
 # --- 產生與解析 -------------------------------------------------------------------------
 

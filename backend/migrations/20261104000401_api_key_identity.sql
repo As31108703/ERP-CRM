@@ -35,7 +35,8 @@ CREATE UNIQUE INDEX api_key_id_key ON api_key (id);
 CREATE INDEX api_key_workspace_idx ON api_key (workspace_id, created_at DESC);
 
 -- 金鑰收據：範圍 (api_key, key)，保留 24 小時。回放時回原本的狀態碼與回應本文，
--- 所以另存 status_code 與 response_body（只有金鑰收據有，其他收據一律為 NULL）。
+-- 所以另存 status_code 與 response_body（只有金鑰收據有，其他收據一律為 NULL；本文一定是
+-- JSON 物件）。既有的收據三欄都是 NULL，新的檢查對既有資料恆成立。
 -- 以複合外鍵 (company_id, api_key_id) 綁定金鑰所屬的公司或沙盒工作區。
 ALTER TABLE receipt
     ADD COLUMN api_key_id UUID,
@@ -57,6 +58,7 @@ ALTER TABLE receipt
     ADD CONSTRAINT receipt_api_key_response_check CHECK (
         (api_key_id IS NULL) = (status_code IS NULL)
         AND (status_code IS NULL) = (response_body IS NULL)
+        AND (response_body IS NULL OR jsonb_typeof(response_body) = 'object')
     );
 CREATE UNIQUE INDEX receipt_api_key_key_idx ON receipt (api_key_id, key)
     WHERE api_key_id IS NOT NULL;

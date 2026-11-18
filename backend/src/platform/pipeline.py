@@ -29,11 +29,13 @@
 API 金鑰身分（`run_api_key`／`api_key_read`，子專案 5 §5.11）：外部系統以
 `Authorization: Bearer <金鑰>` 呼叫開放 API。可用性 → 驗證金鑰（`apikeys.authenticate`）→
 金鑰速率（`apikeys.hit`，獨立短交易，在鎖公司列之前提交，避免與撤銷命令「公司列 → 金鑰列」
-的鎖順序相反）→ 公司＝金鑰所屬的公司，鎖公司列（模擬模式鎖沙盒工作區列），鎖內重新確認
+的鎖順序相反）→ 公司＝金鑰所屬的公司，鎖公司列（模擬模式鎖擁有沙盒的 session 列），鎖內重新確認
 金鑰仍有效 → 權限範圍（scope）→ Idempotency-Key（收據範圍 `(api_key, key)`、24 小時，回放
-原本的狀態碼與本文）→ 正式模式的模組閘 → handler → 正式模式：序號、history、一致性檢查與
-稽核（`actor_kind="api_key"`、`account_id` 為空、記下 `api_key_id`）；模擬模式（沙盒）不寫
-history、不動 `workspace.seq`、不寫稽核 → 收據。
+原本的狀態碼與本文）→ 正式模式的模組閘 → handler → 正式模式：序號與 history；模擬模式
+（沙盒）：不寫 history、不動 `workspace.seq`，只遞增 session 版本 → 一致性檢查（兩種模式，
+模擬模式含工作區大小上限）→ 正式模式寫稽核（`actor_kind="api_key"`、`account_id` 為空、
+記下 `api_key_id`）→ 收據。模擬模式鎖的是擁有沙盒的 `workspace_session` 列，與畫面上的
+命令同一把鎖。
 """
 
 import hmac
@@ -1148,32 +1150,52 @@ def _api_key_identity(request: Request, settings: Settings) -> ApiKeyRow:
     return key
 
 
+def _sandbox_workspace(db: Session, workspace_id: uuid.UUID) -> WorkspaceRow:
+    stmt = (
+        select(WorkspaceRow)
+        .where(
+            WorkspaceRow.id == workspace_id,
+            WorkspaceRow.session_id.is_not(None),  # type: ignore[union-attr]
+        )
+        .execution_options(populate_existing=True)
+    )
+    found = db.exec(stmt).first()
+    if found is None:
+        raise apikeys.invalid()
+    return found
+
+
 def _api_key_scope(
     db: Session, settings: Settings, key: ApiKeyRow, now: datetime, *, lock: bool
-) -> tuple[WorkspaceRow, ApiKeyRow]:
+) -> tuple[WorkspaceRow, ApiKeyRow, WorkspaceSessionRow | None]:
     """金鑰所屬的公司（模擬模式是沙盒工作區），`lock` 時鎖住；之後重新讀取金鑰列，確認仍未
     撤銷、未過期（撤銷命令同樣先鎖公司列，已經提交）。公司已封存或金鑰失效一律 401
-    api_key_invalid。"""
+    api_key_invalid。
+
+    模擬模式鎖的是擁有沙盒的 `workspace_session` 列（與畫面上的命令 `mutate` 相同的鎖，
+    同一個沙盒的 API 寫入與畫面寫入依序執行），取得鎖之後重新讀取工作區列；回傳鎖住的
+    session 列（讀取與正式模式為 None）。"""
+    session_row: WorkspaceSessionRow | None = None
     if settings.app.mode == "production":
         try:
             workspace = load_company(db, key.workspace_id, lock=lock)
         except Problem:
             raise apikeys.invalid() from None
     else:
-        stmt = (
-            select(WorkspaceRow)
-            .where(
-                WorkspaceRow.id == key.workspace_id,
-                WorkspaceRow.session_id.is_not(None),  # type: ignore[union-attr]
-            )
-            .execution_options(populate_existing=True)
-        )
+        workspace = _sandbox_workspace(db, key.workspace_id)
         if lock:
-            stmt = stmt.with_for_update()
-        found = db.exec(stmt).first()
-        if found is None:
-            raise apikeys.invalid()
-        workspace = found
+            session_row = db.exec(
+                select(WorkspaceSessionRow)
+                .where(WorkspaceSessionRow.id == workspace.session_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).first()
+            if session_row is None:
+                raise apikeys.invalid()
+            # 等鎖期間工作區可能被清除或重建：以取得鎖之後的資料為準
+            workspace = _sandbox_workspace(db, key.workspace_id)
+            if workspace.session_id != session_row.id:
+                raise apikeys.invalid()
     fresh = db.exec(
         select(ApiKeyRow)
         .where(ApiKeyRow.workspace_id == key.workspace_id, ApiKeyRow.id == key.id)
@@ -1181,11 +1203,16 @@ def _api_key_scope(
     ).first()
     if fresh is None or not apikeys.usable(fresh, now):
         raise apikeys.invalid()
-    return workspace, fresh
+    return workspace, fresh, session_row
 
 
 def _api_key_context(
-    db: Session, settings: Settings, workspace: WorkspaceRow, key: ApiKeyRow, now: datetime
+    db: Session,
+    settings: Settings,
+    workspace: WorkspaceRow,
+    key: ApiKeyRow,
+    now: datetime,
+    session_row: WorkspaceSessionRow | None = None,
 ) -> CommandContext:
     production = settings.app.mode == "production"
     if production:
@@ -1193,7 +1220,7 @@ def _api_key_context(
         db.info[records.MODE_KEY] = records.PRODUCTION
     return CommandContext(
         db=db,
-        session_row=None,
+        session_row=session_row,
         workspace=workspace,
         now=now,
         settings=settings,
@@ -1235,7 +1262,7 @@ def run_api_key(
     ):
         try:
             now = clock.utcnow()
-            workspace, key_row = _api_key_scope(db, settings, key_row, now, lock=True)
+            workspace, key_row, session_row = _api_key_scope(db, settings, key_row, now, lock=True)
             apikeys.require_scope(key_row, scope)
             idem = request.headers.get("idempotency-key", "")
             ensure(
@@ -1267,7 +1294,7 @@ def run_api_key(
                 owner = commands.module_of(action)
                 if registry.get_spec(owner, registry.PRODUCTION) is not None:
                     ensure(owner in workspace.modules, 403, "module_disabled", "模組未啟用")
-            ctx = _api_key_context(db, settings, workspace, key_row, now)
+            ctx = _api_key_context(db, settings, workspace, key_row, now, session_row)
             expected = workspace.seq
             if production:
                 audit.track(db, request)
@@ -1286,8 +1313,14 @@ def run_api_key(
                         created_at=ctx.now,
                     )
                 )
-                invariants.check_all(ctx)
-                audit_hook(ctx, action, result)
+            elif session_row is not None:
+                # 沙盒：不寫 history、不動 workspace.seq，但遞增 session 版本，開著的畫面
+                # 會發現沙盒被 API 改過（If-Match-Version 也擋下依舊畫面送出的修改）
+                session_row.version += 1
+            # 一致性檢查兩種模式都執行（模擬模式包含工作區大小上限 workspace_limit）
+            invariants.check_all(ctx)
+            if production:
+                audit_hook(ctx, action, _api_key_result(out))
             receipts.record_api_key(
                 db,
                 api_key_id=key_row.id,
@@ -1321,7 +1354,7 @@ def api_key_read(scope: str) -> Callable[[Request], Iterator[CommandContext]]:
         with Session(request.app.state.engine, expire_on_commit=False) as db:
             db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
             now = clock.utcnow()
-            workspace, key_row = _api_key_scope(db, settings, key_row, now, lock=False)
+            workspace, key_row, _ = _api_key_scope(db, settings, key_row, now, lock=False)
             apikeys.require_scope(key_row, scope)
             yield _api_key_context(db, settings, workspace, key_row, now)
 
