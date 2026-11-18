@@ -10,7 +10,7 @@
   門市銷售單（子專案 2 `retail.api.unregistered_store_sales`，例如電子發票啟用前匯入的）。
 
 - `page(ctx, query)`：`store_sales` 是 `[{store_sale_id, doc_no, business_date, invoice_count}]`
-  （依營業日，最多 `limit` 筆，補登之後下一批就會出現，所以不另外分頁）。
+  （依營業日，最多 `limit` 筆，發票一次查詢；補登之後下一批就會出現，所以不另外分頁）。
   兩份清單各自以游標分頁（裁定 R-32）：`requests_cursor`（上一頁最後一筆請求的 id）、
   `invoices_cursor`（上一頁最後一張發票的 `(created_at, id)`，格式同發票清單）、
   `limit`（預設 50、最多 200，兩份清單共用）。兩個游標不正確都回 422 `cursor_invalid`。
@@ -22,9 +22,10 @@
   略過不算。回傳處理的筆數。使用者明確選擇送出，所以兩者都不看 `auto_issue`：放行的請求若被
   處理器建成 `paused` 的發票，同樣清掉暫停原因並排入送出（修正回合 M-5）。
 - `register_store_sales(ctx, body)`（`einvoice.backlog.register_store_sales`「補登門市銷售發票」）：
-  `{store_sale_ids}`（一次最多 `RELEASE_MAX` 張），逐張交給門市發票登錄處理器 `register` 後以
-  `retail.api.record_invoice_registration` 寫回門市銷售單。已經登錄（或不在清單上）的略過不算；
-  回傳補登的張數。
+  `{store_sale_ids}`（一次最多 `RELEASE_MAX` 張）。處理器不適用（`enabled` 為 false）時 409
+  `einvoice_not_ready`。依 id 順序以 `retail.api.lock_unregistered` 逐張鎖住門市銷售單並在鎖內
+  重新確認仍是已過帳、還沒登錄（同時被作廢、或另一個補登已經做完的略過不算），交給門市發票登錄
+  處理器 `register` 後以 `retail.api.record_invoice_registration` 寫回。回傳補登的張數。
 - `hold_queued(ctx, reason)`：暫停電子發票時，把還沒送出、也沒有暫停的 `queued` 發票標示為
   `reason`（送出工作的開始段會略過暫停中的發票）。
 - `requeue(ctx, setting, reasons)`：恢復或重新開啟自動開立時，`held_reason` 在 `reasons` 裡的
@@ -53,6 +54,7 @@ MAX_LIMIT = 200
 # 一次放行的上限（每份清單）
 RELEASE_MAX = 200
 HELD_REASONS = ("not_live", "paused", "suspended")
+MSG_STORE_NOT_READY = "這家公司還不能登錄門市發票（電子發票沒有啟用或還沒有設定）"
 MSG_NOT_LIVE = "電子發票還沒啟用（或已暫停），不能送出累積的發票。請先完成設定並啟用。"
 
 
@@ -146,7 +148,7 @@ def page(ctx: CommandContext, query: dict[str, str | None]) -> dict[str, Any]:
 
 def _store_sales(ctx: CommandContext, limit: int) -> list[dict[str, Any]]:
     company_id = ctx.require_workspace().id
-    pending = retail_api.unregistered_store_sales(ctx.db, company_id)[:limit]
+    pending = retail_api.unregistered_store_sales(ctx.db, company_id, limit=limit)
     if not pending:
         return []
     heads = {
@@ -300,14 +302,15 @@ def register_store_sales(ctx: CommandContext, body: dict[str, Any]) -> int:
     ids = _ids(body.get("store_sale_ids"), "門市銷售單", _invoice_id)
     if not ids:
         raise _invalid("請選擇要補登發票的門市銷售單")
-    wanted = set(ids)
     handler = EInvoiceStoreHandler()
+    if not handler.enabled(ctx):
+        # 處理器不適用時會回空的結果，不能拿它把門市銷售單標成已登錄（裁定 R-15）
+        raise Problem(409, "einvoice_not_ready", MSG_STORE_NOT_READY)
     done = 0
-    # 依營業日順序補登（與門市銷售單過帳的順序相同）
-    for sale_id, invoices in retail_api.unregistered_store_sales(
-        ctx.db, ctx.require_workspace().id
-    ):
-        if sale_id not in wanted:
+    # 依 id 順序逐張鎖住並在鎖內重新確認（與作廢同一個鎖順序：門市銷售單 → 發票）
+    for sale_id in ids:
+        invoices = retail_api.lock_unregistered(ctx, sale_id)
+        if invoices is None:
             continue
         result = handler.register(ctx, sale_id, invoices)
         retail_api.record_invoice_registration(ctx, sale_id, result)

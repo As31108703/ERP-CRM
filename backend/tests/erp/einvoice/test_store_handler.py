@@ -3,12 +3,17 @@
 
 import csv
 import io
+import threading
+import time
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
+import httpx
 import pytest
-from sqlalchemy import text
+from sqlalchemy import Engine, text
 
+from src.modules.einvoice import store_handler
 from src.modules.einvoice.store_handler import EInvoiceStoreHandler
 from src.modules.erp import store_invoice_hooks
 from src.platform.events import TAIPEI
@@ -83,6 +88,7 @@ def test_store_sale_import_registers(einv_owner: EinvUser):
     assert doc["invoices_registered"] is True
     assert doc["registered_invoice_nos"] == ["GH00000001", "GH00000002"]
     assert doc["skipped_invoice_nos"] == ["GH00000003"]
+    assert doc["skipped_invoice_reasons"] == {"GH00000003": "number_taken"}
 
     rows = [r for r in _external(o) if r["source_kind"] == "store_sale"]
     assert [(r["number"], r["status"], r["external_kind"]) for r in rows] == [
@@ -187,3 +193,140 @@ def test_company_without_einvoice_not_registered(einv_owner: EinvUser):
     [sale_id] = _import(o, store, _sale()[:1])
     assert o.doc(STORE_SALES, sale_id)["invoices_registered"] is False
     assert _external(o) == []
+
+
+# --- 修正回合 1 ---------------------------------------------------------------------------
+
+STORE_SALES_PATH = f"{BACKLOG}/store-sales"
+WAIT_SECONDS = 20
+
+
+def _unregistered_sale(o: EinvUser, rows: list[list[str]]) -> str:
+    """沒有處理器時匯入（門市銷售單沒有登錄發票），再登記處理器，回傳門市銷售單 id。"""
+    store = _setup(o)
+    store_invoice_hooks.clear()
+    [sale_id] = _import(o, store, rows)
+    store_invoice_hooks.register(EInvoiceStoreHandler())
+    return sale_id
+
+
+def _lock_waiters(engine: Engine) -> int:
+    with engine.connect() as conn:
+        return int(
+            conn.execute(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                    "AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()"
+                )
+            ).scalar_one()
+        )
+
+
+def _wait_for_waiters(engine: Engine, n: int) -> None:
+    deadline = time.monotonic() + WAIT_SECONDS
+    while _lock_waiters(engine) < n:
+        assert time.monotonic() < deadline, "補登沒有等在門市銷售單的鎖上"
+        time.sleep(0.05)
+
+
+def _in_thread(fn: Callable[[], httpx.Response]) -> tuple[threading.Thread, list[httpx.Response]]:
+    out: list[httpx.Response] = []
+    thread = threading.Thread(target=lambda: out.append(fn()))
+    thread.start()
+    return thread, out
+
+
+def test_backfill_racing_void_registers_nothing(einv_owner: EinvUser, prod_engine: Engine):
+    """補登與作廢同時進行（審查 I-1）：作廢先拿到門市銷售單的鎖並提交，補登在鎖內重新確認後略過，
+    作廢的門市銷售單不會留下已登錄的發票。"""
+    o = einv_owner
+    sale_id = _unregistered_sale(o, _sale())
+    with prod_engine.connect() as holder:
+        holder.execute(
+            text("SELECT id FROM rtl_store_sale WHERE id = :i FOR UPDATE"), {"i": sale_id}
+        )
+        thread, out = _in_thread(lambda: o.post(STORE_SALES_PATH, {"store_sale_ids": [sale_id]}))
+        _wait_for_waiters(prod_engine, 1)
+        # 模擬同時進行的作廢：在持有鎖的交易內把門市銷售單改成作廢後提交
+        holder.execute(
+            text("UPDATE rtl_store_sale SET status = 'voided' WHERE id = :i"), {"i": sale_id}
+        )
+        holder.commit()
+        thread.join(WAIT_SECONDS)
+    [res] = out
+    assert res.status_code == 200, res.text
+    assert res.json()["result"] == "0"
+    assert _external(o) == []
+    [row] = o.rows("SELECT invoices_registered FROM rtl_store_sale WHERE id = :i", i=sale_id)
+    assert row["invoices_registered"] is False
+
+
+def test_concurrent_backfills_register_once(
+    einv_owner: EinvUser, erp_app: Any, prod_engine: Engine
+):
+    """同一張門市銷售單同時補登兩次：一次登錄、另一次略過，沒有 500（審查 I-1）。"""
+    o = einv_owner
+    sale_id = _unregistered_sale(o, _sale())
+    other = EinvUser(erp_app.app, prod_engine, o.email, create=False)
+    other.company_id = o.company_id
+    body = {"store_sale_ids": [sale_id]}
+    with prod_engine.connect() as holder:
+        holder.execute(
+            text("SELECT id FROM rtl_store_sale WHERE id = :i FOR UPDATE"), {"i": sale_id}
+        )
+        first, out1 = _in_thread(lambda: o.post(STORE_SALES_PATH, body))
+        second, out2 = _in_thread(lambda: other.post(STORE_SALES_PATH, body))
+        _wait_for_waiters(prod_engine, 2)
+        holder.rollback()
+        first.join(WAIT_SECONDS)
+        second.join(WAIT_SECONDS)
+    responses = out1 + out2
+    assert [r.status_code for r in responses] == [200, 200], [r.text for r in responses]
+    assert sorted(r.json()["result"] for r in responses) == ["0", "1"]
+    assert [r["status"] for r in _external(o)] == ["registered", "voided", "registered"]
+    assert o.doc(STORE_SALES, sale_id)["invoices_registered"] is True
+
+
+def test_backfill_refused_when_handler_not_enabled(
+    einv_owner: EinvUser, monkeypatch: pytest.MonkeyPatch
+):
+    o = einv_owner
+    sale_id = _unregistered_sale(o, _sale()[:1])
+    monkeypatch.setattr(store_handler, "enabled", lambda _ctx: False)
+    assert error(o.post(STORE_SALES_PATH, {"store_sale_ids": [sale_id]})) == (
+        409,
+        "einvoice_not_ready",
+    )
+    assert o.doc(STORE_SALES, sale_id)["invoices_registered"] is False
+
+
+def test_concurrent_number_skipped_not_aborted(
+    einv_owner: EinvUser, monkeypatch: pytest.MonkeyPatch
+):
+    """同一個號碼同時被別的來源登錄（以讓 `taken` 看不到來模擬）：號碼的唯一索引擋下的那一張
+    列為略過，門市銷售匯入照樣完成（審查 M-3）。"""
+    o = einv_owner
+    store = _setup(o)
+    _register_csv(o, "GH00000003")
+    monkeypatch.setattr(store_handler, "taken", lambda _ctx, _number, _period: None)
+    [sale_id] = _import(o, store, _sale()[3:])
+    doc = o.doc(STORE_SALES, sale_id)
+    assert doc["invoices_registered"] is True
+    assert doc["registered_invoice_nos"] == []
+    assert doc["skipped_invoice_reasons"] == {"GH00000003": "number_taken"}
+    assert [r["source_kind"] for r in _external(o)] == ["external_csv"]
+
+
+def test_negative_sum_reason_recorded(einv_owner: EinvUser):
+    """整張只有退貨列的發票號碼不登錄，原因記在門市銷售單（審查 M-5）。"""
+    o = einv_owner
+    store = _setup(o)
+    rows = [
+        [_today(), TEA, "1", "50", "GH-00000001", "cash", "valid"],
+        [_today(), TEA, "-1", "-50", "GH-00000009", "cash", "valid"],
+    ]
+    [sale_id] = _import(o, store, rows)
+    doc = o.doc(STORE_SALES, sale_id)
+    assert doc["registered_invoice_nos"] == ["GH00000001"]
+    assert doc["skipped_invoice_nos"] == ["GH00000009"]
+    assert doc["skipped_invoice_reasons"] == {"GH00000009": "negative_tax_type_sum"}

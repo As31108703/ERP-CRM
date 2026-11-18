@@ -66,7 +66,8 @@ def remaining_allowable(db: Session, inv: EinvoiceRow) -> int:
     return inv.total_amount - allowed_total(db, inv.id)
 
 
-def _vat_cycle(db: Session, company_id: uuid.UUID) -> str:
+def vat_cycle(db: Session, company_id: uuid.UUID) -> str:
+    """公司的營業稅申報週期：有啟用會計時取會計設定的 `vat_cycle`，否則視為雙月（裁定 R-28）。"""
     company = db.get(WorkspaceRow, company_id)
     if company is None or "accounting" not in (company.modules or []):
         return "bimonthly"
@@ -94,7 +95,7 @@ def void_window_open(db: Session, inv: EinvoiceRow, now: datetime) -> bool:
     issued_on = taipei_date(inv.issued_at)
     if invoice_period(today) != (inv.period or invoice_period(issued_on)):
         return False
-    if _vat_cycle(db, inv.company_id) == MONTHLY:
+    if vat_cycle(db, inv.company_id) == MONTHLY:
         return (today.year, today.month) == (issued_on.year, issued_on.month)
     return True
 

@@ -14,6 +14,9 @@
   （`rtl_store_sale_line`，同一個發票號碼，過帳時已寫入）依稅別加總含稅金額；不只一個稅別有金額
   時課稅別為 `9`，三個金額欄各自寫入。作廢的發票沒有明細，用掛鉤給的稅別與金額。
   某個稅別合計是負數（例如整張只有退貨列）的發票不是一張銷售發票，不登錄、列在略過。
+  略過的號碼帶原因（`RegisterResult.reasons`，子專案 2 寫在門市銷售單的
+  `skipped_invoice_reasons`）：`number_taken`（已由其他來源登錄，含同時登錄被號碼唯一索引擋下的，
+  在 savepoint 內處理，不讓匯入失敗）、`negative_tax_type_sum`（稅別合計是負數）。
 - `withdraw(ctx, store_sale_id)`：這張門市銷售單登錄的發票（還不是 `withdrawn` 的）依 id 順序
   鎖住後改為 `withdrawn`，各寫一筆 `invoice.registration_withdrawn`。同一批號碼之後可以重新匯入
   （號碼的唯一索引不含撤回的發票）。
@@ -22,6 +25,7 @@
 import uuid
 
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
 from src.modules.einvoice import events, issuing
@@ -34,7 +38,11 @@ from src.platform.context import CommandContext
 
 MODULE = "einvoice"
 SOURCE_KIND = "store_sale"
-EXTERNAL_KIND = "e_invoice"
+STORE_EXTERNAL_KIND = "e_invoice"
+# 略過的原因代碼（寫在門市銷售單的 `skipped_invoice_reasons`，給記帳士的待辦列出）
+NUMBER_TAKEN = "number_taken"
+NEGATIVE_SUM = "negative_tax_type_sum"
+NUMBER_INDEX = "einvoice_number_idx"
 
 
 def enabled(ctx: CommandContext) -> bool:
@@ -69,6 +77,31 @@ def _doc_no(ctx: CommandContext, store_sale_id: uuid.UUID) -> str | None:
     ).scalar_one_or_none()
 
 
+def _register(
+    ctx: CommandContext,
+    item: ExternalInvoiceIn,
+    store_sale_id: uuid.UUID,
+    doc_no: str | None,
+    split: dict[str, int],
+) -> EinvoiceRow | None:
+    """在 savepoint 內登錄：同一個號碼同時被別的來源（CSV、單張登錄）登錄時，號碼的唯一索引
+    擋下的那一張視為略過，不讓子專案 2 的門市銷售匯入整個失敗（修正回合 M-3）。"""
+    try:
+        with ctx.db.begin_nested():
+            return register_external(
+                ctx,
+                item,
+                source_kind=SOURCE_KIND,
+                source_id=store_sale_id,
+                source_doc_no=doc_no,
+                split=split,
+            )
+    except IntegrityError as exc:
+        if getattr(getattr(exc.orig, "diag", None), "constraint_name", None) != NUMBER_INDEX:
+            raise
+        return None
+
+
 class EInvoiceStoreHandler:
     def enabled(self, ctx: CommandContext) -> bool:
         return enabled(ctx)
@@ -80,24 +113,26 @@ class EInvoiceStoreHandler:
             return RegisterResult(registered=[], skipped=[])
         doc_no = _doc_no(ctx, store_sale_id)
         registered: list[str] = []
-        skipped: list[str] = []
+        reasons: dict[str, str] = {}
         for invoice in invoices:
             number = invoice.invoice_no
             existing = taken(ctx, number, invoice_period(invoice.invoice_date))
             if existing is not None:
-                mine = existing.source_kind == SOURCE_KIND and existing.source_id == store_sale_id
-                (registered if mine else skipped).append(number)
+                if existing.source_kind == SOURCE_KIND and existing.source_id == store_sale_id:
+                    registered.append(number)
+                else:
+                    reasons[number] = NUMBER_TAKEN
                 continue
             split = None if invoice.voided else _split(ctx, store_sale_id, number)
             if not split:
                 split = {invoice.tax_type: invoice.total}
             if min(split.values()) < 0:
-                skipped.append(number)
+                reasons[number] = NEGATIVE_SUM
                 continue
             item = ExternalInvoiceIn(
                 invoice_no=number,
                 invoice_date=invoice.invoice_date,
-                external_kind=EXTERNAL_KIND,
+                external_kind=STORE_EXTERNAL_KIND,
                 tax_type=invoice.tax_type,
                 total=sum(split.values()),
                 net=None,
@@ -107,16 +142,12 @@ class EInvoiceStoreHandler:
                 customs_clearance_mark=None,
                 zero_tax_reason=None,
             )
-            inv = register_external(
-                ctx,
-                item,
-                source_kind=SOURCE_KIND,
-                source_id=store_sale_id,
-                source_doc_no=doc_no,
-                split=split,
-            )
-            (registered if inv is not None else skipped).append(number)
-        return RegisterResult(registered=registered, skipped=skipped)
+            inv = _register(ctx, item, store_sale_id, doc_no, split)
+            if inv is None:
+                reasons[number] = NUMBER_TAKEN
+            else:
+                registered.append(number)
+        return RegisterResult(registered=registered, skipped=list(reasons), reasons=reasons)
 
     def withdraw(self, ctx: CommandContext, store_sale_id: uuid.UUID) -> None:
         company = ctx.require_workspace()

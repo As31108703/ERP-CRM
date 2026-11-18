@@ -26,7 +26,7 @@
 （未稅＋稅額≠含稅；零稅率與免稅的未稅要等於含稅、稅額 0）、`zero_tax_reason_required`（零稅率
 要有 71–79 的零稅率原因）。
 
-**CSV 匯入**（`EXTERNAL_KIND`）：一列一張發票，欄位見 `FIELDS`（範本表頭依裁定 R-29 列出全部
+**CSV 匯入**（`IMPORT_KIND`）：一列一張發票，欄位見 `FIELDS`（範本表頭依裁定 R-29 列出全部
 11 欄）。發票種類、課稅別、狀態、通關註記是列舉欄位：檔案的寫法由使用者在匯入畫面設定對應
 （存在 `imp_format`），沒有內建對照表。預檢：上面的檢查與 `duplicate_in_file`（同一期同號碼在
 檔案中第二次出現）為 error；`invoice_exists`（已登錄過）為 existing（確認時略過）；
@@ -53,7 +53,7 @@ from sqlmodel import select
 from src.core.problem import Problem
 from src.core.tax import TAX_TYPES, TaxType, split_inclusive
 from src.modules.company import tax_id as tax_ids
-from src.modules.einvoice import events, issuing
+from src.modules.einvoice import adjust, events, issuing
 from src.modules.einvoice.entity import (
     EinvoiceLineRow,
     EinvoicePlatformReminderRow,
@@ -616,10 +616,10 @@ def _filed_periods(ctx: CommandContext, days: set[date]) -> set[date]:
     company = ctx.require_workspace()
     if not days or "accounting" not in (company.modules or []):
         return set()
-    from src.modules.einvoice.adjust import _vat_cycle
+    # 會計模組只在有啟用時才 import（電子發票只相依 sales）
     from src.modules.erp.accounting.vat import periods as vat_periods
 
-    cycle = _vat_cycle(ctx.db, company.id)
+    cycle = adjust.vat_cycle(ctx.db, company.id)
     filed: dict[str, bool] = {}
     out: set[date] = set()
     for day in days:
@@ -682,7 +682,7 @@ def _precheck(
 
 
 def _commit(ctx: CommandContext, batch: ImpBatchRow, rows: list[ImpRowRow]) -> CommitResult:
-    typed = [(r.row_no, typed_values(EXTERNAL_KIND, r.values)) for r in rows]
+    typed = [(r.row_no, typed_values(IMPORT_KIND, r.values)) for r in rows]
     results, good = _check(ctx, typed)
     if any(r.level == "error" for r in results):
         raise RuntimeError("確認時的資料與預檢不同")
@@ -699,7 +699,7 @@ def _commit(ctx: CommandContext, batch: ImpBatchRow, rows: list[ImpRowRow]) -> C
     return CommitResult(first or "", {"registered": registered, "skipped": skipped})
 
 
-EXTERNAL_KIND = ImportKind(
+IMPORT_KIND = ImportKind(
     kind=KIND,
     module="einvoice",
     permission="einvoice:register_external",

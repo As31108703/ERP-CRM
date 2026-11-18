@@ -340,6 +340,9 @@ def _write_registration(doc: StoreSaleRow, result: RegisterResult) -> None:
     doc.invoices_registered = True
     doc.registered_invoice_nos = list(result.registered)
     doc.skipped_invoice_nos = list(result.skipped)
+    doc.skipped_invoice_reasons = {
+        number: reason for number, reason in result.reasons.items() if number in result.skipped
+    }
 
 
 def _emit_posted(
@@ -434,24 +437,54 @@ def _void_state(ctx: CommandContext, doc: StoreSaleRow) -> dict[str, Any]:
 # --- 發票（子專案 4） ---------------------------------------------------------------------
 
 
+def _invoice(r: StoreSaleInvoiceRow) -> StoreSaleInvoice:
+    return StoreSaleInvoice(
+        invoice_no=r.invoice_no,
+        invoice_date=r.invoice_date,
+        tax_type=r.tax_type,  # type: ignore[arg-type]
+        total=r.total,
+        buyer_tax_id=r.buyer_tax_id,
+        voided=r.voided,
+    )
+
+
 def invoices_of(ctx_db: Any, company_id: uuid.UUID, sale_id: uuid.UUID) -> list[StoreSaleInvoice]:
+    return invoices_of_many(ctx_db, company_id, [sale_id]).get(sale_id, [])
+
+
+def invoices_of_many(
+    ctx_db: Any, company_id: uuid.UUID, sale_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, list[StoreSaleInvoice]]:
+    """多張門市銷售單的發票（一次查詢），依發票號碼排序。"""
+    if not sale_ids:
+        return {}
     stmt = (
         select(StoreSaleInvoiceRow)
         .where(StoreSaleInvoiceRow.workspace_id == company_id)
-        .where(StoreSaleInvoiceRow.store_sale_id == sale_id)
+        .where(StoreSaleInvoiceRow.store_sale_id.in_(sale_ids))  # type: ignore[attr-defined]
         .order_by(StoreSaleInvoiceRow.invoice_no)
     )
-    return [
-        StoreSaleInvoice(
-            invoice_no=r.invoice_no,
-            invoice_date=r.invoice_date,
-            tax_type=r.tax_type,  # type: ignore[arg-type]
-            total=r.total,
-            buyer_tax_id=r.buyer_tax_id,
-            voided=r.voided,
-        )
-        for r in ctx_db.execute(stmt).scalars()
-    ]
+    out: dict[uuid.UUID, list[StoreSaleInvoice]] = {}
+    for r in ctx_db.execute(stmt).scalars():
+        out.setdefault(r.store_sale_id, []).append(_invoice(r))
+    return out
+
+
+def lock_unregistered(ctx: CommandContext, sale_id: uuid.UUID) -> list[StoreSaleInvoice] | None:
+    """以 `FOR UPDATE` 鎖住門市銷售單，在鎖內重新確認仍是已過帳、還沒登錄發票而且有發票：是的話
+    回傳它的發票，否則 None（例如同時被作廢、或另一個補登已經做完）。鎖的順序與作廢相同：
+    門市銷售單 → 發票。"""
+    company = ctx.require_workspace()
+    doc = ctx.db.execute(
+        select(StoreSaleRow)
+        .where(StoreSaleRow.workspace_id == company.id, StoreSaleRow.id == sale_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if doc is None or doc.status != docs.POSTED or doc.invoices_registered:
+        return None
+    invoices = invoices_of(ctx.db, company.id, sale_id)
+    return invoices or None
 
 
 def record_registration(ctx: CommandContext, sale_id: object, result: RegisterResult) -> None:
@@ -512,6 +545,7 @@ def out(ctx: CommandContext, doc: StoreSaleRow) -> dict[str, Any]:
             "invoices_registered": doc.invoices_registered,
             "registered_invoice_nos": list(doc.registered_invoice_nos),
             "skipped_invoice_nos": list(doc.skipped_invoice_nos),
+            "skipped_invoice_reasons": dict(doc.skipped_invoice_reasons),
             "payments": {k: int(doc.payments.get(k, 0)) for k in PAYMENTS},
             "invoices": [
                 {

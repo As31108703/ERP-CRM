@@ -13,7 +13,7 @@
   HashIV，畫面顯示 HashKey 的末四碼。
 - 外部發票登錄（Task 10）：門市發票登錄處理器
   `store_invoice_hooks.register(EInvoiceStoreHandler())`、匯入種類
-  `fileimport.kinds.register_kind(external.EXTERNAL_KIND)`（`einvoice_external`）。
+  `fileimport.kinds.register_kind(external.IMPORT_KIND)`（`einvoice_external`）。
 - 401 銷項資料來源（Task 12）：`vat.output_sources.register(EInvoiceVatSource())`（裁定 R-27：
   可以 import 子專案 3 的登記處 `accounting.vat.output_sources`）。
 
@@ -97,7 +97,7 @@ audit.register_target("einvoice_trial", "測試發票")
 
 invoice_hooks.register(EInvoiceRequestHandler())
 store_invoice_hooks.register(EInvoiceStoreHandler())
-register_kind(external.EXTERNAL_KIND)
+register_kind(external.IMPORT_KIND)
 output_sources.register(EInvoiceVatSource())
 
 for _kind in CREDENTIAL_KINDS.values():

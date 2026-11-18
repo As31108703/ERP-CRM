@@ -641,7 +641,7 @@ def check_period_open(ctx: CommandContext, day: Any, what: str) -> None:
             "period_locked",
             f"{what}所在的 {day.month} 月已經結帳；請改填結帳之後的日期，或請記帳士重新開啟",
         )
-    period = vat_periods.period_of(day, adjust._vat_cycle(ctx.db, company.id))
+    period = vat_periods.period_of(day, adjust.vat_cycle(ctx.db, company.id))
     if vat_periods.is_filed(ctx.db, company.id, period, lock=True):
         raise Problem(
             409,
