@@ -178,6 +178,7 @@ def _expected(
         "status_raw": "待出貨",
         "placed_at": placed_at,
         "paid_at": paid_at,
+        "payment_note": None,
         "buyer": {
             "account_name": values["buyer_account"],
             "name": None,
@@ -341,6 +342,7 @@ def _flat(
         "status_raw": status_raw,
         "placed_at": placed_at,
         "paid_at": None,
+        "payment_note": None,
         "buyer": {"account_name": None, "name": None, "phone": None, "email": None},
         "recipient": {"cvs": None, **recipient},
         "fulfillment": {"tracking_number": None, "cod_amount": None, **fulfillment},
