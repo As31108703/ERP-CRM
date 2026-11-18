@@ -11,8 +11,10 @@
   匯入 `jobs` 登記背景工作 `einvoice.issue|query|callback` 與系統命令。
 - 綠界金鑰的憑證種類（Task 4）：`ecpay_einvoice_test`、`ecpay_einvoice_live`，欄位 HashKey、
   HashIV，畫面顯示 HashKey 的末四碼。
+- 401 銷項資料來源（Task 12）：`vat.output_sources.register(EInvoiceVatSource())`（裁定 R-27：
+  可以 import 子專案 3 的登記處 `accounting.vat.output_sources`）。
 
-只做登記，不 import 子專案 2 以外的業務模組。
+只做登記；除了子專案 3 公開的登記處（裁定 R-27），不 import 子專案 2 以外的業務模組。
 """
 
 from datetime import datetime
@@ -34,7 +36,9 @@ from src.modules.einvoice.providers.ecpay.provider import (
     CREDENTIAL_KINDS,
     CREDENTIAL_LABELS,
 )
+from src.modules.einvoice.vat_source import EInvoiceVatSource
 from src.modules.erp import invoice_hooks
+from src.modules.erp.accounting.vat import output_sources
 from src.platform import audit, credentials, registry
 from src.platform.context import WorkspaceRow
 from src.platform.registry import ModuleSpec
@@ -85,6 +89,7 @@ audit.register_target("einvoice_allowance", "折讓單")
 audit.register_target("einvoice_setting", "電子發票設定")
 
 invoice_hooks.register(EInvoiceRequestHandler())
+output_sources.register(EInvoiceVatSource())
 
 for _kind in CREDENTIAL_KINDS.values():
     credentials.register_kind(_kind, CREDENTIAL_FIELDS, "hash_key", CREDENTIAL_LABELS)
