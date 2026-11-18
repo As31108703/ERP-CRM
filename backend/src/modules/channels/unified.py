@@ -221,14 +221,13 @@ class UnifiedOrder(_Model):
     invoice_hint: InvoiceHint | None = None
     # 買家備註
     note: str | None = Field(default=None, max_length=2000)
-    # 內容雜湊。建立時沒有給（空字串）就在驗證時算好，所以驗證過的模型一定有值；
+    # 內容雜湊：驗證時一律由內容重新計算，外部傳入的值不採用（JSON 來回或被改過內容都一樣）；
     # 以 `model_copy` 改內容後要再呼叫 `with_digest`（`model_copy` 不會重新驗證）
     raw_digest: str = Field(default="", pattern=_DIGEST_RE)
 
     @model_validator(mode="after")
     def _fill_digest(self) -> "UnifiedOrder":
-        if not self.raw_digest:
-            self.raw_digest = raw_digest(self)
+        self.raw_digest = raw_digest(self)
         return self
 
 
@@ -302,7 +301,11 @@ def validation_row_error(row_no: int, exc: ValidationError) -> RowError:
     """把 `UnifiedOrder` 的驗證錯誤轉成列層級的錯誤（`order_invalid`）：只帶欄位位置與錯誤種類，
     不帶輸入值（可能是個資）。轉接器與開放 API 一律經這裡，不讓驗證錯誤變成 500。"""
     first = exc.errors(include_input=False, include_url=False)[0]
-    loc = ".".join(str(part) for part in first.get("loc", ())) or None
+    parts = list(first.get("loc", ()))
+    if first.get("type") == "extra_forbidden" and parts:
+        # 多出來的鍵名是對方送來的內容（可能含個資），只回到上一層的位置
+        parts = parts[:-1]
+    loc = ".".join(str(part) for part in parts) or None
     return RowError(row_no, loc, "order_invalid", {"type": first.get("type")})
 
 

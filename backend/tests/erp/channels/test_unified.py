@@ -184,3 +184,29 @@ def test_digest_always_filled():
     # JSON 來回一次（帶著雜湊）結果相同
     again = UnifiedOrder.model_validate(order.model_dump(mode="json"))
     assert again.raw_digest == order.raw_digest
+
+
+def test_digest_recomputed_not_trusted():
+    """N-1：外部帶來的 raw_digest 一律不採用，驗證時由內容重新計算。"""
+    order = _order()
+    data = order.model_dump(mode="json")
+    data["amounts"]["order_total"] = 999
+    changed = UnifiedOrder.model_validate(data)
+    assert changed.raw_digest != order.raw_digest
+    assert changed.raw_digest == raw_digest(changed)
+
+
+def test_extra_key_not_echoed():
+    """N-2：多出來的鍵名可能含個資，錯誤位置只到上一層。"""
+    data = _raw()
+    data["buyer"]["王小明 0912345678"] = "x"
+    with pytest.raises(RowError) as caught:
+        parse_order(data, row_no=3)
+    assert caught.value.field == "buyer"
+    assert caught.value.params == {"type": "extra_forbidden"}
+    data = _raw()
+    data["秘密"] = 1
+    with pytest.raises(RowError) as top:
+        parse_order(data, row_no=3)
+    assert top.value.field is None
+    assert "秘密" not in repr(top.value) and "王小明" not in repr(caught.value)
