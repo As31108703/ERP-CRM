@@ -11,7 +11,8 @@ import SecretOnceDialog from "./SecretOnceDialog.vue";
 /**
  * API 金鑰（`api_key.create`／`api_key.revoke`）。權限範圍的名稱與預設勾選來自後端的 `options.scopes`。
  * 建立後的原文（`reveal.key`）只放在這個元件的區域狀態，關閉對話框或離開頁面就清掉；
- * 清單只顯示前綴、`•••` 與末四碼。
+ * 清單只顯示前綴、`•••` 與末四碼。正式模式的金鑰綁定一個自家官網通路帳號：候選來自後端的
+ * `options.channel_accounts`，只有一個時預先選好，不只一個時必選（沙盒沒有候選，不送這個欄位）。
  */
 const props = defineProps<{ options: DevOptions; sandbox: boolean }>();
 const store = useWorkspaceStore();
@@ -38,13 +39,15 @@ const scopes = ref<string[]>([]);
 const ipText = ref("");
 const hostsText = ref("");
 const expiresOn = ref("");
+const channelAccount = ref("");
 const createError = ref("");
 /** 剛建立的金鑰原文：只在這裡，關閉後清掉。 */
 const secret = ref("");
 /** 同一個請求重送（`replayed`）時沒有原文。 */
 const replayedNotice = ref("");
 
-const canSubmit = computed(() => name.value.trim() !== "" && scopes.value.length > 0 && !store.busy);
+const accounts = computed(() => props.options.channel_accounts ?? []);
+const canSubmit = computed(() => name.value.trim() !== "" && scopes.value.length > 0 && (accounts.value.length < 2 || channelAccount.value !== "") && !store.busy);
 
 function openForm(): void {
   name.value = "";
@@ -52,6 +55,7 @@ function openForm(): void {
   ipText.value = "";
   hostsText.value = "";
   expiresOn.value = "";
+  channelAccount.value = accounts.value.length === 1 ? accounts.value[0].id : "";
   createError.value = "";
   replayedNotice.value = "";
   formOpen.value = true;
@@ -72,6 +76,7 @@ async function create(): Promise<void> {
     return_url_hosts: listOf(hostsText.value),
   };
   // 到期日當天結束（臺灣時間）
+  if (channelAccount.value) body.channel_account_id = channelAccount.value;
   if (expiresOn.value) body.expires_at = `${expiresOn.value}T23:59:59+08:00`;
   const res = await store.run<MutationResult>("POST", DEV_API.keys, body, { localError: true });
   if (res === null) {
@@ -105,6 +110,7 @@ async function revoke(key: DevApiKey): Promise<void> {
 }
 
 const scopeLabel = (value: string) => labelOf(props.options.scopes, value);
+const accountName = (id: string | null) => (id ? accounts.value.find((a) => a.id === id)?.display_name ?? "" : "");
 
 onMounted(() => void load());
 // 離開頁面或收起「進階」時，原文一併清掉
@@ -132,6 +138,7 @@ onBeforeUnmount(() => {
           <span class="ppage__name">{{ k.name }}</span>
           <code class="dev-key">{{ maskedKey(k) }}</code>
           <span class="ppage__meta">權限：{{ k.scopes.map(scopeLabel).join("、") }}</span>
+          <span v-if="accountName(k.channel_account_id)" class="ppage__meta" data-testid="key-account">官網：{{ accountName(k.channel_account_id) }}</span>
           <span class="ppage__meta">
             最後使用：{{ k.last_used_at ? taipeiTime(k.last_used_at) : "還沒使用過" }}
             <template v-if="k.expires_at">・到期：{{ taipeiTime(k.expires_at) }}</template>
@@ -156,6 +163,14 @@ onBeforeUnmount(() => {
         <label class="field">
           <span class="field__label">名稱（例如「官網」）</span>
           <input v-model="name" type="text" maxlength="100" required data-testid="key-name" />
+        </label>
+        <label v-if="accounts.length" class="field">
+          <span class="field__label">給哪一個官網用{{ accounts.length > 1 ? " *" : "" }}</span>
+          <select v-model="channelAccount" data-testid="key-account-select">
+            <option v-if="accounts.length > 1" value="">（請選擇）</option>
+            <option v-for="a in accounts" :key="a.id" :value="a.id">{{ a.display_name }}</option>
+          </select>
+          <span class="field__hint">官網用這把金鑰送進來的訂單，會記在這個通路帳號。</span>
         </label>
         <fieldset class="ppage__checks dev-checks">
           <legend>這把金鑰可以做什麼</legend>

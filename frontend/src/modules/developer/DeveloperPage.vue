@@ -22,7 +22,7 @@ const props = defineProps<{ mode: "production" | "sandbox" }>();
 const sandbox = computed(() => props.mode === "sandbox");
 
 const advanced = ref(false);
-const options = ref<DevOptions>({ scopes: [], webhook_events: [] });
+const options = ref<DevOptions>({ scopes: [], webhook_events: [], channel_accounts: [] });
 const optionsError = ref("");
 let optionsLoaded = false;
 /** 送出測試事件、重新啟用之後讓投遞紀錄重新讀取。 */
@@ -38,10 +38,21 @@ async function loadOptions(): Promise<void> {
   }
 }
 
+/** 讀選項期間按鈕停用：連按兩下不會一開一關（T4 審查 M6）。 */
+const toggling = ref(false);
+
 async function toggleAdvanced(): Promise<void> {
-  // 先讀好選項再展開，建立金鑰的預設勾選才不會是空的
-  if (!advanced.value && !optionsLoaded) await loadOptions();
-  advanced.value = !advanced.value;
+  if (toggling.value) return;
+  // 先決定要變成什麼，再讀選項：讀選項時又按一次也不會翻回去
+  const next = !advanced.value;
+  toggling.value = true;
+  try {
+    // 先讀好選項再展開，建立金鑰的預設勾選才不會是空的
+    if (next && !optionsLoaded) await loadOptions();
+    advanced.value = next;
+  } finally {
+    toggling.value = false;
+  }
 }
 </script>
 
@@ -67,6 +78,7 @@ async function toggleAdvanced(): Promise<void> {
       :aria-expanded="advanced ? 'true' : 'false'"
       aria-controls="dev-advanced"
       data-testid="dev-advanced-toggle"
+      :disabled="toggling"
       @click="toggleAdvanced"
     >
       {{ advanced ? "收起進階" : "進階（API 金鑰、webhook 與投遞紀錄）" }}

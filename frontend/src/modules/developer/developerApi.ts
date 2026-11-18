@@ -33,7 +33,7 @@ function itemsOf<T>(res: { items?: T[] } | T[] | null | undefined): T[] {
 
 export async function fetchOptions(): Promise<DevOptions> {
   const res = await get<Partial<DevOptions>>(DEV_API.options);
-  return { scopes: res.scopes ?? [], webhook_events: res.webhook_events ?? [] };
+  return { scopes: res.scopes ?? [], webhook_events: res.webhook_events ?? [], channel_accounts: res.channel_accounts ?? [] };
 }
 
 export function fetchSummary(): Promise<DevSummary> {

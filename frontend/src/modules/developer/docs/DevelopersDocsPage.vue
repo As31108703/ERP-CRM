@@ -80,7 +80,10 @@ watch(
   () => route.query.error,
   () => void focusError(),
 );
+/** 公開頁的分頁標題：不沿用登入後殼層設的「{公司名}｜正式環境」（T4 審查 M8）。 */
+const DOCS_TITLE = "開放 API 串接文件";
 onMounted(() => {
+  document.title = DOCS_TITLE;
   void loadErrors();
   void loadEndpoints();
 });

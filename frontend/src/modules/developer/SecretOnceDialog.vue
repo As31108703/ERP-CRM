@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { ref, watch } from "vue";
+import { onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { onBeforeRouteLeave } from "vue-router";
 import Dialog from "../../ui/Dialog.vue";
 
 /**
  * 只顯示一次的金鑰或密鑰（R-11 的 `reveal`）。原文只由父元件以 prop 傳入、存在父元件的區域狀態，
  * 父元件在 `close` 時清掉；這裡不寫入任何儲存。沒勾「我已妥善保存」前，關閉鈕停用，
- * Esc、點背景與右上角的關閉也都不會關。
+ * Esc、點背景與右上角的關閉也都不會關。換頁（瀏覽器的上一頁、點連結）或關閉分頁時，還沒勾就先確認一次，
+ * 避免金鑰沒保存就消失（T4 審查 M2）。
  */
 const props = defineProps<{ secret: string; title: string; lead: string }>();
 const emit = defineEmits<{ close: [] }>();
@@ -34,6 +36,18 @@ function close(): void {
   if (!saved.value) return;
   emit("close");
 }
+
+/** 還顯示著、還沒勾「我已妥善保存」。 */
+const holding = () => Boolean(props.secret) && !saved.value;
+const LEAVE_CONFIRM = "金鑰還沒確認保存，離開後就看不到了。確定離開？";
+onBeforeRouteLeave(() => !holding() || window.confirm(LEAVE_CONFIRM));
+function onBeforeUnload(e: BeforeUnloadEvent): void {
+  if (!holding()) return;
+  e.preventDefault();
+  e.returnValue = "";
+}
+onMounted(() => window.addEventListener("beforeunload", onBeforeUnload));
+onBeforeUnmount(() => window.removeEventListener("beforeunload", onBeforeUnload));
 </script>
 
 <template>
