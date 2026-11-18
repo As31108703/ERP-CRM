@@ -6,6 +6,7 @@
 
 from fastapi import APIRouter
 
+from src.modules.channels.imports.router import router as channels_imports_router
 from src.modules.channels.router import router as channels_router
 from src.modules.einvoice.router import router as einvoice_router
 from src.modules.einvoice.settings_router import router as einvoice_settings_router
@@ -121,4 +122,6 @@ ROUTERS: list[APIRouter] = [
     einvoice_settings_router,
     # 通路（子專案 5）：通路帳號的連線方式、暫停與恢復、平台憑證、平台能力與連線環境
     channels_router,
+    # 通路（子專案 5）：平台報表上傳（自動辨識平台與賣場）與預檢摘要；確認沿用檔案匯入框架
+    channels_imports_router,
 ]

@@ -241,3 +241,26 @@ class ChnUser(EinvUser):
 
     def attention_count(self) -> dict[str, Any]:
         return self.ok(self.get(f"{CHN}/attention/count"))
+
+    # --- Task 7 ------------------------------------------------------------------------
+
+    def upload_report(
+        self, data: bytes, file_name: str, channel_account_id: str | None = None, **kw: Any
+    ) -> Any:
+        """`POST /channels/imports`（自動辨識平台與賣場），回傳 HTTP 回應。"""
+        import base64
+
+        body: dict[str, Any] = {
+            "file_name": file_name,
+            "content_base64": base64.b64encode(data).decode("ascii"),
+        }
+        if channel_account_id is not None:
+            body["channel_account_id"] = channel_account_id
+        return self.post(f"{CHN}/imports", body, **kw)
+
+    def import_summary(self, batch_id: str) -> dict[str, Any]:
+        return self.ok(self.get(f"{CHN}/imports/{batch_id}/summary"))
+
+    def confirm_import(self, batch_id: str) -> Any:
+        """框架的確認：`POST /api/v1/imports/batches/{id}/confirm`。"""
+        return self.post(f"/api/v1/imports/batches/{batch_id}/confirm", {})
