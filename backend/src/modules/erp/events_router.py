@@ -4,8 +4,9 @@
   `cursor` 是上一頁最後一筆的 `seq`；→ `{items: [{id, seq, event_type, occurred_on, doc_kind,
   doc_id, doc_no, reverses_event_id, actor_kind, actor_account_id, payload, created_at}],
   next_cursor}`
-- `GET /api/v1/erp/invoice-requests?status=`（`sales:read`，需要啟用 sales 模組）
-  → `{items: [...]}`，依建立順序
+- `GET /api/v1/erp/invoice-requests?status=&cursor=&limit=`（`sales:read`，需要啟用 sales 模組）
+  → `{items: [...], next_cursor}`，依建立順序；`cursor` 是上一頁最後一筆的 id，`limit` 預設 50、
+  最多 200（裁定 R-32）
 """
 
 import re
@@ -89,10 +90,23 @@ def list_events(
 def list_invoice_requests(
     ctx: CommandContext = Depends(company_read("sales:read")),
     status: str | None = None,
+    cursor: str | None = None,
+    limit: str | None = None,
 ) -> dict[str, Any]:
     company = ctx.require_workspace()
     ensure("sales" in company.modules, 403, "module_disabled", "模組未啟用")
     if status is not None and status != "" and status not in invoice_requests.STATUSES:
         raise _query_invalid()
-    rows = invoice_requests.list_requests(ctx.db, company.id, status=status or None)
-    return {"items": [invoice_requests.out(ctx, r) for r in rows]}
+    n = _limit(limit)
+    after: int | None = None
+    if cursor:
+        if _CURSOR_RE.fullmatch(cursor) is None:
+            raise _query_invalid()
+        after = int(cursor)
+    rows, next_id = invoice_requests.list_page(
+        ctx.db, company.id, status=status or None, after_id=after, limit=n
+    )
+    return {
+        "items": [invoice_requests.out(ctx, r) for r in rows],
+        "next_cursor": str(next_id) if next_id is not None else None,
+    }

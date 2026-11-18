@@ -11,6 +11,8 @@
 - 處理器宣告 `enabled(ctx)` 且回 False（例如公司沒有啟用電子發票）時，視同沒有處理器。
 - `withdraw`：寫一筆 `kind=withdraw` 的請求；沒有處理器一律 `withdrawn`。處理器回 `too_late`
   時撤回請求不留下（SAVEPOINT 回滾）、原請求不變，呼叫端回 409 `invoice_in_progress`。
+- `pending`／`pending_page`／`list_page`：依建立順序列出（`*_page` 以上一頁最後一筆的 id 為
+  游標，裁定 R-32）；`accept_pending`：子專案 4 啟用後把 `pending` 請求再交給處理器。
 
 `content` 的鍵固定（細部設計 §5.12 `InvoiceRequest`，`schema: 1`）：沒有給的鍵補 null
 （`lines`、`deposit_applied`、`invoice_split` 補空陣列），處理器拿到的形狀一致；
@@ -229,6 +231,61 @@ def list_requests(
     if status is not None:
         stmt = stmt.where(InvoiceRequestRow.status == status)
     return list(db.exec(stmt.order_by(InvoiceRequestRow.id)).all())  # type: ignore[arg-type]
+
+
+def list_page(
+    db: Session,
+    company_id: uuid.UUID,
+    *,
+    status: str | None = None,
+    after_id: int | None = None,
+    limit: int,
+) -> tuple[list[InvoiceRequestRow], int | None]:
+    """依建立順序（id）的一頁：`after_id` 是上一頁最後一筆的 id；回傳（這一頁, 下一頁的
+    `after_id`，沒有下一頁時 None）。"""
+    stmt = select(InvoiceRequestRow).where(InvoiceRequestRow.company_id == company_id)
+    if status is not None:
+        stmt = stmt.where(InvoiceRequestRow.status == status)
+    if after_id is not None:
+        stmt = stmt.where(InvoiceRequestRow.id > after_id)  # type: ignore[operator]
+    rows = list(
+        db.exec(stmt.order_by(InvoiceRequestRow.id).limit(limit + 1)).all()  # type: ignore[arg-type]
+    )
+    page = rows[:limit]
+    return page, (page[-1].id if len(rows) > limit else None)
+
+
+def pending_page(
+    db: Session, company_id: uuid.UUID, *, after_id: int | None = None, limit: int
+) -> tuple[list[InvoiceRequestRow], int | None]:
+    """`pending` 的分頁版（子專案 4 的累積待送清單；裁定 R-32）。"""
+    return list_page(db, company_id, status="pending", after_id=after_id, limit=limit)
+
+
+def lock(ctx: CommandContext, request_id: int) -> InvoiceRequestRow | None:
+    """鎖住這家公司的一筆請求（FOR UPDATE，讀最新的值）；別家公司或不存在時回 None。"""
+    company_id = _require_company(ctx)
+    return ctx.db.execute(
+        select(InvoiceRequestRow)
+        .where(InvoiceRequestRow.company_id == company_id, InvoiceRequestRow.id == request_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+
+
+def accept_pending(ctx: CommandContext, row: InvoiceRequestRow) -> bool:
+    """把一筆 `pending` 請求再交給處理器（子專案 4 啟用後補交）：已登記且適用的處理器接手時
+    改成 `accepted` 回 True；沒有處理器、處理器不接手、或請求已不是 `pending` 時回 False。
+    呼叫端須先以 `lock` 鎖住這筆請求。"""
+    if row.status != "pending" or row.company_id != _require_company(ctx):
+        return False
+    handler = _handler(ctx)
+    if handler is None or not handler.accept(ctx, row).accepted:
+        return False
+    row.status = "accepted"
+    ctx.db.add(row)
+    ctx.db.flush()
+    return True
 
 
 def get(db: Session, company_id: uuid.UUID, request_id: int) -> InvoiceRequestRow:

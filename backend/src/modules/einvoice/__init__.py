@@ -10,4 +10,6 @@
 - `adjust`、`adjustments`、`voiding`、`allowances`：作廢、註銷重開與折讓的規則（集中在
   `adjust`）、退回（調整請求）的處理、作廢與註銷重開、折讓與折讓作廢（Task 5）；
 - `api`、`router`：給其他子專案的唯讀介面、發票狀態查詢，以及作廢、註銷重開、折讓的 HTTP。
+- `settings_service`、`trial`、`backlog`、`settings_router`（Task 8）：設定精靈（賣方資料、加值中心
+  金鑰、連線測試、試開、啟用、暫停與恢復）與啟用前累積的發票。
 """

@@ -6,7 +6,7 @@
 - 建立公司的掛鉤 `"einvoice.settings"`：公司啟用 `einvoice` 時，在建立公司的同一個交易寫入
   電子發票設定（加值中心綠界、尚未設定、出貨時自動開立、預設使用加值中心會員載具）。
   公司模組不 import 電子發票，由這裡登記。
-- 稽核目標名詞：發票、折讓單、電子發票設定。
+- 稽核目標名詞：發票、折讓單、電子發票設定、測試發票（Task 8 試開）。
 - 子專案 2 發票請求的處理器（Task 3）：`invoice_hooks.register(EInvoiceRequestHandler())`；
   匯入 `jobs` 登記背景工作 `einvoice.issue|query|callback` 與系統命令。
 - 綠界金鑰的憑證種類（Task 4）：`ecpay_einvoice_test`、`ecpay_einvoice_live`，欄位 HashKey、
@@ -87,6 +87,7 @@ hooks.register(HOOK_NAME, _on_company_created)
 audit.register_target("einvoice", "電子發票")
 audit.register_target("einvoice_allowance", "折讓單")
 audit.register_target("einvoice_setting", "電子發票設定")
+audit.register_target("einvoice_trial", "測試發票")
 
 invoice_hooks.register(EInvoiceRequestHandler())
 output_sources.register(EInvoiceVatSource())
