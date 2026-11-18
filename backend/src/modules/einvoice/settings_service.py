@@ -27,13 +27,17 @@
   取得公司寫入鎖之前（命令管線的 `before_lock`，用自己的唯讀交易讀設定與金鑰，呼叫期間不占
   資料庫連線）；失敗 502 `provider_error`，訊息是轉接器的白話訊息（已遮蔽金鑰）再遮蔽一次設定中
   的密鑰。成功時在鎖內寫 `test_ok_at`／`live_ok_at`；這中間金鑰被換掉時 409 `credential_changed`。
-- `activate`：缺任何前置 → 409 `einvoice_not_ready`，`detail.missing` 是缺的步驟鍵（依步驟順序）：
-  賣方四欄（`seller`）、正式環境的特店編號與金鑰且正式連線測試成功（`credentials`）、B2C 與 B2B
-  各有一張已作廢的試開（`trial`）、`confirm: true`（`live`）。啟用後不自動送出累積的發票，由使用者在
+- `activate`：缺任何前置 → 409 `einvoice_not_ready`，`detail.missing` 是 `[{key, step, label}]`
+  （依步驟順序；`step` 是精靈步驟鍵，Task 13 附錄 9）：賣方四欄（`seller`）、正式環境的特店編號與
+  金鑰且正式連線測試成功（`live_credentials`，步驟 `credentials`）、B2C 與 B2B 各有一張已作廢的
+  試開（`trial`）、`confirm: true`（`confirm`，步驟 `live`）。啟用後不自動送出累積的發票，由使用者在
   累積待送清單選擇（§5.4）。
 - `suspend`／`resume`：暫停時還沒送出的發票一併暫停（`suspended`）；恢復時這些發票依設定排入。
   恢復與啟用一樣要正式環境可用（特店編號、金鑰、`live_ok_at`；暫停期間換過金鑰就要再測一次），
-  否則 409 `einvoice_not_ready`、`detail.missing = ["credentials"]`。
+  否則 409 `einvoice_not_ready`、`detail.missing = [{key: "live_credentials", step: "credentials",
+  label}]`。
+- `settings_out` 另有 `status_label`、`steps[].label` 與 `actions: {activate, suspend, resume}`
+  （依狀態與權限，Task 13 附錄 10、11）。
 """
 
 import unicodedata
@@ -51,8 +55,6 @@ from src.core import clock
 from src.core.problem import Problem
 from src.modules.einvoice import backlog
 from src.modules.einvoice.entity import (
-    CARRIER_POLICY_PRINT,
-    CARRIER_POLICY_VENDOR,
     LIVE,
     NOT_CONFIGURED,
     SUSPENDED,
@@ -66,6 +68,12 @@ from src.modules.einvoice.periods import invoice_period, taipei_date
 from src.modules.einvoice.providers import factory
 from src.modules.einvoice.providers.base import EInvoiceProvider, ProviderError
 from src.modules.einvoice.providers.ecpay.provider import CREDENTIAL_KINDS
+from src.modules.erp.common import routes
+from src.modules.erp.einvoice_labels import (
+    CARRIER_POLICY_LABELS,
+    CUSTOMS_MARK_LABELS,
+    ZERO_TAX_REASON_LABELS,
+)
 from src.platform import audit, credentials, permissions, redact
 from src.platform.context import CommandContext
 from src.platform.records import parse_record_version
@@ -74,6 +82,34 @@ Environment = Literal["test", "live"]
 ENVIRONMENTS: tuple[Environment, ...] = ("test", "live")
 ENV_LABELS = {"test": "測試環境", "live": "正式環境"}
 STEP_KEYS = ("seller", "apply_tracks", "contract", "credentials", "tracks", "trial", "live")
+STEP_LABELS = {
+    "seller": "填寫賣方資料",
+    "apply_tracks": "向國稅局申請使用電子發票",
+    "contract": "與綠界簽約",
+    "credentials": "填入測試環境金鑰並測試連線",
+    "tracks": "同步字軌",
+    "trial": "試開一張 B2C 與一張 B2B 再作廢",
+    "live": "啟用電子發票",
+}
+TEST_CREDENTIALS = "test_credentials"
+LIVE_CREDENTIALS = "live_credentials"
+# 啟用與恢復缺的項目：鍵 → （精靈步驟鍵, 說明）。正式金鑰的表單在「啟用」那一步（T13 M-8）
+MISSING: dict[str, tuple[str, str]] = {
+    "seller": ("seller", "賣方名稱、地址、負責人與電話"),
+    TEST_CREDENTIALS: ("credentials", "測試環境的特店編號與金鑰，並完成測試環境連線測試"),
+    LIVE_CREDENTIALS: ("live", "正式環境的特店編號與金鑰，並完成正式環境連線測試"),
+    "trial": ("trial", "B2C 與 B2B 各試開一張並作廢"),
+    "confirm": ("live", "勾選確認啟用"),
+}
+SETTING_STATUS_LABELS = {
+    NOT_CONFIGURED: "尚未設定",
+    TESTING: "設定中",
+    LIVE: "已啟用",
+    SUSPENDED: "暫停中",
+}
+ACTIVATE_ACTION = "einvoice.setting.activate"
+SUSPEND_ACTION = "einvoice.setting.suspend"
+RESUME_ACTION = "einvoice.setting.resume"
 ACK_KEYS = ("apply_tracks", "contract")
 # 賣方資料：欄位 → (白話名稱, 長度上限)；上限取 MIG 4.1 的欄位長度
 SELLER_FIELDS: dict[str, tuple[str, int]] = {
@@ -98,9 +134,11 @@ EDITABLE = frozenset(
         "wizard_acks",
     }
 )
-CARRIER_POLICIES = (CARRIER_POLICY_VENDOR, CARRIER_POLICY_PRINT)
-ZERO_TAX_REASONS = tuple(str(n) for n in range(71, 80))
-CLEARANCE_MARKS = ("1", "2")
+CARRIER_POLICIES = tuple(CARRIER_POLICY_LABELS)
+ZERO_TAX_REASONS = tuple(ZERO_TAX_REASON_LABELS)
+CLEARANCE_MARKS = tuple(CUSTOMS_MARK_LABELS)
+TRIAL_STATUS_LABELS = {"issued": "已開立", "voided": "已作廢", "failed": "試開失敗"}
+TRIAL_VOID = "einvoice.trial.void"
 MERCHANT_ID_MAX = 20
 REASON_MAX = 200
 
@@ -244,7 +282,7 @@ def steps(
         "trial": _trial_done(trial),
         "live": row.status == LIVE,
     }
-    return [{"key": key, "done": done[key]} for key in STEP_KEYS]
+    return [{"key": key, "label": STEP_LABELS[key], "done": done[key]} for key in STEP_KEYS]
 
 
 def settings_out(ctx: CommandContext) -> dict[str, Any]:
@@ -254,6 +292,13 @@ def settings_out(ctx: CommandContext) -> dict[str, Any]:
     out = {
         "provider": row.provider,
         "status": row.status,
+        "status_label": SETTING_STATUS_LABELS.get(row.status, row.status),
+        "actions": {
+            "activate": routes.may_run(ctx, ACTIVATE_ACTION)
+            and row.status in (NOT_CONFIGURED, TESTING),
+            "suspend": routes.may_run(ctx, SUSPEND_ACTION) and row.status == LIVE,
+            "resume": routes.may_run(ctx, RESUME_ACTION) and row.status == SUSPENDED,
+        },
         **{name: getattr(row, name) for name in SELLER_FIELDS},
         "default_carrier_policy": row.default_carrier_policy,
         "auto_issue": row.auto_issue,
@@ -273,6 +318,18 @@ def settings_out(ctx: CommandContext) -> dict[str, Any]:
         "row_version": row.row_version,
     }
     if permissions.has(ctx.roles, MANAGE):
+        may_void = routes.may_run(ctx, TRIAL_VOID)
+        out["trial"] = {
+            **trial,
+            "items": [
+                {
+                    **item,
+                    "status_label": TRIAL_STATUS_LABELS.get(item["status"], item["status"]),
+                    "actions": {"void": may_void and item["status"] == "issued"},
+                }
+                for item in trial["items"]
+            ],
+        }
         return out
     out["trial"] = {k: v for k, v in trial.items() if k != "items"}
     return {k: v for k, v in out.items() if k not in MANAGE_ONLY}
@@ -509,15 +566,24 @@ def record_connection(ctx: CommandContext, check: ConnectionCheck) -> str:
 # --- 啟用、暫停與恢復 ---------------------------------------------------------------------
 
 
-def missing_steps(ctx: CommandContext, row: EinvoiceSettingRow, confirm: bool) -> list[str]:
+def _missing(key: str) -> dict[str, str]:
+    step, label = MISSING[key]
+    return {"key": key, "step": step, "label": label}
+
+
+def missing_steps(
+    ctx: CommandContext, row: EinvoiceSettingRow, confirm: bool
+) -> list[dict[str, str]]:
+    """啟用前缺的項目 `[{key, step, label}]`（依步驟順序）：`step` 是精靈的步驟鍵（同 `steps[]`），
+    `key` 是缺的那一項；測試金鑰（`test_credentials`）與正式金鑰（`live_credentials`）不共用鍵。"""
     trial = trial_summary(ctx.db, row.company_id)
     checks: dict[str, Callable[[], bool]] = {
         "seller": lambda: seller_done(row),
-        "credentials": lambda: _env_ready(ctx.db, row, "live"),
+        LIVE_CREDENTIALS: lambda: _env_ready(ctx.db, row, "live"),
         "trial": lambda: _trial_done(trial),
-        "live": lambda: confirm,
+        "confirm": lambda: confirm,
     }
-    return [key for key in STEP_KEYS if key in checks and not checks[key]()]
+    return [_missing(key) for key in checks if not checks[key]()]
 
 
 def _status_note(ctx: CommandContext, row: EinvoiceSettingRow, before: str, **extra: Any) -> None:
@@ -580,7 +646,10 @@ def resume(ctx: CommandContext, body: dict[str, Any]) -> str:
         raise Problem(409, "einvoice_status", MSG_NOT_SUSPENDED)
     if not _env_ready(ctx.db, row, "live"):
         raise Problem(
-            409, "einvoice_not_ready", MSG_RESUME_KEYS, detail={"missing": ["credentials"]}
+            409,
+            "einvoice_not_ready",
+            MSG_RESUME_KEYS,
+            detail={"missing": [_missing(LIVE_CREDENTIALS)]},
         )
     row.status = LIVE
     row.suspended_reason = None

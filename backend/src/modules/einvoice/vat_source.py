@@ -33,6 +33,14 @@
 `amount`／`tax_amount`。`returns` 依稅別 `taxable`／`zero_rated`／`exempt` 加總；明細的種類是
 `e_invoice_allowance`、號碼是原發票號碼、買方統編取原發票。已作廢的折讓不列明細。
 
+**申報前的提醒**（`filing_warnings`，Task 13，T12 concern 2、M-3）：建立時間在期別內、送出後
+沒有確定結果的發票（`issuing` + `needs_query`）與折讓（`allowance_unconfirmed`、`issuing` +
+`needs_query`）——它們有可能已在加值中心開出，卻還沒計入 401；以及折讓日期在期別內、送出作廢後
+沒有確定結果的折讓（`allowance_void_unconfirmed`，401 仍計入它們）。只提醒、不擋下申報（綠界可能
+一直查不到，擋下會讓公司無法申報）。準備時（`compute`）與標記已申報時（`filing.mark_filed_command`
+的回應 `warnings`）各檢查一次；申報之後才記下開立結果、而開立時間落在已申報期別的系統發票與折讓
+（`recorded_at` 晚於申報時間），需要處理清單列為 `filed_period_changed`（`attention`）。
+
 **明細分頁**：每頁 `PAGE_SIZE` 列，依（日期, 號碼）排序（同號碼時發票在折讓之前，再依折讓單號
 與稅別）；`next_cursor` 是最後一列的排序鍵（JSON），以鍵值往後接續，不是位移。
 `source_ref` 是 `{source_kind}:{source_doc_no}`（折讓是 `{source_kind}:{折讓單號}`），
@@ -197,6 +205,32 @@ LIMIT :limit
 _AFTER = "WHERE (d, no, grp, sub, cat) > (:a_d, :a_no, :a_grp, :a_sub, :a_cat)"
 
 
+_UNCERTAIN = """
+SELECT
+    (SELECT count(*) FROM einvoice WHERE company_id = :c AND status = 'issuing' AND needs_query
+        AND created_at >= :start AND created_at < :end) AS invoices,
+    (SELECT count(*) FROM einvoice_allowance WHERE company_id = :c
+        AND ((status = 'rejected' AND needs_query AND last_error_code = 'allowance_unconfirmed')
+            OR (status = 'issuing' AND needs_query))
+        AND created_at >= :start AND created_at < :end) AS allowances,
+    (SELECT count(*) FROM einvoice_allowance WHERE company_id = :c
+        AND status IN ('issued', 'stored') AND last_error_code = 'allowance_void_unconfirmed'
+        AND issued_at >= :start AND issued_at < :end) AS allowance_voids
+"""
+MSG_UNCERTAIN_INVOICES = (
+    "本期有 {n} 張發票送出後還沒確定是否已經開出，確定前不在 401 裡；請先到電子發票的"
+    "「需要處理」確認再申報"
+)
+MSG_UNCERTAIN_ALLOWANCE_VOIDS = (
+    "本期有 {n} 張折讓單送出作廢後還沒確定是否已經作廢，401 的退回及折讓仍計入它們；請先到"
+    "電子發票的「需要處理」確認再申報"
+)
+MSG_UNCERTAIN_ALLOWANCES = (
+    "本期有 {n} 張折讓單還沒確定是否已經開出，確定前不在 401 的退回及折讓裡；請先到電子發票的"
+    "「需要處理」確認再申報"
+)
+
+
 def _bounds(db: Session, company_id: uuid.UUID, period: str) -> dict[str, Any]:
     """期別的起訖時間點（臺灣時間的月初，訖點不含）。"""
     cycle = acc_settings.get(db, company_id).vat_cycle
@@ -242,6 +276,19 @@ class EInvoiceVatSource:
         """公司有啟用電子發票模組時，這個來源才適用。"""
         workspace = db.get(WorkspaceRow, company_id)
         return workspace is not None and MODULE in (workspace.modules or [])
+
+    def filing_warnings(self, db: Session, company_id: uuid.UUID, period: str) -> list[str]:
+        """申報前的提醒（見模組說明）。"""
+        params = _bounds(db, company_id, period)
+        row = db.execute(text(_UNCERTAIN), params).one()
+        out = []
+        if int(row.invoices):
+            out.append(MSG_UNCERTAIN_INVOICES.format(n=int(row.invoices)))
+        if int(row.allowances):
+            out.append(MSG_UNCERTAIN_ALLOWANCES.format(n=int(row.allowances)))
+        if int(row.allowance_voids):
+            out.append(MSG_UNCERTAIN_ALLOWANCE_VOIDS.format(n=int(row.allowance_voids)))
+        return out
 
     def period_summary(self, db: Session, company_id: uuid.UUID, period: str) -> VatPeriodSummary:
         params = _bounds(db, company_id, period)

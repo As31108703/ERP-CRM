@@ -42,6 +42,8 @@ def test_pending_requests_released_after_activation(
             "source_doc_no": held["source_doc_no"],
             "total_amount": 10500,
             "held_reason": "not_live",
+            "held_reason_label": "發票功能尚未啟用",
+            "kind_label": "出貨發票",
         }
     ]
     body = {"request_ids": [first], "invoice_ids": [str(held["id"])]}

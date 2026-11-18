@@ -73,12 +73,22 @@ def test_trial_isolated(einv_owner: EinvUser):
     assert all(str(r["created_by"]) == str(o.account_id) for r in rows)
 
 
+def _missing(res: object) -> list[str]:
+    """`detail.missing` 的鍵；每項都帶精靈步驟與說明（Task 13 附錄 9）。"""
+    items = res.json()["error"]["detail"]["missing"]  # type: ignore[attr-defined]
+    assert all(set(i) == {"key", "step", "label"} and i["label"] for i in items)
+    # 正式金鑰的表單在「啟用」那一步（T13 M-8）
+    steps = {i["key"]: i["step"] for i in items}
+    assert steps.get("live_credentials", "live") == "live"
+    return [i["key"] for i in items]
+
+
 def test_activation_preconditions(einv_owner: EinvUser):
     o = einv_owner
     o.ready_books()
     res = o.activate()
     assert error(res) == (409, "einvoice_not_ready")
-    assert res.json()["error"]["detail"]["missing"] == ["seller", "credentials", "trial"]
+    assert _missing(res) == ["seller", "live_credentials", "trial"]
 
     assert o.patch_einvoice(SELLER).status_code == 200
     assert (
@@ -90,18 +100,18 @@ def test_activation_preconditions(einv_owner: EinvUser):
     # 缺正式金鑰
     res = o.activate()
     assert error(res) == (409, "einvoice_not_ready")
-    assert res.json()["error"]["detail"]["missing"] == ["credentials"]
+    assert _missing(res) == ["live_credentials"]
     assert (
         o.put_keys("live", "MERCHANT1", "HK_LIVE_KEY_00001", "IV_LIVE_IV_000001").status_code == 200
     )
     # 正式金鑰還沒測試連線
     res = o.activate()
     assert error(res) == (409, "einvoice_not_ready")
-    assert res.json()["error"]["detail"]["missing"] == ["credentials"]
+    assert _missing(res) == ["live_credentials"]
     assert o.check_connection("live").status_code == 200
     # 沒有確認
     res = o.activate(confirm=False)
-    assert res.json()["error"]["detail"]["missing"] == ["live"]
+    assert _missing(res) == ["confirm"]
 
     res = o.activate()
     assert res.status_code == 200, res.text
@@ -140,7 +150,7 @@ def test_suspend_and_resume(einv_owner: EinvUser, prod_engine: Engine, erp_app: 
     # 恢復前要確認正式金鑰可用（例如金鑰外洩後換了新的、要再測一次）
     res = o.post(f"{SETTINGS}/resume", {})
     assert error(res) == (409, "einvoice_not_ready")
-    assert res.json()["error"]["detail"]["missing"] == ["credentials"]
+    assert _missing(res) == ["live_credentials"]
     assert (
         o.put_keys("live", "MERCHANT1", "HK_LIVE_KEY_00002", "IV_LIVE_IV_000002").status_code == 200
     )

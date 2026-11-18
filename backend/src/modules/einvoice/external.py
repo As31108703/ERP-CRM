@@ -61,6 +61,8 @@ from src.modules.einvoice.entity import (
 )
 from src.modules.einvoice.periods import TAIPEI, invoice_period
 from src.modules.einvoice.request_mapping import MIXED, TAX_CODES, TAX_LABELS, Amounts
+from src.modules.erp.einvoice_labels import CUSTOMS_MARK_LABELS
+from src.modules.erp.einvoice_labels import EXTERNAL_KIND_LABELS as _KIND_LABELS
 from src.platform import audit
 from src.platform.context import CommandContext
 from src.platform.fileimport.entity import ImpBatchRow, ImpRowRow
@@ -73,14 +75,8 @@ from src.platform.fileimport.kinds import (
     typed_values,
 )
 
-EXTERNAL_KINDS = (
-    "e_invoice",
-    "triplicate",
-    "computer",
-    "cash_register_triplicate",
-    "cash_register_duplicate",
-)
-EXTERNAL_KIND_LABELS = ("電子發票", "三聯式手開", "電子計算機發票", "三聯式收銀機", "二聯式收銀機")
+EXTERNAL_KINDS = tuple(_KIND_LABELS)
+EXTERNAL_KIND_LABELS = tuple(_KIND_LABELS.values())
 SourceKind = Literal["external_csv", "external_manual", "store_sale"]
 ORIGIN = "external"
 PROVIDER = "external"
@@ -91,8 +87,8 @@ NUMBER_RE = re.compile(r"[A-Z]{2}[0-9]{8}", re.ASCII)
 _NUMBER_CHARS = re.compile(r"[^0-9A-Z]", re.ASCII)
 _TAX_ID_RE = re.compile(r"[0-9]{8}", re.ASCII)
 ZERO_REASONS = tuple(f"7{n}" for n in range(1, 10))
-CLEARANCE_MARKS = ("1", "2")
-CLEARANCE_LABELS = ("非經海關出口", "經海關出口")
+CLEARANCE_MARKS = tuple(CUSTOMS_MARK_LABELS)
+CLEARANCE_LABELS = tuple(CUSTOMS_MARK_LABELS.values())
 AMOUNT_MAX = 10**12
 TEXT_MAX = 20
 

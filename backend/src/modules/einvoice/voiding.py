@@ -244,6 +244,7 @@ def to_void_request(inv: EinvoiceRow, row: EinvoiceVoidRow) -> VoidRequest:
         number=inv.number,
         issued_on=taipei_date(inv.issued_at),
         reason=row.reason,
+        issued_via=inv.issue_api,
     )
 
 

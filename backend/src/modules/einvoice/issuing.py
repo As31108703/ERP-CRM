@@ -194,6 +194,8 @@ def record_issued(ctx: CommandContext, inv: EinvoiceRow, result: IssueResult) ->
     inv.random_number = result.random_number
     inv.issued_at = result.issued_at
     inv.period = period
+    inv.issue_api = result.api
+    inv.recorded_at = ctx.now
     inv.store_deadline_at = store_deadline(result.issued_at, inv.kind)  # type: ignore[arg-type]
     inv.void_deadline_at = void_deadline(period)
     inv.status = "issued"
@@ -275,9 +277,17 @@ def finish(
 
 
 def record_stored(ctx: CommandContext, invoice_id: uuid.UUID) -> str | None:
-    """加值中心已上傳大平台：`issued` → `stored`。"""
+    """加值中心已上傳大平台：`issued` → `stored`。作廢或註銷處理中收到的存證確認只記下
+    `stored_at`（作廢被退件回到已開立時依它回到 `stored`，T5 M-5）。"""
     inv = lock_invoice(ctx, invoice_id)
-    if inv is None or inv.status != "issued":
+    if inv is None:
+        return None
+    if inv.status in ("void_pending", "cancel_pending") and inv.stored_at is None:
+        inv.stored_at = ctx.now
+        touch(ctx, inv)
+        ctx.db.flush()
+        return str(inv.id)
+    if inv.status != "issued":
         return None
     inv.status = "stored"
     inv.stored_at = ctx.now
