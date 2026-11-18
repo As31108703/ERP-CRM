@@ -6,7 +6,8 @@
   1. `order_ref.resolve`（銷售訂單單號、出貨單單號或平台訂單編號）；
   2. 單號以 NFKC、去空白、轉大寫正規化；`(carrier, tracking_number)` 已用在別的訂單（沒有作廢的
      託運單）→ 409 `tracking_taken`「這張託運單號已經用在訂單 {銷售訂單單號}」；同一張訂單同一個
-     單號 → 冪等，回傳原本的託運單（不再寫入）；
+     單號 → 冪等，回傳原本的託運單（不再寫入）；但託運單的出貨單已被作廢而清掉（`shipment_id`
+     是 NULL）時照常走第 3 步，接回新的出貨單並再發一次 `consignment.tracking_attached`；
   3. 出貨（只有真的過帳的出貨單才算出貨）：刷的是出貨單 → 草稿就先寫上單號再以子專案 2 的
      「確認出貨」過帳（`sales.post_shipment`），已過帳就 `set_tracking`，已作廢 409
      `shipment_voided`；依訂單帶回時，有草稿出貨單 → 過帳最新一張草稿；否則已過帳而還沒有單號的
@@ -441,6 +442,24 @@ def same_order(existing: ConsignmentRow, resolved: order_ref.ResolvedOrder) -> b
     )
 
 
+def _emit_attached(ctx: CommandContext, row: ConsignmentRow) -> None:
+    """事件 `consignment.tracking_attached`（帶回單號、或接回新的出貨單時）。"""
+    events.emit(
+        ctx,
+        TRACKING_ATTACHED,
+        _doc(row),
+        {
+            "schema": 1,
+            "consignment_id": str(row.id),
+            "channel_order_id": str(row.channel_order_id) if row.channel_order_id else None,
+            "sales_order_id": str(row.sales_order_id) if row.sales_order_id else None,
+            "shipment_id": str(row.shipment_id),
+            "carrier": row.carrier,
+            "tracking_number": row.tracking_number,
+        },
+    )
+
+
 def attach_tracking(ctx: CommandContext, body: dict[str, Any], *, source: str = "manual") -> str:
     """帶回託運單號（規則見模組說明），回傳託運單 id。"""
     master.only_keys(body, ATTACH_KEYS)
@@ -449,10 +468,29 @@ def attach_tracking(ctx: CommandContext, body: dict[str, Any], *, source: str = 
     resolved = order_ref.resolve(ctx, body.get("order_ref"))
     existing = find_by_tracking(ctx, carrier, tracking)
     if existing is not None:
-        if same_order(existing, resolved):
+        if not same_order(existing, resolved):
+            raise _taken(ctx, existing)
+        if existing.shipment_id is not None:
             audit.note(ctx, target_kind=AUDIT_TARGET, target_id=str(existing.id), changes=None)
             return str(existing.id)
-        raise _taken(ctx, existing)
+        # 出貨單作廢後只被清掉出貨單的託運單（物流商或平台正在追蹤）：照常出貨（草稿就過帳、
+        # 沒有草稿就 ship_order），接回新的出貨單，並以新出貨單再發一次帶回單號的事件
+        # （分派的 dedup 鍵帶出貨單 id，官網每張出貨單只收到一次 order.shipped）
+        channel = _channel_order(ctx, resolved.channel_order_id)
+        shipment_id = _ship(ctx, resolved, channel, carrier, tracking)
+        existing.shipment_id = shipment_id
+        if existing.sales_order_id is None:
+            existing.sales_order_id = resolved.sales_order_id
+        _bump(ctx, existing)
+        ctx.db.flush()
+        _emit_attached(ctx, existing)
+        audit.note(
+            ctx,
+            target_kind=AUDIT_TARGET,
+            target_id=str(existing.id),
+            changes={"shipment_id": {"from": None, "to": str(shipment_id)}},
+        )
+        return str(existing.id)
     channel = _channel_order(ctx, resolved.channel_order_id)
     shipment_id = _ship(ctx, resolved, channel, carrier, tracking)
     unified = channel.unified if channel is not None else None
@@ -480,20 +518,7 @@ def attach_tracking(ctx: CommandContext, body: dict[str, Any], *, source: str = 
         StatusEvent(None, ATTACHED_CODE, "in_transit", ctx.now, None),
         source,
     )
-    events.emit(
-        ctx,
-        TRACKING_ATTACHED,
-        _doc(row),
-        {
-            "schema": 1,
-            "consignment_id": str(row.id),
-            "channel_order_id": str(row.channel_order_id) if row.channel_order_id else None,
-            "sales_order_id": str(row.sales_order_id),
-            "shipment_id": str(shipment_id),
-            "carrier": carrier,
-            "tracking_number": tracking,
-        },
-    )
+    _emit_attached(ctx, row)
     audit.note(
         ctx,
         target_kind=AUDIT_TARGET,
