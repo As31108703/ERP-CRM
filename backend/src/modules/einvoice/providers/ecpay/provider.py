@@ -46,6 +46,7 @@ from src.modules.einvoice.providers.base import (
     ProviderError,
     ProviderRef,
     ProviderStatus,
+    ProviderUnavailable,
     TrackRange,
     VoidAllowanceRequest,
     VoidRequest,
@@ -103,10 +104,10 @@ class EcpayProvider:
             raise RuntimeError("模擬模式不能建立綠界轉接器")
         row = db.get(EinvoiceSettingRow, company_id)
         if row is None:
-            raise RuntimeError("公司沒有電子發票設定（einvoice_setting）")
+            raise ProviderUnavailable("公司沒有電子發票設定（einvoice_setting）")
         merchant_id = row.merchant_id_test if environment == "test" else row.merchant_id_live
         if not merchant_id:
-            raise RuntimeError(MSG_MERCHANT.format(environment=_ENV_LABELS[environment]))
+            raise ProviderUnavailable(MSG_MERCHANT.format(environment=_ENV_LABELS[environment]))
         keys = credentials.load(db, settings, company_id, CREDENTIAL_KINDS[environment])
         return cls(
             settings,

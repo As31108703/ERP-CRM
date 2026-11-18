@@ -419,3 +419,33 @@ def test_rebuild_after_withdrawn_with_new_settlement(einv_owner: EinvUser):
     assert (reminder["label"], reminder["amount"]) == ("點數", 50)
     codes = [i["code"] for i in o.ok(o.get(f"{EINV}/attention"))["items"]]
     assert "settlement_unapplied" not in codes and "draft_waiting" in codes
+
+
+def test_rebuild_all_value_center_resolves_request(einv_owner: EinvUser):
+    """T13 RR-M2：作廢後重建，新的撥款資料全部由平台加值中心開立 → 只更新提醒、請求標為完成，
+    需要處理不再列「已作廢」，也不能再重建。"""
+    o = einv_owner
+    _v1, draft = _momo_draft(o, [("代收金額", 1050, "system")])
+    request = _request(o)
+    momo = request["content"]["channel_account_id"]
+    res = _issue_draft(o, draft["id"], {**BUYER, "buyer_tax_id": "12345675"})
+    assert res.status_code == 200, res.text
+    o.run_jobs()
+    res = o.void_invoice(draft["id"], {"reason": "開錯月份", "buyer_contacted": True})
+    assert res.status_code == 200, res.text
+    o.run_jobs()
+    v2 = o.ingest_payout(_monthly(momo, "H101-202611", [("點數", 300, "platform_value_center")]))
+    assert o.payout_verb(v2, "redo", {}).status_code == 200
+    assert _attention_item(o, "platform_voided")["actions"] == {"rebuild_draft": True}
+    res = _rebuild(o, request["id"])
+    assert res.status_code == 200, res.text
+    assert res.json()["result"] == str(request["id"])
+    fresh = _request(o)
+    assert (fresh["status"], fresh["invoice_no"]) == ("done", None)
+    [reminder] = o.ok(o.get(f"{EINV}/platform-reminders"))["items"]
+    assert (reminder["label"], reminder["amount"]) == ("點數", 300)
+    codes = [i["code"] for i in o.ok(o.get(f"{EINV}/attention"))["items"]]
+    assert "platform_voided" not in codes and "settlement_unapplied" not in codes
+    assert error(_rebuild(o, request["id"])) == (409, "draft_up_to_date")
+    [audit] = o.rows("SELECT * FROM audit_log WHERE event = 'einvoice.draft.rebuild'")
+    assert audit["changes"]["request_status"] == {"from": "accepted", "to": "done"}

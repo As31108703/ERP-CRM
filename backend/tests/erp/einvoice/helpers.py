@@ -39,12 +39,12 @@ class EinvUser(AccUser):
         super().__init__(app, engine, email, create=create)
         self.app_settings: Settings = app.state.settings
 
-    def ready_einvoice(self, industry: str = "retail", live: bool = True) -> str:
+    def ready_einvoice(self, industry: str = "retail", live: bool = True, **kw: Any) -> str:
         """建立公司（啟用 einvoice），直接寫入賣方資料與設定狀態，回傳公司 id。
 
         `live=True` 為已啟用（`live`，測試與正式連線都確認過）；`live=False` 為設定中
         （`testing`：賣方資料已填，還沒切換為正式），發票會建立但暫不送出。"""
-        company_id = self.ready_books(industry)
+        company_id = self.ready_books(industry, **kw)
         status = "live" if live else "testing"
         with self.engine.begin() as conn:
             conn.execute(

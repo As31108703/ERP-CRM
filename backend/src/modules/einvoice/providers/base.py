@@ -170,6 +170,11 @@ class Capabilities:
     verify_love_code: bool
 
 
+class ProviderUnavailable(RuntimeError):  # noqa: N818
+    """這家公司目前沒有可用的加值中心：沒有電子發票設定或沒有填特店編號（設定問題，不是程式
+    錯誤；週期工作遇到它不必重試，T13 RR-M3）。是 RuntimeError 的子類別，既有的呼叫端不受影響。"""
+
+
 class ProviderError(Exception):
     """加值中心的錯誤。`message` 是給人看的白話（已遮蔽金鑰與載具號碼）。"""
 

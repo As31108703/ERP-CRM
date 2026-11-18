@@ -15,8 +15,12 @@
 -- - einvoice.recorded_at、einvoice_allowance.recorded_at：系統記下開立結果（號碼、開立時間）的時間。
 --   送出後沒有確定結果、申報之後才查到已開出的發票與折讓，開立時間落在已申報的營業稅期，
 --   需要處理清單依它提醒（Task 13 c3）。既有資料是 NULL（視為開立當下就記下）。
+-- - einvoice.store_checked_at、einvoice_allowance.store_checked_at：存證確認的掃描最後一次排入查詢的
+--   時間。掃描每家公司各取一定張數、沒查過的優先、查過的依這個時間往後排，一家公司卡住不會
+--   擋住其他公司（T13 RR-I1）。
 -- - einvoice_unstored_idx、einvoice_allowance_unstored_idx：存證確認的掃描只看 `issued`（部分索引，
---   不必掃整張表）；einvoice_allowance_status_idx：需要處理清單依狀態找折讓。
+--   依公司、上次查詢時間、開立時間排序）；einvoice_allowance_status_idx：需要處理清單依狀態找
+--   折讓；einvoice_allowance_issued_at_idx：已申報期別依開立時間找折讓（T13 RR-I2）。
 CREATE TABLE einvoice_reconcile_run (
     company_id UUID NOT NULL REFERENCES workspace (id) ON DELETE CASCADE,
     run_on DATE NOT NULL,
@@ -32,22 +36,30 @@ ALTER TABLE einvoice ADD COLUMN issue_api TEXT CHECK (issue_api IS NULL OR issue
 ALTER TABLE einvoice_allowance ADD COLUMN stored_at TIMESTAMPTZ;
 ALTER TABLE einvoice ADD COLUMN recorded_at TIMESTAMPTZ;
 ALTER TABLE einvoice_allowance ADD COLUMN recorded_at TIMESTAMPTZ;
+ALTER TABLE einvoice ADD COLUMN store_checked_at TIMESTAMPTZ;
+ALTER TABLE einvoice_allowance ADD COLUMN store_checked_at TIMESTAMPTZ;
 
 UPDATE einvoice SET issue_api = 'b2c'
 WHERE origin = 'system' AND provider = 'ecpay' AND number IS NOT NULL AND issue_api IS NULL;
 
-CREATE INDEX einvoice_unstored_idx ON einvoice (issued_at)
+CREATE INDEX einvoice_unstored_idx
+ON einvoice (company_id, store_checked_at NULLS FIRST, issued_at, id)
 WHERE status = 'issued' AND origin = 'system';
-CREATE INDEX einvoice_allowance_unstored_idx ON einvoice_allowance (issued_at)
+CREATE INDEX einvoice_allowance_unstored_idx
+ON einvoice_allowance (company_id, store_checked_at NULLS FIRST, issued_at, id)
 WHERE status = 'issued';
 CREATE INDEX einvoice_allowance_status_idx ON einvoice_allowance (company_id, status);
+CREATE INDEX einvoice_allowance_issued_at_idx ON einvoice_allowance (company_id, issued_at);
 -- +goose StatementEnd
 
 -- +goose Down
 -- +goose StatementBegin
+DROP INDEX IF EXISTS einvoice_allowance_issued_at_idx;
 DROP INDEX IF EXISTS einvoice_allowance_status_idx;
 DROP INDEX IF EXISTS einvoice_allowance_unstored_idx;
 DROP INDEX IF EXISTS einvoice_unstored_idx;
+ALTER TABLE einvoice_allowance DROP COLUMN IF EXISTS store_checked_at;
+ALTER TABLE einvoice DROP COLUMN IF EXISTS store_checked_at;
 ALTER TABLE einvoice_allowance DROP COLUMN IF EXISTS recorded_at;
 ALTER TABLE einvoice DROP COLUMN IF EXISTS recorded_at;
 ALTER TABLE einvoice_allowance DROP COLUMN IF EXISTS stored_at;

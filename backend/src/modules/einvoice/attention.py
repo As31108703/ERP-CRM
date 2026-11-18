@@ -57,7 +57,7 @@ current_period, current_period_label}`）。`status_label` 是首頁卡片的狀
 import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from typing import Any
 
 from sqlalchemy import and_, or_, text
@@ -75,7 +75,7 @@ from src.modules.einvoice.entity import (
     EinvoiceTrackRow,
     track_usable,
 )
-from src.modules.einvoice.periods import invoice_period, period_label, taipei_date
+from src.modules.einvoice.periods import TAIPEI, invoice_period, period_label, taipei_date
 from src.modules.einvoice.store_handler import NEGATIVE_SUM
 
 NEAR = timedelta(hours=24)
@@ -570,15 +570,17 @@ def _platform(db: Session, company_id: uuid.UUID) -> list[AttentionItem]:
             )
         )
     # 通路彙總請求：已作廢沒有重開（T7 RM-3）、撥款資料更新卻套用不了（T7 M-2）
+    # 已接手的請求，以及重建後全部由平台加值中心開立而標為完成（沒有號碼）的請求（RR-M2）
     requests = db.execute(
         text(
-            "SELECT r.id, r.source_id, r.source_doc_no FROM evt_invoice_request r"
-            " WHERE r.company_id = :c AND r.kind = 'platform_periodic' AND r.status = 'accepted'"
+            "SELECT r.id, r.source_id, r.source_doc_no, r.status FROM evt_invoice_request r"
+            " WHERE r.company_id = :c AND r.kind = 'platform_periodic'"
+            " AND (r.status = 'accepted' OR (r.status = 'done' AND r.invoice_no IS NULL))"
             " ORDER BY r.id"
         ),
         {"c": company_id},
     ).all()
-    for request_id, source_id, doc_no in requests:
+    for request_id, source_id, doc_no, request_status in requests:
         invs = list(
             db.execute(
                 select(EinvoiceRow)
@@ -588,7 +590,7 @@ def _platform(db: Session, company_id: uuid.UUID) -> list[AttentionItem]:
         )
         live = [i for i in invs if i.status not in ("voided", "withdrawn", "cancelled")]
         voided = [i for i in invs if i.status == "voided"]
-        if voided and not live:
+        if voided and not live and request_status == "accepted":
             last = voided[-1]
             out.append(
                 AttentionItem(
@@ -784,71 +786,69 @@ def _filed_changes(db: Session, company_id: uuid.UUID) -> list[AttentionItem]:
                 None,
             )
         )
-    out.extend(_filed_late_records(db, company_id, filed, since, cycle))
+    out.extend(_filed_late_records(db, company_id))
     return out
 
 
-def _filed_late_records(
-    db: Session,
-    company_id: uuid.UUID,
-    filed: dict[str, datetime],
-    since: datetime,
-    cycle: str,
-) -> list[AttentionItem]:
-    """申報之後才記下開立結果、開立時間落在已申報期別的系統發票與折讓（T13 c3）。"""
+_LATE_INVOICES = text(
+    "SELECT id, number, source_doc_no FROM einvoice WHERE company_id = :c AND origin = 'system'"
+    " AND issued_at >= :start AND issued_at < :end AND recorded_at > :filed"
+    " AND status <> 'withdrawn' ORDER BY issued_at, number"
+)
+_LATE_ALLOWANCES = text(
+    "SELECT a.id, a.allowance_number, e.id AS invoice_id, e.number, e.source_doc_no"
+    " FROM einvoice_allowance a JOIN einvoice e ON e.id = a.invoice_id"
+    " WHERE a.company_id = :c AND a.issued_at >= :start AND a.issued_at < :end"
+    " AND a.recorded_at > :filed AND a.status IN ('issued', 'stored')"
+    " ORDER BY a.issued_at, a.allowance_number"
+)
+
+
+def _filed_late_records(db: Session, company_id: uuid.UUID) -> list[AttentionItem]:
+    """申報之後才記下開立結果、開立時間落在已申報期別的系統發票與折讓（T13 c3）。每個已申報期
+    各查一次：開立時間在期內（`einvoice_issued_at_idx`、`einvoice_allowance_issued_at_idx`）而且
+    `recorded_at` 晚於該期的申報時間，條件都在 SQL 裡（T13 RR-I2）。期別的起訖依該期申報時的
+    週期（`acc_vat_period.cycle`）。"""
     from src.modules.erp.accounting.vat import periods as vat_periods
 
-    def filed_before(issued_at: datetime | None, recorded_at: datetime | None) -> bool:
-        if issued_at is None or recorded_at is None:
-            return False
-        filed_at = filed.get(vat_periods.period_of(taipei_date(issued_at), cycle))
-        return filed_at is not None and recorded_at > filed_at
-
+    filed = db.execute(
+        text(
+            "SELECT period, cycle, filed_at FROM acc_vat_period"
+            " WHERE company_id = :c AND status = 'filed' ORDER BY period"
+        ),
+        {"c": company_id},
+    ).all()
     out: list[AttentionItem] = []
-    invs = db.execute(
-        select(EinvoiceRow)
-        .where(
-            EinvoiceRow.company_id == company_id,
-            EinvoiceRow.origin == "system",
-            EinvoiceRow.recorded_at > since,  # type: ignore[operator]
-            EinvoiceRow.status != "withdrawn",
-        )
-        .order_by(EinvoiceRow.issued_at, EinvoiceRow.number)  # type: ignore[arg-type]
-    ).scalars()
-    for inv in invs:
-        if filed_before(inv.issued_at, inv.recorded_at):
+    for period, cycle, filed_at in filed:
+        first, last = vat_periods.bounds(period, cycle)
+        params = {
+            "c": company_id,
+            "start": datetime.combine(first, time(), tzinfo=TAIPEI),
+            "end": datetime.combine(last + timedelta(days=1), time(), tzinfo=TAIPEI),
+            "filed": filed_at,
+        }
+        for row in db.execute(_LATE_INVOICES, params).all():
             out.append(
                 AttentionItem(
                     "filed_period_changed",
-                    inv.id,
+                    row.id,
                     None,
-                    inv.number,
-                    inv.source_doc_no,
-                    FILED_CONFIRMED.format(number=inv.number or ""),
+                    row.number,
+                    row.source_doc_no,
+                    FILED_CONFIRMED.format(number=row.number or ""),
                     FILED_NEXT,
                     None,
                 )
             )
-    rows = db.execute(
-        select(EinvoiceAllowanceRow, EinvoiceRow)
-        .join(EinvoiceRow, EinvoiceRow.id == EinvoiceAllowanceRow.invoice_id)  # type: ignore[arg-type]
-        .where(
-            EinvoiceAllowanceRow.company_id == company_id,
-            EinvoiceAllowanceRow.recorded_at > since,  # type: ignore[operator]
-            EinvoiceAllowanceRow.status.in_(alw.ISSUED_STATUSES),  # type: ignore[attr-defined]
-        )
-        .order_by(EinvoiceAllowanceRow.issued_at, EinvoiceAllowanceRow.allowance_number)  # type: ignore[arg-type]
-    ).all()
-    for row, inv in rows:
-        if filed_before(row.issued_at, row.recorded_at):
+        for row in db.execute(_LATE_ALLOWANCES, params).all():
             out.append(
                 AttentionItem(
                     "filed_period_changed",
-                    inv.id,
+                    row.invoice_id,
                     row.id,
-                    inv.number,
-                    inv.source_doc_no,
-                    FILED_ALLOWANCE.format(no=row.allowance_number, number=inv.number or ""),
+                    row.number,
+                    row.source_doc_no,
+                    FILED_ALLOWANCE.format(no=row.allowance_number, number=row.number or ""),
                     FILED_NEXT,
                     None,
                 )

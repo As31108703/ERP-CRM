@@ -173,6 +173,7 @@ class EinvoiceRow(SQLModel, table=True):
     issue_api: str | None = None
     # 系統記下開立結果的時間（Task 13 c3；申報後才查到已開出的要提醒）
     recorded_at: datetime | None = tz(nullable=True)  # type: ignore[assignment]
+    store_checked_at: datetime | None = tz(nullable=True)  # type: ignore[assignment]
     created_by: uuid.UUID | None = None
     created_at: datetime = tz(nullable=False)  # type: ignore[assignment]
     updated_at: datetime = tz(nullable=False)  # type: ignore[assignment]
@@ -215,6 +216,7 @@ class EinvoiceAllowanceRow(SQLModel, table=True):
     store_deadline_at: datetime | None = tz(nullable=True)  # type: ignore[assignment]
     stored_at: datetime | None = tz(nullable=True)  # type: ignore[assignment]
     recorded_at: datetime | None = tz(nullable=True)  # type: ignore[assignment]
+    store_checked_at: datetime | None = tz(nullable=True)  # type: ignore[assignment]
     needs_query: bool = False
     send_generation: int = 0
     attempts: int = 0

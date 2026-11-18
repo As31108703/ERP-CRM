@@ -40,6 +40,7 @@ import uuid
 from datetime import date, time
 from typing import Any
 
+from loguru import logger
 from sqlmodel import Session, select
 
 from src.core import clock
@@ -62,6 +63,7 @@ from src.modules.einvoice.providers.base import (
     ProviderAck,
     ProviderError,
     ProviderRef,
+    ProviderUnavailable,
     VoidAllowanceRequest,
     VoidRequest,
 )
@@ -218,10 +220,15 @@ def issue_job(jctx: JobContext) -> None:
         raise RetryLater(f"加值中心這次沒有確定的結果（{outcome.kind}），稍後重試")
 
 
+CREDENTIAL_UNAVAILABLE = frozenset({"credential_missing", "credential_unreadable"})
+
+
 def query_job(jctx: JobContext) -> None:
     """存證確認（Task 13 的 `einvoice.store_sweep` 排入）：payload 有 `allowance_id` 時查折讓，
     否則查發票。查詢失敗不重試（下一個 30 分鐘時段的掃描會再排入），查到已上傳才寫入。
-    沒有加值中心可用（設定或金鑰不存在）時直接結束，不重試。"""
+    沒有加值中心可用時直接結束、不重試：只限 `ProviderUnavailable`（沒有設定、沒有特店編號）與
+    金鑰不存在或解不開（`credential_missing`、`credential_unreadable`），記一筆 log；其他錯誤
+    照常由背景工作記錄並重試（T13 RR-M3）。"""
     payload = jctx.job.payload
     company_id = uuid.UUID(str(payload["company_id"]))
     allowance_id = payload.get("allowance_id")
@@ -240,8 +247,14 @@ def query_job(jctx: JobContext) -> None:
             return
         try:
             provider = factory.get_provider(jctx.settings, db, company_id, environment="live")
-        except (RuntimeError, Problem):
-            # 設定或金鑰不存在：重試也不會好，直接結束（下一個時段的掃描只排 live 的公司，T13 M-5）
+        except ProviderUnavailable:
+            # 沒有設定或特店編號：重試也不會好，直接結束（T13 M-5、RR-M3）
+            logger.info("存證確認略過：公司 {} 沒有可用的加值中心設定", company_id)
+            return
+        except Problem as exc:
+            if exc.code not in CREDENTIAL_UNAVAILABLE:
+                raise
+            logger.info("存證確認略過：公司 {} 的金鑰不存在或無法解開", company_id)
             return
         db.expunge_all()  # 保留已讀的值，結束讀取的交易後才呼叫加值中心
         db.rollback()

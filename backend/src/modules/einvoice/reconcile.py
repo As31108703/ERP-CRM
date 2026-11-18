@@ -3,8 +3,12 @@
 
 - `einvoice.store_sweep`（每 30 分鐘，`sweep`）：開立超過 1 小時、仍是 `issued`（還沒確認存證）的
   系統發票與折讓，各排入一筆 `einvoice.query`（`dedup_key` 含 30 分鐘時段，同一時段不重複排入）。
-  只看電子發票設定為 `live`、有啟用電子發票模組的公司；以部分索引（`status = 'issued'`）依開立
-  時間由舊到新取，每次發票與折讓各最多 `SWEEP_BATCH` 筆（T13 c6、M-5），其餘下一個時段再排。
+  只看電子發票設定為 `live`、有啟用電子發票模組的公司（T13 c6、M-5）。每家公司各取最多
+  `SWEEP_PER_COMPANY` 筆（`row_number() OVER (PARTITION BY company_id …)`），沒查過的優先、查過
+  的依上次排入查詢的時間（`store_checked_at`）往後排，再依開立時間；全平台每次發票與折讓各最多
+  `SWEEP_BATCH` 筆，先取各家排第一的、再取排第二的。排入時寫 `store_checked_at`（只更新沒有被
+  其他交易鎖住的列，`FOR UPDATE SKIP LOCKED`）。一家公司有大量查不到上傳的單據時，只會一直用掉
+  自己的額度，不會擋住其他公司（T13 RR-I1）。
   查到加值中心已上傳大平台時記為 `stored`、寫 `stored_at`（`jobs.query_job`）。作廢被退件回到
   `issued` 的發票與折讓（T5 M-5）也由這裡重新確認。
 - `einvoice.daily_reconcile`（每日 04:00，`schedule_reconcile`）：每家設定為 `live` 的公司排入一筆
@@ -46,7 +50,8 @@ RECONCILE_KIND = "einvoice.reconcile"
 ACTION_RECONCILE = "einvoice.job.reconcile"
 SWEEP_EVERY = timedelta(minutes=30)
 SWEEP_AFTER = timedelta(hours=1)
-SWEEP_BATCH = 500
+SWEEP_BATCH = 1000
+SWEEP_PER_COMPANY = 100
 MSG_LESS = "加值中心顯示字軌 {track} 已用 {used} 張，系統只有 {count} 張"
 MSG_MORE = "加值中心顯示字軌 {track} 已用 {used} 張，系統卻有 {count} 張"
 
@@ -63,15 +68,26 @@ _LIVE = (
     " AND EXISTS (SELECT 1 FROM einvoice_setting s JOIN workspace w ON w.id = s.company_id"
     " WHERE s.company_id = t.company_id AND s.status = 'live' AND 'einvoice' = ANY(w.modules))"
 )
-_SWEEP_INVOICES = text(
-    "SELECT t.company_id, t.id FROM einvoice t WHERE t.status = 'issued' AND t.origin = 'system'"
-    " AND t.number IS NOT NULL AND t.issued_at <= :before" + _LIVE + " ORDER BY t.issued_at, t.id"
-    " LIMIT :n"
-)
-_SWEEP_ALLOWANCES = text(
-    "SELECT t.company_id, t.id FROM einvoice_allowance t WHERE t.status = 'issued'"
-    " AND t.issued_at <= :before" + _LIVE + " ORDER BY t.issued_at, t.id LIMIT :n"
-)
+
+
+def _pick(table: str, where: str) -> Any:
+    """每家公司各取 `:per` 筆、全部最多 `:n` 筆，寫入排入查詢的時間後回傳（company_id, id）。"""
+    return text(
+        f"WITH ranked AS (SELECT t.company_id, t.id, t.store_checked_at, t.issued_at,"
+        f" row_number() OVER (PARTITION BY t.company_id"
+        f" ORDER BY t.store_checked_at NULLS FIRST, t.issued_at, t.id) AS rn"
+        f" FROM {table} t WHERE t.status = 'issued' AND t.issued_at <= :before{where}{_LIVE}),"
+        f" chosen AS (SELECT id FROM ranked WHERE rn <= :per"
+        f" ORDER BY rn, store_checked_at NULLS FIRST, issued_at, id LIMIT :n),"
+        f" locked AS (SELECT t.id FROM {table} t JOIN chosen c ON c.id = t.id"
+        f" WHERE t.status = 'issued' FOR UPDATE OF t SKIP LOCKED)"
+        f" UPDATE {table} u SET store_checked_at = :now FROM locked l WHERE u.id = l.id"
+        f" RETURNING u.company_id, u.id"
+    )
+
+
+_SWEEP_INVOICES = _pick("einvoice", " AND t.origin = 'system' AND t.number IS NOT NULL")
+_SWEEP_ALLOWANCES = _pick("einvoice_allowance", "")
 
 
 def sweep(engine: Any, now: datetime) -> int:
@@ -79,7 +95,12 @@ def sweep(engine: Any, now: datetime) -> int:
     slot = _slot(now)
     count = 0
     with Session(engine) as db:
-        params = {"before": now - SWEEP_AFTER, "n": SWEEP_BATCH}
+        params = {
+            "before": now - SWEEP_AFTER,
+            "n": SWEEP_BATCH,
+            "per": SWEEP_PER_COMPANY,
+            "now": now,
+        }
         for company_id, invoice_id in db.execute(_SWEEP_INVOICES, params).all():
             inserted = jobs.insert_job(
                 db,

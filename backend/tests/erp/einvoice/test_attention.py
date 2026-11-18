@@ -4,7 +4,8 @@ import uuid
 from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import text
+from fastapi.testclient import TestClient
+from sqlalchemy import Engine, text
 from sqlmodel import Session
 
 from src.modules.einvoice import reconcile
@@ -21,7 +22,7 @@ from src.modules.erp.accounting import api as acc_api
 from src.platform import jobs
 from tests.erp.einvoice.helpers import EINV, EinvUser, PinnedClock
 from tests.erp.helpers import SHIPMENTS
-from tests.prod_helpers import error
+from tests.prod_helpers import TAX_IDS, error
 
 
 def tpe(y: int, m: int, d: int, h: int = 10, minute: int = 0, s: int = 0) -> datetime:
@@ -513,8 +514,10 @@ def test_requests_carry_issue_api(einv_owner: EinvUser, monkeypatch: pytest.Monk
 def test_sweep_only_live_capped_and_no_provider(
     einv_owner: EinvUser, monkeypatch: pytest.MonkeyPatch
 ):
-    """T13 c6、M-5：只掃 live 的公司、每次有上限；沒有加值中心可用時查詢直接結束、不重試。"""
+    """T13 c6、M-5、RR-M3：只掃 live 的公司、每次有上限；沒有設定或金鑰時查詢直接結束、不重試，
+    其他錯誤照常重試。"""
     from src.modules.einvoice.providers import factory
+    from src.modules.einvoice.providers.base import ProviderUnavailable
 
     o = einv_owner
     clk = PinnedClock(monkeypatch, tpe(2026, 11, 5))
@@ -531,9 +534,116 @@ def test_sweep_only_live_capped_and_no_provider(
     monkeypatch.setattr(reconcile, "SWEEP_BATCH", 1)
 
     def missing(*_a: object, **_k: object) -> object:
-        raise RuntimeError("公司沒有電子發票設定（einvoice_setting）")
+        raise ProviderUnavailable("公司沒有電子發票設定（einvoice_setting）")
 
     monkeypatch.setattr(factory, "get_provider", missing)
     sweep(o)
     [job] = o.jobs_of("einvoice.query")
     assert (job["status"], job["attempts"]) == ("done", 1), job
+
+    # 程式錯誤：照常記錄並重試
+    def broken(*_a: object, **_k: object) -> object:
+        raise RuntimeError("程式錯誤")
+
+    monkeypatch.setattr(factory, "get_provider", broken)
+    clk.set(tpe(2026, 11, 5, 11, 40), o)
+    sweep(o)
+    [_done, retried] = o.jobs_of("einvoice.query")
+    assert retried["status"] != "done" and retried["attempts"] == 1
+    assert retried["last_error"]
+
+
+def test_sweep_per_company_fair(
+    einv_owner: EinvUser,
+    erp_app: TestClient,
+    prod_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """T13 RR-I1：每家公司各有額度、查過還沒上傳的往後排；一家公司卡住不會擋住另一家。"""
+    a = einv_owner
+    clk = PinnedClock(monkeypatch, tpe(2026, 11, 5))
+    a.login()
+    company_a = a.ready_einvoice()
+    for _ in range(3):
+        a.sell()
+    b = EinvUser(erp_app.app, prod_engine, "other@example.com")
+    b.ready_einvoice(tax_id=TAX_IDS[2])
+    b.sell()
+    a.run_jobs()
+    original = SimulatedProvider.query
+
+    def stuck_a(self: SimulatedProvider, ref: ProviderRef) -> ProviderStatus:
+        status = original(self, ref)
+        if str(self.company_id) == company_a:  # A 的發票一直查不到上傳
+            return ProviderStatus(found=status.found, number=status.number, uploaded=False)
+        return status
+
+    monkeypatch.setattr(SimulatedProvider, "query", stuck_a)
+    monkeypatch.setattr(reconcile, "SWEEP_PER_COMPANY", 1)
+    monkeypatch.setattr(reconcile, "SWEEP_BATCH", 2)
+
+    def queried() -> dict[str, list[str]]:
+        out: dict[str, list[str]] = {}
+        for job in a.jobs_of("einvoice.query"):
+            out.setdefault(str(job["company_id"]), []).append(job["payload"]["invoice_id"])
+        return out
+
+    slots = [tpe(2026, 11, 5, 11, 10), tpe(2026, 11, 5, 11, 40), tpe(2026, 11, 5, 12, 10)]
+    for when in slots:
+        clk.set(when, a)
+        sweep(a)
+    seen = queried()
+    # A 每個時段一張、輪流查過三張（查過的往後排），B 每個時段都排得到
+    assert len(seen[company_a]) == 3 and len(set(seen[company_a])) == 3
+    company_b = next(c for c in seen if c != company_a)
+    assert len(seen[company_b]) >= 1
+    [b_invoice] = b.rows("SELECT * FROM einvoice WHERE company_id = :c", c=company_b)
+    assert b_invoice["status"] == "stored"
+    assert {
+        r["status"]
+        for r in a.rows("SELECT status FROM einvoice WHERE company_id = :c", c=company_a)
+    } == {"issued"}
+
+
+def test_allowance_confirmed_after_filing(einv_owner: EinvUser, monkeypatch: pytest.MonkeyPatch):
+    """T13 RR-M1：折讓送出後沒有回應，申報之後才查到已開出 → 列為 filed_period_changed。"""
+    from src.modules.einvoice.providers.base import AllowanceRequest, AllowanceResult
+
+    o = einv_owner
+    clk = PinnedClock(monkeypatch, tpe(2026, 11, 5))
+    o.login()
+    company = o.ready_einvoice()
+    _s, rid = o.sell()
+    o.run_jobs()
+    inv = o.invoice_of(rid)
+    original = SimulatedProvider.allowance
+
+    def lost(self: SimulatedProvider, req: AllowanceRequest) -> AllowanceResult:
+        original(self, req)  # 加值中心開出了，回應卻沒有收到
+        raise ProviderError("ambiguous", "SIM_TIMEOUT", "加值中心沒有回應")
+
+    monkeypatch.setattr(SimulatedProvider, "allowance", lost)
+    clk.set(tpe(2026, 11, 6), o)
+    assert o.manual_allowance(inv["id"], 100).status_code == 200
+    o.run_jobs()
+    [row] = o.allowances_of(inv["id"])
+    assert (row["status"], row["needs_query"]) == ("issuing", True)
+    monkeypatch.setattr(SimulatedProvider, "allowance", original)
+    filed_at = tpe(2027, 1, 15)
+    with o.engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO acc_vat_period (company_id, period, cycle, status, result_json,"
+                " filed_on, filed_at, created_at, updated_at) VALUES (:c, '11512', 'bimonthly',"
+                " 'filed', '{}'::jsonb, '2027-01-15', :f, :f, :f)"
+            ),
+            {"c": company, "f": filed_at},
+        )
+    clk.set(tpe(2027, 1, 20), o)
+    o.make_due()
+    o.run_jobs()
+    [row] = o.allowances_of(inv["id"])
+    assert row["status"] == "issued" and row["recorded_at"] is not None
+    [item] = [i for i in attention(o)["items"] if i["code"] == "filed_period_changed"]
+    assert (item["invoice_id"], item["allowance_id"]) == (str(inv["id"]), str(row["id"]))
+    assert item["title"].startswith(f"折讓單 {row['allowance_number']}（發票 {inv['number']}）")

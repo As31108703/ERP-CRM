@@ -35,7 +35,9 @@
   單據（同 `refresh`），沒有時用結算單據現在的內容；再建一張新的草稿（`build_from_content`，同
   `accept`）並更新平台加值中心的提醒（同 `refresh`）。這個月還有有效的發票或草稿 → 409
   `invoice_status`（改用 `refresh` 或折讓）；沒有作廢的發票、撥款資料也沒有更新 → 409
-  `draft_up_to_date`；新內容沒有要由系統開的金額時只更新提醒。發票請求本身不改（只能新增）。
+  `draft_up_to_date`；新內容沒有要由系統開的金額時只更新提醒，並把請求標為 `done`（沒有號碼；
+  RR-M2，需要處理清單不再列「已作廢」）。請求的內容不改（只能新增，只有狀態可以更新）；狀態是
+  `done` 而沒有號碼的請求，撥款資料再更新時仍可重建。
 - `reminders(db, company_id, status)`：`GET /platform-reminders` 的資料，`text` 為「請到{平台}加值
   中心開立『{label}』{amount:,} 元的發票給{平台}，開完後在這裡登錄號碼」（平台名稱見
   `platforms`）。
@@ -429,7 +431,9 @@ def rebuild(ctx: CommandContext, request_id: int) -> str:
         )
         .with_for_update()
     ).scalar_one_or_none()
-    if request is None or request.status != "accepted":
+    if request is None or not (
+        request.status == "accepted" or (request.status == "done" and request.invoice_no is None)
+    ):
         raise Problem(404, "doc_missing", MSG_NO_REQUEST)
     invs = list(
         ctx.db.execute(
@@ -446,7 +450,7 @@ def rebuild(ctx: CommandContext, request_id: int) -> str:
         raise Problem(404, "doc_missing", MSG_NO_SETTLEMENT)
     statement = channel_settlement.newer_statement(ctx.db, row)
     voided = any(inv.status == "voided" for inv in invs)
-    if statement is None and not voided:
+    if statement is None and (not voided or request.status == "done"):
         raise Problem(409, "draft_up_to_date", MSG_REBUILD_NOTHING)
     setting = ctx.db.get(EinvoiceSettingRow, company_id)
     if setting is None:
@@ -463,7 +467,16 @@ def rebuild(ctx: CommandContext, request_id: int) -> str:
             ctx, _draft_content(content), setting, source_of(request), draft=True
         )
     result = str(request.id)
-    if built is not None:
+    before = request.status
+    if built is None:
+        # 新內容全部由平台加值中心開立：這個請求不再需要系統開立（RR-M2），標為完成（沒有號碼）。
+        # 之後撥款資料又更新時，需要處理清單仍會列出、可以再重建。
+        request.status = "done"
+        request.invoice_no = None
+        request.invoice_date = None
+        ctx.db.add(request)
+        ctx.db.flush()
+    else:
         invoice, lines = built
         if content.get("statement_key"):
             invoice.remark = DRAFT_REMARK.format(statement_key=content["statement_key"])
@@ -479,6 +492,11 @@ def rebuild(ctx: CommandContext, request_id: int) -> str:
             "rebuilt_request_id": request.id,
             "total_amount": built[0].total_amount if built is not None else 0,
             "refreshed_from_statement_id": str(statement.id) if statement is not None else None,
+            **(
+                {"request_status": {"from": before, "to": request.status}}
+                if before != request.status
+                else {}
+            ),
         },
     )
     return result
