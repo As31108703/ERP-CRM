@@ -1,12 +1,16 @@
 """手動開立、重新送出與修正被退回的發票（Task 7）。"""
 
+from datetime import UTC, datetime
+
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine
+from sqlalchemy import Engine, text
+from sqlalchemy.exc import IntegrityError
 
+from src.core import clock
 from src.modules.einvoice.providers.base import IssueRequest, IssueResult, ProviderError
 from src.modules.einvoice.providers.simulated import SimulatedProvider
-from tests.erp.einvoice.helpers import EINV, EinvUser
+from tests.erp.einvoice.helpers import EINV, EinvUser, PinnedClock
 from tests.erp.helpers import add_member
 from tests.prod_helpers import error
 
@@ -209,3 +213,104 @@ def test_b2b_delivery_checked_when_building(einv_owner: EinvUser):
     assert (fixed["status"], fixed["buyer_email"]) == ("issued", "ap@example.com")
     [row] = o.rows("SELECT invoice_no FROM sal_shipment WHERE id = :s", s=shipment)
     assert row["invoice_no"] == fixed["number"]
+
+
+def test_number_unique_per_period(
+    einv_owner: EinvUser, prod_engine: Engine, monkeypatch: pytest.MonkeyPatch
+):
+    """裁定 T7-c1：字軌號碼每期重新分配，同一個號碼在不同期別可以再用；同一期別仍然擋下。"""
+    o = einv_owner
+    clk = PinnedClock(monkeypatch, datetime(2026, 9, 15, 2, 0, tzinfo=UTC))
+    o.login()
+    o.ready_einvoice()
+    sep = o.create_doc(INVOICES, _manual(o))
+    o.run_jobs()
+    clk.set(datetime(2026, 11, 20, 2, 0, tzinfo=UTC), o)
+    nov = o.create_doc(INVOICES, _manual(o))
+    o.run_jobs()
+    first, second = o.invoice(sep), o.invoice(nov)
+    assert (first["period"], second["period"]) == ("11510", "11512")
+    assert first["number"] == second["number"] == "ZZ00000000"
+    assert second["status"] == "issued"
+
+    def same_number(self: SimulatedProvider, req: IssueRequest) -> IssueResult:
+        return IssueResult("ZZ00000000", "1234", clock.utcnow())
+
+    monkeypatch.setattr(SimulatedProvider, "issue", same_number)
+    third = o.create_doc(INVOICES, _manual(o))
+    o.run_jobs()
+    inv = o.invoice(third)
+    assert (inv["status"], inv["last_error_code"], inv["number"]) == (
+        "rejected",
+        "duplicate_number",
+        None,
+    )
+    # 資料庫的唯一鍵也是（公司, 期別, 號碼）
+    with pytest.raises(IntegrityError), prod_engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE einvoice SET number = 'ZZ00000000', random_number = '1234', "
+                "issued_at = now(), period = '11512', status = 'issued' WHERE id = :i"
+            ),
+            {"i": third},
+        )
+
+
+def test_maybe_issued_cannot_be_edited(einv_owner: EinvUser, monkeypatch: pytest.MonkeyPatch):
+    """修正回合 1 I-1：`duplicate_number`（加值中心可能已開出）不能改欄位，只能原樣重新送出，
+    送出工作先查詢。"""
+    o = einv_owner
+    o.ready_einvoice()
+    _s1, rid1 = o.sell()
+    o.run_jobs()
+    taken = o.invoice_of(rid1)["number"]
+    original = SimulatedProvider.issue
+    same = {"on": True}
+
+    def maybe_same(self: SimulatedProvider, req: IssueRequest) -> IssueResult:
+        if same["on"]:
+            return IssueResult(taken, "1234", clock.utcnow())
+        return original(self, req)
+
+    monkeypatch.setattr(SimulatedProvider, "issue", maybe_same)
+    _s2, rid2 = o.sell()
+    o.run_jobs()
+    inv = o.invoice_of(rid2)
+    assert (inv["status"], inv["last_error_code"], inv["needs_query"]) == (
+        "rejected",
+        "duplicate_number",
+        True,
+    )
+    actions = o.ok(o.get(f"{INVOICES}/{inv['id']}"))["actions"]
+    assert (actions["fix"], actions["retry"]) == (False, True)
+    path = f"{INVOICES}/{inv['id']}"
+    res = o.patch(path, {"buyer_name": "丙"}, record_version=inv["row_version"])
+    assert error(res) == (409, "invoice_not_fixable")
+    assert "可能已在加值中心開出" in res.json()["error"]["message"]
+    same["on"] = False
+    res = o.post(f"{path}/retry", {}, record_version=inv["row_version"])
+    assert res.status_code == 200, res.text
+    assert o.invoice(inv["id"])["status"] == "queued"
+    o.run_jobs()
+    done = o.invoice(inv["id"])
+    assert done["status"] == "issued" and done["number"] != taken
+
+
+def test_fix_keeps_paper_request(einv_owner: EinvUser):
+    """裁定 T7-c4：修正時依發票自己的列印註記判斷交付方式：要紙本的有統編發票，拿掉地址後
+    即使有 Email 也不行。"""
+    o = einv_owner
+    o.ready_einvoice()
+    buyer = {"name": "乙公司", "address": "臺北市信義路 1 號", "email": "ap@example.com"}
+    _s, rid = o.sell(buyer_tax_id="00000000", buyer=buyer, want_paper=True)
+    o.run_jobs()
+    inv = o.invoice_of(rid)
+    assert (inv["status"], inv["print_mark"]) == ("rejected", True)
+    path = f"{INVOICES}/{inv['id']}"
+    res = o.patch(
+        path, {"buyer_tax_id": "12345675", "buyer_address": None}, record_version=inv["row_version"]
+    )
+    assert error(res) == (422, "b2b_delivery_missing")
+    res = o.patch(path, {"buyer_tax_id": "12345675"}, record_version=inv["row_version"])
+    assert res.status_code == 200, res.text
+    assert o.invoice(inv["id"])["print_mark"] is True

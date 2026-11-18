@@ -11,9 +11,10 @@
   送出）、回 `"query"`；否則改成
   `issuing`、`attempts + 1`、`needs_query = true`，回 `"send"`。
 - `record_issued`：寫號碼、隨機碼、`issued_at`、期別（開立日）、以 `issued_at` 重算存證期限、
-  作廢期限；寫事件 `invoice.issued` 並排入回呼子專案 2 的 `einvoice.callback`。號碼已用在另一張
-  有效發票時不寫號碼、`last_error_code = "duplicate_number"`、改為 `rejected` 等人處理，不發事件
-  （`needs_query` 留著，之後重送一律先查詢）。開出號碼後處理等待這張發票的退回
+  作廢期限；寫事件 `invoice.issued` 並排入回呼子專案 2 的 `einvoice.callback`。號碼已用在
+  同一期別的另一張有效發票時（號碼在公司＋期別內唯一，裁定 T7-c1）不寫號碼、
+  `last_error_code = "duplicate_number"`、改為 `rejected` 等人處理，不發事件（`needs_query` 留著，
+  之後重送一律先查詢）。開出號碼後處理等待這張發票的退回
   （`adjustments.process_waiting`，Task 5）。
 - `record_failure`：`retryable` → 回到 `queued`、`needs_query = false`（工作退避重試；從查詢段
   開始的這次保留 `needs_query = true`）；
@@ -163,11 +164,13 @@ def begin(ctx: CommandContext, invoice_id: uuid.UUID, generation: int) -> str:
 # --- 結果段 -------------------------------------------------------------------------------
 
 
-def _number_taken(ctx: CommandContext, inv: EinvoiceRow, number: str) -> bool:
+def _number_taken(ctx: CommandContext, inv: EinvoiceRow, number: str, period: str) -> bool:
+    """同一期別已有另一張有效發票用了這個號碼（號碼在公司＋期別內唯一，裁定 T7-c1）。"""
     other = ctx.db.execute(
         select(EinvoiceRow.id)
         .where(
             EinvoiceRow.company_id == inv.company_id,
+            EinvoiceRow.period == period,
             EinvoiceRow.number == number,
             EinvoiceRow.id != inv.id,
             EinvoiceRow.status != "withdrawn",
@@ -178,15 +181,15 @@ def _number_taken(ctx: CommandContext, inv: EinvoiceRow, number: str) -> bool:
 
 
 def record_issued(ctx: CommandContext, inv: EinvoiceRow, result: IssueResult) -> None:
-    if _number_taken(ctx, inv, result.number):
+    issued_on = taipei_date(result.issued_at)
+    period = invoice_period(issued_on)
+    if _number_taken(ctx, inv, result.number, period):
         inv.status = "rejected"
         inv.last_error_code = "duplicate_number"
         inv.last_error_message = MSG_DUPLICATE.format(number=result.number)
         touch(ctx, inv)
         ctx.db.flush()
         return
-    issued_on = taipei_date(result.issued_at)
-    period = invoice_period(issued_on)
     inv.number = result.number
     inv.random_number = result.random_number
     inv.issued_at = result.issued_at

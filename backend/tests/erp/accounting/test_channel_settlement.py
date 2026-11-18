@@ -10,7 +10,7 @@ from sqlalchemy import Engine, text
 from sqlmodel import Session
 
 from src.config.settings import Settings
-from src.modules.erp.accounting.recon import channel_settlement
+from src.modules.erp.accounting.recon import channel_settlement, payouts
 from tests.erp.accounting.closing_helpers import NOV, month, pin_clock, setup_books, step
 from tests.erp.accounting.helpers import CHANNEL_SETTLEMENTS, AccUser, channel_shipments
 from tests.erp.helpers import CHANNELS, erp_ctx
@@ -311,3 +311,13 @@ def test_newer_statement_and_refresh(
         assert channel_settlement.newer_statement(db, settlement) is None
     [request] = _requests(prod_engine)
     assert request["content"]["total"] == 1050
+    # 別的月份的撥款資料不能拿來更新這份結算單據（修正回合 1 M-5）
+    dec = _monthly(momo, "H101-202612", [], [("代收金額", 500, "system")])
+    dec.update(period_from="2026-12-01", period_to="2026-12-31")
+    dec_id = owner.ingest_payout(dec)
+    with erp_ctx(prod_engine, prod_settings, company, commit=False) as ctx:
+        settlement = channel_settlement.get(ctx.db, uuid.UUID(company), row["id"])
+        assert settlement is not None
+        statement = payouts.load(ctx.db, uuid.UUID(company), dec_id)
+        with pytest.raises(ValueError):
+            channel_settlement.refresh(ctx, settlement, statement)

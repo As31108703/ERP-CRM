@@ -13,12 +13,15 @@
   - `void`：`mode = "void"`（可以作廢）、`"allowance"`（跨期或已有折讓：系統改開全額折讓單，
     `explanation` 是 `adjust.can_void` 的原因）或 None（來自出貨單要開退回單、訂金已扣抵、
     還沒開立或已經全額折讓）；`allowed` 是角色可以作廢而且 `mode` 不是 None。
-  - `cancel_reissue`、`allowance {allowed, remaining}`、`retry`、`fix`、`issue_draft`、
+  - `cancel_reissue`、`allowance {allowed, remaining}`、`retry`（`manual.may_retry`）、`fix`
+    （`manual.may_fix`：可能已開出的不能改欄位）、`issue_draft`（草稿沒有建立時的問題、撥款
+    資料也沒有更新）、
     `refresh_draft`（彙總發票草稿有更新的撥款資料，裁定 R-34）、`proof_pdf`（有統編、已開出）。
   - 折讓的 `actions`：`void`（作廢折讓）、`resolve_issue`（送出沒有確定結果，等人確認是否已
     開立）、`resolve_void`（作廢沒有確定結果，等人確認是否已作廢）。
 - `verify(ctx, kind, code)`：先檢查格式（手機條碼 8 碼、以 `/` 開頭；捐贈碼 3 到 7 位數字），
-  格式不對直接回 `valid: false` 與說明，**不呼叫加值中心**；格式對才問加值中心。加值中心無法
+  格式不對直接回 `valid: false` 與說明，**不呼叫加值中心**；格式對才問加值中心（先讀完設定與
+  金鑰、結束讀取交易，呼叫期間不占資料庫連線）。加值中心無法
   回答（還沒設定、連線失敗）時 `valid: null`，送出時仍會再檢查。
 """
 
@@ -34,7 +37,7 @@ from sqlmodel import Session, select
 
 from src.core import clock
 from src.core.problem import Problem
-from src.modules.einvoice import adjust, api, drafts
+from src.modules.einvoice import adjust, api, drafts, manual
 from src.modules.einvoice.allowances import (
     ISSUED_STATUSES,
     unconfirmed,
@@ -50,7 +53,6 @@ from src.modules.einvoice.entity import (
     EinvoiceSettingRow,
     EinvoiceVoidRow,
 )
-from src.modules.einvoice.manual import NOT_FIXABLE
 from src.modules.einvoice.periods import TAIPEI, invoice_period, period_range, taipei_date
 from src.modules.einvoice.providers import factory
 from src.modules.einvoice.providers.base import ProviderError
@@ -357,14 +359,13 @@ def actions(ctx: CommandContext, inv: EinvoiceRow, refreshable: bool) -> dict[st
             and remaining > 0,
             "remaining": remaining,
         },
-        "retry": routes.may_run(ctx, "einvoice.retry")
-        and inv.status == "queued"
-        and inv.last_error_code is not None
-        and inv.held_reason is None,
-        "fix": routes.may_run(ctx, "einvoice.fix_rejected")
-        and inv.status == "rejected"
-        and inv.last_error_code not in NOT_FIXABLE,
-        "issue_draft": routes.may_run(ctx, "einvoice.draft.issue") and inv.status == "draft",
+        "retry": routes.may_run(ctx, "einvoice.retry") and manual.may_retry(inv),
+        "fix": routes.may_run(ctx, "einvoice.fix_rejected") and manual.may_fix(inv),
+        # 草稿建立時就有的問題（例如負數明細）確認一定 422；撥款資料已更新的要先更新草稿
+        "issue_draft": routes.may_run(ctx, "einvoice.draft.issue")
+        and inv.status == "draft"
+        and inv.last_error_code is None
+        and not refreshable,
         "refresh_draft": routes.may_run(ctx, "einvoice.draft.refresh") and refreshable,
         "proof_pdf": inv.kind == "b2b" and inv.number is not None and issued,
     }
@@ -459,6 +460,8 @@ def detail(ctx: CommandContext, rid: str) -> dict[str, Any]:
     ).scalars()
     refreshable = _refreshable(ctx, inv)
     warnings = [{"code": "settlement_outdated", "label": MSG_REFRESH}] if refreshable else []
+    if inv.status == "draft" and inv.last_error_code and inv.last_error_message:
+        warnings.append({"code": inv.last_error_code, "label": inv.last_error_message})
     return {
         **item_out(ctx, inv, adjust.allowed_total(db, inv.id)),
         "kind": inv.kind,
@@ -520,6 +523,11 @@ def verify(ctx: CommandContext, kind: str, code: str) -> dict[str, Any]:
     environment = "live" if setting.status == LIVE else "test"
     try:
         provider = factory.get_provider(ctx.settings, ctx.db, company_id, environment=environment)
+    except RuntimeError:
+        return {"valid": None, "message": MSG_NOT_SET_UP}
+    # 讀完設定與金鑰就結束讀取交易、交還連線，呼叫加值中心時不占著資料庫（修正回合 1 M-7）
+    ctx.db.rollback()
+    try:
         valid = provider.verify_mobile_barcode(code) if mobile else provider.verify_love_code(code)
     except ProviderError:
         return {"valid": None, "message": MSG_UNAVAILABLE}

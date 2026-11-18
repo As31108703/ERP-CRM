@@ -208,6 +208,10 @@ def test_refresh_draft_after_redo(einv_owner: EinvUser):
     assert {"code": "settlement_outdated", "label": detail["warnings"][0]["label"]} in detail[
         "warnings"
     ]
+    # 撥款資料已更新：要先更新草稿才能確認開立（修正回合 1 M-1）
+    assert detail["actions"]["issue_draft"] is False
+    res = _issue_draft(o, draft["id"], {**BUYER, "buyer_tax_id": "12345675"})
+    assert error(res) == (409, "settlement_outdated")
     res = o.post(path, {}, record_version=draft["row_version"])
     assert res.status_code == 200, res.text
     fresh = o.invoice(draft["id"])
@@ -237,3 +241,100 @@ def test_refresh_draft_after_redo(einv_owner: EinvUser):
     assert res.status_code == 200, res.text
     res = o.post(path, {}, record_version=o.invoice(draft["id"])["row_version"])
     assert error(res) == (409, "invoice_status")
+
+
+def test_refresh_keeps_reminders_with_same_label(einv_owner: EinvUser):
+    """修正回合 1 M-3：同名的平台加值中心項目各自一筆提醒，更新草稿時依（名稱, 同名序號）對應。"""
+    o = einv_owner
+    _v1, draft = _momo_draft(
+        o,
+        [
+            ("代收金額", 1050, "system"),
+            ("點數", 100, "platform_value_center"),
+            ("點數", 200, "platform_value_center"),
+        ],
+    )
+    rows = o.rows("SELECT label, amount FROM einvoice_platform_reminder ORDER BY amount")
+    assert [(r["label"], r["amount"]) for r in rows] == [("點數", 100), ("點數", 200)]
+    momo = _request(o)["content"]["channel_account_id"]
+    split = [
+        ("代收金額", 1050, "system"),
+        ("點數", 150, "platform_value_center"),
+        ("點數", 200, "platform_value_center"),
+        ("點數", 50, "platform_value_center"),
+    ]
+    v2 = o.ingest_payout(_monthly(momo, "H101-202611", split))
+    assert o.payout_verb(v2, "redo", {}).status_code == 200
+    res = o.post(f"{INVOICES}/{draft['id']}/refresh-draft", {}, record_version=draft["row_version"])
+    assert res.status_code == 200, res.text
+    items = o.ok(o.get(f"{EINV}/platform-reminders"))["items"]
+    assert sorted(i["amount"] for i in items) == [50, 150, 200]
+    assert len(o.rows("SELECT id FROM einvoice_platform_reminder")) == 3
+
+
+def test_platform_invoice_void_and_reissue_callbacks(einv_owner: EinvUser):
+    """裁定 T7-c3：作廢彙總發票回呼子專案 2 清掉請求的號碼；註銷重開時舊號碼的作廢回呼不會蓋掉
+    新號碼（不論先後）。修正回合 1 I-2：被退回的彙總發票不能拿掉統編。"""
+    o = einv_owner
+    _v1, draft = _momo_draft(o, [("代收金額", 1050, "system")])
+    # 統編 00000000：模擬加值中心退回 → 修正時不能拿掉統編
+    res = _issue_draft(o, draft["id"], {**BUYER, "buyer_tax_id": "00000000"})
+    assert res.status_code == 200, res.text
+    o.run_jobs()
+    rejected = o.invoice(draft["id"])
+    assert rejected["status"] == "rejected"
+    path = f"{INVOICES}/{draft['id']}"
+    res = o.patch(path, {"buyer_tax_id": None}, record_version=rejected["row_version"])
+    assert error(res) == (422, "draft_buyer_required")
+    res = o.patch(path, {"buyer_tax_id": "12345675"}, record_version=rejected["row_version"])
+    assert res.status_code == 200, res.text
+    o.run_jobs()
+    issued = o.invoice(draft["id"])
+    assert issued["status"] == "issued"
+    request = _request(o)
+    assert (request["status"], request["invoice_no"]) == ("done", issued["number"])
+
+    # 註銷重開：新號碼開出後，舊號碼的作廢回呼不清掉新號碼
+    res = o.cancel_reissue(
+        draft["id"],
+        {"reason": "名稱打錯", "buyer_contacted": True, "corrections": {"buyer_name": "平台"}},
+    )
+    assert res.status_code == 200, res.text
+    o.run_jobs()
+    new = o.invoice(o.invoice(draft["id"])["reissued_to_id"])
+    assert new["status"] == "issued" and new["number"] != issued["number"]
+    request = _request(o)
+    assert (request["status"], request["invoice_no"]) == ("done", new["number"])
+    _late_voided(o, request["id"], issued["number"])
+    assert _request(o)["invoice_no"] == new["number"]
+
+    # 作廢：請求回到已接手、沒有號碼
+    res = o.void_invoice(new["id"], {"reason": "開錯月份", "buyer_contacted": True})
+    assert res.status_code == 200, res.text
+    o.run_jobs()
+    assert o.invoice(new["id"])["status"] == "voided"
+    request = _request(o)
+    assert (request["status"], request["invoice_no"], request["invoice_date"]) == (
+        "accepted",
+        None,
+        None,
+    )
+
+
+def _late_voided(o: EinvUser, request_id: int, number: str) -> None:
+    """以系統身分晚到的 `sales.invoice_voided` 回呼（與背景工作相同的命令）。"""
+    import uuid as _uuid
+
+    from src.modules.einvoice import jobs as einv_jobs
+    from src.platform import pipeline
+
+    assert o.company_id is not None
+    pipeline.run_system(
+        o.engine,
+        o.app_settings,
+        company_id=_uuid.UUID(o.company_id),
+        action="sales.invoice_voided",
+        handler=einv_jobs._callback_handler("voided"),
+        payload={"request_id": request_id, "invoice_no": number},
+        key=_uuid.uuid4().hex,
+    )

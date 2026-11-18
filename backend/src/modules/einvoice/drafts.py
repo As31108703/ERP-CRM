@@ -17,15 +17,17 @@
   `invoice_status`）；沒有統編 → 422 `draft_buyer_required`；統編檢查碼不對 → 422
   `buyer_tax_id_invalid`；設定不是 `live` → 409 `einvoice_not_live`；有統編的發票要有買方名稱與
   地址或 Email（`b2b_delivery_missing`，與組發票時同一個規則）；草稿建立時就有的問題（例如負數
-  明細）→ 422 那個代碼。通過後 `queued` 並排入（使用者明確確認，`auto_issue` 暫停不影響）。
+  明細）→ 422 那個代碼；撥款資料已更新、草稿可以更新時 → 409 `settlement_outdated`（先更新）。
+  通過後 `queued` 並排入（使用者明確確認，`auto_issue` 暫停不影響）。
 - `refresh(ctx, inv)`（`einvoice.draft.refresh`「依最新撥款資料更新彙總發票草稿」，裁定 R-34）：
   只限 `draft`；以子專案 3 的 `channel_settlement.newer_statement` 找到這個月最新確認入帳、而且
   結算單據需要更正的月結對帳單（沒有 → 409 `draft_up_to_date`），經子專案 3 的
   `channel_settlement.refresh` 更新結算單據並取得新的內容，重建草稿的明細與金額（備註仍是預設值
   時改成新的對帳號碼）。發票請求只能新增、不改；依哪一版撥款資料重建記在結算單據的
   `payout_statement_id`（子專案 3 的資料列本身的欄位）與這個命令的稽核紀錄
-  （`refreshed_from_statement_id`），沒有另外加欄位。提醒：同名項目改成新的金額、新的項目新增；
-  新版沒有的項目金額改成 0（「沒有要開的」，清單不列出），已登錄的提醒不動。
+  （`refreshed_from_statement_id`），沒有另外加欄位。提醒以（項目名稱, 同名序號）決定 id：
+  同一個項目改成新的金額、新的項目新增；新版沒有的項目金額改成 0（「沒有要開的」，清單不列出），
+  已登錄的提醒不動。
   草稿已經開出後要更正，改用折讓或作廢。
 - `reminders(db, company_id, status)`：`GET /platform-reminders` 的資料，`text` 為「請到{平台}加值
   中心開立『{label}』{amount:,} 元的發票給{平台}，開完後在這裡登錄號碼」（平台名稱見
@@ -86,6 +88,9 @@ TEXT_LABELS = {
     "remark": "備註",
 }
 NOTE_NOTHING = "nothing_to_issue"
+# 提醒 id 的命名空間（uuid5；固定值，改了會找不到舊提醒）
+REMINDER_NAMESPACE = uuid.UUID("6f1d3c52-8a0e-4c47-9a53-2f4e6b1d7c90")
+MSG_OUTDATED = "撥款資料已經更新，請先按「依最新撥款資料更新」再確認開立"
 
 
 def not_live() -> Problem:
@@ -122,12 +127,36 @@ def _draft_content(content: dict[str, Any]) -> dict[str, Any]:
     return {**content, "lines": lines, "deposit_applied": []}
 
 
-def _value_center_items(content: dict[str, Any]) -> list[tuple[str, int]]:
-    out: list[tuple[str, int]] = []
+def _value_center_items(content: dict[str, Any]) -> list[tuple[str, int, int]]:
+    """平台加值中心的項目：（項目名稱, 金額, 同名項目中的第幾個）。同名的項目各自一筆提醒
+    （修正回合 1 M-3），以名稱加序號當穩定的鍵。"""
+    out: list[tuple[str, int, int]] = []
+    seen: dict[str, int] = {}
     for split in content.get("invoice_split") or []:
         if split.get("issue_via") == VALUE_CENTER:
-            out.append((str(split["label"]), int(split["amount"])))
+            label = str(split["label"])
+            ordinal = seen.get(label, 0)
+            seen[label] = ordinal + 1
+            out.append((label, int(split["amount"]), ordinal))
     return out
+
+
+def reminder_id(request_id: int, label: str, ordinal: int) -> uuid.UUID:
+    """提醒的 id 由（請求, 項目名稱, 同名序號）決定：更新草稿時找得到同一個項目的提醒。"""
+    return uuid.uuid5(REMINDER_NAMESPACE, f"{request_id}:{ordinal}:{label}")
+
+
+def _reminder(request_id: int, company_id: uuid.UUID, item: tuple[str, int, int], now: Any) -> Any:
+    label, amount, ordinal = item
+    return EinvoicePlatformReminderRow(
+        id=reminder_id(request_id, label, ordinal),
+        company_id=company_id,
+        request_id=request_id,
+        label=label,
+        amount=amount,
+        status="open",
+        created_at=now,
+    )
 
 
 def _accepted(ctx: CommandContext, request_id: int) -> bool:
@@ -164,18 +193,9 @@ def accept(
     if _accepted(ctx, request.id):
         return AcceptResult(True)
     content = request.content
-    for label, amount in _value_center_items(content):
-        if amount > 0:
-            ctx.db.add(
-                EinvoicePlatformReminderRow(
-                    company_id=request.company_id,
-                    request_id=request.id,
-                    label=label,
-                    amount=amount,
-                    status="open",
-                    created_at=ctx.now,
-                )
-            )
+    for item in _value_center_items(content):
+        if item[1] > 0:
+            ctx.db.add(_reminder(request.id, request.company_id, item, ctx.now))
     ctx.db.flush()
     if not content.get("lines"):
         return AcceptResult(True, NOTE_NOTHING)
@@ -213,6 +233,9 @@ def issue(ctx: CommandContext, inv: EinvoiceRow, body: dict[str, Any]) -> None:
     if not set(body) <= ISSUE_KEYS:
         raise Problem(422, "payload_invalid", "欄位不正確")
     _require_draft(inv)
+    if refreshable(ctx, inv):
+        # 撥款資料已經更新：先更新草稿，避免開出舊金額（修正回合 1 M-1）
+        raise Problem(409, "settlement_outdated", MSG_OUTDATED)
     raw_tax_id = body.get("buyer_tax_id")
     if raw_tax_id is not None and not isinstance(raw_tax_id, str):
         raise Problem(422, "payload_invalid", "買方統編的格式不正確")
@@ -342,7 +365,11 @@ def refresh(ctx: CommandContext, inv: EinvoiceRow) -> None:
 
 
 def _refresh_reminders(ctx: CommandContext, inv: EinvoiceRow, content: dict[str, Any]) -> None:
-    items = dict(_value_center_items(content))
+    assert inv.request_id is not None
+    items = {
+        reminder_id(inv.request_id, label, ordinal): (label, amount, ordinal)
+        for label, amount, ordinal in _value_center_items(content)
+    }
     rows = list(
         ctx.db.execute(
             select(EinvoicePlatformReminderRow)
@@ -350,28 +377,20 @@ def _refresh_reminders(ctx: CommandContext, inv: EinvoiceRow, content: dict[str,
                 EinvoicePlatformReminderRow.company_id == inv.company_id,
                 EinvoicePlatformReminderRow.request_id == inv.request_id,
             )
-            .order_by(EinvoicePlatformReminderRow.created_at, EinvoicePlatformReminderRow.id)  # type: ignore[arg-type]
+            .order_by(EinvoicePlatformReminderRow.id)  # type: ignore[arg-type]
             .with_for_update()
         ).scalars()
     )
-    seen = {row.label for row in rows}
+    existing = {row.id for row in rows}
     for row in rows:
         if row.status != "open":
             continue
-        row.amount = max(items.get(row.label, 0), 0)
+        item = items.get(row.id)
+        row.amount = max(item[1], 0) if item is not None else 0
         ctx.db.add(row)
-    for label, amount in items.items():
-        if label not in seen and amount > 0:
-            ctx.db.add(
-                EinvoicePlatformReminderRow(
-                    company_id=inv.company_id,
-                    request_id=inv.request_id,
-                    label=label,
-                    amount=amount,
-                    status="open",
-                    created_at=ctx.now,
-                )
-            )
+    for rid, item in items.items():
+        if rid not in existing and item[1] > 0:
+            ctx.db.add(_reminder(inv.request_id, inv.company_id, item, ctx.now))
     ctx.db.flush()
 
 

@@ -12,7 +12,8 @@
 - `voided`：`deposit` 寫 `sales.deposit_invoice_voided`（`reverses_event_id` 指回尚未沖回的
   `sales.deposit_invoiced`，payload 同開立、`invoice_no` 是被作廢的號碼）並清除訂金的發票號碼、
   狀態回到 `requested`；`sale` 只在出貨單記 `invoice_voided_at`，不寫事件。作廢的號碼不是目前的
-  號碼（例如註銷重開後才收到舊號碼的作廢）時不做任何事。作廢事件的 `occurred_on` 是作廢當天
+  號碼（例如註銷重開後才收到舊號碼的作廢）時不做任何事；`platform_periodic` 在號碼相同時清掉請求的
+  號碼與日期、狀態回到 `accepted`。作廢事件的 `occurred_on` 是作廢當天
   （台北日期）。
 - `adjusted`：寫回退回單的 `adjustment_result`（`voided|allowance`）、號碼與日期；請求
   `status = done`。
@@ -191,6 +192,14 @@ def voided(ctx: CommandContext, request_id: int, invoice_no: str) -> str:
             dep.status = deposits.REQUESTED
             ctx.db.add(dep)
         target = ("sales_order", order.id)
+    elif request.kind == "platform_periodic":
+        # 通路彙總發票作廢（子專案 4 Task 7，裁定 T7-c3）：號碼仍是被作廢的那張時才清掉，
+        # 註銷重開後才到的舊號碼作廢不會蓋掉新號碼；請求回到已接手（還沒有有效發票）
+        if request.invoice_no == number:
+            request.status = "accepted"
+            request.invoice_no, request.invoice_date = None, None
+            ctx.db.add(request)
+        target = ("channel_settlement", request.source_id)
     else:
         raise _wrong_kind()
     ctx.db.flush()

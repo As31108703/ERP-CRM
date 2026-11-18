@@ -412,9 +412,15 @@ def _locked_allowance(
     return inv, locked
 
 
-def _not_future(ctx: CommandContext, day: date, earliest: datetime | None, what: str) -> None:
-    if day > taipei_date(ctx.now) or (earliest is not None and day < taipei_date(earliest)):
-        raise _invalid(f"{what}要在開立日之後、不晚於今天")
+def _check_day(
+    ctx: CommandContext, day: date, earliest: list[datetime | None], what: str, since: str
+) -> None:
+    """人工確認的日期（修正回合 1 M-6）：不晚於今天、不早於 `earliest`（折讓建立或送出作廢的
+    時候），而且不能落在已結帳的月份或已申報的營業稅期。"""
+    bounds = [taipei_date(e) for e in earliest if e is not None]
+    if day > taipei_date(ctx.now) or (bounds and day < max(bounds)):
+        raise _invalid(f"{what}要在{since}之後、不晚於今天")
+    allowances.check_period_open(ctx, day, what)
 
 
 def resolve_allowance(
@@ -434,7 +440,7 @@ def resolve_allowance(
         if _PROVIDER_NO_RE.fullmatch(number) is None:
             raise _invalid("請填加值中心的折讓單號（英數字，40 字以內）")
         day = _day(body.get("issued_on"), "折讓日期")
-        _not_future(ctx, day, inv.issued_at, "折讓日期")
+        _check_day(ctx, day, [inv.issued_at, row.created_at], "折讓日期", "折讓單建立")
         issued_at = datetime.combine(day, time(), tzinfo=TAIPEI)
     allowances.resolve_issue(
         ctx,
@@ -460,7 +466,8 @@ def resolve_allowance_void(
     voided_on: date | None = None
     if outcome == allowances.RESOLVE_VOIDED:
         voided_on = _day(body.get("voided_on"), "作廢日期")
-        _not_future(ctx, voided_on, row.issued_at, "作廢日期")
+        requested = allowances.void_requested_at(ctx.db, row)
+        _check_day(ctx, voided_on, [row.issued_at, requested], "作廢日期", "送出作廢")
     allowances.resolve_void(ctx, row, outcome=outcome, reason=reason, voided_on=voided_on)
     return str(row.id)
 

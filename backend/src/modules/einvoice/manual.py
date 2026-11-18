@@ -8,17 +8,20 @@
   `rejected` 發票——使用者正在畫面上，可以馬上改。`source_kind = "manual"`、`source_id = NULL`、
   沒有請求；載具號碼以 `secretbox`（`CARRIER_ID`）加密後才存。使用者明確要開，所以不看
   `auto_issue`（暫停自動開立只影響出貨），建立後 `queued` 並排入。命令結果是發票 id。
-- `retry(ctx, inv)`（`einvoice.retry`「重新送出發票」）：只限 `queued`、有失敗紀錄
-  （`last_error_code`）而且沒有被暫停（`held_reason`），否則 409 `invoice_status`。
+- `retry(ctx, inv)`（`einvoice.retry`「重新送出發票」）：`queued`、有失敗紀錄
+  （`last_error_code`）而且沒有被暫停（`held_reason`）；或 `rejected` 但 `needs_query`（可能已在
+  加值中心開出，例如 `duplicate_number`：原樣改回 `queued`，下一次先查詢，修正回合 1 I-1）。
+  其他 409 `invoice_status`。
   `send_generation + 1` 後排入（舊世代還在退避的工作在開始段直接結束）；`needs_query` 不動，
   上一次可能已經開出時仍會先查詢。
 - `fix_rejected(ctx, inv, body)`（`einvoice.fix_rejected`「修正被退回的發票」）：只限 `rejected`，
-  否則 409 `invoice_status`；來源單據的金額問題（負數明細、零稅率與其他稅別混在一起）改不了，
-  409 `invoice_not_fixable` 請回到來源單據。套用更正的欄位後以 `request_mapping` 的規則重新
-  檢查（統編、零稅率原因、B2C 交付方式、有統編的交付方式），不通過 422（退回代碼）。有沒有統編
-  改變時發票種類跟著改，金額與明細依新的種類重算（B2C 含稅、B2B 未稅）。通過後 `queued`，
+  否則 409 `invoice_status`；`needs_query`（可能已開出）時不能改欄位（409 `invoice_not_fixable`），
+  空的 body 等同重新送出；通路彙總發票不能拿掉統編（422 `draft_buyer_required`）；交付方式依發票
+  自己的列印註記重新判斷（裁定 T7-c4）；來源單據的金額問題（負數明細、零稅率與其他稅別混在
+  一起）改不了，409 `invoice_not_fixable` 請回到來源單據。套用更正的欄位後以 `request_mapping`
+  的規則重新檢查（統編、零稅率原因、B2C 交付方式、有統編的交付方式），不通過 422（退回代碼）。
+  有沒有統編改變時發票種類跟著改，金額與明細依新的種類重算（B2C 含稅、B2B 未稅）。通過後 `queued`，
   `held_reason` 照公司設定（設定不是 live 時先暫停，啟用後送出），沒有暫停就排入。
-  `needs_query` 不動：`duplicate_number` 之類可能已在加值中心開出的發票，下一次一樣先查詢。
 """
 
 from decimal import Decimal, InvalidOperation
@@ -91,6 +94,11 @@ MSG_NOT_LIVE = "電子發票還沒啟用，請先完成『電子發票設定』"
 MSG_RETRY = "只有等待重新送出、而且送出失敗過的發票可以重新送出"
 MSG_FIX = "只有被退回的發票可以修正"
 MSG_NOT_FIXABLE = "這張發票的問題在來源單據的金額，請回到來源單據修改"
+MSG_MAYBE_ISSUED = (
+    "這張發票可能已在加值中心開出，不能修改內容。請先到加值中心的廠商後台確認，"
+    "再按「重新送出」讓系統查詢結果"
+)
+MSG_PLATFORM_BUYER = "請填入要開給的平台統一編號"
 MSG_LINES = "請至少填一列品項（最多 200 列）"
 
 
@@ -269,17 +277,52 @@ def issue_manual(ctx: CommandContext, body: dict[str, Any]) -> str:
 # --- 重新送出 -----------------------------------------------------------------------------
 
 
+def may_retry(inv: EinvoiceRow) -> bool:
+    """可以重新送出：等待送出、送出失敗過而且沒有被暫停；或被退回但可能已在加值中心開出
+    （`needs_query`，例如 `duplicate_number`）——這種只能原樣重新排入，下一次先查詢。"""
+    if inv.status == "rejected":
+        return inv.needs_query
+    return inv.status == "queued" and inv.last_error_code is not None and inv.held_reason is None
+
+
+def may_fix(inv: EinvoiceRow) -> bool:
+    """可以修正欄位：被退回、確定沒有開出（不是 `needs_query`），問題不在來源單據的金額。"""
+    return (
+        inv.status == "rejected" and not inv.needs_query and inv.last_error_code not in NOT_FIXABLE
+    )
+
+
+def _requeue(ctx: CommandContext, inv: EinvoiceRow) -> None:
+    """被退回、可能已開出的發票原樣重新排入（不改任何欄位；送出工作會先查詢）。"""
+    from src.modules.einvoice.handler import held_reason
+
+    setting = ctx.db.get(EinvoiceSettingRow, inv.company_id)
+    assert setting is not None
+    inv.status = "queued"
+    inv.held_reason = held_reason(setting)
+    issuing.touch(ctx, inv)
+    ctx.db.flush()
+
+
 def retry(ctx: CommandContext, inv: EinvoiceRow) -> None:
     """呼叫端已鎖住發票。"""
-    if inv.status != "queued" or inv.last_error_code is None or inv.held_reason is not None:
+    if not may_retry(inv):
         raise invoice_status(MSG_RETRY)
-    issuing.touch(ctx, inv)
-    issuing.enqueue_issue(ctx, inv)
+    before = inv.status
+    if inv.status == "rejected":
+        _requeue(ctx, inv)
+    else:
+        issuing.touch(ctx, inv)
+    if inv.held_reason is None:
+        issuing.enqueue_issue(ctx, inv)
     audit.note(
         ctx,
         target_kind="einvoice",
         target_id=str(inv.id),
-        changes={"send_generation": inv.send_generation},
+        changes={
+            "status": {"from": before, "to": inv.status},
+            "send_generation": inv.send_generation,
+        },
     )
 
 
@@ -333,6 +376,12 @@ def fix_rejected(ctx: CommandContext, inv: EinvoiceRow, body: dict[str, Any]) ->
     fields = _fix_fields(ctx, body)
     if inv.status != "rejected":
         raise invoice_status(MSG_FIX)
+    if inv.needs_query:
+        # 可能已在加值中心開出（例如 duplicate_number）：改了欄位會和加值中心那張對不上
+        if fields:
+            raise Problem(409, "invoice_not_fixable", MSG_MAYBE_ISSUED)
+        retry(ctx, inv)
+        return
     if inv.last_error_code in NOT_FIXABLE:
         raise Problem(409, "invoice_not_fixable", MSG_NOT_FIXABLE)
     setting = ctx.db.get(EinvoiceSettingRow, inv.company_id)
@@ -355,7 +404,13 @@ def fix_rejected(ctx: CommandContext, inv: EinvoiceRow, body: dict[str, Any]) ->
         merged["npoban"] = None
     if "carrier_type" in fields and merged["carrier_type"] in (None, VENDOR):
         merged["carrier_id_enc"] = None
+    # 交付方式依發票自己的列印註記重新判斷（裁定 T7-c4）；改了載具或捐贈碼時不再要紙本
+    paper = inv.print_mark and not ({"carrier_type", "carrier_id_enc", "npoban"} & set(fields))
+    merged["want_paper"] = paper
     tax_id = merged["buyer_tax_id"]
+    if tax_id is None and inv.request_kind == "platform_periodic":
+        # 通路彙總發票一定開給平台（統編），不能改成開給消費者
+        raise Problem(422, "draft_buyer_required", MSG_PLATFORM_BUYER)
     if tax_id is not None:
         if not _is_tax_id(tax_id):
             raise Problem(422, "buyer_tax_id_invalid", MSG_TAX_ID.format(tax_id=tax_id))
@@ -380,11 +435,11 @@ def fix_rejected(ctx: CommandContext, inv: EinvoiceRow, body: dict[str, Any]) ->
             name=merged["buyer_name"],
             address=merged["buyer_address"],
             email=merged["buyer_email"],
-            paper=False,
+            paper=paper,
         )
         if problem is not None:
             raise _rejected(problem)
-        carrier, print_mark = (None, None, None), False
+        carrier, print_mark = (None, None, None), paper
     before = inv.status
     if kind != inv.kind:
         sales = inv.taxable_net if kind == "b2b" else inv.taxable_net + inv.taxable_tax

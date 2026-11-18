@@ -331,11 +331,12 @@ def refresh(
         .with_for_update()
         .execution_options(populate_existing=True)
     ).scalar_one()
-    if (statement.company_id, statement.channel_account_id) != (
+    if (statement.company_id, statement.channel_account_id, month_of(statement)) != (
         company_id,
         locked.channel_account_id,
+        locked.yyyymm,
     ):
-        raise ValueError("撥款資料不屬於這份結算單據的通路帳號")
+        raise ValueError("撥款資料不屬於這份結算單據的通路帳號與月份")
     channel = payouts.channel_of(ctx.db, company_id, locked.channel_account_id)
     total, splits = expected(statement, payouts.lines_of(ctx.db, company_id, statement.id))
     locked.total = total

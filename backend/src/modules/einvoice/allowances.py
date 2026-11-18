@@ -614,6 +614,43 @@ def void_unconfirmed(row: EinvoiceAllowanceRow) -> bool:
     return row.status in ISSUED_STATUSES and row.last_error_code == VOID_UNCONFIRMED
 
 
+def void_requested_at(db: Any, row: EinvoiceAllowanceRow) -> Any:
+    """這張折讓目前這一次作廢是什麼時候送出的：作廢工作（`dedup_key` 含世代）的建立時間。"""
+    from src.platform.jobs import JobRow
+
+    key = f"{VOID_ALLOWANCE_KIND}:{row.id}:{row.send_generation}"
+    return db.execute(
+        select(JobRow.created_at).where(
+            JobRow.company_id == row.company_id, JobRow.dedup_key == key
+        )
+    ).scalar_one_or_none()
+
+
+def check_period_open(ctx: CommandContext, day: Any, what: str) -> None:
+    """人工確認的日期不能落在已結帳的月份或已申報的營業稅期（公司有啟用會計時；用子專案 3 的
+    檢查）。"""
+    company = ctx.require_workspace()
+    if "accounting" not in (company.modules or []):
+        return
+    from src.modules.erp.accounting import api as acc_api
+    from src.modules.erp.accounting.vat import periods as vat_periods
+
+    if acc_api.period_locked_for_command(ctx.db, company.id, day.strftime("%Y%m")):
+        raise Problem(
+            409,
+            "period_locked",
+            f"{what}所在的 {day.month} 月已經結帳；請改填結帳之後的日期，或請記帳士重新開啟",
+        )
+    period = vat_periods.period_of(day, adjust._vat_cycle(ctx.db, company.id))
+    if vat_periods.is_filed(ctx.db, company.id, period, lock=True):
+        raise Problem(
+            409,
+            "vat_period_filed",
+            f"{what}所在的營業稅期已經申報；請改填申報之後的日期，或請記帳士重新開啟這一期",
+            detail={"vat_period": period},
+        )
+
+
 def resolve_issue(
     ctx: CommandContext,
     inv: EinvoiceRow,

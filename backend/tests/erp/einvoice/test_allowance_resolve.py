@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine
+from sqlalchemy import Engine, text
 
 from src.modules.einvoice.periods import TAIPEI
 from src.modules.einvoice.providers.base import ProviderError, ProviderRef, ProviderStatus
@@ -130,6 +130,8 @@ def test_resolve_unconfirmed_as_not_issued(einv_owner: EinvUser, monkeypatch: py
 
 def test_resolve_void_unconfirmed(einv_owner: EinvUser, monkeypatch: pytest.MonkeyPatch):
     o = einv_owner
+    PinnedClock(monkeypatch, NOV20)
+    o.login()
     o.ready_einvoice()
     _shipment, rid = o.sell([105000])
     o.run_jobs()
@@ -157,12 +159,12 @@ def test_resolve_void_unconfirmed(einv_owner: EinvUser, monkeypatch: pytest.Monk
     # 確認已作廢
     body = {"outcome": "voided", "reason": "綠界後台已作廢"}
     assert error(_resolve(o, first, body, "resolve-void")) == (422, "payload_invalid")
-    res = _resolve(o, first, {**body, "voided_on": "2026-11-18"}, "resolve-void")
+    res = _resolve(o, first, {**body, "voided_on": "2026-11-20"}, "resolve-void")
     assert res.status_code == 200, res.text
     row = o.allowance_row(first)
     assert (row["status"], row["last_error_code"]) == ("voided", None)
     [event] = o.events_of("allowance.voided")
-    assert event["payload"]["allowance_id"] == first and str(event["occurred_on"]) == "2026-11-18"
+    assert event["payload"]["allowance_id"] == first and str(event["occurred_on"]) == "2026-11-20"
     # 確認沒有作廢：回到已開立，可以再作廢一次
     res = _resolve(o, second, {"outcome": "not_voided", "reason": "還沒作廢"}, "resolve-void")
     assert res.status_code == 200, res.text
@@ -176,3 +178,33 @@ def test_resolve_void_unconfirmed(einv_owner: EinvUser, monkeypatch: pytest.Monk
     assert o.void_allowance(second).status_code == 200
     o.run_jobs()
     assert o.allowance_row(second)["status"] == "voided"
+
+
+def test_resolve_date_bounds(einv_owner: EinvUser, monkeypatch: pytest.MonkeyPatch):
+    """修正回合 1 M-6：日期不能早於折讓建立（作廢則是送出作廢）的那天，也不能落在已結帳的月份或
+    已申報的營業稅期。"""
+    o = einv_owner
+    clk = PinnedClock(monkeypatch, NOV20)
+    o.login()
+    o.ready_einvoice()
+    _inv, allowance_id = _unconfirmed(o, monkeypatch, 300)
+    base = {"outcome": "issued", "reason": "後台有", "provider_allowance_no": "A1"}
+    early = _resolve(o, allowance_id, {**base, "issued_on": "2026-11-19"})
+    assert error(early) == (422, "payload_invalid")
+    assert "折讓單建立" in early.json()["error"]["message"]
+    clk.set(datetime(2026, 12, 6, 10, 0, tzinfo=TAIPEI).astimezone(UTC), o)
+    o.lock_period("202611")
+    res = _resolve(o, allowance_id, {**base, "issued_on": "2026-11-25"})
+    assert error(res) == (409, "period_locked")
+    with o.engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO acc_vat_period (company_id, period, cycle, status, result_json,"
+                " filed_on, filed_at, created_at, updated_at) VALUES (:c, '11512', 'bimonthly',"
+                " 'filed', '{}', '2026-12-05', now(), now(), now())"
+            ),
+            {"c": o.company_id},
+        )
+    res = _resolve(o, allowance_id, {**base, "issued_on": "2026-12-01"})
+    assert error(res) == (409, "vat_period_filed")
+    assert o.allowance_row(allowance_id)["status"] == "rejected"

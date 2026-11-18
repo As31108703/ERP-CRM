@@ -18,7 +18,8 @@
 - `record_done`（作廢日是記錄當下的臺灣日期）：
   - 作廢：發票 `voided`、事件 `invoice.voided`；訂金發票回呼 `invoice_voided`；由退回
     （`adjustment` 請求）觸發時回呼 `invoice_adjusted(調整請求, "voided", 號碼, 日期)` 與
-    `invoice_voided(原開立請求, 號碼)`。
+    `invoice_voided(原開立請求, 號碼)`；通路彙總發票（`platform_periodic`）也回呼 `invoice_voided`
+    （裁定 T7-c3）。
   - 註銷：發票 `cancelled`，同一交易建立 `purpose = "reissue"` 的新發票（套用 `corrections`，
     `reissued_from_id`／`reissued_to_id` 互相連結，通路欄位與來源照抄）並排入開立；事件
     `invoice.cancelled`。新發票開立後照一般流程以同一個請求回呼 `invoice_issued`。
@@ -297,7 +298,7 @@ def record_done(ctx: CommandContext, inv: EinvoiceRow, row: EinvoiceVoidRow) -> 
         if row.request_id is not None:
             issuing.enqueue_callback(ctx, row.request_id, "adjusted", inv.number, day, "voided")
             issuing.enqueue_callback(ctx, inv.request_id, "voided", inv.number, day)
-        elif inv.request_kind == "deposit":
+        elif inv.request_kind in ("deposit", "platform_periodic"):
             issuing.enqueue_callback(ctx, inv.request_id, "voided", inv.number, day)
         # 作廢期間進來、在等這張發票的退回：現在處理（發票已作廢，會建出待處理的紀錄讓人看到，
         # 修正回合 2 RM-2）
@@ -308,6 +309,10 @@ def record_done(ctx: CommandContext, inv: EinvoiceRow, row: EinvoiceVoidRow) -> 
     inv.status = "cancelled"
     issuing.touch(ctx, inv)
     ctx.db.flush()  # 舊的先改成 cancelled，「同一來源只有一張有效發票」的索引才放得下新的
+    if inv.request_kind == "platform_periodic" and inv.request_id is not None:
+        # 通路彙總發票：舊號碼已失效（裁定 T7-c3）；新號碼開出後以 issued 回呼記下，子專案 2
+        # 只在號碼仍是舊號碼時才清掉，所以兩個回呼誰先到都對
+        issuing.enqueue_callback(ctx, inv.request_id, "voided", inv.number, day)
     new = reissue(ctx, inv, row)
     inv.reissued_to_id = new.id
     ctx.db.add(inv)
@@ -385,12 +390,13 @@ def validate_corrections(ctx: CommandContext, inv: EinvoiceRow, raw: object) -> 
 
 
 def _b2b_problem(inv: EinvoiceRow, fields: dict[str, Any]) -> Rejected | None:
-    """重開成有統編的發票時的交付方式（Task 7：組發票時就檢查，`b2b_delivery_problem`）。"""
+    """重開成有統編的發票時的交付方式（Task 7：組發票時就檢查，`b2b_delivery_problem`）；要不要
+    紙本依原發票的列印註記（改了載具或捐贈碼時不要，裁定 T7-c4）。"""
     return b2b_delivery_problem(
         name=fields.get("buyer_name", inv.buyer_name),
         address=fields.get("buyer_address", inv.buyer_address),
         email=fields.get("buyer_email", inv.buyer_email),
-        paper=False,
+        paper=_delivery_content(inv, fields)["want_paper"],
     )
 
 
@@ -413,6 +419,8 @@ def reissue(ctx: CommandContext, inv: EinvoiceRow, row: EinvoiceVoidRow) -> Einv
             delivery = Delivery(inv.carrier_type, inv.carrier_id_enc, inv.donate_npoban, "N")
     else:
         problem = _b2b_problem(inv, fields)
+        paper = _delivery_content(inv, fields)["want_paper"]
+        delivery = Delivery(None, None, None, "Y" if paper else "N")
     if kind == "b2b":
         sales, tax_amount = inv.taxable_net, inv.taxable_tax
     else:

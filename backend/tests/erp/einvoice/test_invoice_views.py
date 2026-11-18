@@ -1,6 +1,5 @@
 """發票清單、明細與驗證 API（Task 7）。"""
 
-import uuid
 from datetime import UTC, datetime
 from typing import Any
 
@@ -9,7 +8,6 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Engine
 
 from src.modules.einvoice.periods import TAIPEI
-from src.modules.einvoice.providers import simulated
 from src.modules.einvoice.providers.simulated import SimulatedProvider
 from src.modules.einvoice.views import carrier_mask
 from tests.erp.einvoice.helpers import EINV, EinvUser, PinnedClock
@@ -38,13 +36,6 @@ def _manual(o: EinvUser, **fields: Any) -> str:
     return invoice_id
 
 
-def _next_period(o: EinvUser, period: str) -> None:
-    """模擬加值中心每期都從 ZZ00000000 配號，跨期會撞到上一期的號碼（既有限制，見 Task 7 報告）：
-    測試裡讓新的一期從 ZZ00000100 開始。"""
-    assert o.company_id is not None
-    simulated._STATE.next_no[(uuid.UUID(o.company_id), period)] = 100
-
-
 def _list(o: EinvUser, query: str = "") -> dict[str, Any]:
     return o.ok(o.get(f"{INVOICES}{query}"))
 
@@ -69,7 +60,6 @@ def test_list_default_period_and_filters(einv_owner: EinvUser, monkeypatch: pyte
         buyer_address="臺北市信義路 1 號",
     )
     clk.set(tpe(2026, 11, 20), o)
-    _next_period(o, "11512")
     _shipment, rid = o.sell()
     o.run_jobs()
     nov = o.invoice_of(rid)
@@ -130,7 +120,6 @@ def test_detail_actions_and_mask(
     company = o.ready_einvoice()
     old = _manual(o)
     clk.set(tpe(2026, 11, 20), o)
-    _next_period(o, "11512")
     current = _manual(o)
     _shipment, rid = o.sell()
     o.run_jobs()
