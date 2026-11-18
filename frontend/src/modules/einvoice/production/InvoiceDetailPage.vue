@@ -14,7 +14,9 @@ import "./einvoice.css";
 /**
  * 一張發票的明細。按鈕只照後端的 `actions`（「作廢」「折讓」「註銷重開」「重試」「修正」「確認開立」
  * 「下載證明聯」與折讓單的動作）；狀態、稅別、載具都用後端的 `*_label`，載具只有遮罩後的號碼。
- * 提醒（`warnings`）與錯誤訊息照登。
+ * 提醒（`warnings`，例如自動作廢的 B2B 發票要聯絡買方 `b2b_contact_buyer`）與錯誤訊息照登；
+ * 作廢紀錄有來源（例如銷貨退回自動作廢）時照登後端的 `source_label`。
+ * 品項金額的欄名依發票種類寫明含稅或未稅（有統編的發票明細是未稅）。
  */
 const route = useRoute();
 const store = useWorkspaceStore();
@@ -70,12 +72,19 @@ async function simple(verb: "retry" | "refresh-draft", label: string): Promise<v
   await load();
 }
 
+/** 下載證明聯；下載中停用按鈕，連點不會下載兩次。 */
+const downloading = ref(false);
 async function proof(): Promise<void> {
   const d = inv.value;
-  if (!d) return;
+  if (!d || downloading.value) return;
   error.value = "";
-  const problem = await downloadProof(d.id, d.number);
-  if (problem) error.value = problem;
+  downloading.value = true;
+  try {
+    const problem = await downloadProof(d.id, d.number);
+    if (problem) error.value = problem;
+  } finally {
+    downloading.value = false;
+  }
 }
 
 function when(iso: string | null): string {
@@ -83,7 +92,7 @@ function when(iso: string | null): string {
   return new Date(iso).toLocaleString("zh-TW", { timeZone: "Asia/Taipei", hour12: false });
 }
 
-const voidPending = computed(() => inv.value?.kind === "b2b" && (inv.value.status === "void_pending" || inv.value.status === "voided"));
+const amountHead = computed(() => (inv.value?.kind === "b2b" ? "金額（元，未稅）" : "金額（元，含稅）"));
 const anyAction = computed(() => {
   const a = inv.value?.actions;
   return Boolean(a && (a.void.allowed || a.cancel_reissue.allowed || a.allowance.allowed || a.retry || a.fix || a.issue_draft || a.refresh_draft || a.proof_pdf));
@@ -117,7 +126,6 @@ onMounted(() => void load());
           <li v-for="w in inv.warnings" :key="w.code" class="erp-void" role="status">{{ w.label }}</li>
         </ul>
         <p v-if="inv.last_error?.message" class="erp-void" role="status" data-testid="einv-last-error">{{ inv.last_error.message }}</p>
-        <p v-if="voidPending" class="erp-void" role="status" data-testid="einv-b2b-contact">這張有統編的發票已送出作廢。如果還沒聯絡買方，請先聯絡買方取回或確認作廢。</p>
         <dl class="einv-dl">
           <dt>開立時間</dt>
           <dd>{{ when(inv.issued_at) || "尚未開立" }}</dd>
@@ -181,7 +189,7 @@ onMounted(() => void load());
           <button v-if="inv.actions.void.allowed" type="button" class="btn" :disabled="store.busy" data-testid="einv-action-void" @click="open('void')">作廢</button>
           <button v-if="inv.actions.allowance.allowed" type="button" class="btn" :disabled="store.busy" data-testid="einv-action-allowance" @click="open('allowance')">折讓</button>
           <button v-if="inv.actions.cancel_reissue.allowed" type="button" class="btn" :disabled="store.busy" data-testid="einv-action-cancel" @click="open('cancel')">註銷重開</button>
-          <button v-if="inv.actions.proof_pdf" type="button" class="btn" data-testid="einv-action-proof" @click="proof">下載證明聯</button>
+          <button v-if="inv.actions.proof_pdf" type="button" class="btn" :disabled="downloading" data-testid="einv-action-proof" @click="proof">{{ downloading ? "下載中…" : "下載證明聯" }}</button>
         </div>
       </section>
 
@@ -190,13 +198,13 @@ onMounted(() => void load());
         <div class="erp-scroll">
           <table class="einv-table einv-table--lines" data-testid="einv-lines">
             <thead>
-              <tr><th>品名</th><th class="num">數量</th><th class="num">金額（元）</th><th>稅別</th></tr>
+              <tr><th>品名</th><th class="num">數量</th><th class="num" data-testid="einv-lines-amount-head">{{ amountHead }}</th><th>稅別</th></tr>
             </thead>
             <tbody>
               <tr v-for="l in inv.lines" :key="l.seq">
                 <td data-label="品名">{{ l.description }}</td>
                 <td data-label="數量" class="num">{{ fmtQty(l.qty) }}</td>
-                <td data-label="金額" class="num">{{ yuan(l.amount) }}</td>
+                <td :data-label="amountHead" class="num">{{ yuan(l.amount) }}</td>
                 <td data-label="稅別">{{ l.tax_type_label }}</td>
               </tr>
             </tbody>
@@ -227,7 +235,7 @@ onMounted(() => void load());
         <ul class="ppage__list" data-testid="einv-voids">
           <li v-for="v in inv.voids" :key="v.id" class="ppage__row">
             <div class="ppage__main">
-              <span class="ppage__name">{{ v.kind_label }} · {{ v.status_label }}</span>
+              <span class="ppage__name">{{ v.kind_label }} · {{ v.status_label }}<template v-if="v.source_label"> · <span data-testid="einv-void-source">{{ v.source_label }}</span></template></span>
               <span class="ppage__meta">{{ v.reason }}<template v-if="v.done_at"> · {{ when(v.done_at) }}</template></span>
               <span v-if="v.last_error?.message" class="ppage__meta">{{ v.last_error.message }}</span>
             </div>

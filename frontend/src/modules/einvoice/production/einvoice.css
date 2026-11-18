@@ -14,6 +14,7 @@
 .einv-sub { display: block; font-size: 0.8rem; color: var(--ink-dim); }
 .einv-filters { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: flex-end; }
 .einv-filters .field { flex: 1 1 200px; }
+.einv-vat { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0; }
 .einv-tabs { display: flex; flex-wrap: wrap; gap: 8px; }
 .einv-attention { display: grid; gap: 4px; }
 .einv-attention__reason { font-weight: 600; margin: 0; }

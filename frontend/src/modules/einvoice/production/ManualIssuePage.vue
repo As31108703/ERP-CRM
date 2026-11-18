@@ -91,7 +91,7 @@ async function submit(): Promise<void> {
     if (buyerName.value.trim()) body.buyer_name = buyerName.value.trim();
     if (buyerAddress.value.trim()) body.buyer_address = buyerAddress.value.trim();
   } else {
-    const problem = consumerProblem(consumer.value);
+    const problem = consumerProblem(consumer.value, options.value.einvoice_carrier_types);
     if (problem) {
       error.value = problem;
       return;
