@@ -2152,6 +2152,8 @@ export interface DevScopeOption {
 export interface DevOptions {
   scopes: DevScopeOption[];
   webhook_events: { value: string; label: string }[];
+  /** 建立金鑰時可以綁定的自家官網通路帳號（SP5 Task 5；沙盒是空清單）。 */
+  channel_accounts: { id: string; display_name: string }[];
 }
 
 /** 官網連線摘要（`GET /api/v1/developer/summary`，SP5 Task 5）。 */
@@ -2220,4 +2222,132 @@ export interface OpenErrorCode {
   status: number;
   title: string;
   fix: string;
+}
+
+// ---- SP5 通路（Task 3、6、7、9 的契約；名稱一律是後端的 `*_label`） ----
+
+/** 報表種類（`file_kinds[]`）：`label` 是後端的報表名稱。 */
+export interface ChnFileKind {
+  kind: string;
+  label: string;
+}
+
+/** 通路頁的一個通路帳號（`GET /api/v1/channels/accounts`）。 */
+export interface ChnAccount {
+  channel_account_id: string;
+  kind: string;
+  /** 子專案 2 的通路種類名稱（R-9）。 */
+  kind_label: string;
+  /** 句子裡的平台名稱（例如「蝦皮」）。 */
+  platform_name: string;
+  display_name: string;
+  external_shop_id: string | null;
+  /** `file`（上傳報表）或 `api`（API 自動抓單）。 */
+  connection: string;
+  /** `active` 或 `paused`。 */
+  status: string;
+  capabilities: string[];
+  file_kinds: ChnFileKind[];
+  /** 平台 API 憑證只回有沒有設定與末四碼；這個平台不需要憑證時為 null。 */
+  credential: { configured: boolean; last4: string | null } | null;
+  last_synced_at: string | null;
+  last_import_at: string | null;
+  attention_count: number;
+  /** 連線附表的版本（還沒有附表時是 0），`PATCH …/connection` 的 `If-Match-Record`。 */
+  row_version: number;
+}
+
+/** 平台（`GET /api/v1/channels/platforms`，R-25）。 */
+export interface ChnPlatform {
+  kind: string;
+  kind_label: string;
+  platform_name: string;
+  capabilities: string[];
+  file_kinds: ChnFileKind[];
+  credential_fields: { key: string; label: string }[] | null;
+}
+
+/** 部署環境（`GET /api/v1/channels/environment`）。 */
+export interface ChnEnvironment {
+  egress_ip: string | null;
+  callback_base_url: string | null;
+  push_reachable: boolean;
+}
+
+/** 待處理的三段說明（後端 `channels.attention.explain`）。 */
+export interface ChnAttentionText {
+  problem: string;
+  reason: string;
+  fix: string;
+}
+
+/** 平台訂單清單的一列（`GET /api/v1/channels/orders`）。 */
+export interface ChnOrder {
+  id: string;
+  channel_account_id: string;
+  account_label: string | null;
+  external_order_id: string;
+  status: string;
+  status_label: string;
+  placed_at: string | null;
+  /** 整數元。 */
+  order_total: number | null;
+  attention: string | null;
+  attention_text: ChnAttentionText | null;
+  sales_order: { id: string; doc_no: string | null } | null;
+  updated_at: string;
+}
+
+export interface ChnOrderPage {
+  items: ChnOrder[];
+  next_cursor: string | null;
+}
+
+/** 統一訂單（已依權限遮蔽個資；只列畫面用到的欄位）。 */
+export interface ChnUnified {
+  buyer?: { name?: string | null; phone?: string | null; email?: string | null; account_name?: string | null };
+  recipient?: { name?: string | null; phone?: string | null; address?: string | null; cvs?: { brand?: string; store_id?: string; store_name?: string | null } | null };
+  lines?: { external_line_id: string; seller_sku?: string | null; name: string; quantity: string | number; unit_price_cents: number; line_discount?: number }[];
+  amounts?: { items_total?: number; seller_discount?: number; platform_discount?: number; shipping_fee_buyer?: number; order_total?: number };
+  note?: string | null;
+}
+
+/** 訂單時間軸的一筆：`at` 是 ISO 時間，出貨與發票只有日期（`YYYY-MM-DD`）。 */
+export interface ChnTimelineEntry {
+  at: string;
+  kind: string;
+  text: string;
+}
+
+/** 平台訂單詳情（`GET /api/v1/channels/orders/{id}`）。 */
+export interface ChnOrderDetail extends ChnOrder {
+  status_raw: string | null;
+  attention_params: Record<string, unknown>;
+  unified: ChnUnified;
+  timeline: ChnTimelineEntry[];
+  row_version: number;
+}
+
+/** 上傳平台報表的回應（`POST /api/v1/channels/imports`）。 */
+export interface ChnUploadResult extends MutationResult {
+  batch_id?: string;
+  import_kind?: string;
+  label?: string;
+  channel_account_id?: string;
+}
+
+/** 預檢摘要（`GET /api/v1/channels/imports/{batch_id}/summary`）。 */
+export interface ChnImportSummary {
+  batch_id: string;
+  import_kind: string;
+  status: string;
+  label: string;
+  channel_account: { id: string; display_name: string };
+  headline: string;
+  sentence: string;
+  orders: { total: number; new: number; existing: number; status_update: number; older_skipped: number; attention: number; skipped: number };
+  unparsable_rows: number;
+  attention_items: { row_no: number; external_order_id: string | null; code: string; text: ChnAttentionText }[];
+  previous_upload: { at: string; by_name: string | null } | null;
+  progress: { status: string; total: number; done: number; failed: number } | null;
 }

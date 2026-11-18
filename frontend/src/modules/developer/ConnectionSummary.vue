@@ -23,7 +23,6 @@ async function load(): Promise<void> {
   }
 }
 
-defineExpose({ reload: load });
 onMounted(() => void load());
 </script>
 

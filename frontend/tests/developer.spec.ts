@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { bodyOf, callsTo, mountApp, PROD_HEALTH, resetClient, session, settle, stubApi } from "./authHarness";
+import { hold } from "./quiet";
 import { err } from "./erpDocHarness";
 import { workspace } from "./pageHarness";
 import { C1, roleView } from "./prodHarness";
@@ -158,6 +159,11 @@ describe("developer page", () => {
     q("[role=dialog]")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     await settle();
     expect(q("[data-testid=secret-value]")).not.toBeNull();
+    await click(".dlg__close");
+    expect(q("[data-testid=secret-value]")).not.toBeNull();
+    q(".dlg-backdrop")!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    await settle();
+    expect(q("[data-testid=secret-value]")).not.toBeNull();
 
     await click("[data-testid=secret-copy]");
     expect(writeText).toHaveBeenCalledWith(SECRET_KEY);
@@ -271,7 +277,9 @@ describe("developer page", () => {
     );
     await mountApp("/erp/developer");
     await click("[data-testid=dev-advanced-toggle]");
-    expect(q("[data-testid=webhook-w2]")?.textContent).toContain("已停用：連續 3 天送不到");
+    // 狀態照後端的 status_label，原因照後端的 disabled_reason，前端不另寫「已停用」
+    expect(q("[data-testid=webhook-w2]")?.textContent).toContain("狀態：已停用（後端）");
+    expect(q("[data-testid=webhook-disabled-reason]")?.textContent).toBe("原因：連續 3 天送不到");
 
     await click("[data-testid=webhook-new]");
     typeInto(q("[data-testid=webhook-url]"), "https://shop.example.com/hook");
@@ -364,6 +372,110 @@ describe("developer page", () => {
     const { router } = await mountApp("/erp/developer");
     expect(router.currentRoute.value.path).toBe("/overview");
     expect(q("[data-testid=nav-group-channels]")).toBeNull();
+  });
+
+  it("leaving the page with an unsaved secret asks first", async () => {
+    stubApi(prodBase({ [`POST ${API}/keys`]: { result: "k1", reveal: { key: SECRET_KEY }, replayed: false, version: 3, csrf: "csrf-view", receipt: { version: 3 } } }));
+    const confirm = vi.fn(() => false);
+    vi.stubGlobal("confirm", confirm);
+    const { router } = await mountApp("/erp/developer");
+    await click("[data-testid=dev-advanced-toggle]");
+    await click("[data-testid=key-new]");
+    typeInto(q("[data-testid=key-name]"), "官網");
+    await submit("[data-testid=key-create-form]");
+    expect(q("[data-testid=secret-value]")?.textContent).toBe(SECRET_KEY);
+
+    // 不確定離開：留在這一頁，金鑰還在
+    await router.push("/overview");
+    await settle();
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(router.currentRoute.value.path).toBe("/erp/developer");
+    expect(q("[data-testid=secret-value]")?.textContent).toBe(SECRET_KEY);
+
+    // 勾了「我已妥善保存」之後換頁不再問
+    const saved = q<HTMLInputElement>("[data-testid=secret-saved]")!;
+    saved.checked = true;
+    saved.dispatchEvent(new Event("change"));
+    await settle();
+    await router.push("/overview");
+    await settle();
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(router.currentRoute.value.path).toBe("/overview");
+  });
+
+  it("advanced toggle double click stays open", async () => {
+    let release = () => {};
+    const gate = hold(new Promise<void>((r) => (release = r)));
+    stubApi(
+      prodBase({
+        [`${API}/options`]: async () => {
+          await gate;
+          return new Response(JSON.stringify(OPTIONS), { status: 200 });
+        },
+      }),
+    );
+    await mountApp("/erp/developer");
+    const toggle = q<HTMLButtonElement>("[data-testid=dev-advanced-toggle]")!;
+    toggle.click();
+    await settle();
+    expect(toggle.disabled).toBe(true);
+    toggle.click();
+    release();
+    await settle();
+    expect(q("[data-testid=dev-keys]")).not.toBeNull();
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("deliveries reload drops a stale load-more page", async () => {
+    let release = () => {};
+    const gate = hold(new Promise<void>((r) => (release = r)));
+    let reloaded = false;
+    stubApi(
+      prodBase({
+        [DELIVERIES_URL]: () =>
+          new Response(JSON.stringify(reloaded ? { items: [delivery({ id: 9 })], next_cursor: null } : { items: [delivery()], next_cursor: "c1" }), { status: 200 }),
+        [`${DELIVERIES_URL}&cursor=c1`]: async () => {
+          await gate;
+          return new Response(JSON.stringify({ items: [delivery({ id: 5 })], next_cursor: "c2" }), { status: 200 });
+        },
+      }),
+    );
+    await mountApp("/erp/developer");
+    await click("[data-testid=dev-advanced-toggle]");
+    q<HTMLButtonElement>("[data-testid=deliveries-more]")!.click();
+    await settle();
+    reloaded = true;
+    await click("[data-testid=deliveries-reload]");
+    release();
+    await settle();
+    // 重新整理後的清單不會被舊的「載入更多」接上第 5 筆
+    expect(q("[data-testid=delivery-9]")).not.toBeNull();
+    expect(q("[data-testid=delivery-5]")).toBeNull();
+    expect(q("[data-testid=deliveries-more]")).toBeNull();
+  });
+
+  it("key create picks the website channel account", async () => {
+    const fetchMock = stubApi(
+      prodBase({
+        [`${API}/options`]: { ...OPTIONS, channel_accounts: [{ id: "ca1", display_name: "官網 A" }, { id: "ca2", display_name: "官網 B" }] },
+        [`${API}/keys`]: { items: [keyRow({ channel_account_id: "ca2" })] },
+        [`POST ${API}/keys`]: { result: "k2", replayed: true, version: 3, csrf: "csrf-view", receipt: { version: 3 } },
+      }),
+    );
+    await mountApp("/erp/developer");
+    await click("[data-testid=dev-advanced-toggle]");
+    expect(q("[data-testid=key-account]")?.textContent).toContain("官網 B");
+    await click("[data-testid=key-new]");
+    typeInto(q("[data-testid=key-name]"), "官網");
+    await settle();
+    // 不只一個官網：沒選不能送出
+    expect(q<HTMLButtonElement>("[data-testid=key-create-submit]")!.disabled).toBe(true);
+    const select = q<HTMLSelectElement>("[data-testid=key-account-select]")!;
+    select.value = "ca2";
+    select.dispatchEvent(new Event("change"));
+    await settle();
+    await submit("[data-testid=key-create-form]");
+    expect(bodyOf(callsTo(fetchMock, `${API}/keys`, "POST")[0]).channel_account_id).toBe("ca2");
   });
 
   it("worker paused banner", async () => {

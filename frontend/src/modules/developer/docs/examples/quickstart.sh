@@ -46,6 +46,8 @@ curl -sS "$API/events?since=2026-11-18T00:00:00%2B08:00" -H "Authorization: Bear
 # 6. 在命令列驗證 webhook 簽章（openssl）：
 #    把收到的原始本文存成 body.json，Erp-Signature 標頭裡的 t 與 v1 填進來。
 #    算出來的值等於任一個 v1，而且 t 與現在相差不超過 5 分鐘，才算通過。
+#    僅供命令列手動除錯：這裡的比較不是常數時間，密鑰也會出現在程序清單（ps）裡；
+#    伺服器端請用 PHP／Node.js／Python 的函式（常數時間比較）。
 verify_signature() {
   local t="$1" v1="$2" body_file="$3"
   local expected

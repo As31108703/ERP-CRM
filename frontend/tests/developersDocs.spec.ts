@@ -76,6 +76,15 @@ describe("developers docs", () => {
     // 文件頁不需要公司資料：沒有讀 view
     expect(callsTo(fetchMock, "/api/v1/workspace/view", "GET")).toHaveLength(0);
     expect(document.querySelector("[data-testid=login-form]")).toBeNull();
+    // 頁面自己的請求只打公開的 /api/open/v1/*，而且不帶 cookie
+    const docsCalls = fetchMock.mock.calls.filter((c) => String(c[0]).startsWith("/api/open/v1/"));
+    expect(docsCalls.length).toBeGreaterThanOrEqual(2);
+    for (const c of docsCalls) expect((c[1] as RequestInit | undefined)?.credentials).toBe("omit");
+    // 除了模式判斷的 /api/health 沒有別的請求（不呼叫 /api/v1/auth/me，未登入的 401 不會把人導去登入）
+    const others = fetchMock.mock.calls.map((c) => String(c[0])).filter((u) => !u.startsWith("/api/open/v1/"));
+    expect(others.every((u) => u === "/api/health")).toBe(true);
+    // 分頁標題是文件頁自己的，不是登入後的「{公司名}｜正式環境」
+    expect(document.title).toBe("開放 API 串接文件");
   });
 
   it("public page in simulation without workspace", async () => {

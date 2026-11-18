@@ -21,29 +21,35 @@ const loaded = ref(false);
 const loadError = ref("");
 const moreBusy = ref(false);
 const rowError = ref<Record<string, string>>({});
+/** 重新讀取時加一：讀到一半的「載入更多」結果作廢，不接到新的清單後面（T4 審查 M7）。 */
+let generation = 0;
 
 async function load(): Promise<void> {
+  const mine = ++generation;
   loadError.value = "";
   try {
     const page = await fetchDeliveries();
+    if (mine !== generation) return;
     items.value = page.items;
     nextCursor.value = page.next_cursor;
   } catch (err) {
-    loadError.value = erpErrorMessage(err);
+    if (mine === generation) loadError.value = erpErrorMessage(err);
   } finally {
-    loaded.value = true;
+    if (mine === generation) loaded.value = true;
   }
 }
 
 async function more(): Promise<void> {
   if (!nextCursor.value || moreBusy.value) return;
+  const mine = generation;
   moreBusy.value = true;
   try {
     const page = await fetchDeliveries(nextCursor.value);
+    if (mine !== generation) return;
     items.value = [...items.value, ...page.items];
     nextCursor.value = page.next_cursor;
   } catch (err) {
-    loadError.value = erpErrorMessage(err);
+    if (mine === generation) loadError.value = erpErrorMessage(err);
   } finally {
     moreBusy.value = false;
   }
@@ -77,7 +83,7 @@ onMounted(() => void load());
       <h2 class="ppage__section-title">投遞紀錄</h2>
       <button type="button" class="btn btn--sm" data-testid="deliveries-reload" @click="load">重新整理</button>
     </div>
-    <p class="ppage__lead">送不到時系統會自動重送，滿 3 天仍失敗就停止；停止後可以在這裡手動重送。</p>
+    <p class="ppage__lead">送不到時系統會自動重送一段時間，仍失敗就停止；停止後可以在這裡手動重送。</p>
     <p v-if="loadError" class="ppage__error" role="alert">{{ loadError }}</p>
     <p v-else-if="!loaded" class="ppage__meta" role="status">讀取中…</p>
     <p v-else-if="!items.length" class="ppage__empty">還沒有任何投遞。</p>

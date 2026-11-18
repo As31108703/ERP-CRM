@@ -126,11 +126,9 @@ onBeforeUnmount(() => {
         <div class="ppage__main">
           <span class="ppage__name dev-url">{{ ep.url }}</span>
           <span class="ppage__meta">事件：{{ ep.events.map(eventLabel).join("、") }}</span>
-          <span v-if="ep.status_label" class="ppage__meta">狀態：{{ ep.status_label }}</span>
-          <span v-if="ep.status !== 'active'" class="ppage__meta dev-warn" data-testid="webhook-disabled-reason">
-            已停用{{ ep.disabled_reason ? `：${ep.disabled_reason}` : "" }}
-          </span>
-          <span v-else-if="ep.consecutive_failure_since" class="ppage__meta dev-warn">從 {{ taipeiTime(ep.consecutive_failure_since) }} 起一直送不到，連續 3 天送不到會自動停用。</span>
+          <span class="ppage__meta">狀態：{{ ep.status_label ?? (ep.status === "active" ? "" : "已停用") }}</span>
+          <span v-if="ep.status !== 'active' && ep.disabled_reason" class="ppage__meta dev-warn" data-testid="webhook-disabled-reason">原因：{{ ep.disabled_reason }}</span>
+          <span v-else-if="ep.status === 'active' && ep.consecutive_failure_since" class="ppage__meta dev-warn">從 {{ taipeiTime(ep.consecutive_failure_since) }} 起一直送不到，持續送不到會自動停用。</span>
           <span v-if="ep.previous_expires_at" class="ppage__meta">舊密鑰到 {{ taipeiTime(ep.previous_expires_at) }} 前仍有效。</span>
         </div>
         <div class="ppage__actions">
