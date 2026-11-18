@@ -10,6 +10,7 @@ from typing import Any
 from sqlmodel import Session
 
 from src.modules.logistics import adapters as _adapters  # noqa: F401  (登記轉接器)
+from src.modules.logistics.providers import ecpay as _ecpay  # noqa: F401  (登記綠界物流)
 from src.platform import registry
 from src.platform.registry import ModuleSpec
 
