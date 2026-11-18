@@ -1,20 +1,22 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from "vue";
+import { computed, onBeforeUnmount, ref } from "vue";
 import { erpErrorMessage } from "../../shared/production/errors";
-import { useErpOptions } from "../../shared/production/useErpOptions";
-import { carrierFormatProblem, type ConsumerValues, LOVE_CODE_RE, MSG_LOVE_FORMAT, verifyCode } from "./api";
+import type { CarrierTypeOption } from "../../shared/production/useErpOptions";
+import { carrierFormatProblem, carrierHasNumber, type ConsumerValues, LOVE_CODE_RE, MSG_LOVE_FORMAT, verifyCode } from "./api";
 
 /**
  * 消費者選項（預設收合）：載具、捐贈碼，以及要紙本時的名稱與地址。載具類別的選項、名稱、號碼格式（`pattern`）
  * 與要問加值中心的種類（`verify`）都來自後端 `einvoice_carrier_types`。號碼與捐贈碼在輸入時就檢查格式；
  * 格式不對直接說明、不問加值中心，格式對了停止輸入一下（`VERIFY_DELAY_MS`）才呼叫 verify，避免每打一個字
  * 問一次；輸入變得不合法或清空時取消還沒送出的 verify。加值中心的回答照登，比較慢回來的舊回答不會蓋掉新的。
- * `paper` 為 false 時不提供紙本（註銷重開與修正不接受這個欄位）。
+ * `paper` 為 false 時不提供紙本（註銷重開與修正不接受這個欄位）。載具類別由頁面傳入（`types`，頁面讀一次
+ * `/erp/options` 就好）；後端沒給號碼格式也不用驗證的類別（例如加值中心會員載具）沒有號碼，不顯示號碼欄。
  */
-const props = withDefaults(defineProps<{ paper?: boolean; testid?: string }>(), { paper: true, testid: "consumer" });
+const props = withDefaults(defineProps<{ types: CarrierTypeOption[]; paper?: boolean; testid?: string }>(), { paper: true, testid: "consumer" });
 const model = defineModel<ConsumerValues>({ required: true });
-const { options } = useErpOptions();
-const typeOf = (value: string) => options.value.einvoice_carrier_types.find((t) => t.value === value);
+const typeOf = (value: string) => props.types.find((t) => t.value === value);
+/** 選的載具有沒有號碼。 */
+const hasNumber = computed(() => carrierHasNumber(typeOf(model.value.carrier_type)));
 
 /** 停止輸入多久才問加值中心（毫秒）。 */
 const VERIFY_DELAY_MS = 400;
@@ -83,7 +85,8 @@ function checkCarrier(typeValue: string, raw: string): void {
 
 function onCarrierType(event: Event): void {
   const value = (event.target as HTMLSelectElement).value;
-  const carrier = value ? model.value.carrier_id : "";
+  // 沒有號碼的載具不留之前打的號碼（不會送出 carrier_id）
+  const carrier = carrierHasNumber(typeOf(value)) ? model.value.carrier_id : "";
   model.value = { ...model.value, carrier_type: value, carrier_id: carrier };
   checkCarrier(value, carrier);
 }
@@ -126,10 +129,10 @@ function setField(key: "want_paper" | "buyer_name" | "buyer_address", value: str
       <span class="field__label">載具</span>
       <select :value="model.carrier_type" :data-testid="`${props.testid}-carrier-type`" @change="onCarrierType">
         <option value="">（不用載具）</option>
-        <option v-for="t in options.einvoice_carrier_types" :key="t.value" :value="t.value">{{ t.label }}</option>
+        <option v-for="t in props.types" :key="t.value" :value="t.value">{{ t.label }}</option>
       </select>
     </label>
-    <template v-if="model.carrier_type">
+    <template v-if="model.carrier_type && hasNumber">
       <label class="field">
         <span class="field__label">載具號碼</span>
         <input :value="model.carrier_id" type="text" maxlength="64" autocomplete="off" spellcheck="false" :data-testid="`${props.testid}-barcode`" @input="onCarrier" />

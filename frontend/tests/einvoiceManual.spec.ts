@@ -3,7 +3,7 @@ import { bodyOf, callsTo, mountApp, resetClient, settle, stubApi, waitFor } from
 import { json } from "./overviewHarness";
 import { hold } from "./quiet";
 import { err } from "./erpDocHarness";
-import { einvBase } from "./einvoiceHarness";
+import { einvBase, EINV_PERMS } from "./einvoiceHarness";
 import "../src/modules/einvoice/production/ManualIssuePage.vue";
 import "../src/modules/einvoice/production/InvoiceDetailPage.vue";
 
@@ -134,6 +134,33 @@ describe("einvoice manual issue", () => {
     expect(callsTo(fetchMock, `${API}/verify`)).toHaveLength(0);
   });
 
+  it("member carrier has no number field and the page reads options once", async () => {
+    const fetchMock = stubApi(einvBase({ [`POST ${API}/invoices`]: { result: "inv9" }, [`${API}/invoices/inv9`]: () => undefined }));
+    const { wrapper } = await mountApp("/erp/einvoice/issue");
+    await wrapper.get("[data-testid=einv-buyer-b2c]").setValue(true);
+    await settle();
+    // 消費者選項用頁面讀的那一次選項，不自己再讀
+    expect(fetchMock.mock.calls.filter((c) => c[0] === "/api/v1/erp/options")).toHaveLength(1);
+    (wrapper.get("[data-testid=einv-consumer]").element as HTMLDetailsElement).open = true;
+    // 先選手機條碼並打號碼，再改成會員載具：後端沒給格式也不驗證，就沒有號碼欄，也不送之前打的號碼
+    await wrapper.get("[data-testid=einv-consumer-carrier-type]").setValue("3J0002");
+    await settle();
+    await wrapper.get("[data-testid=einv-consumer-barcode]").setValue("/ABC1234");
+    await settle();
+    await wrapper.get("[data-testid=einv-consumer-carrier-type]").setValue("vendor");
+    await settle();
+    expect(wrapper.find("[data-testid=einv-consumer-barcode]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=einv-consumer-barcode-check]").exists()).toBe(false);
+    await wrapper.get("[data-testid=einv-line-desc-0]").setValue("顧問費");
+    await wrapper.get("[data-testid=einv-line-price-0]").setValue("1050");
+    await wrapper.get("[data-testid=einv-issue-form]").trigger("submit");
+    await settle();
+    const issued = callsTo(fetchMock, `${API}/invoices`);
+    expect(issued).toHaveLength(1);
+    expect(bodyOf(issued[0]).carrier_type).toBe("vendor");
+    expect(bodyOf(issued[0])).not.toHaveProperty("carrier_id");
+  });
+
   it("slow old verify answer does not replace the newer one", async () => {
     let releaseOld = () => {};
     const gate = hold(new Promise<void>((r) => (releaseOld = r)));
@@ -237,6 +264,27 @@ describe("einvoice manual issue", () => {
     const link = box.get("[data-testid=einv-setup-link]");
     expect(link.text()).toBe("電子發票設定");
     expect(link.attributes("href")).toContain("/erp/einvoice/setup");
+  });
+
+  it("not live without manage permission has no setup link", async () => {
+    stubApi(
+      einvBase(
+        { [`POST ${API}/invoices`]: err(409, "einvoice_not_live", "電子發票還沒啟用，請先完成『電子發票設定』（後端）") },
+        EINV_PERMS.filter((p) => p !== "einvoice:manage"),
+      ),
+    );
+    const { wrapper } = await mountApp("/erp/einvoice/issue");
+    await wrapper.get("[data-testid=einv-buyer-b2c]").setValue(true);
+    await settle();
+    await wrapper.get("[data-testid=einv-buyer-email]").setValue("a@example.com");
+    await wrapper.get("[data-testid=einv-line-desc-0]").setValue("維修");
+    await wrapper.get("[data-testid=einv-line-price-0]").setValue("500");
+    await wrapper.get("[data-testid=einv-issue-form]").trigger("submit");
+    await settle();
+    const box = wrapper.get("[data-testid=einv-issue-error]");
+    expect(box.text()).toContain("電子發票還沒啟用，請先完成『電子發票設定』（後端）");
+    // 沒有設定權限：不給會被路由擋回來的連結
+    expect(box.find("[data-testid=einv-setup-link]").exists()).toBe(false);
   });
 
   it("validation errors from backend shown verbatim without setup link", async () => {

@@ -11,6 +11,7 @@
 .einv-table th { text-align: left; font-size: 0.75rem; color: var(--ink-dim); padding: 6px 8px; border-bottom: 1px solid var(--line); }
 .einv-table td { padding: 8px; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
 .einv-table .num { text-align: right; white-space: nowrap; }
+.einv-table--stale { opacity: 0.55; }
 .einv-sub { display: block; font-size: 0.8rem; color: var(--ink-dim); }
 .einv-filters { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: flex-end; }
 .einv-filters .field { flex: 1 1 200px; }

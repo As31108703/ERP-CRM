@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
+import { ApiError } from "../../../api/client";
 import type { EinvAllowance, EinvDetail } from "../../../api/types";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import Dialog from "../../../ui/Dialog.vue";
@@ -15,13 +16,15 @@ import ConsumerOptions from "./ConsumerOptions.vue";
  * 作廢在跨期時（`actions.void.mode = "allowance"`）改開全額折讓單：送 `POST …/allowances {reason, full: true}`，
  * 明細由後端依剩餘可折讓額組成（SP4 Task 13），標題與完成訊息也改成「開立全額折讓單」。
  * 折讓金額只收整數元（後端以元為單位）。
+ * 送出失敗是 409／412（發票剛被改過）時通知頁面重新讀取（`stale`），對話框與錯誤訊息留著，再送一次就用新的版本號。
  */
 export type ActionKind = "void" | "cancel" | "allowance" | "fix" | "issue_draft" | "allowance_void" | "resolve_issue" | "resolve_void";
 
 const props = defineProps<{ open: boolean; kind: ActionKind | null; invoice: EinvDetail; allowance?: EinvAllowance | null }>();
-const emit = defineEmits<{ close: []; done: [message: string] }>();
+const emit = defineEmits<{ close: []; done: [message: string]; stale: [] }>();
 const store = useWorkspaceStore();
-const { options } = useErpOptions();
+/** 選項只有註銷重開與修正（載具類別）要用：打開那兩種對話框時才讀，讀到後就沿用（讀失敗下次打開再讀）。 */
+const { options, loaded: optionsLoaded, failed: optionsFailed, reload: loadOptions } = useErpOptions({ immediate: false });
 
 const TITLES: Record<ActionKind, string> = {
   void: "作廢發票",
@@ -74,6 +77,7 @@ watch(
   () => [props.open, props.kind] as const,
   ([open]) => {
     if (!open) return;
+    if ((props.kind === "cancel" || props.kind === "fix") && (!optionsLoaded.value || optionsFailed.value)) void loadOptions();
     reason.value = "";
     contacted.value = false;
     error.value = "";
@@ -179,7 +183,9 @@ async function submit(): Promise<void> {
   }
   const res = await store.run(req.method, req.path, req.body, { recordVersion: req.version, localError: true });
   if (res === null) {
-    error.value = store.lastError ? erpErrorMessage(store.lastError) : store.error;
+    const err = store.lastError;
+    error.value = err ? erpErrorMessage(err) : store.error;
+    if (err instanceof ApiError && (err.status === 409 || err.status === 412)) emit("stale");
     return;
   }
   emit("done", `已送出：${title.value}。`);
@@ -217,7 +223,7 @@ async function submit(): Promise<void> {
         <label class="field"><span class="field__label">買方 Email</span><input v-model="buyer.buyer_email" type="email" maxlength="200" data-testid="einv-dialog-email" /></label>
         <label class="field"><span class="field__label">買方地址</span><input v-model="buyer.buyer_address" type="text" maxlength="200" data-testid="einv-dialog-address" /></label>
         <label v-if="kind === 'issue_draft'" class="field"><span class="field__label">備註</span><input v-model="buyer.remark" type="text" maxlength="200" data-testid="einv-dialog-remark" /></label>
-        <ConsumerOptions v-if="kind !== 'issue_draft'" v-model="consumer" :paper="false" testid="einv-dialog-consumer" />
+        <ConsumerOptions v-if="kind !== 'issue_draft'" v-model="consumer" :types="options.einvoice_carrier_types" :paper="false" testid="einv-dialog-consumer" />
       </template>
 
       <fieldset v-if="kind === 'resolve_issue' || kind === 'resolve_void'" class="ppage__checks">

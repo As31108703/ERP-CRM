@@ -147,6 +147,14 @@ export function carrierFormatProblem(type: CarrierTypeOption | undefined, code: 
   return re.test(code) ? null : `${type.label}的號碼格式不正確，請再確認一次。`;
 }
 
+/**
+ * 這種載具要不要填號碼：後端有號碼格式（`pattern`）或要向加值中心驗證號碼（`verify`）時才有號碼；
+ * 兩個都沒有（例如加值中心會員載具）就沒有號碼欄。
+ */
+export function carrierHasNumber(type: CarrierTypeOption | undefined): boolean {
+  return Boolean(type?.pattern || type?.verify);
+}
+
 export interface ConsumerValues {
   /** 載具類別（後端選項的 `value`）；空字串表示不用載具。 */
   carrier_type: string;
@@ -195,6 +203,9 @@ export function yuan(n: number): string {
   return n < 0 ? `-${s}` : s;
 }
 
+/** 張數、號碼數之類的整數加千分位（與 `yuan` 同一種寫法，只是不是金額）。 */
+export const count = yuan;
+
 /** 金額欄位（整數元，0 以上）；不是整數時回 null。 */
 export function wholeYuan(text: string): number | null {
   const t = text.trim().replace(/,/g, "");
@@ -232,12 +243,22 @@ export function periodsFrom(now: Date, count: number, step: 1 | -1): string[] {
   return out;
 }
 
-/** 時間的白話（臺灣時間，到分鐘）。 */
-export function taipeiTime(iso: string | null | undefined): string {
+function taipeiFormat(iso: string | null | undefined, withTime: boolean): string {
   if (!iso) return "";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "";
-  return new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Taipei", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }).format(d);
+  const time = withTime ? ({ hour: "2-digit", minute: "2-digit", hour12: false } as const) : {};
+  return new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Taipei", year: "numeric", month: "2-digit", day: "2-digit", ...time }).format(d);
+}
+
+/** 時間的白話（臺灣時間，到分鐘，例如 `2026-11-06 10:00`）；電子發票各頁共用這一種寫法。 */
+export function taipeiTime(iso: string | null | undefined): string {
+  return taipeiFormat(iso, true);
+}
+
+/** 臺灣日期（例如 `2026-11-06`），與 `taipeiTime` 同一種寫法、只到日。 */
+export function taipeiDate(iso: string | null | undefined): string {
+  return taipeiFormat(iso, false);
 }
 
 /** 寫入回應的提醒（`warnings[].label`，後端的白話）；沒有時是空陣列。 */

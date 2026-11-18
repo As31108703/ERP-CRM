@@ -4,15 +4,16 @@ import { yuan } from "./api";
 
 /**
  * 平台開立提醒（§5.8）：規定要在平台加值中心開的發票（例如 momo 點數折抵的部分），開完後回來登錄號碼。
- * 每筆的說明照登後端的 `text`；按「登錄號碼」打開預填金額的登錄表單。
+ * 每筆的說明照登後端的 `text`；按「登錄號碼」打開預填金額的登錄表單。還沒讀到（`loaded` 為 false）時顯示「讀取中…」。
  */
-defineProps<{ items: EinvReminder[]; error?: string }>();
+withDefaults(defineProps<{ items: EinvReminder[]; error?: string; loaded?: boolean }>(), { error: "", loaded: true });
 const emit = defineEmits<{ register: [reminder: EinvReminder] }>();
 </script>
 
 <template>
   <div data-testid="reminders">
     <p v-if="error" class="ppage__error" role="alert" data-testid="reminders-error">{{ error }}</p>
+    <p v-else-if="!loaded" class="ppage__meta" role="status" data-testid="reminders-loading">讀取中…</p>
     <p v-else-if="!items.length" class="ppage__empty" data-testid="reminders-empty">目前沒有要到平台開立的發票。</p>
     <ul v-else class="ppage__list">
       <li v-for="r in items" :key="r.id" class="ppage__row" :data-testid="`reminder-${r.id}`">

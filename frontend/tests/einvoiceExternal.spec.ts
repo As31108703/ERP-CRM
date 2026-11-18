@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { bodyOf, callsTo, mountApp, resetClient, settle, stubApi } from "./authHarness";
 import { err } from "./erpDocHarness";
 import { einvBase, EINV_PERMS } from "./einvoiceHarness";
+import { hold } from "./quiet";
 import "../src/modules/einvoice/production/ExternalPage.vue";
 import "../src/modules/company/ProductionHomePage.vue";
 
@@ -45,6 +46,8 @@ describe("einvoice external invoices", () => {
     const { wrapper } = await mountApp("/erp/einvoice/external");
     // 檔案匯入走共用的匯入精靈，種類是 einvoice_external
     expect(fetchMock.mock.calls.some((c) => c[0] === "/api/v1/imports/einvoice_external/info")).toBe(true);
+    // 兩張登錄表單共用這頁讀的一次選項
+    expect(fetchMock.mock.calls.filter((c) => c[0] === "/api/v1/erp/options")).toHaveLength(1);
     expect(wrapper.get("[data-testid=external-import]").text()).toContain("CSV 或 Excel（後端）");
 
     // 平台提醒：說明照登後端的 text
@@ -53,14 +56,17 @@ describe("einvoice external invoices", () => {
     await reminder.get("[data-testid=reminder-register-r1]").trigger("click");
     await settle();
     const form = wrapper.get("[data-testid=external-reminder-form]");
+    // 提醒的表單有自己的測試代號，與下面的單張登錄不重複
+    expect(wrapper.findAll("[data-testid=external-no]")).toHaveLength(1);
+    expect(wrapper.findAll("[data-testid=reminder-ext-no]")).toHaveLength(1);
     // 預填金額
-    expect((form.get("[data-testid=external-total]").element as HTMLInputElement).value).toBe("320");
-    expect(form.get("[data-testid=external-tax-type]").findAll("option").map((o) => o.text())).toEqual(["應稅（後端）", "零稅率（後端）", "免稅（後端）"]);
+    expect((form.get("[data-testid=reminder-ext-total]").element as HTMLInputElement).value).toBe("320");
+    expect(form.get("[data-testid=reminder-ext-tax-type]").findAll("option").map((o) => o.text())).toEqual(["應稅（後端）", "零稅率（後端）", "免稅（後端）"]);
     // 發票種類照後端選項，預設第一個
-    expect(form.get("[data-testid=external-kind]").findAll("option").map((o) => o.text())).toEqual(["電子發票（後端）", "三聯式手開（後端）", "二聯式收銀機（後端）"]);
-    await form.get("[data-testid=external-no]").setValue("ab12345678");
-    await form.get("[data-testid=external-date]").setValue("2026-11-05");
-    await form.get("[data-testid=external-buyer]").setValue("12345675");
+    expect(form.get("[data-testid=reminder-ext-kind]").findAll("option").map((o) => o.text())).toEqual(["電子發票（後端）", "三聯式手開（後端）", "二聯式收銀機（後端）"]);
+    await form.get("[data-testid=reminder-ext-no]").setValue("ab12345678");
+    await form.get("[data-testid=reminder-ext-date]").setValue("2026-11-05");
+    await form.get("[data-testid=reminder-ext-buyer]").setValue("12345675");
     await form.get("form").trigger("submit");
     await settle();
     const calls = callsTo(fetchMock, `${API}/external`);
@@ -80,6 +86,26 @@ describe("einvoice external invoices", () => {
     expect(wrapper.find("[data-testid=reminder-r1]").exists()).toBe(false);
   });
 
+  it("reminders say loading before the first answer, not empty", async () => {
+    let release = () => {};
+    const gate = hold(new Promise<void>((r) => (release = r)));
+    stubApi(
+      externalBase({
+        [`${API}/platform-reminders?status=open`]: async () => {
+          await gate;
+          return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+        },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/einvoice/external");
+    expect(wrapper.find("[data-testid=reminders-loading]").exists()).toBe(true);
+    expect(wrapper.find("[data-testid=reminders-empty]").exists()).toBe(false);
+    release();
+    await settle();
+    expect(wrapper.find("[data-testid=reminders-loading]").exists()).toBe(false);
+    expect(wrapper.get("[data-testid=reminders-empty]").text()).toBe("目前沒有要到平台開立的發票。");
+  });
+
   it("single register zero rated and backend error verbatim", async () => {
     const fetchMock = stubApi(
       externalBase({
@@ -87,8 +113,7 @@ describe("einvoice external invoices", () => {
       }),
     );
     const { wrapper } = await mountApp("/erp/einvoice/external");
-    const forms = wrapper.findAll("[data-testid=external-form]");
-    const form = forms[forms.length - 1];
+    const form = wrapper.get("[data-testid=external-form]");
     await form.get("[data-testid=external-no]").setValue("AB12345678");
     await form.get("[data-testid=external-date]").setValue("2026-11-05");
     await form.get("[data-testid=external-kind]").setValue("triplicate");
@@ -124,9 +149,10 @@ describe("einvoice external invoices", () => {
     const summary = (over: Record<string, unknown>) => ({ status: "testing", status_label: "電子發票尚未開通（後端）", headline: "電子發票尚未開通（後端）", attention_count: 0, held_count: 0, current_period: "11512", current_period_label: "115年11-12月（後端）", ...over });
     stubApi(einvBase({ [`${API}/summary`]: summary({ held_count: 3 }) }));
     const first = await mountApp("/");
-    const setup = first.wrapper.get("[data-testid=home-einvoice-headline]");
-    expect(setup.text()).toBe("電子發票尚未開通（後端）");
-    expect(setup.attributes("href")).toContain("/erp/einvoice/setup");
+    expect(first.wrapper.get("[data-testid=home-einvoice-headline]").text()).toBe("電子發票尚未開通（後端）");
+    // 連結不看狀態代碼：有設定權限就給設定精靈，沒有異常就不給「需要處理」
+    expect(first.wrapper.get("[data-testid=home-einvoice-setup]").attributes("href")).toContain("/erp/einvoice/setup");
+    expect(first.wrapper.find("[data-testid=home-einvoice-attention]").exists()).toBe(false);
     expect(first.wrapper.get("[data-testid=home-einvoice-meta]").text()).toBe("電子發票尚未開通（後端）・本期 115年11-12月（後端）");
     expect(first.wrapper.get("[data-testid=home-einvoice-held]").text()).toContain("3 張");
     first.wrapper.unmount();
@@ -135,9 +161,9 @@ describe("einvoice external invoices", () => {
     resetClient();
     stubApi(einvBase({ [`${API}/summary`]: summary({ status: "live", status_label: "啟用中（後端）", headline: "發票異常 2 張", attention_count: 2 }) }));
     const second = await mountApp("/");
-    const attention = second.wrapper.get("[data-testid=home-einvoice-headline]");
-    expect(attention.text()).toBe("發票異常 2 張");
-    expect(attention.attributes("href")).toContain("/erp/einvoice/invoices?tab=attention");
+    expect(second.wrapper.get("[data-testid=home-einvoice-headline]").text()).toBe("發票異常 2 張");
+    expect(second.wrapper.get("[data-testid=home-einvoice-attention]").attributes("href")).toContain("/erp/einvoice/invoices?tab=attention");
+    expect(second.wrapper.get("[data-testid=home-einvoice-setup]").attributes("href")).toContain("/erp/einvoice/setup");
     second.wrapper.unmount();
     document.body.innerHTML = "";
 
@@ -149,10 +175,12 @@ describe("einvoice external invoices", () => {
   });
 
   it("home card without manage permission has no wizard link", async () => {
-    stubApi(einvBase({ [`${API}/summary`]: { status: "not_configured", status_label: "電子發票尚未開通（後端）", headline: "電子發票尚未開通（後端）", attention_count: 0, held_count: 0, current_period: "11512", current_period_label: "115年11-12月" } }, EINV_PERMS.filter((p) => p !== "einvoice:manage")));
+    stubApi(einvBase({ [`${API}/summary`]: { status: "not_configured", status_label: "電子發票尚未開通（後端）", headline: "電子發票尚未開通（後端）", attention_count: 1, held_count: 0, current_period: "11512", current_period_label: "115年11-12月" } }, EINV_PERMS.filter((p) => p !== "einvoice:manage")));
     const { wrapper } = await mountApp("/");
-    const setup = wrapper.get("[data-testid=home-einvoice-headline]");
-    expect(setup.text()).toBe("電子發票尚未開通（後端）");
-    expect(setup.element.tagName).toBe("SPAN");
+    expect(wrapper.get("[data-testid=home-einvoice-headline]").text()).toBe("電子發票尚未開通（後端）");
+    expect(wrapper.find("[data-testid=home-einvoice-setup]").exists()).toBe(false);
+    // 不替使用者猜角色（不寫「請老闆…」）
+    expect(wrapper.get("[data-testid=home-einvoice]").text()).not.toContain("老闆");
+    expect(wrapper.get("[data-testid=home-einvoice-attention]").attributes("href")).toContain("tab=attention");
   });
 });

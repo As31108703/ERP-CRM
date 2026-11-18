@@ -5,7 +5,7 @@ import type { EinvListItem } from "../../../api/types";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import PageHead from "../../shared/PageHead.vue";
 import { erpErrorMessage } from "../../shared/production/errors";
-import { fetchInvoices, fetchSummary, invoicePath, PERIOD_RE, periodLabel, periodsFrom, yuan } from "./api";
+import { fetchInvoices, fetchSummary, invoicePath, PERIOD_RE, periodLabel, periodsFrom, taipeiDate, yuan } from "./api";
 import AttentionTab from "./AttentionTab.vue";
 import { countdownText } from "./countdown";
 import "./einvoice.css";
@@ -15,6 +15,8 @@ import "./einvoice.css";
  * 有折讓的寫「已折讓 N 元」；模擬加值中心開的加「模擬」標籤與「不是真的發票」。
  * 期別可以用網址指定（`?period=11512`）；剛好是本期時當成「本期」。營業稅頁連過來時帶 `?vat_period=`
  * （營業稅期，按月申報可能是單數月），清單照營業稅期讀，期別下拉換成「回營業稅」與「改看發票期別」。760px 以下清單改成卡片。
+ * 期別一律以網址為準：網址拿掉 `period`／`vat_period`（例如從選單點「發票」）就回到本期；換期別時寫回網址，
+ * 上一頁與分享的連結都留得住。換期別讀取中時舊清單淡化並標「讀取中…」。
  * 「需要處理」分頁的筆數在打開清單時就從首頁摘要（`summary.attention_count`）讀一次；點開分頁後以清單的 `count` 為準。
  * 搜尋字要按「查詢」才套用，「載入更多」只用已套用的搜尋字。
  */
@@ -40,9 +42,10 @@ function fromQuery(value: unknown): string {
   if (typeof value !== "string") return "";
   return value === periodsFrom(new Date(), 1, -1)[0] ? "" : value;
 }
+const vatOf = (value: unknown): string => (typeof value === "string" ? value : "");
 const period = ref(fromQuery(route.query.period));
 /** 營業稅頁連過來的營業稅期（`?vat_period=`）；選了發票期別就不再用它。 */
-const vatPeriod = ref(typeof route.query.vat_period === "string" ? route.query.vat_period : "");
+const vatPeriod = ref(vatOf(route.query.vat_period));
 
 /** 本期與前五期（以臺灣日期計算）；第一個是「本期」，不帶期別參數，由後端決定本期。 */
 const periods = computed(() => {
@@ -97,16 +100,25 @@ function setTab(next: "list" | "attention"): void {
 }
 
 function issuedOn(iso: string | null): string {
-  if (!iso) return "尚未開立";
-  return new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Taipei" }).format(new Date(iso));
+  return taipeiDate(iso) || "尚未開立";
 }
 
-watch(period, () => void load());
+/** 換期別：寫回網址（本期不帶參數），再重新讀取。 */
+function choosePeriod(): void {
+  void router.replace({ query: { ...route.query, period: period.value || undefined } });
+  void load();
+}
+
+/** 網址的期別變了（上一頁、從選單點「發票」拿掉參數、營業稅頁連過來）：兩個期別都照網址，沒帶就是空的。 */
 watch(
-  () => route.query.period,
-  (value) => {
-    const next = fromQuery(value);
-    if (typeof value === "string" && next !== period.value) period.value = next;
+  () => [route.query.period, route.query.vat_period] as const,
+  ([p, v]) => {
+    const nextPeriod = fromQuery(p);
+    const nextVat = vatOf(v);
+    if (nextPeriod === period.value && nextVat === vatPeriod.value) return;
+    period.value = nextPeriod;
+    vatPeriod.value = nextVat;
+    void load();
   },
 );
 onMounted(() => {
@@ -141,7 +153,7 @@ onMounted(() => {
         </p>
         <label v-else class="field">
           <span class="field__label">期別</span>
-          <select v-model="period" data-testid="einv-period">
+          <select v-model="period" data-testid="einv-period" @change="choosePeriod">
             <option v-for="p in periods" :key="p.value" :value="p.value">{{ p.label }}</option>
           </select>
         </label>
@@ -153,10 +165,10 @@ onMounted(() => {
       </form>
 
       <p v-if="error" class="ppage__error" role="alert" data-testid="einv-list-error">{{ error }}</p>
-      <p v-else-if="loading && !items.length" class="ppage__meta" role="status">讀取中…</p>
+      <p v-else-if="loading" class="ppage__meta" role="status" data-testid="einv-loading">讀取中…</p>
       <p v-else-if="!items.length" class="ppage__empty" data-testid="einv-empty">{{ appliedQ ? "找不到符合的發票。" : "這一期還沒有發票。" }}</p>
 
-      <table v-if="items.length" class="einv-table einv-table--cards" data-testid="einv-list">
+      <table v-if="items.length" class="einv-table einv-table--cards" :class="{ 'einv-table--stale': loading }" :aria-busy="loading" data-testid="einv-list">
         <thead>
           <tr><th>號碼</th><th>開立日期</th><th>買方</th><th class="num">金額（元）</th><th>狀態</th></tr>
         </thead>

@@ -4,6 +4,7 @@ import { hold } from "./quiet";
 import { docOut } from "./erpDocHarness";
 import { einvBase } from "./einvoiceHarness";
 import { countdownText } from "../src/modules/einvoice/production/countdown";
+import { REVOKE_DELAY_MS } from "../src/lib/download";
 import "../src/modules/einvoice/production/InvoicesPage.vue";
 import "../src/modules/einvoice/production/InvoiceDetailPage.vue";
 import "../src/modules/sales/production/ShipmentPage.vue";
@@ -569,7 +570,15 @@ describe("einvoice invoices", () => {
   });
 
   it("proof download ignores a second click while downloading", async () => {
-    vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: vi.fn(() => "blob:proof"), revokeObjectURL: vi.fn() }));
+    // 換成子類別而不是改真的 URL：unstubAllGlobals 後全域的 URL 原封不動，不會漏到後面的測試
+    class FakeURL extends URL {
+      static createObjectURL = vi.fn(() => "blob:proof");
+      static revokeObjectURL = vi.fn();
+    }
+    const realURL = URL;
+    vi.stubGlobal("URL", FakeURL);
+    // 下載完 1 秒後才釋放物件網址：計時器在這個測試裡跑完，不留到換回真的 URL 之後
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
     let release = () => {};
     const gate = hold(new Promise<void>((r) => (release = r)));
     const fetchMock = stubApi(
@@ -591,6 +600,13 @@ describe("einvoice invoices", () => {
     await settle();
     expect(fetchMock.mock.calls.filter((c) => c[0] === `${API}/invoices/${INV}/proof.pdf`)).toHaveLength(1);
     expect((button.element as HTMLButtonElement).disabled).toBe(false);
+    expect(FakeURL.createObjectURL).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(REVOKE_DELAY_MS);
+    expect(FakeURL.revokeObjectURL).toHaveBeenCalledWith("blob:proof");
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    expect(URL).toBe(realURL);
+    expect((realURL as unknown as { createObjectURL?: unknown }).createObjectURL).not.toBe(FakeURL.createObjectURL);
   });
 
   it("attention count shows before opening the tab", async () => {
@@ -702,6 +718,175 @@ describe("einvoice invoices", () => {
     await wrapper.get("[data-testid=einv-attention-rebuild]").trigger("click");
     await settle();
     expect(wrapper.get("[data-testid=einv-attention-error-item]").text()).toBe("草稿已經是最新的撥款資料（後端）");
+  });
+
+  it("nav link without period drops a stale vat period or period; choosing a period writes the url", async () => {
+    const fetchMock = stubApi(
+      einvBase({
+        [`${API}/invoices`]: { items: [listItem()], next_cursor: null },
+        [`${API}/invoices?vat_period=11511`]: { items: [listItem()], next_cursor: null },
+        [`${API}/invoices?period=11510`]: { items: [listItem()], next_cursor: null },
+      }),
+    );
+    const { wrapper, router } = await mountApp("/erp/einvoice/invoices?vat_period=11511");
+    expect(wrapper.find("[data-testid=einv-vat-period]").exists()).toBe(true);
+    // 從選單點「發票」：網址沒有期別，清單回到本期
+    await router.push("/erp/einvoice/invoices");
+    await settle();
+    expect(wrapper.find("[data-testid=einv-vat-period]").exists()).toBe(false);
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe(`${API}/invoices`);
+    expect(fetchMock.mock.calls.filter((c) => c[0] === `${API}/invoices`)).toHaveLength(1);
+
+    // ?period= 也一樣：換到別期再點選單，下拉回到本期
+    await router.push("/erp/einvoice/invoices?period=11510");
+    await settle();
+    expect((wrapper.get("[data-testid=einv-period]").element as HTMLSelectElement).value).toBe("11510");
+    await router.push("/erp/einvoice/invoices");
+    await settle();
+    expect((wrapper.get("[data-testid=einv-period]").element as HTMLSelectElement).value).toBe("");
+    expect(fetchMock.mock.calls.filter((c) => c[0] === `${API}/invoices`)).toHaveLength(2);
+
+    // 選期別：寫回網址（上一頁、分享連結留得住），只讀一次
+    await wrapper.get("[data-testid=einv-period]").setValue("11510");
+    await settle();
+    expect(router.currentRoute.value.query.period).toBe("11510");
+    expect(fetchMock.mock.calls.filter((c) => c[0] === `${API}/invoices?period=11510`)).toHaveLength(2);
+  });
+
+  it("list and detail use the same taipei date-time format", async () => {
+    stubApi(
+      einvBase({
+        [`${API}/invoices`]: { items: [listItem({ issued_at: "2026-11-05T18:30:00Z" })], next_cursor: null },
+        [`${API}/invoices/${INV}`]: detail({ issued_at: "2026-11-05T18:30:00Z" }),
+      }),
+    );
+    const list = await mountApp("/erp/einvoice/invoices");
+    // 臺灣時間已經是 11 月 6 日
+    expect(list.wrapper.get("[data-testid=einv-row]").find("td[data-label=開立日期]").text()).toBe("2026-11-06");
+    list.wrapper.unmount();
+    document.body.innerHTML = "";
+    const page = await mountApp(`/erp/einvoice/invoices/${INV}`);
+    expect(page.wrapper.get(".einv-dl").text()).toContain("2026-11-06 02:30");
+  });
+
+  it("issue draft dialog sends prefilled and filled fields only", async () => {
+    let version = 4;
+    const fetchMock = stubApi(
+      einvBase({
+        [`${API}/invoices/${INV}`]: () =>
+          new Response(JSON.stringify(detail({ kind: "b2b", status: "draft", number: null, buyer_tax_id: "12345675", buyer_name: "好朋友公司", remark: "11 月彙總", row_version: version, actions: actions({ issue_draft: version === 4 }) })), { status: 200, headers: { "Content-Type": "application/json" } }),
+        [`POST ${API}/invoices/${INV}/issue-draft`]: () => {
+          version = 5;
+          return new Response(JSON.stringify({ result: INV }), { status: 200, headers: { "Content-Type": "application/json" } });
+        },
+      }),
+    );
+    const { wrapper } = await mountApp(`/erp/einvoice/invoices/${INV}`);
+    await wrapper.get("[data-testid=einv-action-issue-draft]").trigger("click");
+    await settle();
+    const input = (id: string) => document.querySelector(`[data-testid=${id}]`) as HTMLInputElement;
+    // 預填後端的買方資料與備註；不用填原因
+    expect(input("einv-dialog-tax-id").value).toBe("12345675");
+    expect(input("einv-dialog-name").value).toBe("好朋友公司");
+    expect(input("einv-dialog-remark").value).toBe("11 月彙總");
+    expect(document.querySelector("[data-testid=einv-dialog-reason]")).toBeNull();
+    expect(document.querySelector("[data-testid=einv-dialog-consumer]")).toBeNull();
+    // 清空備註、補上地址：空白的欄位不送
+    input("einv-dialog-remark").value = "  ";
+    input("einv-dialog-remark").dispatchEvent(new Event("input"));
+    input("einv-dialog-address").value = " 臺北市信義區 ";
+    input("einv-dialog-address").dispatchEvent(new Event("input"));
+    await settle();
+    (document.querySelector("[data-testid=einv-dialog-submit]") as HTMLButtonElement).click();
+    await settle();
+    const calls = callsTo(fetchMock, `${API}/invoices/${INV}/issue-draft`);
+    expect(calls).toHaveLength(1);
+    expect(bodyOf(calls[0])).toEqual({ buyer_tax_id: "12345675", buyer_name: "好朋友公司", buyer_address: "臺北市信義區" });
+    expect(header(calls[0], "If-Match-Record")).toBe("4");
+    expect(wrapper.get("[data-testid=einv-notice]").text()).toBe("已送出：確認開立。");
+    // 重新讀取後照新的 actions，按鈕不見了
+    expect(callsTo(fetchMock, `${API}/invoices/${INV}`, "GET")).toHaveLength(2);
+    expect(wrapper.find("[data-testid=einv-action-issue-draft]").exists()).toBe(false);
+  });
+
+  it("refresh draft posts with the record version and reloads", async () => {
+    let refreshed = false;
+    const fetchMock = stubApi(
+      einvBase({
+        [`${API}/invoices/${INV}`]: () =>
+          new Response(JSON.stringify(detail({ status: "draft", number: null, total_amount: refreshed ? 1200 : 1050, actions: actions({ refresh_draft: !refreshed }) })), { status: 200, headers: { "Content-Type": "application/json" } }),
+        [`POST ${API}/invoices/${INV}/refresh-draft`]: () => {
+          refreshed = true;
+          return new Response(JSON.stringify({ result: INV }), { status: 200, headers: { "Content-Type": "application/json" } });
+        },
+      }),
+    );
+    const { wrapper } = await mountApp(`/erp/einvoice/invoices/${INV}`);
+    await wrapper.get("[data-testid=einv-action-refresh-draft]").trigger("click");
+    await settle();
+    const calls = callsTo(fetchMock, `${API}/invoices/${INV}/refresh-draft`);
+    expect(calls).toHaveLength(1);
+    expect(bodyOf(calls[0])).toEqual({});
+    expect(header(calls[0], "If-Match-Record")).toBe("4");
+    expect(wrapper.get("[data-testid=einv-notice]").text()).toBe("已送出：依最新撥款資料更新。");
+    expect(wrapper.get(".einv-dl").text()).toContain("1,200");
+    expect(wrapper.find("[data-testid=einv-action-refresh-draft]").exists()).toBe(false);
+  });
+
+  it("stale 409 reloads the detail so the next try uses the new version", async () => {
+    let version = 4;
+    /** 別人剛改過：版本號往前一號，回 409。 */
+    const stale = () => {
+      version += 1;
+      return new Response(JSON.stringify({ error: { code: "record_stale", message: "這張發票剛被改過，請重新整理後再改（後端）" } }), { status: 409, headers: { "Content-Type": "application/json" } });
+    };
+    const ok = () => new Response(JSON.stringify({ result: INV }), { status: 200, headers: { "Content-Type": "application/json" } });
+    const fetchMock = stubApi(
+      einvBase({
+        [`${API}/invoices/${INV}`]: () => new Response(JSON.stringify(detail({ row_version: version, actions: actions({ retry: true, fix: true }) })), { status: 200, headers: { "Content-Type": "application/json" } }),
+        [`POST ${API}/invoices/${INV}/retry`]: (_url: string, init: RequestInit) => (new Headers(init.headers).get("If-Match-Record") === "4" ? stale() : ok()),
+        [`PATCH ${API}/invoices/${INV}`]: (_url: string, init: RequestInit) => (new Headers(init.headers).get("If-Match-Record") === "5" ? stale() : ok()),
+      }),
+    );
+    const { wrapper } = await mountApp(`/erp/einvoice/invoices/${INV}`);
+    // 直接送出的動作：409 後重新讀取，錯誤留著，再按一次用新的版本號
+    await wrapper.get("[data-testid=einv-action-retry]").trigger("click");
+    await settle();
+    expect(wrapper.get("[data-testid=einv-error]").text()).toBe("這張發票剛被改過，請重新整理後再改（後端）");
+    expect(callsTo(fetchMock, `${API}/invoices/${INV}`, "GET")).toHaveLength(2);
+    await wrapper.get("[data-testid=einv-action-retry]").trigger("click");
+    await settle();
+    const retry = callsTo(fetchMock, `${API}/invoices/${INV}/retry`);
+    expect(retry.map((c) => header(c, "If-Match-Record"))).toEqual(["4", "5"]);
+    expect(wrapper.get("[data-testid=einv-notice]").text()).toBe("已送出：重試。");
+
+    // 對話框：409 後頁面重新讀取，對話框與錯誤訊息留著，再送一次用新的版本號
+    await wrapper.get("[data-testid=einv-action-fix]").trigger("click");
+    await settle();
+    const gets = callsTo(fetchMock, `${API}/invoices/${INV}`, "GET").length;
+    (document.querySelector("[data-testid=einv-dialog-submit]") as HTMLButtonElement).click();
+    await settle();
+    expect(document.querySelector("[data-testid=einv-dialog-error]")?.textContent).toBe("這張發票剛被改過，請重新整理後再改（後端）");
+    expect(callsTo(fetchMock, `${API}/invoices/${INV}`, "GET")).toHaveLength(gets + 1);
+    (document.querySelector("[data-testid=einv-dialog-submit]") as HTMLButtonElement).click();
+    await settle();
+    const fixes = callsTo(fetchMock, `${API}/invoices/${INV}`, "PATCH");
+    expect(fixes.map((c) => header(c, "If-Match-Record"))).toEqual(["5", "6"]);
+    expect(document.querySelector("[data-testid=einv-dialog]")).toBeNull();
+    expect(wrapper.get("[data-testid=einv-notice]").text()).toBe("已送出：修正發票。");
+  });
+
+  it("detail dialog loads options only when a dialog needs carrier types", async () => {
+    const fetchMock = stubApi(einvBase({ [`${API}/invoices/${INV}`]: detail({ actions: actions({ fix: true, void: { allowed: true, mode: "void", explanation: "作廢（後端）" } }) }) }));
+    const { wrapper } = await mountApp(`/erp/einvoice/invoices/${INV}`);
+    const optionCalls = () => fetchMock.mock.calls.filter((c) => c[0] === "/api/v1/erp/options").length;
+    expect(optionCalls()).toBe(0);
+    await wrapper.get("[data-testid=einv-action-void]").trigger("click");
+    await settle();
+    expect(optionCalls()).toBe(0);
+    await wrapper.get("[data-testid=einv-action-fix]").trigger("click");
+    await settle();
+    expect(optionCalls()).toBe(1);
   });
 
   it("invoice panel hidden without einvoice module", async () => {

@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, shallowRef, watch } from "vue";
 import { RouterLink, useRoute } from "vue-router";
+import { ApiError } from "../../../api/client";
 import type { EinvAllowance, EinvDetail } from "../../../api/types";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import PageHead from "../../shared/PageHead.vue";
 import { erpErrorMessage } from "../../shared/production/errors";
 import { fmtQty } from "../../shared/production/qty";
-import { downloadProof, EINV_API, fetchInvoice, INVOICES_PATH, invoicePath, yuan } from "./api";
+import { downloadProof, EINV_API, fetchInvoice, INVOICES_PATH, invoicePath, taipeiTime, yuan } from "./api";
 import { countdownText } from "./countdown";
 import InvoiceActionDialog, { type ActionKind } from "./InvoiceActionDialog.vue";
 import "./einvoice.css";
@@ -17,6 +18,7 @@ import "./einvoice.css";
  * 提醒（`warnings`，例如自動作廢的 B2B 發票要聯絡買方 `b2b_contact_buyer`）與錯誤訊息照登；
  * 作廢紀錄有來源（例如銷貨退回自動作廢）時照登後端的 `source_label`。
  * 品項金額的欄名依發票種類寫明含稅或未稅（有統編的發票明細是未稅）。
+ * 動作失敗是 409／412（別人或背景工作剛改過這張發票）時重新讀取明細，拿到新的版本號與按鈕，錯誤訊息留著。
  */
 const route = useRoute();
 const store = useWorkspaceStore();
@@ -65,11 +67,23 @@ async function simple(verb: "retry" | "refresh-draft", label: string): Promise<v
   notice.value = "";
   const res = await store.run("POST", EINV_API.invoiceVerb(d.id, verb), {}, { recordVersion: d.row_version, localError: true });
   if (res === null) {
-    error.value = store.lastError ? erpErrorMessage(store.lastError) : store.error;
+    const err = store.lastError;
+    error.value = err ? erpErrorMessage(err) : store.error;
+    if (isStale(err)) await load();
     return;
   }
   notice.value = `已送出：${label}。`;
   await load();
+}
+
+/** 409／412：發票已經被改過，畫面上的版本號與按鈕都過期了。 */
+function isStale(err: unknown): boolean {
+  return err instanceof ApiError && (err.status === 409 || err.status === 412);
+}
+
+/** 對話框送出遇到 409／412：重新讀取明細（對話框與錯誤訊息留著）。 */
+function stale(): void {
+  void load();
 }
 
 /** 下載證明聯；下載中停用按鈕，連點不會下載兩次。 */
@@ -87,10 +101,7 @@ async function proof(): Promise<void> {
   }
 }
 
-function when(iso: string | null): string {
-  if (!iso) return "";
-  return new Date(iso).toLocaleString("zh-TW", { timeZone: "Asia/Taipei", hour12: false });
-}
+const when = taipeiTime;
 
 const amountHead = computed(() => (inv.value?.kind === "b2b" ? "金額（元，未稅）" : "金額（元，含稅）"));
 const anyAction = computed(() => {
@@ -243,7 +254,7 @@ onMounted(() => void load());
         </ul>
       </section>
 
-      <InvoiceActionDialog :open="dialog !== null" :kind="dialog" :invoice="inv" :allowance="target" @close="dialog = null" @done="done" />
+      <InvoiceActionDialog :open="dialog !== null" :kind="dialog" :invoice="inv" :allowance="target" @close="dialog = null" @done="done" @stale="stale" />
     </template>
   </div>
 </template>
