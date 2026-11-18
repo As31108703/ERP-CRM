@@ -1,7 +1,10 @@
 """整合設定（子專案 5 Task 2）：雲端版不能讓 webhook 送到內部網路、測試替身主機受限、驗證訊息
 不帶輸入值、模擬模式拒絕綠界物流的網址覆寫。"""
 
+import logging
+
 import pytest
+from loguru import logger
 from pydantic import SecretStr, ValidationError
 
 from src.app import create_app
@@ -11,6 +14,7 @@ from src.config.settings import (
     Settings,
     check_integrations,
     check_simulation_env,
+    integration_warnings,
 )
 
 MESSAGE = "APP__WEBHOOK_ALLOW_PRIVATE 只能用在自架版"
@@ -142,3 +146,75 @@ def test_secret_values_not_in_errors():
         )
     assert "evil" not in str(exc.value)
     assert "k" * 40 not in str(exc.value)
+
+
+STUB_RULE = (
+    "正式模式設定 INTEGRATIONS__WEBHOOK_STUB_HOST 時，必須同時開啟 APP__WEBHOOK_ALLOW_PRIVATE"
+)
+
+
+def test_stub_host_in_production_requires_allow_private(prod_settings: Settings):
+    stub = IntegrationsConfig(webhook_stub_host="website-stub")
+    # 模擬模式不需要
+    check_integrations(AppConfig(), stub)
+    with pytest.raises(ValueError) as exc:
+        check_integrations(prod_settings.app, stub)
+    assert STUB_RULE in str(exc.value)
+    assert "website-stub" not in str(exc.value)
+    allowed = prod_settings.app.model_copy(update={"webhook_allow_private": True})
+    check_integrations(allowed, stub)
+    check_integrations(prod_settings.app, IntegrationsConfig())
+
+    # Settings 的 validator
+    with pytest.raises(ValidationError) as verr:
+        Settings(app=prod_settings.app, integrations=stub)
+    assert STUB_RULE in str(verr.value)
+    assert Settings(app=allowed, integrations=stub).integrations.webhook_stub_host == (
+        "website-stub"
+    )
+    # model_copy 略過 validator：create_app 再檢查一次
+    with pytest.raises(ValueError) as exc:
+        create_app(prod_settings.model_copy(update={"integrations": stub}))
+    assert STUB_RULE in str(exc.value)
+
+
+def test_stub_host_startup_warning(test_settings: Settings):
+    assert integration_warnings(test_settings) == []
+    settings = test_settings.model_copy(
+        update={"integrations": IntegrationsConfig(webhook_stub_host="127.0.0.1")}
+    )
+    lines: list[str] = []
+    sink = logger.add(lambda message: lines.append(str(message)), level="WARNING")
+    try:
+        create_app(settings)
+    finally:
+        logger.remove(sink)
+    joined = "\n".join(lines)
+    assert "INTEGRATIONS__WEBHOOK_STUB_HOST" in joined
+    assert "127.0.0.1" not in joined
+
+
+def test_access_log_masks_hook_token():
+    from src.core import logs
+
+    logs.configure()
+    access = logging.getLogger("uvicorn.access")
+    assert sum(isinstance(f, logs.HookTokenFilter) for f in access.filters) == 1
+    logs.configure()
+    assert sum(isinstance(f, logs.HookTokenFilter) for f in access.filters) == 1
+
+    record = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        __file__,
+        1,
+        '%s - "%s %s HTTP/%s" %d',
+        ("1.2.3.4:5", "POST", "/api/hooks/ecpay_logistics/SECRETTOKEN?x=1", "1.1", 200),
+        None,
+    )
+    assert access.filter(record)
+    message = record.getMessage()
+    assert "SECRETTOKEN" not in message
+    assert "/api/hooks/ecpay_logistics/***?x=1" in message
+    assert logs.mask_hook_path("/api/v1/company") == "/api/v1/company"
+    assert logs.mask_hook_path("/api/hooks/a/b/c") == "/api/hooks/a/***/c"

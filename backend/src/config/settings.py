@@ -242,11 +242,33 @@ def check_production_app(app: AppConfig) -> None:
         raise ValueError(f"APP__SECRET_KEY 長度不足，至少需要 {SECRET_KEY_MIN_LENGTH} 字元")
 
 
-def check_integrations(app: AppConfig) -> None:
+def check_integrations(app: AppConfig, integrations: IntegrationsConfig | None = None) -> None:
     """串接設定的部署規則（兩種模式都檢查）。create_app 與背景工作程序會再呼叫一次：
-    `model_copy(update=...)` 不會重跑 validator。"""
+    `model_copy(update=...)` 不會重跑 validator。訊息只列變數名稱，不印出值。"""
     if app.deployment == "cloud" and app.webhook_allow_private:
         raise ValueError("APP__WEBHOOK_ALLOW_PRIVATE 只能用在自架版")
+    if (
+        app.mode == "production"
+        and integrations is not None
+        and integrations.webhook_stub_host is not None
+        and not app.webhook_allow_private
+    ):
+        # 替身主機的 webhook 不受內部位址限制；正式模式只在明確允許內部位址的自架版測試環境使用
+        raise ValueError(
+            "正式模式設定 INTEGRATIONS__WEBHOOK_STUB_HOST 時，必須同時開啟 "
+            "APP__WEBHOOK_ALLOW_PRIVATE（只限自架版的測試環境）"
+        )
+
+
+def integration_warnings(settings: "Settings") -> list[str]:
+    """啟動時要記在日誌的提醒（只有變數名稱，不含設定值）。"""
+    warnings: list[str] = []
+    if settings.integrations.webhook_stub_host is not None:
+        warnings.append(
+            "已設定 INTEGRATIONS__WEBHOOK_STUB_HOST：送往測試替身主機的 webhook 不受內部位址限制，"
+            "只能用在測試環境"
+        )
+    return warnings
 
 
 def check_production_settings(app: AppConfig, mail: MailConfig) -> None:
@@ -289,5 +311,5 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def _check_production(self) -> Self:
         check_production_settings(self.app, self.mail)
-        check_integrations(self.app)
+        check_integrations(self.app, self.integrations)
         return self

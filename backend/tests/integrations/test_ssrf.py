@@ -98,9 +98,16 @@ def test_blocked_addresses(address: str):
     assert exc.value.message.startswith("這個網址指向內部網路（")
     if address == "169.254.169.254":
         assert "雲端中繼資料" in exc.value.message
-    # 自架版允許內部位址
-    out = ssrf.resolve(target, allow_private=True, stub_host=None, resolver=fake_resolver(address))
-    assert out == [address]
+    # 自架版允許內部位址，雲端中繼資料與鏈結本地除外
+    resolver = fake_resolver(address)
+    if ssrf.blocked_category(address) in ssrf.ALWAYS_BLOCKED:
+        with pytest.raises(Problem) as exc:
+            ssrf.resolve(target, allow_private=True, stub_host=None, resolver=resolver)
+        assert _code(exc) == (422, "webhook_url_blocked")
+    else:
+        assert ssrf.resolve(target, allow_private=True, stub_host=None, resolver=resolver) == [
+            address
+        ]
 
 
 def test_mixed_and_stub_host():
@@ -149,3 +156,80 @@ def test_categories_unwrap_embedded_ipv4():
     assert ssrf.blocked_category("100.64.1.1") == "電信共用位址"
     assert ssrf.blocked_category("192.0.2.1") == "保留位址"
     assert ssrf.blocked_category("not-an-ip") == "保留位址"
+
+
+def test_metadata_blocked_even_when_private_allowed():
+    target = ssrf.check_url("https://hooks.example.com/h", mode="production", stub_host=None)
+    stub = ssrf.check_url("http://website-stub/h", mode="production", stub_host="website-stub")
+    for address in ("169.254.169.254", "fd00:ec2::254", "::ffff:169.254.169.254", "169.254.1.1"):
+        for t, stub_host in ((target, None), (stub, "website-stub")):
+            with pytest.raises(Problem) as exc:
+                ssrf.resolve(
+                    t, allow_private=True, stub_host=stub_host, resolver=fake_resolver(address)
+                )
+            assert _code(exc) == (422, "webhook_url_blocked"), address
+    # IP 字面值同樣擋下
+    for url in ("https://169.254.169.254/", "https://[fd00:ec2::254]/"):
+        with pytest.raises(Problem) as exc:
+            ssrf.check_url(url, mode="production", stub_host=None, allow_private=True)
+        assert "雲端中繼資料" in exc.value.message
+    # 其他內部位址在自架版照常放行
+    assert ssrf.resolve(
+        target, allow_private=True, stub_host=None, resolver=fake_resolver("127.0.0.1")
+    ) == ["127.0.0.1"]
+    assert ssrf.blocked_category("168.63.129.16") == "雲端中繼資料"
+
+
+def test_site_local_ipv6_blocked():
+    assert ssrf.blocked_category("fec0::1") == "私有網路"
+    assert ssrf.blocked_category("feff::1") == "私有網路"
+
+
+def test_idn_and_malformed_hosts():
+    target = ssrf.check_url("https://例子.台灣/hook", mode="production", stub_host=None)
+    assert target.host == "例子.台灣".encode("idna").decode("ascii")
+    assert target.host.startswith("xn--") and target.host.isascii()
+    # 大小寫、結尾的點都正規化
+    assert ssrf.check_url(
+        "https://Hooks.Example.COM./h", mode="production", stub_host=None
+    ).host == ("hooks.example.com")
+    bad = [
+        f"https://{'a' * 64}.com/",
+        "https://exa mple.com/",
+        "https://exa_mple.com/",
+        "https://-example.com/",
+        "https://example..com/",
+        f"https://{'a.' * 127}com/",
+        "https://exa%mple.com/",
+    ]
+    for url in bad:
+        with pytest.raises(Problem) as exc:
+            ssrf.check_url(url, mode="simulation", stub_host=None)
+        assert _code(exc) == (422, "webhook_url_invalid"), url
+
+
+def test_legacy_ipv4_literals_rejected():
+    for url in (
+        "https://2130706433/",
+        "https://0x7f.1/",
+        "https://0177.0.0.1/",
+        "https://127.1/",
+        "https://1572395042/",
+    ):
+        with pytest.raises(Problem) as exc:
+            ssrf.check_url(url, mode="production", stub_host=None)
+        assert _code(exc) == (422, "webhook_url_invalid"), url
+    # 結尾帶點的內部位址也擋下（與解析一致）
+    with pytest.raises(Problem) as exc:
+        ssrf.check_url("https://127.0.0.1./", mode="production", stub_host=None)
+    assert exc.value.code in ("webhook_url_invalid", "webhook_url_blocked")
+    # 標準寫法的公開 IP 可以
+    assert ssrf.check_url("https://93.184.216.34/", mode="production", stub_host=None).host == (
+        "93.184.216.34"
+    )
+    assert (
+        ssrf.check_url(
+            "https://[2606:2800:220:1:248:1893:25c8:1946]/", mode="production", stub_host=None
+        ).host
+        == "2606:2800:220:1:248:1893:25c8:1946"
+    )

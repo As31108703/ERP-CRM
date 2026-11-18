@@ -31,6 +31,7 @@ from fastapi import APIRouter, Request, Response
 from loguru import logger
 from sqlalchemy import BigInteger, Column, DateTime, Engine, text
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Field, Session, SQLModel
 from starlette.concurrency import run_in_threadpool
 
@@ -100,13 +101,22 @@ def unregister_source(name: str) -> None:
 
 # --- 速率與拒絕計數（各自的短交易） ---------------------------------------------------------
 
+# 視窗只會往前：別的程序已經開了較新的視窗時，這次請求計入那個視窗，不把它改回舊視窗
 _RATE_HIT = text(
     "INSERT INTO inbound_rate (source, route_token, window_start, count) "
     "VALUES (:source, :token, :window, 1) "
     "ON CONFLICT (source, route_token) DO UPDATE SET "
-    "count = CASE WHEN inbound_rate.window_start = EXCLUDED.window_start "
-    "THEN inbound_rate.count + 1 ELSE 1 END, window_start = EXCLUDED.window_start "
-    "RETURNING count"
+    "count = CASE WHEN EXCLUDED.window_start > inbound_rate.window_start "
+    "THEN 1 ELSE inbound_rate.count + 1 END, "
+    "window_start = GREATEST(inbound_rate.window_start, EXCLUDED.window_start) "
+    "RETURNING count, window_start"
+)
+# 清掉過期的計數：只刪沒有被別的交易鎖住的列（不等鎖、不會與計數的交易互相等待而死結），
+# 一次最多 _PURGE_BATCH 列
+_PURGE_BATCH = 500
+_RATE_PURGE = text(
+    "DELETE FROM inbound_rate WHERE ctid IN (SELECT ctid FROM inbound_rate "
+    "WHERE window_start < :before LIMIT :batch FOR UPDATE SKIP LOCKED)"
 )
 
 
@@ -114,18 +124,25 @@ def _window_start(now: datetime) -> datetime:
     return now.replace(second=0, microsecond=0)
 
 
+def _purge_rate(engine: Engine, before: datetime) -> None:
+    """盡力清除過期的速率計數；失敗（例如鎖逾時）就略過，不影響這次通知。"""
+    try:
+        with Session(engine) as db:
+            db.execute(_RATE_PURGE, {"before": before, "batch": _PURGE_BATCH})
+            db.commit()
+    except SQLAlchemyError:
+        logger.info("inbound 速率計數清理略過")
+
+
 def _hit_rate(engine: Engine, source: str, token: str, now: datetime, limit: int) -> None:
-    window = _window_start(now)
     with Session(engine) as db:
-        count = db.execute(
-            _RATE_HIT, {"source": source, "token": token, "window": window}
-        ).scalar_one()
-        if count == 1:
-            db.execute(
-                text("DELETE FROM inbound_rate WHERE window_start < :before"),
-                {"before": window - _RATE_RETENTION},
-            )
+        count, window = db.execute(
+            _RATE_HIT, {"source": source, "token": token, "window": _window_start(now)}
+        ).one()
         db.commit()
+    if count == 1:
+        # 計數已經提交；清理在自己的交易裡做
+        _purge_rate(engine, window - _RATE_RETENTION)
     if count > limit:
         retry_ms = max(1, int((window + _WINDOW - now) / timedelta(milliseconds=1)))
         raise Problem(429, "rate_limit", "通知太頻繁，請稍後再送", retry_ms)
@@ -238,7 +255,8 @@ async def receive(source: str, route_token: str, request: Request) -> Response:
         )
     except HookRejected:
         await run_in_threadpool(_count_reject, engine, src.name, now)
-        # 只記來源，不記路由碼、原因與內容
+        # 應用程式日誌只記來源，不記路由碼、原因與內容。網址裡的路由碼另由存取日誌的過濾器
+        # 遮蔽（uvicorn：core/logs.py；nginx：frontend/nginx.conf 的 log_format）
         logger.info("inbound {} rejected", src.name)
         raise Problem(401, "hook_signature_invalid", "通知的簽章不符") from None
     return Response(content=src.ok_body, media_type=src.ok_media_type)

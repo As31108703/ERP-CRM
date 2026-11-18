@@ -2,6 +2,7 @@
 只在正式模式提供。"""
 
 import json
+import threading
 import uuid
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
@@ -78,19 +79,23 @@ def hook(
     make_prod_client: Callable[..., TestClient], prod_engine: Engine, source: Behaviour
 ) -> TestClient:
     client = make_prod_client()
-    with Session(prod_engine) as db:
+    source.routes[TOKEN] = _workspace(prod_engine, "22099131")
+    return client
+
+
+def _workspace(engine: Engine, tax_id: str) -> uuid.UUID:
+    with Session(engine) as db:
         row = WorkspaceRow(
             generation_id="test",
             industry="retail",
-            company_name="測試公司",
+            company_name=f"測試公司{tax_id}",
             modules=[],
             template_version=1,
-            tax_id="22099131",
+            tax_id=tax_id,
         )
         db.add(row)
         db.commit()
-        source.routes[TOKEN] = row.id
-    return client
+        return row.id
 
 
 def _scalar(engine: Engine, sql: str, **params: Any) -> Any:
@@ -273,3 +278,94 @@ def test_not_mounted_in_simulation(client: TestClient, source: Behaviour):
     res = client.post(HOOK, content=_body(), headers={"X-Test-Sig": "ok"})
     assert res.status_code == 404
     assert inbound.PROCESS_KIND in jobs.registered_kinds()
+
+
+def test_dedup_is_per_workspace(hook: TestClient, prod_engine: Engine, source: Behaviour):
+    # 別家公司以自己的憑證送出相同 dedup_key 的通知，不會擋掉這家公司的通知
+    source.routes["route-token-b"] = _workspace(prod_engine, "53100003")
+    for path in (HOOK, f"/api/hooks/{SOURCE}/route-token-b", HOOK):
+        res = hook.post(path, content=_body(), headers={"X-Test-Sig": "ok"})
+        assert res.status_code == 200
+    with prod_engine.connect() as conn:
+        rows = conn.execute(text("SELECT workspace_id, dedup_key FROM inbound_event")).all()
+        job_companies = set(conn.execute(text("SELECT company_id FROM bg_job")).scalars())
+    assert sorted(str(r.workspace_id) for r in rows) == sorted(
+        str(source.routes[t]) for t in (TOKEN, "route-token-b")
+    )
+    assert {r.dedup_key for r in rows} == {"evt-1"}
+    assert job_companies == {source.routes[TOKEN], source.routes["route-token-b"]}
+
+
+def test_concurrent_duplicate_posts(hook: TestClient, prod_engine: Engine):
+    barrier = threading.Barrier(4)
+    statuses: list[int] = []
+
+    def post() -> None:
+        barrier.wait()
+        res = hook.post(HOOK, content=_body(), headers={"X-Test-Sig": "ok"})
+        statuses.append(res.status_code)
+
+    threads = [threading.Thread(target=post) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    assert statuses == [200, 200, 200, 200]
+    assert _scalar(prod_engine, "SELECT count(*) FROM inbound_event") == 1
+    assert _scalar(prod_engine, "SELECT count(*) FROM bg_job") == 1
+    assert _scalar(prod_engine, "SELECT count FROM inbound_rate") == 4
+
+
+def test_rate_cleanup_skips_locked_rows(
+    hook: TestClient, prod_engine: Engine, frozen: list[datetime]
+):
+    old = NOW - timedelta(hours=3)
+    with prod_engine.begin() as conn:
+        for token in ("stale-locked", "stale-free"):
+            conn.execute(
+                text(
+                    "INSERT INTO inbound_rate (source, route_token, window_start, count) "
+                    "VALUES (:s, :t, :w, 1)"
+                ),
+                {"s": SOURCE, "t": token, "w": old},
+            )
+    # 另一個交易鎖著其中一列（例如正在替那個路由碼計數）：清理不等它，也不讓通知失敗
+    with prod_engine.connect() as holder:
+        trans = holder.begin()
+        holder.execute(
+            text("SELECT 1 FROM inbound_rate WHERE route_token = 'stale-locked' FOR UPDATE")
+        )
+        started = datetime.now(UTC)
+        res = hook.post(HOOK, content=_body(), headers={"X-Test-Sig": "ok"})
+        assert res.status_code == 200
+        assert datetime.now(UTC) - started < timedelta(seconds=10)
+        trans.rollback()
+    tokens = set(
+        _scalar_list(prod_engine, "SELECT route_token FROM inbound_rate ORDER BY route_token")
+    )
+    assert tokens == {"stale-locked", TOKEN}
+
+
+def _scalar_list(engine: Engine, sql: str) -> list[Any]:
+    with engine.connect() as conn:
+        return list(conn.execute(text(sql)).scalars())
+
+
+def test_rate_window_never_moves_back(
+    hook: TestClient, prod_engine: Engine, frozen: list[datetime]
+):
+    # 另一個程序已經開了下一分鐘的視窗；這個程序的時鐘稍慢，仍計入較新的視窗
+    newer = NOW.replace(second=0) + timedelta(minutes=1)
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO inbound_rate (source, route_token, window_start, count) "
+                "VALUES (:s, :t, :w, 5)"
+            ),
+            {"s": SOURCE, "t": TOKEN, "w": newer},
+        )
+    assert hook.post(HOOK, content=_body(), headers={"X-Test-Sig": "ok"}).status_code == 200
+    with prod_engine.connect() as conn:
+        row = conn.execute(text("SELECT window_start, count FROM inbound_rate")).one()
+    assert row.window_start == newer
+    assert row.count == 6

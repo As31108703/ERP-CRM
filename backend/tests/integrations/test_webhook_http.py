@@ -2,6 +2,8 @@
 （DNS rebinding）、不跟隨轉址、模擬模式只允許 webhook、日誌不含查詢字串、回應只讀 64 KB。"""
 
 import socket
+import threading
+import time
 
 import httpx
 import pytest
@@ -147,7 +149,7 @@ def test_log_has_no_query_and_body_capped(prod_settings: Settings, logs: list[st
     http.set_transport_for_tests(transport)
     out = http.request_webhook(
         prod_settings,
-        "https://hooks.example.com/a?token=QQQQ",
+        "https://hooks.example.com/services/PATHSECRET99?token=QQQQ",
         body=b'{"secret":"BODYSECRET"}',
         headers={"X-Signature": "SIGVALUE"},
         resolver=fake_resolver("93.184.216.34"),
@@ -155,8 +157,17 @@ def test_log_has_no_query_and_body_capped(prod_settings: Settings, logs: list[st
     assert len(out.body) == 65536
     assert transport.requests[0].url.query == b"token=QQQQ"
     joined = "\n".join(logs)
-    assert "outbound POST hooks.example.com/a 200" in joined
-    for leaked in ("token=QQQQ", "QQQQ", "BODYSECRET", "SIGVALUE", "93.184.216.34"):
+    # 只記協定與主機：webhook 的路徑常帶著權杖
+    assert "outbound POST https://hooks.example.com 200" in joined
+    for leaked in (
+        "token=QQQQ",
+        "QQQQ",
+        "BODYSECRET",
+        "SIGVALUE",
+        "93.184.216.34",
+        "PATHSECRET99",
+        "/services",
+    ):
         assert leaked not in joined
 
 
@@ -168,11 +179,146 @@ def test_errors_masked(prod_settings: Settings):
     with pytest.raises(http.OutboundError) as exc:
         http.request_webhook(
             prod_settings,
-            "https://hooks.example.com/a?token=QQQQSECRET",
+            "https://hooks.example.com/hook/PATHSECRET99?token=QQQQSECRET",
             body=b"{}",
             headers={},
             resolver=fake_resolver("93.184.216.34"),
         )
     assert exc.value.kind == "connect"
     assert "QQQQSECRET" not in exc.value.safe_message
+    assert "PATHSECRET99" not in exc.value.safe_message
     assert exc.value.__cause__ is None and exc.value.__context__ is None
+
+
+def test_ipv6_and_idn_pinned(prod_settings: Settings):
+    transport = Recorder(lambda _r: httpx.Response(200))
+    http.set_transport_for_tests(transport)
+    resolver = fake_resolver("2606:2800:220:1:248:1893:25c8:1946")
+    out = http.request_webhook(
+        prod_settings, "https://例子.台灣/hook", body=b"{}", headers={}, resolver=resolver
+    )
+    assert out.status == 200
+    ascii_host = "例子.台灣".encode("idna").decode("ascii")
+    assert resolver.calls == [(ascii_host, 443)]  # type: ignore[attr-defined]
+    [sent] = transport.requests
+    assert sent.url.host == "2606:2800:220:1:248:1893:25c8:1946"
+    assert str(sent.url).startswith("https://[2606:2800:220:1:248:1893:25c8:1946]/hook")
+    assert sent.headers["host"] == ascii_host
+    assert sent.extensions["sni_hostname"] == ascii_host
+
+    with pytest.raises(Problem) as exc:
+        http.request_webhook(
+            prod_settings, f"https://{'a' * 64}.com/", body=b"", headers={}, resolver=resolver
+        )
+    assert exc.value.code == "webhook_url_invalid"
+
+
+def test_resolver_encoding_error_is_outbound_error(prod_settings: Settings):
+    def bad(*_args, **_kwargs) -> list:
+        raise UnicodeError("label empty or too long")
+
+    with pytest.raises(http.OutboundError) as exc:
+        http.request_webhook(
+            prod_settings, "https://hooks.example.com/h", body=b"", headers={}, resolver=bad
+        )
+    assert exc.value.kind == "connect"
+
+
+def test_tries_addresses_in_order(prod_settings: Settings):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "2606:2800:220:1:248:1893:25c8:1946":
+            raise httpx.ConnectError("no route", request=request)
+        return httpx.Response(200)
+
+    transport = Recorder(handler)
+    http.set_transport_for_tests(transport)
+    out = http.request_webhook(
+        prod_settings,
+        "https://hooks.example.com/h",
+        body=b"{}",
+        headers={},
+        resolver=fake_resolver("2606:2800:220:1:248:1893:25c8:1946", "93.184.216.34"),
+    )
+    assert out.status == 200
+    assert [r.url.host for r in transport.requests] == [
+        "2606:2800:220:1:248:1893:25c8:1946",
+        "93.184.216.34",
+    ]
+    # 每個位址都要通過檢查：其中一個是內部位址就一個都不送
+    transport.requests.clear()
+    with pytest.raises(Problem):
+        http.request_webhook(
+            prod_settings,
+            "https://hooks.example.com/h",
+            body=b"{}",
+            headers={},
+            resolver=fake_resolver("93.184.216.34", "10.0.0.1"),
+        )
+    assert transport.requests == []
+
+    # 非連線錯誤（例如已送出後的逾時）不換位址，避免重複投遞
+    def slow(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timeout", request=request)
+
+    slow_transport = Recorder(slow)
+    http.set_transport_for_tests(slow_transport)
+    with pytest.raises(http.OutboundError) as exc:
+        http.request_webhook(
+            prod_settings,
+            "https://hooks.example.com/h",
+            body=b"{}",
+            headers={},
+            resolver=fake_resolver("93.184.216.34", "93.184.216.35"),
+        )
+    assert exc.value.kind == "timeout"
+    assert len(slow_transport.requests) == 1
+
+
+def test_dns_counts_toward_deadline(prod_settings: Settings):
+    release = threading.Event()
+
+    def hanging(host: str, port: int, *args, **kwargs) -> list:
+        release.wait(5)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    transport = Recorder(lambda _r: httpx.Response(200))
+    http.set_transport_for_tests(transport)
+    started = time.monotonic()
+    try:
+        with pytest.raises(http.OutboundError) as exc:
+            http.request_webhook(
+                prod_settings,
+                "https://hooks.example.com/h",
+                body=b"{}",
+                headers={},
+                timeout=0.3,
+                resolver=hanging,
+            )
+    finally:
+        release.set()
+    assert exc.value.kind == "timeout"
+    assert time.monotonic() - started < 2
+    assert transport.requests == []
+
+
+def test_ignores_proxy_environment(prod_settings: Settings, monkeypatch: pytest.MonkeyPatch):
+    # 代理的通道不帶 SNI：webhook 不使用環境變數的代理設定（trust_env=False）；
+    # 加值中心的 request 維持原本的行為
+    seen: list[bool] = []
+    real_client = httpx.Client
+
+    def client(*args, **kwargs):  # type: ignore[no-untyped-def]
+        seen.append(kwargs.get("trust_env", True))
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(http.httpx, "Client", client)
+    http.set_transport_for_tests(Recorder(lambda _r: httpx.Response(200)))
+    http.request_webhook(
+        prod_settings,
+        "https://hooks.example.com/h",
+        body=b"{}",
+        headers={},
+        resolver=fake_resolver("93.184.216.34"),
+    )
+    http.request(prod_settings, "POST", "https://einvoice-stage.ecpay.com.tw/x")
+    assert seen == [False, True]

@@ -3,6 +3,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, FastAPI, Request
+from loguru import logger
 from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session
@@ -13,6 +14,7 @@ from src.config.settings import (
     check_integrations,
     check_production_settings,
     check_simulation_env,
+    integration_warnings,
 )
 from src.core import clock, logs
 from src.core.db import make_engine
@@ -115,7 +117,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Settings 的 validator 已檢查過，但 model_copy(update=...) 會略過 validator，這裡再檢查一次
     check_production_settings(settings.app, settings.mail)
     # 雲端版不能讓 webhook 送到內部網路（APP__WEBHOOK_ALLOW_PRIVATE）
-    check_integrations(settings.app)
+    check_integrations(settings.app, settings.integrations)
+    for warning in integration_warnings(settings):
+        logger.warning(warning)
     # 模擬模式不能帶電子發票／綠界相關的環境變數（訊息只列變數名稱）
     check_simulation_env(settings.app.mode, os.environ, loaded=settings.model_fields_set)
     # 自動建立工作區的預設值不合法時直接啟動失敗，不要等到每個新 session 才出錯

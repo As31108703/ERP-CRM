@@ -21,6 +21,7 @@
 
 import json as _json
 import socket
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -39,6 +40,8 @@ ErrorKind = Literal["timeout", "connect", "protocol"]
 MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 # webhook 回應只讀這麼多（接收端回什麼都不影響結果，只留下給開發者頁顯示的開頭）
 WEBHOOK_RESPONSE_BYTES = 64 * 1024
+# webhook 路徑中至少這麼長的片段視為可能的權杖，錯誤訊息裡遮蔽
+_PATH_SECRET_MIN = 8
 _TOO_LARGE = "回應內容超過上限"
 _TOO_SLOW = "超過連線總時限"
 
@@ -107,6 +110,7 @@ def _exchange(
     truncate: bool,
     secrets: Sequence[str],
     send: dict[str, Any],
+    trust_env: bool = True,
 ) -> OutboundResponse:
     """送出一個請求並讀回應（兩個公開函式共用）。
 
@@ -118,7 +122,12 @@ def _exchange(
     response: OutboundResponse | None = None
     try:
         with (
-            httpx.Client(transport=_transport, follow_redirects=False, timeout=seconds) as client,
+            httpx.Client(
+                transport=_transport,
+                follow_redirects=False,
+                timeout=seconds,
+                trust_env=trust_env,
+            ) as client,
             client.stream(verb, url, **send) as raw,
         ):
             declared = raw.headers.get("content-length", "")
@@ -194,6 +203,27 @@ def request(
     )
 
 
+def _resolve_within(resolve: Callable[[], list[str]], seconds: float) -> list[str]:
+    """在 `seconds` 秒內完成 DNS 解析，否則拋 `TimeoutError`。`getaddrinfo` 不能中斷，
+    所以在 daemon 執行緒裡跑：逾時後不等它，它結束時結果直接丟掉。"""
+    box: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            box["ok"] = resolve()
+        except BaseException as exc:  # 交回呼叫端的執行緒再拋出
+            box["error"] = exc
+
+    worker = threading.Thread(target=run, name="webhook-resolve", daemon=True)
+    worker.start()
+    worker.join(max(seconds, 0.0))
+    if worker.is_alive():
+        raise TimeoutError
+    if "error" in box:
+        raise box["error"]
+    return box["ok"]
+
+
 def request_webhook(
     settings: Settings,
     url: str,
@@ -205,15 +235,18 @@ def request_webhook(
 ) -> OutboundResponse:
     """送出 webhook（POST），兩種模式都可用（沙盒的 webhook 也走這裡）。
 
-    1. `ssrf.check_url`：網址規則（正式模式 https、443；不帶帳密與片段）；
+    1. `ssrf.check_url`：網址規則（正式模式 https、443；不帶帳密與片段；主機轉成 IDNA 的
+       ASCII 形式）；
     2. `ssrf.resolve`：只解析一次，任何位址是內部網路就拋 422 `webhook_url_blocked`；
-    3. 以解析出的第一個位址組網址連線，`Host` 標頭與 TLS 的 SNI 用原主機名稱。DNS 之後改指向
-       別處（DNS rebinding）也不會再解析；
+    3. 依解析順序逐一連線（全部位址都已通過檢查；連不上才換下一個），`Host` 標頭與 TLS 的 SNI
+       用原主機名稱。DNS 之後改指向別處（DNS rebinding）也不會再解析；
     4. 不跟隨轉址（3xx 照常回傳給呼叫端）；回應本文最多讀 `WEBHOOK_RESPONSE_BYTES`，其餘捨棄；
-       `timeout` 是總時限。
+    5. `timeout` 是含 DNS 解析在內的總時限；不使用環境變數的代理設定（`trust_env=False`）：
+       代理的通道不帶 SNI，憑證會改以 IP 比對而失敗，連線也不再是檢查過的位址。
 
-    非 2xx 照常回傳；解析失敗、連線失敗或逾時拋 `OutboundError`。日誌與 `request` 同一格式
-    （原主機與路徑，不含查詢字串），不記請求標頭與內容。"""
+    非 2xx 照常回傳；解析失敗、連線失敗或逾時拋 `OutboundError`。日誌只記方法、協定與主機
+    （webhook 的路徑常帶著權杖，例如 `/services/T…/B…/XXXX`），不記路徑、查詢字串、請求標頭
+    與內容。"""
     from src.platform.integrations import ssrf
 
     stub_host = settings.integrations.webhook_stub_host
@@ -221,42 +254,64 @@ def request_webhook(
     parsed = ssrf.check_url(
         url, mode=settings.app.mode, stub_host=stub_host, allow_private=allow_private
     )
-    target = _target(url)
-    error: OutboundError | None = None
-    try:
-        addresses = ssrf.resolve(
-            parsed,
-            allow_private=allow_private,
-            stub_host=stub_host,
-            resolver=resolver or socket.getaddrinfo,
-        )
-    except OSError:
-        error = OutboundError("connect", "找不到這個網址的主機")
-    if error is not None:
-        logger.info("outbound POST {} {} 0ms", target, error.kind)
-        raise error
-    address = addresses[0]
-    netloc = f"[{address}]" if ":" in address else address
     default_port = 443 if parsed.scheme == "https" else 80
     port_suffix = "" if parsed.port == default_port else f":{parsed.port}"
+    host_text = parsed.host if ":" not in parsed.host else f"[{parsed.host}]"
+    target = f"{parsed.scheme}://{host_text}{port_suffix}"
+    started = time.monotonic()
+    deadline = started + timeout
+    error: OutboundError | None = None
+    try:
+        addresses = _resolve_within(
+            lambda: ssrf.resolve(
+                parsed,
+                allow_private=allow_private,
+                stub_host=stub_host,
+                resolver=resolver or socket.getaddrinfo,
+            ),
+            timeout,
+        )
+    except TimeoutError:
+        error = OutboundError("timeout", _TOO_SLOW)
+    except (OSError, ValueError):
+        # 解析失敗、主機名稱無法編碼（UnicodeError 是 ValueError）
+        error = OutboundError("connect", "找不到這個網址的主機")
+    if error is not None:
+        elapsed = int((time.monotonic() - started) * 1000)
+        logger.info("outbound POST {} {} {}ms", target, error.kind, elapsed)
+        raise error
     query = urlsplit(url.strip()).query
-    pinned = urlunsplit((parsed.scheme, f"{netloc}{port_suffix}", parsed.path, query, ""))
-    host_header = parsed.host if ":" not in parsed.host else f"[{parsed.host}]"
-    send_headers = {**headers, "Host": f"{host_header}{port_suffix}"}
-    # 查詢字串可能帶著權杖：錯誤訊息裡出現時一併遮蔽
+    send_headers = {**headers, "Host": f"{host_text}{port_suffix}"}
+    # 查詢字串與較長的路徑片段可能帶著權杖：錯誤訊息裡出現時一併遮蔽
     secrets = [value for _, value in parse_qsl(query, keep_blank_values=True)]
-    return _exchange(
-        settings,
-        "POST",
-        pinned,
-        target=target,
-        seconds=timeout,
-        cap=WEBHOOK_RESPONSE_BYTES,
-        truncate=True,
-        secrets=secrets,
-        send={
-            "content": body,
-            "headers": send_headers,
-            "extensions": {"sni_hostname": parsed.host},
-        },
-    )
+    secrets += [part for part in parsed.path.split("/") if len(part) >= _PATH_SECRET_MIN]
+    for index, address in enumerate(addresses):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            error = OutboundError("timeout", _TOO_SLOW)
+            logger.info("outbound POST {} {} {}ms", target, error.kind, int(timeout * 1000))
+            raise error
+        netloc = f"[{address}]" if ":" in address else address
+        pinned = urlunsplit((parsed.scheme, f"{netloc}{port_suffix}", parsed.path, query, ""))
+        try:
+            return _exchange(
+                settings,
+                "POST",
+                pinned,
+                target=target,
+                seconds=remaining,
+                cap=WEBHOOK_RESPONSE_BYTES,
+                truncate=True,
+                secrets=secrets,
+                send={
+                    "content": body,
+                    "headers": send_headers,
+                    "extensions": {"sni_hostname": parsed.host},
+                },
+                trust_env=False,
+            )
+        except OutboundError as exc:
+            # 只有連不上（還沒送出任何內容）才換下一個位址；逾時或協定錯誤可能已經送達
+            if exc.kind != "connect" or index == len(addresses) - 1:
+                raise
+    raise AssertionError("unreachable")
