@@ -1,6 +1,7 @@
 """PChome 24h 轉接器：24h 廠商後台下載的訂單報表（細部設計 §5.2、§5.4）。
 
-能力 `file_orders`、`file_settlement`（撥款報表由 Task 14 加入）；廠商 API（developers.pchome.tw）
+能力 `file_orders`、`file_settlement`（撥款報表 `SETTLEMENT`，Task 14）；
+廠商 API（developers.pchome.tw）
 要等客戶的「廠商 API 串接申請」核准，先登記憑證種類 `pchome_24h_api`（Vendor ID、Encrypt Key、
 Encrypt IV）。發票由 PChome 開給消費者（子專案 4 `channel_modes`：`platform_supplier` →
 `platform`）。平台名稱不在轉接器上（裁定 R-9）。
@@ -25,6 +26,7 @@ from typing import ClassVar
 from src.modules.channels.adapters.base import FileKind, register_adapter
 from src.modules.channels.adapters.cvs import cvs_carrier, is_cvs
 from src.modules.channels.adapters.flat_report import FlatReport, FlatReportAdapter
+from src.modules.channels.adapters.settlement_report import SettlementReport
 
 KIND = "pchome_24h"
 ORDERS_IMPORT_KIND = "channel_orders_pchome_24h"
@@ -102,6 +104,33 @@ def fulfillment_of(shipping_method: str) -> tuple[str, str | None]:
 REPORT = FlatReport(ORDER_COLUMNS, REQUIRED_KEYS, ORDER_LEVEL_KEYS, STATUS_MAP, fulfillment_of)
 
 
+# --- 撥款報表（Task 14）---------------------------------------------------------------------
+# 開工查證（2026-11-19）：24h 廠商後台的對帳報表：公開資料沒有欄名（developers.pchome.tw
+# 只有 API 分類，網路搜尋），repo 內也沒有樣本。全部欄名與費用欄都待樣本校正。
+SETTLEMENT_IMPORT_KIND = "payout_pchome_24h_settlement"
+SETTLEMENT_LABEL = "PChome 24h 廠商對帳報表"
+SETTLEMENT_COLUMNS: dict[str, str] = {
+    "payout_id": "結帳單號",  # 待樣本校正
+    "payout_date": "結帳日期",  # 待樣本校正
+    "order_id": "訂單編號",  # 待樣本校正
+    "gross": "銷售金額",  # 待樣本校正
+    "net": "實付金額",  # 待樣本校正
+}
+SETTLEMENT_FEE_COLUMNS: dict[str, str] = {
+    "平台服務費": "commission",  # 待樣本校正
+    "金流手續費": "payment_fee",  # 待樣本校正
+    "物流費": "shipping_fee",  # 待樣本校正
+}
+SETTLEMENT = SettlementReport(
+    file_kind=FileKind("settlement", KIND, SETTLEMENT_IMPORT_KIND, SETTLEMENT_LABEL),
+    columns=SETTLEMENT_COLUMNS,
+    required=("payout_date", "order_id", "gross", "net"),
+    fee_columns=SETTLEMENT_FEE_COLUMNS,
+    dates=("payout_date",),
+    mandatory=("payout_date", "net"),
+)
+
+
 class Pchome24hAdapter(FlatReportAdapter):
     kind: ClassVar[str] = KIND
     capabilities: ClassVar[frozenset[str]] = frozenset({"file_orders", "file_settlement"})
@@ -111,6 +140,7 @@ class Pchome24hAdapter(FlatReportAdapter):
 
     REPORT: ClassVar[FlatReport] = REPORT
     ORDERS: ClassVar[FileKind] = FileKind("orders", KIND, ORDERS_IMPORT_KIND, ORDERS_LABEL)
+    SETTLEMENTS: ClassVar[tuple[SettlementReport, ...]] = (SETTLEMENT,)
 
 
 register_adapter(Pchome24hAdapter())

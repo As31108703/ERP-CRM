@@ -1,0 +1,81 @@
+[
+  {
+    "kind": "payout",
+    "statement_key": "file:{sha256}:2026-11-12",
+    "period_from": "2026-11-12",
+    "period_to": "2026-11-12",
+    "payout_date": "2026-11-12",
+    "net_amount": -2120,
+    "invoice_split": [],
+    "lines": [
+      {
+        "line_seq": 2,
+        "line_kind": "adjustment",
+        "gross": 0,
+        "fees": [
+          {
+            "fee_kind": "other",
+            "amount": 1500,
+            "tax_included": true
+          }
+        ],
+        "net": -1500,
+        "channel_order_no": null,
+        "detail": {
+          "欄位": "廣告費"
+        }
+      },
+      {
+        "line_seq": 3,
+        "line_kind": "adjustment",
+        "gross": 0,
+        "fees": [
+          {
+            "fee_kind": "other",
+            "amount": 300,
+            "tax_included": true
+          }
+        ],
+        "net": -300,
+        "channel_order_no": null,
+        "detail": {
+          "欄位": "延遲出貨罰款"
+        }
+      },
+      {
+        "line_seq": 4,
+        "line_kind": "adjustment",
+        "gross": 0,
+        "fees": [
+          {
+            "fee_kind": "other",
+            "amount": 420,
+            "tax_included": true
+          }
+        ],
+        "net": -420,
+        "channel_order_no": null,
+        "detail": {
+          "欄位": "倉儲費"
+        }
+      },
+      {
+        "line_seq": 5,
+        "line_kind": "adjustment",
+        "gross": 0,
+        "fees": [
+          {
+            "fee_kind": "other",
+            "amount": -100,
+            "tax_included": true
+          }
+        ],
+        "net": 100,
+        "channel_order_no": null,
+        "detail": {
+          "欄位": "退款補償"
+        }
+      }
+    ]
+  }
+]

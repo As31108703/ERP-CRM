@@ -24,6 +24,7 @@ from decimal import Decimal
 from typing import Any, ClassVar
 
 from src.modules.channels.adapters.base import BaseAdapter, FileKind, Row
+from src.modules.channels.adapters.settlement_report import SettlementReport
 from src.modules.channels.unified import (
     ParsedOrder,
     RowError,
@@ -243,19 +244,26 @@ def parse_orders(
 
 
 class FlatReportAdapter(BaseAdapter):
-    """只有一份訂單報表（`ORDERS`，格式 `REPORT`）的檔案轉接器的共同實作。"""
+    """只有一份訂單報表（`ORDERS`，格式 `REPORT`）的檔案轉接器的共同實作；撥款報表
+    （Task 14）以 `SETTLEMENTS` 宣告，格式見 `settlement_report`。"""
 
     REPORT: ClassVar[FlatReport]
     ORDERS: ClassVar[FileKind]
+    SETTLEMENTS: ClassVar[tuple[SettlementReport, ...]] = ()
 
     def file_kinds(self) -> list[FileKind]:
-        return [self.ORDERS]
+        return [self.ORDERS, *(s.file_kind for s in self.SETTLEMENTS)]
 
     def detect(self, header: Sequence[str], filename: str) -> FileKind | None:
-        return self.ORDERS if detect(self.REPORT, header) else None
+        if detect(self.REPORT, header):
+            return self.ORDERS
+        return next((s.file_kind for s in self.SETTLEMENTS if s.detect(header)), None)
 
     def fields(self, file_kind: FileKind) -> tuple[FieldDef, ...]:
-        return fields(self.REPORT) if file_kind == self.ORDERS else ()
+        if file_kind == self.ORDERS:
+            return fields(self.REPORT)
+        found = next((s for s in self.SETTLEMENTS if s.file_kind == file_kind), None)
+        return found.fields() if found is not None else ()
 
     def parse_orders(
         self, rows: Iterable[Row], account: ChannelAccountRow, *, observed_at: datetime

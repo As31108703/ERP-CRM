@@ -85,8 +85,16 @@ def test_adapter_declarations():
         assert "商品貨號" in adapter.sku_fix_hint
     assert store.credential_kind is None
     assert supplier.credential_kind == "momo_supplier_api"
-    assert [f.import_kind for f in store.file_kinds()] == ["channel_orders_momo_store"]
-    assert [f.import_kind for f in supplier.file_kinds()] == ["channel_orders_momo_supplier"]
+    # Task 14 加入撥款報表
+    assert [f.import_kind for f in store.file_kinds()] == [
+        "channel_orders_momo_store",
+        "payout_momo_store_h101",
+        "payout_momo_store_h102",
+    ]
+    assert [f.import_kind for f in supplier.file_kinds()] == [
+        "channel_orders_momo_supplier",
+        "payout_momo_supplier_settlement",
+    ]
     assert store.file_kinds()[0].label == "mo店+ E106 訂單總覽"
 
 

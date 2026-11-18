@@ -8,6 +8,8 @@
   畫面照登並標「請確認」。
 - `statement_key`：平台的撥款編號或對帳單號；沒有時子專案 5 以 `file:<來源檔 sha256>:<撥款日>`
   產生，畫面註明「這份報表沒有撥款編號」。
+- `LINES_MAX`、`KIND_LABELS`：一份撥款資料的列數上限、種類的白話；`file_keyed_statements`：唯讀，
+  同一個通路帳號同一個撥款日以檔案為鍵的撥款資料（子專案 5 提醒可能重複）。
 - `payout_status(db, company_id, stmt)`：唯讀，`new`／`unchanged`／`new_version`；
   `ingest_payout_statement(ctx, stmt)`：`created`／`unchanged`／`new_version`（兩者共用
   `payouts.content_hash` 與同一個「取最新版」查詢，結果一一對應）。通路帳號不屬於這家公司時
@@ -17,7 +19,7 @@
 
 import uuid
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from typing import Any, Literal
 
 from sqlmodel import Session
@@ -40,6 +42,10 @@ LINE_KINDS: tuple[str, ...] = ("order", "refund", "adjustment")
 STATEMENT_KINDS: tuple[str, ...] = ("payout", "monthly_settlement")
 ISSUE_VIA: tuple[str, ...] = ("system", "platform_value_center")
 SOURCES: tuple[str, ...] = ("file", "api")
+# 一份撥款資料最多幾列（`ingest_payout_statement` 超過時 422；子專案 5 預檢先擋）
+LINES_MAX = 5000
+# 撥款資料種類的白話（撥款頁與子專案 5 的預檢摘要共用）
+KIND_LABELS: dict[str, str] = {"payout": "撥款", "monthly_settlement": "月結對帳單"}
 
 
 @dataclass
@@ -102,3 +108,19 @@ def ingest_payout_statement(ctx: CommandContext, stmt: PayoutStatementIn) -> Pay
     from src.modules.erp.accounting.recon import payouts
 
     return payouts.ingest_payout_statement(ctx, stmt)
+
+
+@dataclass
+class FileKeyedStatement:
+    statement_key: str
+    created_at: datetime
+
+
+def file_keyed_statements(
+    db: Session, company_id: uuid.UUID, channel_account_id: uuid.UUID, payout_date: date
+) -> list[FileKeyedStatement]:
+    """唯讀：這個通路帳號這個撥款日、以檔案內容為鍵（`file:` 開頭）的撥款資料（每個鍵一筆、帶第一次
+    寫入的時間，依時間排序）。子專案 5 的預檢用它提醒「這個撥款日已經從另一份檔案匯入過」。"""
+    from src.modules.erp.accounting.recon import payouts
+
+    return payouts.file_keyed_statements(db, company_id, channel_account_id, payout_date)

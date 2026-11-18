@@ -1,6 +1,7 @@
 """蝦皮轉接器（細部設計 §5.2、§5.4；使用者決定 2026-11-03：第一版只做檔案匯入）。
 
-能力只有 `file_orders`、`file_settlement`（撥款報表的格式由 Task 14 加入）；蝦皮 API 延後，
+能力只有 `file_orders`、`file_settlement`（撥款報表「我的進帳」是 `INCOME`，Task 14）；
+蝦皮 API 延後，
 `credential_kind=None`、`rate_per_second=0`。平台名稱不在轉接器上（裁定 R-9），句子裡的「蝦皮」
 取自 `einvoice.platforms.platform_name`；只有報表名稱「蝦皮訂單報表」是轉接器自己的。
 
@@ -45,6 +46,7 @@ from typing import Any, ClassVar
 
 from src.modules.channels.adapters.base import BaseAdapter, FileKind, Row, register_adapter
 from src.modules.channels.adapters.cvs import cvs_carrier
+from src.modules.channels.adapters.settlement_report import SettlementReport
 from src.modules.channels.unified import (
     ParsedOrder,
     RowError,
@@ -127,6 +129,42 @@ STATUS_MAP: dict[str, str] = {
     "已取消": "cancelled",
     "退貨/退款": "return_requested",
 }
+# --- 我的進帳（撥款）報表（Task 14）-----------------------------------------------------------
+# 賣家中心「財務管理 → 我的進帳」匯出檔。開工查證（2026-11-19）：公開資料只確認報表位置、以「訂單
+# 編號」與訂單報表對帳、費用有「成交手續費」與「金流與系統處理費」兩類（第三方說明，費率另計）；
+# 欄名全部以計畫的暫定值實作，標「待樣本校正」。
+INCOME_IMPORT_KIND = "payout_shopee_income"
+INCOME_LABEL = "蝦皮我的進帳報表"
+# 欄位鍵 → 欄名（非費用欄）
+INCOME_COLUMNS: dict[str, str] = {
+    "payout_id": "撥款編號",  # 待樣本校正（報表若沒有這欄，以檔案內容與撥款日辨認）
+    "payout_date": "撥款日",  # 待樣本校正
+    "order_id": "訂單編號",  # 已確認（與訂單報表對帳的欄位）
+    "gross": "商品金額",  # 待樣本校正
+    "net": "淨額",  # 待樣本校正
+}
+# 費用欄名 → fee_kind（外部格式的翻譯）。全部待樣本校正；公開說明寫的是「金流與系統處理費」，
+# 計畫暫定為「金流服務費」。「賣家優惠券」「蝦幣回饋」是賣家負擔的折抵，歸到 voucher_subsidy。
+INCOME_FEE_COLUMNS: dict[str, str] = {
+    "成交手續費": "commission",
+    "金流服務費": "payment_fee",
+    "活動服務費": "service_fee",
+    "運費": "shipping_fee",
+    "運費補助": "shipping_subsidy",
+    "賣家優惠券": "voucher_subsidy",
+    "蝦幣回饋": "voucher_subsidy",
+}
+INCOME = SettlementReport(
+    file_kind=FileKind("settlement", KIND, INCOME_IMPORT_KIND, INCOME_LABEL),
+    columns=INCOME_COLUMNS,
+    required=("payout_date", "order_id", "gross", "net"),
+    fee_columns=INCOME_FEE_COLUMNS,
+    dates=("payout_date",),
+    mandatory=("payout_date", "net"),
+    # 報表上的運費補助是正數，代表蝦皮補給商家（待樣本校正）
+    credit_columns=frozenset({"運費補助"}),
+)
+
 SKU_FIX_HINT = (
     "請到蝦皮賣家中心 → 我的商品 → 編輯商品 → 規格，"
     "把「商品選項貨號」（沒有規格時是「主商品貨號」）填成本系統的商品編號"
@@ -316,18 +354,22 @@ class ShopeeAdapter(BaseAdapter):
     rate_per_second: ClassVar[float] = 0.0
 
     ORDERS: ClassVar[FileKind] = FileKind("orders", KIND, ORDERS_IMPORT_KIND, ORDERS_LABEL)
+    SETTLEMENTS: ClassVar[tuple[SettlementReport, ...]] = (INCOME,)
 
     def file_kinds(self) -> list[FileKind]:
-        return [self.ORDERS]
+        return [self.ORDERS, *(s.file_kind for s in self.SETTLEMENTS)]
 
     def detect(self, header: Sequence[str], filename: str) -> FileKind | None:
         present = {normalize_header(h) for h in header}
         needed = {normalize_header(ORDER_COLUMNS[k]) for k in REQUIRED_KEYS}
-        return self.ORDERS if needed <= present else None
+        if needed <= present:
+            return self.ORDERS
+        return next((s.file_kind for s in self.SETTLEMENTS if s.detect(header)), None)
 
     def fields(self, file_kind: FileKind) -> tuple[FieldDef, ...]:
         if file_kind != self.ORDERS:
-            return ()
+            found = next((s for s in self.SETTLEMENTS if s.file_kind == file_kind), None)
+            return found.fields() if found is not None else ()
         # 只有訂單編號由框架檢查必填；其他欄位的檢查在 parse_orders（錯誤一律是該訂單的
         # RowError，同一張訂單的列不會被框架拆開）
         return tuple(

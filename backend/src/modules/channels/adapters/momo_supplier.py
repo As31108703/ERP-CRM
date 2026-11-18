@@ -1,6 +1,6 @@
 """momo 購物網供應商轉接器：供應商後台下載的訂單報表（細部設計 §5.2、§5.4）。
 
-能力 `file_orders`、`file_settlement`（撥款報表由 Task 14 加入）；momo 沒有公開的開發者平台，
+能力 `file_orders`、`file_settlement`（撥款報表 `SETTLEMENT`，Task 14）；momo 沒有公開的開發者平台，
 API 要等客戶從供應商後台下載規格書，先登記憑證種類 `momo_supplier_api`（供應商編號、主帳號密碼、
 OTP 序號末三碼）。發票由 momo 開給消費者（子專案 4 `channel_modes`：`platform_supplier` →
 `platform`）。平台名稱不在轉接器上（裁定 R-9）。
@@ -22,6 +22,7 @@ from typing import ClassVar
 
 from src.modules.channels.adapters.base import FileKind, register_adapter
 from src.modules.channels.adapters.flat_report import FlatReport, FlatReportAdapter
+from src.modules.channels.adapters.settlement_report import SettlementReport
 
 KIND = "momo_supplier"
 ORDERS_IMPORT_KIND = "channel_orders_momo_supplier"
@@ -88,6 +89,32 @@ def fulfillment_of(_shipping_method: str) -> tuple[str, str | None]:
 REPORT = FlatReport(ORDER_COLUMNS, REQUIRED_KEYS, ORDER_LEVEL_KEYS, STATUS_MAP, fulfillment_of)
 
 
+# --- 撥款報表（Task 14）---------------------------------------------------------------------
+# 開工查證（2026-11-19）：供應商後台的對帳／付款報表：公開資料沒有欄名（細部設計 §11 的
+# 來源與網路搜尋），repo 內也沒有樣本。全部欄名與費用欄都待樣本校正。
+SETTLEMENT_IMPORT_KIND = "payout_momo_supplier_settlement"
+SETTLEMENT_LABEL = "momo 購物網供應商對帳報表"
+SETTLEMENT_COLUMNS: dict[str, str] = {
+    "payout_id": "付款單號",  # 待樣本校正
+    "payout_date": "付款日期",  # 待樣本校正
+    "order_id": "訂單編號",  # 待樣本校正
+    "gross": "貨款金額",  # 待樣本校正
+    "net": "應付金額",  # 待樣本校正
+}
+SETTLEMENT_FEE_COLUMNS: dict[str, str] = {
+    "物流處理費": "shipping_fee",  # 待樣本校正
+    "行銷活動費": "ad_fee",  # 待樣本校正
+}
+SETTLEMENT = SettlementReport(
+    file_kind=FileKind("settlement", KIND, SETTLEMENT_IMPORT_KIND, SETTLEMENT_LABEL),
+    columns=SETTLEMENT_COLUMNS,
+    required=("payout_date", "order_id", "gross", "net"),
+    fee_columns=SETTLEMENT_FEE_COLUMNS,
+    dates=("payout_date",),
+    mandatory=("payout_date", "net"),
+)
+
+
 class MomoSupplierAdapter(FlatReportAdapter):
     kind: ClassVar[str] = KIND
     capabilities: ClassVar[frozenset[str]] = frozenset({"file_orders", "file_settlement"})
@@ -97,6 +124,7 @@ class MomoSupplierAdapter(FlatReportAdapter):
 
     REPORT: ClassVar[FlatReport] = REPORT
     ORDERS: ClassVar[FileKind] = FileKind("orders", KIND, ORDERS_IMPORT_KIND, ORDERS_LABEL)
+    SETTLEMENTS: ClassVar[tuple[SettlementReport, ...]] = (SETTLEMENT,)
 
 
 register_adapter(MomoSupplierAdapter())
