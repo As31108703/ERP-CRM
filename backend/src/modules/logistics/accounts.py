@@ -2,7 +2,9 @@
 
 命令（模組 `logistics`，權限 `logistics:manage`，只有老闆）：
 - `logistics_account.create {provider, display_name, merchant_ref?, environment?, connection?,
-  services?, b2c_verified?, sender?}`（「新增物流帳號」）：`route_token` 是 32 字元的隨機路由碼
+  services?, b2c_verified?, sender?}`（「新增物流帳號」）：轉接器宣告不能建立帳號的物流服務
+  （平台物流、自行輸入單號）→ 422 `fields_invalid`（`detail.field = provider`）。
+  `route_token` 是 32 字元的隨機路由碼
   （`secrets.token_hex(16)`，全系統唯一；貨態通知網址用它找帳號，不用公司 id）。
   `connection = "api"` 而轉接器沒有 `create` 能力 → 422 `logistics_capability_missing`。
 - `logistics_account.update`（「修改物流帳號」，`If-Match-Record`）：`provider` 不能改。
@@ -89,6 +91,12 @@ audit.register_table(
     personal=frozenset({"sender"}),
 )
 audit.register_target(AUDIT_TARGET, "物流帳號")
+
+
+def account_creatable(provider: str) -> bool:
+    """轉接器宣告能建立物流帳號（平台物流與自行輸入單號不能）。"""
+    adapter = find_logistics_adapter(provider)
+    return adapter is not None and bool(getattr(adapter, "account_creatable", True))
 
 
 def record_missing() -> Problem:
@@ -206,6 +214,13 @@ def _touch(ctx: CommandContext, row: LogisticsAccountRow) -> None:
 def create(ctx: CommandContext, _rid: str | None, body: dict[str, Any]) -> str:
     master.only_keys(body, CREATE_KEYS)
     provider = _choice(body.get("provider"), PROVIDERS, "provider", "物流服務不正確")
+    if not account_creatable(provider):
+        raise Problem(
+            422,
+            "fields_invalid",
+            f"{labels.PROVIDER_LABELS.get(provider, provider)}不需要建立物流帳號",
+            detail={"field": "provider"},
+        )
     row = LogisticsAccountRow(
         workspace_id=ctx.require_workspace().id,
         id=uuid.uuid4(),
@@ -357,7 +372,8 @@ def providers() -> list[dict[str, Any]]:
     """`GET /api/v1/logistics/providers`：物流帳號設定畫面的選項，全部取自轉接器的宣告
     （畫面不另存清單）。每筆 `{provider, label, capabilities, services: [{value, label}],
     connections: [{value, label}], credential_fields: [{name, label, hint}]}`；沒有 API 憑證的
-    物流服務 `credential_fields` 是空的；`connections` 的 `api` 只給有建單能力的。"""
+    物流服務 `credential_fields` 是空的；`connections` 的 `api` 只給有建單能力的；
+    `account_creatable`：能不能建立物流帳號（取自轉接器宣告，平台物流與自行輸入單號是 false）。"""
     out: list[dict[str, Any]] = []
     for provider in PROVIDERS:
         adapter = find_logistics_adapter(provider)
@@ -380,6 +396,7 @@ def providers() -> list[dict[str, Any]]:
                 "provider": provider,
                 "label": labels.PROVIDER_LABELS.get(provider, provider),
                 "capabilities": sorted(adapter.capabilities),
+                "account_creatable": account_creatable(provider),
                 "services": [
                     {"value": v, "label": labels.SERVICE_LABELS.get(v, v)}
                     for v in SERVICES

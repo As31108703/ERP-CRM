@@ -168,3 +168,20 @@ def test_providers(shop: LogUser) -> None:
     assert [c["value"] for c in tcat["connections"]] == ["file"]
     assert tcat["credential_fields"] == []
     assert len(by["manual"]["services"]) == 3
+    assert {p["provider"]: p["account_creatable"] for p in items} == {
+        "ecpay": True,
+        "tcat": True,
+        "hct": True,
+        "platform": False,
+        "manual": False,
+    }
+
+
+def test_no_account_for_platform_or_manual(shop: LogUser) -> None:
+    for provider in ("platform", "manual"):
+        res = shop.new_logistics_account(provider=provider, display_name="不需要")
+        assert res.status_code == 422, res.text
+        error = res.json()["error"]
+        assert (error["code"], error["detail"]) == ("fields_invalid", {"field": "provider"})
+        assert "不需要建立物流帳號" in error["message"]
+    assert shop.logistics_accounts() == []

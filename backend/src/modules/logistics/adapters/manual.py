@@ -4,6 +4,7 @@
 - `tcat`、`hct`：使用者在物流商自己的系統建單、印單，託運單號以檔案、刷單號或手動帶回。
   取得規格書後，轉接器加上 `create`、`status_poll` 能力即可，資料模型不用改；
 - `platform`：平台物流（蝦皮、momo 等），單號與狀態隨平台訂單同步（`platform_sync`）。
+`manual` 與 `platform` 不建立物流帳號（`account_creatable = False`）。
 """
 
 from typing import ClassVar
@@ -16,6 +17,7 @@ FILE_ONLY = frozenset({"file_tracking"})
 class ManualAdapter(BaseLogisticsAdapter):
     provider: ClassVar[str] = "manual"
     capabilities: ClassVar[frozenset[str]] = FILE_ONLY
+    account_creatable: ClassVar[bool] = False
 
 
 class TcatAdapter(BaseLogisticsAdapter):
@@ -33,3 +35,4 @@ class HctAdapter(BaseLogisticsAdapter):
 class PlatformAdapter(BaseLogisticsAdapter):
     provider: ClassVar[str] = "platform"
     capabilities: ClassVar[frozenset[str]] = FILE_ONLY
+    account_creatable: ClassVar[bool] = False

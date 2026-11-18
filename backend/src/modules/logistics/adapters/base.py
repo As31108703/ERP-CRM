@@ -87,13 +87,15 @@ class BaseLogisticsAdapter:
     """共同預設：沒有實作的方法一律拋 RuntimeError（能力不足）。
 
     `services`：這個物流服務可以開的寄送方式（物流帳號設定畫面的選項）；`credential_hints`：
-    憑證欄位的說明（到物流商後台哪裡找，產品文字）。"""
+    憑證欄位的說明（到物流商後台哪裡找，產品文字）；`account_creatable`：能不能建立物流帳號。"""
 
     provider: ClassVar[str]
     capabilities: ClassVar[frozenset[str]] = frozenset()
     credential_kind: ClassVar[str | None] = None
     services: ClassVar[tuple[str, ...]] = ALL_SERVICES
     credential_hints: ClassVar[dict[str, str]] = {}
+    # 能不能建立這個物流服務的物流帳號（平台物流與自行輸入單號不需要帳號）
+    account_creatable: ClassVar[bool] = True
 
     def create(self, account: Any, c: ConsignmentIn) -> ConsignmentCreated:
         raise _unsupported(self, "create")
