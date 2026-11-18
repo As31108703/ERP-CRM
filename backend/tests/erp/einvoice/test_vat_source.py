@@ -17,6 +17,7 @@ from datetime import date, datetime, time
 from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
 from sqlmodel import Session
 
@@ -26,6 +27,7 @@ from src.modules.einvoice.vat_source import EInvoiceVatSource
 from src.modules.erp.accounting.vat import compute as vat_compute
 from src.modules.erp.accounting.vat import output_sources
 from tests.erp.einvoice.helpers import EinvUser
+from tests.erp.helpers import TAX_IDS
 
 BUYER = "12345675"
 NO_SOURCE = "電子發票模組未啟用，銷項發票資料請由記帳士在申報系統填列"
@@ -375,7 +377,20 @@ def test_monthly_cycle(einv_owner: EinvUser):
     assert dec.returns == {"taxable": {"net": 100, "tax": 5}}
 
 
-def test_mixed_tax_split(einv_owner: EinvUser):
+def _pages(engine: Engine, company: str, period: str) -> list[output_sources.Page]:
+    pages: list[output_sources.Page] = []
+    cursor = None
+    with Session(engine) as db:
+        while True:
+            page = EInvoiceVatSource().period_details(db, uuid.UUID(company), period, cursor)
+            pages.append(page)
+            cursor = page.next_cursor
+            if cursor is None:
+                return pages
+            assert len(pages) < 20
+
+
+def test_mixed_tax_split(einv_owner: EinvUser, monkeypatch: pytest.MonkeyPatch):
     """混合稅別（課稅別 9）的發票依稅別拆成多列；混合稅別的折讓依明細的稅別（裁定 R-17）。"""
     company = einv_owner.ready_einvoice()
     d = date(2026, 11, 20)
@@ -414,6 +429,12 @@ def test_mixed_tax_split(einv_owner: EinvUser):
         ("e_invoice_allowance", "MX00000001", "1", 100, 5),
         ("e_invoice_allowance", "MX00000001", "3", 50, 0),
     ]
+    # 分頁界線落在同號碼拆開的列之間：不漏列、不重複
+    for size in (1, 3):
+        monkeypatch.setattr(vat_source, "PAGE_SIZE", size)
+        pages = _pages(einv_owner.engine, company, "11512")
+        assert [len(p.items) for p in pages] == ([1, 1, 1, 1] if size == 1 else [3, 1])
+        assert [r for p in pages for r in p.items] == rows
 
 
 def test_registered_and_used_by_sp3(einv_owner: EinvUser):
@@ -428,3 +449,29 @@ def test_registered_and_used_by_sp3(einv_owner: EinvUser):
     assert result.voided_count == 2
     # 101 = 三聯式 100 ＋ 電子發票 1,175 ＋ 二聯式 50 − 折讓 5
     assert result.output["total_tax"] == 1320
+
+
+def test_accounting_only_company_has_no_source(einv_owner: EinvUser, erp_app: TestClient):
+    """沒有啟用電子發票的公司：來源仍註冊在程式裡，但子專案 3 視同沒有來源（裁定 T12-I1）。"""
+    fx = _hand(einv_owner)
+    other = EinvUser(erp_app.app, einv_owner.engine, "acc-only@example.com")
+    company = other.ready_books(tax_id=TAX_IDS[1])
+    with einv_owner.engine.begin() as conn:
+        conn.execute(
+            text("UPDATE workspace SET modules = array_remove(modules, 'einvoice') WHERE id = :c"),
+            {"c": company},
+        )
+    assert isinstance(output_sources.current(), EInvoiceVatSource)
+    with Session(einv_owner.engine) as db:
+        assert EInvoiceVatSource().enabled(db, uuid.UUID(company)) is False
+        assert EInvoiceVatSource().enabled(db, uuid.UUID(fx.company)) is True
+        assert output_sources.for_company(db, uuid.UUID(company)) is None
+        assert vat_compute.live_output_tax(db, uuid.UUID(company), "11512") is None
+        result = vat_compute.compute(db, uuid.UUID(company), "11512")
+        mine = vat_compute.compute(db, uuid.UUID(fx.company), "11512")
+    assert result.source_registered is False
+    assert NO_SOURCE in result.notices
+    assert result.output["total_tax"] == 0
+    assert mine.source_registered is True
+    assert NO_SOURCE not in mine.notices
+    assert mine.output["total_tax"] == 1320

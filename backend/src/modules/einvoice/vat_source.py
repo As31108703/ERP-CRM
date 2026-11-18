@@ -4,6 +4,9 @@
 `module.py` 以 `output_sources.register(EInvoiceVatSource())` 註冊。只讀 `einvoice`、
 `einvoice_allowance` 與 `einvoice_allowance_line`；測試環境試開的 `einvoice_trial` 從不讀。
 
+**適用的公司**：`enabled(db, company_id)`——公司的模組有 `einvoice` 時才適用；沒有的公司子專案 3
+視同沒有註冊來源（`output_sources.for_company`，提醒「電子發票模組未啟用」）。
+
 **期別**：`period` 是民國年＋期末月（例如 `"11512"`），包含的月份依公司會計設定的 `vat_cycle`
 以 `vat.periods.months_of` 取得。發票與折讓的日期是 `issued_at` 的臺灣日期（外部登錄的發票，
 `issued_at` 是發票日期）。
@@ -52,8 +55,11 @@ from src.modules.erp.accounting.vat.output_sources import (
     VatDetailRow,
     VatPeriodSummary,
 )
+from src.platform.context import WorkspaceRow
 
 PAGE_SIZE = 500
+
+MODULE = "einvoice"
 
 SYSTEM_KIND = "e_invoice"
 ALLOWANCE_KIND = "e_invoice_allowance"
@@ -231,6 +237,11 @@ def _source_ref(kind: str | None, doc_no: str | None) -> str | None:
 
 class EInvoiceVatSource:
     """子專案 3 `VatOutputSource` 的電子發票實作。"""
+
+    def enabled(self, db: Session, company_id: uuid.UUID) -> bool:
+        """公司有啟用電子發票模組時，這個來源才適用。"""
+        workspace = db.get(WorkspaceRow, company_id)
+        return workspace is not None and MODULE in (workspace.modules or [])
 
     def period_summary(self, db: Session, company_id: uuid.UUID, period: str) -> VatPeriodSummary:
         params = _bounds(db, company_id, period)
