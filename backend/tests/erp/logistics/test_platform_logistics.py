@@ -4,6 +4,10 @@
 import uuid
 from datetime import timedelta
 
+import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
+
 from src.core import clock
 from src.modules.logistics import consignments
 from src.modules.logistics.adapters.base import StatusEvent
@@ -15,7 +19,12 @@ CVS_SHIPPED = {
     "carrier": "cvs_family",
     "tracking_number": "F12345678901",
 }
-CVS = {"name": "王小明", "phone": "0912345678", "cvs": {"brand": "全家", "store_id": ""}}
+# 真實轉接器存的品牌是物流業者代碼（蝦皮、平面報表都是 `cvs_family` 這類值）
+CVS = {
+    "name": "王小明",
+    "phone": "0912345678",
+    "cvs": {"brand": "cvs_family", "store_id": "", "store_name": "中和店"},
+}
 
 
 def test_platform_tracking_creates_consignment(shop: LogUser) -> None:
@@ -31,7 +40,7 @@ def test_platform_tracking_creates_consignment(shop: LogUser) -> None:
     )
     assert c["service"] == "cvs_c2c"
     # 門市代號是空字串：視為沒有，只留品牌
-    assert c["cvs_store"] == {"brand": "全家", "store_id": None, "store_name": None}
+    assert c["cvs_store"] == {"brand": "cvs_family", "store_id": None, "store_name": "中和店"}
     [shipment] = shop.shipments_of(str(c["sales_order_id"]))
     assert shipment["tracking_no"] == "F12345678901"
     assert str(c["shipment_id"]) == str(shipment["id"])
@@ -54,7 +63,7 @@ def test_platform_tracking_creates_consignment(shop: LogUser) -> None:
     [changed] = shop.events("consignment.status_changed")
     assert changed["payload"]["status"] == "delivered"
     assert changed["payload"]["channel_order_id"] == channel_order_id
-    assert shop.consignments(group="platform")["items"][0]["label"] == "已取貨（全家）"
+    assert shop.consignments(group="platform")["items"][0]["label"] == "已取貨（全家中和店）"
 
 
 def test_platform_tracking_changed_updates_shipment(shop: LogUser) -> None:
@@ -137,3 +146,16 @@ def test_advances_rules() -> None:
     assert not advances("created", "void")
     assert not advances("in_transit", None)
     assert advances("failed", "in_transit")
+
+
+def test_consignment_event_append_only(shop: LogUser) -> None:
+    order = shop.accepted()
+    assert shop.attach(order["doc_no"], "8012345678").status_code == 200
+    for sql in (
+        "UPDATE consignment_event SET message = 'x'",
+        "DELETE FROM consignment_event",
+    ):
+        with pytest.raises(DBAPIError, match="貨態紀錄只能新增"):
+            with shop.engine.begin() as conn:
+                conn.execute(text(sql))
+    assert len(shop.rows("SELECT id FROM consignment_event")) == 1

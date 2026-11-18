@@ -18,9 +18,10 @@ from src.modules.einvoice.platforms import platform_name
 
 # 外部條件修好之後按「重新比對」（或「重試」）就會成功的待處理；其他的需要人判斷，只能
 # 「標記已處理」。`resolve` 對任何待處理都可以（例如贈品不出貨）
-REMATCHABLE = frozenset(
-    {"sku_missing", "sku_unknown", "amount_mismatch", "stock_insufficient", "sync_failed"}
-)
+# 內容沒變也會在下次同步自動重試的待處理（細部設計 §5.7「下次同步時自動重試」）：外部條件
+# （商品編號、庫存、關帳、倉庫）可能已經修好。`ingest` 也用這一份
+RETRYABLE = frozenset({"sku_missing", "sku_unknown", "stock_insufficient", "sync_failed"})
+REMATCHABLE = RETRYABLE | {"amount_mismatch"}
 ACTION_LABELS: dict[str, str] = {"rematch": "重新比對", "resolve": "標記已處理"}
 
 SKU_REASON = "系統用貨號（＝本系統的商品編號）對商品，不用品名猜。"

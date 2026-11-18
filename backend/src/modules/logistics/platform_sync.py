@@ -7,7 +7,9 @@
   收件人，門市代號空字串視為沒有）。同一個單號已用在別的訂單（沒有作廢的託運單）時不建立，
   不讓平台資料擋下進件。
 - 已有過帳的出貨單而單號不同 → `sales.set_tracking`（最新的一張出貨單）。
-- 平台狀態 `delivered`／`completed` → `apply_status(status="delivered", source="platform")`；
+- 已取消的平台訂單不建立託運單（已建立的照舊更新）。
+- 平台狀態 `delivered`／`completed` 而託運單還沒結案 → `apply_status(status="delivered",
+  source="platform")`；
   建立時的狀態是 `in_transit`。內容相同的訂單重送時不重複建立（以平台訂單找到同一張託運單）。
 """
 
@@ -23,11 +25,12 @@ from src.modules.channels.unified import UnifiedOrder
 from src.modules.erp.sales import api as sales_api
 from src.modules.logistics import consignments
 from src.modules.logistics.adapters.base import StatusEvent
-from src.modules.logistics.entity import MODULE, ConsignmentRow
+from src.modules.logistics.entity import MODULE, TERMINAL, ConsignmentRow
 from src.platform.context import CommandContext
 
 PLATFORM = "platform"
 DELIVERED_STATES = frozenset({"delivered", "completed"})
+CANCELLED = "cancelled"
 SHIPPED_CODE = "shipped"
 DELIVERED_CODE = "delivered"
 
@@ -82,6 +85,9 @@ def sync(ctx: CommandContext, row: ChannelOrderRow, order: UnifiedOrder) -> None
     if taken is not None and (current is None or taken.id != current.id):
         return
     unified = row.unified
+    if current is None and order.status == CANCELLED:
+        # 已取消的訂單（例如安排出貨後買家取消）不建立託運單，否則它永遠不會結案
+        return
     if current is None:
         current = ConsignmentRow(
             workspace_id=row.workspace_id,
@@ -127,7 +133,9 @@ def sync(ctx: CommandContext, row: ChannelOrderRow, order: UnifiedOrder) -> None
             current.shipment_id = shipment.id
             ctx.db.add(current)
             ctx.db.flush()
-    if order.status in DELIVERED_STATES:
+    if order.status in DELIVERED_STATES and current.status not in TERMINAL:
+        # 已經是送達（或其他終結狀態）時不再寫一筆：內容有變的重送（例如 delivered → completed）
+        # 不會在時間軸多出一次「已送達」
         consignments.apply_status(
             ctx,
             current,

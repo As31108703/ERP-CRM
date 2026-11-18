@@ -50,50 +50,66 @@ def unknown(ref: str) -> Problem:
     return Problem(404, "order_ref_unknown", f"找不到訂單 {ref}")
 
 
-def _channel_of(ctx: CommandContext, sales_order_id: uuid.UUID) -> uuid.UUID | None:
-    return ctx.db.execute(
-        select(ChannelOrderRow.id)
-        .where(
+def _channels_of(
+    ctx: CommandContext, sales_order_ids: set[uuid.UUID]
+) -> dict[uuid.UUID, uuid.UUID]:
+    if not sales_order_ids:
+        return {}
+    rows = ctx.db.execute(
+        select(ChannelOrderRow.sales_order_id, ChannelOrderRow.id).where(
             ChannelOrderRow.workspace_id == ctx.require_workspace().id,
-            ChannelOrderRow.sales_order_id == sales_order_id,
+            ChannelOrderRow.sales_order_id.in_(sales_order_ids),  # type: ignore[union-attr]
         )
-        .limit(1)
-    ).scalar_one_or_none()
+    ).all()
+    return {so: co for so, co in rows if so is not None}
 
 
-def _doc_no(ctx: CommandContext, sales_order_id: uuid.UUID) -> str:
-    order = ctx.db.get(
-        SalesOrderRow, {"workspace_id": ctx.require_workspace().id, "id": sales_order_id}
-    )
-    return order.doc_no if order is not None else ""
+def _doc_nos(ctx: CommandContext, sales_order_ids: set[uuid.UUID]) -> dict[uuid.UUID, str]:
+    if not sales_order_ids:
+        return {}
+    rows = ctx.db.execute(
+        select(SalesOrderRow.id, SalesOrderRow.doc_no).where(
+            SalesOrderRow.workspace_id == ctx.require_workspace().id,
+            SalesOrderRow.id.in_(sales_order_ids),  # type: ignore[attr-defined]
+        )
+    ).all()
+    return dict(rows)
 
 
-def resolve(ctx: CommandContext, ref: object) -> ResolvedOrder:
-    text = normalize(ref)
+def resolve_many(ctx: CommandContext, refs: set[str]) -> dict[str, ResolvedOrder | Problem]:
+    """一次查好多個已正規化的編號（託運單號檔案的預檢用；查詢數量與列數無關）。每個編號的結果
+    與 `resolve` 相同：`ResolvedOrder`，或要拋出的 `Problem`。"""
     company_id = ctx.require_workspace().id
-    order = ctx.db.execute(
-        select(SalesOrderRow).where(
-            SalesOrderRow.workspace_id == company_id, SalesOrderRow.doc_no == text
-        )
-    ).scalar_one_or_none()
-    if order is not None:
-        return ResolvedOrder(_channel_of(ctx, order.id), order.id, None, order.doc_no)
-    shipment = ctx.db.execute(
-        select(ShipmentRow).where(
-            ShipmentRow.workspace_id == company_id, ShipmentRow.doc_no == text
-        )
-    ).scalar_one_or_none()
-    if shipment is not None:
-        if shipment.order_id is None:
-            raise Problem(409, "order_ref_no_order", f"出貨單 {text} 不是由訂單轉出的")
-        return ResolvedOrder(
-            _channel_of(ctx, shipment.order_id),
-            shipment.order_id,
-            shipment.id,
-            _doc_no(ctx, shipment.order_id),
-        )
-    rows = list(
-        ctx.db.execute(
+    out: dict[str, ResolvedOrder | Problem] = {}
+    if not refs:
+        return out
+    orders = {
+        no: oid
+        for oid, no in ctx.db.execute(
+            select(SalesOrderRow.id, SalesOrderRow.doc_no).where(
+                SalesOrderRow.workspace_id == company_id,
+                SalesOrderRow.doc_no.in_(refs),  # type: ignore[attr-defined]
+            )
+        ).all()
+    }
+    left = refs - set(orders)
+    shipments = (
+        {
+            no: (sid, order_id)
+            for sid, no, order_id in ctx.db.execute(
+                select(ShipmentRow.id, ShipmentRow.doc_no, ShipmentRow.order_id).where(
+                    ShipmentRow.workspace_id == company_id,
+                    ShipmentRow.doc_no.in_(left),  # type: ignore[attr-defined]
+                )
+            ).all()
+        }
+        if left
+        else {}
+    )
+    left -= set(shipments)
+    channel: dict[str, list[tuple[ChannelOrderRow, str]]] = {}
+    if left:
+        for row, label in ctx.db.execute(
             select(ChannelOrderRow, ChannelAccountRow.display_name)
             .join(
                 ChannelAccountRow,
@@ -102,34 +118,61 @@ def resolve(ctx: CommandContext, ref: object) -> ResolvedOrder:
             )
             .where(
                 ChannelOrderRow.workspace_id == company_id,
-                ChannelOrderRow.external_order_id == text,
+                ChannelOrderRow.external_order_id.in_(left),  # type: ignore[attr-defined]
             )
             .order_by(ChannelAccountRow.seq)  # type: ignore[arg-type]
-        ).all()
-    )
-    if not rows:
-        raise unknown(text)
-    if len(rows) > 1:
-        raise Problem(
-            409,
-            "order_ref_ambiguous",
-            f"有多個通路都有訂單 {text}，請改用銷售訂單單號",
-            detail={
-                "candidates": [
-                    {
-                        "channel_order_id": str(row.id),
-                        "channel_account_id": str(row.channel_account_id),
-                        "account_label": label,
-                    }
-                    for row, label in rows
-                ]
-            },
-        )
-    row = rows[0][0]
-    if row.sales_order_id is None:
-        raise Problem(
-            409,
-            "order_not_accepted",
-            f"平台訂單 {text} 還沒有轉成銷售訂單，請先到通路頁處理",
-        )
-    return ResolvedOrder(row.id, row.sales_order_id, None, _doc_no(ctx, row.sales_order_id))
+        ).all():
+            channel.setdefault(row.external_order_id, []).append((row, label))
+    so_ids = set(orders.values()) | {o for _s, o in shipments.values() if o is not None}
+    so_ids |= {r.sales_order_id for rows in channel.values() for r, _ in rows if r.sales_order_id}
+    links = _channels_of(ctx, set(orders.values()) | {o for _s, o in shipments.values() if o})
+    doc_nos = _doc_nos(ctx, so_ids)
+    for text in refs:
+        if text in orders:
+            oid = orders[text]
+            out[text] = ResolvedOrder(links.get(oid), oid, None, text)
+        elif text in shipments:
+            sid, order_id = shipments[text]
+            out[text] = (
+                ResolvedOrder(links.get(order_id), order_id, sid, doc_nos.get(order_id, ""))
+                if order_id is not None
+                else Problem(409, "order_ref_no_order", f"出貨單 {text} 不是由訂單轉出的")
+            )
+        elif text not in channel:
+            out[text] = unknown(text)
+        elif len(channel[text]) > 1:
+            out[text] = Problem(
+                409,
+                "order_ref_ambiguous",
+                f"有多個通路都有訂單 {text}，請改用銷售訂單單號",
+                detail={
+                    "candidates": [
+                        {
+                            "channel_order_id": str(row.id),
+                            "channel_account_id": str(row.channel_account_id),
+                            "account_label": label,
+                        }
+                        for row, label in channel[text]
+                    ]
+                },
+            )
+        else:
+            row = channel[text][0][0]
+            out[text] = (
+                ResolvedOrder(row.id, row.sales_order_id, None, doc_nos.get(row.sales_order_id, ""))
+                if row.sales_order_id is not None
+                else Problem(
+                    409,
+                    "order_not_accepted",
+                    f"平台訂單 {text} 還沒有轉成銷售訂單，請先到通路頁處理",
+                )
+            )
+    return out
+
+
+def resolve(ctx: CommandContext, ref: object) -> ResolvedOrder:
+    text = normalize(ref)
+    found = resolve_many(ctx, {text})[text]
+    if isinstance(found, Problem):
+        raise found
+    return found

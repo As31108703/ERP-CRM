@@ -77,6 +77,7 @@ WEBSITE = "website"
 CANCELLED = "cancelled"
 SHIPPED = "shipped"
 AWAITING = "awaiting_shipment"
+POSTED = "posted"
 REISSUE_REASON = "註銷重開"
 
 ORDER_VOIDED = sales_orders.VOIDED_EVENT
@@ -363,7 +364,10 @@ def _attached(ctx: CommandContext, row: ChannelOrderRow, event: BusinessEventRow
     if consignment is None or not tracking or shipment_id is None:
         return None
     shipment = _shipment(ctx.db, ctx.require_workspace().id, shipment_id)
-    shipped_on = shipment.doc_date if shipment is not None else event.occurred_on
+    if shipment is None or shipment.status != POSTED:
+        # 只有真的過帳的出貨單才通知已出貨
+        return None
+    shipped_on = shipment.doc_date
 
     def apply() -> dict[str, Any]:
         if row.status == AWAITING:

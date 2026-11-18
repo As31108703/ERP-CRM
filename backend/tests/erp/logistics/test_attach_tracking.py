@@ -1,11 +1,16 @@
 """帶回託運單號與刷單號（子專案 5 Task 11）：以平台訂單編號、銷售訂單單號或出貨單號找訂單，
 出貨或補上出貨單的單號，單號不能重複用在別的訂單。"""
 
+import uuid
 from typing import Any
 
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine
 
+from src.core import clock
+from src.modules.logistics import consignments
+from src.modules.logistics.adapters.base import StatusEvent
+from src.platform import events
 from tests.erp.helpers import SHIPMENTS, add_member
 from tests.erp.logistics.helpers import LOG, LogUser
 from tests.prod_helpers import TAX_IDS
@@ -144,14 +149,96 @@ def test_permissions(shop: LogUser, erp_app: TestClient, prod_engine: Engine) ->
     assert stranger.consignments()["items"] == []
 
 
-def test_void_only_before_handover(shop: LogUser) -> None:
+def test_wrong_number_void_and_reattach(shop: LogUser) -> None:
+    """帶錯單號：自行輸入的託運單在還沒有貨態時可以作廢，單號釋放後帶回正確的訂單。"""
+    wrong, right = shop.accepted(), shop.accepted()
+    assert shop.attach(wrong["doc_no"], "8012345678").status_code == 200
+    [c] = shop.consignments()["items"]
+    res = shop.post(f"{LOG}/consignments/{c['id']}/void", {}, record_version=9)
+    assert err(res) == (409, "record_stale")
+    res = shop.post(f"{LOG}/consignments/{c['id']}/void", {}, record_version=c["row_version"])
+    assert res.status_code == 200, res.text
+    [voided] = shop.consignments(status="void")["items"]
+    assert voided["id"] == c["id"] and voided["closed_at"]
+    assert shop.attach(right["doc_no"], "8012345678").status_code == 200
+    [shipment] = shop.shipments_of(right["sales_order_id"])
+    assert shipment["tracking_no"] == "8012345678"
+    assert err(shop.get(f"{LOG}/consignments?status=nope")) == (422, "query_invalid")
+    assert shop.consignments(group="cvs")["items"] == []
+
+
+def test_void_refused_after_carrier_status(shop: LogUser) -> None:
     order = shop.accepted()
     assert shop.attach(order["doc_no"], "8012345678").status_code == 200
     [c] = shop.consignments()["items"]
+    consignments.run_apply_status(
+        shop.engine,
+        shop.app_settings,
+        company_id=uuid.UUID(shop.company_id),
+        consignment_id=uuid.UUID(c["id"]),
+        event=StatusEvent(None, "arrived", "arrived_store", clock.utcnow(), None),
+        source="poll",
+        key=uuid.uuid4().hex,
+    )
+    [c] = shop.consignments()["items"]
     res = shop.post(f"{LOG}/consignments/{c['id']}/void", {}, record_version=c["row_version"])
     assert err(res) == (409, "consignment_status")
-    res = shop.post(f"{LOG}/consignments/{c['id']}/void", {}, record_version=9)
-    assert err(res) == (409, "record_stale")
-    assert err(shop.get(f"{LOG}/consignments?status=nope")) == (422, "query_invalid")
-    assert shop.consignments(status="in_transit", group="home")["items"][0]["id"] == c["id"]
-    assert shop.consignments(group="cvs")["items"] == []
+
+
+def test_shipment_void_releases_number(shop: LogUser) -> None:
+    """子專案 2 的出貨單作廢：指向它的託運單一起作廢，單號可以用在別張訂單。"""
+    wrong, right = shop.accepted(), shop.accepted()
+    assert shop.attach(wrong["doc_no"], "8012345678").status_code == 200
+    [shipment] = shop.shipments_of(wrong["sales_order_id"])
+    res = shop.verb(SHIPMENTS, str(shipment["id"]), "void", {"reason": "單號刷錯"})
+    assert res.status_code == 200, res.text
+    events.consume(shop.engine, consignments.SHIPMENT_CONSUMER, settings=shop.app_settings)
+    [c] = shop.consignments()["items"]
+    assert c["status"] == "void"
+    assert shop.attach(right["external_order_id"], "8012345678").status_code == 200
+    # 重讀同一個事件不重複處理
+    events.consume(shop.engine, consignments.SHIPMENT_CONSUMER, settings=shop.app_settings)
+    assert {c["status"] for c in shop.consignments()["items"]} == {"void", "in_transit"}
+
+
+def test_scan_draft_shipment_posts_it(shop: LogUser) -> None:
+    order = shop.accepted()
+    draft = shop.create_doc(
+        SHIPMENTS, {"source_kind": "sal_order", "source_id": order["sales_order_id"]}
+    )
+    doc_no = shop.doc(SHIPMENTS, draft)["doc_no"]
+    assert shop.scan(doc_no, "8012345678").status_code == 200
+    [shipment] = shop.shipments_of(order["sales_order_id"])
+    assert (shipment["status"], shipment["tracking_no"]) == ("posted", "8012345678")
+    # 庫存只扣一次（兩個品項各一筆異動）
+    moves = shop.rows("SELECT id FROM inv_move WHERE doc_id = :d", d=draft)
+    assert len(moves) == 2
+    [posted] = shop.events("sales.shipment_posted")
+    assert posted["payload"].get("reversal") is not True
+    assert shop.events("sales.tracking_set") == []
+
+
+def test_order_with_draft_posts_draft(shop: LogUser) -> None:
+    order = shop.accepted()
+    draft = shop.create_doc(
+        SHIPMENTS, {"source_kind": "sal_order", "source_id": order["sales_order_id"]}
+    )
+    assert shop.attach(order["external_order_id"], "8012345678").status_code == 200
+    [shipment] = shop.shipments_of(order["sales_order_id"])
+    assert str(shipment["id"]) == draft
+    assert (shipment["status"], shipment["tracking_no"]) == ("posted", "8012345678")
+
+
+def test_draft_post_failure_attaches_nothing(shop: LogUser) -> None:
+    order = shop.accepted()
+    draft = shop.create_doc(
+        SHIPMENTS, {"source_kind": "sal_order", "source_id": order["sales_order_id"]}
+    )
+    shop.count_diff(shop.main_warehouse(), shop.item_id("A001"), -20)
+    doc_no = shop.doc(SHIPMENTS, draft)["doc_no"]
+    res = shop.scan(doc_no, "8012345678")
+    assert err(res) == (409, "stock_insufficient")
+    [shipment] = shop.shipments_of(order["sales_order_id"])
+    assert (shipment["status"], shipment["tracking_no"]) == ("draft", None)
+    assert shop.consignments()["items"] == []
+    assert shop.events("consignment.tracking_attached") == []

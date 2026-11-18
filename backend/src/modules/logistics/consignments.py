@@ -7,15 +7,21 @@
   2. 單號以 NFKC、去空白、轉大寫正規化；`(carrier, tracking_number)` 已用在別的訂單（沒有作廢的
      託運單）→ 409 `tracking_taken`「這張託運單號已經用在訂單 {銷售訂單單號}」；同一張訂單同一個
      單號 → 冪等，回傳原本的託運單（不再寫入）；
-  3. 出貨：刷的是出貨單 → 寫到那張出貨單（`set_tracking`）；否則已過帳而還沒有單號的出貨單
-     （最新的一張）→ `set_tracking`；訂單還有沒出的數量 → `ship_order(..., carrier, tracking_no)`
-     （平台訂單從通路帳號的預設倉出貨）；已全部出貨 → 最新一張出貨單 `set_tracking`；銷售訂單已
-     作廢或結案而沒有出貨單 → 409 `order_not_shippable`；
+  3. 出貨（只有真的過帳的出貨單才算出貨）：刷的是出貨單 → 草稿就先寫上單號再以子專案 2 的
+     「確認出貨」過帳（`sales.post_shipment`），已過帳就 `set_tracking`，已作廢 409
+     `shipment_voided`；依訂單帶回時，有草稿出貨單 → 過帳最新一張草稿；否則已過帳而還沒有單號的
+     出貨單（最新的一張）→ `set_tracking`；訂單還有沒出的數量 → `ship_order(..., carrier,
+     tracking_no)`（平台訂單從通路帳號的預設倉出貨）；已全部出貨 → 最新一張 `set_tracking`；
+     銷售訂單已作廢或結案而沒有出貨單 → 409 `order_not_shippable`。過帳失敗（例如庫存不足）
+     照原樣回子專案 2 的錯誤，什麼都不帶回；
   4. 建立 `consignment(status="in_transit")` 與一筆貨態（`source = manual`，檔案匯入是 `file`），
      寫事件 `consignment.tracking_attached {schema: 1, consignment_id, channel_order_id,
      sales_order_id, shipment_id, carrier, tracking_number}`。
-- `consignment.void`（`logistics:write`，transition，「作廢託運單」，`If-Match-Record`）：只有
-  `requested`、`created` 可以作廢，其他 409 `consignment_status`。
+- `consignment.void`（`logistics:write`，transition，「作廢託運單」，`If-Match-Record`）：
+  `requested`、`created` 可以作廢；沒有物流商 API 的託運單（自行輸入、檔案帶回，不含平台物流）在
+  運送中而還沒有任何貨態時也可以（更正帶錯的單號）。作廢後單號釋放。其他 409 `consignment_status`。
+- `consignment.release_shipment`（system）：讀取方 `logistics.shipments` 讀到出貨單作廢
+  （`sales.shipment_posted` 的反向事件）時，指向它而還沒結案的託運單一起作廢。
 - `consignment.apply_status`（system，`allow_system=True`，「更新貨態」）：見 `apply_status`。
 
 HTTP 讀取（`logistics:read`）：`to_ship`、`list_consignments`（見各函式）。收件人姓名只給有
@@ -29,7 +35,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import Engine, or_, select, tuple_
+from sqlalchemy import Engine, case, func, literal, or_, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from src.config.settings import Settings
@@ -40,11 +46,12 @@ from src.modules.channels.entity import ChannelOrderRow
 from src.modules.channels.privacy import mask_name
 from src.modules.erp.common import master
 from src.modules.erp.sales import api as sales_api
+from src.modules.erp.sales import shipments as sales_shipments
 from src.modules.erp.sales.channel_entity import ChannelAccountRow
 from src.modules.erp.sales.entity import SalesOrderRow
 from src.modules.erp.sales.orders import OPEN
 from src.modules.logistics import labels, order_ref
-from src.modules.logistics.adapters.base import StatusEvent
+from src.modules.logistics.adapters.base import StatusEvent, find_logistics_adapter
 from src.modules.logistics.entity import (
     CLOSING,
     DOC_KIND,
@@ -53,6 +60,7 @@ from src.modules.logistics.entity import (
     STATUS_CHANGED,
     STATUS_LABELS,
     STATUSES,
+    TERMINAL,
     TRACKING_ATTACHED,
     VOIDABLE,
     ConsignmentEventRow,
@@ -69,6 +77,12 @@ WRITE = "logistics:write"
 ATTACH = "consignment.attach_tracking"
 VOID = "consignment.void"
 APPLY_STATUS = "consignment.apply_status"
+RELEASE = "consignment.release_shipment"
+SHIPMENT_CONSUMER = "logistics.shipments"
+DRAFT = "draft"
+POSTED = "posted"
+# 有這些能力的物流服務由物流商回報貨態，帶回的單號不能自行作廢（要經物流商取消）
+CARRIER_API = frozenset({"create", "status_push", "status_poll"})
 AUDIT_TARGET = "consignment"
 ATTACH_KEYS = frozenset({"order_ref", "carrier", "tracking_number"})
 SCAN_KEYS = frozenset({"order_barcode", "tracking_barcode", "carrier"})
@@ -91,6 +105,7 @@ commands.register_production(
     Command(ATTACH, WRITE, "update", allow_system=True, label="帶回託運單號"),
     Command(VOID, WRITE, "transition", label="作廢託運單"),
     Command(APPLY_STATUS, WRITE, "system", allow_system=True, label="更新貨態"),
+    Command(RELEASE, WRITE, "system", allow_system=True, label="出貨單作廢，託運單一起作廢"),
 )
 audit.register_table(
     ConsignmentRow.__tablename__,
@@ -319,6 +334,23 @@ def find_by_tracking(
     ).scalar_one_or_none()
 
 
+def find_many_by_tracking(
+    ctx: CommandContext, carrier: str, tracking_numbers: set[str]
+) -> dict[str, ConsignmentRow]:
+    """一次查多個單號的未作廢託運單（託運單號檔案的預檢用）。"""
+    if not tracking_numbers:
+        return {}
+    rows = ctx.db.execute(
+        select(ConsignmentRow).where(
+            ConsignmentRow.workspace_id == ctx.require_workspace().id,
+            ConsignmentRow.carrier == carrier,
+            ConsignmentRow.tracking_number.in_(tracking_numbers),  # type: ignore[union-attr]
+            ConsignmentRow.status != "void",
+        )
+    ).scalars()
+    return {r.tracking_number: r for r in rows if r.tracking_number is not None}
+
+
 def _channel_order(
     ctx: CommandContext, channel_order_id: uuid.UUID | None
 ) -> ChannelOrderRow | None:
@@ -338,6 +370,17 @@ def _warehouse(ctx: CommandContext, channel: ChannelOrderRow | None) -> uuid.UUI
     return account.default_warehouse_id if account is not None else None
 
 
+def _draft_first(
+    ctx: CommandContext, shipment_id: uuid.UUID, carrier: str, tracking: str
+) -> uuid.UUID:
+    """草稿出貨單：先寫上單號再以子專案 2 的「確認出貨」過帳（`sales.post_shipment`，扣庫存、
+    寫 `sales.shipment_posted`，事件裡已經有單號）；過帳失敗（例如庫存不足）照原樣拋出子專案 2
+    的錯誤，整個命令回滾，什麼都不帶回。"""
+    sales_api.set_tracking(ctx, shipment_id, carrier, tracking)
+    sales_api.post_shipment(ctx, shipment_id)
+    return shipment_id
+
+
 def _ship(
     ctx: CommandContext,
     resolved: order_ref.ResolvedOrder,
@@ -345,14 +388,22 @@ def _ship(
     carrier: str,
     tracking: str,
 ) -> uuid.UUID:
-    """出貨或補上單號，回傳出貨單 id（規則見模組說明第 3 步）。"""
-    if resolved.shipment_id is not None:
-        sales_api.set_tracking(ctx, resolved.shipment_id, carrier, tracking)
-        return resolved.shipment_id
+    """出貨或補上單號，回傳已過帳的出貨單 id（規則見模組說明第 3 步）。"""
     view = sales_api.order_view(ctx.db, ctx.require_workspace().id, resolved.sales_order_id)
     if view is None:
         raise order_ref.unknown(resolved.sales_doc_no)
-    posted = [s for s in view.shipments if s.status == "posted"]
+    if resolved.shipment_id is not None:
+        shipment = next(s for s in view.shipments if s.id == resolved.shipment_id)
+        if shipment.status == DRAFT:
+            return _draft_first(ctx, shipment.id, carrier, tracking)
+        if shipment.status != POSTED:
+            raise Problem(409, "shipment_voided", f"出貨單 {shipment.doc_no} 已作廢")
+        sales_api.set_tracking(ctx, shipment.id, carrier, tracking)
+        return shipment.id
+    drafts = [s for s in view.shipments if s.status == DRAFT]
+    if drafts:
+        return _draft_first(ctx, drafts[-1].id, carrier, tracking)
+    posted = [s for s in view.shipments if s.status == POSTED]
     bare = [s for s in posted if not s.tracking_no]
     if bare:
         sales_api.set_tracking(ctx, bare[-1].id, carrier, tracking)
@@ -376,6 +427,16 @@ def _ship(
     )
 
 
+def same_order(existing: ConsignmentRow, resolved: order_ref.ResolvedOrder) -> bool:
+    """託運單是不是這張訂單的（銷售訂單相同，或平台訂單相同：平台物流可能在接單前就同步了單號）。"""
+    if existing.sales_order_id is not None and existing.sales_order_id == resolved.sales_order_id:
+        return True
+    return (
+        resolved.channel_order_id is not None
+        and existing.channel_order_id == resolved.channel_order_id
+    )
+
+
 def attach_tracking(ctx: CommandContext, body: dict[str, Any], *, source: str = "manual") -> str:
     """帶回託運單號（規則見模組說明），回傳託運單 id。"""
     master.only_keys(body, ATTACH_KEYS)
@@ -384,7 +445,7 @@ def attach_tracking(ctx: CommandContext, body: dict[str, Any], *, source: str = 
     resolved = order_ref.resolve(ctx, body.get("order_ref"))
     existing = find_by_tracking(ctx, carrier, tracking)
     if existing is not None:
-        if existing.sales_order_id == resolved.sales_order_id:
+        if same_order(existing, resolved):
             audit.note(ctx, target_kind=AUDIT_TARGET, target_id=str(existing.id), changes=None)
             return str(existing.id)
         raise _taken(ctx, existing)
@@ -460,21 +521,36 @@ def scan(ctx: CommandContext, _rid: str | None, body: dict[str, Any]) -> str:
     )
 
 
-def void(ctx: CommandContext, rid: str | None, body: dict[str, Any], header: str | None) -> str:
-    expected = parse_record_version(header)
-    master.only_keys(body, frozenset())
-    row = load_consignment(ctx, rid, lock=True)
-    if row.row_version != expected:
-        raise master.stale(row.row_version)
-    if row.status not in VOIDABLE:
-        raise Problem(
-            409,
-            "consignment_status",
-            f"這張託運單目前是『{STATUS_LABELS.get(row.status, row.status)}』，不能作廢",
-            detail={"status": row.status},
+def carrier_events(ctx: CommandContext, row: ConsignmentRow) -> bool:
+    """有沒有物流商或平台的貨態（帶回單號那一筆以外的任何紀錄）。"""
+    found = ctx.db.execute(
+        select(ConsignmentEventRow.id)
+        .where(
+            ConsignmentEventRow.workspace_id == row.workspace_id,
+            ConsignmentEventRow.consignment_id == row.id,
+            ConsignmentEventRow.provider_status_code != ATTACHED_CODE,
         )
+        .limit(1)
+    ).first()
+    return found is not None
+
+
+def voidable(ctx: CommandContext, row: ConsignmentRow) -> bool:
+    """可以作廢：還沒交寄（`requested`、`created`）；或沒有物流商 API 的託運單（自行輸入、檔案
+    帶回，不含平台物流）在運送中但還沒有任何貨態——也就是單號帶錯時的更正，作廢後單號釋放。"""
+    if row.status in VOIDABLE:
+        return True
+    if row.status != "in_transit" or row.provider == "platform":
+        return False
+    adapter = find_logistics_adapter(row.provider)
+    if adapter is not None and adapter.capabilities & CARRIER_API:
+        return False
+    return not carrier_events(ctx, row)
+
+
+def _void_row(ctx: CommandContext, row: ConsignmentRow, source: str) -> None:
     before = row.status
-    add_event(ctx, row, StatusEvent(row.provider_ref, "void", "void", ctx.now, None), "manual")
+    add_event(ctx, row, StatusEvent(row.provider_ref, "void", "void", ctx.now, None), source)
     row.status = "void"
     row.closed_at = ctx.now
     _bump(ctx, row)
@@ -484,7 +560,79 @@ def void(ctx: CommandContext, rid: str | None, body: dict[str, Any], header: str
         target_id=str(row.id),
         changes={"status": {"from": before, "to": "void"}},
     )
+
+
+def void(ctx: CommandContext, rid: str | None, body: dict[str, Any], header: str | None) -> str:
+    expected = parse_record_version(header)
+    master.only_keys(body, frozenset())
+    row = load_consignment(ctx, rid, lock=True)
+    if row.row_version != expected:
+        raise master.stale(row.row_version)
+    if not voidable(ctx, row):
+        raise Problem(
+            409,
+            "consignment_status",
+            f"這張託運單目前是『{STATUS_LABELS.get(row.status, row.status)}』，不能作廢",
+            detail={"status": row.status},
+        )
+    _void_row(ctx, row, "manual")
     return str(row.id)
+
+
+# --- 出貨單作廢 → 託運單一起作廢 ----------------------------------------------------------
+
+
+def _open_of_shipment(
+    db: Any, company_id: uuid.UUID, shipment_id: uuid.UUID, *, lock: bool = False
+) -> list[ConsignmentRow]:
+    stmt = select(ConsignmentRow).where(
+        ConsignmentRow.workspace_id == company_id,
+        ConsignmentRow.shipment_id == shipment_id,
+        ConsignmentRow.status.not_in(TERMINAL),  # type: ignore[attr-defined]
+    )
+    if lock:
+        stmt = stmt.with_for_update()
+    return list(db.execute(stmt).scalars())
+
+
+def release_shipment(ctx: CommandContext, shipment_id: uuid.UUID) -> str:
+    """命令 `consignment.release_shipment` 的內容：出貨單已作廢，指向它而還沒結案的託運單一起
+    作廢（單號釋放，可以帶回別張訂單）。"""
+    for row in _open_of_shipment(ctx.db, ctx.require_workspace().id, shipment_id, lock=True):
+        _void_row(ctx, row, "manual")
+    return str(shipment_id)
+
+
+def handle_shipment_event(db: Any, event: Any, settings: Settings) -> None:
+    """讀取方 `logistics.shipments`：`sales.shipment_posted` 的反向事件（出貨單作廢）且有指向它
+    的未結案託運單時，以系統身分執行 `consignment.release_shipment`（讀取方的 session 只唯讀查詢，
+    寫入在 `events.run_system` 的命令交易內）。"""
+    if not (event.payload or {}).get("reversal") or event.doc_id is None:
+        return
+    if not _open_of_shipment(db, event.company_id, event.doc_id):
+        return
+    shipment_id = event.doc_id
+
+    def handler(ctx: CommandContext, _payload: dict[str, Any]) -> str:
+        return release_shipment(ctx, shipment_id)
+
+    events.run_system(
+        db.get_bind(),
+        settings,
+        event,
+        action=RELEASE,
+        handler=handler,
+        payload={"event_id": event.id},
+        key=f"{SHIPMENT_CONSUMER}:{event.id}",
+    )
+
+
+events.register_consumer(
+    SHIPMENT_CONSUMER,
+    handle_shipment_event,
+    event_types=frozenset({sales_shipments.EVENT_TYPE}),
+    with_settings=True,
+)
 
 
 # --- 讀取 ---------------------------------------------------------------------------------
@@ -498,40 +646,52 @@ def _full_pii(ctx: CommandContext) -> bool:
     return permissions.has(ctx.roles, WRITE)
 
 
-def _recipient_name(unified: dict[str, Any] | None, full: bool) -> str | None:
-    data = unified or {}
-    recipient = data.get("recipient") or {}
-    buyer = data.get("buyer") or {}
-    name = (recipient.get("name") if isinstance(recipient, dict) else None) or (
-        buyer.get("name") if isinstance(buyer, dict) else None
-    )
+def _recipient_name(recipient: object, buyer: object, full: bool) -> str | None:
+    name = recipient if isinstance(recipient, str) and recipient.strip() else buyer
     if not isinstance(name, str) or not name.strip():
         return None
     return name.strip() if full else mask_name(name)
 
 
-def _group_of(unified: dict[str, Any] | None) -> str | None:
-    fulfillment = (unified or {}).get("fulfillment") or {}
-    kind = fulfillment.get("kind")
-    if kind == "platform_logistics":
-        return "platform"
-    if kind == "seller_cvs" or cvs_store(unified) is not None:
-        return "cvs"
-    if kind == "seller_home":
-        return "home"
-    return None
+def _group_expr() -> Any:
+    """出貨方式分組（SQL）：`platform_logistics` → platform；`seller_cvs` 或收件人有超商門市 →
+    cvs；`seller_home` → home；其他（買家自取）不列。"""
+    unified = ChannelOrderRow.__table__.c.unified  # type: ignore[attr-defined]
+    kind = unified["fulfillment"]["kind"].astext
+    cvs = unified["recipient"]["cvs"]
+    return case(
+        (kind == "platform_logistics", literal("platform")),
+        (
+            (kind == "seller_cvs") | (cvs.is_not(None) & (func.jsonb_typeof(cvs) == "object")),
+            literal("cvs"),
+        ),
+        (kind == "seller_home", literal("home")),
+        else_=None,
+    )
 
 
 def to_ship(ctx: CommandContext, group: str | None) -> dict[str, Any]:
     """`GET /api/v1/logistics/to-ship?group=cvs|home|platform`：已轉成銷售訂單而還沒出完的平台
-    訂單（銷售訂單是已確認或部分出貨），依出貨方式分組（`platform_logistics` → platform、
-    `seller_cvs` 或有超商門市 → cvs、`seller_home` → home；買家自取不列）。依建立時間舊到新，
-    最多 500 筆。"""
+    訂單（銷售訂單是已確認或部分出貨），依出貨方式分組（見 `_group_expr`）。依建立時間舊到新，
+    最多 500 筆。分組、篩選與筆數都在 SQL 內完成，只取需要的 JSON 欄位。"""
     if group is not None and group != "" and group not in GROUPS:
         raise _invalid()
     company_id = ctx.require_workspace().id
-    rows = ctx.db.execute(
-        select(ChannelOrderRow, SalesOrderRow.doc_no, ChannelAccountRow.display_name)
+    unified = ChannelOrderRow.__table__.c.unified  # type: ignore[attr-defined]
+    kind = _group_expr().label("grp")
+    stmt = (
+        select(
+            ChannelOrderRow.id,
+            ChannelOrderRow.external_order_id,
+            ChannelOrderRow.sales_order_id,
+            SalesOrderRow.doc_no,
+            ChannelAccountRow.display_name,
+            kind,
+            unified["recipient"]["name"].astext,
+            unified["buyer"]["name"].astext,
+            unified["recipient"]["cvs"],
+            unified["fulfillment"]["cod_amount"],
+        )
         .join(
             SalesOrderRow,
             (SalesOrderRow.workspace_id == ChannelOrderRow.workspace_id)
@@ -545,29 +705,26 @@ def to_ship(ctx: CommandContext, group: str | None) -> dict[str, Any]:
         .where(
             ChannelOrderRow.workspace_id == company_id,
             SalesOrderRow.status.in_(OPEN),  # type: ignore[attr-defined]
+            _group_expr() == group if group else _group_expr().is_not(None),
         )
         .order_by(ChannelOrderRow.created_at, ChannelOrderRow.id)  # type: ignore[arg-type]
-    ).all()
+        .limit(TO_SHIP_MAX)
+    )
     full = _full_pii(ctx)
     items = []
-    for row, doc_no, account_label in rows:
-        kind = _group_of(row.unified)
-        if kind is None or (group and kind != group):
-            continue
+    for cid, ext, so_id, doc_no, label, grp, r_name, b_name, cvs, cod in ctx.db.execute(stmt):
         items.append(
             {
-                "channel_order_id": str(row.id),
-                "external_order_id": row.external_order_id,
-                "account_label": account_label,
-                "group": kind,
-                "recipient_name": _recipient_name(row.unified, full),
-                "cvs_store": cvs_store(row.unified),
-                "cod_amount": _cod(row.unified),
-                "sales_order": {"id": str(row.sales_order_id), "doc_no": doc_no},
+                "channel_order_id": str(cid),
+                "external_order_id": ext,
+                "account_label": label,
+                "group": grp,
+                "recipient_name": _recipient_name(r_name, b_name, full),
+                "cvs_store": cvs_store({"recipient": {"cvs": cvs}}),
+                "cod_amount": cod if isinstance(cod, int) and not isinstance(cod, bool) else None,
+                "sales_order": {"id": str(so_id), "doc_no": doc_no},
             }
         )
-        if len(items) >= TO_SHIP_MAX:
-            break
     return {"items": items}
 
 

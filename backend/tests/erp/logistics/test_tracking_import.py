@@ -1,5 +1,13 @@
 """託運單號檔案（子專案 5 Task 11）：點選欄位、背景寫入、重新匯入是已存在、找不到的訂單。"""
 
+from typing import Any
+
+import pytest
+from sqlalchemy import text
+
+from src.modules.logistics import consignments
+from src.modules.logistics.tracking_import import JOB_KIND
+from src.platform.context import CommandContext
 from tests.erp.logistics.helpers import LogUser
 
 KIND = "logistics_tracking"
@@ -92,3 +100,34 @@ def test_tracking_taken_and_bad_params(shop: LogUser) -> None:
     assert rows[2]["code"] == "tracking_taken"
     assert rows[2]["message"] == f"這張託運單號已經用在訂單 {first['doc_no']}"
     assert rows[3]["code"] == "tracking_invalid"
+
+
+def test_last_attempt_records_unexpected_error(
+    shop: LogUser, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """工作的最後一次嘗試遇到非預期的例外：記在那一列並繼續，批次一定會 finished。"""
+    orders = [shop.accepted() for _ in range(2)]
+    data = _csv([(orders[0]["doc_no"], "8012345601"), (orders[1]["doc_no"], "8012345602")])
+    batch_id = shop.upload_import(KIND, data, {"carrier": "hct"}, file_name="hct.csv")
+    shop.import_verb(
+        batch_id, "mapping", {"header_row": 0, "columns": {"order_no": 0, "tracking_no": 1}}
+    )
+    assert shop.import_verb(batch_id, "confirm").status_code == 200
+    real = consignments.attach_tracking
+
+    def broken(ctx: CommandContext, body: dict[str, Any], *, source: str = "manual") -> str:
+        if body["tracking_number"] == "8012345601":
+            raise RuntimeError("程式錯誤")
+        return real(ctx, body, source=source)
+
+    monkeypatch.setattr(consignments, "attach_tracking", broken)
+    with shop.engine.begin() as conn:
+        conn.execute(text("UPDATE bg_job SET max_attempts = 1 WHERE kind = :k"), {"k": JOB_KIND})
+    shop.run_jobs()
+    result = shop.import_batch(batch_id)["result"]
+    assert result["finished"] is True and result["done"] == 1
+    assert result["failed"] == [
+        {"row_no": 2, "code": "internal_error", "params": {"message": "背景寫入多次失敗"}}
+    ]
+    [shipment] = shop.shipments_of(orders[1]["sales_order_id"])
+    assert shipment["tracking_no"] == "8012345602"

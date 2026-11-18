@@ -18,6 +18,8 @@
   表示剩下的數量全部出貨（給了 `warehouse_id` 時每一列都從這個倉庫出）；`lines` 的形狀同 HTTP
   出貨明細（`{source_line_id, item_id, qty, warehouse_id?, lot_no?}`）；批號依先到期先出；
   庫存不足 409 `stock_insufficient`（通路訂單不例外）；
+- `post_shipment(ctx, shipment_id)`：草稿出貨單過帳（與命令 `shipment.post`「確認出貨」同一套
+  邏輯，`shipments.post_doc`）；子專案 5 刷到草稿出貨單時先過帳再帶回託運單號；
 - `set_tracking(ctx, shipment_id, carrier, tracking_no)`：同命令 `shipment.set_tracking`，
   已過帳的出貨單寫 `sales.tracking_set`；
 - `invoice_issued`／`invoice_voided`／`invoice_adjusted`：發票請求的回呼（見 `callbacks`）；
@@ -66,6 +68,7 @@ __all__ = [
     "invoice_voided",
     "open_demand",
     "order_view",
+    "post_shipment",
     "set_tracking",
     "ship_order",
     "shipment_invoice_nos",
@@ -143,6 +146,10 @@ def ship_order(
     shipment_id = shipments.create(ctx, body)
     shipments.post_doc(ctx, docs.load(ctx, ShipmentRow, shipment_id))
     return uuid.UUID(shipment_id)
+
+
+def post_shipment(ctx: CommandContext, shipment_id: uuid.UUID) -> None:
+    shipments.post_doc(ctx, docs.load(ctx, ShipmentRow, shipment_id))
 
 
 def set_tracking(

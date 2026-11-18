@@ -81,6 +81,14 @@ class LogUser(ChnUser):
             "external_order_id": ext,
         }
 
+    def item_id(self, code: str) -> str:
+        [row] = self.rows(
+            "SELECT id FROM inv_item WHERE workspace_id = :c AND code = :k",
+            c=self.company_id,
+            k=code,
+        )
+        return str(row["id"])
+
     def shipments_of(self, sales_order_id: str) -> list[dict[str, Any]]:
         return self.rows(
             "SELECT id, doc_no, status, carrier, tracking_no FROM sal_shipment "

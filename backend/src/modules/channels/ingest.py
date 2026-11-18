@@ -51,7 +51,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from src.core.problem import Problem
 from src.modules.channels import matching, sync
 from src.modules.channels.adapters.base import find_adapter
-from src.modules.channels.attention import explain
+from src.modules.channels.attention import RETRYABLE, explain
 from src.modules.channels.connections import load_account, record_missing
 from src.modules.channels.entity import ChannelOrderRevisionRow, ChannelOrderRow
 from src.modules.channels.unified import (
@@ -81,9 +81,6 @@ STATUS_EVENT = "channel_order.status_changed"
 # 依「觀察時間」判斷新舊的來源（檔案沒有可靠的更新時間，改以狀態先後判斷）
 TIMED_ORIGINS = frozenset({"api", "push", "open_api"})
 NOTE_MAX = 500
-# 內容沒變也會在下次同步自動重試的待處理（細部設計 §5.7「下次同步時自動重試」）：外部條件
-# （商品編號、庫存、關帳、倉庫）可能已經修好
-RETRYABLE = frozenset({"sku_missing", "sku_unknown", "stock_insufficient", "sync_failed"})
 # 由平台狀態這個事實引起的待處理：只在狀態改變的那次採用時設定；使用者標記已處理後，
 # 狀態沒再改變就不會再出現（重新比對與內容更新都不會讓它回來）
 STATUS_FACTS = frozenset(

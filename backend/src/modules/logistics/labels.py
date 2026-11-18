@@ -12,18 +12,17 @@
 
 from typing import Any, get_args
 
+from src.modules.channels.adapters.cvs import CVS_LABELS
 from src.modules.channels.unified import Carrier
 from src.modules.logistics.entity import STATUS_LABELS, ConsignmentRow
 
 CARRIERS: tuple[str, ...] = get_args(Carrier)
 
+# 超商品牌的名稱取自通路共用的 `channels.adapters.cvs.CVS_LABELS`
 CARRIER_LABELS: dict[str, str] = {
     "tcat": "黑貓宅急便",
     "hct": "新竹物流",
-    "cvs_711": "7-ELEVEN",
-    "cvs_family": "全家",
-    "cvs_hilife": "萊爾富",
-    "cvs_ok": "OK超商",
+    **CVS_LABELS,
     "platform": "平台物流",
     "other": "其他物流",
 }
@@ -70,7 +69,9 @@ def _store(c: ConsignmentRow) -> str | None:
     store = c.cvs_store if isinstance(c.cvs_store, dict) else None
     if not store:
         return None
-    brand = store.get("brand") or ""
+    # 轉接器存的是物流業者代碼（例如 `cvs_family`），開放 API 可能是品牌文字（例如「全家」）
+    raw = store.get("brand") or ""
+    brand = CVS_LABELS.get(raw, raw)
     name = store.get("store_name") or store.get("store_id") or ""
     text = f"{brand}{name}".strip()
     return text or None
