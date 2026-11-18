@@ -393,8 +393,9 @@ test("manufacturing › ship to customer", async () => {
   await expect(page.getByTestId("line-qty-0")).toHaveValue("10");
   await primary(page, "已過帳");
   const shipment = decodeURIComponent(new URL(page.url()).hash.split("/").pop() ?? "");
-  const pending = await invoiceRequests(w.api, w.company, "pending");
-  expect(pending.some((r) => r.source_kind === "shipment" && r.source_id === shipment), "出貨單的發票請求是待開立").toBeTruthy();
+  // 製造範本有電子發票模組（子專案 4）：發票請求由電子發票收下（accepted），啟用電子發票前發票先留著
+  const accepted = await invoiceRequests(w.api, w.company, "accepted");
+  expect(accepted.some((r) => r.source_kind === "shipment" && r.source_id === shipment), "出貨單的發票請求已由電子發票收下").toBeTruthy();
   expect((await onHand(w.api, w.company, w.houses["總倉"]))[w.items[SHELF]]).toBeUndefined();
 });
 
