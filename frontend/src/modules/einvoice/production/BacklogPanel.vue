@@ -9,7 +9,8 @@ import "./einvoice.css";
 /**
  * 累積待送（§5.4）：啟用前累積的發票請求、暫停中的發票，以及還沒登錄發票的門市銷售單。
  * 可以逐筆勾選或全選後送出；發票請求與暫停的發票一起送（`POST /backlog/release {request_ids, invoice_ids}`），
- * 門市銷售單另外補登（`POST /backlog/store-sales {store_sale_ids}`，要有登錄外部發票的權限）。
+ * 門市銷售單另外補登（`POST /backlog/store-sales {store_sale_ids}`）。能不能送出、補登照後端的
+ * `actions {send_held, register_store_sales}`；請求種類與暫停原因照登 `kind_label`、`held_reason_label`。
  * 三份清單都是空的時整塊不顯示。
  */
 const store = useWorkspaceStore();
@@ -22,7 +23,8 @@ const requests = ref<Set<number>>(new Set());
 const invoices = ref<Set<string>>(new Set());
 const sales = ref<Set<string>>(new Set());
 
-const canRegister = computed(() => (store.companyView?.permissions ?? []).includes("einvoice:register_external"));
+const canSend = computed(() => data.value?.actions?.send_held === true);
+const canRegister = computed(() => data.value?.actions?.register_store_sales === true);
 const pendingRequests = computed(() => data.value?.pending_requests ?? []);
 const heldInvoices = computed(() => data.value?.held_invoices ?? []);
 const storeSales = computed(() => data.value?.store_sales ?? []);
@@ -122,6 +124,7 @@ defineExpose({ reload: load });
           <label class="ppage__check">
             <input type="checkbox" :checked="requests.has(r.request_id)" :data-testid="`backlog-request-${r.request_id}`" @change="requests = toggle(requests, r.request_id, checked($event))" />
             <span>{{ r.source_doc_no ?? "（沒有單號）" }}</span>
+            <span class="ppage__meta">{{ r.kind_label }}</span>
             <span v-if="r.total !== null" class="ppage__meta num">{{ yuan(r.total) }} 元</span>
             <span v-if="r.occurred_at" class="ppage__meta">{{ taipeiTime(r.occurred_at) }}</span>
           </label>
@@ -137,6 +140,7 @@ defineExpose({ reload: load });
           <label class="ppage__check">
             <input type="checkbox" :checked="invoices.has(i.invoice_id)" :data-testid="`backlog-invoice-${i.invoice_id}`" @change="invoices = toggle(invoices, i.invoice_id, checked($event))" />
             <span>{{ i.source_doc_no ?? "（沒有單號）" }}</span>
+            <span class="ppage__meta">{{ i.kind_label }}・{{ i.held_reason_label }}</span>
             <span class="ppage__meta num">{{ yuan(i.total_amount) }} 元</span>
           </label>
         </li>
@@ -144,7 +148,8 @@ defineExpose({ reload: load });
     </template>
 
     <div v-if="pendingRequests.length || heldInvoices.length" class="ppage__actions">
-      <button type="button" class="btn btn--primary" :disabled="store.busy || !releaseCount" data-testid="backlog-release" @click="release">送出勾選的 {{ releaseCount }} 筆</button>
+      <button v-if="canSend" type="button" class="btn btn--primary" :disabled="store.busy || !releaseCount" data-testid="backlog-release" @click="release">送出勾選的 {{ releaseCount }} 筆</button>
+      <p v-else class="ppage__meta" data-testid="backlog-cannot-send">電子發票啟用後才能送出（要有設定電子發票的權限）。</p>
       <button v-if="hasMore" type="button" class="btn" data-testid="backlog-more" @click="load(true)">載入更多</button>
     </div>
 
@@ -163,7 +168,7 @@ defineExpose({ reload: load });
       </ul>
       <div class="ppage__actions">
         <button v-if="canRegister" type="button" class="btn btn--primary" :disabled="store.busy || !sales.size" data-testid="backlog-register-sales" @click="registerSales">補登勾選的 {{ sales.size }} 張</button>
-        <p v-else class="ppage__meta">要有登錄外部發票的權限才能補登。</p>
+        <p v-else class="ppage__meta" data-testid="backlog-cannot-register">要有登錄外部發票的權限、而且電子發票已設定，才能補登。</p>
       </div>
     </template>
 

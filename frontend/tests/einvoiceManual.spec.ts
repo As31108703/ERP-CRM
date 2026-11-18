@@ -41,7 +41,8 @@ describe("einvoice manual issue", () => {
 
     await wrapper.get("[data-testid=einv-consumer-barcode]").setValue("/AB12");
     await settle();
-    expect(wrapper.get("[data-testid=einv-consumer-barcode-check]").text()).toBe("手機條碼是 8 碼、以 / 開頭");
+    // 格式照後端選項的 pattern 檢查
+    expect(wrapper.get("[data-testid=einv-consumer-barcode-check]").text()).toBe("手機條碼（後端）的號碼格式不正確，請再確認一次。");
     expect(callsTo(fetchMock, `${API}/verify`)).toHaveLength(0);
 
     await wrapper.get("[data-testid=einv-consumer-barcode]").setValue("/ABC1234");
@@ -89,6 +90,45 @@ describe("einvoice manual issue", () => {
     expect(wrapper.get("[data-testid=einv-consumer-love-check]").text()).toBe("加值中心確認有這個捐贈碼。");
   });
 
+  it("pending verify is cancelled when input turns invalid or the type is cleared", async () => {
+    const fetchMock = stubApi(einvBase({ [`POST ${API}/verify`]: { valid: true, message: null } }));
+    const { wrapper } = await mountApp("/erp/einvoice/issue");
+    await wrapper.get("[data-testid=einv-buyer-b2c]").setValue(true);
+    await settle();
+    (wrapper.get("[data-testid=einv-consumer]").element as HTMLDetailsElement).open = true;
+    // 捐贈碼：合法後馬上改成不合法
+    const love = wrapper.get("[data-testid=einv-consumer-love]");
+    await love.setValue("1234567");
+    await love.setValue("12");
+    // 手機條碼：合法後馬上把類別改回「不用載具」
+    await wrapper.get("[data-testid=einv-consumer-carrier-type]").setValue("3J0002");
+    await settle();
+    await wrapper.get("[data-testid=einv-consumer-barcode]").setValue("/ABC1234");
+    await wrapper.get("[data-testid=einv-consumer-carrier-type]").setValue("");
+    // 再等一次合法輸入真的送出，用它確認前面兩個計時器都已經過了
+    await love.setValue("7654321");
+    // 計時器依排定先後觸發：最後這次送出時，前面兩個（若沒取消）一定已經送出了
+    await waitFor(() => callsTo(fetchMock, `${API}/verify`).length > 0);
+    expect(callsTo(fetchMock, `${API}/verify`).map((c) => bodyOf(c))).toEqual([{ kind: "love_code", code: "7654321" }]);
+  });
+
+  it("citizen certificate uses backend pattern and is not verified", async () => {
+    const fetchMock = stubApi(einvBase({ [`POST ${API}/verify`]: { valid: true, message: null } }));
+    const { wrapper } = await mountApp("/erp/einvoice/issue");
+    await wrapper.get("[data-testid=einv-buyer-b2c]").setValue(true);
+    await settle();
+    (wrapper.get("[data-testid=einv-consumer]").element as HTMLDetailsElement).open = true;
+    await wrapper.get("[data-testid=einv-consumer-carrier-type]").setValue("CQ0001");
+    await settle();
+    await wrapper.get("[data-testid=einv-consumer-barcode]").setValue("/ABC1234");
+    await settle();
+    expect(wrapper.get("[data-testid=einv-consumer-barcode-check]").text()).toBe("自然人憑證（後端）的號碼格式不正確，請再確認一次。");
+    await wrapper.get("[data-testid=einv-consumer-barcode]").setValue("AB12345678901234");
+    await settle();
+    expect(wrapper.find("[data-testid=einv-consumer-barcode-check]").exists()).toBe(false);
+    expect(callsTo(fetchMock, `${API}/verify`)).toHaveLength(0);
+  });
+
   it("slow old verify answer does not replace the newer one", async () => {
     let releaseOld = () => {};
     const gate = hold(new Promise<void>((r) => (releaseOld = r)));
@@ -115,10 +155,10 @@ describe("einvoice manual issue", () => {
     await waitFor(() => callsTo(fetchMock, `${API}/verify`).length === 1);
     await barcode.setValue("/BBB2222");
     await waitFor(() => callsTo(fetchMock, `${API}/verify`).length === 2);
-    expect(wrapper.get("[data-testid=einv-consumer-barcode-check]").text()).toBe("加值中心確認有這個手機條碼。");
+    expect(wrapper.get("[data-testid=einv-consumer-barcode-check]").text()).toBe("加值中心確認有這個載具號碼。");
     releaseOld();
     await settle();
-    expect(wrapper.get("[data-testid=einv-consumer-barcode-check]").text()).toBe("加值中心確認有這個手機條碼。");
+    expect(wrapper.get("[data-testid=einv-consumer-barcode-check]").text()).toBe("加值中心確認有這個載具號碼。");
   });
 
   it("manual issue sends cents and tax mode", async () => {

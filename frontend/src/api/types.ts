@@ -1957,6 +1957,9 @@ export interface EinvAttentionItem {
   /** 下一步怎麼做。 */
   next_step: string | null;
   deadline_at: string | null;
+  /** 通路彙總發票的請求（`rebuild_draft` 用）。 */
+  request_id?: number | null;
+  actions?: Record<string, boolean>;
 }
 
 export interface EinvAttention {
@@ -2003,6 +2006,15 @@ export interface EinvTrialItem {
   number: string | null;
   issued_at: string | null;
   status: string;
+  status_label: string;
+  actions: { void: boolean };
+}
+
+/** 啟用（或恢復）被擋下時缺的一項（409 `einvoice_not_ready` 的 `detail.missing`）：`step` 是精靈的步驟鍵。 */
+export interface EinvMissing {
+  key: string;
+  step: string;
+  label: string;
 }
 
 /**
@@ -2012,6 +2024,8 @@ export interface EinvTrialItem {
 export interface EinvSettings {
   provider: string;
   status: string;
+  status_label: string;
+  actions: { activate: boolean; suspend: boolean; resume: boolean };
   seller_name: string | null;
   seller_address: string | null;
   person_in_charge?: string | null;
@@ -2029,8 +2043,8 @@ export interface EinvSettings {
   activated_at: string | null;
   suspended_reason: string | null;
   trial: { b2c_issued: boolean; b2b_issued: boolean; b2c_voided?: boolean; b2b_voided?: boolean; all_voided: boolean; items?: EinvTrialItem[] };
-  /** 精靈七步的完成狀態（依步驟順序）。 */
-  steps: { key: string; done: boolean }[];
+  /** 精靈的步驟（依步驟順序），名稱是後端的 `label`。 */
+  steps: { key: string; label: string; done: boolean }[];
   /** 連的是綠界測試替身（不是綠界本身）。 */
   stub: boolean;
   row_version: number;
@@ -2038,11 +2052,13 @@ export interface EinvSettings {
 
 /** 累積待送（`GET /api/v1/einvoice/backlog`）。 */
 export interface EinvBacklog {
-  pending_requests: { request_id: number; kind: string; source_doc_no: string | null; total: number | null; occurred_at: string | null }[];
-  held_invoices: { invoice_id: string; source_doc_no: string | null; total_amount: number; held_reason: string }[];
+  pending_requests: { request_id: number; kind: string; kind_label: string; source_doc_no: string | null; total: number | null; occurred_at: string | null }[];
+  held_invoices: { invoice_id: string; source_doc_no: string | null; total_amount: number; held_reason: string; held_reason_label: string; kind_label: string }[];
   pending_requests_next_cursor: string | null;
   held_invoices_next_cursor: string | null;
   store_sales: { store_sale_id: string; doc_no: string; business_date: string; invoice_count: number }[];
+  /** `send_held`：送出累積的請求與暫停的發票；`register_store_sales`：補登門市銷售發票。 */
+  actions: { send_held: boolean; register_store_sales: boolean };
 }
 
 /** 字軌的一段（`GET /api/v1/einvoice/tracks`）。 */
@@ -2108,7 +2124,11 @@ export interface EinvReminder {
 /** 首頁卡片（`GET /api/v1/einvoice/summary`，SP4 Task 13 的契約）。 */
 export interface EinvSummary {
   status: string;
+  status_label: string;
+  /** 卡片標題（例如「發票異常 2 張」「沒有發票異常」「電子發票尚未開通」）。 */
+  headline: string;
   attention_count: number;
   held_count: number;
   current_period: string;
+  current_period_label: string;
 }

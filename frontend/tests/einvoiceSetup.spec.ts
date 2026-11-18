@@ -14,11 +14,24 @@ const API = "/api/v1/einvoice";
 type Obj = Record<string, unknown>;
 
 const KEYS = ["seller", "apply_tracks", "contract", "credentials", "tracks", "trial", "live"];
+const LABELS: Record<string, string> = {
+  seller: "確認賣方資料（後端）",
+  apply_tracks: "申請電子發票字軌（後端）",
+  contract: "與綠界簽約（後端）",
+  credentials: "填入測試金鑰（後端）",
+  tracks: "設定字軌（後端）",
+  trial: "試開一張（後端）",
+  live: "切換為正式（後端）",
+};
+const LIVE_KEYS = { key: "live_credentials", step: "live", label: "正式環境的特店編號與金鑰，並完成正式環境連線測試（後端）" };
+const TRIAL_MISSING = { key: "trial", step: "trial", label: "B2C 與 B2B 各試開一張並作廢（後端）" };
 
 function settings(over: Obj = {}, done: string[] = []): Obj {
   return {
     provider: "ecpay",
     status: "testing",
+    status_label: "設定中（後端）",
+    actions: { activate: true, suspend: false, resume: false },
     seller_name: "好朋友商行",
     seller_address: "臺北市中正區",
     person_in_charge: "王小明",
@@ -39,7 +52,7 @@ function settings(over: Obj = {}, done: string[] = []): Obj {
     activated_at: null,
     suspended_reason: null,
     trial: { b2c_issued: false, b2b_issued: false, b2c_voided: false, b2b_voided: false, all_voided: false, items: [] },
-    steps: KEYS.map((key) => ({ key, done: done.includes(key) })),
+    steps: KEYS.map((key) => ({ key, label: LABELS[key], done: done.includes(key) })),
     stub: false,
     row_version: 5,
     ...over,
@@ -125,7 +138,7 @@ describe("einvoice setup wizard", () => {
                   b2c_issued: issued,
                   b2b_issued: false,
                   all_voided: false,
-                  items: issued ? [{ id: "t1", kind: "b2c", number: "ZZ00000001", issued_at: "2026-11-06T10:00:00+08:00", status: "issued" }] : [],
+                  items: issued ? [{ id: "t1", kind: "b2c", number: "ZZ00000001", issued_at: "2026-11-06T10:00:00+08:00", status: "issued", status_label: "已開立（後端）", actions: { void: true } }] : [],
                 },
               }),
             ),
@@ -155,7 +168,7 @@ describe("einvoice setup wizard", () => {
     const fetchMock = stubApi(
       einvBase({
         [`${API}/settings`]: settings({}, ["seller", "apply_tracks", "contract", "credentials", "tracks", "trial"]),
-        [`POST ${API}/settings/activate`]: err(409, "einvoice_not_ready", "還有步驟沒有完成，完成後才能啟用電子發票。（後端）", { missing: ["trial"] }),
+        [`POST ${API}/settings/activate`]: err(409, "einvoice_not_ready", "還有步驟沒有完成，完成後才能啟用電子發票。（後端）", { missing: [TRIAL_MISSING] }),
       }),
     );
     const { wrapper } = await mountApp("/erp/einvoice/setup");
@@ -170,7 +183,10 @@ describe("einvoice setup wizard", () => {
     expect(calls).toHaveLength(1);
     expect(bodyOf(calls[0])).toEqual({ confirm: true });
     expect(wrapper.get("[data-testid=setup-step-state-trial]").text()).toBe("未完成");
-    expect(wrapper.get("[data-testid=setup-missing]").text()).toBe("還沒完成：試開一張");
+    expect(wrapper.get("[data-testid=setup-missing]").text()).toBe("還沒完成：B2C 與 B2B 各試開一張並作廢（後端）");
+    expect(wrapper.get("[data-testid=setup-missing-trial]").text()).toBe("還沒完成：B2C 與 B2B 各試開一張並作廢（後端）");
+    // 步驟名稱照後端
+    expect(wrapper.get("[data-testid=setup-step-trial]").text()).toContain("試開一張（後端）");
     expect(wrapper.get("[data-testid=setup-error-live]").text()).toBe("還有步驟沒有完成，完成後才能啟用電子發票。（後端）");
   });
 
@@ -198,16 +214,17 @@ describe("einvoice setup wizard", () => {
   it("backlog select and release", async () => {
     const backlog = {
       pending_requests: [
-        { request_id: 11, kind: "sale", source_doc_no: "SH-202611-0001", total: 1050, occurred_at: "2026-11-01T10:00:00+08:00" },
-        { request_id: 12, kind: "sale", source_doc_no: "SH-202611-0002", total: 525, occurred_at: "2026-11-02T10:00:00+08:00" },
+        { request_id: 11, kind: "sale", kind_label: "出貨（後端）", source_doc_no: "SH-202611-0001", total: 1050, occurred_at: "2026-11-01T10:00:00+08:00" },
+        { request_id: 12, kind: "sale", kind_label: "出貨（後端）", source_doc_no: "SH-202611-0002", total: 525, occurred_at: "2026-11-02T10:00:00+08:00" },
       ],
       held_invoices: [
-        { invoice_id: "i-1", source_doc_no: "SH-202611-0003", total_amount: 2100, held_reason: "not_live" },
-        { invoice_id: "i-2", source_doc_no: "SH-202611-0004", total_amount: 300, held_reason: "not_live" },
+        { invoice_id: "i-1", source_doc_no: "SH-202611-0003", total_amount: 2100, held_reason: "not_live", held_reason_label: "電子發票還沒啟用（後端）", kind_label: "出貨（後端）" },
+        { invoice_id: "i-2", source_doc_no: "SH-202611-0004", total_amount: 300, held_reason: "not_live", held_reason_label: "電子發票還沒啟用（後端）", kind_label: "出貨（後端）" },
       ],
       pending_requests_next_cursor: null,
       held_invoices_next_cursor: null,
       store_sales: [{ store_sale_id: "ss1", doc_no: "POS-202611-0001", business_date: "2026-11-01", invoice_count: 3 }],
+      actions: { send_held: true, register_store_sales: true },
     };
     const fetchMock = stubApi(
       einvBase({
@@ -221,6 +238,7 @@ describe("einvoice setup wizard", () => {
     const panel = wrapper.get("[data-testid=backlog-panel]");
     expect(panel.text()).toContain("SH-202611-0001");
     expect(panel.text()).toContain("1,050 元");
+    expect(panel.text()).toContain("電子發票還沒啟用（後端）");
     const release = wrapper.get("[data-testid=backlog-release]").element as HTMLButtonElement;
     expect(release.disabled).toBe(true);
     await wrapper.get("[data-testid=backlog-request-12]").setValue(true);
@@ -249,18 +267,194 @@ describe("einvoice setup wizard", () => {
     expect(bodyOf(callsTo(fetchMock, `${API}/backlog/store-sales`)[0])).toEqual({ store_sale_ids: ["ss1"] });
   });
 
-  it("backlog hidden before live and when empty", async () => {
-    const empty = { pending_requests: [], held_invoices: [], pending_requests_next_cursor: null, held_invoices_next_cursor: null, store_sales: [] };
-    const fetchMock = stubApi(einvBase({ [`${API}/settings`]: settings(), [`${API}/backlog`]: empty }));
+  it("backlog follows backend actions and hides when empty", async () => {
+    const empty = { pending_requests: [], held_invoices: [], pending_requests_next_cursor: null, held_invoices_next_cursor: null, store_sales: [], actions: { send_held: false, register_store_sales: false } };
+    const held = { ...empty, held_invoices: [{ invoice_id: "i-1", source_doc_no: "SH-1", total_amount: 100, held_reason: "not_live", held_reason_label: "電子發票還沒啟用（後端）", kind_label: "出貨（後端）" }] };
+    stubApi(einvBase({ [`${API}/settings`]: settings(), [`${API}/backlog`]: held }));
     const { wrapper, router } = await mountApp("/erp/einvoice/setup");
-    expect(wrapper.find("[data-testid=backlog-panel]").exists()).toBe(false);
-    expect(fetchMock.mock.calls.some((c) => c[0] === `${API}/backlog`)).toBe(false);
-    stubApi(einvBase({ [`${API}/settings`]: settings({ status: "live" }, KEYS), [`${API}/backlog`]: empty }));
+    // 還不能送出：照後端的 actions，不顯示送出鈕
+    expect(wrapper.find("[data-testid=backlog-release]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=backlog-cannot-send]").exists()).toBe(true);
+    stubApi(einvBase({ [`${API}/settings`]: settings({ status: "live", actions: { activate: false, suspend: true, resume: false } }, KEYS), [`${API}/backlog`]: empty }));
     await router.push("/erp/einvoice/invoices");
     await router.push("/erp/einvoice/setup");
     await settle();
-    expect(wrapper.find("[data-testid=setup-live]").exists()).toBe(true);
     expect(wrapper.find("[data-testid=backlog-panel]").exists()).toBe(false);
+  });
+
+  it("backlog load more merges both lists and sends only cursors that have a next page", async () => {
+    const first = {
+      pending_requests: [{ request_id: 1, kind: "sale", kind_label: "出貨（後端）", source_doc_no: "SH-1", total: 100, occurred_at: null }],
+      held_invoices: [{ invoice_id: "i-1", source_doc_no: "SH-2", total_amount: 200, held_reason: "paused", held_reason_label: "關閉自動開立（後端）", kind_label: "出貨（後端）" }],
+      pending_requests_next_cursor: "1",
+      held_invoices_next_cursor: null,
+      store_sales: [],
+      actions: { send_held: true, register_store_sales: true },
+    };
+    const second = { ...first, pending_requests: [{ request_id: 2, kind: "sale", kind_label: "出貨（後端）", source_doc_no: "SH-3", total: 300, occurred_at: null }], held_invoices: [{ invoice_id: "i-9", source_doc_no: "不該出現", total_amount: 1, held_reason: "paused", held_reason_label: "x", kind_label: "x" }], pending_requests_next_cursor: null };
+    const fetchMock = stubApi(einvBase({ [`${API}/settings`]: settings({ status: "live" }, KEYS), [`${API}/backlog`]: first, [`${API}/backlog?requests_cursor=1`]: second }));
+    const { wrapper } = await mountApp("/erp/einvoice/setup");
+    await wrapper.get("[data-testid=backlog-more]").trigger("click");
+    await settle();
+    expect(fetchMock.mock.calls.some((c) => c[0] === `${API}/backlog?requests_cursor=1`)).toBe(true);
+    const panel = wrapper.get("[data-testid=backlog-panel]");
+    expect(panel.text()).toContain("SH-1");
+    expect(panel.text()).toContain("SH-3");
+    expect(panel.text()).toContain("SH-2");
+    expect(panel.text()).not.toContain("不該出現");
+    expect(wrapper.find("[data-testid=backlog-more]").exists()).toBe(false);
+  });
+
+  it("missing live credentials marks the live step and clears after reload", async () => {
+    let version = 5;
+    const fetchMock = stubApi(
+      einvBase({
+        [`${API}/settings`]: () => new Response(JSON.stringify(settings({ row_version: version }, ["seller", "apply_tracks", "contract", "credentials", "tracks", "trial"])), { status: 200, headers: { "Content-Type": "application/json" } }),
+        [`POST ${API}/settings/activate`]: err(409, "einvoice_not_ready", "還有步驟沒有完成（後端）", { missing: [LIVE_KEYS] }),
+        [`PATCH ${API}/settings`]: () => {
+          version += 1;
+          return new Response(JSON.stringify({ result: "c1" }), { status: 200, headers: { "Content-Type": "application/json" } });
+        },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/einvoice/setup");
+    await wrapper.get("[data-testid=setup-confirm]").setValue(true);
+    await wrapper.get("[data-testid=setup-step-live] form.einv-step__form").trigger("submit");
+    await settle();
+    // 正式金鑰缺少：標在第 7 步，測試金鑰那一步照樣是已完成
+    expect(wrapper.get("[data-testid=setup-step-state-live]").text()).toBe("未完成");
+    expect(wrapper.get("[data-testid=setup-step-state-credentials]").text()).toBe("已完成");
+    expect(wrapper.get("[data-testid=setup-missing-live]").text()).toContain("正式環境的特店編號與金鑰");
+    expect(wrapper.find("[data-testid=setup-missing-credentials]").exists()).toBe(false);
+    // 之後任何一次重新讀取設定，就以後端最新的步驟為準
+    await wrapper.get("[data-testid=setup-step-seller] form").trigger("submit");
+    await settle();
+    expect(callsTo(fetchMock, `${API}/settings`, "PATCH")).toHaveLength(1);
+    expect(wrapper.find("[data-testid=setup-missing]").exists()).toBe(false);
+  });
+
+  it("stale write reloads settings and checkbox goes back", async () => {
+    let version = 5;
+    const fetchMock = stubApi(
+      einvBase({
+        [`${API}/settings`]: () => new Response(JSON.stringify(settings({ row_version: version })), { status: 200, headers: { "Content-Type": "application/json" } }),
+        [`PATCH ${API}/settings`]: () => {
+          version = 6;
+          return new Response(JSON.stringify({ error: { code: "record_stale", message: "這筆資料剛被別人修改，請重新整理後再改（後端）" } }), { status: 409, headers: { "Content-Type": "application/json" } });
+        },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/einvoice/setup");
+    const box = wrapper.get("[data-testid=setup-ack-contract]");
+    await box.setValue(true);
+    await settle();
+    expect(wrapper.get("[data-testid=setup-error-contract]").text()).toBe("這筆資料剛被別人修改，請重新整理後再改（後端）");
+    // 勾選改回後端的值，並重新讀到新的 row_version
+    expect((box.element as HTMLInputElement).checked).toBe(false);
+    const auto = wrapper.get("[data-testid=setup-auto-issue]");
+    await auto.setValue(false);
+    await settle();
+    const patches = callsTo(fetchMock, `${API}/settings`, "PATCH");
+    expect(patches).toHaveLength(2);
+    expect(header(patches[1], "If-Match-Record")).toBe("6");
+    expect((auto.element as HTMLInputElement).checked).toBe(true);
+  });
+
+  it("credential inputs are cleared even when saving fails", async () => {
+    stubApi(
+      einvBase({
+        [`${API}/settings`]: settings(),
+        [`PUT ${API}/credentials/live`]: err(422, "credential_invalid", "特店編號格式不符（後端）"),
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/einvoice/setup");
+    await wrapper.get("[data-testid=credential-live-merchant-input]").setValue("3002607");
+    const key = wrapper.get("[data-testid=credential-live-key]").element as HTMLInputElement;
+    const iv = wrapper.get("[data-testid=credential-live-iv]").element as HTMLInputElement;
+    typeInto(key, "pwFHCqoQZGmho4w6");
+    typeInto(iv, "EkRm7iFT261dpevs");
+    await settle();
+    await wrapper.get("[data-testid=credential-live-save]").trigger("click");
+    await settle();
+    expect(wrapper.get("[data-testid=credential-live-error]").text()).toBe("特店編號格式不符（後端）");
+    expect(key.value).toBe("");
+    expect(iv.value).toBe("");
+    expect(document.body.innerHTML).not.toContain("pwFHCqoQZGmho4w6");
+  });
+
+  it("suspend and resume follow backend actions", async () => {
+    let status = "live";
+    const fetchMock = stubApi(
+      einvBase({
+        [`${API}/settings`]: () =>
+          new Response(
+            JSON.stringify(
+              settings(
+                status === "live"
+                  ? { status, status_label: "啟用中（後端）", actions: { activate: false, suspend: true, resume: false } }
+                  : { status, status_label: "電子發票暫停中（後端）", suspended_reason: "金鑰外洩", actions: { activate: false, suspend: false, resume: true } },
+                KEYS,
+              ),
+            ),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        [`${API}/backlog`]: { pending_requests: [], held_invoices: [], pending_requests_next_cursor: null, held_invoices_next_cursor: null, store_sales: [], actions: { send_held: false, register_store_sales: false } },
+        [`POST ${API}/settings/suspend`]: () => {
+          status = "suspended";
+          return new Response(JSON.stringify({ result: "c1" }), { status: 200, headers: { "Content-Type": "application/json" } });
+        },
+        [`POST ${API}/settings/resume`]: err(409, "einvoice_not_ready", "請先測試正式環境的連線再恢復（後端）", { missing: [LIVE_KEYS] }),
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/einvoice/setup");
+    expect(wrapper.get("[data-testid=setup-status]").text()).toContain("啟用中（後端）");
+    expect(wrapper.find("[data-testid=setup-activate]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=setup-resume]").exists()).toBe(false);
+    await wrapper.get("[data-testid=setup-suspend-reason]").setValue("金鑰外洩");
+    await wrapper.get("[data-testid=setup-step-live] form.einv-step__form").trigger("submit");
+    await settle();
+    expect(bodyOf(callsTo(fetchMock, `${API}/settings/suspend`)[0])).toEqual({ reason: "金鑰外洩" });
+    expect(wrapper.get("[data-testid=setup-status]").text()).toContain("電子發票暫停中（後端）：金鑰外洩");
+    expect(wrapper.find("[data-testid=setup-suspend]").exists()).toBe(false);
+    await wrapper.get("[data-testid=setup-resume]").trigger("click");
+    await settle();
+    expect(bodyOf(callsTo(fetchMock, `${API}/settings/resume`)[0])).toEqual({});
+    expect(wrapper.get("[data-testid=setup-error-live]").text()).toBe("請先測試正式環境的連線再恢復（後端）");
+    expect(wrapper.get("[data-testid=setup-missing-live]").text()).toContain("正式環境的特店編號與金鑰");
+  });
+
+  it("defaults use backend options", async () => {
+    const fetchMock = stubApi(einvBase({ [`${API}/settings`]: settings({ default_carrier_policy: "vendor_member_carrier" }), [`PATCH ${API}/settings`]: { result: "c1" } }));
+    const { wrapper } = await mountApp("/erp/einvoice/setup");
+    const carrier = wrapper.get("[data-testid=setup-default-carrier]");
+    expect(carrier.findAll("option").map((o) => o.text())).toEqual(["存入加值中心會員載具（後端）", "列印紙本證明聯（後端）"]);
+    await carrier.setValue("print");
+    await wrapper.get("[data-testid=setup-default-zero-reason]").setValue("71");
+    await wrapper.get("[data-testid=setup-default-customs]").setValue("2");
+    await wrapper.get("[data-testid=setup-defaults] form").trigger("submit");
+    await settle();
+    expect(bodyOf(callsTo(fetchMock, `${API}/settings`, "PATCH")[0])).toEqual({ default_carrier_policy: "print", default_zero_tax_reason: "71", default_customs_clearance_mark: "2" });
+  });
+
+  it("trial void button follows backend actions", async () => {
+    stubApi(
+      einvBase({
+        [`${API}/settings`]: settings({
+          trial: {
+            b2c_issued: true,
+            b2b_issued: false,
+            all_voided: false,
+            items: [
+              { id: "t1", kind: "b2c", number: "ZZ00000001", issued_at: null, status: "issued", status_label: "已開立（後端）", actions: { void: false } },
+              { id: "t2", kind: "b2b", number: "ZZ00000002", issued_at: null, status: "voided", status_label: "已作廢（後端）", actions: { void: false } },
+            ],
+          },
+        }),
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/einvoice/setup");
+    expect(wrapper.find("[data-testid=setup-trial-void-t1]").exists()).toBe(false);
+    expect(wrapper.get("[data-testid=setup-trial-t2]").text()).toContain("已作廢（後端）");
   });
 
   it("stub banner", async () => {

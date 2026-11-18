@@ -19,7 +19,7 @@ const props = defineProps<{
   invoiceBy?: string | null;
   /** 單據的通路帳號（不是通路訂單時沒有）。 */
   channelAccountId?: string | null;
-  /** 通路責任的判斷時間（單據日期）；沒給時是現在。 */
+  /** 通路責任的判斷時間（訂單日期；出貨單用輸出的 `order_date`）；沒給時是現在。 */
   at?: string | null;
   /** 沒有發票、也不是通路開立時整塊不顯示（例如訂單：發票通常開在出貨單上）。 */
   hideEmpty?: boolean;

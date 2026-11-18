@@ -71,7 +71,7 @@ onMounted(() => void loadReminders());
 
     <section class="ppage__section">
       <h2 class="ppage__section-title">單張登錄</h2>
-      <p class="ppage__meta">登錄一張在其他加值中心開立的電子發票。手開或收銀機的發票請用下面的檔案匯入。</p>
+      <p class="ppage__meta">登錄一張不是這個系統開的發票（其他加值中心的電子發票、手開或收銀機發票）。很多張時用下面的檔案匯入比較快。</p>
       <ExternalRegisterForm @done="registered" />
     </section>
 

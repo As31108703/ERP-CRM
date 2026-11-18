@@ -342,12 +342,12 @@ describe("einvoice invoices", () => {
       einvBase({
         "/api/v1/sales/shipments/s1": docOut("sal_shipment", "s1", { status: "posted", invoice_by: "merchant", order_id: null }),
         [bySource("shipment", "s1")]: { items: [{ invoice_id: INV, number: "AB12345678", status: "issued", status_label: "已開立", issued_on: "2026-11-05" }] },
-        "/api/v1/sales/shipments/s2": docOut("sal_shipment", "s2", { status: "posted", invoice_by: "platform_periodic", order_id: "o2", channel_account_id: "ch1", doc_date: "2026-11-06" }),
+        "/api/v1/sales/shipments/s2": docOut("sal_shipment", "s2", { status: "posted", invoice_by: "platform_periodic", order_id: "o2", channel_account_id: "ch1", order_date: "2026-11-04", doc_date: "2026-11-06" }),
         [bySource("shipment", "s2")]: { items: [] },
         "/api/v1/sales/sales-orders/o2": docOut("sal_order", "o2", { status: "confirmed", invoice_by: "platform_periodic", channel_account_id: "ch1", channel_order_no: "M123", doc_date: "2026-11-05" }),
         [bySource("sales_order", "o2")]: { items: [] },
         [`${API}/responsibility?channel_account_id=ch1&at=2026-11-05`]: { responsibility: "platform_periodic", responsibility_label: "平台開給消費者（後端）", issuer_label: "由momo開立，不需要你開" },
-        [`${API}/responsibility?channel_account_id=ch1&at=2026-11-06`]: { responsibility: "platform_periodic", responsibility_label: "平台開給消費者（後端）", issuer_label: "由momo開立，不需要你開（出貨單）" },
+        [`${API}/responsibility?channel_account_id=ch1&at=2026-11-04`]: { responsibility: "platform_periodic", responsibility_label: "平台開給消費者（後端）", issuer_label: "由momo開立，不需要你開（出貨單）" },
       }),
     );
     const { wrapper, router } = await mountApp("/erp/sales/shipments/s1");
@@ -361,7 +361,7 @@ describe("einvoice invoices", () => {
     await settle();
     expect(wrapper.get("[data-testid=invoice-panel-issuer]").text()).toBe("由momo開立，不需要你開");
 
-    // momo 訂單的出貨單：通路帳號由出貨單自己帶（SP4 Task 13），不再多讀一次訂單
+    // momo 訂單的出貨單：通路帳號與訂單日期由出貨單自己帶（SP4 Task 13），不再多讀一次訂單
     const orderReads = callsTo(fetchMock, "/api/v1/sales/sales-orders/o2", "GET").length;
     await router.push("/erp/sales/shipments/s2");
     await settle();
@@ -495,6 +495,70 @@ describe("einvoice invoices", () => {
     expect(select.value).toBe("");
     expect([...select.options].filter((o) => o.value === current)).toHaveLength(0);
     expect(fetchMock.mock.calls.some((c) => c[0] === `${API}/invoices`)).toBe(true);
+  });
+
+  it("vat period link lists invoices of that vat period", async () => {
+    const fetchMock = stubApi(einvBase({ [`${API}/invoices?vat_period=11511`]: { items: [listItem()], next_cursor: null } }));
+    const { wrapper } = await mountApp("/erp/einvoice/invoices?vat_period=11511");
+    expect(fetchMock.mock.calls.some((c) => c[0] === `${API}/invoices?vat_period=11511`)).toBe(true);
+    expect(wrapper.find("[data-testid=einv-period]").exists()).toBe(false);
+    expect(wrapper.get("[data-testid=einv-vat-period]").find("a").attributes("href")).toContain("/erp/accounting/vat/11511");
+    expect(wrapper.findAll("[data-testid=einv-row]")).toHaveLength(1);
+    // 改看發票期別：回到本期
+    await wrapper.get("[data-testid=einv-vat-leave]").trigger("click");
+    await settle();
+    expect(fetchMock.mock.calls.some((c) => c[0] === `${API}/invoices`)).toBe(true);
+    expect(wrapper.find("[data-testid=einv-period]").exists()).toBe(true);
+  });
+
+  it("attention rebuild draft and new codes render backend text", async () => {
+    const item = (over: Obj) => ({ invoice_id: INV, allowance_id: null, number: "ZZ00000009", source_doc_no: "SET-202611-0001", next_step: null, deadline_at: null, request_id: null, actions: {}, ...over });
+    let rebuilt = false;
+    const fetchMock = stubApi(
+      einvBase({
+        [`${API}/attention`]: () =>
+          new Response(
+            JSON.stringify({
+              items: rebuilt
+                ? [item({ code: "reconcile_stale", title: "每日比對已經兩天沒有完成（後端）", next_step: "請確認加值中心連線（後端）" })]
+                : [
+                    item({ code: "platform_voided", title: "momo 的彙總發票已作廢，這個月要重新開立（後端）", next_step: "按「重建彙總發票草稿」（後端）", request_id: 42, actions: { rebuild_draft: true } }),
+                    item({ code: "reconcile_failed", title: "加值中心顯示字軌 AB 已用 120 張，系統只有 118 張（後端）", next_step: "請聯絡綠界客服（後端）" }),
+                  ],
+              count: rebuilt ? 1 : 2,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        [`POST ${API}/platform-requests/42/rebuild-draft`]: () => {
+          rebuilt = true;
+          return new Response(JSON.stringify({ result: "inv-new" }), { status: 200, headers: { "Content-Type": "application/json" } });
+        },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/einvoice/invoices?tab=attention");
+    expect(wrapper.get("[data-testid=einv-attention-reconcile_failed]").get("[data-testid=einv-attention-title]").text()).toBe("加值中心顯示字軌 AB 已用 120 張，系統只有 118 張（後端）");
+    expect(wrapper.get("[data-testid=einv-attention-reconcile_failed]").find("[data-testid=einv-attention-rebuild]").exists()).toBe(false);
+    await wrapper.get("[data-testid=einv-attention-platform_voided]").get("[data-testid=einv-attention-rebuild]").trigger("click");
+    await settle();
+    const calls = callsTo(fetchMock, `${API}/platform-requests/42/rebuild-draft`);
+    expect(calls).toHaveLength(1);
+    expect(bodyOf(calls[0])).toEqual({});
+    expect(header(calls[0], "If-Match-Record")).toBeNull();
+    expect(wrapper.get("[data-testid=einv-attention-notice]").text()).toContain("已重建彙總發票草稿");
+    expect(wrapper.get("[data-testid=einv-attention-reconcile_stale]").text()).toContain("每日比對已經兩天沒有完成（後端）");
+  });
+
+  it("attention rebuild error shown verbatim", async () => {
+    stubApi(
+      einvBase({
+        [`${API}/attention`]: { items: [{ code: "settlement_unapplied", invoice_id: null, allowance_id: null, number: null, source_doc_no: "SET-1", title: "撥款資料更新了（後端）", next_step: null, deadline_at: null, request_id: 7, actions: { rebuild_draft: true } }], count: 1 },
+        [`POST ${API}/platform-requests/7/rebuild-draft`]: () => new Response(JSON.stringify({ error: { code: "draft_up_to_date", message: "草稿已經是最新的撥款資料（後端）" } }), { status: 409, headers: { "Content-Type": "application/json" } }),
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/einvoice/invoices?tab=attention");
+    await wrapper.get("[data-testid=einv-attention-rebuild]").trigger("click");
+    await settle();
+    expect(wrapper.get("[data-testid=einv-attention-error-item]").text()).toBe("草稿已經是最新的撥款資料（後端）");
   });
 
   it("invoice panel hidden without einvoice module", async () => {

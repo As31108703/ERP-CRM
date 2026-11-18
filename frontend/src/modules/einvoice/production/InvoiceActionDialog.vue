@@ -4,6 +4,7 @@ import type { EinvAllowance, EinvDetail } from "../../../api/types";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import Dialog from "../../../ui/Dialog.vue";
 import { erpErrorMessage } from "../../shared/production/errors";
+import { useErpOptions } from "../../shared/production/useErpOptions";
 import { consumerBody, consumerProblem, EINV_API, emptyConsumer, wholeYuan, yuan } from "./api";
 import ConsumerOptions from "./ConsumerOptions.vue";
 
@@ -20,6 +21,7 @@ export type ActionKind = "void" | "cancel" | "allowance" | "fix" | "issue_draft"
 const props = defineProps<{ open: boolean; kind: ActionKind | null; invoice: EinvDetail; allowance?: EinvAllowance | null }>();
 const emit = defineEmits<{ close: []; done: [message: string] }>();
 const store = useWorkspaceStore();
+const { options } = useErpOptions();
 
 const TITLES: Record<ActionKind, string> = {
   void: "作廢發票",
@@ -130,7 +132,7 @@ function request(): { method: "POST" | "PATCH"; path: string; body: Record<strin
       return { method: "POST", path: EINV_API.invoiceVerb(id, "void"), body: { reason: why, ...(isB2b.value ? { buyer_contacted: contacted.value } : {}) }, version };
     }
     case "cancel": {
-      const problem = consumerProblem(consumer.value);
+      const problem = consumerProblem(consumer.value, options.value.einvoice_carrier_types);
       if (problem) return problem;
       const corrections = { ...filled(["buyer_tax_id", "buyer_name", "buyer_email", "buyer_address"]), ...consumerBody(consumer.value) };
       return { method: "POST", path: EINV_API.invoiceVerb(id, "cancel-reissue"), body: { reason: why, corrections, ...(isB2b.value ? { buyer_contacted: contacted.value } : {}) }, version };
@@ -141,7 +143,7 @@ function request(): { method: "POST" | "PATCH"; path: string; body: Record<strin
       return { method: "POST", path: EINV_API.invoiceVerb(id, "allowances"), body: { reason: why, lines }, version };
     }
     case "fix": {
-      const problem = consumerProblem(consumer.value);
+      const problem = consumerProblem(consumer.value, options.value.einvoice_carrier_types);
       if (problem) return problem;
       return { method: "PATCH", path: EINV_API.invoice(id), body: { ...filled(["buyer_tax_id", "buyer_name", "buyer_email", "buyer_address"]), ...consumerBody(consumer.value) }, version };
     }

@@ -441,7 +441,29 @@ describe("vat output step links to invoices (SP4 Task 14)", () => {
     );
     const { wrapper } = await mountApp(`/erp/accounting/vat/${P}`);
     const link = wrapper.get("[data-testid=vat-steps-step-output]").get("[data-testid=vat-invoices-link]");
-    expect(link.attributes("href")).toContain(`/erp/einvoice/invoices?period=${P}`);
+    expect(link.attributes("href")).toContain(`/erp/einvoice/invoices?vat_period=${P}`);
+  });
+
+  it("monthly vat period links with vat_period too", async () => {
+    const view = roleView("owner", C1, "csrf-view", [...ACC_MODULES, "einvoice"]);
+    stubApi(base("owner", { "/api/v1/workspace/view": { ...view, permissions: [...view.permissions, "einvoice:read"] }, [`${API}/vat-periods/11511`]: vatPeriod({ period: "11511" }) }));
+    const { wrapper } = await mountApp("/erp/accounting/vat/11511");
+    expect(wrapper.get("[data-testid=vat-invoices-link]").attributes("href")).toContain("/erp/einvoice/invoices?vat_period=11511");
+  });
+
+  it("mark filed shows uncertain filing warning", async () => {
+    const fetchFn = stubApi(
+      base("bookkeeper", {
+        [PAGE]: vatPeriod(),
+        [`POST ${PAGE}/mark_filed`]: () => json(200, { result: null, warnings: [{ code: "vat_filing_uncertain", label: "這一期還有 1 張折讓單沒有確認結果，申報後請再核對（後端）" }] }),
+      }),
+    );
+    const { wrapper } = await mountApp(`/erp/accounting/vat/${P}`);
+    await wrapper.get("[data-testid=vat-filed-on]").setValue("2027-01-10");
+    await wrapper.get("[data-testid=vat-filed-form]").trigger("submit");
+    await settle();
+    expect(callsTo(fetchFn, `${PAGE}/mark_filed`)).toHaveLength(1);
+    expect(wrapper.get("[data-testid=vat-filing-warning]").text()).toBe("這一期還有 1 張折讓單沒有確認結果，申報後請再核對（後端）");
   });
 
   it("no invoices link without the einvoice module", async () => {

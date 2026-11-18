@@ -5,6 +5,7 @@ import type { ApiError } from "../../../api/client";
 import type { VatFile, VatPeriodListItem, VatPeriodOut, WorkflowStep } from "../../../api/types";
 import { downloadFile } from "../../../lib/download";
 import { useWorkspaceStore } from "../../../stores/workspace";
+import { warningList, warningText } from "../../shared/production/warnings";
 import PageHead from "../../shared/PageHead.vue";
 import { asApiError } from "./components/accountingApi";
 import AccTableView from "./components/AccTableView.vue";
@@ -23,11 +24,14 @@ import "./money/money.css";
  */
 const route = useRoute();
 const store = useWorkspaceStore();
-/** 銷項那一步連到這一期的發票清單（SP4 Task 14；公司有電子發票模組、看得到發票時才有）。 */
+/**
+ * 銷項那一步連到這一期的發票清單（SP4 Task 14；公司有電子發票模組、看得到發票時才有）。帶 `vat_period`
+ * （營業稅期，後端依公司的申報週期解讀，按月申報的單數月也可以），不是發票的雙月期別。
+ */
 const invoicesLink = computed(() => {
   const view = store.companyView;
   if (!view?.modules.includes("einvoice") || !view.permissions.includes("einvoice:read") || !period.value) return null;
-  return `/erp/einvoice/invoices?period=${encodeURIComponent(period.value)}`;
+  return `/erp/einvoice/invoices?vat_period=${encodeURIComponent(period.value)}`;
 });
 
 const period = computed(() => (typeof route.params.period === "string" ? route.params.period : ""));
@@ -111,10 +115,13 @@ async function prepare(): Promise<void> {
 const filedOn = ref("");
 const filingRef = ref("");
 const fileError = ref<ApiError | null>(null);
+/** 標記申報的回應提醒（例如 `vat_filing_uncertain`：申報後才確認的發票或折讓），照登 `label`。 */
+const filingWarnings = ref<string[]>([]);
 async function markFiled(): Promise<void> {
   if (!filedAction.value || store.busy) return;
   fileError.value = null;
   notice.value = "";
+  filingWarnings.value = [];
   if (!filedOn.value) {
     fileError.value = asApiError(null, "請填申報日。");
     return;
@@ -127,6 +134,7 @@ async function markFiled(): Promise<void> {
     return;
   }
   notice.value = "已標記為已申報。";
+  filingWarnings.value = warningList((res as { warnings?: unknown }).warnings).map(warningText);
   await load();
 }
 
@@ -211,6 +219,7 @@ const vatPath = (p: string) => `/erp/accounting/vat/${encodeURIComponent(p)}`;
           </p>
           <p v-for="n in looseNotices" :key="n" class="money-note" data-testid="vat-notice">{{ n }}</p>
           <p v-if="notice" class="ppage__ok" role="status" data-testid="vat-ok">{{ notice }}</p>
+          <p v-for="w in filingWarnings" :key="w" class="money-note" role="status" data-testid="vat-filing-warning">{{ w }}</p>
           <PlainError :error="error" testid="vat-error" />
           <form v-if="prepareAction" class="ppage__inline" novalidate data-testid="vat-prepare-form" @submit.prevent="prepare">
             <label v-if="data.needs_carry_forward_in" class="field">

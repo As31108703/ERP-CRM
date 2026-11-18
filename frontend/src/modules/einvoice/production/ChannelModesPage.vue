@@ -12,6 +12,8 @@ import "./einvoice.css";
  * 目前的模式與已排定的變更。選項與名稱照後端的 `options[].label`；改變時說明「從 {生效時間} 之後成立的訂單
  * 適用，之前的不受影響」。生效時間不填就是現在；送出 `einvoice.channel_mode.update`，提醒照登。
  * 只有一種模式、或沒有權限的通路不顯示修改（後端的 `actions.update`）。
+ * 有已排定的變更時，選項預設停在排定的模式；改選目前的模式就是取消那次排定：以同一個生效時間設定目前的模式
+ * （後端以同一生效時間最後設定的為準，T9 修正回合 M-3）。
  */
 const store = useWorkspaceStore();
 
@@ -27,7 +29,7 @@ async function load(): Promise<void> {
   loadError.value = "";
   try {
     items.value = await fetchChannelModes();
-    drafts.value = Object.fromEntries(items.value.map((c) => [c.channel_account_id, { mode: c.mode, effective: "" }]));
+    drafts.value = Object.fromEntries(items.value.map((c) => [c.channel_account_id, { mode: c.upcoming?.mode ?? c.mode, effective: "" }]));
   } catch (err) {
     loadError.value = erpErrorMessage(err);
   } finally {
@@ -35,10 +37,13 @@ async function load(): Promise<void> {
   }
 }
 
+/** 選的模式和排定之後的模式不同（沒有排定時就是目前的模式）。 */
 const changed = (c: EinvChannelMode): boolean => {
   const d = drafts.value[c.channel_account_id];
-  return Boolean(d && d.mode && d.mode !== c.mode);
+  return Boolean(d && d.mode && d.mode !== (c.upcoming?.mode ?? c.mode));
 };
+/** 改回目前的模式：取消已排定的變更。 */
+const cancelling = (c: EinvChannelMode): boolean => Boolean(c.upcoming && changed(c) && drafts.value[c.channel_account_id]?.mode === c.mode);
 
 /** 生效時間的白話：沒填是現在（臺灣時間）；`datetime-local` 的值視為臺灣時間。 */
 function effectiveText(value: string): string {
@@ -52,14 +57,16 @@ async function save(c: EinvChannelMode): Promise<void> {
   const id = c.channel_account_id;
   errors.value = { ...errors.value, [id]: "" };
   notices.value = { ...notices.value, [id]: [] };
+  const cancel = cancelling(c) && c.upcoming ? c.upcoming : null;
   const body: Record<string, string> = { channel_account_id: id, invoice_mode: d.mode };
-  if (d.effective) body.effective_from = d.effective;
+  if (cancel) body.effective_from = cancel.effective_from;
+  else if (d.effective) body.effective_from = d.effective;
   const res = await store.run("POST", EINV_API.channelModes, body, { localError: true });
   if (res === null) {
     errors.value = { ...errors.value, [id]: store.lastError ? erpErrorMessage(store.lastError) : store.error };
     return;
   }
-  const saved = `已設定：從 ${effectiveText(d.effective)} 之後成立的訂單適用。`;
+  const saved = cancel ? `已取消 ${taipeiTime(cancel.effective_from)} 起的排定變更。` : `已設定：從 ${effectiveText(d.effective)} 之後成立的訂單適用。`;
   await load();
   notices.value = { ...notices.value, [id]: [saved, ...mutationWarnings(res)] };
 }
@@ -98,7 +105,11 @@ onMounted(() => void load());
             {{ o.label }}
           </label>
         </fieldset>
-        <template v-if="changed(c)">
+        <template v-if="cancelling(c) && c.upcoming">
+          <p class="erp-void" role="status" data-testid="mode-cancel-explain">取消 {{ taipeiTime(c.upcoming.effective_from) }} 起改為「{{ c.upcoming.mode_label }}」的排定，維持「{{ c.mode_label }}」。</p>
+          <div class="ppage__actions"><button type="submit" class="btn btn--primary" :disabled="store.busy" data-testid="mode-save">取消排定的變更</button></div>
+        </template>
+        <template v-else-if="changed(c)">
           <label class="field">
             <span class="field__label">從什麼時候開始（不填就是現在）</span>
             <input v-model="drafts[c.channel_account_id].effective" type="datetime-local" data-testid="mode-effective" />

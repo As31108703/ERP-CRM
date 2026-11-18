@@ -64,7 +64,7 @@ async function saveTracking(run: (verb: string, body?: Record<string, unknown>) 
         :source-id="doc.id"
         :invoice-by="typeof doc.invoice_by === 'string' ? doc.invoice_by : null"
         :channel-account-id="typeof doc.channel_account_id === 'string' ? doc.channel_account_id : null"
-        :at="typeof doc.doc_date === 'string' ? doc.doc_date : null"
+        :at="typeof doc.order_date === 'string' ? doc.order_date : null"
       />
     </template>
     <template #after-lines="{ doc }">

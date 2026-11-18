@@ -6,8 +6,9 @@ import { useWorkspaceStore } from "../../../stores/workspace";
 import { ATTENTION_PATH, fetchSummary, SETUP_PATH } from "./api";
 
 /**
- * 首頁的電子發票卡片（`GET /einvoice/summary`）：還沒啟用（`status` 不是 `live`）時是「電子發票尚未開通」，
- * 有設定權限的連到設定精靈；啟用後是「發票異常 N 張」，連到「需要處理」。
+ * 首頁的電子發票卡片（`GET /einvoice/summary`）：標題照登後端的 `headline`（例如「電子發票尚未開通」
+ * 「電子發票暫停中」「發票異常 2 張」「沒有發票異常」），另列狀態（`status_label`）與本期（`current_period_label`）。
+ * 啟用中（`live`）連到「需要處理」；其他狀態有設定權限的連到設定精靈。
  * 公司沒有啟用電子發票模組、或沒有 `einvoice:read` 時不顯示；讀不到也不顯示（首頁只是摘要）。
  */
 const store = useWorkspaceStore();
@@ -30,15 +31,12 @@ const live = computed(() => summary.value?.status === "live");
 <template>
   <section v-if="enabled && summary" class="ppage__section home-einv" data-testid="home-einvoice">
     <h2 class="ppage__section-title">電子發票</h2>
-    <template v-if="!live">
-      <RouterLink v-if="canManage" :to="SETUP_PATH" class="ppage__name" data-testid="home-einvoice-setup">電子發票尚未開通</RouterLink>
-      <span v-else class="ppage__name" data-testid="home-einvoice-setup">電子發票尚未開通</span>
-      <p class="ppage__meta">{{ canManage ? "跟著設定精靈完成七個步驟就能開始開立。" : "請老闆到「電子發票設定」完成設定。" }}</p>
-    </template>
-    <template v-else>
-      <RouterLink :to="ATTENTION_PATH" class="ppage__name" data-testid="home-einvoice-attention">{{ summary.attention_count ? `發票異常 ${summary.attention_count} 張` : "發票都正常" }}</RouterLink>
-      <p v-if="summary.held_count" class="ppage__meta" data-testid="home-einvoice-held">有 {{ summary.held_count }} 張發票暫停中，還沒送出。</p>
-    </template>
+    <RouterLink v-if="live" :to="ATTENTION_PATH" class="ppage__name" data-testid="home-einvoice-headline">{{ summary.headline }}</RouterLink>
+    <RouterLink v-else-if="canManage" :to="SETUP_PATH" class="ppage__name" data-testid="home-einvoice-headline">{{ summary.headline }}</RouterLink>
+    <span v-else class="ppage__name" data-testid="home-einvoice-headline">{{ summary.headline }}</span>
+    <p class="ppage__meta" data-testid="home-einvoice-meta">{{ summary.status_label }}・本期 {{ summary.current_period_label }}</p>
+    <p v-if="!live" class="ppage__meta">{{ canManage ? "到「電子發票設定」跟著步驟完成設定。" : "請老闆到「電子發票設定」完成設定。" }}</p>
+    <p v-if="summary.held_count" class="ppage__meta" data-testid="home-einvoice-held">有 {{ summary.held_count }} 張發票還沒送出。</p>
   </section>
 </template>
 

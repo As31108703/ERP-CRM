@@ -1,6 +1,7 @@
 import { get, preference } from "../../../api/client";
 import type { EinvAttention, EinvBacklog, EinvChannelMode, EinvDetail, EinvListPage, EinvReminder, EinvResponsibility, EinvSettings, EinvStatusView, EinvSummary, EinvTracks, EinvVerify } from "../../../api/types";
 import { downloadFile } from "../../../lib/download";
+import type { CarrierTypeOption } from "../../shared/production/useErpOptions";
 
 /**
  * 電子發票的 HTTP 路徑（SP4 Task 3、5、7、9、13 的契約）。讀取用 `get`；寫入（命令）一律經
@@ -32,6 +33,7 @@ export const EINV_API = {
   tracksSync: `${BASE}/tracks/sync`,
   channelModes: `${BASE}/channel-modes`,
   external: `${BASE}/external`,
+  rebuildDraft: (requestId: number) => `${BASE}/platform-requests/${requestId}/rebuild-draft`,
   reminders: `${BASE}/platform-reminders`,
 } as const;
 
@@ -54,12 +56,14 @@ function qs(params: Record<string, string | null | undefined>): string {
 export interface InvoiceQuery {
   /** 期別（例如 `11512`）；不給時後端用本期。 */
   period?: string;
+  /** 營業稅期（例如按月申報的 `11511`，後端依公司的申報週期解讀）；與 `period` 擇一。 */
+  vat_period?: string;
   q?: string;
   cursor?: string | null;
 }
 
 export function fetchInvoices(query: InvoiceQuery): Promise<EinvListPage> {
-  return get(`${EINV_API.invoices}${qs({ period: query.period, q: query.q?.trim(), cursor: query.cursor ?? undefined })}`);
+  return get(`${EINV_API.invoices}${qs({ period: query.vat_period ? undefined : query.period, vat_period: query.vat_period, q: query.q?.trim(), cursor: query.cursor ?? undefined })}`);
 }
 
 export function fetchInvoice(id: string): Promise<EinvDetail> {
@@ -113,7 +117,7 @@ export function fetchResponsibility(channelAccountId: string, at?: string | null
 }
 
 /** 驗證手機條碼或捐贈碼：不是命令，不存未確認的操作（只帶 csrf 與公司）。 */
-export function verifyCode(kind: "mobile_barcode" | "love_code", code: string): Promise<EinvVerify> {
+export function verifyCode(kind: string, code: string): Promise<EinvVerify> {
   return preference("POST", EINV_API.verify, { kind, code });
 }
 
@@ -124,18 +128,23 @@ export function downloadProof(id: string, number: string | null): Promise<string
 
 
 /**
- * 消費者選項（載具、捐贈碼、紙本）。載具類別的選項與名稱來自後端（`/erp/options` 的
- * `einvoice_carrier_types`），前端不存代碼。格式檢查與後端 `request_mapping` 相同、依輸入的形狀判斷：
- * 以「/」開頭的是手機條碼（8 碼），格式對了才問加值中心（`verifyCode`）；捐贈碼是 3 到 7 位數字。
+ * 消費者選項（載具、捐贈碼、紙本）。載具類別的選項、名稱、號碼格式（`pattern`）與要不要問加值中心
+ * （`verify`）都來自後端（`/erp/options` 的 `einvoice_carrier_types`），前端不存代碼。
+ * 捐贈碼是 3 到 7 位數字（與後端 `request_mapping` 相同）。
  */
-export const MOBILE_BARCODE_RE = /^\/[0-9A-Z.+-]{7}$/;
 export const LOVE_CODE_RE = /^\d{3,7}$/;
-export const MSG_MOBILE_FORMAT = "手機條碼是 8 碼、以 / 開頭";
 export const MSG_LOVE_FORMAT = "捐贈碼是 3 到 7 位數字";
 
-/** 載具號碼看起來是手機條碼（以「/」開頭）：要檢查格式並問加值中心。 */
-export function looksLikeBarcode(code: string): boolean {
-  return code.trim().startsWith("/");
+/** 載具號碼的格式問題（照後端的 `pattern`）；沒有問題或後端沒給格式時回 null。 */
+export function carrierFormatProblem(type: CarrierTypeOption | undefined, code: string): string | null {
+  if (!type?.pattern || !code) return null;
+  let re: RegExp;
+  try {
+    re = new RegExp(type.pattern);
+  } catch {
+    return null;
+  }
+  return re.test(code) ? null : `${type.label}的號碼格式不正確，請再確認一次。`;
 }
 
 export interface ConsumerValues {
@@ -152,12 +161,13 @@ export function emptyConsumer(): ConsumerValues {
   return { carrier_type: "", carrier_id: "", npoban: "", want_paper: false, buyer_name: "", buyer_address: "" };
 }
 
-/** 消費者選項的格式問題（送出前擋下）；沒有問題回 null。 */
-export function consumerProblem(v: ConsumerValues): string | null {
+/** 消費者選項的格式問題（送出前擋下）；沒有問題回 null。`types` 是後端的載具類別選項。 */
+export function consumerProblem(v: ConsumerValues, types: CarrierTypeOption[]): string | null {
   const carrier = v.carrier_id.trim();
   const love = v.npoban.trim();
-  if (carrier && looksLikeBarcode(carrier) && !MOBILE_BARCODE_RE.test(carrier)) return MSG_MOBILE_FORMAT;
   if (carrier && !v.carrier_type) return "請選擇載具類別";
+  const format = carrierFormatProblem(types.find((t) => t.value === v.carrier_type), carrier);
+  if (format) return format;
   if (love && !LOVE_CODE_RE.test(love)) return MSG_LOVE_FORMAT;
   if ((v.carrier_type || carrier) && love) return "載具與捐贈碼只能擇一";
   return null;

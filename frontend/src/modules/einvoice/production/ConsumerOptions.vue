@@ -2,18 +2,19 @@
 import { onBeforeUnmount, ref } from "vue";
 import { erpErrorMessage } from "../../shared/production/errors";
 import { useErpOptions } from "../../shared/production/useErpOptions";
-import { type ConsumerValues, LOVE_CODE_RE, looksLikeBarcode, MOBILE_BARCODE_RE, MSG_LOVE_FORMAT, MSG_MOBILE_FORMAT, verifyCode } from "./api";
+import { carrierFormatProblem, type ConsumerValues, LOVE_CODE_RE, MSG_LOVE_FORMAT, verifyCode } from "./api";
 
 /**
- * 消費者選項（預設收合）：載具（類別的選項與名稱來自後端 `einvoice_carrier_types`）、捐贈碼，
- * 以及要紙本時的名稱與地址。手機條碼（以「/」開頭）與捐贈碼在輸入時就檢查格式；格式不對直接說明、
- * 不問加值中心，格式對了停止輸入一下（`VERIFY_DELAY_MS`）才呼叫 verify，避免每打一個字問一次；
- * 加值中心的回答（訊息）照登，比較慢回來的舊回答不會蓋掉新的。`paper` 為 false 時不提供紙本
- * （註銷重開與修正不接受這個欄位）。
+ * 消費者選項（預設收合）：載具、捐贈碼，以及要紙本時的名稱與地址。載具類別的選項、名稱、號碼格式（`pattern`）
+ * 與要問加值中心的種類（`verify`）都來自後端 `einvoice_carrier_types`。號碼與捐贈碼在輸入時就檢查格式；
+ * 格式不對直接說明、不問加值中心，格式對了停止輸入一下（`VERIFY_DELAY_MS`）才呼叫 verify，避免每打一個字
+ * 問一次；輸入變得不合法或清空時取消還沒送出的 verify。加值中心的回答照登，比較慢回來的舊回答不會蓋掉新的。
+ * `paper` 為 false 時不提供紙本（註銷重開與修正不接受這個欄位）。
  */
 const props = withDefaults(defineProps<{ paper?: boolean; testid?: string }>(), { paper: true, testid: "consumer" });
 const model = defineModel<ConsumerValues>({ required: true });
 const { options } = useErpOptions();
+const typeOf = (value: string) => options.value.einvoice_carrier_types.find((t) => t.value === value);
 
 /** 停止輸入多久才問加值中心（毫秒）。 */
 const VERIFY_DELAY_MS = 400;
@@ -25,51 +26,72 @@ let barcodeSeq = 0;
 let loveSeq = 0;
 const timers: Record<"barcode" | "love", ReturnType<typeof setTimeout> | null> = { barcode: null, love: null };
 
+function cancel(which: "barcode" | "love"): void {
+  const t = timers[which];
+  if (t) clearTimeout(t);
+  timers[which] = null;
+}
 function later(which: "barcode" | "love", run: () => void): void {
-  if (timers[which]) clearTimeout(timers[which]!);
+  cancel(which);
   timers[which] = setTimeout(() => {
     timers[which] = null;
     run();
   }, VERIFY_DELAY_MS);
 }
 onBeforeUnmount(() => {
-  for (const t of Object.values(timers)) if (t) clearTimeout(t);
+  cancel("barcode");
+  cancel("love");
 });
 
-async function check(kind: "mobile_barcode" | "love_code", code: string, mine: () => boolean, set: (c: Check) => void): Promise<void> {
+async function check(kind: string, code: string, mine: () => boolean, set: (c: Check) => void): Promise<void> {
   try {
     const res = await verifyCode(kind, code);
     if (!mine()) return;
-    set({ text: res.valid ? (kind === "mobile_barcode" ? "加值中心確認有這個手機條碼。" : "加值中心確認有這個捐贈碼。") : (res.message ?? ""), ok: res.valid });
+    set({ text: res.valid ? (kind === "love_code" ? "加值中心確認有這個捐贈碼。" : "加值中心確認有這個載具號碼。") : (res.message ?? ""), ok: res.valid });
   } catch (err) {
     if (mine()) set({ text: erpErrorMessage(err), ok: null });
   }
 }
 
-function onCarrierType(event: Event): void {
-  const value = (event.target as HTMLSelectElement).value;
-  model.value = { ...model.value, carrier_type: value, carrier_id: value ? model.value.carrier_id : "" };
-  if (!value) {
-    ++barcodeSeq;
-    barcodeCheck.value = null;
-  }
-}
-
-function onCarrier(event: Event): void {
-  const value = (event.target as HTMLInputElement).value.toUpperCase();
-  model.value = { ...model.value, carrier_id: value };
-  const code = value.trim();
+/**
+ * 依載具類別與號碼重新檢查（類別或號碼改變時）。值直接傳進來：`defineModel` 寫入後，要等父元件更新才讀得到新值。
+ */
+function checkCarrier(typeValue: string, raw: string): void {
+  const code = raw.trim();
   const mine = ++barcodeSeq;
-  if (!code || !looksLikeBarcode(code)) {
+  const type = typeOf(typeValue);
+  if (!code || !type) {
+    cancel("barcode");
     barcodeCheck.value = null;
     return;
   }
-  if (!MOBILE_BARCODE_RE.test(code)) {
-    barcodeCheck.value = { text: MSG_MOBILE_FORMAT, ok: false };
+  const problem = carrierFormatProblem(type, code);
+  if (problem) {
+    cancel("barcode");
+    barcodeCheck.value = { text: problem, ok: false };
+    return;
+  }
+  const kind = type.verify;
+  if (!kind) {
+    cancel("barcode");
+    barcodeCheck.value = null;
     return;
   }
   barcodeCheck.value = { text: "正在向加值中心確認…", ok: null };
-  later("barcode", () => void check("mobile_barcode", code, () => mine === barcodeSeq, (c) => (barcodeCheck.value = c)));
+  later("barcode", () => void check(kind, code, () => mine === barcodeSeq, (c) => (barcodeCheck.value = c)));
+}
+
+function onCarrierType(event: Event): void {
+  const value = (event.target as HTMLSelectElement).value;
+  const carrier = value ? model.value.carrier_id : "";
+  model.value = { ...model.value, carrier_type: value, carrier_id: carrier };
+  checkCarrier(value, carrier);
+}
+
+function onCarrier(event: Event): void {
+  const carrier = (event.target as HTMLInputElement).value.toUpperCase();
+  model.value = { ...model.value, carrier_id: carrier };
+  checkCarrier(model.value.carrier_type, carrier);
 }
 
 function onLove(event: Event): void {
@@ -78,10 +100,12 @@ function onLove(event: Event): void {
   const code = value.trim();
   const mine = ++loveSeq;
   if (!code) {
+    cancel("love");
     loveCheck.value = null;
     return;
   }
   if (!LOVE_CODE_RE.test(code)) {
+    cancel("love");
     loveCheck.value = { text: MSG_LOVE_FORMAT, ok: false };
     return;
   }
@@ -108,7 +132,7 @@ function setField(key: "want_paper" | "buyer_name" | "buyer_address", value: str
     <template v-if="model.carrier_type">
       <label class="field">
         <span class="field__label">載具號碼</span>
-        <input :value="model.carrier_id" type="text" maxlength="64" autocomplete="off" spellcheck="false" placeholder="/ABC1234" :data-testid="`${props.testid}-barcode`" @input="onCarrier" />
+        <input :value="model.carrier_id" type="text" maxlength="64" autocomplete="off" spellcheck="false" :data-testid="`${props.testid}-barcode`" @input="onCarrier" />
       </label>
       <p v-if="barcodeCheck" class="einv-check" :class="{ 'einv-check--bad': barcodeCheck.ok === false }" role="status" :data-testid="`${props.testid}-barcode-check`">{{ barcodeCheck.text }}</p>
     </template>

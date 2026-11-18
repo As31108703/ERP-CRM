@@ -171,6 +171,27 @@ describe("einvoice tracks", () => {
     expect(wrapper.findAll("[data-testid=mode-notice]").map((n) => n.text())).toContain("已排定 2027-01-01 00:00 起改為「自行開立」，那時仍會切換（後端）");
   });
 
+  it("choosing the current mode cancels a scheduled change", async () => {
+    const fetchMock = stubApi(
+      einvBase({
+        [`${API}/channel-modes`]: { items: [shopee({ upcoming: { mode: "shopee_collect_and_remit", mode_label: "蝦皮代收轉付（後端）", effective_from: "2026-12-01T00:00:00+08:00" } })] },
+        [`POST ${API}/channel-modes`]: { result: "m2", warnings: [] },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/einvoice/channel-modes");
+    // 預設停在排定的模式，什麼都不用送
+    expect((wrapper.get("[data-testid=mode-option-shopee_collect_and_remit]").element as HTMLInputElement).checked).toBe(true);
+    expect(wrapper.find("[data-testid=mode-save]").exists()).toBe(false);
+    await wrapper.get("[data-testid=mode-option-self_issue]").setValue(true);
+    await settle();
+    expect(wrapper.get("[data-testid=mode-cancel-explain]").text()).toBe("取消 2026-12-01 00:00 起改為「蝦皮代收轉付（後端）」的排定，維持「自行開立（後端）」。");
+    await wrapper.get("[data-testid=mode-ch1] form").trigger("submit");
+    await settle();
+    // 以同一個生效時間設定目前的模式（後端以最後設定的為準）
+    expect(bodyOf(callsTo(fetchMock, `${API}/channel-modes`)[0])).toEqual({ channel_account_id: "ch1", invoice_mode: "self_issue", effective_from: "2026-12-01T00:00:00+08:00" });
+    expect(wrapper.findAll("[data-testid=mode-notice]").map((n) => n.text())).toContain("已取消 2026-12-01 00:00 起的排定變更。");
+  });
+
   it("channel mode error shown verbatim", async () => {
     stubApi(
       einvBase({

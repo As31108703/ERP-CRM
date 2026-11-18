@@ -13,7 +13,8 @@ import "./einvoice.css";
 /**
  * 發票清單（預設本期）與「需要處理」分頁（`?tab=attention`）。狀態徽章照後端的 `status_label`，
  * 有折讓的寫「已折讓 N 元」；模擬加值中心開的加「模擬」標籤與「不是真的發票」。
- * 期別可以用網址指定（`?period=11512`，例如營業稅頁連過來）；剛好是本期時當成「本期」。760px 以下清單改成卡片。
+ * 期別可以用網址指定（`?period=11512`）；剛好是本期時當成「本期」。營業稅頁連過來時帶 `?vat_period=`
+ * （營業稅期，按月申報可能是單數月），清單照營業稅期讀，期別下拉換成「回營業稅」與「改看發票期別」。760px 以下清單改成卡片。
  * 「需要處理」分頁的筆數在打開清單時就從首頁摘要（`summary.attention_count`）讀一次；點開分頁後以清單的 `count` 為準。
  * 搜尋字要按「查詢」才套用，「載入更多」只用已套用的搜尋字。
  */
@@ -40,6 +41,8 @@ function fromQuery(value: unknown): string {
   return value === periodsFrom(new Date(), 1, -1)[0] ? "" : value;
 }
 const period = ref(fromQuery(route.query.period));
+/** 營業稅頁連過來的營業稅期（`?vat_period=`）；選了發票期別就不再用它。 */
+const vatPeriod = ref(typeof route.query.vat_period === "string" ? route.query.vat_period : "");
 
 /** 本期與前五期（以臺灣日期計算）；第一個是「本期」，不帶期別參數，由後端決定本期。 */
 const periods = computed(() => {
@@ -54,7 +57,7 @@ async function load(more = false): Promise<void> {
   error.value = "";
   if (!more) cursor.value = null;
   try {
-    const page = await fetchInvoices({ period: period.value || undefined, q: appliedQ.value, cursor: more ? cursor.value : null });
+    const page = await fetchInvoices({ period: period.value || undefined, vat_period: vatPeriod.value || undefined, q: appliedQ.value, cursor: more ? cursor.value : null });
     if (mine !== seq) return;
     items.value = more ? [...items.value, ...page.items] : page.items;
     cursor.value = page.next_cursor;
@@ -80,6 +83,13 @@ async function loadCount(): Promise<void> {
   } catch {
     // 只是分頁上的數字：讀不到就不顯示
   }
+}
+
+/** 不再照營業稅期看：回到發票期別（本期）。 */
+function leaveVatPeriod(): void {
+  vatPeriod.value = "";
+  void router.replace({ query: { ...route.query, vat_period: undefined } });
+  void load();
 }
 
 function setTab(next: "list" | "attention"): void {
@@ -124,7 +134,12 @@ onMounted(() => {
 
     <section v-else class="ppage__section">
       <form class="einv-filters" role="search" @submit.prevent="search">
-        <label class="field">
+        <p v-if="vatPeriod" class="einv-vat" data-testid="einv-vat-period">
+          正在看營業稅頁那一期開出的發票。
+          <RouterLink :to="`/erp/accounting/vat/${encodeURIComponent(vatPeriod)}`" class="btn btn--sm">回營業稅</RouterLink>
+          <button type="button" class="btn btn--sm" data-testid="einv-vat-leave" @click="leaveVatPeriod">改看發票期別</button>
+        </p>
+        <label v-else class="field">
           <span class="field__label">期別</span>
           <select v-model="period" data-testid="einv-period">
             <option v-for="p in periods" :key="p.value" :value="p.value">{{ p.label }}</option>
