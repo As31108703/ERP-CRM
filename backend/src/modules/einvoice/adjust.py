@@ -5,7 +5,7 @@
 - `can_void(db, inv, now)`：發票是 `issued|stored`、沒有有效的折讓、而且作廢日（臺灣日期）與
   發票在同一期（雙月期）才能作廢；公司按月申報營業稅（`vat_cycle == "monthly"`）時另需同一個月。
   公司沒有啟用會計時視為按雙月申報（裁定 R-28：`accounting.settings.get` 沒有設定列會拋錯）。
-  這個規則也用在註銷重開。
+  這個規則也用在註銷重開。日期部分是 `void_window_open`，作廢工作送出前也以它再檢查一次。
 - `remaining_allowable(db, inv)`：發票含稅總額減去仍然有效的折讓（作廢、撤回的不算；被退件的不算，
   但沒有確定結果、可能已經開出的 `rejected` + `needs_query` 仍然算，寧可少折讓也不超過）。
 - `decide(db, inv, adjustment_total, now)`：本次調整等於剩餘可折讓額、而且可以作廢 → `void`；
@@ -76,16 +76,23 @@ def can_void(db: Session, inv: EinvoiceRow, now: datetime) -> VoidCheck:
         return VoidCheck(False, MSG_NOT_ISSUED)
     if _has_live_allowance(db, inv.id):
         return VoidCheck(False, MSG_HAS_ALLOWANCE)
+    if not void_window_open(db, inv, now):
+        return VoidCheck(False, MSG_PREVIOUS_PERIOD)
+    return VoidCheck(True, None)
+
+
+def void_window_open(db: Session, inv: EinvoiceRow, now: datetime) -> bool:
+    """`now`（臺灣日期）是否還在這張發票可以作廢的期間：同一期（雙月期），按月申報時另需同一個月。
+    只看日期，不看狀態與折讓；`can_void` 與作廢工作送出前的檢查共用（修正回合 2 RM-1）。"""
+    if inv.issued_at is None:
+        return False
     today = taipei_date(now)
     issued_on = taipei_date(inv.issued_at)
     if invoice_period(today) != (inv.period or invoice_period(issued_on)):
-        return VoidCheck(False, MSG_PREVIOUS_PERIOD)
-    if _vat_cycle(db, inv.company_id) == MONTHLY and (today.year, today.month) != (
-        issued_on.year,
-        issued_on.month,
-    ):
-        return VoidCheck(False, MSG_PREVIOUS_PERIOD)
-    return VoidCheck(True, None)
+        return False
+    if _vat_cycle(db, inv.company_id) == MONTHLY:
+        return (today.year, today.month) == (issued_on.year, issued_on.month)
+    return True
 
 
 def _has_live_allowance(db: Session, invoice_id: uuid.UUID) -> bool:

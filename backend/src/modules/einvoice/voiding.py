@@ -7,7 +7,8 @@
   （`queued`），發票改成 `void_pending`／`cancel_pending`，排入 `einvoice.void`／
   `einvoice.cancel`（payload 只有 id 與世代，`dedup_key` 含世代）。
 - `begin`：先鎖發票、再鎖作廢紀錄（與命令同一個順序）；紀錄不是 `queued|issuing` 或世代不符 →
-  `skip`；`needs_query` → `query`（不算一次送出）；要送出時已過發票的作廢期限 → 不送出
+  `skip`；`needs_query` → `query`（不算一次送出）；要送出時已不在作廢期間
+  （`adjust.void_window_open`，按月申報另看月份）→ 不送出
   （`void_deadline_passed`：退回觸發的改為 `withdrawn` 並重新判斷成折讓，使用者的改為
   `rejected`），回 `skip`；否則 `issuing`、`attempts + 1`、`needs_query = true` → `send`。
 - `finish`：成功 → `record_done`；`retryable` → 紀錄回到 `queued`；`ambiguous` → 維持
@@ -33,7 +34,7 @@ from sqlmodel import select
 
 from src.core.problem import Problem
 from src.modules.company import tax_id as tax_ids
-from src.modules.einvoice import events, issuing
+from src.modules.einvoice import adjust, events, issuing
 from src.modules.einvoice.entity import (
     EinvoiceLineRow,
     EinvoiceRow,
@@ -186,7 +187,7 @@ def begin(ctx: CommandContext, void_id: uuid.UUID, generation: int) -> str:
             _touch(ctx, row)
             ctx.db.flush()
         return issuing.QUERY
-    if inv.void_deadline_at is not None and ctx.now > inv.void_deadline_at:
+    if not adjust.void_window_open(ctx.db, inv, ctx.now):
         _deadline_passed(ctx, inv, row)
         return issuing.SKIP
     row.status = "issuing"
@@ -226,14 +227,11 @@ def _deadline_passed(ctx: CommandContext, inv: EinvoiceRow, row: EinvoiceVoidRow
         from src.modules.einvoice import adjustments
         from src.modules.erp.invoice_requests import InvoiceRequestRow
 
-        # `_restore` 已經喚醒等待這張發票的退回；這筆還沒有紀錄時（例如不是銷貨發票）再處理一次
+        # 這筆退回在這張發票上的部分直接重做（不能看 has_records：同一筆退回在訂金發票上的折讓
+        # 仍然有效，修正回合 2 RI-1）。`_restore` 若已經整筆處理過，重做時會看到已有紀錄而略過。
         request = ctx.db.get(InvoiceRequestRow, row.request_id)
-        if (
-            request is not None
-            and request.status == "accepted"
-            and not adjustments.has_records(ctx, request.id)
-        ):
-            adjustments.process(ctx, request)
+        if request is not None and request.status == "accepted":
+            adjustments.redo_sale_part(ctx, request, inv)
 
 
 def to_void_request(inv: EinvoiceRow, row: EinvoiceVoidRow) -> VoidRequest:
@@ -300,6 +298,11 @@ def record_done(ctx: CommandContext, inv: EinvoiceRow, row: EinvoiceVoidRow) -> 
             issuing.enqueue_callback(ctx, inv.request_id, "voided", inv.number, day)
         elif inv.request_kind == "deposit":
             issuing.enqueue_callback(ctx, inv.request_id, "voided", inv.number, day)
+        # 作廢期間進來、在等這張發票的退回：現在處理（發票已作廢，會建出待處理的紀錄讓人看到，
+        # 修正回合 2 RM-2）
+        from src.modules.einvoice import adjustments
+
+        adjustments.process_waiting(ctx, inv)
         return
     inv.status = "cancelled"
     issuing.touch(ctx, inv)

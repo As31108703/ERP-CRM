@@ -457,3 +457,73 @@ def test_void_after_deadline_becomes_allowance(
     assert o.doc(SALES_RETURNS, ret)["adjustment_label"] == (
         f"已開折讓單 {allowance['allowance_number']}"
     )
+
+
+def test_void_after_deadline_with_deposit(einv_owner: EinvUser, monkeypatch: pytest.MonkeyPatch):
+    """修正回合 2 RI-1：扣抵過訂金的整筆退回在期末排入作廢、下一期才送出 → 銷貨發票改開 9,450 的
+    全額折讓（期別 11602），訂金發票的折讓維持一張 1,050；回報子專案 2 的是銷貨折讓。"""
+    o = einv_owner
+    clk = PinnedClock(monkeypatch, tpe(2026, 12, 31, 22, 0))
+    o.login()
+    o.ready_einvoice()
+    order = o.sale_order()
+    assert o.verb(SALES_ORDERS, order, "set_deposit", {"total": 1050}).status_code == 200
+    o.run_jobs()
+    [deposit] = o.rows("SELECT * FROM sal_deposit")
+    deposit_inv = o.invoice_of(deposit["request_id"])
+    shipment = o.ship(order)
+    o.run_jobs()
+    [row] = o.rows("SELECT sale_request_id FROM sal_shipment WHERE id = :s", s=shipment)
+    sale_inv = o.invoice_of(int(row["sale_request_id"]))
+    ret = o.return_shipment(shipment, "1")
+    [void] = o.voids_of(sale_inv["id"])
+    assert void["status"] == "queued"
+    assert len(o.allowances_of(deposit_inv["id"])) == 1
+    clk.set(tpe(2027, 1, 1, 1, 0), o)
+    o.run_jobs()
+    [void] = o.voids_of(sale_inv["id"])
+    assert (void["status"], void["last_error_code"]) == ("withdrawn", "void_deadline_passed")
+    assert o.invoice(sale_inv["id"])["status"] == "issued"
+    [sale_allowance] = o.allowances_of(sale_inv["id"])
+    assert (sale_allowance["status"], sale_allowance["total"], sale_allowance["period"]) == (
+        "issued",
+        9450,
+        "11602",
+    )
+    [dep_allowance] = o.allowances_of(deposit_inv["id"])
+    assert (dep_allowance["status"], dep_allowance["total"]) == ("issued", 1050)
+    adjusted = [j for j in o.jobs_of("einvoice.callback") if j["payload"]["op"] == "adjusted"]
+    assert [(j["payload"]["result"], j["payload"]["number"]) for j in adjusted] == [
+        ("allowance", sale_allowance["allowance_number"])
+    ]
+    assert o.doc(SALES_RETURNS, ret)["adjustment_label"] == (
+        f"已開折讓單 {sale_allowance['allowance_number']}"
+    )
+
+
+def test_monthly_filer_void_deadline_is_month_end(
+    einv_owner: EinvUser, monkeypatch: pytest.MonkeyPatch
+):
+    """修正回合 2 RM-1：按月申報的公司，11/30 排入的作廢到 12/1 才送出 → 不送作廢，改開折讓
+    （雙月期的期限是 12/31，但按月申報要同一個月）。"""
+    o = einv_owner
+    clk = PinnedClock(monkeypatch, tpe(2026, 11, 30, 23, 0))
+    o.login()
+    company = o.ready_einvoice()
+    with o.engine.begin() as conn:
+        conn.execute(
+            text("UPDATE acc_company_setting SET vat_cycle = 'monthly' WHERE company_id = :c"),
+            {"c": company},
+        )
+    shipment, rid = o.sell()
+    o.run_jobs()
+    inv = o.invoice_of(rid)
+    o.return_shipment(shipment, "1")
+    [void] = o.voids_of(inv["id"])
+    assert void["status"] == "queued"
+    clk.set(tpe(2026, 12, 1, 1, 0), o)
+    o.run_jobs()
+    [void] = o.voids_of(inv["id"])
+    assert (void["status"], void["last_error_code"]) == ("withdrawn", "void_deadline_passed")
+    [allowance] = o.allowances_of(inv["id"])
+    assert (allowance["status"], allowance["total"]) == ("issued", 10500)

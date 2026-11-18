@@ -17,6 +17,8 @@
   或註銷被退件回到已開立時，找出等待這張發票的調整請求並依請求順序以**當下**的日期逐筆處理：
   銷貨發票找 `original_request_id` 是它的請求，訂金發票找 `deposit_applied` 含它的請求；
   只處理 `status = accepted` 而且還沒有任何有效紀錄的請求。
+- `redo_sale_part(ctx, request, inv)`：作廢已過期限沒有送出時，重做這筆退回在銷貨發票上的部分
+  （這時不能作廢，結果是全額折讓）。
 - `has_records(ctx, request_id)`：這筆請求是否已經建立了作廢或折讓（撤回的紀錄不算）。
 - `withdraw(ctx, request_id)`（裁定 R-14 與其補充）：沒有紀錄 → `withdrawn`；紀錄全部是確定沒有
   開出的 `rejected`（`needs_query = false`）→ 把它們改成 `withdrawn`、回 `withdrawn`；否則
@@ -188,6 +190,19 @@ def _sale_part(
         auto=True,
         problem=problem,
     )
+
+
+def redo_sale_part(ctx: CommandContext, request: InvoiceRequestRow, inv: EinvoiceRow) -> None:
+    """作廢沒有送出（已過作廢期限）後，重新處理這筆退回在銷貨發票 `inv` 上的部分（修正回合 2
+    RI-1）；訂金發票上的折讓維持原樣。`inv` 上已經有這筆退回的有效紀錄時不做。呼叫端已鎖住
+    `inv`。"""
+    if any(r.invoice_id == inv.id for r in _records(ctx, request.id)):
+        return
+    content = request.content
+    deposits = [
+        d for d in content.get("deposit_applied") or [] if int(d["net"]) + int(d["tax"]) > 0
+    ]
+    _sale_part(ctx, request, inv, content, deposits, REASON.format(doc_no=request.source_doc_no))
 
 
 _WAITING_FOR_DEPOSIT = text(
