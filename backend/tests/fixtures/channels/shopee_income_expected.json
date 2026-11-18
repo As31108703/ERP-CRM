@@ -1,0 +1,999 @@
+[
+  {
+    "kind": "payout",
+    "statement_key": "file:{sha256}:2026-11-15",
+    "period_from": "2026-11-15",
+    "period_to": "2026-11-15",
+    "payout_date": "2026-11-15",
+    "net_amount": 15829,
+    "invoice_split": [],
+    "lines": [
+      {
+        "line_seq": 2,
+        "line_kind": "order",
+        "gross": 537,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 32,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 10,
+            "tax_included": true
+          }
+        ],
+        "net": 495,
+        "channel_order_no": "261101ABCD0001",
+        "detail": {}
+      },
+      {
+        "line_seq": 3,
+        "line_kind": "order",
+        "gross": 574,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 34,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 11,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_fee",
+            "amount": 60,
+            "tax_included": true
+          }
+        ],
+        "net": 469,
+        "channel_order_no": "261102ABCD0002",
+        "detail": {}
+      },
+      {
+        "line_seq": 4,
+        "line_kind": "order",
+        "gross": 611,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 36,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 12,
+            "tax_included": true
+          }
+        ],
+        "net": 563,
+        "channel_order_no": "261103ABCD0003",
+        "detail": {}
+      },
+      {
+        "line_seq": 5,
+        "line_kind": "order",
+        "gross": 648,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 38,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 12,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_fee",
+            "amount": 60,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_subsidy",
+            "amount": -30,
+            "tax_included": true
+          }
+        ],
+        "net": 568,
+        "channel_order_no": "261104ABCD0004",
+        "detail": {}
+      },
+      {
+        "line_seq": 6,
+        "line_kind": "order",
+        "gross": 685,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 41,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 13,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "service_fee",
+            "amount": 10,
+            "tax_included": true
+          }
+        ],
+        "net": 621,
+        "channel_order_no": "261105ABCD0005",
+        "detail": {}
+      },
+      {
+        "line_seq": 7,
+        "line_kind": "order",
+        "gross": 722,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 43,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 14,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_fee",
+            "amount": 60,
+            "tax_included": true
+          }
+        ],
+        "net": 605,
+        "channel_order_no": "261106ABCD0006",
+        "detail": {}
+      },
+      {
+        "line_seq": 8,
+        "line_kind": "order",
+        "gross": 759,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 45,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 15,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "voucher_subsidy",
+            "amount": 20,
+            "tax_included": true
+          }
+        ],
+        "net": 679,
+        "channel_order_no": "261107ABCD0007",
+        "detail": {}
+      },
+      {
+        "line_seq": 9,
+        "line_kind": "order",
+        "gross": 796,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 47,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 15,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_fee",
+            "amount": 60,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_subsidy",
+            "amount": -30,
+            "tax_included": true
+          }
+        ],
+        "net": 704,
+        "channel_order_no": "261108ABCD0008",
+        "detail": {}
+      },
+      {
+        "line_seq": 10,
+        "line_kind": "order",
+        "gross": 833,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 49,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 16,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "voucher_subsidy",
+            "amount": 5,
+            "tax_included": true
+          }
+        ],
+        "net": 763,
+        "channel_order_no": "261109ABCD0009",
+        "detail": {}
+      },
+      {
+        "line_seq": 11,
+        "line_kind": "order",
+        "gross": 870,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 52,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 17,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "service_fee",
+            "amount": 10,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_fee",
+            "amount": 60,
+            "tax_included": true
+          }
+        ],
+        "net": 731,
+        "channel_order_no": "261110ABCD0010",
+        "detail": {}
+      },
+      {
+        "line_seq": 12,
+        "line_kind": "order",
+        "gross": 907,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 54,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 18,
+            "tax_included": true
+          }
+        ],
+        "net": 835,
+        "channel_order_no": "261111ABCD0011",
+        "detail": {}
+      },
+      {
+        "line_seq": 13,
+        "line_kind": "order",
+        "gross": 944,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 56,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 18,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_fee",
+            "amount": 60,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_subsidy",
+            "amount": -30,
+            "tax_included": true
+          }
+        ],
+        "net": 840,
+        "channel_order_no": "261112ABCD0012",
+        "detail": {}
+      },
+      {
+        "line_seq": 14,
+        "line_kind": "order",
+        "gross": 981,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 58,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 19,
+            "tax_included": true
+          }
+        ],
+        "net": 904,
+        "channel_order_no": "261113ABCD0013",
+        "detail": {}
+      },
+      {
+        "line_seq": 15,
+        "line_kind": "order",
+        "gross": 1018,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 61,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 20,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_fee",
+            "amount": 60,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "voucher_subsidy",
+            "amount": 20,
+            "tax_included": true
+          }
+        ],
+        "net": 857,
+        "channel_order_no": "261114ABCD0014",
+        "detail": {}
+      },
+      {
+        "line_seq": 16,
+        "line_kind": "order",
+        "gross": 1055,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 63,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 21,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "service_fee",
+            "amount": 10,
+            "tax_included": true
+          }
+        ],
+        "net": 961,
+        "channel_order_no": "261115ABCD0015",
+        "detail": {}
+      },
+      {
+        "line_seq": 17,
+        "line_kind": "order",
+        "gross": 1092,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 65,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 21,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_fee",
+            "amount": 60,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_subsidy",
+            "amount": -30,
+            "tax_included": true
+          }
+        ],
+        "net": 976,
+        "channel_order_no": "261116ABCD0016",
+        "detail": {}
+      },
+      {
+        "line_seq": 18,
+        "line_kind": "order",
+        "gross": 1129,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 67,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 22,
+            "tax_included": true
+          }
+        ],
+        "net": 1040,
+        "channel_order_no": "261117ABCD0017",
+        "detail": {}
+      },
+      {
+        "line_seq": 19,
+        "line_kind": "order",
+        "gross": 1166,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 69,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 23,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_fee",
+            "amount": 60,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "voucher_subsidy",
+            "amount": 5,
+            "tax_included": true
+          }
+        ],
+        "net": 1009,
+        "channel_order_no": "261118ABCD0018",
+        "detail": {}
+      },
+      {
+        "line_seq": 20,
+        "line_kind": "order",
+        "gross": 1203,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 72,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 24,
+            "tax_included": true
+          }
+        ],
+        "net": 1107,
+        "channel_order_no": "261119ABCD0019",
+        "detail": {}
+      },
+      {
+        "line_seq": 21,
+        "line_kind": "order",
+        "gross": 1240,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 74,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 24,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "service_fee",
+            "amount": 10,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_fee",
+            "amount": 60,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_subsidy",
+            "amount": -30,
+            "tax_included": true
+          }
+        ],
+        "net": 1102,
+        "channel_order_no": "261120ABCD0020",
+        "detail": {}
+      }
+    ]
+  },
+  {
+    "kind": "payout",
+    "statement_key": "file:{sha256}:2026-11-22",
+    "period_from": "2026-11-22",
+    "period_to": "2026-11-22",
+    "payout_date": "2026-11-22",
+    "net_amount": 23791,
+    "invoice_split": [],
+    "lines": [
+      {
+        "line_seq": 22,
+        "line_kind": "order",
+        "gross": 1277,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 76,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 25,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "voucher_subsidy",
+            "amount": 20,
+            "tax_included": true
+          }
+        ],
+        "net": 1156,
+        "channel_order_no": "261121ABCD0021",
+        "detail": {}
+      },
+      {
+        "line_seq": 23,
+        "line_kind": "order",
+        "gross": 1314,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 78,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 26,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_fee",
+            "amount": 60,
+            "tax_included": true
+          }
+        ],
+        "net": 1150,
+        "channel_order_no": "261122ABCD0022",
+        "detail": {}
+      },
+      {
+        "line_seq": 24,
+        "line_kind": "order",
+        "gross": 1351,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 81,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 27,
+            "tax_included": true
+          }
+        ],
+        "net": 1243,
+        "channel_order_no": "261123ABCD0023",
+        "detail": {}
+      },
+      {
+        "line_seq": 25,
+        "line_kind": "order",
+        "gross": 1388,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 83,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 27,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_fee",
+            "amount": 60,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_subsidy",
+            "amount": -30,
+            "tax_included": true
+          }
+        ],
+        "net": 1248,
+        "channel_order_no": "261124ABCD0024",
+        "detail": {}
+      },
+      {
+        "line_seq": 26,
+        "line_kind": "order",
+        "gross": 1425,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 85,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 28,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "service_fee",
+            "amount": 10,
+            "tax_included": true
+          }
+        ],
+        "net": 1302,
+        "channel_order_no": "261125ABCD0025",
+        "detail": {}
+      },
+      {
+        "line_seq": 27,
+        "line_kind": "order",
+        "gross": 1462,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 87,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 29,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_fee",
+            "amount": 60,
+            "tax_included": true
+          }
+        ],
+        "net": 1286,
+        "channel_order_no": "261126ABCD0026",
+        "detail": {}
+      },
+      {
+        "line_seq": 28,
+        "line_kind": "order",
+        "gross": 1499,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 89,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 29,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "voucher_subsidy",
+            "amount": 5,
+            "tax_included": true
+          }
+        ],
+        "net": 1376,
+        "channel_order_no": "261127ABCD0027",
+        "detail": {}
+      },
+      {
+        "line_seq": 29,
+        "line_kind": "order",
+        "gross": 1536,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 92,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 30,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_fee",
+            "amount": 60,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_subsidy",
+            "amount": -30,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "voucher_subsidy",
+            "amount": 20,
+            "tax_included": true
+          }
+        ],
+        "net": 1364,
+        "channel_order_no": "261128ABCD0028",
+        "detail": {}
+      },
+      {
+        "line_seq": 30,
+        "line_kind": "order",
+        "gross": 1573,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 94,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 31,
+            "tax_included": true
+          }
+        ],
+        "net": 1448,
+        "channel_order_no": "261129ABCD0029",
+        "detail": {}
+      },
+      {
+        "line_seq": 31,
+        "line_kind": "order",
+        "gross": 1610,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 96,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 32,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "service_fee",
+            "amount": 10,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_fee",
+            "amount": 60,
+            "tax_included": true
+          }
+        ],
+        "net": 1412,
+        "channel_order_no": "261130ABCD0030",
+        "detail": {}
+      },
+      {
+        "line_seq": 32,
+        "line_kind": "order",
+        "gross": 1647,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 98,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 32,
+            "tax_included": true
+          }
+        ],
+        "net": 1517,
+        "channel_order_no": "261131ABCD0031",
+        "detail": {}
+      },
+      {
+        "line_seq": 33,
+        "line_kind": "order",
+        "gross": 1684,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 101,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 33,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_fee",
+            "amount": 60,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_subsidy",
+            "amount": -30,
+            "tax_included": true
+          }
+        ],
+        "net": 1520,
+        "channel_order_no": "261132ABCD0032",
+        "detail": {}
+      },
+      {
+        "line_seq": 34,
+        "line_kind": "order",
+        "gross": 1721,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 103,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 34,
+            "tax_included": true
+          }
+        ],
+        "net": 1584,
+        "channel_order_no": "261133ABCD0033",
+        "detail": {}
+      },
+      {
+        "line_seq": 35,
+        "line_kind": "order",
+        "gross": 1758,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 105,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 35,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_fee",
+            "amount": 60,
+            "tax_included": true
+          }
+        ],
+        "net": 1558,
+        "channel_order_no": "261134ABCD0034",
+        "detail": {}
+      },
+      {
+        "line_seq": 36,
+        "line_kind": "order",
+        "gross": 1795,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 107,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 35,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "service_fee",
+            "amount": 10,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "voucher_subsidy",
+            "amount": 20,
+            "tax_included": true
+          }
+        ],
+        "net": 1623,
+        "channel_order_no": "261135ABCD0035",
+        "detail": {}
+      },
+      {
+        "line_seq": 37,
+        "line_kind": "order",
+        "gross": 1832,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 109,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 36,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_fee",
+            "amount": 60,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_subsidy",
+            "amount": -30,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "voucher_subsidy",
+            "amount": 5,
+            "tax_included": true
+          }
+        ],
+        "net": 1652,
+        "channel_order_no": "261136ABCD0036",
+        "detail": {}
+      },
+      {
+        "line_seq": 38,
+        "line_kind": "order",
+        "gross": 1869,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 112,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 37,
+            "tax_included": true
+          }
+        ],
+        "net": 1720,
+        "channel_order_no": "261137ABCD0037",
+        "detail": {}
+      },
+      {
+        "line_seq": 39,
+        "line_kind": "refund",
+        "gross": -400,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": -24,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": -8,
+            "tax_included": true
+          }
+        ],
+        "net": -368,
+        "channel_order_no": "261138ABCD0038",
+        "detail": {}
+      }
+    ]
+  }
+]

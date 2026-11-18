@@ -1,6 +1,7 @@
 """momo 商店（mo店+）轉接器：店家後台「E106 訂單總覽」匯出的 Excel（細部設計 §5.2、§5.4）。
 
-能力 `file_orders`、`file_settlement`（H101／H102 由 Task 14 加入）；mo店+ API 要等客戶下載規格書，
+能力 `file_orders`、`file_settlement`（撥款報表 `H101`、`H102`，Task 14）；
+mo店+ API 要等客戶下載規格書，
 `credential_kind=None`。發票由 momo 代開（子專案 4 `channel_modes`：預設 `momo_issue` →
 `platform_periodic`）。平台名稱不在轉接器上（裁定 R-9）。
 
@@ -26,6 +27,7 @@ from typing import ClassVar
 from src.modules.channels.adapters.base import FileKind, register_adapter
 from src.modules.channels.adapters.cvs import cvs_carrier, is_cvs
 from src.modules.channels.adapters.flat_report import FlatReport, FlatReportAdapter
+from src.modules.channels.adapters.settlement_report import SettlementReport
 
 KIND = "momo_store"
 ORDERS_IMPORT_KIND = "channel_orders_momo_store"
@@ -104,6 +106,64 @@ def fulfillment_of(shipping_method: str) -> tuple[str, str | None]:
 REPORT = FlatReport(ORDER_COLUMNS, REQUIRED_KEYS, ORDER_LEVEL_KEYS, STATUS_MAP, fulfillment_of)
 
 
+# --- 撥款報表（Task 14）---------------------------------------------------------------------
+# 開工查證（2026-11-19，momo 規則中心公告 https://rules.momo.com.tw/bulletin/00016/）：
+# - 2025/6/3「H101 商店對帳：代收明細表新增下載 Excel 格式」；2026/4/21「H101 對帳明細表欄位優化
+#   及新增訂單彙總表」列出金額項目「商品貨款A、代收運費B、代扣運費C、手續費D、入帳金額
+#   E=A+B-C-D」（已確認的欄名）；2026/4/28「H102 扣款明細表新增匯出 Excel」，依「扣款名稱」分別
+#   匯出（沒有列欄名）。
+# - 查不到：H101 的對帳單號、對帳期間、入帳日、代收金額／mo幣／抵用券在對帳明細表上的欄名；H102
+#   的全部欄名。下面標「待樣本校正」。
+H101_IMPORT_KIND = "payout_momo_store_h101"
+H101_LABEL = "mo店+ H101 對帳明細表"
+H101_COLUMNS: dict[str, str] = {
+    "payout_id": "對帳單號",  # 待樣本校正
+    "period_from": "對帳起日",  # 待樣本校正
+    "period_to": "對帳迄日",  # 待樣本校正
+    "payout_date": "入帳日",  # 待樣本校正（可以沒有）
+    "order_id": "訂單編號",  # 待樣本校正
+    "goods": "商品貨款",  # 已確認（2026/4/21 公告，A）
+    "shipping_collected": "代收運費",  # 已確認（B）
+    "net": "入帳金額",  # 已確認（E = A + B − C − D）
+    # 發票拆分（子專案 4 §5.8）：代收金額含 mo 點／mo 幣折抵與抵用券的部分
+    "collected": "代收金額",  # 待樣本校正（E106 有同名欄，2025/7/1 公告）
+    "points": "mo幣折抵",  # 待樣本校正（E106 的欄名是「mo幣」）
+    "coupon": "抵用券",  # 待樣本校正（E106 有同名欄）
+}
+H101_FEE_COLUMNS: dict[str, str] = {
+    "代扣運費": "shipping_fee",  # 已確認（C）
+    "手續費": "commission",  # 已確認（D）
+}
+H101 = SettlementReport(
+    file_kind=FileKind("settlement", KIND, H101_IMPORT_KIND, H101_LABEL),
+    columns=H101_COLUMNS,
+    required=("order_id", "goods", "shipping_collected", "net"),
+    fee_columns=H101_FEE_COLUMNS,
+    dates=("period_from", "period_to", "payout_date"),
+    mandatory=("period_from", "period_to", "net"),
+)
+
+H102_IMPORT_KIND = "payout_momo_store_h102"
+H102_LABEL = "mo店+ H102 扣款明細表"
+H102_COLUMNS: dict[str, str] = {
+    "payout_id": "扣款單號",  # 待樣本校正（可以沒有）
+    "payout_date": "扣款日期",  # 待樣本校正
+    "deduction_name": "扣款名稱",  # 已確認（2026/4/28 公告的用語）
+}
+# 扣款名稱由 momo 決定、種類很多，不比對文字：一律 `other`，扣款名稱放在 detail「欄位」（畫面
+# 照登並標「請確認」）
+H102_FEE_COLUMNS: dict[str, str] = {"扣款金額": "other"}  # 待樣本校正
+H102 = SettlementReport(
+    file_kind=FileKind("settlement", KIND, H102_IMPORT_KIND, H102_LABEL),
+    columns=H102_COLUMNS,
+    required=("payout_date", "deduction_name"),
+    fee_columns=H102_FEE_COLUMNS,
+    dates=("payout_date",),
+    mandatory=("payout_date", "deduction_name"),
+    required_fees=("扣款金額",),
+)
+
+
 class MomoStoreAdapter(FlatReportAdapter):
     kind: ClassVar[str] = KIND
     capabilities: ClassVar[frozenset[str]] = frozenset({"file_orders", "file_settlement"})
@@ -113,6 +173,7 @@ class MomoStoreAdapter(FlatReportAdapter):
 
     REPORT: ClassVar[FlatReport] = REPORT
     ORDERS: ClassVar[FileKind] = FileKind("orders", KIND, ORDERS_IMPORT_KIND, ORDERS_LABEL)
+    SETTLEMENTS: ClassVar[tuple[SettlementReport, ...]] = (H101, H102)
 
 
 register_adapter(MomoStoreAdapter())

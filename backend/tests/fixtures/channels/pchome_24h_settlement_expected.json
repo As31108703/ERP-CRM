@@ -1,0 +1,154 @@
+[
+  {
+    "kind": "payout",
+    "statement_key": "S2611-01",
+    "period_from": "2026-11-05",
+    "period_to": "2026-11-05",
+    "payout_date": "2026-11-05",
+    "net_amount": 4149,
+    "invoice_split": [],
+    "lines": [
+      {
+        "line_seq": 2,
+        "line_kind": "order",
+        "gross": 1500,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 150,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 30,
+            "tax_included": true
+          }
+        ],
+        "net": 1320,
+        "channel_order_no": "20261101123456",
+        "detail": {}
+      },
+      {
+        "line_seq": 3,
+        "line_kind": "order",
+        "gross": 899,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 90,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 18,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_fee",
+            "amount": 65,
+            "tax_included": true
+          }
+        ],
+        "net": 726,
+        "channel_order_no": "20261102123457",
+        "detail": {}
+      },
+      {
+        "line_seq": 4,
+        "line_kind": "order",
+        "gross": 2390,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 239,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 48,
+            "tax_included": true
+          }
+        ],
+        "net": 2103,
+        "channel_order_no": "20261103123458",
+        "detail": {}
+      }
+    ]
+  },
+  {
+    "kind": "payout",
+    "statement_key": "S2611-02",
+    "period_from": "2026-11-19",
+    "period_to": "2026-11-19",
+    "payout_date": "2026-11-19",
+    "net_amount": 3412,
+    "invoice_split": [],
+    "lines": [
+      {
+        "line_seq": 5,
+        "line_kind": "order",
+        "gross": 650,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 65,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 13,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "shipping_fee",
+            "amount": 65,
+            "tax_included": true
+          }
+        ],
+        "net": 507,
+        "channel_order_no": "20261110123459",
+        "detail": {}
+      },
+      {
+        "line_seq": 6,
+        "line_kind": "order",
+        "gross": 4200,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 420,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": 84,
+            "tax_included": true
+          }
+        ],
+        "net": 3696,
+        "channel_order_no": "20261112123460",
+        "detail": {}
+      },
+      {
+        "line_seq": 7,
+        "line_kind": "refund",
+        "gross": -899,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": -90,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "payment_fee",
+            "amount": -18,
+            "tax_included": true
+          }
+        ],
+        "net": -791,
+        "channel_order_no": "20261115123461",
+        "detail": {}
+      }
+    ]
+  }
+]
