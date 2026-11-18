@@ -17,7 +17,19 @@ from src.platform.permissions import ROLE_HINTS, ROLE_PERMISSIONS
 from tests.erp.einvoice.helpers import EinvUser
 from tests.prod_helpers import TAX_IDS
 
-RETAIL = ["inventory", "purchasing", "sales", "retail", "crm", "accounting", "einvoice"]
+RETAIL = [
+    "inventory",
+    "purchasing",
+    "sales",
+    "retail",
+    "crm",
+    "accounting",
+    "einvoice",
+    "channels",
+    "logistics",
+    "developer",
+    "settlement_inbox",
+]
 BACKFILL = (
     Path(__file__).resolve().parents[3]
     / "migrations"
@@ -35,7 +47,8 @@ def test_templates_and_permissions(
     prod = make_prod_client()
     items = {t["id"]: t for t in prod.get("/api/templates").json()["items"]}
     assert items["retail"]["modules"] == RETAIL
-    assert items["manufacturing"]["modules"][-1] == "einvoice"
+    # 子專案 5 的四個模組接在 einvoice 之後
+    assert items["manufacturing"]["modules"][-5] == "einvoice"
     assert items["retail"]["module_dependencies"]["einvoice"] == ["sales"]
     # 模擬模式不變：沒有任何範本含 einvoice
     sim = {t["id"]: t for t in client.get("/api/templates").json()["items"]}

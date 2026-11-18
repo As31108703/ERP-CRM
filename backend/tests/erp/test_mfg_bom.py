@@ -22,6 +22,10 @@ MANUFACTURING = [
     "crm",
     "accounting",
     "einvoice",
+    "channels",
+    "logistics",
+    "developer",
+    "settlement_inbox",
 ]
 NOT_AVAILABLE = "not_available_in_production"
 EXPLODE = f"{BOMS}/explode"

@@ -78,6 +78,10 @@ def test_cli_create_owner_registers_erp(prod_settings: Settings, prod_engine: En
         "crm",
         "accounting",
         "einvoice",
+        "channels",
+        "logistics",
+        "developer",
+        "settlement_inbox",
     ]
     assert opening is not None and opening.day == 1
 
@@ -98,6 +102,10 @@ def test_bootstrap_registers_everything():
         "crm",
         "accounting",
         "einvoice",
+        "channels",
+        "logistics",
+        "developer",
+        "settlement_inbox",
     ]
 
 

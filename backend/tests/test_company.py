@@ -120,6 +120,10 @@ def test_create_company_and_owner(cloud: TestClient, prod_engine: Engine):
         "crm",
         "accounting",
         "einvoice",
+        "channels",
+        "logistics",
+        "developer",
+        "settlement_inbox",
     ]
     assert "company:manage_members" in view["permissions"]
     assert view["csrf"] == owner.csrf
@@ -181,6 +185,10 @@ def test_create_company_validation(cloud: TestClient, prod_engine: Engine):
         "crm",
         "accounting",
         "einvoice",
+        "channels",
+        "logistics",
+        "developer",
+        "settlement_inbox",
     ]
     # 製造公司的引導多出「建立並啟用一個 BOM」，商品步驟要同時建立原料與成品（第二段 Task 9）
     steps = owner.view()["guide"]["steps"]
@@ -581,6 +589,10 @@ def test_production_templates_use_twd(cloud: TestClient):
             "manufacturing": ["inventory", "purchasing"],
             "accounting": ["crm"],
             "einvoice": ["sales"],
+            "channels": ["sales"],
+            "logistics": ["sales", "channels"],
+            "developer": ["channels"],
+            "settlement_inbox": ["accounting", "channels"],
         }
 
 

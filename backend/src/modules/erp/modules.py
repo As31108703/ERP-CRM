@@ -9,13 +9,19 @@ accounting。
 - accounting 在子專案 3 加入（傳票、應收應付、營業稅等都在 `erp.accounting`）。
 - einvoice 在子專案 4 加入：程式在 `src.modules.einvoice`（細部設計 §5.2 指定的路徑），
   ModuleSpec 在它自己的 `module` 登錄，這裡匯入它，讓只載入 `erp` 的入口也有登錄。
+- channels、logistics、developer、settlement_inbox 在子專案 5 加入：程式在 `src.modules.<模組>`，
+  與 einvoice 相同，由各自的 `module` 登錄、這裡匯入。
 """
 
 from typing import Any
 
 from sqlmodel import Session
 
+from src.modules.channels import module as _channels  # noqa: F401  (登錄 channels)
+from src.modules.developer import module as _developer  # noqa: F401  (登錄 developer)
 from src.modules.einvoice import module as _einvoice  # noqa: F401  (登錄 einvoice)
+from src.modules.logistics import module as _logistics  # noqa: F401  (登錄 logistics)
+from src.modules.settlement_inbox import module as _settlement_inbox  # noqa: F401
 from src.platform import registry
 from src.platform.registry import ModuleSpec
 

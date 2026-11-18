@@ -29,7 +29,8 @@ MODULE_DEPENDENCIES: dict[str, list[str]] = {
     "manufacturing": ["inventory", "wallets"],
 }
 
-# 正式模式的模組與順序（細部設計 §5.1）；purchasing、retail、accounting、einvoice 只在正式模式提供
+# 正式模式的模組與順序（細部設計 §5.1）；purchasing、retail、accounting、einvoice 與子專案 5 的
+# channels、logistics、developer、settlement_inbox 只在正式模式是工作區模組
 PRODUCTION_MODULES = (
     "inventory",
     "purchasing",
@@ -39,6 +40,10 @@ PRODUCTION_MODULES = (
     "crm",
     "accounting",
     "einvoice",
+    "channels",
+    "logistics",
+    "developer",
+    "settlement_inbox",
 )
 PRODUCTION_MODULE_DEPENDENCIES: dict[str, list[str]] = {
     "purchasing": ["inventory", "crm"],
@@ -49,6 +54,12 @@ PRODUCTION_MODULE_DEPENDENCIES: dict[str, list[str]] = {
     "accounting": ["crm"],
     # 電子發票接手 sales 的發票請求（子專案 4）
     "einvoice": ["sales"],
+    # 子專案 5 §5.19：通路訂單轉成 sales 的訂單；物流寄送通路與銷售的出貨；開放 API 的訂單走
+    # channels 的進件；撥款報表寫入 accounting 的撥款資料
+    "channels": ["sales"],
+    "logistics": ["sales", "channels"],
+    "developer": ["channels"],
+    "settlement_inbox": ["accounting", "channels"],
 }
 
 

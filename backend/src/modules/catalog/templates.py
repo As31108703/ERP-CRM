@@ -77,7 +77,18 @@ _SERVICE = ["services", "wallets", "crm", "projects"]
 
 
 # 正式模式的範本模組
-_PRODUCTION_RETAIL = ["inventory", "purchasing", "sales", "retail", "crm", "accounting", "einvoice"]
+# 子專案 5 的模組（通路、物流、開發者、撥款報表進件）接在 einvoice 之後
+_PRODUCTION_CHANNELS = ["channels", "logistics", "developer", "settlement_inbox"]
+_PRODUCTION_RETAIL = [
+    "inventory",
+    "purchasing",
+    "sales",
+    "retail",
+    "crm",
+    "accounting",
+    "einvoice",
+    *_PRODUCTION_CHANNELS,
+]
 _PRODUCTION_MANUFACTURING = [
     "inventory",
     "purchasing",
@@ -86,6 +97,7 @@ _PRODUCTION_MANUFACTURING = [
     "crm",
     "accounting",
     "einvoice",
+    *_PRODUCTION_CHANNELS,
 ]
 
 
