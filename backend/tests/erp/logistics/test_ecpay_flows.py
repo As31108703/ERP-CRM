@@ -2,11 +2,16 @@
 
 from typing import Any
 
+import httpx
+from sqlalchemy import text
+
 from src.modules.channels import dispatch
+from src.modules.logistics.create_job import VOIDED_BUT_CREATED
 from src.modules.logistics.providers.ecpay.adapter import merchant_trade_no_for
 from src.modules.logistics.providers.ecpay.client import CREATE, QUERY
 from src.modules.logistics.providers.ecpay.stub import STUB_MERCHANT_ID, EcpayLogisticsStub
-from src.platform import events
+from src.platform import events, jobs
+from src.platform.integrations import inbound
 from tests.erp.developer.open_helpers import OpenUser
 from tests.erp.logistics.ecpay_helpers import (
     LOG,
@@ -238,3 +243,77 @@ def test_stock_insufficient_keeps_consignment(web: OpenUser, stub: EcpayLogistic
     assert row["last_error"]
     assert web.channel_row("W8001")["attention"] == "stock_insufficient"
     assert web.rows("SELECT id FROM sal_shipment") == []
+
+
+def test_query_errors_never_fail_the_consignment(web: OpenUser, stub: EcpayLogisticsStub) -> None:
+    """前一次沒有確定結果時，下一次的查詢若是檢查碼不符或 HTTP 4xx，寄件單維持建立中、繼續
+    先查詢（審查 I-1：不能記成失敗，否則重送後綠界會有兩張）。"""
+    account = ecpay_account(web)
+    [cid] = _ids(batch(web, account, [cvs_order(web, "W9001")]))
+    trade_no = consignment(web, cid)["merchant_trade_no"]
+    stub.set_mode("timeout_after_accept")
+    run_create_jobs(web)
+
+    stub.reply_raw_next("MerchantID=STUB0002&AllPayLogisticsID=1&CheckMacValue=BAD")
+    make_due(web.engine)
+    run_create_jobs(web)
+    row = consignment(web, cid)
+    assert (row["status"], row["needs_query"], row["attempts"]) == ("requested", True, 2)
+    assert "檢查碼不符" in row["last_error"]
+
+    original = stub._query
+    stub._query = lambda form, keys: httpx.Response(400, text="bad request")  # type: ignore[method-assign]
+    make_due(web.engine)
+    run_create_jobs(web)
+    row = consignment(web, cid)
+    assert (row["status"], row["needs_query"], row["attempts"]) == ("requested", True, 3)
+
+    stub._query = original  # type: ignore[method-assign]
+    make_due(web.engine)
+    run_create_jobs(web)
+    assert consignment(web, cid)["status"] == "created"
+    assert len([f for f in stub.forms_of(CREATE) if f["MerchantTradeNo"] == trade_no]) == 1
+
+
+def test_void_during_create_keeps_ecpay_ref(web: OpenUser, stub: EcpayLogisticsStub) -> None:
+    """建單途中被作廢、綠界卻已成立：作廢的託運單記下綠界的編號並提醒到綠界後台取消；之後的
+    貨態通知照常回 1|OK、記下貨態，狀態仍是作廢（審查 M-1）。"""
+    account = ecpay_account(web)
+    [cid] = _ids(batch(web, account, [cvs_order(web, "W9101")]))
+    original = stub._create
+
+    def voiding(request: Any, form: dict[str, str], keys: tuple[str, str]) -> Any:
+        with web.engine.begin() as conn:
+            conn.execute(
+                text("UPDATE consignment SET status = 'void', closed_at = now() WHERE id = :i"),
+                {"i": cid},
+            )
+        return original(request, form, keys)
+
+    stub._create = voiding  # type: ignore[method-assign]
+    run_create_jobs(web)
+    row = consignment(web, cid)
+    assert row["status"] == "void"
+    assert row["provider_ref"] and row["cvs_payment_no"]
+    assert row["last_error"] == VOIDED_BUT_CREATED
+    assert row["shipment_id"] is None
+    assert web.rows("SELECT id FROM sal_shipment") == []
+    [item] = web.ok(web.get(f"{LOG}/consignments"))["items"]
+    assert item["last_error"] == VOIDED_BUT_CREATED
+
+    [acc] = web.rows("SELECT route_token FROM logistics_account WHERE id = :i", i=account)
+    form = stub.notify_form(STUB_MERCHANT_ID, "2067", merchant_trade_no=row["merchant_trade_no"])
+    res = web.api.post(f"/api/hooks/ecpay_logistics/{acc['route_token']}", data=form)
+    assert (res.status_code, res.text) == (200, "1|OK")
+    while jobs.run_once(web.engine, web.app_settings, kind=inbound.PROCESS_KIND):
+        pass
+    [event] = web.rows("SELECT processed_at, error FROM inbound_event")
+    assert event["processed_at"] is not None and event["error"] is None
+    codes = [
+        r["provider_status_code"]
+        for r in web.rows(
+            "SELECT provider_status_code FROM consignment_event WHERE consignment_id = :c", c=cid
+        )
+    ]
+    assert "2067" in codes
+    assert consignment(web, cid)["status"] == "void"

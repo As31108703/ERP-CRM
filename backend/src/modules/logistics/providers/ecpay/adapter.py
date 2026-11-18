@@ -62,6 +62,13 @@ CREDENTIAL_LABELS = {
     "hash_key": "HashKey",
     "hash_iv": "HashIV",
 }
+CREDENTIAL_HINTS = {
+    "merchant_id": "綠界廠商後台「廠商專區 → 廠商基本資料」的特店編號",
+    "hash_key": "綠界廠商後台「系統開發管理 → 系統介接設定」的 HashKey",
+    "hash_iv": "綠界廠商後台「系統開發管理 → 系統介接設定」的 HashIV",
+}
+# 這一版只開放超商取貨（綠界宅配沒有開放，見 MSG_SERVICE）
+SERVICES = ("cvs_c2c", "cvs_b2c")
 CAPABILITIES = frozenset({"create", "print", "cvs_map", "status_push", "status_poll"})
 # 進站通知的來源名稱（Task 15 以這個名稱 `register_source`）
 HOOK_SOURCE = "ecpay_logistics"
@@ -249,6 +256,8 @@ class EcpayLogisticsSpec(BaseLogisticsAdapter):
     provider: ClassVar[str] = PROVIDER
     capabilities: ClassVar[frozenset[str]] = CAPABILITIES
     credential_kind: ClassVar[str | None] = CREDENTIAL_KIND
+    services: ClassVar[tuple[str, ...]] = SERVICES
+    credential_hints: ClassVar[dict[str, str]] = CREDENTIAL_HINTS
 
     def create(self, account: Any, c: ConsignmentIn) -> ConsignmentCreated:
         raise RuntimeError(MSG_SPEC)

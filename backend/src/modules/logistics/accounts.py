@@ -11,6 +11,9 @@
   （`ref = str(物流帳號 id)`，裁定 R-1）；轉接器沒有憑證種類 → 422 `logistics_capability_missing`。
   訊息、稽核、收據都不帶任何值（稽核只記 `{"changed": true}`）。
 
+`GET /api/v1/logistics/providers`（`providers`）：設定畫面的物流服務選項（寄送方式、連線方式、
+憑證欄位與說明），取自轉接器宣告。
+
 讀取（`logistics:read`）：`GET /api/v1/logistics/accounts` → `{items: [...]}`（見 `account_out`；
 `push_reachable` 與通路的判斷相同）；
 憑證只回 `{configured, last4}`；`route_token` 不出現在任何回應；寄件人資料只給有
@@ -348,3 +351,44 @@ def list_accounts(ctx: CommandContext) -> dict[str, Any]:
     return {
         "items": [account_out(r, known, show_sender=show_sender, reachable=reachable) for r in rows]
     }
+
+
+def providers() -> list[dict[str, Any]]:
+    """`GET /api/v1/logistics/providers`：物流帳號設定畫面的選項，全部取自轉接器的宣告
+    （畫面不另存清單）。每筆 `{provider, label, capabilities, services: [{value, label}],
+    connections: [{value, label}], credential_fields: [{name, label, hint}]}`；沒有 API 憑證的
+    物流服務 `credential_fields` 是空的；`connections` 的 `api` 只給有建單能力的。"""
+    out: list[dict[str, Any]] = []
+    for provider in PROVIDERS:
+        adapter = find_logistics_adapter(provider)
+        if adapter is None:
+            continue
+        kind = adapter.credential_kind
+        hints: dict[str, str] = getattr(adapter, "credential_hints", {}) or {}
+        fields = (
+            [
+                {"name": f["key"], "label": f["label"], "hint": hints.get(f["key"])}
+                for f in credentials.fields_of(kind)
+            ]
+            if kind is not None
+            else []
+        )
+        services = getattr(adapter, "services", SERVICES)
+        connections = [c for c in CONNECTIONS if c != "api" or has_capability(adapter, "create")]
+        out.append(
+            {
+                "provider": provider,
+                "label": labels.PROVIDER_LABELS.get(provider, provider),
+                "capabilities": sorted(adapter.capabilities),
+                "services": [
+                    {"value": v, "label": labels.SERVICE_LABELS.get(v, v)}
+                    for v in SERVICES
+                    if v in services
+                ],
+                "connections": [
+                    {"value": c, "label": labels.CONNECTION_LABELS.get(c, c)} for c in connections
+                ],
+                "credential_fields": fields,
+            }
+        )
+    return out

@@ -26,6 +26,9 @@
 - 沒有確定結果（`ambiguous`）或連不上（`retryable`）→ 記下 `last_error`，`needs_query` 在
   「可能已經送到綠界」時保持為真（`ambiguous`，或這次本來就先查詢），然後拋出，由背景工作依退避
   重試。
+- 查詢本身的錯誤（`safe_query`）一律當成 `retryable`，不會把寄件單記成失敗（審查 I-1）。
+- 重試用完仍停在 `requested`＋`needs_query` 的，由貨態查詢的補救（`poll`）只查詢、不建立。
+- 建單途中被作廢而綠界已成立：作廢的託運單記下綠界的編號，`last_error` 提醒到綠界後台取消。
 綠界的呼叫一律在交易外；`MerchantTradeNo` 由託運單 id 決定，重送永遠用同一個。
 """
 
@@ -59,6 +62,7 @@ CREATED_CODE = "created"
 FAILED_CODE = "create_failed"
 ERROR_MAX = 500
 GOODS_NAME_FALLBACK = "商品"
+VOIDED_BUT_CREATED = "綠界已建立這張寄件單，作廢不會取消綠界的訂單，請到綠界後台取消"
 
 commands.register_production(
     MODULE,
@@ -154,7 +158,7 @@ def _begin(job: jobs.JobContext, company_id: uuid.UUID, cid: uuid.UUID) -> _Prio
     return seen[0]
 
 
-def _record_error(
+def record_error(
     job: jobs.JobContext,
     company_id: uuid.UUID,
     cid: uuid.UUID,
@@ -162,7 +166,9 @@ def _record_error(
     *,
     failed: bool,
     needs_query: bool,
+    key: str | None = None,
 ) -> None:
+    """`consignment.record_create_error`：還是 `requested` 時記下錯誤；`failed` 時結案為失敗。"""
     text = message[:ERROR_MAX]
 
     def handler(ctx: CommandContext, _payload: dict[str, Any]) -> str:
@@ -192,7 +198,7 @@ def _record_error(
         action=RECORD_ERROR,
         handler=handler,
         payload={"consignment_id": str(cid), "failed": failed},
-        key=f"consignment_error:{cid}:{job.job.attempts}",
+        key=key or f"consignment_error:{cid}:{job.job.attempts}",
     )
 
 
@@ -268,11 +274,37 @@ def ship_tracking(created: ConsignmentCreated) -> str | None:
     return created.cvs_payment_no or created.tracking_number
 
 
-def _record_created(
+def _keep_voided(ctx: CommandContext, row: ConsignmentRow, created: ConsignmentCreated) -> None:
+    """建單途中被作廢、綠界卻已成立（審查 M-1）：在作廢的託運單記下綠界的物流交易編號與單號，
+    `last_error` 提醒到綠界後台取消；狀態、出貨與貨態不變。之後的貨態通知找得到這張託運單，
+    照常回 `1|OK` 並記下貨態（終結狀態不再改變），不會一直重試。"""
+    if row.provider_ref is not None or created.provider_ref is None:
+        return
+    row.provider_ref = created.provider_ref
+    row.tracking_number = created.tracking_number
+    row.cvs_payment_no = created.cvs_payment_no
+    row.needs_query = False
+    row.last_error = VOIDED_BUT_CREATED
+    _bump(ctx, row)
+    audit.note(
+        ctx,
+        target_kind=AUDIT_TARGET,
+        target_id=str(row.id),
+        changes={"provider_ref": {"from": None, "to": row.provider_ref}},
+    )
+
+
+def record_created(
     job: jobs.JobContext, company_id: uuid.UUID, cid: uuid.UUID, created: ConsignmentCreated
 ) -> None:
+    """`consignment.record_created`（收據 key `consignment_created:{id}`；建單工作與貨態查詢的
+    補救共用，內容相同時回放）。"""
+
     def handler(ctx: CommandContext, _payload: dict[str, Any]) -> str:
         row = load_consignment(ctx, cid, lock=True)
+        if row.status == "void":
+            _keep_voided(ctx, row, created)
+            return str(row.id)
         if row.status != "requested":
             return str(row.id)
         row.status = "created"
@@ -334,19 +366,32 @@ def _with_tracking(
     )
 
 
+def safe_query(
+    adapter: EcpayLogisticsAdapter, account: EcpayAccount, trade_no: str
+) -> ConsignmentCreated | None:
+    """以 `MerchantTradeNo` 查詢；只有綠界明確回「查無資料」（`0|…`）才是 None。查詢本身的任何
+    錯誤（連不上、看不懂、HTTP 4xx、檢查碼不符）一律轉成 `retryable`：查不清楚不能當成建單被拒，
+    否則前一次其實已經成立的寄件單會被標成失敗，重送後綠界就有兩張（審查 I-1）。"""
+    try:
+        return adapter.query(account, trade_no)
+    except EcpayLogisticsError as exc:
+        raise EcpayLogisticsError("retryable", exc.code, exc.message) from None
+
+
 def _call(
     adapter: EcpayLogisticsAdapter, account: EcpayAccount, c: ConsignmentIn, query_first: bool
 ) -> ConsignmentCreated:
     trade_no = c.merchant_trade_no
-    created = adapter.query(account, trade_no) if query_first else None
+    created = safe_query(adapter, account, trade_no) if query_first else None
     if created is None:
         try:
             created = adapter.create(account, c)
         except EcpayLogisticsError as exc:
             if exc.kind != "rejected" or not query_first:
                 raise
-            # 之前送出過而沒有確定結果：被拒絕可能是因為前一次其實已經成立，先再查一次
-            created = adapter.query(account, trade_no)
+            # 之前送出過而沒有確定結果：被拒絕可能是因為前一次其實已經成立，先再查一次；
+            # 只有再查詢明確查無資料時，才照綠界的拒絕記成失敗
+            created = safe_query(adapter, account, trade_no)
             if created is None:
                 raise
     return _with_tracking(adapter, account, trade_no, created)
@@ -371,9 +416,9 @@ def run(job: jobs.JobContext) -> None:
         created = _call(EcpayLogisticsAdapter(job.settings), account, c, query_first)
     except EcpayLogisticsError as exc:
         if exc.kind == "rejected":
-            _record_error(job, company_id, cid, exc.message, failed=True, needs_query=False)
+            record_error(job, company_id, cid, exc.message, failed=True, needs_query=False)
             return
-        _record_error(
+        record_error(
             job,
             company_id,
             cid,
@@ -385,9 +430,9 @@ def run(job: jobs.JobContext) -> None:
     except Problem as exc:
         if not 400 <= exc.status < 500:
             raise
-        _record_error(job, company_id, cid, exc.message, failed=True, needs_query=False)
+        record_error(job, company_id, cid, exc.message, failed=True, needs_query=False)
         return
-    _record_created(job, company_id, cid, created)
+    record_created(job, company_id, cid, created)
 
 
 jobs.register_kind(KIND, run, max_attempts=MAX_ATTEMPTS)

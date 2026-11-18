@@ -21,11 +21,13 @@ class ManualAdapter(BaseLogisticsAdapter):
 class TcatAdapter(BaseLogisticsAdapter):
     provider: ClassVar[str] = "tcat"
     capabilities: ClassVar[frozenset[str]] = FILE_ONLY
+    services: ClassVar[tuple[str, ...]] = ("home",)
 
 
 class HctAdapter(BaseLogisticsAdapter):
     provider: ClassVar[str] = "hct"
     capabilities: ClassVar[frozenset[str]] = FILE_ONLY
+    services: ClassVar[tuple[str, ...]] = ("home",)
 
 
 class PlatformAdapter(BaseLogisticsAdapter):

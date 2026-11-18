@@ -31,7 +31,7 @@ from typing import Any
 from sqlmodel import Session, col, select
 
 from src.core.problem import Problem
-from src.modules.logistics import consignments, order_ref
+from src.modules.logistics import consignments, labels, order_ref
 from src.modules.logistics.entity import MODULE
 from src.platform import jobs, redact
 from src.platform.context import CommandContext
@@ -47,7 +47,7 @@ from src.platform.fileimport.kinds import (
 
 KIND = "logistics_tracking"
 JOB_KIND = "logistics.tracking_commit"
-CARRIER_PARAMS = ("tcat", "hct", "other")
+CARRIER_PARAMS = labels.TRACKING_FILE_CARRIERS
 ORDER = "order_no"
 # 每處理這麼多列寫一次進度
 PROGRESS_EVERY = 50

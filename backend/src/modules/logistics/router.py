@@ -6,7 +6,9 @@
   external_order_id, account_label, group, recipient_name, cvs_store, cod_amount, sales_order:
   {id, doc_no}}]}`
 - `GET /api/v1/logistics/consignments?status=&group=&cursor=` → `{items, next_cursor}`
-- `GET /api/v1/logistics/carriers` → `[{carrier, label, tracking_url}]`
+- `GET /api/v1/logistics/carriers` → `[{carrier, label, tracking_url, attachable, tracking_file}]`
+- `GET /api/v1/logistics/providers` → `[{provider, label, capabilities, services, connections,
+  credential_fields: [{name, label, hint}]}]`（`accounts.providers`）
 
 物流帳號（`logistics:manage`）：
 - `POST /api/v1/logistics/accounts`（`logistics_account.create`）
@@ -94,6 +96,12 @@ def list_consignments(
 ) -> dict[str, Any]:
     master.require_module(ctx, MODULE)
     return consignments.list_consignments(ctx, status=status, group=group, cursor=cursor)
+
+
+@router.get("/providers")
+def list_providers(ctx: CommandContext = Depends(company_read(READ))) -> list[dict[str, Any]]:
+    master.require_module(ctx, MODULE)
+    return accounts.providers()
 
 
 @router.get("/carriers")

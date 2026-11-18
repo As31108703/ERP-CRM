@@ -92,7 +92,7 @@ AUDIT_TARGET = "consignment"
 ATTACH_KEYS = frozenset({"order_ref", "carrier", "tracking_number"})
 SCAN_KEYS = frozenset({"order_barcode", "tracking_barcode", "carrier"})
 # 手動帶回的物流業者（平台物流的單號隨平台訂單同步，不在這裡帶回）
-ATTACH_CARRIERS = tuple(c for c in labels.CARRIERS if c != "platform")
+ATTACH_CARRIERS = labels.ATTACH_CARRIERS
 # 有自己檔案帶回流程的物流服務；其他業者記成 manual
 FILE_PROVIDERS = frozenset({"tcat", "hct"})
 _TRACKING_RE = re.compile(r"[0-9A-Z][0-9A-Z-]{0,49}", re.ASCII)
@@ -836,6 +836,9 @@ def consignment_out(
         "tracking_url": labels.TRACKING_URLS.get(row.carrier),
         "created_at": clock.iso(row.created_at),
         "closed_at": clock.iso(row.closed_at) if row.closed_at else None,
+        # 建立失敗的白話原因，或作廢後仍要處理的提醒（例如到綠界後台取消）
+        "last_error": row.last_error,
+        "label_printed_at": clock.iso(row.label_printed_at) if row.label_printed_at else None,
         "can_void": can_void,
         # 可以作廢時畫面顯示的說明（作廢成功後也顯示同一句）
         "void_hint": VOID_HINT if can_void else None,

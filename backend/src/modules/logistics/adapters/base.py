@@ -79,12 +79,21 @@ def _unsupported(adapter: Any, cap: str) -> RuntimeError:
     return RuntimeError(f"物流轉接器 {adapter.provider} 沒有能力 {cap}")
 
 
+# 寄送方式（與 `entity.SERVICES` 相同；這裡不 import entity，避免轉接器依賴資料列）
+ALL_SERVICES: tuple[str, ...] = ("home", "cvs_c2c", "cvs_b2c")
+
+
 class BaseLogisticsAdapter:
-    """共同預設：沒有實作的方法一律拋 RuntimeError（能力不足）。"""
+    """共同預設：沒有實作的方法一律拋 RuntimeError（能力不足）。
+
+    `services`：這個物流服務可以開的寄送方式（物流帳號設定畫面的選項）；`credential_hints`：
+    憑證欄位的說明（到物流商後台哪裡找，產品文字）。"""
 
     provider: ClassVar[str]
     capabilities: ClassVar[frozenset[str]] = frozenset()
     credential_kind: ClassVar[str | None] = None
+    services: ClassVar[tuple[str, ...]] = ALL_SERVICES
+    credential_hints: ClassVar[dict[str, str]] = {}
 
     def create(self, account: Any, c: ConsignmentIn) -> ConsignmentCreated:
         raise _unsupported(self, "create")
@@ -117,6 +126,10 @@ def unregister_logistics_adapter(provider: str) -> None:
 
 def find_logistics_adapter(provider: str) -> LogisticsAdapter | None:
     return _ADAPTERS.get(provider)
+
+
+def all_logistics_adapters() -> list[LogisticsAdapter]:
+    return list(_ADAPTERS.values())
 
 
 def get_logistics_adapter(provider: str) -> LogisticsAdapter:

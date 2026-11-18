@@ -3,14 +3,16 @@
 from collections.abc import Iterator
 from datetime import timedelta
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine
+from sqlalchemy import Engine, text
 
 from src.core import clock
 from src.modules.channels import dispatch
-from src.modules.logistics import poll
+from src.modules.logistics import create_job, poll
 from src.modules.logistics.providers.ecpay import checkmac
+from src.modules.logistics.providers.ecpay.client import CREATE
 from src.modules.logistics.providers.ecpay.stub import STUB_MERCHANT_ID, EcpayLogisticsStub
 from src.platform import events, jobs
 from src.platform.integrations import inbound
@@ -145,3 +147,90 @@ def test_poll_fills_gap(web: OpenUser, stub: EcpayLogisticsStub, frozen: FrozenC
     jobs.run_once(web.engine, web.app_settings, kind=poll.KIND)
     assert len(stub.received) == before
     assert frozen.now - polled["last_polled_at"] >= timedelta(hours=18)
+
+
+def _poll(user: OpenUser, frozen: FrozenClock, hours: int = 6) -> None:
+    frozen.advance(hours=hours)
+    jobs.run_scheduler_tick(user.engine, clock.utcnow())
+    assert jobs.run_once(user.engine, user.app_settings, kind=poll.KIND) == 1
+
+
+def test_sweep_stuck_requested(
+    web: OpenUser, stub: EcpayLogisticsStub, frozen: FrozenClock
+) -> None:
+    """建單重試用完而停在「建立中、需要先查詢」的寄件單：貨態查詢只查詢不建立（審查 I-2）。
+    查到 → 已建立並出貨；綠界明確查無資料 → 建立失敗（可以重建）；看不懂的回應 → 不動。"""
+    account = ecpay_account(web)
+    orders = [cvs_order(web, f"W95{n:02d}") for n in range(3)]
+    res = batch(web, account, orders)
+    assert res.status_code == 200, res.text
+    found, missing, unreadable = res.json()["consignment_ids"]
+    for _ in range(3):
+        stub.set_mode("timeout_after_accept")
+        assert jobs.run_once(web.engine, web.app_settings, kind=create_job.KIND) == 1
+    rows = {cid: consignment(web, cid) for cid in (found, missing, unreadable)}
+    assert {(r["status"], r["needs_query"]) for r in rows.values()} == {("requested", True)}
+    stub.orders.pop((STUB_MERCHANT_ID, rows[missing]["merchant_trade_no"]))
+    original = stub._query
+    blocked = rows[unreadable]["merchant_trade_no"]
+
+    def query(form: dict[str, str], keys: tuple[str, str]) -> httpx.Response:
+        if form.get("MerchantTradeNo") == blocked:
+            return httpx.Response(200, text="<html>維護中</html>")
+        return original(form, keys)
+
+    stub._query = query  # type: ignore[method-assign]
+    creates = len(stub.forms_of(CREATE))
+
+    # 還沒停滯超過 2 小時：不動
+    _poll(web, frozen, hours=1)
+    assert consignment(web, found)["status"] == "requested"
+    _poll(web, frozen, hours=6)
+    done = consignment(web, found)
+    assert done["status"] == "created" and done["shipment_id"] is not None
+    failed = consignment(web, missing)
+    assert failed["status"] == "failed" and failed["last_error"] == poll.MSG_NOT_FOUND
+    left = consignment(web, unreadable)
+    assert (left["status"], left["needs_query"]) == ("requested", True)
+    # 補救只查詢，不會再建單
+    assert len(stub.forms_of(CREATE)) == creates
+    # 失敗的那張可以重新建立
+    again = batch(web, account, [orders[1]])
+    assert again.status_code == 200, again.text
+
+
+def test_poll_row_errors_and_rotation(
+    web: OpenUser, stub: EcpayLogisticsStub, frozen: FrozenClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """一張補單號的查詢失敗不影響同帳號其他託運單（審查 M-2）；超過每輪上限的託運單依最久沒查的
+    先查，下一輪輪到（審查 M-4）。"""
+    account = ecpay_account(web)
+    res = batch(web, account, [cvs_order(web, "W9601"), cvs_order(web, "W9602")])
+    first, second = res.json()["consignment_ids"]
+    run_create_jobs(web)
+    with web.engine.begin() as conn:
+        conn.execute(
+            text("UPDATE consignment SET tracking_number = NULL WHERE id = :i"), {"i": first}
+        )
+    blocked = consignment(web, first)["merchant_trade_no"]
+    original = stub._query
+
+    def query(form: dict[str, str], keys: tuple[str, str]) -> httpx.Response:
+        if form.get("MerchantTradeNo") == blocked:
+            return httpx.Response(200, text="<html>維護中</html>")
+        return original(form, keys)
+
+    stub._query = query  # type: ignore[method-assign]
+    stub.set_status(consignment(web, second)["merchant_trade_no"], "2073")
+    _poll(web, frozen)
+    assert consignment(web, second)["status"] == "arrived_store"
+    assert consignment(web, first)["last_polled_at"] is not None
+
+    monkeypatch.setattr(poll, "PER_ACCOUNT_MAX", 1)
+    with web.engine.begin() as conn:
+        conn.execute(text("UPDATE consignment SET last_polled_at = NULL"))
+    _poll(web, frozen)
+    stamps = [consignment(web, c)["last_polled_at"] for c in (first, second)]
+    assert sum(s is not None for s in stamps) == 1
+    _poll(web, frozen)
+    assert all(consignment(web, c)["last_polled_at"] is not None for c in (first, second))

@@ -207,6 +207,12 @@ ERROR_CODES: tuple[ErrorCode, ...] = (
         "店家要先在本系統設定綠界物流帳號（API 憑證與超商寄送方式）；請聯絡店家",
     ),
     ErrorCode(
+        "public_url_missing",
+        409,
+        "店家的系統還沒有設定對外網址",
+        "超商選店需要店家設定系統的對外網址（APP__PUBLIC_URL）；請聯絡店家",
+    ),
+    ErrorCode(
         "sub_type_invalid",
         422,
         "這個超商類型目前沒有開放",

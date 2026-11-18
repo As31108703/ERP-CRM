@@ -133,6 +133,38 @@ def test_carriers(shop: LogUser) -> None:
         "carrier": "tcat",
         "label": "黑貓宅急便",
         "tracking_url": "https://www.t-cat.com.tw/inquire/trace.aspx",
+        "attachable": True,
+        "tracking_file": True,
     }
     assert carriers["hct"]["tracking_url"].startswith("https://www.hct.com.tw/")
     assert carriers["cvs_family"]["tracking_url"] is None
+    # 平台物流的單號隨平台訂單同步，不能手動帶回；超商的單號可以刷，但沒有託運單號檔案
+    assert (carriers["platform"]["attachable"], carriers["platform"]["tracking_file"]) == (
+        False,
+        False,
+    )
+    assert (carriers["cvs_family"]["attachable"], carriers["cvs_family"]["tracking_file"]) == (
+        True,
+        False,
+    )
+    assert carriers["other"]["tracking_file"] is True
+
+
+def test_providers(shop: LogUser) -> None:
+    """物流帳號設定畫面的選項取自轉接器宣告（畫面不另存清單）。"""
+    items = shop.ok(shop.get(f"{LOG}/providers"))
+    by = {p["provider"]: p for p in items}
+    assert [p["provider"] for p in items] == ["ecpay", "tcat", "hct", "platform", "manual"]
+    ecpay = by["ecpay"]
+    assert ecpay["label"] == "綠界科技"
+    assert [s["value"] for s in ecpay["services"]] == ["cvs_c2c", "cvs_b2c"]
+    assert [c["value"] for c in ecpay["connections"]] == ["api", "file"]
+    assert [f["name"] for f in ecpay["credential_fields"]] == ["merchant_id", "hash_key", "hash_iv"]
+    assert ecpay["credential_fields"][0]["label"] == "特店編號（MerchantID）"
+    assert all(f["hint"] for f in ecpay["credential_fields"])
+    assert "create" in ecpay["capabilities"]
+    tcat = by["tcat"]
+    assert tcat["services"] == [{"value": "home", "label": "宅配"}]
+    assert [c["value"] for c in tcat["connections"]] == ["file"]
+    assert tcat["credential_fields"] == []
+    assert len(by["manual"]["services"]) == 3
