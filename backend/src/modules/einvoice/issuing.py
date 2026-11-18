@@ -13,7 +13,8 @@
 - `record_issued`：寫號碼、隨機碼、`issued_at`、期別（開立日）、以 `issued_at` 重算存證期限、
   作廢期限；寫事件 `invoice.issued` 並排入回呼子專案 2 的 `einvoice.callback`。號碼已用在另一張
   有效發票時不寫號碼、`last_error_code = "duplicate_number"`、改為 `rejected` 等人處理，不發事件
-  （`needs_query` 留著，之後重送一律先查詢）。
+  （`needs_query` 留著，之後重送一律先查詢）。開出號碼後處理等待這張發票的退回
+  （`adjustments.process_waiting`，Task 5）。
 - `record_failure`：`retryable` → 回到 `queued`、`needs_query = false`（工作退避重試；從查詢段
   開始的這次保留 `needs_query = true`）；
   `ambiguous` → 維持 `issuing`、`needs_query = true`（下一次先查詢）；`rejected`、
@@ -202,12 +203,27 @@ def record_issued(ctx: CommandContext, inv: EinvoiceRow, result: IssueResult) ->
     events.emit_issued(ctx, inv)
     if inv.request_id is not None:
         enqueue_callback(ctx, inv.request_id, "issued", result.number, issued_on)
+        # 等待這張發票的退回（調整請求，裁定 R-13）：以現在的日期判斷作廢或折讓
+        from src.modules.einvoice import adjustments
+
+        adjustments.process_waiting(ctx, inv)
 
 
 def mask(ctx: CommandContext, message: str, secrets: Iterable[str] = ()) -> str:
     """給人看的錯誤訊息：遮蔽設定中的密鑰與 `secrets`（例如載具號碼）後截斷。"""
     hidden = [*redact.settings_secrets(ctx.settings), *secrets]
     return redact.redact(message, hidden)[: redact.ERROR_MAX]
+
+
+def failure_state(err: ProviderError, step: str) -> tuple[str, bool]:
+    """作廢、註銷、折讓共用的失敗處理（Task 5）：回傳（紀錄的狀態, needs_query）。規則同
+    `record_failure`：`retryable` → `queued`（從查詢段開始的保留 `needs_query`）；`ambiguous` →
+    `issuing` 且 `needs_query`；其他 → `rejected`。"""
+    if err.kind == "retryable":
+        return "queued", step == QUERY
+    if err.kind == "ambiguous":
+        return "issuing", True
+    return "rejected", False
 
 
 def record_failure(

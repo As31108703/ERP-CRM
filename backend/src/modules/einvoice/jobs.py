@@ -15,6 +15,18 @@
   以系統身分執行子專案 2 的 `sales.invoice_issued|invoice_voided|invoice_adjusted`（裁定 R-3：
   命令 payload 只帶子專案 2 認得的鍵），key `einvoice.callback:{op}:{request_id}:{number}`。
 
+- `einvoice.void`、`einvoice.cancel`（`max_attempts=48`）`{company_id, void_id, generation}`
+  （Task 5）：同三段。`query` 先查詢發票，加值中心已作廢（或註銷）就當成完成；註銷時加值中心
+  不支援註銷（`capabilities().cancel_for_reissue` 為 False）就送一般作廢。系統命令
+  `einvoice.job.void|cancel`。
+- `einvoice.allowance`（`max_attempts=48`）`{company_id, allowance_id, generation}`：開立折讓。
+  `query` 以折讓單號查詢（綠界需要它自己的折讓單號）；查詢不支援（送出沒有回應、沒拿到綠界的
+  折讓單號）時不重送，記為 `allowance_unconfirmed` 等人確認（見 `allowances`）。綠界回了折讓
+  單號但沒有時間時以該單號查詢時間。系統命令 `einvoice.job.allowance`。
+- `einvoice.void_allowance`（`max_attempts=48`）`{company_id, allowance_id, generation, reason}`：
+  作廢折讓；`query` 查到已作廢就當成完成；查詢不支援時不再重試，折讓回到已開立並記為
+  `allowance_void_unconfirmed` 等人確認。系統命令 `einvoice.job.void_allowance`。
+
 工作屬於某家公司，系統命令一律經 `JobContext.run_system`（公司固定為工作所屬的公司）。
 """
 
@@ -22,19 +34,29 @@ import uuid
 from datetime import date
 from typing import Any
 
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from src.core import clock
-from src.modules.einvoice import issuing
-from src.modules.einvoice.entity import EinvoiceRow
+from src.modules.einvoice import allowances, issuing, voiding
+from src.modules.einvoice.entity import (
+    EinvoiceAllowanceLineRow,
+    EinvoiceAllowanceRow,
+    EinvoiceRow,
+    EinvoiceVoidRow,
+)
 from src.modules.einvoice.periods import taipei_date
 from src.modules.einvoice.providers import factory
 from src.modules.einvoice.providers.base import (
+    AllowanceRequest,
+    AllowanceResult,
     EInvoiceProvider,
     IssueRequest,
     IssueResult,
+    ProviderAck,
     ProviderError,
     ProviderRef,
+    VoidAllowanceRequest,
+    VoidRequest,
 )
 from src.platform import commands, jobs
 from src.platform.commands import Command
@@ -44,6 +66,11 @@ from src.platform.jobs import JobContext
 MODULE = "einvoice"
 ACTION_ISSUE = "einvoice.job.issue"
 ACTION_QUERY = "einvoice.job.query"
+ACTION_VOID = "einvoice.job.void"
+ACTION_CANCEL = "einvoice.job.cancel"
+ACTION_ALLOWANCE = "einvoice.job.allowance"
+ACTION_VOID_ALLOWANCE = "einvoice.job.void_allowance"
+VOID_ACTIONS = {"void": ACTION_VOID, "cancel": ACTION_CANCEL}
 CALLBACK_ACTIONS = {
     "issued": "sales.invoice_issued",
     "voided": "sales.invoice_voided",
@@ -68,6 +95,22 @@ commands.register_production(
         label="背景查詢發票狀態",
         allow_system=True,
         allowed_when_read_only=True,
+    ),
+    *(
+        Command(
+            action,
+            "einvoice:void",
+            "system",
+            label=label,
+            allow_system=True,
+            allowed_when_read_only=True,
+        )
+        for action, label in (
+            (ACTION_VOID, "背景作廢發票"),
+            (ACTION_CANCEL, "背景註銷發票"),
+            (ACTION_ALLOWANCE, "背景開立折讓單"),
+            (ACTION_VOID_ALLOWANCE, "背景作廢折讓單"),
+        )
     ),
 )
 
@@ -236,6 +279,240 @@ def callback_job(jctx: JobContext) -> None:
     )
 
 
+# --- 作廢、註銷、折讓（Task 5）-------------------------------------------------------------
+
+
+def _ref(inv: EinvoiceRow, row: EinvoiceAllowanceRow | None = None) -> ProviderRef:
+    assert inv.issued_at is not None
+    return ProviderRef(
+        relate_number=issuing.relate_number(inv.id),
+        kind=inv.kind,  # type: ignore[arg-type]
+        number=inv.number,
+        issued_on=taipei_date(inv.issued_at),
+        allowance_number=row.allowance_number if row is not None else None,
+        provider_allowance_no=row.provider_allowance_no if row is not None else None,
+    )
+
+
+def _three_phase(
+    jctx: JobContext,
+    *,
+    action: str,
+    key: Any,
+    begin: Any,
+    read: Any,
+    call: Any,
+    finish: Any,
+) -> None:
+    """開始段（系統命令）→ 交易外呼叫加值中心 → 結果段（系統命令）。`read(db)` 讀出送出需要的
+    資料（回 None 表示不送），`call(provider, data, step)` 回結果或 `ProviderError`。"""
+    payload = jctx.job.payload
+    company_id = uuid.UUID(str(payload["company_id"]))
+    generation = int(payload["generation"])
+    attempt = jctx.job.attempts
+    step = jctx.run_system(
+        company_id=company_id,
+        action=action,
+        handler=lambda ctx, _p: begin(ctx, generation),
+        payload={"generation": generation, "step": "begin"},
+        key=key(generation, attempt, "begin"),
+    ).result
+    if step not in (issuing.SEND, issuing.QUERY):
+        return
+    with Session(jctx.engine, expire_on_commit=False) as db:
+        data = read(db)
+        if data is None:
+            return
+        provider = factory.get_provider(jctx.settings, db, company_id, environment="live")
+        db.expunge_all()  # 保留已讀的值，結束讀取的交易後才呼叫加值中心
+        db.rollback()
+    if jctx.lease_lost or data[0].send_generation != generation:
+        return
+    outcome = call(provider, data, step)
+    jctx.run_system(
+        company_id=company_id,
+        action=action,
+        handler=lambda ctx, _p: finish(ctx, outcome, step),
+        payload={"generation": generation, "step": "result"},
+        key=key(generation, attempt, "result"),
+    )
+    if isinstance(outcome, ProviderError) and outcome.kind in ("retryable", "ambiguous"):
+        raise RetryLater(f"加值中心這次沒有確定的結果（{outcome.kind}），稍後重試")
+
+
+def _void_call(
+    provider: EInvoiceProvider, data: tuple[EinvoiceVoidRow, EinvoiceRow], step: str
+) -> ProviderAck | ProviderError:
+    row, inv = data
+    if step == issuing.QUERY:
+        try:
+            found = provider.query(_ref(inv))
+        except ProviderError as err:
+            return _as_ambiguous(err)
+        if found.found and found.voided:
+            return ProviderAck(None)
+    req: VoidRequest = voiding.to_void_request(inv, row)
+    try:
+        if row.kind == "cancel" and provider.capabilities().cancel_for_reissue:
+            return provider.cancel_for_reissue(req)
+        # 加值中心不支援註銷：送一般作廢，之後照樣重開（紀錄的 kind 仍是 cancel）
+        return provider.void(req)
+    except ProviderError as err:
+        return err
+
+
+def void_job(jctx: JobContext) -> None:
+    payload = jctx.job.payload
+    void_id = uuid.UUID(str(payload["void_id"]))
+
+    def read(db: Session) -> tuple[EinvoiceVoidRow, EinvoiceRow] | None:
+        row = db.get(EinvoiceVoidRow, void_id)
+        inv = db.get(EinvoiceRow, row.invoice_id) if row is not None else None
+        return (row, inv) if row is not None and inv is not None else None
+
+    kind = "cancel" if jctx.job.kind == voiding.CANCEL_KIND else "void"
+    _three_phase(
+        jctx,
+        action=VOID_ACTIONS[kind],
+        key=lambda gen, attempt, step: voiding.job_key(kind, void_id, gen, attempt, step),
+        begin=lambda ctx, gen: voiding.begin(ctx, void_id, gen),
+        read=read,
+        call=_void_call,
+        finish=lambda ctx, outcome, step: voiding.finish(ctx, void_id, outcome, step),
+    )
+
+
+def _allowance_date(
+    provider: EInvoiceProvider, inv: EinvoiceRow, row: EinvoiceAllowanceRow, result: AllowanceResult
+) -> AllowanceResult:
+    """加值中心回了折讓單號但沒有時間：以該單號查詢時間，查不到才用現在（Task 4 交接）。"""
+    if result.issued_at is not None:
+        return result
+    issued_at = None
+    if result.provider_allowance_no:
+        ref = _ref(inv, row)
+        try:
+            found = provider.query(
+                ProviderRef(
+                    relate_number=ref.relate_number,
+                    kind=ref.kind,
+                    number=ref.number,
+                    issued_on=ref.issued_on,
+                    allowance_number=row.allowance_number,
+                    provider_allowance_no=result.provider_allowance_no,
+                )
+            )
+            issued_at = found.issued_at if found.found else None
+        except ProviderError:
+            issued_at = None
+    return AllowanceResult(result.provider_allowance_no, issued_at or clock.utcnow())
+
+
+def _allowance_call(
+    provider: EInvoiceProvider,
+    data: tuple[EinvoiceAllowanceRow, EinvoiceRow, AllowanceRequest],
+    step: str,
+) -> AllowanceResult | ProviderError:
+    row, inv, req = data
+    if step == issuing.QUERY:
+        try:
+            found = provider.query(_ref(inv, row))
+        except ProviderError as err:
+            if err.kind == "unsupported":
+                # 查不到也不能重送（可能已經開出）：等人確認（見 allowances 模組說明）
+                return ProviderError("rejected", allowances.UNCONFIRMED, allowances.MSG_UNCONFIRMED)
+            return _as_ambiguous(err)
+        if found.found:
+            return AllowanceResult(row.provider_allowance_no, found.issued_at or clock.utcnow())
+    try:
+        result = provider.allowance(req)
+    except ProviderError as err:
+        return err
+    return _allowance_date(provider, inv, row, result)
+
+
+def allowance_job(jctx: JobContext) -> None:
+    allowance_id = uuid.UUID(str(jctx.job.payload["allowance_id"]))
+
+    def read(db: Session) -> tuple[EinvoiceAllowanceRow, EinvoiceRow, AllowanceRequest] | None:
+        row = db.get(EinvoiceAllowanceRow, allowance_id)
+        inv = db.get(EinvoiceRow, row.invoice_id) if row is not None else None
+        if row is None or inv is None:
+            return None
+        lines = list(
+            db.execute(
+                select(EinvoiceAllowanceLineRow)
+                .where(EinvoiceAllowanceLineRow.allowance_id == row.id)
+                .order_by(EinvoiceAllowanceLineRow.seq)  # type: ignore[arg-type]
+            ).scalars()
+        )
+        return row, inv, allowances.to_allowance_request(lines, inv, row)
+
+    _three_phase(
+        jctx,
+        action=ACTION_ALLOWANCE,
+        key=lambda gen, attempt, step: allowances.job_key(
+            allowances.ALLOWANCE_KIND, allowance_id, gen, attempt, step
+        ),
+        begin=lambda ctx, gen: allowances.begin_issue(ctx, allowance_id, gen),
+        read=read,
+        call=_allowance_call,
+        finish=lambda ctx, outcome, step: allowances.finish_issue(ctx, allowance_id, outcome, step),
+    )
+
+
+def _void_allowance_call(
+    provider: EInvoiceProvider,
+    data: tuple[EinvoiceAllowanceRow, EinvoiceRow, VoidAllowanceRequest],
+    step: str,
+) -> ProviderAck | ProviderError:
+    row, inv, req = data
+    if step == issuing.QUERY:
+        try:
+            found = provider.query(_ref(inv, row))
+        except ProviderError as err:
+            if err.kind == "unsupported":
+                # 查不到也不能確定有沒有作廢：轉人工確認（折讓回到已開立並寫上原因），不再重試
+                return ProviderError(
+                    "rejected", allowances.VOID_UNCONFIRMED, allowances.MSG_VOID_UNCONFIRMED
+                )
+            return _as_ambiguous(err)
+        if found.found and found.voided:
+            return ProviderAck(None)
+    try:
+        return provider.void_allowance(req)
+    except ProviderError as err:
+        return err
+
+
+def void_allowance_job(jctx: JobContext) -> None:
+    allowance_id = uuid.UUID(str(jctx.job.payload["allowance_id"]))
+    reason = str(jctx.job.payload.get("reason") or "")
+
+    def read(db: Session) -> tuple[EinvoiceAllowanceRow, EinvoiceRow, VoidAllowanceRequest] | None:
+        row = db.get(EinvoiceAllowanceRow, allowance_id)
+        inv = db.get(EinvoiceRow, row.invoice_id) if row is not None else None
+        if row is None or inv is None:
+            return None
+        return row, inv, allowances.to_void_request(inv, row, reason)
+
+    _three_phase(
+        jctx,
+        action=ACTION_VOID_ALLOWANCE,
+        key=lambda gen, attempt, step: allowances.job_key(
+            allowances.VOID_ALLOWANCE_KIND, allowance_id, gen, attempt, step
+        ),
+        begin=lambda ctx, gen: allowances.begin_void(ctx, allowance_id, gen),
+        read=read,
+        call=_void_allowance_call,
+        finish=lambda ctx, outcome, step: allowances.finish_void(ctx, allowance_id, outcome, step),
+    )
+
+
 jobs.register_kind(issuing.ISSUE_KIND, issue_job, max_attempts=48)
+jobs.register_kind(voiding.VOID_KIND, void_job, max_attempts=48)
+jobs.register_kind(voiding.CANCEL_KIND, void_job, max_attempts=48)
+jobs.register_kind(allowances.ALLOWANCE_KIND, allowance_job, max_attempts=48)
+jobs.register_kind(allowances.VOID_ALLOWANCE_KIND, void_allowance_job, max_attempts=48)
 jobs.register_kind(issuing.QUERY_KIND, query_job, max_attempts=48)
 jobs.register_kind(issuing.CALLBACK_KIND, callback_job, max_attempts=20)

@@ -285,10 +285,13 @@ def allowance_data(req: AllowanceRequest) -> dict[str, Any]:
 
 
 def parse_allowance(result: dict[str, Any]) -> AllowanceResult:
+    """沒有 IA_Date 時 `issued_at` 為 None：呼叫端以 IA_Allow_No 查詢折讓時間（GetAllowanceList），
+    查不到才以現在代替（Task 5）。"""
     issued_at = parse_datetime(result.get("IA_Date"))
+    no_date = issued_at is None and not result.get("IA_Allow_No")
     return AllowanceResult(
         provider_allowance_no=str(result.get("IA_Allow_No") or "") or None,
-        issued_at=issued_at if issued_at is not None else clock.utcnow(),
+        issued_at=clock.utcnow() if no_date else issued_at,
     )
 
 
