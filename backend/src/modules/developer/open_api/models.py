@@ -297,6 +297,13 @@ class EventPage(BaseModel):
     next_cursor: str | None
 
 
+class CvsMapSessionOut(BaseModel):
+    """超商選店連結（30 分鐘內有效、只能用一次）。"""
+
+    url: str = Field(description="把消費者導到這個網址選門市")
+    expires_at: datetime
+
+
 class ErrorCodeOut(BaseModel):
     code: str
     status: int

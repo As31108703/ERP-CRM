@@ -487,6 +487,11 @@ _WEBSITE_ORDERS = text(
     "ON a.company_id = o.workspace_id AND a.id = o.channel_account_id "
     "WHERE o.workspace_id = :w AND a.kind = 'website'"
 )
+# 沙盒（模擬模式）：這個工作區的沙盒訂單（Task 12）
+_SANDBOX_ORDERS = text(
+    "SELECT count(*) FILTER (WHERE created_at >= :since) AS recent, max(created_at) AS last_at "
+    "FROM dev_sandbox_order WHERE workspace_id = :w"
+)
 _FAILURES = text(
     "SELECT count(*) FROM webhook_delivery WHERE workspace_id = :w "
     "AND status <> 'delivered' AND attempt > 0 AND last_attempt_at >= :since"
@@ -497,14 +502,13 @@ _ACTIVE = text(
 
 
 def summary(ctx: CommandContext) -> dict[str, Any]:
-    """官網連線摘要。訂單數只算正式模式自家官網的平台訂單（沙盒的訂單在 Task 12 加入）。"""
+    """官網連線摘要。訂單數：正式模式是自家官網的平台訂單，模擬模式是沙盒訂單。"""
     workspace_id = common.require(ctx)
     since = ctx.now - timedelta(hours=24)
     params = {"w": workspace_id, "since": since}
-    orders_24h, last_order_at = 0, None
-    if common.is_production(ctx):
-        row = ctx.db.execute(_WEBSITE_ORDERS, params).one()
-        orders_24h, last_order_at = row.recent, row.last_at
+    orders = _WEBSITE_ORDERS if common.is_production(ctx) else _SANDBOX_ORDERS
+    row = ctx.db.execute(orders, params).one()
+    orders_24h, last_order_at = row.recent, row.last_at
     return {
         "orders_24h": orders_24h,
         "failures_24h": ctx.db.execute(_FAILURES, params).scalar_one(),
