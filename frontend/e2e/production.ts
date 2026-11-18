@@ -482,7 +482,7 @@ export function bankStatementCsv(header: string[], rows: (string | number)[][]):
 // ── 電子發票（子專案 4）的 API 輔助 ─────────────────────────────────────────
 
 /**
- * 綠界測試替身（`docker-compose.einvoice-e2e.yaml` 的 ecpay-stub）的網址，沒有預設值。
+ * 綠界測試替身（主機上啟動，或獨立的 `docker-compose.einvoice-e2e.yaml`）的網址，沒有預設值。
  * 替身的特店編號與金鑰是自編的假值（後端 `providers/ecpay/stub.py`），不是綠界的測試帳號。
  */
 export const ECPAY_STUB_URL = process.env.E2E_ECPAY_STUB_URL?.trim() ?? "";
@@ -491,7 +491,12 @@ export const STUB_KEYS = { merchant_id: "STUB0001", hash_key: "STUBHASHKEY12345"
 /** 替身的網址只能是本機（切換模式是測試用的後門，不能指到別的地方）。 */
 export function stubUrlProblem(): string | null {
   if (!ECPAY_STUB_URL) return "電子發票端對端需要 E2E_ECPAY_STUB_URL（綠界測試替身 ecpay-stub 的本機網址，見 README）";
-  const host = new URL(ECPAY_STUB_URL).hostname;
+  let host: string;
+  try {
+    host = new URL(ECPAY_STUB_URL).hostname;
+  } catch {
+    return "E2E_ECPAY_STUB_URL 不是正確的網址（例如 http://127.0.0.1:18290）";
+  }
   return ["localhost", "127.0.0.1"].includes(host) ? null : "E2E_ECPAY_STUB_URL 只能指向本機的綠界測試替身";
 }
 

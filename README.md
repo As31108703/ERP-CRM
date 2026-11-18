@@ -504,11 +504,17 @@ curl http://localhost:18081/api/health
 **測試替身與綠界測試環境**
 
 - 後端測試一律用程序內的模擬加值中心或綠界替身（`backend/src/modules/einvoice/providers/ecpay/stub.py`），不連外。替身的特店編號與金鑰是自編的假值（`STUB0001`、`STUBHASHKEY12345`、`STUBHASHIV123456`），不是綠界的測試帳號。
-- 本機端對端用 `docker-compose.einvoice-e2e.yaml` 加上 `ecpay-stub` 服務：backend-prod 與 worker-prod 改連替身（`EINVOICE__ECPAY_BASE_URL_OVERRIDE=http://ecpay-stub:8080`），設定精靈頂端顯示「目前連的是綠界測試替身」。替身只綁 `127.0.0.1:${ECPAY_STUB_PORT:-18090}`，端對端測試以 `POST /__stub/mode {"mode": "down"}` 模擬綠界斷線。這份覆寫檔只用於測試，正式上線不要帶它。
+- 端對端用的替身在主機上啟動，或用獨立的 `docker-compose.einvoice-e2e.yaml` 啟動。這份檔案有自己的 compose project（`erpcrm-einvoice-stub`），只有 `ecpay-stub` 一個服務，不是覆寫檔，不會碰到平常的 `erp-crm` 服務；只綁 `127.0.0.1:${ECPAY_STUB_PORT:-18290}`，不自動重新啟動。端對端測試以 `POST /__stub/mode {"mode": "down"}` 模擬綠界斷線。連到替身的後端，設定精靈頂端會顯示「目前連的是綠界測試替身」。
 
 ```sh
-docker compose -f docker-compose.yaml -f docker-compose.production.yaml -f docker-compose.einvoice-e2e.yaml up -d --build
+# 二擇一：主機上直接啟動
+cd backend && uv run python -m src.modules.einvoice.providers.ecpay.stub_server --host 127.0.0.1 --port 18290
+# 或用獨立的 compose 檔（用完 down；沒有 volume）
+docker compose -f docker-compose.einvoice-e2e.yaml up -d --build
+docker compose -f docker-compose.einvoice-e2e.yaml down
 ```
+
+- 替身只給專用的 e2e 環境用：e2e 的後端與 worker 跑在另外的埠、連全新的資料庫，以 `EINVOICE__ECPAY_BASE_URL_OVERRIDE=http://127.0.0.1:18290` 指到替身（做法見「測試」一節的開發者備註）。**不要把 docker compose 的正式模式（你平常使用的資料）改連替身，e2e 也絕對不要指向它。**
 
 - 連綠界測試環境的整合測試標記為 `ecpay_stage`，預設排除，要用你自己的綠界測試帳號手動執行（不要寫進程式、`.env` 或版本庫）：
 
@@ -750,7 +756,7 @@ Playwright 測試位於 `frontend/e2e/`。每個測試都使用全新的瀏覽�
 
 正式模式的測試會在目標資料庫留下測試帳號與公司（註冊、建公司、過帳、結帳、標記 401 已申報），所以 `E2E_PROD_BASE_URL` 與 `E2E_MAILPIT_URL` 沒有預設值。`production` 專案先跑只讀的檢查專案 `production-target`（`frontend/e2e/production.target.ts`）：兩個網址都要明確設定、`/api/health` 是正式模式（`mode` 為 `production`）且 `worker_ok` 為 `true`、Mailpit API 有回應，任何一項不符就失敗，所有正式模式的測試都不執行（不會寫入任何資料）。這個檢查分不出日常使用的環境和專用的測試環境（兩者都是正式模式、都有 worker），所以兩個網址請指向專用的 e2e 環境（全新的資料庫加上它自己的 Mailpit），不要指向 docker compose 的正式模式：那是你平常使用的資料。`--project chromium` 不會觸發這個檢查。
 
-電子發票情境（`frontend/e2e/production-einvoice.spec.ts`）要求後端接上綠界測試替身（`docker-compose.einvoice-e2e.yaml` 的 `ecpay-stub`，或在主機上以 `uv run python -m src.modules.einvoice.providers.ecpay.stub_server --host 127.0.0.1 --port <埠>` 啟動，後端設 `EINVOICE__ECPAY_BASE_URL_OVERRIDE=http://127.0.0.1:<埠>`），並以 `E2E_ECPAY_STUB_URL` 指定替身的本機網址（沒有預設值、只能是 `localhost` 或 `127.0.0.1`；沒設時整個檔案略過）。開始前還會確認後端的 `GET /api/v1/einvoice/settings` 回 `stub: true`，連的不是替身就失敗。
+電子發票情境（`frontend/e2e/production-einvoice.spec.ts`）只對專用的 e2e 環境執行，絕對不要指向你平常使用的 docker compose 環境（18080、18081、8025 那一套）。做法：綠界測試替身在主機上以 `uv run python -m src.modules.einvoice.providers.ecpay.stub_server --host 127.0.0.1 --port 18290` 啟動，或以獨立的 `docker compose -f docker-compose.einvoice-e2e.yaml up -d --build` 啟動；e2e 的後端與 worker 照下方開發者備註跑在另外的埠、連全新的資料庫，並設 `EINVOICE__ECPAY_BASE_URL_OVERRIDE=http://127.0.0.1:18290`；再以 `E2E_ECPAY_STUB_URL=http://127.0.0.1:18290` 指定替身（沒有預設值、只能是 `localhost` 或 `127.0.0.1`、格式不對時說明原因；沒設時整個檔案略過）。建立公司後、寫入其他資料前，先確認後端的 `GET /api/v1/einvoice/settings` 回 `stub: true`，連的不是替身就失敗（電子發票設定屬於公司，所以帳號與公司這兩筆要先建立）。
 
 正式模式的測試內容：
 
@@ -796,7 +802,7 @@ Playwright 測試位於 `frontend/e2e/`。每個測試都使用全新的瀏覽�
 5. momo 商店的通路帳號預設由 momo 開立：通路發票模式頁與 `GET /einvoice/responsibility` 顯示「由momo開立，不需要你開」（通路訂單要等子專案 5 的通路串接才有建立的入口，出貨單畫面的部分屆時補上）
 6. 部分退回開出折讓單；另一張同一期整筆退回，原發票「已作廢」
 7. 把替身切到斷線（`down`，HTTP 503）後出貨：發票是「處理中」並說明「已經送到綠界，但沒有收到確定的回應；系統會先查詢是否已完成，再決定是否重送」；切回 `ok` 後不用任何操作，背景查詢後開出（約一到兩分鐘）
-8. 會計開啟本期營業稅頁，銷項那一步有發票張數、應稅銷售額與稅額、退回及折讓，點「看這一期開出的發票」進入當期的發票清單
+8. 會計開啟本期營業稅頁：銷項那一步的「銷項稅額 X 元；使用發票 N 份、作廢 M 張」中稅額大於 0、使用至少 7 份、作廢 1 張；「減：退回及折讓」是銷售額 100、稅額 5（畫面與 `GET /accounting/vat-periods/{期別}` 相同）；點「看這一期開出的發票」進入當期的發票清單
 9. 以 API 匯入含發票號碼的門市銷售檔，發票清單查得到那些號碼、狀態「已登錄」
 
 每次執行都用新的 email、公司名稱與統一編號，可以重複執行。註冊、驗證、登入、以邀請建立帳號這類沒有工作階段的請求，每個 IP 每分鐘最多 30 次；`production.spec.ts` 一次完整執行約 23 次（後五個測試共用同一組帳號），會計情境約 7 次、年結約 3 次。短時間內連續重跑碰到這種 429（`rate_limit`）時，測試的 API 步驟會依 `Retry-After` 等待後重試，其他 429 直接讓測試失敗；若仍被擋，等一分鐘再跑即可。要在本機立刻清掉節流計數，可以刪除正式模式資料庫中的計數（只限本機的 `erpcrm_prod`，不要對真正上線的資料庫這樣做）：

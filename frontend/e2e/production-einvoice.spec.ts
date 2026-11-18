@@ -28,10 +28,11 @@ import {
  * 蝦皮代收轉付的月結彙總發票、momo 代開、退回折讓與作廢、綠界斷線後重試、營業稅第 2 步與門市銷售
  * 的外部發票。
  *
- * 對 `docker compose -f docker-compose.yaml -f docker-compose.production.yaml
- * -f docker-compose.einvoice-e2e.yaml up -d --build` 起來的正式模式（或同樣接上綠界測試替身的專用
- * 環境）執行：後端連的是測試替身 ecpay-stub（`EINVOICE__ECPAY_BASE_URL_OVERRIDE`），切換替身模式
- * 要 `E2E_ECPAY_STUB_URL`（沒有預設值、只能是本機；沒設時整個檔案略過）。替身的金鑰是自編的假值。
+ * 對專用的 e2e 環境執行（全新的資料庫、正式模式加 worker、它自己的 Mailpit，見 README「測試」）：
+ * 綠界測試替身在主機上啟動，或以獨立的 `docker-compose.einvoice-e2e.yaml`（自己的 compose project，
+ * 只有替身）啟動；e2e 的後端與 worker 以 `EINVOICE__ECPAY_BASE_URL_OVERRIDE` 指到替身。切換替身模式要
+ * `E2E_ECPAY_STUB_URL`（沒有預設值、只能是本機；沒設時整個檔案略過）。替身的金鑰是自編的假值。
+ * 絕對不要指向你平常使用的 docker compose 環境。
  *
  * 九個步驟依序共用同一家公司（每次執行都用新的 email、公司名稱與統一編號）。帳號、公司、商品與
  * 訂單走 API，情境要看的操作走介面。
@@ -112,13 +113,14 @@ async function consumerOrder(fields: Record<string, unknown>, qty = "1"): Promis
 test.beforeAll(async ({ browser, request }, info) => {
   const baseURL = info.project.use.baseURL as string;
   await stubMode(request, "ok");
+  // 先確認後端連的是測試替身，再寫入任何業務資料。電子發票設定是公司範圍的，所以最少要先有帳號與
+  // 公司才讀得到；這兩筆寫入不會呼叫加值中心（production-target 已經確認目標是專用的 e2e 環境）
   const owner = await actor(browser, baseURL, "einv-owner", "張老闆");
   const company = await createCompany(owner.api, uniqueName("晴天商行"));
-  // 開帳日放在上個月 1 號：蝦皮月結對帳單是上個月的
-  await setOpeningDate(owner.api, company, `${addMonths(taipeiDay().slice(0, 7), -1)}-01`);
-  // 後端一定要連到測試替身，不能是綠界本身
   const settings = await apiGet<{ stub: boolean }>(owner.api, "/api/v1/einvoice/settings", company);
   expect(settings.stub, "後端沒有設定 EINVOICE__ECPAY_BASE_URL_OVERRIDE（綠界測試替身）").toBe(true);
+  // 開帳日放在上個月 1 號：蝦皮月結對帳單是上個月的
+  await setOpeningDate(owner.api, company, `${addMonths(taipeiDay().slice(0, 7), -1)}-01`);
   const customer = await createCustomerId(owner.api, company, uniqueName("散客"));
   const tea = (await owner.api.ok<{ result: string }>("POST", "/api/v1/inventory/items", { name: "茉莉綠茶", barcode: TEA, sale_price_minor: 10500 }, { company })).result;
   const store = (await owner.api.ok<{ result: string }>("POST", "/api/v1/inventory/warehouses", { name: "中山店", kind: "store" }, { company })).result;
@@ -324,6 +326,8 @@ test("einvoice › outage and retry", async ({ request }) => {
 });
 
 test("einvoice › accountant vat data", async ({ browser }, info) => {
+  // 前面的情境開出 7 張（載具、捐贈、統編、蝦皮彙總、部分退回、整筆退回、斷線後開出），整筆退回作廢
+  // 1 張，部分退回折讓含稅 105 元（未稅 100、稅 5）
   const baseURL = info.project.use.baseURL as string;
   const context = await browser.newContext({ baseURL, locale: "zh-TW", timezoneId: "Asia/Taipei" });
   try {
@@ -337,11 +341,32 @@ test("einvoice › accountant vat data", async ({ browser }, info) => {
     const roc = Number(taipeiDay().slice(0, 4)) - 1911;
     const code = `${roc}${String(month % 2 === 0 ? month : month + 1).padStart(2, "0")}`;
     expect(periods.map((p) => p.period)).toContain(code);
+
+    // 後端的數字：使用與作廢張數、銷項稅額、退回及折讓
+    type Cells = { label: string; net: number; tax: number };
+    const detail = await apiGet<{ steps: { key: string; summary?: string; text?: string }[]; tables: { output: { rows: { key: string; cells: Cells }[] } } }>(
+      api,
+      `/api/v1/accounting/vat-periods/${code}`,
+      w.company,
+    );
+    const rows = Object.fromEntries(detail.tables.output.rows.map((r) => [r.key, r.cells]));
+    expect(rows.returns, JSON.stringify(detail.tables.output.rows)).toBeTruthy();
+    expect([rows.returns.net, rows.returns.tax]).toEqual([100, 5]);
+    const taxTotal = detail.tables.output.rows.filter((r) => r.key !== "returns" && !r.key.endsWith("_returns")).reduce((sum, r) => sum + r.cells.tax, 0);
+    expect(taxTotal).toBeGreaterThan(0);
+
     await open(page, `/erp/accounting/vat/${code}`, "page-vat");
     const output = page.getByTestId("vat-steps-step-output");
-    await expect(output).toContainText("張");
-    await expect(page.getByTestId("vat-table-output")).toContainText("應稅");
-    await expect(page.getByTestId("vat-table-output")).toContainText("退回及折讓");
+    const summary = (await output.innerText()).match(/銷項稅額 ([\d,]+) 元；使用發票 (\d+) 份、作廢 (\d+) 張/);
+    expect(summary, await output.innerText()).not.toBeNull();
+    const [, tax, used, voided] = summary as RegExpMatchArray;
+    expect(Number(tax.replace(/,/g, ""))).toBeGreaterThan(0);
+    expect(Number(used)).toBeGreaterThanOrEqual(7);
+    expect(Number(voided)).toBe(1);
+    // 畫面上「減：退回及折讓」那一列是 100 與 5
+    const returnsRow = page.getByTestId("vat-table-output").locator("tr").filter({ hasText: "減：退回及折讓" }).first();
+    await expect(returnsRow).toContainText("100");
+    await expect(returnsRow).toContainText("5");
     await expect(page.locator("body")).not.toContainText(NO_DEBIT_CREDIT);
     await page.getByTestId("vat-invoices-link").click();
     await expect(page.getByTestId("page-einv-invoices")).toBeVisible();

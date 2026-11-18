@@ -66,6 +66,9 @@ def test_einvoice_flow_progress(einv_owner: EinvUser):
     # 測試金鑰存好、測試連線成功
     keys = ("MERCHANT1", "HK_TEST_KEY_00001", "IV_TEST_IV_000001")
     assert o.put_keys("test", *keys).status_code == 200
+    # 金鑰存好但還沒測試連線：和精靈一樣仍停在這一步
+    assert _guide(o)["current"] == "credentials"
+    assert {s["key"]: s["done"] for s in o.einv_settings()["steps"]}["credentials"] is False
     assert o.check_connection("test").status_code == 200
     assert _guide(o)["current"] == "tracks"
 
