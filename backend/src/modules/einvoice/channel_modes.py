@@ -12,7 +12,7 @@
 - `update`（`einvoice.channel_mode.update`）：只新增一列。通路帳號不屬於本公司 404
   `record_missing`；模式不屬於該通路種類 422 `channel_mode_invalid`；生效時間早於現在 5 分鐘以上
   422 `channel_mode_invalid`；沒給生效時間時是現在。
-- `listing`：每個未封存的通路帳號目前的模式、下一次排定的變更（`upcoming`）、可選的模式與設定
+- `listing`：每個未封存的通路帳號目前的模式、下一次會改變模式的排定（`upcoming`）、可選的模式與設定
   紀錄（新的在前，含尚未生效的）。新設定生效後還有排定的變更時，寫入回應帶提醒
   `channel_mode_scheduled`（修正回合 1 M-3）。
 - 不帶時區的時間一律視為臺灣時間（`periods.as_taipei`，HTTP 與 Python 介面共用）。公司沒有啟用
@@ -126,8 +126,10 @@ def _mode_for(db: Session, account: ChannelAccountRow, at: datetime) -> str:
 def upcoming(
     db: Session, account: ChannelAccountRow, after: datetime
 ) -> EinvoiceChannelModeRow | None:
-    """`after` 之後下一次換模式的設定列（生效時間最早；同一個生效時間以最後設定的為準）。"""
-    return db.execute(
+    """`after` 之後下一次真的換模式的設定列：依生效時間排序（同一個生效時間以最後設定的為準），
+    略過模式和它前一刻生效的模式相同的列（例如以同一個生效時間設定目前的模式來取消排定的變更，
+    那一列不會改變任何事；T14 re-review N-1）。"""
+    rows = db.execute(
         select(EinvoiceChannelModeRow)
         .where(
             EinvoiceChannelModeRow.company_id == account.company_id,
@@ -138,8 +140,17 @@ def upcoming(
             EinvoiceChannelModeRow.effective_from,  # type: ignore[arg-type]
             EinvoiceChannelModeRow.created_at.desc(),  # type: ignore[attr-defined]
         )
-        .limit(1)
-    ).scalar_one_or_none()
+    ).scalars()
+    current = _mode_for(db, account, after)
+    seen: datetime | None = None
+    for row in rows:
+        if row.effective_from == seen:
+            # 同一個生效時間較早的設定，已被最後設定的那一列取代
+            continue
+        seen = row.effective_from
+        if row.invoice_mode != current:
+            return row
+    return None
 
 
 def _upcoming_out(row: EinvoiceChannelModeRow | None) -> dict[str, Any] | None:
@@ -231,7 +242,6 @@ def update(ctx: CommandContext, body: dict[str, Any]) -> str:
     if not isinstance(mode, str) or mode not in MODES[account.kind]:
         raise Problem(422, "channel_mode_invalid", MSG_MODE)
     effective = _effective_from(body.get("effective_from"), ctx.now)
-    scheduled = upcoming(ctx.db, account, max(effective, ctx.now))
     row = EinvoiceChannelModeRow(
         company_id=company_id,
         channel_account_id=account.id,
@@ -242,6 +252,8 @@ def update(ctx: CommandContext, body: dict[str, Any]) -> str:
     )
     ctx.db.add(row)
     ctx.db.flush()
+    # 新設定寫入後才找下一次排定的變更：和新模式相同的排定不會改變任何事，不提醒
+    scheduled = upcoming(ctx.db, account, max(effective, ctx.now))
     audit.note(
         ctx,
         target_kind=TARGET,

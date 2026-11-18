@@ -336,6 +336,149 @@ describe("einvoice invoices", () => {
     expect(header(resolve[0], "If-Match-Record")).toBe("7");
   });
 
+  it("fix, allowance void and resolve-void send what the backend expects", async () => {
+    // T11 的動作（Task 14 修正回合接上 Task 13 契約）：修正只送有填的欄位與消費者選項、作廢折讓單、
+    // 確認折讓單作廢與否（兩種結果）、確認折讓單沒有開出；版本都帶各自的 row_version
+    const VOIDABLE = "22222222-bbbb-4bbb-8bbb-000000000002";
+    const PENDING_VOID = "22222222-bbbb-4bbb-8bbb-000000000003";
+    const UNCONFIRMED = "22222222-bbbb-4bbb-8bbb-000000000004";
+    const allowance = (id: string, over: Obj): Obj => ({
+      id,
+      allowance_number: `AL-${id.slice(-4)}`,
+      provider_allowance_no: null,
+      source_kind: "manual",
+      issued_at: "2026-11-06T10:00:00+08:00",
+      period: "11512",
+      tax_type_label: "應稅（後端）",
+      amount: 100,
+      tax_amount: 5,
+      total: 105,
+      reason: "瑕疵",
+      status: "issued",
+      status_label: "已開立（後端）",
+      last_error: null,
+      row_version: 3,
+      actions: { void: false, resolve_issue: false, resolve_void: false },
+      ...over,
+    });
+    const fetchMock = stubApi(
+      einvBase({
+        [`${API}/invoices/${INV}`]: detail({
+          status: "rejected",
+          status_label: "需要處理（後端）",
+          last_error: { code: "carrier_invalid", message: "手機條碼不存在，請和買方確認（後端）" },
+          allowance_total: 315,
+          allowances: [
+            allowance(VOIDABLE, { row_version: 5, actions: { void: true, resolve_issue: false, resolve_void: false } }),
+            allowance(PENDING_VOID, {
+              status: "void_pending",
+              status_label: "作廢處理中（後端）",
+              last_error: { code: "allowance_void_unconfirmed", message: "作廢送出後沒有收到結果（後端）" },
+              row_version: 8,
+              actions: { void: false, resolve_issue: false, resolve_void: true },
+            }),
+            allowance(UNCONFIRMED, {
+              status: "rejected",
+              status_label: "需要處理（後端）",
+              row_version: 9,
+              actions: { void: false, resolve_issue: true, resolve_void: false },
+            }),
+          ],
+          actions: actions({ fix: true }),
+        }),
+        [`PATCH ${API}/invoices/${INV}`]: { result: INV },
+        [`POST ${API}/allowances/${VOIDABLE}/void`]: { result: VOIDABLE },
+        [`POST ${API}/allowances/${PENDING_VOID}/resolve-void`]: { result: PENDING_VOID },
+        [`POST ${API}/allowances/${UNCONFIRMED}/resolve`]: { result: UNCONFIRMED },
+      }),
+    );
+    const { wrapper } = await mountApp(`/erp/einvoice/invoices/${INV}`);
+    const set = (id: string, value: string) => {
+      const el = document.querySelector(`[data-testid=${id}]`) as HTMLInputElement | HTMLSelectElement;
+      el.value = value;
+      el.dispatchEvent(new Event(el.tagName === "SELECT" ? "change" : "input"));
+    };
+    const submit = () => document.querySelector("[data-testid=einv-dialog-submit]") as HTMLButtonElement;
+    const explanation = () => document.querySelector("[data-testid=einv-dialog-explanation]")?.textContent;
+
+    // 修正：說明照登後端的錯誤；不必填原因；只送有填的欄位與載具
+    await wrapper.get("[data-testid=einv-action-fix]").trigger("click");
+    await settle();
+    expect(explanation()).toBe("手機條碼不存在，請和買方確認（後端）");
+    expect(document.querySelector("[data-testid=einv-dialog-reason]")).toBeNull();
+    set("einv-dialog-email", "buyer@example.com");
+    set("einv-dialog-consumer-carrier-type", "3J0002");
+    await settle();
+    set("einv-dialog-consumer-barcode", "/XYZ9876");
+    await settle();
+    submit().click();
+    await settle();
+    const fix = fetchMock.mock.calls.filter((c) => String((c as unknown[])[0]) === `${API}/invoices/${INV}` && (c as [string, RequestInit])[1]?.method === "PATCH");
+    expect(fix).toHaveLength(1);
+    expect(bodyOf(fix[0] as unknown[])).toEqual({ buyer_email: "buyer@example.com", carrier_type: "3J0002", carrier_id: "/XYZ9876" });
+    expect(header(fix[0] as unknown[], "If-Match-Record")).toBe("4");
+
+    // 作廢折讓單：原因必填，帶折讓單自己的版本
+    await wrapper.get(`[data-testid=einv-allowance-void-${VOIDABLE}]`).trigger("click");
+    await settle();
+    expect(explanation()).toBe(`折讓單 AL-${VOIDABLE.slice(-4)} 會作廢，作廢後不能復原。`);
+    expect(submit().disabled).toBe(true);
+    set("einv-dialog-reason", "折讓開錯");
+    await settle();
+    submit().click();
+    await settle();
+    const allowanceVoid = callsTo(fetchMock, `${API}/allowances/${VOIDABLE}/void`);
+    expect(allowanceVoid).toHaveLength(1);
+    expect(bodyOf(allowanceVoid[0])).toEqual({ reason: "折讓開錯" });
+    expect(header(allowanceVoid[0], "If-Match-Record")).toBe("5");
+
+    // 確認折讓單作廢與否：要選結果；「已作廢」要帶作廢日期
+    await wrapper.get(`[data-testid=einv-allowance-resolve-void-${PENDING_VOID}]`).trigger("click");
+    await settle();
+    expect(explanation()).toBe("作廢送出後沒有收到結果（後端）");
+    set("einv-dialog-reason", "後台查到已作廢");
+    await settle();
+    expect(submit().disabled).toBe(true);
+    (document.querySelector("[data-testid=einv-outcome-yes]") as HTMLInputElement).click();
+    await settle();
+    set("einv-day", "2026-11-07");
+    await settle();
+    submit().click();
+    await settle();
+    let resolveVoid = callsTo(fetchMock, `${API}/allowances/${PENDING_VOID}/resolve-void`);
+    expect(resolveVoid).toHaveLength(1);
+    expect(bodyOf(resolveVoid[0])).toEqual({ outcome: "voided", reason: "後台查到已作廢", voided_on: "2026-11-07" });
+    expect(header(resolveVoid[0], "If-Match-Record")).toBe("8");
+
+    // 「沒有作廢」不帶日期
+    await wrapper.get(`[data-testid=einv-allowance-resolve-void-${PENDING_VOID}]`).trigger("click");
+    await settle();
+    (document.querySelector("[data-testid=einv-outcome-no]") as HTMLInputElement).click();
+    set("einv-dialog-reason", "後台查到沒有作廢");
+    await settle();
+    expect(document.querySelector("[data-testid=einv-day]")).toBeNull();
+    submit().click();
+    await settle();
+    resolveVoid = callsTo(fetchMock, `${API}/allowances/${PENDING_VOID}/resolve-void`);
+    expect(resolveVoid).toHaveLength(2);
+    expect(bodyOf(resolveVoid[1])).toEqual({ outcome: "not_voided", reason: "後台查到沒有作廢" });
+
+    // 確認折讓單沒有開出：不帶折讓單號與日期，沒有後端訊息時用預設說明
+    await wrapper.get(`[data-testid=einv-allowance-resolve-${UNCONFIRMED}]`).trigger("click");
+    await settle();
+    expect(explanation()).toBe("這張折讓單送出後沒有確定結果，請到加值中心的廠商後台確認後選擇。");
+    (document.querySelector("[data-testid=einv-outcome-no]") as HTMLInputElement).click();
+    set("einv-dialog-reason", "後台沒有這張");
+    await settle();
+    expect(document.querySelector("[data-testid=einv-provider-no]")).toBeNull();
+    submit().click();
+    await settle();
+    const resolve = callsTo(fetchMock, `${API}/allowances/${UNCONFIRMED}/resolve`);
+    expect(resolve).toHaveLength(1);
+    expect(bodyOf(resolve[0])).toEqual({ outcome: "not_issued", reason: "後台沒有這張" });
+    expect(header(resolve[0], "If-Match-Record")).toBe("9");
+  });
+
   it("shipment page shows invoice panel and platform label", async () => {
     const bySource = (kind: string, id: string) => `${API}/by-source?source_kind=${kind}&source_id=${id}`;
     const fetchMock = stubApi(

@@ -106,7 +106,12 @@ def test_manufacturing_setup_steps(owner: ErpUser):
     guide = _guide(owner)
     assert guide["stage"] == "choose"
     assert (guide["setup_done"], guide["setup_total"]) == (9, 9)
-    assert [f["id"] for f in guide["available_flows"]] == ["customer-order", "work-order"]
+    # 電子發票的「開通電子發票」流程（子專案 4，裁定 R-19）
+    assert [f["id"] for f in guide["available_flows"]] == [
+        "customer-order",
+        "work-order",
+        "einvoice-setup",
+    ]
     assert guide["available_flows"][1]["title"] == "完成一張工單"
     # 停用之後沒有使用中的 BOM：回到未完成
     assert owner.verb(BOMS, bom, "deactivate").status_code == 200
@@ -179,4 +184,8 @@ def test_retail_unchanged(owner: ErpUser):
     _accounting_setup(owner)
     guide = _guide(owner)
     assert guide["stage"] == "choose"
-    assert [f["id"] for f in guide["available_flows"]] == ["retail-store", "customer-order"]
+    assert [f["id"] for f in guide["available_flows"]] == [
+        "retail-store",
+        "customer-order",
+        "einvoice-setup",
+    ]

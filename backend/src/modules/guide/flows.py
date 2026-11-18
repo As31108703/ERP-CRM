@@ -288,6 +288,16 @@ def _opening_settled(world: World) -> bool:
     return world.get("acc_opening") in (OPENING_POSTED, OPENING_SKIPPED)
 
 
+def _einvoice_step(key: str) -> StateDone:
+    """電子發票設定精靈的某一步已完成（`world["einv_steps"]`，由 `guide.production` 以
+    `settings_service.setup_progress` 查出，與精靈畫面的判定相同）。"""
+
+    def done(world: World) -> bool:
+        return bool((world.get("einv_steps") or {}).get(key))
+
+    return done
+
+
 def _collection(name: str) -> Done:
     def done(_world: World, record: Record) -> bool:
         return record.get("collection") == name
@@ -670,6 +680,57 @@ PRODUCTION_FLOWS: dict[str, GuideFlow] = {
                 "完工入庫",
                 "在工單按「完工入庫」，填好數量與工時後確認；可以分次入庫，工單全部完工才算完成。",
                 _fg_completes_work_order,
+            ),
+        ),
+    ),
+    # 電子發票（子專案 4）：沒有綠界合約也能先用其他功能，所以不加入第一段的設定步驟。五步都是
+    # 一次性的設定事實，完成與否和設定精靈畫面的判定相同（`settings_service.setup_progress`），
+    # 都連到設定精靈
+    "einvoice-setup": GuideFlow(
+        id="einvoice-setup",
+        title="開通電子發票",
+        modules=("einvoice",),
+        setup=(),
+        steps=(
+            _state_step(
+                "seller",
+                "einvoice.setting.update",
+                "erp-einv-setup",
+                "填寫賣方資料",
+                "到電子發票設定填好賣方名稱、地址、負責人與電話，發票上會印這些資料。",
+                _einvoice_step("seller"),
+            ),
+            _state_step(
+                "credentials",
+                "einvoice.credential.update",
+                "erp-einv-setup",
+                "填入測試金鑰",
+                "把綠界給的測試環境特店編號與金鑰填進設定，按「測試連線」確認連得上。",
+                _einvoice_step("credentials"),
+            ),
+            _state_step(
+                "tracks",
+                "einvoice.track.sync",
+                "erp-einv-setup",
+                "同步字軌",
+                "按「同步字軌」把這一期可以用的發票號碼抓回來，沒有字軌就開不出發票。",
+                _einvoice_step("tracks"),
+            ),
+            _state_step(
+                "trial",
+                "einvoice.trial.issue",
+                "erp-einv-setup",
+                "試開發票再作廢",
+                "各試開一張沒有統編與一張有統編的發票，確認沒問題後作廢；試開的發票不會列入營業稅。",
+                _einvoice_step("trial"),
+            ),
+            _state_step(
+                "live",
+                "einvoice.setting.activate",
+                "erp-einv-setup",
+                "啟用電子發票",
+                "填入正式環境的金鑰並測試連線，勾選確認後按「啟用電子發票」，之後出貨就會開立發票。",
+                _einvoice_step("live"),
             ),
         ),
     ),

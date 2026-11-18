@@ -1,0 +1,31 @@
+# 綠界電子發票的測試替身（ecpay-stub），給電子發票端對端測試用。獨立的 compose project，不是覆寫檔：
+#
+#   docker compose -f docker-compose.einvoice-e2e.yaml up -d --build
+#   docker compose -f docker-compose.einvoice-e2e.yaml down      # 用完就停（沒有 volume）
+#
+# - 有自己的 project 名稱（下方 `name:`），只有 ecpay-stub 一個服務，不會碰到 erp-crm 這個 project 的
+#   db、backend、worker、frontend 或 mailpit，也不會改它們的設定。
+# - 只綁本機 127.0.0.1:${ECPAY_STUB_PORT:-18290}（避開 5436、8000、8025、18080、18081）。端對端的
+#   後端與 worker 跑在另外的埠、連另外的資料庫，以環境變數
+#   EINVOICE__ECPAY_BASE_URL_OVERRIDE=http://127.0.0.1:18290 指到這裡；端對端測試以
+#   E2E_ECPAY_STUB_URL=http://127.0.0.1:18290 切換替身模式（POST /__stub/mode）。
+#   做法見 README「測試」一節；端對端絕對不要指向你平常使用的 docker compose 環境。
+# - 替身的特店編號與金鑰是自編的假值（STUB0001／STUBHASHKEY12345／STUBHASHIV123456），字軌固定是 ST，
+#   資料只在記憶體，重新啟動就清空。不設定重新啟動（restart 預設 "no"）。
+
+name: erpcrm-einvoice-stub
+
+services:
+  ecpay-stub:
+    build:
+      context: ./backend
+    # 替身不連資料庫，也不跑 migration
+    entrypoint: []
+    command:
+      - python
+      - -m
+      - src.modules.einvoice.providers.ecpay.stub_server
+      - --port
+      - "8080"
+    ports:
+      - 127.0.0.1:${ECPAY_STUB_PORT:-18290}:8080

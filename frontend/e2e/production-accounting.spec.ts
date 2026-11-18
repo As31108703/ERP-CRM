@@ -685,8 +685,9 @@ test("accounting › vat 401", async () => {
   const code = `${Number(M.slice(0, 4)) - 1911}${M.slice(5, 7)}`;
   expect(list.map((p) => p.period), JSON.stringify(list)).toContain(code);
   await open(page, `/erp/accounting/vat/${code}`, "page-vat");
-  // 第 2 步：沒有電子發票模組時的說明
-  await expect(page.getByTestId("vat-notice-output")).toContainText("電子發票模組未啟用");
+  // 第 2 步：零售範本有電子發票模組（子專案 4），銷項由電子發票提供（這家公司還沒啟用，沒有開出的發票）
+  await expect(page.getByTestId("vat-table-output")).toContainText("退回及折讓");
+  await expect(page.getByTestId("vat-notice-output")).toHaveCount(0);
   // 準備：第一期要填上期留抵（沒有就是 0）
   const carry = page.getByTestId("vat-carry-in");
   if (await carry.count()) await carry.fill("0");

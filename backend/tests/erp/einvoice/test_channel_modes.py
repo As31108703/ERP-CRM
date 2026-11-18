@@ -214,6 +214,56 @@ def test_momo_order_not_invoiced(
     assert res["issuer_label"] == "由momo開立，不需要你開"
 
 
+def test_upcoming_skips_rows_that_change_nothing(
+    einv_owner: EinvUser, monkeypatch: pytest.MonkeyPatch
+):
+    """T14 re-review N-1：`upcoming` 略過模式和前一刻生效的模式相同的列，列出之後真的會換模式的
+    那一列；新設定和已排定的模式相同時，寫入回應不提醒。"""
+    o = einv_owner
+    PinnedClock(monkeypatch, NOV20)
+    o.login()
+    o.ready_einvoice()
+    shopee = _channel(o, "shopee")
+    dec1 = datetime(2026, 12, 1, 0, 0, tzinfo=TAIPEI)
+    jan1 = datetime(2027, 1, 1, 0, 0, tzinfo=TAIPEI)
+
+    def upcoming() -> dict | None:
+        [item] = [
+            i
+            for i in o.ok(o.get(f"{EINV}/channel-modes"))["items"]
+            if i["channel_account_id"] == shopee
+        ]
+        return item["upcoming"]
+
+    # 12/1 排定「自行開立」（和目前相同，不會改變任何事），1/1 排定蝦皮代收轉付
+    assert _set_mode(o, shopee, "self_issue", dec1).status_code == 200
+    assert upcoming() is None
+    assert _set_mode(o, shopee, "shopee_collect_and_remit", jan1).status_code == 200
+    nxt = upcoming()
+    assert nxt is not None
+    assert (nxt["mode"], nxt["effective_from"]) == (
+        "shopee_collect_and_remit",
+        "2026-12-31T16:00:00.000Z",
+    )
+    # 12/15 也排定蝦皮代收轉付：之後 1/1 的排定不會再改變模式，寫入回應不提醒；清單列出 12/15
+    dec15 = datetime(2026, 12, 15, 0, 0, tzinfo=TAIPEI)
+    res = _set_mode(o, shopee, "shopee_collect_and_remit", dec15)
+    assert res.status_code == 200 and res.json()["warnings"] == []
+    nxt = upcoming()
+    assert nxt is not None
+    assert (nxt["mode"], nxt["effective_from"]) == (
+        "shopee_collect_and_remit",
+        "2026-12-14T16:00:00.000Z",
+    )
+    # 現在就改成蝦皮代收轉付：12/1 的「自行開立」又會改變模式，提醒並列出
+    res = _set_mode(o, shopee, "shopee_collect_and_remit")
+    assert res.status_code == 200
+    [warning] = res.json()["warnings"]
+    assert warning["upcoming"]["mode"] == "self_issue"
+    nxt = upcoming()
+    assert nxt is not None and nxt["mode"] == "self_issue"
+
+
 def test_upcoming_naive_time_and_module_disabled(
     einv_owner: EinvUser,
     prod_engine: Engine,
@@ -255,7 +305,8 @@ def test_upcoming_naive_time_and_module_disabled(
         for i in o.ok(o.get(f"{EINV}/channel-modes"))["items"]
         if i["channel_account_id"] == shopee
     ]
-    assert item["upcoming"]["mode"] == "self_issue"
+    # 取消後不再列出排定（那一列的模式和前一刻相同，不會改變任何事；T14 re-review N-1）
+    assert item["upcoming"] is None
     assert _responsibility(o, shopee, dec1 + timedelta(days=1))["responsibility"] == "merchant"
 
     with erp_ctx(prod_engine, prod_settings, company) as ctx:

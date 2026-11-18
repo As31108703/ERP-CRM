@@ -150,7 +150,7 @@ export class ProdApi {
    * 讓測試直接失敗。
    */
   async send(
-    method: "POST" | "PATCH" | "DELETE",
+    method: "POST" | "PATCH" | "PUT" | "DELETE",
     path: string,
     body: unknown,
     opts: { company?: string; recordVersion?: number; idempotent?: boolean } = {},
@@ -176,7 +176,7 @@ export class ProdApi {
 
   /** 送出並要求成功，回傳 JSON。 */
   async ok<T = Record<string, unknown>>(
-    method: "POST" | "PATCH" | "DELETE",
+    method: "POST" | "PATCH" | "PUT" | "DELETE",
     path: string,
     body: unknown,
     opts: { company?: string; recordVersion?: number; idempotent?: boolean } = {},
@@ -477,4 +477,106 @@ export function encodeBig5(text: string): Buffer {
 /** 網銀匯出的對帳單 CSV（Big5、CRLF）：`header` 是銀行自己的欄名，`rows` 每列照欄位順序。 */
 export function bankStatementCsv(header: string[], rows: (string | number)[][]): Buffer {
   return encodeBig5([header, ...rows].map((r) => r.join(",")).join("\r\n") + "\r\n");
+}
+
+// ── 電子發票（子專案 4）的 API 輔助 ─────────────────────────────────────────
+
+/**
+ * 綠界測試替身（主機上啟動，或獨立的 `docker-compose.einvoice-e2e.yaml`）的網址，沒有預設值。
+ * 替身的特店編號與金鑰是自編的假值（後端 `providers/ecpay/stub.py`），不是綠界的測試帳號。
+ */
+export const ECPAY_STUB_URL = process.env.E2E_ECPAY_STUB_URL?.trim() ?? "";
+export const STUB_KEYS = { merchant_id: "STUB0001", hash_key: "STUBHASHKEY12345", hash_iv: "STUBHASHIV123456" };
+
+/** 替身的網址只能是本機（切換模式是測試用的後門，不能指到別的地方）。 */
+export function stubUrlProblem(): string | null {
+  if (!ECPAY_STUB_URL) return "電子發票端對端需要 E2E_ECPAY_STUB_URL（綠界測試替身 ecpay-stub 的本機網址，見 README）";
+  let host: string;
+  try {
+    host = new URL(ECPAY_STUB_URL).hostname;
+  } catch {
+    return "E2E_ECPAY_STUB_URL 不是正確的網址（例如 http://127.0.0.1:18290）";
+  }
+  return ["localhost", "127.0.0.1"].includes(host) ? null : "E2E_ECPAY_STUB_URL 只能指向本機的綠界測試替身";
+}
+
+/** 切換替身模式：`down` 模擬綠界連不上，`ok` 恢復。 */
+export async function stubMode(request: APIRequestContext, mode: "ok" | "down"): Promise<void> {
+  const res = await request.post(`${ECPAY_STUB_URL}/__stub/mode`, { data: { mode } });
+  expect(res.ok(), `切換替身模式 ${mode} → ${res.status()}`).toBeTruthy();
+  expect(((await res.json()) as { mode?: string }).mode).toBe(mode);
+}
+
+/** 以 API 填入替身的金鑰並測試連線（`test` 或 `live` 環境）。 */
+export async function setStubKeys(api: ProdApi, company: string, environment: "test" | "live"): Promise<void> {
+  await api.ok("PUT", `/api/v1/einvoice/credentials/${environment}`, STUB_KEYS, { company });
+  await api.ok("POST", "/api/v1/einvoice/settings/test-connection", { environment }, { company });
+}
+
+/**
+ * 以 SP3 的撥款資料 API 產生蝦皮上個月的月結請求：寫入一份只有「代收金額」（由系統開立）的
+ * 月結對帳單並確認入帳，子專案 3 建立通路結算單據與開給平台的彙總發票請求，子專案 4 建立草稿。
+ */
+export async function shopeeMonthlySettlement(api: ProdApi, company: string, channel: string, amount: number): Promise<void> {
+  const month = addMonths(taipeiDay().slice(0, 7), -1);
+  const statement = await api.ok<{ result: string }>(
+    "POST",
+    "/api/v1/accounting/payouts/statements",
+    {
+      channel_account_id: channel,
+      kind: "monthly_settlement",
+      statement_key: uniqueName("SHOPEE-"),
+      period_from: `${month}-01`,
+      period_to: monthEnd(month),
+      net_amount: 0,
+      lines: [],
+      invoice_split: [{ label: "代收金額", amount, issue_via: "system" }],
+    },
+    { company },
+  );
+  await api.ok("POST", `/api/v1/accounting/payouts/${statement.result}/confirm`, {}, { company });
+}
+
+/** 以 API 下一張含稅訂單並確認，回傳訂單 id；`fields` 是載具、捐贈碼、買方統編等表頭欄位。 */
+export async function confirmedOrder(
+  api: ProdApi,
+  company: string,
+  lines: { item_id: string; qty: string; unit_price_minor: number }[],
+  fields: Record<string, unknown>,
+): Promise<string> {
+  const order = await api.ok<{ result: string }>("POST", "/api/v1/sales/sales-orders", { lines, price_includes_tax: true, ...fields }, { company });
+  const doc = await apiGet<{ row_version: number }>(api, `/api/v1/sales/sales-orders/${order.result}`, company);
+  await api.ok("POST", `/api/v1/sales/sales-orders/${order.result}/confirm`, {}, { company, recordVersion: doc.row_version });
+  return order.result;
+}
+
+/** 以 API 由訂單轉出貨並過帳，回傳出貨單（id、單號）。 */
+export async function shipOrder(api: ProdApi, company: string, order: string): Promise<{ id: string; docNo: string }> {
+  const created = await api.ok<{ result: string }>("POST", "/api/v1/sales/shipments", { source_kind: "sal_order", source_id: order }, { company });
+  const doc = await apiGet<{ row_version: number }>(api, `/api/v1/sales/shipments/${created.result}`, company);
+  await api.ok("POST", `/api/v1/sales/shipments/${created.result}/post`, {}, { company, recordVersion: doc.row_version });
+  const posted = await apiGet<{ doc_no: string }>(api, `/api/v1/sales/shipments/${created.result}`, company);
+  return { id: created.result, docNo: posted.doc_no };
+}
+
+/** 以 API 過帳一張退回入庫的銷貨退回單（出貨單第一列退 `qty`），回傳退回單 id。 */
+export async function returnShipment(api: ProdApi, company: string, shipment: string, qty: string): Promise<string> {
+  const base = "/api/v1/sales/returns";
+  const created = await api.ok<{ result: string }>("POST", base, { source_kind: "sal_shipment", source_id: shipment, shipment_id: shipment }, { company });
+  const doc = await apiGet<{ row_version: number; lines: { item_id: string | null; shipment_line_id: string }[] }>(api, `${base}/${created.result}`, company);
+  const [line] = doc.lines.filter((l) => l.item_id);
+  await api.ok("PATCH", `${base}/${created.result}`, { lines: [{ shipment_line_id: line.shipment_line_id, qty }] }, { company, recordVersion: doc.row_version });
+  const updated = await apiGet<{ row_version: number }>(api, `${base}/${created.result}`, company);
+  await api.ok("POST", `${base}/${created.result}/post`, {}, { company, recordVersion: updated.row_version });
+  return created.result;
+}
+
+/** 一張來源單據的發票狀態（`GET /einvoice/by-source`）。 */
+export async function invoicesOf(api: ProdApi, company: string, sourceKind: string, sourceId: string): Promise<{ invoice_id: string | null; number: string | null; status: string }[]> {
+  const out = await apiGet<{ items: { invoice_id: string | null; number: string | null; status: string }[] }>(
+    api,
+    `/api/v1/einvoice/by-source?source_kind=${encodeURIComponent(sourceKind)}&source_id=${encodeURIComponent(sourceId)}`,
+    company,
+  );
+  return out.items;
 }

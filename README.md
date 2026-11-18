@@ -262,7 +262,7 @@ PostgreSQL 只在 `./data/postgres` 第一次建立時設定密碼，之後一�
 
 正式模式（`APP__MODE=production`）有真實的帳號、公司、成員、記帳事務所與操作紀錄，幣別是新臺幣（`/api/health` 回 `"simulation":false,"currency":"TWD"`，並多了 `mode` 與 `deployment`）。前端依 `/api/health` 切換畫面：頂列固定顯示紅色的「正式環境」標籤與色帶，模擬模式的 SIM 標示不會出現。模擬模式的行為、畫面與資料格式都不受影響。
 
-正式模式目前開放客戶管理（crm 的「客戶」與「聯絡人」，子專案 1）、進銷存與零售（子專案 2A，見下方「進銷存與零售」）、製造（子專案 2B，見下方「製造」）以及會計（子專案 3，見下方「會計」）。其他模組在正式模式回 404 `not_available_in_production`，之後的子專案再逐一開放。
+正式模式目前開放客戶管理（crm 的「客戶」與「聯絡人」，子專案 1）、進銷存與零售（子專案 2A，見下方「進銷存與零售」）、製造（子專案 2B，見下方「製造」）、會計（子專案 3，見下方「會計」）以及電子發票（子專案 4，見下方「電子發票」）。其他模組在正式模式回 404 `not_available_in_production`，之後的子專案再逐一開放。
 
 資料庫需要 **PostgreSQL 15 以上**：去除重複用的唯一索引使用 `NULLS NOT DISTINCT`（例如背景工作的 `bg_job (company_id, dedup_key)`，平台層工作的公司欄位是空的，也要彼此不重複），15 以前的版本建立 migration 時會失敗。docker compose 使用的是 `postgres:16-alpine`。
 
@@ -292,6 +292,8 @@ PostgreSQL 只在 `./data/postgres` 第一次建立時設定密碼，之後一�
 | `MAIL__USER`、`MAIL__PASSWORD` | 空字串 | SMTP 帳密；帳號留空時不登入 |
 | `MAIL__SENDER` | 空字串 | 寄件者，例如 `ERP-CRM <noreply@example.com>` |
 | `MAIL__TLS` | `starttls` | `starttls`（伺服器必須支援，不會退回明文）、`ssl`（直接以 TLS 連線，通常是 465 埠）或 `none`（不加密，雲端版只允許主機是 `localhost` 或 `mailpit`） |
+| `EINVOICE__HTTP_TIMEOUT_SECONDS` | `20` | 呼叫加值中心（綠界）的逾時秒數，至少 1 秒 |
+| `EINVOICE__ECPAY_BASE_URL_OVERRIDE` | 未設定 | 只給測試把綠界的網址換成本機的測試替身，主機只能是 `localhost`、`127.0.0.1` 或 `ecpay-stub`；正式上線不要設定 |
 
 以下情況後端拒絕啟動，錯誤訊息只說明原因，不印出設定值：
 
@@ -299,7 +301,11 @@ PostgreSQL 只在 `./data/postgres` 第一次建立時設定密碼，之後一�
 - 缺少 `APP__SECRET_KEY`，或長度不足 32 字元；
 - 雲端版的 `MAIL__BACKEND=disabled`；
 - 寄信卻沒有設定 `APP__PUBLIC_URL`；
-- 雲端版的 `MAIL__TLS=none`，但主機不是 `localhost` 或 `mailpit`。
+- 雲端版的 `MAIL__TLS=none`，但主機不是 `localhost` 或 `mailpit`；
+- `EINVOICE__ECPAY_BASE_URL_OVERRIDE` 指向本機替身以外的主機；
+- 模擬模式帶了任何 `EINVOICE__*` 或 `ECPAY*` 開頭的變數（模擬模式不會連到加值中心）。
+
+綠界的特店編號與金鑰不是環境變數，由老闆在電子發票設定精靈輸入，存在資料庫的憑證保管庫（以 `APP__SECRET_KEY` 加密，畫面只顯示末四碼）。`EINVOICE__*` 只設在正式模式的服務（例如 compose 覆寫檔的 `environment`），不要寫進模擬模式也會讀到的根目錄 `.env`。
 
 `docker-compose.production.yaml` 另外讀取兩個 compose 變數（寫在根目錄 `.env`）：
 
@@ -470,6 +476,54 @@ curl http://localhost:18081/api/health
 - 「年結」四步：月份都已結帳 → 決算調整 → 預覽結帳傳票 → 確認年結。年結產生把損益轉到本期損益、再轉入累積盈虧的結帳傳票，鎖定整個年度，並產生年度封存包：日記簿、總分類帳、明細分類帳、各種報表的 PDF，全部傳票與明細的 CSV，原始憑證附件，以及含每個檔案 SHA-256 的 `manifest.json`（存在 `APP__STORAGE_DIR/archives/`）。
 - 「年度封存」列出每個年度的保存年限：憑證保存至年度決算後 5 年、帳簿保存至 10 年的年底，可以下載各年度的封存包、匯出全部年度封存包（24 小時內有效）與會計作業說明 PDF。只能重新開啟最近一個已年結的年度。
 
+### 電子發票（子專案 4）
+
+零售與製造範本都有「電子發票」模組，加值中心是綠界（ECPay）。左側選單多一組「電子發票」：發票、手動開立、電子發票設定、字軌、通路發票模式、外部發票。
+
+**設定精靈與綠界簽約**
+
+- 「電子發票設定」是七步的精靈，每一步說明為什麼要做、要去哪裡做（附財政部與綠界的官方連結）：填寫賣方資料 → 向國稅局申請使用電子發票（在財政部電子發票整合服務平台取號並授權給綠界）→ 與綠界簽約 → 填入測試環境金鑰並測試連線 → 同步字軌 → 試開一張 B2C 與一張 B2B 再作廢 → 啟用。
+- 申請與簽約系統無法代辦，由你勾選「已完成」。和綠界簽約後，到綠界廠商後台取得特店編號（MerchantID）、HashKey 與 HashIV：測試環境與正式環境各一組。金鑰只在精靈輸入、存進憑證保管庫，畫面只顯示「已設定（末四碼）」，操作紀錄只記「已變更」。
+- 試開的發票開在綠界測試環境，畫面說明「這張是測試發票，不會列入營業稅」，不會出現在發票清單與 401。
+- 啟用前缺什麼（賣方資料、正式環境金鑰與連線測試、試開並作廢、勾選確認）會逐項標在對應的步驟。啟用前出貨產生的發票先留著（「累積待送」），啟用後由你勾選送出。啟用後可以暫停（例如金鑰外洩，要寫原因）與恢復。
+- 新手引導在開店設定完成後多一條「開通電子發票」流程（賣方資料、測試金鑰、同步字軌、試開再作廢、啟用），完成與否和精靈畫面相同。沒有綠界合約也能先用其他功能，所以它不在開店設定裡。
+
+**開立、作廢與折讓**
+
+- 出貨過帳後自動開立（可在精靈關掉「出貨時自動開立發票」，改由你確認後送出）。訂單可以填手機條碼、自然人憑證、捐贈碼或買方統編；載具在畫面與 API 只顯示遮罩（例如 `/AB•••••`）。有統編的發票可以下載證明聯 PDF。
+- 銷貨退回：部分退回開折讓單；同一期的整筆退回作廢原發票，跨期的改開全額折讓單。發票頁可以手動作廢、註銷重開、折讓與作廢折讓單，每個按鈕都依後端給的說明顯示能不能做、為什麼。
+- 綠界沒有回應時，系統會先查詢是否已經開出再決定要不要重送，不會重複開立；重試多次仍失敗、被退回、存證期限快到等都列在發票頁的「需要處理」，寫出原因、下一步與倒數。會計首頁與記帳士的待辦另有「發票異常」計數。
+- 每天自動和綠界比對字軌用量，字軌快用完時提醒。
+
+**通路與外部發票**
+
+- 「通路發票模式」設定每個通路帳號由誰開發票：蝦皮可以自行開立或「蝦皮代收轉付」（每月由撥款對帳的月結對帳單產生一張開給蝦皮〔統編 56801904〕的彙總發票草稿，確認後開立）；momo 商店預設由 momo 開給買家（出貨單顯示「由momo開立，不需要你開」）。改模式要指定生效時間，之前的訂單不回溯。
+- 不是這個系統開的發票（收銀機、手開、在平台加值中心開的）在「外部發票」單張登錄或以檔案匯入；門市銷售檔帶發票號碼時自動登錄。這些發票一起算進營業稅。
+- 營業稅第 2 步（銷項）改由電子發票提供本期發票張數、應稅銷售額與稅額、退回及折讓，可以點進當期的發票清單。
+
+**測試替身與綠界測試環境**
+
+- 後端測試一律用程序內的模擬加值中心或綠界替身（`backend/src/modules/einvoice/providers/ecpay/stub.py`），不連外。替身的特店編號與金鑰是自編的假值（`STUB0001`、`STUBHASHKEY12345`、`STUBHASHIV123456`），不是綠界的測試帳號。
+- 端對端用的替身在主機上啟動，或用獨立的 `docker-compose.einvoice-e2e.yaml` 啟動。這份檔案有自己的 compose project（`erpcrm-einvoice-stub`），只有 `ecpay-stub` 一個服務，不是覆寫檔，不會碰到平常的 `erp-crm` 服務；只綁 `127.0.0.1:${ECPAY_STUB_PORT:-18290}`，不自動重新啟動。端對端測試以 `POST /__stub/mode {"mode": "down"}` 模擬綠界斷線。連到替身的後端，設定精靈頂端會顯示「目前連的是綠界測試替身」。
+
+```sh
+# 二擇一：主機上直接啟動
+cd backend && uv run python -m src.modules.einvoice.providers.ecpay.stub_server --host 127.0.0.1 --port 18290
+# 或用獨立的 compose 檔（用完 down；沒有 volume）
+docker compose -f docker-compose.einvoice-e2e.yaml up -d --build
+docker compose -f docker-compose.einvoice-e2e.yaml down
+```
+
+- 替身只給專用的 e2e 環境用：e2e 的後端與 worker 跑在另外的埠、連全新的資料庫，以 `EINVOICE__ECPAY_BASE_URL_OVERRIDE=http://127.0.0.1:18290` 指到替身（做法見「測試」一節的開發者備註）。**不要把 docker compose 的正式模式（你平常使用的資料）改連替身，e2e 也絕對不要指向它。**
+
+- 連綠界測試環境的整合測試標記為 `ecpay_stage`，預設排除，要用你自己的綠界測試帳號手動執行（不要寫進程式、`.env` 或版本庫）：
+
+```sh
+cd backend
+STAGE_ECPAY_MERCHANT_ID=<你的測試特店編號> STAGE_ECPAY_HASH_KEY=<HashKey> STAGE_ECPAY_HASH_IV=<HashIV> \
+  uv run pytest -m ecpay_stage tests/erp/einvoice/test_ecpay_stage.py
+```
+
 ### 帳號、公司與事務所
 
 **帳號**
@@ -542,6 +596,11 @@ curl http://localhost:18081/api/health
 | `recon:write` 銀行對帳與撥款對帳 | ✓ | ✓ | | | ✓ |
 | `vat:read` 查看營業稅與進項發票 | ✓ | ✓ | | | ✓ |
 | `vat:prepare` 準備 401、匯入大平台進項發票 | ✓ | ✓ | | | ✓ |
+| `einvoice:read` 查看發票、折讓、字軌、通路發票模式與電子發票設定的進度 | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `einvoice:issue` 手動開立、重試與修正被退回的發票、確認彙總發票草稿 | ✓ | ✓ | ✓ | | |
+| `einvoice:void` 作廢、註銷重開、折讓與作廢折讓單 | ✓ | ✓ | | | |
+| `einvoice:register_external` 登錄外部發票 | ✓ | ✓ | | | ✓ |
+| `einvoice:manage` 電子發票設定精靈、綠界金鑰、字軌、通路發票模式、啟用與暫停 | ✓ | | | | |
 
 - 沒有 `cost:read` 的人在所有畫面都看不到成本、毛利與存貨金額（包括 BOM 展開的估計成本與在製品明細帳），後端回應直接不帶這些欄位。
 - 委外加工費要 `purchasing:write`（應付帳款的來源）；只有 `manufacturing:write` 的人可以做委外完工入庫，但加工費欄位留空，過帳後再由有權限的人補填。
@@ -671,7 +730,8 @@ E2E_BASE_URL=http://localhost:8080 E2E_PROD_BASE_URL=<專用 e2e 環境的網址
 E2E_PROD_BASE_URL=<專用 e2e 環境的網址> E2E_MAILPIT_URL=<該環境的 Mailpit 網址> npx playwright test --project production
 # 正式模式包含情境一（production-retail.spec.ts，零售公司一個月的進銷存）、
 # 情境二（production-manufacturing.spec.ts，製造公司：兩階 BOM、MRP 轉單、工單、委外、出貨、含工費的成本結算）、
-# 會計情境（production-accounting.spec.ts）與年結（production-accounting-year.spec.ts）
+# 會計情境（production-accounting.spec.ts）、年結（production-accounting-year.spec.ts）
+# 與電子發票情境（production-einvoice.spec.ts，另需 E2E_ECPAY_STUB_URL，見下方說明）
 
 # 全庫文字檢查：參考專案名稱與簡體字
 uv run --with opencc-python-reimplemented python scripts/check_repo_text.py
@@ -695,6 +755,8 @@ Playwright 測試位於 `frontend/e2e/`。每個測試都使用全新的瀏覽�
 正式模式的測試在 `frontend/e2e/production*.spec.ts`（Playwright 專案 `production`），透過 Mailpit search API（`{E2E_MAILPIT_URL}/api/v1/search`）收驗證信與邀請信；寄信前先記下收件人既有的信件，只認新寄來的那封，不比較時間。
 
 正式模式的測試會在目標資料庫留下測試帳號與公司（註冊、建公司、過帳、結帳、標記 401 已申報），所以 `E2E_PROD_BASE_URL` 與 `E2E_MAILPIT_URL` 沒有預設值。`production` 專案先跑只讀的檢查專案 `production-target`（`frontend/e2e/production.target.ts`）：兩個網址都要明確設定、`/api/health` 是正式模式（`mode` 為 `production`）且 `worker_ok` 為 `true`、Mailpit API 有回應，任何一項不符就失敗，所有正式模式的測試都不執行（不會寫入任何資料）。這個檢查分不出日常使用的環境和專用的測試環境（兩者都是正式模式、都有 worker），所以兩個網址請指向專用的 e2e 環境（全新的資料庫加上它自己的 Mailpit），不要指向 docker compose 的正式模式：那是你平常使用的資料。`--project chromium` 不會觸發這個檢查。
+
+電子發票情境（`frontend/e2e/production-einvoice.spec.ts`）只對專用的 e2e 環境執行，絕對不要指向你平常使用的 docker compose 環境（18080、18081、8025 那一套）。做法：綠界測試替身在主機上以 `uv run python -m src.modules.einvoice.providers.ecpay.stub_server --host 127.0.0.1 --port 18290` 啟動，或以獨立的 `docker compose -f docker-compose.einvoice-e2e.yaml up -d --build` 啟動；e2e 的後端與 worker 照下方開發者備註跑在另外的埠、連全新的資料庫，並設 `EINVOICE__ECPAY_BASE_URL_OVERRIDE=http://127.0.0.1:18290`；再以 `E2E_ECPAY_STUB_URL=http://127.0.0.1:18290` 指定替身（沒有預設值、只能是 `localhost` 或 `127.0.0.1`、格式不對時說明原因；沒設時整個檔案略過）。建立公司後、寫入其他資料前，先確認後端的 `GET /api/v1/einvoice/settings` 回 `stub: true`，連的不是替身就失敗（電子發票設定屬於公司，所以帳號與公司這兩筆要先建立）。
 
 正式模式的測試內容：
 
@@ -726,10 +788,22 @@ Playwright 測試位於 `frontend/e2e/`。每個測試都使用全新的瀏覽�
 5. 390px 手機寬度登錄房租（含稅 21,000、發票號碼、從銀行付、拍照附件），畫面不左右捲動、不出現借貸字詞
 6. 月結頁列出還沒處理的成本結算，依「去處理」完成成本結算、勾選其他提醒後結帳；之後補一張這個月的進貨單看到「… 月已經結帳（…）。要補 … 月的單據，請聯絡老闆重新開啟 … 月」
 7. 記帳士登入，客戶清單列出待確認傳票、銀行未對 0、已結帳的月份與 401 截止日；整批確認傳票，把房租那張費用「調整」為修繕費並填原因，原傳票顯示已調整的人、時間與原因
-8. 營業稅頁的銷項步驟顯示電子發票模組未啟用的說明，進項、差異、計算有數字；下載 401 申報書與媒體檔，標記已申報後出現營業稅結轉傳票
+8. 營業稅頁的銷項步驟改由電子發票提供（這家公司還沒啟用電子發票，沒有開出的發票），進項、差異、計算有數字；下載 401 申報書與媒體檔，標記已申報後出現營業稅結轉傳票
 9. 試算表、損益表、資產負債表平衡；下載日記簿 Excel、傳票明細 CSV 與總分類帳 PDF
 
 年結在 `frontend/e2e/production-accounting-year.spec.ts`：以 API 準備開帳日 2025-01-01、沒有期初餘額的公司，逐月成本結算與月結 12 個月；在介面從年結的「決算調整」步驟到新增傳票頁（期別 `202513`，日期固定是 2025-12-31）記一張折舊，走完年結四步，下載年度封存包，年度封存清單顯示保存年限。
+
+電子發票情境在 `frontend/e2e/production-einvoice.spec.ts`（需要 worker-prod 與綠界測試替身），九個步驟依序共用同一家零售公司；帳號、公司、商品、庫存與訂單走 API 準備：
+
+1. 設定精靈：老闆填賣方資料、替身的測試金鑰並測試連線、同步字軌（字軌頁列出 `ST` 區間與剩餘號碼）、試開 B2C 與 B2B 並作廢（看到「這張是測試發票，不會列入營業稅」）、填正式金鑰並測試連線、確認後啟用
+2. 兩張消費者訂單（手機條碼、捐贈碼）出貨，發票清單各出現一張「已開立」，明細的載具顯示 `/AB•••••`
+3. 有統編的訂單出貨，發票明細下載證明聯得到 PDF
+4. 通路發票模式把蝦皮設為「蝦皮代收轉付」，以撥款資料 API 寫入上個月的月結對帳單並確認入帳，「需要處理」出現「通路彙總發票草稿 … 元等待確認」，明細是統編 56801904，補上買方名稱與地址後確認開立，變成「已開立」
+5. momo 商店的通路帳號預設由 momo 開立：通路發票模式頁與 `GET /einvoice/responsibility` 顯示「由momo開立，不需要你開」（通路訂單要等子專案 5 的通路串接才有建立的入口，出貨單畫面的部分屆時補上）
+6. 部分退回開出折讓單；另一張同一期整筆退回，原發票「已作廢」
+7. 把替身切到斷線（`down`，HTTP 503）後出貨：發票是「處理中」並說明「已經送到綠界，但沒有收到確定的回應；系統會先查詢是否已完成，再決定是否重送」；切回 `ok` 後不用任何操作，背景查詢後開出（約一到兩分鐘）
+8. 會計開啟本期營業稅頁：銷項那一步的「銷項稅額 X 元；使用發票 N 份、作廢 M 張」中稅額大於 0、使用至少 7 份、作廢 1 張；「減：退回及折讓」是銷售額 100、稅額 5（畫面與 `GET /accounting/vat-periods/{期別}` 相同）；點「看這一期開出的發票」進入當期的發票清單
+9. 以 API 匯入含發票號碼的門市銷售檔，發票清單查得到那些號碼、狀態「已登錄」
 
 每次執行都用新的 email、公司名稱與統一編號，可以重複執行。註冊、驗證、登入、以邀請建立帳號這類沒有工作階段的請求，每個 IP 每分鐘最多 30 次；`production.spec.ts` 一次完整執行約 23 次（後五個測試共用同一組帳號），會計情境約 7 次、年結約 3 次。短時間內連續重跑碰到這種 429（`rate_limit`）時，測試的 API 步驟會依 `Retry-After` 等待後重試，其他 429 直接讓測試失敗；若仍被擋，等一分鐘再跑即可。要在本機立刻清掉節流計數，可以刪除正式模式資料庫中的計數（只限本機的 `erpcrm_prod`，不要對真正上線的資料庫這樣做）：
 
@@ -737,7 +811,7 @@ Playwright 測試位於 `frontend/e2e/`。每個測試都使用全新的瀏覽�
 docker compose exec db sh -c 'psql -U "$POSTGRES_USER" -d erpcrm_prod -c "DELETE FROM login_attempt"'
 ```
 
-開發者備註：要在 git worktree 驗證某個分支、又不想重建正在使用的容器時，也可以在主機上直接啟動分支的程式：建立全新的資料庫並以 `./scripts/migrate.sh up` 套用 migration，用 `uv run uvicorn main:app` 與 `uv run python -m src.worker` 啟動後端與 worker（正式模式另設 `APP__*`、`MAIL__*`，寄到自己另開的 Mailpit），前端 `npm run build` 後用 `npx vite preview --config <只設定 preview.proxy 把 /api 轉到該後端的設定檔>`，再以 `E2E_BASE_URL`、`E2E_PROD_BASE_URL`、`E2E_MAILPIT_URL` 指過去。模擬模式的端對端測試照上面用 docker compose 即可；正式模式的端對端測試會寫入資料，請用這種專用環境，不要對 docker compose 的正式模式執行。
+開發者備註：要在 git worktree 驗證某個分支、又不想重建正在使用的容器時，也可以在主機上直接啟動分支的程式：建立全新的資料庫並以 `./scripts/migrate.sh up` 套用 migration，用 `uv run uvicorn main:app` 與 `uv run python -m src.worker` 啟動後端與 worker（正式模式另設 `APP__*`、`MAIL__*`，寄到自己另開的 Mailpit），前端 `npm run build` 後用 `npx vite preview --config <只設定 preview.proxy 把 /api 轉到該後端的設定檔>`，再以 `E2E_BASE_URL`、`E2E_PROD_BASE_URL`、`E2E_MAILPIT_URL` 指過去。這時 uvicorn 要加 `--no-proxy-headers`：vite preview 會原樣轉送 `X-Forwarded-For`，而 uvicorn 預設信任來自 127.0.0.1 的這個標頭，偽造 IP 的測試就會失敗。電子發票情境另在主機上啟動綠界替身（見上方說明），後端與 worker 都設 `EINVOICE__ECPAY_BASE_URL_OVERRIDE`，並以 `E2E_ECPAY_STUB_URL` 指過去。模擬模式的端對端測試照上面用 docker compose 即可；正式模式的端對端測試會寫入資料，請用這種專用環境，不要對 docker compose 的正式模式執行。
 
 ## 備份與還原
 

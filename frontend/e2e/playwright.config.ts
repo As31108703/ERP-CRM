@@ -12,8 +12,9 @@ const here = fileURLToPath(new URL(".", import.meta.url));
  * - `chromium`：模擬模式（E2E_BASE_URL），`production*.spec.ts` 以外的全部測試；
  * - `production`：正式模式（E2E_PROD_BASE_URL，沒有預設值），`production*.spec.ts`
  *   （地基的 `production.spec.ts`、進銷存情境一 `production-retail.spec.ts`、製造情境二
- *   `production-manufacturing.spec.ts`、會計情境 `production-accounting.spec.ts` 與年結
- *   `production-accounting-year.spec.ts`），
+ *   `production-manufacturing.spec.ts`、會計情境 `production-accounting.spec.ts`、年結
+ *   `production-accounting-year.spec.ts` 與電子發票情境 `production-einvoice.spec.ts`；後者另需
+ *   綠界測試替身與 E2E_ECPAY_STUB_URL，沒設時略過），
  *   需要 `docker-compose.production.yaml` 起來的 frontend-prod、backend-prod、worker-prod 與 Mailpit
  *   （Mailpit API 以 E2E_MAILPIT_URL 指定，沒有預設值）。
  *   正式模式的測試會寫入目標資料庫，所以先跑 setup 專案 `production-target`（`production.target.ts`）：

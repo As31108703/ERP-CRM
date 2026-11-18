@@ -96,20 +96,25 @@ describe("einvoice manual issue", () => {
     await wrapper.get("[data-testid=einv-buyer-b2c]").setValue(true);
     await settle();
     (wrapper.get("[data-testid=einv-consumer]").element as HTMLDetailsElement).open = true;
-    // 捐贈碼：合法後馬上改成不合法
+    // 每一半的結束點都用「另一欄」的合法輸入：同一欄再輸入本來就會清掉該欄先前的計時器，
+    // 驗不到「改成不合法或清空時取消」（T14 re-review N-2）。計時器依排定先後觸發，結束點送出時，
+    // 前面沒取消的計時器一定已經送出了。
+    const verified = () => callsTo(fetchMock, `${API}/verify`).map((c) => (bodyOf(c) as { code: string }).code);
+    // 捐贈碼：合法後馬上改成不合法；結束點是手機條碼
     const love = wrapper.get("[data-testid=einv-consumer-love]");
     await love.setValue("1234567");
     await love.setValue("12");
-    // 手機條碼：合法後馬上把類別改回「不用載具」
     await wrapper.get("[data-testid=einv-consumer-carrier-type]").setValue("3J0002");
     await settle();
+    await wrapper.get("[data-testid=einv-consumer-barcode]").setValue("/XYZ9876");
+    await waitFor(() => verified().length > 0);
+    expect(verified()).toEqual(["/XYZ9876"]);
+    // 手機條碼：合法後馬上把類別改回「不用載具」；結束點是捐贈碼
     await wrapper.get("[data-testid=einv-consumer-barcode]").setValue("/ABC1234");
     await wrapper.get("[data-testid=einv-consumer-carrier-type]").setValue("");
-    // 再等一次合法輸入真的送出，用它確認前面兩個計時器都已經過了
     await love.setValue("7654321");
-    // 計時器依排定先後觸發：最後這次送出時，前面兩個（若沒取消）一定已經送出了
-    await waitFor(() => callsTo(fetchMock, `${API}/verify`).length > 0);
-    expect(callsTo(fetchMock, `${API}/verify`).map((c) => bodyOf(c))).toEqual([{ kind: "love_code", code: "7654321" }]);
+    await waitFor(() => verified().length > 1);
+    expect(verified()).toEqual(["/XYZ9876", "7654321"]);
   });
 
   it("citizen certificate uses backend pattern and is not verified", async () => {
