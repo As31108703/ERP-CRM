@@ -168,6 +168,31 @@ CASES = [
         id="store_sale",
     ),
     pytest.param(
+        rules.STORE_SALE,
+        {
+            "warehouse_id": str(uuid.uuid4()),
+            "business_date": "2026-11-05",
+            "gross_by_tax": {"taxable": 21000, "zero_rated": 0, "exempt": 0},
+            "tax_by_tax": {"taxable": 1000, "zero_rated": 0, "exempt": 0},
+            "invoice_nos": ["AB00000001", "AB00000002", "AB00000003"],
+            # 收銀機標示作廢的發票不算筆數（子專案 4 裁定 R-33）
+            "voided_invoice_nos": ["AB00000002"],
+            "payments": {"cash": 15000, "card": 6000, "other": 0},
+            "returns_total": 0,
+        },
+        "SS-202611-0002",
+        {"warehouse": "中山店"},
+        [
+            ("card_receivable", 6000, 0),
+            ("cash", 15000, 0),
+            ("output_vat", 0, 1000),
+            ("sales_revenue", 0, 20000),
+        ],
+        "中山店 11/5 門市銷售 2 筆：收現金 15,000 元、信用卡 6,000 元，銷貨收入 20,000 元，"
+        "銷項稅額 1,000 元",
+        id="store_sale_voided_invoice",
+    ),
+    pytest.param(
         rules.SALES_RETURN,
         _shipment(
             shipment_id=str(SHIPMENT),

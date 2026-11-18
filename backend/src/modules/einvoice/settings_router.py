@@ -22,7 +22,9 @@
 - `GET /api/v1/einvoice/backlog?limit=&requests_cursor=&invoices_cursor=` →
   `{pending_requests: [{request_id, kind, source_doc_no, total, occurred_at}], held_invoices:
   [{invoice_id, source_doc_no, total_amount, held_reason}], pending_requests_next_cursor,
-  held_invoices_next_cursor}`。
+  held_invoices_next_cursor, store_sales: [{store_sale_id, doc_no, business_date, invoice_count}]}`
+  （`store_sales` 是還沒登錄發票的門市銷售單，Task 10；補登見 `router` 的
+  `POST /backlog/store-sales`）。
 - `POST /api/v1/einvoice/backlog/release {request_ids, invoice_ids}`（`einvoice.backlog.release`）
   → `result` 是處理的筆數；設定不是 `live` 409 `einvoice_not_live`。
 

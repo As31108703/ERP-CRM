@@ -39,6 +39,14 @@
   `allowance_void_unconfirmed`（`einvoice:void`；不是那個狀態 409 `allowance_status`）。
 以上帶發票或折讓 id 的命令都要 `If-Match-Record`。
 
+外部發票登錄（Task 10；`einvoice:register_external`，規則見 `external`、`backlog`）：
+- `POST /api/v1/einvoice/external {invoice_no, invoice_date, external_kind, tax_type, total, net?,
+  tax?, buyer_tax_id?, voided?, customs_clearance_mark?, zero_tax_reason?, reminder_id?}`
+  （`einvoice.external.register`）→ `{result: 發票 id}`；同號碼已登錄 409 `invoice_no_taken`。
+- `POST /api/v1/einvoice/backlog/store-sales {store_sale_ids}`
+  （`einvoice.backlog.register_store_sales`）→ `result` 是補登的張數。
+- CSV 匯入走共用的匯入框架（種類 `einvoice_external`，`/api/v1/imports/einvoice_external/…`）。
+
 讀取（Task 7，`views`）：
 - `GET /api/v1/einvoice/invoices?period=&status=&kind=&origin=&q=&cursor=&limit=` → `{items,
   next_cursor}`；`GET …/invoices/{id}` → 明細（另一家公司的 id 404 `doc_missing`）。
@@ -57,7 +65,18 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 
 from src.core.problem import Problem, ensure
-from src.modules.einvoice import adjust, allowances, api, drafts, issuing, manual, views, voiding
+from src.modules.einvoice import (
+    adjust,
+    allowances,
+    api,
+    backlog,
+    drafts,
+    external,
+    issuing,
+    manual,
+    views,
+    voiding,
+)
 from src.modules.einvoice.entity import EinvoiceAllowanceRow, EinvoiceRow
 from src.modules.einvoice.periods import TAIPEI, taipei_date
 from src.platform import audit, commands
@@ -550,3 +569,41 @@ def verify(
     ):
         raise _invalid("請送出要驗證的種類與號碼")
     return views.verify(ctx, kind, code.strip())
+
+
+# --- 外部發票登錄（Task 10）-----------------------------------------------------------------
+
+REGISTER_EXTERNAL = "einvoice:register_external"
+EXTERNAL_REGISTER = "einvoice.external.register"
+BACKLOG_STORE_SALES = "einvoice.backlog.register_store_sales"
+
+commands.register_production(
+    MODULE,
+    Command(EXTERNAL_REGISTER, REGISTER_EXTERNAL, "create", label="登錄外部發票"),
+    Command(BACKLOG_STORE_SALES, REGISTER_EXTERNAL, "create", label="補登門市銷售發票"),
+)
+
+
+def _add_simple(
+    path: str, action: str, fn: Callable[[CommandContext, dict[str, Any]], str]
+) -> None:
+    def endpoint(
+        request: Request,
+        raw: bytes = Depends(raw_body),
+        pipeline: CommandPipeline = Depends(get_pipeline),
+    ) -> MutationResponse:
+        def handler(ctx: CommandContext, body: dict[str, Any]) -> str:
+            _company(ctx)
+            return fn(ctx, body)
+
+        return pipeline.mutate(request, raw, action=action, handler=handler, module=MODULE)
+
+    router.add_api_route(path, endpoint, methods=["POST"], name=action)
+
+
+def _register_store_sales(ctx: CommandContext, body: dict[str, Any]) -> str:
+    return str(backlog.register_store_sales(ctx, body))
+
+
+_add_simple("/external", EXTERNAL_REGISTER, external.register_manual)
+_add_simple("/backlog/store-sales", BACKLOG_STORE_SALES, _register_store_sales)

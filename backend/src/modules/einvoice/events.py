@@ -13,6 +13,10 @@
   invoice_period, issued_on, period（折讓日所屬期別）, tax_type, amount, tax_amount}`，
   `doc = DocRef("einvoice_allowance", id, allowance_number)`，`occurred_on` 是折讓日。
 - `allowance.voided`：`{schema: 1, allowance_id}`，`occurred_on` 是折讓作廢日。
+- `invoice.registered`（Task 10 外部發票登錄）：`invoice.issued` 的鍵（`origin = "external"`）
+  加 `external_kind`、`voided`，`occurred_on` 是發票日期。
+- `invoice.registration_withdrawn`（門市銷售單作廢，撤回它登錄的外部發票）：`{schema: 1,
+  invoice_id, number, source_id}`，`occurred_on` 是撤回日。
 日期一律是臺灣日期。
 """
 
@@ -30,6 +34,8 @@ INVOICE_VOIDED = "invoice.voided"
 INVOICE_CANCELLED = "invoice.cancelled"
 ALLOWANCE_ISSUED = "allowance.issued"
 ALLOWANCE_VOIDED = "allowance.voided"
+INVOICE_REGISTERED = "invoice.registered"
+REGISTRATION_WITHDRAWN = "invoice.registration_withdrawn"
 DOC_KIND = "einvoice"
 ALLOWANCE_DOC_KIND = "einvoice_allowance"
 
@@ -74,6 +80,37 @@ def emit_issued(ctx: CommandContext, inv: EinvoiceRow) -> int:
         DocRef(DOC_KIND, inv.id, inv.number),
         issued_payload(inv),
         occurred_on=taipei_date(inv.issued_at),
+    )
+
+
+def emit_registered(ctx: CommandContext, inv: EinvoiceRow) -> int:
+    assert inv.issued_at is not None
+    payload = {
+        **issued_payload(inv),
+        "external_kind": inv.external_kind,
+        "voided": inv.status == "voided",
+    }
+    return events.emit(
+        ctx,
+        INVOICE_REGISTERED,
+        DocRef(DOC_KIND, inv.id, inv.number),
+        payload,
+        occurred_on=taipei_date(inv.issued_at),
+    )
+
+
+def emit_registration_withdrawn(ctx: CommandContext, inv: EinvoiceRow, withdrawn_on: date) -> int:
+    return events.emit(
+        ctx,
+        REGISTRATION_WITHDRAWN,
+        DocRef(DOC_KIND, inv.id, inv.number),
+        {
+            "schema": 1,
+            "invoice_id": str(inv.id),
+            "number": inv.number,
+            "source_id": _text(inv.source_id),
+        },
+        occurred_on=withdrawn_on,
     )
 
 
