@@ -5,9 +5,10 @@
 - **銷項**：一律呼叫已註冊來源的 `period_summary(db, company_id, period)`（`output_sources`）。
   `external_by_kind` 只是明細說明，不加進任何列（外部登錄的發票已經計入各欄）。B2C 的未稅與稅額取
   彙總逐張計算的值（`B2C_BASIS = "per_invoice"`，待查證 5 確定後只改這個常數）。另逐頁讀
-  `period_details` 核對：明細有資料而且應稅稅額合計和彙總不同時加提醒。沒有註冊來源時
+  `period_details` 核對：明細有資料而且應稅稅額合計和彙總不同時加提醒。來源以
+  `output_sources.for_company` 取得；沒有註冊來源、或來源不適用這家公司（沒有啟用電子發票）時
   `source_registered = False`、銷項各列為 0，提醒「電子發票模組未啟用…」，其他步驟照常。
-  `101 = 銷項稅額 − 退回折讓稅額`。
+  `101 = 銷項稅額 − 退回折讓稅額`。來源提供 `filing_warnings` 時，它回的句子加進「銷項」的提醒。
 - **進項**：本期（`vat_period`）有效的 `acc_input_doc`。扣抵代號 1 進貨及費用、2 固定資產；
   3、4 不得扣抵（列在 `non_deductible`，不計入 107）。依 401 的憑證類別彙總：格式 21 統一發票
   扣抵聯、25 三聯式收銀機發票扣抵聯及一般稅額計算之電子發票、22 載有稅額之其他憑證、23／24
@@ -388,7 +389,7 @@ def _carry_in(db: Session, company_id: uuid.UUID, period: str, given: int | None
 
 def live_output_tax(db: Session, company_id: uuid.UUID, period: str) -> int | None:
     """已註冊來源時即時的 101（準備後的變動檢查）；沒有來源時 None。"""
-    source = output_sources.current()
+    source = output_sources.for_company(db, company_id)
     if source is None:
         return None
     return output_rows(source.period_summary(db, company_id, period))[1]
@@ -421,7 +422,7 @@ def refund_limit(rows: list[dict[str, Any]], inputs: dict[str, Any]) -> int:
 def compute(
     db: Session, company_id: uuid.UUID, period: str, *, carry_forward_in: int | None = None
 ) -> VatResult:
-    source = output_sources.current()
+    source = output_sources.for_company(db, company_id)
     summary = (
         source.period_summary(db, company_id, period)
         if source is not None
@@ -457,6 +458,9 @@ def compute(
         result.notice("output", NO_SOURCE_NOTICE)
     else:
         _check_details(result, source, db, company_id, period)
+        warnings = getattr(source, "filing_warnings", None)
+        for text_ in warnings(db, company_id, period) if warnings is not None else []:
+            result.notice("output", text_)
     for item in excluded:
         result.notice(
             "input",

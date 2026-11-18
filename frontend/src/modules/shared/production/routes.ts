@@ -7,7 +7,7 @@ export interface ErpRoute {
   component: () => Promise<unknown>;
 }
 
-export type ErpGroup = "inventory" | "purchasing" | "sales" | "retail" | "manufacturing" | "costing" | "money" | "accounting";
+export type ErpGroup = "inventory" | "purchasing" | "sales" | "einvoice" | "retail" | "manufacturing" | "costing" | "money" | "accounting";
 
 export interface ErpNavItem {
   key: string;
@@ -103,6 +103,15 @@ export const ERP_ROUTES: ErpRoute[] = [
   { path: "/erp/money/expenses/:id", name: "erp-money-expense", title: "費用", permission: "expense:write", module: "accounting", component: () => import("../../accounting/production/money/ExpensePage.vue") },
   { path: "/erp/money/balances", name: "erp-money-balances", title: "欠款", permission: "arap:read", module: "accounting", component: () => import("../../accounting/production/money/BalancesPage.vue") },
   { path: "/erp/money/checks", name: "erp-money-checks", title: "支票", permission: "arap:read", module: "accounting", component: () => import("../../accounting/production/money/ChecksPage.vue") },
+  // 電子發票（SP4 Task 11）：發票清單與需要處理、發票明細、手動開立
+  { path: "/erp/einvoice/invoices", name: "erp-einv-invoices", title: "發票", permission: "einvoice:read", module: "einvoice", component: () => import("../../einvoice/production/InvoicesPage.vue") },
+  { path: "/erp/einvoice/invoices/:id", name: "erp-einv-invoice", title: "發票", permission: "einvoice:read", module: "einvoice", component: () => import("../../einvoice/production/InvoiceDetailPage.vue") },
+  { path: "/erp/einvoice/issue", name: "erp-einv-issue", title: "手動開立發票", permission: "einvoice:issue", module: "einvoice", component: () => import("../../einvoice/production/ManualIssuePage.vue") },
+  // 電子發票（SP4 Task 14）：設定精靈、字軌、通路發票模式、外部發票
+  { path: "/erp/einvoice/setup", name: "erp-einv-setup", title: "電子發票設定", permission: "einvoice:manage", module: "einvoice", component: () => import("../../einvoice/production/SetupWizard.vue") },
+  { path: "/erp/einvoice/tracks", name: "erp-einv-tracks", title: "字軌", permission: "einvoice:read", module: "einvoice", component: () => import("../../einvoice/production/TracksPage.vue") },
+  { path: "/erp/einvoice/channel-modes", name: "erp-einv-channel-modes", title: "通路發票模式", permission: "einvoice:read", module: "einvoice", component: () => import("../../einvoice/production/ChannelModesPage.vue") },
+  { path: "/erp/einvoice/external", name: "erp-einv-external", title: "外部發票", permission: "einvoice:register_external", module: "einvoice", component: () => import("../../einvoice/production/ExternalPage.vue") },
   // 老闆看板：有 arap:read 就能看（業務也看得到應收、應付兩張；其他數字由後端依 accounting:read 決定給不給）
   { path: "/erp/money/dashboard", name: "erp-money-dashboard", title: "老闆看板", permission: "arap:read", module: "accounting", component: () => import("../../accounting/production/money/DashboardPage.vue") },
 ];
@@ -142,6 +151,13 @@ export const ERP_NAV: ErpNavItem[] = [
   { key: "erp-mfg-mrp", label: "物料需求規劃", to: "/erp/manufacturing/mrp", permission: "manufacturing:read", module: "manufacturing", group: "manufacturing" },
   { key: "erp-mfg-daily-report", label: "生產日報表", to: "/erp/manufacturing/daily-report", permission: "manufacturing:read", module: "manufacturing", group: "manufacturing" },
   { key: "erp-mfg-wip-ledger", label: "在製品明細帳", to: "/erp/manufacturing/wip-ledger", permission: "cost:read", module: "manufacturing", group: "costing" },
+  // 電子發票
+  { key: "erp-einv-invoices", label: "發票", to: "/erp/einvoice/invoices", permission: "einvoice:read", module: "einvoice", group: "einvoice", icon: "services" },
+  { key: "erp-einv-issue", label: "手動開立", to: "/erp/einvoice/issue", permission: "einvoice:issue", module: "einvoice", group: "einvoice", icon: "services" },
+  { key: "erp-einv-external", label: "外部發票", to: "/erp/einvoice/external", permission: "einvoice:register_external", module: "einvoice", group: "einvoice", icon: "services" },
+  { key: "erp-einv-tracks", label: "字軌", to: "/erp/einvoice/tracks", permission: "einvoice:read", module: "einvoice", group: "einvoice", icon: "services" },
+  { key: "erp-einv-channel-modes", label: "通路發票模式", to: "/erp/einvoice/channel-modes", permission: "einvoice:read", module: "einvoice", group: "einvoice", icon: "services", feature: "channel_accounts" },
+  { key: "erp-einv-setup", label: "電子發票設定", to: "/erp/einvoice/setup", permission: "einvoice:manage", module: "einvoice", group: "einvoice", icon: "settings" },
   // 員工每天用的收付款（畫面不出現記帳術語）；頁面由後續任務登記路由
   { key: "erp-money-receipts", label: "收款", to: "/erp/money/receipts", permission: "arap:write", module: "accounting", group: "money", icon: "money" },
   { key: "erp-money-payments", label: "付款", to: "/erp/money/payments", permission: "arap:write", module: "accounting", group: "money", icon: "money" },
@@ -183,6 +199,7 @@ export const ERP_GROUP_LABELS: Record<ErpGroup, ErpGroupInfo> = {
   inventory: { title: "庫存", code: "INV" },
   purchasing: { title: "採購", code: "PUR" },
   sales: { title: "銷售", code: "SAL" },
+  einvoice: { title: "電子發票", code: "EIV" },
   retail: { title: "零售", code: "RTL" },
   manufacturing: { title: "製造", code: "MFG" },
   costing: { title: "成本", code: "CST" },

@@ -228,6 +228,26 @@ def test_categories_recent_first_and_hint(acc_owner: AccUser):
     assert error(res) == (422, "payload_invalid")
 
 
+def test_categories_recent_counts_only_visible_expenses(
+    acc_owner: AccUser, erp_app: TestClient, prod_engine: Engine
+):
+    """沒有 accounting:read 的業務，「最近用過」只算自己建立的費用單：看不出老闆登記過薪資；
+    老闆照舊算全公司的。"""
+    company = acc_owner.books()
+    acc_owner.expense("6111", 42000, description="11 月薪資")
+    acc_owner.expense("6111", 41000, description="10 月薪資")
+    seller = AccUser(erp_app.app, prod_engine, "seller@example.com")
+    add_member(prod_engine, seller, company, "sales")
+    rows = seller.ok(seller.get(EXPENSE_CATEGORIES))
+    assert not any(r["recent"] for r in rows)
+    seller.create_doc(EXPENSES, acc_owner.expense_body("6115", 630))
+    rows = seller.ok(seller.get(EXPENSE_CATEGORIES))
+    assert [r["code"] for r in rows if r["recent"]] == ["6115"]
+    assert rows[0]["code"] == "6115"
+    owner_rows = acc_owner.ok(acc_owner.get(EXPENSE_CATEGORIES))
+    assert [r["code"] for r in owner_rows if r["recent"]] == ["6111", "6115"]
+
+
 def test_category_label_shows_official_name(acc_owner: AccUser):
     """使用者加的細項顯示「店面房租（租金支出）」；沒有製造模組時製造費用科目不能選。"""
     acc_owner.books()

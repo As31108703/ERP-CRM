@@ -287,6 +287,7 @@ dependencies = [
     { name = "cryptography" },
     { name = "dependency-injector" },
     { name = "fastapi", extra = ["standard"] },
+    { name = "httpx" },
     { name = "loguru" },
     { name = "openpyxl" },
     { name = "psycopg", extra = ["binary"] },
@@ -298,7 +299,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "httpx" },
     { name = "pypdf" },
     { name = "pytest" },
     { name = "ruff" },
@@ -311,6 +311,7 @@ requires-dist = [
     { name = "cryptography", specifier = ">=50.0.2" },
     { name = "dependency-injector", specifier = ">=4.44.0" },
     { name = "fastapi", extras = ["standard"], specifier = ">=0.115.6" },
+    { name = "httpx", specifier = ">=0.28.1" },
     { name = "loguru", specifier = ">=0.7.3" },
     { name = "openpyxl", specifier = ">=3.1.5" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2.3" },
@@ -322,7 +323,6 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "httpx", specifier = ">=0.28.1" },
     { name = "pypdf", specifier = ">=5.0" },
     { name = "pytest", specifier = ">=8.0.0" },
     { name = "ruff", specifier = ">=0.9.1" },

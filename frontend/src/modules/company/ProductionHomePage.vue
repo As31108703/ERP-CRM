@@ -7,6 +7,7 @@ import { type DashboardCard, dashboardCards, fetchDashboard } from "../accountin
 import { fetchReminders } from "../accounting/production/components/bookkeeperApi";
 import { inAppPath } from "../accounting/production/components/links";
 import QuestionsPanel from "../accounting/production/QuestionsPanel.vue";
+import EInvoiceHomeCard from "../einvoice/production/EInvoiceHomeCard.vue";
 import { useAuthStore } from "../../stores/auth";
 import { useGuideStore } from "../../stores/guide";
 import { useWorkspaceStore } from "../../stores/workspace";
@@ -20,6 +21,7 @@ import { rolesText, usePermissions } from "./production";
  * 換頁時由提示列（GuideBar）重新讀取引導狀態。
  * 開帳月過完還沒結算時，顯示月底成本結算的提示卡片（只是提示，不列入引導步驟）。
  * 公司啟用會計且有 `arap:read` 時，顯示老闆看板的摘要（每個數字一句後端寫好的話），可以點進看板。
+ * 公司啟用電子發票時，顯示電子發票卡片（尚未開通連到設定精靈，啟用後是發票異常張數）。
  * 公司啟用會計時，待辦列出後端的提醒（例如營業稅截止前 10 天，何時提醒由後端決定）與記帳士的詢問（可以直接回覆）。
  */
 const auth = useAuthStore();
@@ -136,6 +138,7 @@ const shortcuts = computed<Shortcut[]>(() => {
         </li>
       </ul>
     </section>
+    <EInvoiceHomeCard />
     <QuestionsPanel v-if="hasAccounting" />
     <section v-if="dashCards.length" class="ppage__section" data-testid="home-dashboard">
       <div class="ppage__section-head">

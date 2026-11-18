@@ -539,9 +539,10 @@ class CommandPipeline:
 
         `before_lock(company_id)`：在取得公司列鎖之前執行的準備工作（例如解析上傳檔），
         只在正式模式提供。先以不加鎖的唯讀交易確認成員資格（有效角色）、命令權限與模組閘，
-        都通過才呼叫，參數是已驗證的公司 id；鎖內照常重新檢查。不碰業務資料，拋出的 Problem
-        照常回給客戶端；結果由呼叫端自己帶進 handler。同一個 Idempotency-Key 已有收據（重送）時
-        不呼叫（鎖內直接回原本的結果，handler 也不執行）。"""
+        都通過、而且 Idempotency-Key 格式正確（否則 422 key_required）才呼叫，參數是已驗證的
+        公司 id；鎖內照常重新檢查。不碰業務資料，拋出的 Problem 照常回給客戶端；結果由呼叫端
+        自己帶進 handler。同一個 Idempotency-Key 已有收據（重送）時不呼叫（鎖內直接回原本的
+        結果，handler 也不執行）。"""
         settings = _settings(request)
         # 同 preference：關閉的命令在鎖 session 與速率計數之前回 404；模擬模式不檢查
         commands.require_available(settings, action, module, path=commands.route_path(request))
@@ -656,6 +657,10 @@ class CommandPipeline:
         # 鎖外的準備工作（例如解析上傳檔），不佔公司列鎖；先確認成員、權限與模組閘
         if before_lock is not None:
             _precheck_access(request, settings, account, auth_session, company_id, action, module)
+            # 準備工作可能呼叫外部服務（例如加值中心）：沒有合格的 Idempotency-Key 時先擋下，
+            # 不讓一個鎖內才會被拒絕（422 key_required）的請求在外部留下結果
+            key = request.headers.get("idempotency-key", "")
+            ensure(_KEY_RE.fullmatch(key) is not None, 422, "key_required", "請提供操作識別")
             # 重送（已有同一個 Idempotency-Key 的收據）時鎖內直接回原本的結果，不必做準備工作
             if not _has_receipt(request, auth_session, company_id):
                 before_lock(company_id)

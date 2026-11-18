@@ -703,6 +703,53 @@ describe("production guide", () => {
     expect(wrapper.find("[data-testid=cost-close-hint]").exists()).toBe(false);
   });
 
+  /** 開店設定完成、選了「開通電子發票」：賣方資料已填，目前在「填入測試金鑰」。 */
+  function einvoiceGuide(): Guide {
+    return {
+      ...retailGuide(),
+      flow: "einvoice-setup",
+      available_flows: [
+        ...retailGuide().available_flows,
+        { id: "einvoice-setup", title: "開通電子發票", modules: ["einvoice"] },
+      ],
+      steps: [
+        step("workspace", "setup", null, null, true),
+        step("item", "setup", "inventory", "erp-items", true),
+        step("seller", "flow", "einvoice", "erp-einv-setup", true),
+        step("credentials", "flow", "einvoice", "erp-einv-setup", false),
+        step("tracks", "flow", "einvoice", "erp-einv-setup", false),
+        step("trial", "flow", "einvoice", "erp-einv-setup", false),
+        step("live", "flow", "einvoice", "erp-einv-setup", false),
+      ],
+      current: "credentials",
+      setup_total: 2,
+      setup_done: 2,
+      flow_total: 5,
+      flow_done: 1,
+      cost_close_hint: false,
+    };
+  }
+
+  it("einvoice flow links to wizard step", async () => {
+    const { wrapper } = await mountProduction(ProductionHomePage, "/overview");
+    useWorkspaceStore().companyView!.modules = ["inventory", "purchasing", "sales", "retail", "crm", "einvoice"];
+    useGuideStore().guide = einvoiceGuide();
+    await flush();
+    const link = (id: string) => wrapper.get(`[data-testid=guide-step-${id}] [data-testid=guide-step-link]`).attributes("href");
+    // 五步都在電子發票設定精靈完成
+    for (const id of ["seller", "credentials", "tracks", "trial", "live"]) expect(link(id)).toBe("/erp/einvoice/setup");
+    expect(wrapper.get("[data-testid=guide-step-credentials]").attributes("aria-current")).toBe("step");
+    expect(wrapper.get("[data-testid=production-guide]").text()).toContain("新手引導：開通電子發票");
+  });
+
+  it("einvoice guide bar on the wizard page is the current step", async () => {
+    const { wrapper } = await mountProduction(GuideBar, "/erp/einvoice/setup");
+    useGuideStore().guide = einvoiceGuide();
+    await flush();
+    expect(wrapper.get("[data-testid=guide-bar]").text()).toContain("第 2 步／共 5 步：步驟標題-credentials");
+    expect(wrapper.find("[data-testid=guide-return]").exists()).toBe(false);
+  });
+
   /** 啟用會計的零售公司：進銷存設定已完成，目前在會計的「新增第一個銀行帳戶」。 */
   function accountingGuide(): Guide {
     return {

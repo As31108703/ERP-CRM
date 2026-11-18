@@ -70,7 +70,15 @@ def test_cli_create_owner_registers_erp(prod_settings: Settings, prod_engine: En
             text("SELECT opening_date FROM erp_company_setting WHERE company_id = :c"),
             {"c": company_id},
         ).scalar_one_or_none()
-    assert modules == ["inventory", "purchasing", "sales", "retail", "crm", "accounting"]
+    assert modules == [
+        "inventory",
+        "purchasing",
+        "sales",
+        "retail",
+        "crm",
+        "accounting",
+        "einvoice",
+    ]
     assert opening is not None and opening.day == 1
 
 
@@ -89,6 +97,7 @@ def test_bootstrap_registers_everything():
         "manufacturing",
         "crm",
         "accounting",
+        "einvoice",
     ]
 
 

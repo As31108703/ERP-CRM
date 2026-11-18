@@ -1,7 +1,12 @@
 """正式版進銷存測試的共用 fixture：雲端版的正式模式 app（可以建立多家公司）。
 
 每個測試結束、清空資料表之前，執行庫存餘額與異動的一致性檢查（`_ledger_consistent`），
-以及製造計數器與異動的對帳（`_MFG_COUNTERS`、`_MFG_COMPLETED`）。"""
+以及製造計數器與異動的對帳（`_MFG_COUNTERS`、`_MFG_COMPLETED`）。
+
+全域登記處（發票請求處理器、門市發票處理器、401 銷項資料來源、記帳士待辦計數）在每個測試
+前後快照與還原（`_hook_registries`，裁定 R-16）：有些測試清掉登記處後沒有還原，不能讓結果
+依測試順序而定。`without_einvoice_hooks` 讓斷言「沒有處理器時停在 pending」的既有測試在
+電子發票模組登記處理器之後照舊成立。"""
 
 from collections.abc import Callable, Iterator
 
@@ -10,6 +15,9 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
 from sqlmodel import Session
 
+from src.modules.erp import invoice_hooks, store_invoice_hooks
+from src.modules.erp.accounting.vat import output_sources
+from src.modules.erp.accounting.workspace import pending_summary
 from src.modules.erp.inventory import consistency
 from tests.erp.helpers import ErpUser
 from tests.prod_helpers import CLOUD_MAIL, SITE
@@ -18,6 +26,32 @@ from tests.prod_helpers import CLOUD_MAIL, SITE
 @pytest.fixture
 def erp_app(make_prod_client: Callable[..., TestClient]) -> TestClient:
     return make_prod_client(deployment="cloud", mail=CLOUD_MAIL, public_url=SITE)
+
+
+@pytest.fixture(autouse=True)
+def _hook_registries() -> Iterator[None]:
+    """每個測試前後快照並還原全域登記處（裁定 R-16）。"""
+    saved = (
+        list(invoice_hooks._HANDLER),
+        list(store_invoice_hooks._HANDLER),
+        list(output_sources._SOURCE),
+        dict(pending_summary._EXTRAS),
+    )
+    yield
+    invoice_hooks._HANDLER[:] = saved[0]
+    store_invoice_hooks._HANDLER[:] = saved[1]
+    output_sources._SOURCE[:] = saved[2]
+    pending_summary._EXTRAS.clear()
+    pending_summary._EXTRAS.update(saved[3])
+
+
+@pytest.fixture
+def without_einvoice_hooks() -> Iterator[None]:
+    """暫時拿掉電子發票的處理器與「發票異常」待辦計數（結束後由 `_hook_registries` 還原）。"""
+    invoice_hooks.clear()
+    store_invoice_hooks.clear()
+    pending_summary.unregister("einvoice_attention")
+    yield
 
 
 @pytest.fixture

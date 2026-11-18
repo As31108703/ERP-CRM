@@ -4,7 +4,11 @@ import { safeSession } from "../lib/storage";
 export const PENDING_KEY = "erpcrm.pending.v1";
 export const PENDING_BODY_LIMIT = 32_768;
 
-export type MutateMethod = "POST" | "PATCH" | "DELETE";
+/**
+ * `PUT` 只用在存加值中心金鑰（SP4 Task 14）：內容含密鑰，所以不存成 pending（`isValidPending` 不接受
+ * PUT，`savePending` 不會寫進 sessionStorage）；結果不明時請使用者重新輸入一次。
+ */
+export type MutateMethod = "POST" | "PATCH" | "DELETE" | "PUT";
 
 export interface PendingOperation {
   key: string;

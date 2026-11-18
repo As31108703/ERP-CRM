@@ -95,7 +95,12 @@ def test_retail_setup_and_flows(owner: ErpUser):
     assert guide["stage"] == "choose"
     # 含已完成的「建立公司」
     assert (guide["setup_done"], guide["setup_total"]) == (8, 8)
-    assert [f["id"] for f in guide["available_flows"]] == ["retail-store", "customer-order"]
+    # 電子發票的「開通電子發票」流程（子專案 4，裁定 R-19）
+    assert [f["id"] for f in guide["available_flows"]] == [
+        "retail-store",
+        "customer-order",
+        "einvoice-setup",
+    ]
     assert guide["available_flows"][0]["title"] == "完成一次進貨與門市銷售"
 
     guide = _choose(owner, "retail-store")
@@ -237,7 +242,12 @@ def test_simulation_flows_unchanged():
         "case",
         "bom",
     ]
-    assert list(flows.PRODUCTION_FLOWS) == ["retail-store", "customer-order", "work-order"]
+    assert list(flows.PRODUCTION_FLOWS) == [
+        "retail-store",
+        "customer-order",
+        "work-order",
+        "einvoice-setup",
+    ]
     retail = flows.PRODUCTION_FLOWS["retail-store"]
     assert retail.modules == ("inventory", "purchasing", "retail")
     assert retail.setup == ("item", "supplier")

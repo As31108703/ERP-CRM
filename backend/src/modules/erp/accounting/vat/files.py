@@ -120,10 +120,10 @@ def filer(ctx: CommandContext, cycle: str) -> form401.Filer:
 
 
 def _outputs(ctx: CommandContext, period: str) -> list[output_sources.VatDetailRow]:
-    source = output_sources.current()
+    company_id = ctx.require_workspace().id
+    source = output_sources.for_company(ctx.db, company_id)
     if source is None:
         return []
-    company_id = ctx.require_workspace().id
     return output_sources.all_details(source, ctx.db, company_id, period)
 
 

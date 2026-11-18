@@ -12,8 +12,16 @@ from src.platform.permissions import ROLE_PERMISSIONS, known_permissions
 from tests.erp.helpers import ErpUser
 
 NOT_AVAILABLE = "not_available_in_production"
-RETAIL = ["inventory", "purchasing", "sales", "retail", "crm", "accounting"]
-MANUFACTURING = ["inventory", "purchasing", "sales", "manufacturing", "crm", "accounting"]
+RETAIL = ["inventory", "purchasing", "sales", "retail", "crm", "accounting", "einvoice"]
+MANUFACTURING = [
+    "inventory",
+    "purchasing",
+    "sales",
+    "manufacturing",
+    "crm",
+    "accounting",
+    "einvoice",
+]
 
 
 @pytest.fixture
@@ -58,6 +66,7 @@ def test_production_template_modules(make_prod_client, client: TestClient, prod_
         "retail": ["inventory", "sales"],
         "manufacturing": ["inventory", "purchasing"],
         "accounting": ["crm"],
+        "einvoice": ["sales"],
     }
     for item in items.values():
         assert "production_modules" not in item

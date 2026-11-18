@@ -7,12 +7,15 @@ accounting。
 - `invariants=()`：一致性改由各命令自己檢查本次異動，不在每個命令全表掃描。
 - manufacturing 在第二段加入（BOM、工單等都在 `erp.manufacturing`）。
 - accounting 在子專案 3 加入（傳票、應收應付、營業稅等都在 `erp.accounting`）。
+- einvoice 在子專案 4 加入：程式在 `src.modules.einvoice`（細部設計 §5.2 指定的路徑），
+  ModuleSpec 在它自己的 `module` 登錄，這裡匯入它，讓只載入 `erp` 的入口也有登錄。
 """
 
 from typing import Any
 
 from sqlmodel import Session
 
+from src.modules.einvoice import module as _einvoice  # noqa: F401  (登錄 einvoice)
 from src.platform import registry
 from src.platform.registry import ModuleSpec
 

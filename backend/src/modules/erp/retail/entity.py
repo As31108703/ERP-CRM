@@ -76,6 +76,10 @@ class StoreSaleRow(DocHeader, table=True):
     invoices_registered: bool = False
     registered_invoice_nos: list[str] = _json_list()
     skipped_invoice_nos: list[str] = _json_list()
+    # 略過的發票號碼 → 原因代碼（門市發票登錄處理器給的，例如 `number_taken`）
+    skipped_invoice_reasons: dict[str, str] = Field(
+        default_factory=dict, sa_column=Column(JSONB, nullable=False)
+    )
     payments: dict[str, int] = Field(default_factory=dict, sa_column=Column(JSONB, nullable=False))
 
 

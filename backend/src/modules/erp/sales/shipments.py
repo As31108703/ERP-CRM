@@ -1164,6 +1164,11 @@ def out(ctx: CommandContext, doc: ShipmentRow) -> dict[str, Any]:
         "payment_terms": doc.payment_terms,
         "invoice_by": doc.invoice_by,
         "channel_order_no": order.channel_order_no if order else None,
+        # 通路帳號與訂單日期（子專案 4 Task 13：前端判斷發票由誰開不必再讀訂單）
+        "channel_account_id": (
+            str(order.channel_account_id) if order and order.channel_account_id else None
+        ),
+        "order_date": order.doc_date.isoformat() if order else None,
         "carrier": doc.carrier,
         "tracking_no": doc.tracking_no,
         "invoice_no": doc.invoice_no,

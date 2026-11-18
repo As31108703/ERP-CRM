@@ -18,7 +18,13 @@
 
 **`VatOutputSource`**：`period_summary(db, company_id, period)`、`period_details(db, company_id,
 period, cursor) -> Page`（`db` 是第一個參數；`period` 是民國年＋期末月，例如 `"11512"`；
-`next_cursor` 為 None 時是最後一頁）。
+`next_cursor` 為 None 時是最後一頁）。來源可以另外提供 `enabled(db, company_id) -> bool`：
+回 False 的公司視同沒有註冊來源（例如公司沒有啟用電子發票模組）。來源也可以提供
+`filing_warnings(db, company_id, period) -> list[str]`：申報前要提醒的事（例如還沒確定有沒有開出的
+發票或折讓），`compute` 放進第 2 步「銷項」的提醒（不擋下準備與申報）。
+
+**呼叫端一律用 `for_company(db, company_id)` 取得來源**（不直接用 `current()`）：註冊是全程式的，
+是否適用是每家公司各自決定。
 """
 
 import uuid
@@ -107,6 +113,18 @@ def register(source: VatOutputSource) -> None:
 
 def current() -> VatOutputSource | None:
     return _SOURCE[0] if _SOURCE else None
+
+
+def for_company(db: Session, company_id: uuid.UUID) -> VatOutputSource | None:
+    """這家公司適用的來源：有註冊、而且來源的 `enabled`（有提供時）對這家公司回 True；
+    否則 None（與沒有註冊來源相同）。"""
+    source = current()
+    if source is None:
+        return None
+    enabled = getattr(source, "enabled", None)
+    if enabled is not None and not enabled(db, company_id):
+        return None
+    return source
 
 
 def clear() -> None:
