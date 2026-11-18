@@ -2,8 +2,9 @@
 
 - `POST /api/v1/channels/imports {file_name, content_base64, channel_account_id?}`
   （`channel_import.upload`，`channels:write`，「上傳平台報表」）：使用者不必先選平台。
-  以管線的 `before_lock` 在公司列鎖之外解碼、辨識（`detect.detect_file`）並以框架的
-  `prepare_upload` 讀檔（裁定 R-3，檔案只傳一次）：
+  以管線的 `before_lock` 在公司列鎖之外解碼（框架的 `decode_content`）、讀檔（`detect.read_report`，
+  有列數上限，超過 422 `payload_invalid`）、辨識（`detect.detect_table`），再以框架的
+  `prepare_upload` 準備批次（裁定 R-3，檔案只傳一次）：
   - 辨識不出 → 422 `file_kind_unknown`；
   - 多個轉接器都認得 → 409 `file_kind_ambiguous`（`detail.candidates`）；
   - 是撥款報表 → 409 `file_is_settlement`。
@@ -12,7 +13,7 @@
   批次讀回）。body 上限沿用框架的 `UPLOAD_BODY_LIMIT`（nginx 的這個路徑放寬到 30m，裁定 R-4）。
 - `GET /api/v1/channels/imports/{batch_id}/summary`（`channels:read`）→ 預檢摘要
   `{batch_id, import_kind, status, label, channel_account: {id, display_name}, headline, sentence,
-  orders: {total, new, existing, status_update, older_skipped, attention}, unparsable_rows,
+  orders: {total, new, existing, status_update, older_skipped, attention, skipped}, unparsable_rows,
   attention_items: [{row_no, external_order_id, code, text: {problem, reason, fix}}],
   previous_upload: {at, by_name} | null, progress: {status, total, done, failed} | null}`。
   別家公司、過期或不是訂單報表的批次 404 `import_batch_missing`。
@@ -21,9 +22,6 @@
 `import.channel_orders_<平台>.*`）；批次明細是框架的 `GET /api/v1/imports/batches/{id}`。
 """
 
-import base64
-import binascii
-import re
 import uuid
 from dataclasses import replace
 from typing import Any
@@ -55,7 +53,6 @@ MODULE = "channels"
 READ = "channels:read"
 UPLOAD = "channel_import.upload"
 UPLOAD_KEYS = frozenset({"file_name", "content_base64", "channel_account_id"})
-_MAX_BASE64 = (reader.MAX_FILE_BYTES + 2) // 3 * 4
 
 commands.register_production(MODULE, Command(UPLOAD, kinds.WRITE, "create", label="上傳平台報表"))
 
@@ -66,29 +63,6 @@ router = APIRouter(
 
 def _invalid(message: str = "參數不符") -> Problem:
     return Problem(422, "payload_invalid", message)
-
-
-def _file_name(value: Any) -> str:
-    if not isinstance(value, str):
-        raise _invalid()
-    name = re.split(r"[\\/]", value)[-1].strip()
-    if not name or len(name) > service.FILE_NAME_MAX:
-        raise _invalid("檔名不符")
-    return name
-
-
-def _decode(value: Any) -> bytes:
-    if not isinstance(value, str):
-        raise _invalid()
-    if len(value) > _MAX_BASE64:
-        raise Problem(413, "file_too_large", "檔案太大，單一檔案最多 20 MB")
-    try:
-        data = base64.b64decode(value, validate=True)
-    except (binascii.Error, ValueError):
-        raise _invalid("檔案內容格式不符") from None
-    if len(data) > reader.MAX_FILE_BYTES:
-        raise Problem(413, "file_too_large", "檔案太大，單一檔案最多 20 MB")
-    return data
 
 
 def _candidate(fk: FileKind) -> dict[str, str]:
@@ -162,9 +136,10 @@ def upload(
         body = parse_body(raw, UPLOAD_BODY_LIMIT)
         if not {"file_name", "content_base64"} <= set(body) <= UPLOAD_KEYS:
             raise _invalid()
-        file_name = _file_name(body["file_name"])
-        data = _decode(body["content_base64"])
-        table = reader.read_table(data, file_name, extensions=detect.EXTENSIONS)
+        file_name = service.clean_file_name(body["file_name"])
+        data = service.decode_content(body["content_base64"])
+        # 讀檔途中就以列數上限中止（與框架的上傳相同），不把超大的檔案整個讀進記憶體
+        table = detect.read_report(data, file_name)
         if not table.rows:
             raise _invalid("檔案沒有任何資料")
         found = detect.detect_table(table, file_name)

@@ -12,8 +12,10 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
 
+from src.core.problem import Problem
 from src.modules.channels import ingest as ingest_module
 from src.modules.channels.adapters.base import FileKind
+from src.modules.channels.imports import commit_job, detect
 from src.modules.channels.imports.commit_job import JOB_KIND
 from src.modules.channels.unified import UnifiedOrder
 from src.platform import jobs
@@ -78,6 +80,7 @@ def test_detect_without_choosing_platform(shop: ChnUser):
         "status_update": 0,
         "older_skipped": 0,
         "attention": 1,
+        "skipped": 0,
     }
     assert summary["unparsable_rows"] == 0
     (item,) = summary["attention_items"]
@@ -277,6 +280,9 @@ def test_skipping_one_row_skips_whole_order(shop: ChnUser):
     batch_id = _upload(shop)["batch_id"]
     # 第 3 列是第一張訂單的第二個商品：略過它，整張訂單都不匯入
     shop.ok(shop.post(f"/api/v1/imports/batches/{batch_id}/skip", {"rows": [3], "skip": True}))
+    summary = shop.import_summary(batch_id)
+    assert summary["orders"]["skipped"] == 1 and summary["orders"]["new"] == 4
+    assert summary["sentence"] == "會新增 4 筆訂單，1 筆需要你處理"
     _confirm(shop, batch_id)
     shop.run_jobs()
     assert _progress(shop, batch_id)["total"] == 4
@@ -287,3 +293,121 @@ def test_skipping_one_row_skips_whole_order(shop: ChnUser):
         )
     }
     assert ORDER_IDS[0] not in ids and len(ids) == 4
+
+
+def _jobs_due(user: ChnUser) -> None:
+    """把失敗的工作改成現在可執行（略過退避等待）。"""
+    with user.engine.begin() as conn:
+        conn.execute(text("UPDATE bg_job SET run_after = now() WHERE kind = :k"), {"k": JOB_KIND})
+
+
+def _outcomes(user: ChnUser, batch_id: str) -> list[tuple[str, str | None]]:
+    rows = user.rows(
+        "SELECT status, outcome FROM channel_import_order WHERE batch_id = :b ORDER BY seq",
+        b=batch_id,
+    )
+    return [(r["status"], r["outcome"]) for r in rows]
+
+
+def test_uploader_removed_still_ingests(shop: ChnUser, erp_app: TestClient, prod_engine: Engine):
+    """修正輪 1 I-1：上傳的人在背景寫入前被移出公司，改以純系統身分寫入。"""
+    clerk = ChnUser(erp_app.app, prod_engine, "clerk@example.com")
+    add_member(prod_engine, clerk, shop.company_id or "", "sales")
+    batch_id = _upload(clerk)["batch_id"]
+    _confirm(clerk, batch_id)
+    with shop.engine.begin() as conn:
+        params = {"c": shop.company_id, "a": str(clerk.account_id)}
+        conn.execute(
+            text("DELETE FROM membership_role WHERE company_id = :c AND account_id = :a"), params
+        )
+        conn.execute(
+            text("DELETE FROM membership WHERE company_id = :c AND account_id = :a"), params
+        )
+    shop.run_jobs()
+    assert _progress(shop, batch_id) == {"status": "done", "total": 5, "done": 5, "failed": 0}
+    assert _count(shop, "sal_order") == 4
+
+
+def test_detection_read_has_row_cap(shop: ChnUser, monkeypatch: pytest.MonkeyPatch):
+    """修正輪 1 I-2：鎖外辨識讀檔時就有列數上限（超過 422，不建立批次）。"""
+    monkeypatch.setattr(detect, "MAX_ROWS", 0)
+    monkeypatch.setattr(detect, "HEADER_SCAN_ROWS", 3)
+    res = shop.upload_report(_file(BIG5), BIG5)
+    assert error(res) == (422, "payload_invalid")
+    assert _count(shop, "imp_batch") == 0
+
+
+def test_replay_after_command_committed(shop: ChnUser, monkeypatch: pytest.MonkeyPatch):
+    """修正輪 1 M-6：命令已提交、作業紀錄還沒寫就當掉 → 重跑時回放收據，不重複寫入。"""
+    batch_id = _upload(shop)["batch_id"]
+    _confirm(shop, batch_id)
+    real = commit_job._record
+    crashed: list[int] = []
+
+    def flaky(engine: Any, batch: Any, seq: int, **kw: Any) -> None:
+        if seq == 3 and kw.get("ok") and not crashed:
+            crashed.append(seq)
+            raise RuntimeError("模擬標記前當掉")
+        real(engine, batch, seq, **kw)
+
+    monkeypatch.setattr(commit_job, "_record", flaky)
+    shop.run_jobs()
+    assert crashed == [3]
+    assert _progress(shop, batch_id)["done"] == 2
+    _jobs_due(shop)
+    shop.run_jobs()
+    assert _progress(shop, batch_id) == {"status": "done", "total": 5, "done": 5, "failed": 0}
+    assert _outcomes(shop, batch_id)[2] == ("done", "replayed")
+    revisions = shop.rows(
+        "SELECT count(*) AS n FROM channel_order_revision WHERE workspace_id = :c",
+        c=shop.company_id,
+    )
+    assert revisions[0]["n"] == 5
+    assert _count(shop, "channel_order") == 5
+
+
+def test_transient_problem_retries(shop: ChnUser, monkeypatch: pytest.MonkeyPatch):
+    """修正輪 1 M-2：死結轉成的 429 讓工作重試，不記成永久失敗。"""
+    batch_id = _upload(shop)["batch_id"]
+    _confirm(shop, batch_id)
+    real = ingest_module.ingest
+    raised: list[str] = []
+
+    def flaky(ctx: CommandContext, order: UnifiedOrder) -> Any:
+        if order.source.external_order_id == ORDER_IDS[1] and not raised:
+            raised.append(order.source.external_order_id)
+            raise Problem(429, "rate_limit", "系統忙碌中")
+        return real(ctx, order)
+
+    monkeypatch.setattr(ingest_module, "ingest", flaky)
+    shop.run_jobs()
+    assert _progress(shop, batch_id)["failed"] == 0
+    _jobs_due(shop)
+    shop.run_jobs()
+    assert _progress(shop, batch_id) == {"status": "done", "total": 5, "done": 5, "failed": 0}
+
+
+def test_last_attempt_finishes_progress(shop: ChnUser, monkeypatch: pytest.MonkeyPatch):
+    """修正輪 1 M-3：最後一次嘗試仍失敗的訂單記為 failed，進度走到 done，不會一直是 running。"""
+    batch_id = _upload(shop)["batch_id"]
+    _confirm(shop, batch_id)
+    real = ingest_module.ingest
+
+    def broken(ctx: CommandContext, order: UnifiedOrder) -> Any:
+        if order.source.external_order_id == ORDER_IDS[2]:
+            raise RuntimeError("程式錯誤")
+        return real(ctx, order)
+
+    monkeypatch.setattr(ingest_module, "ingest", broken)
+    with shop.engine.begin() as conn:
+        conn.execute(text("UPDATE bg_job SET max_attempts = 2 WHERE kind = :k"), {"k": JOB_KIND})
+    shop.run_jobs()
+    assert _progress(shop, batch_id)["status"] == "running"
+    _jobs_due(shop)
+    shop.run_jobs()
+    assert _progress(shop, batch_id) == {"status": "done", "total": 5, "done": 4, "failed": 1}
+    errors = shop.rows(
+        "SELECT error FROM channel_import_order WHERE batch_id = :b AND status = 'failed'",
+        b=batch_id,
+    )
+    assert errors[0]["error"].startswith("RuntimeError")

@@ -54,6 +54,7 @@ from src.modules.channels.imports.commit_job import (
     ChannelImportProgressRow,
     dedup_key,
 )
+from src.modules.channels.imports.detect import MAX_ROWS
 from src.modules.channels.ingest import decide
 from src.modules.channels.unified import RowError, UnifiedOrder
 from src.modules.einvoice.platforms import platform_name
@@ -75,7 +76,6 @@ from src.platform.fileimport.kinds import (
 MODULE = "channels"
 WRITE = "channels:write"
 READ = "channels:read"
-MAX_ROWS = 100000
 KIND_PREFIX = "channel_orders_"
 # 每種訂單報表都有這個欄位鍵：平台訂單編號（分組用）
 ORDER_ID = "order_id"
@@ -191,10 +191,20 @@ def plan_orders(
         if groups
         else {}
     )
+    parsed_orders = {
+        order_id: _parse(adapter, account, group, batch.created_at)
+        for order_id, group in groups.items()
+    }
+    # 整份檔案的貨號一次查完（預檢在公司列鎖內，不逐張查）
+    skus: set[str] = set()
+    for parsed in parsed_orders.values():
+        if isinstance(parsed, UnifiedOrder):
+            skus |= matching.skus_of(parsed)
+    found = matching.find_items(ctx, skus)
     plans: list[OrderPlan] = []
     for order_id, group in groups.items():
         row_nos = [r[0] for r in group]
-        parsed = _parse(adapter, account, group, batch.created_at)
+        parsed = parsed_orders[order_id]
         if isinstance(parsed, RowError):
             plans.append(
                 OrderPlan(
@@ -206,17 +216,17 @@ def plan_orders(
         if account.archived_at is not None:
             plans.append(OrderPlan(row_nos, order_id, "error", "record_archived", base, None))
             continue
-        plans.append(_classify(ctx, row_nos, order_id, parsed, existing.get(order_id), base))
+        plans.append(_classify(row_nos, order_id, parsed, existing.get(order_id), base, found))
     return plans
 
 
 def _classify(
-    ctx: CommandContext,
     row_nos: list[int],
     order_id: str,
     order: UnifiedOrder,
     row: ChannelOrderRow | None,
     base: dict[str, Any],
+    found: dict[str, Any],
 ) -> OrderPlan:
     if row is not None:
         decided = decide(row, order)
@@ -233,7 +243,7 @@ def _classify(
     if order.status == "unknown" and status_changed:
         params = {**base, **flags, "status_raw": order.status_raw or ""}
         return OrderPlan(row_nos, order_id, "warning", "unknown_status", params, order)
-    problems = matching.match_lines(ctx, order) if creating else []
+    problems = matching.problems_of(order, found) if creating else []
     if problems:
         first = problems[0]
         params = {**base, **flags, "sku": None, "name": "", **first.params}
@@ -376,6 +386,11 @@ def _text(
     return AttentionText(message(k, code, params), ERROR_REASON, ERROR_FIX)
 
 
+def _order_id(r: ImpRowRow) -> str:
+    params = r.params or {}
+    return str((r.values or {}).get(ORDER_ID) or params.get("external_order_id") or "").strip()
+
+
 def summary_out(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> dict[str, Any]:
     _adapter, fk = _orders_file_kind(k)
     account = load_account(ctx.db, batch.company_id, batch.params.get("channel_account_id"))
@@ -385,19 +400,24 @@ def summary_out(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> dict[
         ).all()
     )
     counts = dict.fromkeys(
-        ("total", "new", "existing", "status_update", "older_skipped", "attention"), 0
+        ("total", "new", "existing", "status_update", "older_skipped", "attention", "skipped"), 0
     )
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
+    # 任何一列被略過的訂單：確認時整張不匯入，不算新增、已存在或需要處理
+    skipped = {_order_id(r) for r in rows if r.skipped and _order_id(r)}
     for r in rows:
         params = r.params or {}
-        order_id = str((r.values or {}).get(ORDER_ID) or params.get("external_order_id") or "")
+        order_id = _order_id(r)
         if r.code == SAME_ORDER or r.level is None:
             continue
         if order_id and order_id in seen:
             continue
         seen.add(order_id)
         counts["total"] += 1
+        if r.skipped or (order_id and order_id in skipped):
+            counts["skipped"] += 1
+            continue
         existing = (
             r.level == "existing"
             or r.code in ("status_update", "content_update")
@@ -413,7 +433,7 @@ def summary_out(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> dict[
             counts["status_update"] += 1
         if r.code == "older_skipped":
             counts["older_skipped"] += 1
-        if r.level in ("warning", "error") and not r.skipped:
+        if r.level in ("warning", "error"):
             counts["attention"] += 1
             code = r.code or "order_invalid"
             items.append(
@@ -442,8 +462,7 @@ def summary_out(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> dict[
         | {"total": counts["total"]},
         "unparsable_rows": sum(1 for r in rows if r.level == "error" and not r.skipped),
         "attention_items": items,
-        # 框架批次輸出的同一個查詢（同一份檔案 sha256 的上一次上傳）
-        "previous_upload": service._previous_upload(ctx.db, batch),
+        "previous_upload": service.previous_upload(ctx.db, batch),
         "progress": (
             {
                 "status": progress.status,

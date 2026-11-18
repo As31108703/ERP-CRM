@@ -396,7 +396,8 @@ def _require_open(batch: ImpBatchRow) -> None:
         raise Problem(409, "import_committed", "這批資料已經匯入，不能再修改或重複匯入")
 
 
-def _file_name(value: Any) -> str:
+def clean_file_name(value: Any) -> str:
+    """上傳的檔名：去掉路徑，空白、超過 255 字或含控制字元 422。"""
     if not isinstance(value, str):
         raise _payload_invalid()
     name = re.split(r"[\\/]", value)[-1].strip()
@@ -405,7 +406,8 @@ def _file_name(value: Any) -> str:
     return name
 
 
-def _decode_content(value: Any) -> bytes:
+def decode_content(value: Any) -> bytes:
+    """base64 內容解碼；超過 20 MB 413 `file_too_large`，格式不符 422。"""
     if not isinstance(value, str):
         raise _payload_invalid()
     if len(value) > _MAX_BASE64:
@@ -452,8 +454,8 @@ def prepare_upload(k: ImportKind, body: dict[str, Any]) -> PreparedUpload:
         "payload_invalid",
         "參數不符",
     )
-    file_name = _file_name(body["file_name"])
-    data = _decode_content(body["content_base64"])
+    file_name = clean_file_name(body["file_name"])
+    data = decode_content(body["content_base64"])
     raw_params = body.get("params", {})
     if not isinstance(raw_params, dict):
         raise _payload_invalid()
@@ -670,7 +672,8 @@ def confirm(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> str:
 # --- 讀取 ------------------------------------------------------------------------------
 
 
-def _previous_upload(db: Session, batch: ImpBatchRow) -> dict[str, Any] | None:
+def previous_upload(db: Session, batch: ImpBatchRow) -> dict[str, Any] | None:
+    """同一家公司、同一份檔案（sha256）較早的一次上傳 `{at, by_name}`；沒有時 None。"""
     prior = db.exec(
         select(ImpBatchRow.created_at, AccountRow.display_name)
         .join(AccountRow, col(AccountRow.id) == col(ImpBatchRow.created_by), isouter=True)
@@ -739,7 +742,7 @@ def batch_out(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> dict[st
             if r.skipped or r.level not in (None, "ok")
         ],
         "params": batch.params,
-        "previous_upload": _previous_upload(ctx.db, batch),
+        "previous_upload": previous_upload(ctx.db, batch),
         "created_at": batch.created_at.isoformat(),
         "expires_at": (
             None if batch.status == COMMITTED else (batch.created_at + RETENTION).isoformat()

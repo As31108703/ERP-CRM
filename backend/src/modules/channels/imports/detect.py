@@ -26,8 +26,10 @@ from src.modules.erp.sales.channel_entity import ChannelAccountRow
 from src.modules.erp.sales.channels import KIND_LABELS
 from src.platform.context import CommandContext
 from src.platform.fileimport import reader
-from src.platform.fileimport.header import find_header_row
+from src.platform.fileimport.header import HEADER_SCAN_ROWS, find_header_row
 
+# 每份平台訂單報表的資料列上限（與匯入種類的 `max_rows` 相同）
+MAX_ROWS = 100000
 # 平台報表接受的副檔名（與檔案匯入框架的預設相同）
 EXTENSIONS = reader.DEFAULT_EXTENSIONS
 
@@ -49,9 +51,16 @@ def detect_table(table: reader.Table, file_name: str) -> DetectResult:
     return DetectResult(candidates, headers, header_row)
 
 
+def read_report(data: bytes, file_name: str) -> reader.Table:
+    """讀出平台報表；非空白列超過 `MAX_ROWS + HEADER_SCAN_ROWS` 時讀到一半就 422
+    `payload_invalid`（與框架上傳的上限相同）。"""
+    return reader.read_table(
+        data, file_name, max_rows=MAX_ROWS + HEADER_SCAN_ROWS, extensions=EXTENSIONS
+    )
+
+
 def detect_file(file_name: str, data: bytes) -> DetectResult:
-    table = reader.read_table(data, file_name, extensions=EXTENSIONS)
-    return detect_table(table, file_name)
+    return detect_table(read_report(data, file_name), file_name)
 
 
 def _accounts(ctx: CommandContext, kind: str) -> list[ChannelAccountRow]:

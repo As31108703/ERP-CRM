@@ -8,9 +8,14 @@
    人；`payload` 是 `api.ingest_payload(order, "import", batch_id=…, seq=…)`，只有識別用的鍵）：
    - 成功 → `status='done'`、`outcome`（`created`／`updated`／`unchanged`／`older_skipped`；
      收據重送時是 `replayed`），`done + 1`；
-   - `Problem` → `status='failed'`、`error`（錯誤碼與遮蔽後的訊息），`failed + 1`，繼續下一張；
-   - 其他例外 → 照常拋出，工作失敗、依退避重試。重跑時已寫入的訂單以同一把冪等鍵回放收據，
-     不會重複寫入（命令與作業紀錄分在兩個交易，命令提交後、標記前當掉也一樣）；
+   - 代表者（上傳的人）已不在公司（403 `permission_denied`）→ 同一把 key、同一份 payload、
+     `on_behalf_of_account_id=None` 以純系統身分重試一次（與 `accounting.posting.consumer` 相同）；
+   - 4xx 的 `Problem` → `status='failed'`、`error`（錯誤碼與遮蔽後的訊息），`failed + 1`，
+     繼續下一張；
+   - 429（死結）、5xx 與其他例外 → 照常拋出，工作失敗、依退避重試。重跑時已寫入的訂單以同一把
+     冪等鍵回放收據，不會重複寫入（命令與作業紀錄分在兩個交易，命令提交後、標記前當掉也一樣，
+     outcome 是 `replayed`）。工作的最後一次嘗試（`attempts == max_attempts`）不再往外拋：記成
+     這張訂單的 `failed` 並繼續，進度一定會走到 `done`；
    每張之後 `extend_lease`；租期被別人取走時立刻結束。
 3. 還有 `pending` → 排入下一批（`dedup_key=f"import_commit:{batch_id}:{done+failed}"`）；
    否則 `status='done'`，並把 `channel_connection.last_import_at` 設為現在（沒有附表時以預設值
@@ -139,6 +144,11 @@ def _record(
         db.commit()
 
 
+def _transient(exc: Problem) -> bool:
+    """死結或鎖逾時（429 `rate_limit`）與伺服器錯誤：讓工作依退避重試，不記成永久失敗。"""
+    return exc.status == 429 or exc.status >= 500
+
+
 def _error_text(exc: Problem, settings: Any) -> str:
     """錯誤碼加遮蔽後的訊息（不帶 detail，detail 可能有輸入值）。"""
     message = redact.redact(exc.message, redact.settings_secrets(settings))
@@ -160,18 +170,33 @@ def _ingest_one(ctx: jobs.JobContext, progress: ChannelImportProgressRow, item: 
         outcomes.append(result.result)
         return str(result.channel_order_id)
 
-    try:
+    payload = channels_api.ingest_payload(order, "import", batch_id=str(batch_id), seq=item.seq)
+    key = idempotency_key(batch_id, item.row_no)
+
+    def run(on_behalf: uuid.UUID | None) -> None:
         ctx.run_system(
             company_id=progress.workspace_id,
             action=ingest_module.INGEST,
             handler=handler,
-            payload=channels_api.ingest_payload(
-                order, "import", batch_id=str(batch_id), seq=item.seq
-            ),
-            key=idempotency_key(batch_id, item.row_no),
-            on_behalf_of_account_id=progress.uploaded_by,
+            payload=payload,
+            key=key,
+            on_behalf_of_account_id=on_behalf,
         )
+
+    # 最後一次嘗試：任何失敗都記在這張訂單上並繼續，不讓工作變成 dead 而進度停在 running
+    last_attempt = ctx.job.attempts >= ctx.job.max_attempts
+    try:
+        try:
+            run(progress.uploaded_by)
+        except Problem as exc:
+            if progress.uploaded_by is None or exc.status != 403 or exc.code != "permission_denied":
+                raise
+            # 上傳的人已不在公司：同一把 key、同一份 payload，以純系統身分重試一次
+            # （代表者只用於稽核顯示，不是能不能寫入的條件；收據還沒寫，冪等照樣成立）
+            run(None)
     except Problem as exc:
+        if _transient(exc) and not last_attempt:
+            raise
         _record(
             ctx.engine,
             batch_id,
@@ -181,6 +206,12 @@ def _ingest_one(ctx: jobs.JobContext, progress: ChannelImportProgressRow, item: 
             error=_error_text(exc, ctx.settings),
             now=now,
         )
+        return
+    except Exception as exc:
+        if not last_attempt:
+            raise
+        error = f"{type(exc).__name__}: 背景寫入多次失敗"
+        _record(ctx.engine, batch_id, item.seq, ok=False, outcome=None, error=error, now=now)
         return
     outcome = outcomes[-1] if outcomes else "replayed"
     _record(ctx.engine, batch_id, item.seq, ok=True, outcome=outcome, error=None, now=now)
