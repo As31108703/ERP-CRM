@@ -1,6 +1,7 @@
 """平台 API 抓單（細部設計 §5.6，子專案 5 Task 17）：排程 `channels.poll_orders` 每 10 分鐘。
 
-對每個 `connection="api"`、`status="active"`、`backoff_until` 已過、未封存的通路帳號：
+對每個 `connection="api"`、`status="active"`、`backoff_until` 已過、未封存、公司啟用 `channels`
+模組的通路帳號（模組關閉的公司不呼叫平台，不浪費平台的額度）：
 - 轉接器沒有 `api_orders`（例如蝦皮第一版只有檔案；資料被改成 `api` 也一樣）→
   `require_capability` 擋下，只記帳號 id，不呼叫任何 API；
 - 最近 60 分鐘內有推播（`last_push_at`）而且距上次抓單（`last_synced_at`）不到 60 分鐘 → 略過
@@ -12,10 +13,22 @@
   同一張、內容相同的訂單時以收據回放（之後也只是 `unchanged`），不會重複；
 - 轉接器拋 `RateLimited` → `backoff_until = now + retry_after`，結束這個帳號（`last_synced_at`
   不前進，下一次從同一個時間點重抓）；
-- 全部頁數抓完 → `last_synced_at` 設成這次開始抓的時間。
+- 進件一張訂單遇到暫時的錯誤（429 `rate_limit`：死結或鎖逾時，例如推播同時進件同一張；5xx）→
+  同樣結束這個帳號、`last_synced_at` 不前進，下一次重抓（與 `commit_job._transient` 相同）；
+- 進件一張訂單遇到其他 4xx（這張訂單本身的問題）→ 記下帳號 id 與錯誤碼、繼續其他訂單；這次的
+  `last_synced_at` 不超過這張訂單的時間（`observed_at`），下一次的時間窗照樣涵蓋它；
+- 帳號層級的 403／404／409（帳號封存、公司不存在）→ 結束這個帳號；
+- 轉接器拋 `AuthFailed`（平台拒絕憑證，例如授權被撤銷）→ 以系統命令
+  `channel_connection.disconnect` 把連線狀態改成 `disconnected`（通路頁看得到「已中斷」，
+  稽核記一筆），之後不再抓單，直到使用者恢復同步；
+- 其他平台錯誤（連不上、平台回錯誤）→ `poll_failures + 1`，`backoff_until = now +
+  failure_backoff(次數)`（10 分鐘起倍增，最多 6 小時）；
+- 全部頁數抓完 → `last_synced_at` 設成這次開始抓的時間（或上面說的較早時間），
+  `poll_failures` 歸零。
 
-連線附表的這三個時間（`last_synced_at`、`last_push_at`、`backoff_until`）是作業紀錄，由工作直接
-以短交易更新（與 `last_import_at` 相同，不加 `row_version`，計畫裁定 7）；訂單一律經命令管線。
+連線附表的這三個時間（`last_synced_at`、`last_push_at`、`backoff_until`）與 `poll_failures`
+是作業紀錄，由工作直接以短交易更新（與 `last_import_at` 相同，不加 `row_version`，計畫裁定 7）；
+訂單一律經命令管線。
 呼叫平台一律在交易外。日誌只記帳號 id 與錯誤種類，不記回應內容。
 """
 
@@ -32,8 +45,14 @@ from sqlmodel import Session
 from src.core import clock
 from src.core.problem import Problem
 from src.modules.channels import api as channels_api
+from src.modules.channels import connections
 from src.modules.channels import ingest as ingest_module
-from src.modules.channels.adapters.base import ChannelAdapter, find_adapter, require_capability
+from src.modules.channels.adapters.base import (
+    AuthFailed,
+    ChannelAdapter,
+    find_adapter,
+    require_capability,
+)
 from src.modules.channels.ratelimit import RateLimited, take
 from src.modules.channels.unified import UnifiedOrder, raw_digest
 from src.modules.erp.sales.channel_entity import ChannelAccountRow
@@ -54,15 +73,36 @@ MAX_WAIT = timedelta(seconds=2)
 MAX_PAGES = 200
 # 停止這個帳號的錯誤（模組關閉、公司或帳號不存在、帳號已封存）
 _ACCOUNT_STOP = frozenset({403, 404, 409})
+# 平台錯誤的退避：第一次 10 分鐘，之後倍增，最多 6 小時
+FAILURE_BACKOFF = timedelta(minutes=10)
+FAILURE_BACKOFF_MAX = timedelta(hours=6)
 
 _ACCOUNTS = text(
     "SELECT a.company_id, a.id, a.kind, c.last_synced_at, c.last_push_at "
     "FROM channel_connection c JOIN sal_channel_account a "
     "ON a.company_id = c.workspace_id AND a.id = c.channel_account_id "
+    "JOIN workspace w ON w.id = a.company_id AND 'channels' = ANY(w.modules) "
     "WHERE c.connection = 'api' AND c.status = 'active' AND a.archived_at IS NULL "
     "AND (c.backoff_until IS NULL OR c.backoff_until <= :now) "
     "ORDER BY a.company_id, a.id"
 )
+
+
+class _Transient(Exception):
+    """進件時的暫時錯誤（429、5xx）：結束這個帳號，`last_synced_at` 不前進。"""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def failure_backoff(failures: int) -> timedelta:
+    """連續第 `failures` 次平台錯誤之後的退避。"""
+    if failures <= 1:
+        return FAILURE_BACKOFF
+    if failures > 6:
+        return FAILURE_BACKOFF_MAX
+    return min(FAILURE_BACKOFF * 2 ** (failures - 1), FAILURE_BACKOFF_MAX)
 
 
 # --- 連線附表的作業時間（短交易） -----------------------------------------------------------
@@ -84,6 +124,51 @@ def _set_time(engine: Any, company_id: uuid.UUID, account_id: uuid.UUID, field: 
 
 def set_backoff(engine: Any, company_id: uuid.UUID, account_id: uuid.UUID, until: datetime):
     _set_time(engine, company_id, account_id, "backoff_until", until)
+
+
+def _synced(engine: Any, company_id: uuid.UUID, account_id: uuid.UUID, at: datetime) -> None:
+    """抓單完成：寫 `last_synced_at`，連續失敗次數歸零。"""
+    with Session(engine) as db:
+        db.execute(
+            text(
+                "UPDATE channel_connection SET last_synced_at = :at, poll_failures = 0 "
+                "WHERE workspace_id = :w AND channel_account_id = :a"
+            ),
+            {"at": at, "w": company_id, "a": account_id},
+        )
+        db.commit()
+
+
+def _failed(engine: Any, company_id: uuid.UUID, account_id: uuid.UUID, now: datetime) -> int:
+    """平台錯誤：連續失敗次數加一並依次數退避，回傳新的次數。"""
+    with Session(engine) as db:
+        failures = db.execute(
+            text(
+                "UPDATE channel_connection SET poll_failures = poll_failures + 1 "
+                "WHERE workspace_id = :w AND channel_account_id = :a RETURNING poll_failures"
+            ),
+            {"w": company_id, "a": account_id},
+        ).scalar_one()
+        db.execute(
+            text(
+                "UPDATE channel_connection SET backoff_until = :until "
+                "WHERE workspace_id = :w AND channel_account_id = :a"
+            ),
+            {"until": now + failure_backoff(failures), "w": company_id, "a": account_id},
+        )
+        db.commit()
+    return int(failures)
+
+
+def _disconnect(job: jobs.JobContext, company_id: uuid.UUID, account_id: uuid.UUID) -> None:
+    """平台拒絕憑證：以系統命令把連線狀態改成 `disconnected`（稽核記一筆）。"""
+    job.run_system(
+        company_id=company_id,
+        action=connections.DISCONNECT,
+        handler=connections.disconnect_handler(account_id),
+        payload={"channel_account_id": str(account_id)},
+        key=f"disconnect:{account_id}:{job.job.id}:{job.job.attempts}",
+    )
 
 
 def set_last_push(engine: Any, company_id: uuid.UUID, account_id: uuid.UUID, at: datetime):
@@ -159,6 +244,8 @@ def poll_account(
     since = (last_synced_at or started - FIRST_WINDOW) - OVERLAP
     cursor: str | None = None
     count = 0
+    # 有訂單因為自己的問題沒寫入時，`last_synced_at` 不超過它的時間（下次的時間窗涵蓋它）
+    synced_at = started
     try:
         for _ in range(MAX_PAGES):
             if job.lease_lost:
@@ -180,10 +267,14 @@ def poll_account(
                 except Problem as exc:
                     if exc.status in _ACCOUNT_STOP:
                         raise
-                    # 單張訂單的問題（例如內容不合規）不擋其他訂單；下次重疊的時間窗會再試
-                    logger.info(
+                    if exc.status == 429 or exc.status >= 500:
+                        raise _Transient(exc.code) from None
+                    # 這張訂單本身的問題：不擋其他訂單；last_synced_at 不超過它的時間，
+                    # 下一次的時間窗照樣涵蓋它
+                    logger.warning(
                         "channels poll: account {} order skipped ({})", account_id, exc.code
                     )
+                    synced_at = min(synced_at, order.source.observed_at)
                     continue
                 count += 1
             job.extend_lease()
@@ -196,7 +287,11 @@ def poll_account(
         set_backoff(job.engine, company_id, account_id, clock.utcnow() + exc.retry_after)
         logger.info("channels poll: account {} rate limited", account_id)
         return count
-    _set_time(job.engine, company_id, account_id, "last_synced_at", started)
+    except _Transient as exc:
+        # 死結、鎖逾時或伺服器錯誤：這次停在這裡，下一次從同一個時間點重抓
+        logger.info("channels poll: account {} stopped ({})", account_id, exc.code)
+        return count
+    _synced(job.engine, company_id, account_id, synced_at)
     return count
 
 
@@ -229,9 +324,21 @@ def run(job: jobs.JobContext) -> None:
             poll_account(job, adapter, row.company_id, row.id, row.last_synced_at)
         except Problem as exc:
             logger.info("channels poll: account {} skipped ({})", row.id, exc.code)
+        except AuthFailed:
+            logger.warning("channels poll: account {} credentials rejected", row.id)
+            try:
+                _disconnect(job, row.company_id, row.id)
+            except Problem as exc:
+                logger.info("channels poll: account {} not disconnected ({})", row.id, exc.code)
         except Exception as exc:
-            # 平台連不上、轉接器錯誤：只略過這個帳號；只記例外種類（訊息可能帶平台的原文）
-            logger.warning("channels poll: account {} failed ({})", row.id, type(exc).__name__)
+            # 平台連不上、轉接器錯誤：只略過這個帳號並退避；只記例外種類（訊息可能帶平台的原文）
+            failures = _failed(job.engine, row.company_id, row.id, clock.utcnow())
+            logger.warning(
+                "channels poll: account {} failed ({}, {} in a row)",
+                row.id,
+                type(exc).__name__,
+                failures,
+            )
         job.extend_lease()
 
 

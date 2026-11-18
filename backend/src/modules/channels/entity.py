@@ -22,6 +22,12 @@ CONNECTIONS = ("file", "api")
 CONNECTION_LABELS: dict[str, str] = {"file": "上傳報表", "api": "API 自動抓單"}
 CONNECTION_CAPABILITIES: dict[str, str] = {"file": "file_orders", "api": "api_orders"}
 CONNECTION_STATUSES = ("active", "paused", "disconnected")
+# 連線狀態的白話（產品常數；通路頁讀後端給的 `status_label`）
+CONNECTION_STATUS_LABELS: dict[str, str] = {
+    "active": "同步中",
+    "paused": "已暫停",
+    "disconnected": "已中斷：平台拒絕了憑證，請確認授權後按「恢復同步」",
+}
 DEFAULT_CONNECTION = "file"
 DEFAULT_STATUS = "active"
 

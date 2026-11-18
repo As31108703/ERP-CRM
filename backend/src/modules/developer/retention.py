@@ -14,37 +14,38 @@
 
 from datetime import datetime, time, timedelta
 
-from sqlalchemy import text
 from sqlmodel import Session
 
 from src.core import clock
 from src.platform import jobs, receipts
+from src.platform.purge import delete_in_batches
 
 KIND = "developer.purge_events"
 EVENT_RETENTION = timedelta(days=30)
 MAP_SESSION_RETENTION = timedelta(days=7)
 
-_EVENTS = text("DELETE FROM outbound_event WHERE created_at < :cutoff")
-_MAP_SESSIONS = (
-    "DELETE FROM {table} WHERE used_at < :cutoff OR (used_at IS NULL AND expires_at < :cutoff)"
-)
+_MAP_SESSION_DONE = "used_at < :cutoff OR (used_at IS NULL AND expires_at < :cutoff)"
 
 
 def purge(db: Session, now: datetime) -> dict[str, int]:
-    """刪除過期的事件、選店工作階段與金鑰收據，回傳各自的筆數。呼叫端負責提交。"""
-    out = {"outbound_event": db.execute(_EVENTS, {"cutoff": now - EVENT_RETENTION}).rowcount}
+    """刪除過期的事件、選店工作階段與金鑰收據，回傳各自的筆數。分批刪除、每批各自提交。"""
+    out = {
+        "outbound_event": delete_in_batches(
+            db, "outbound_event", "created_at < :cutoff", {"cutoff": now - EVENT_RETENTION}
+        )
+    }
     for table in ("cvs_map_session", "dev_sandbox_cvs_session"):
-        out[table] = db.execute(
-            text(_MAP_SESSIONS.format(table=table)), {"cutoff": now - MAP_SESSION_RETENTION}
-        ).rowcount
+        out[table] = delete_in_batches(
+            db, table, _MAP_SESSION_DONE, {"cutoff": now - MAP_SESSION_RETENTION}
+        )
     out["receipt"] = receipts.purge_api_key(db, now)
+    db.commit()
     return out
 
 
 def run(ctx: jobs.JobContext) -> None:
     with Session(ctx.engine) as db:
         purge(db, clock.utcnow())
-        db.commit()
 
 
 jobs.register_kind(KIND, run, max_attempts=3, simulation=True)

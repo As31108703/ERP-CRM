@@ -1,6 +1,7 @@
 """通路與開發者資料的保存期限（子專案 5 Task 17）：個資遮蔽、確認匯入暫存、對外事件、選店工作
 階段、API 金鑰收據、進站通知，以及確認匯入的進度清理（T7 M-3）。"""
 
+import json
 import os
 import uuid
 from typing import Any
@@ -20,11 +21,13 @@ from src.modules.channels.unified import UnifiedOrder, parse_order
 from src.modules.developer import retention as dev_retention
 from src.platform import jobs
 from src.platform.integrations import inbound
+from src.platform.purge import delete_in_batches
 from tests.erp.channels import fixture_builder as fb
 from tests.erp.channels.helpers import ChnUser
 from tests.erp.developer.helpers import HOOK_URL, Receiver
 from tests.erp.developer.open_helpers import OpenUser
 from tests.erp.logistics.ecpay_helpers import ecpay_account, ecpay_stub
+from tests.prod_helpers import TAX_IDS
 
 
 def _run(user: ChnUser, kind: str) -> None:
@@ -222,10 +225,51 @@ def test_revision_guard_allows_only_masking(shop: ChnUser):
         "'1') WHERE id = :r",
         "UPDATE channel_order_revision SET note = '改寫' WHERE id = :r",
         "DELETE FROM channel_order_revision WHERE id = :r",
+        # 遮蔽的欄位只能改成遮蔽後的樣子（審查 m-4）：備註、載具號碼只能清空，
+        # 買方與收件人的姓名、電話只能是遮蔽後的格式，不能加新的鍵、不能改超商門市
+        "UPDATE channel_order_revision SET unified = jsonb_set(unified, '{note}', '\"別的內容\"') "
+        "WHERE id = :r",
+        "UPDATE channel_order_revision SET unified = jsonb_set(unified, "
+        "'{invoice_hint,carrier_id}', '\"/XYZ9999\"') WHERE id = :r",
+        "UPDATE channel_order_revision SET unified = jsonb_set(unified, '{buyer,name}', "
+        "'\"李四\"') WHERE id = :r",
+        "UPDATE channel_order_revision SET unified = jsonb_set(unified, '{recipient,phone}', "
+        "'\"0987654321\"') WHERE id = :r",
+        "UPDATE channel_order_revision SET unified = jsonb_set(unified, '{recipient,address}', "
+        "'\"新地址\"') WHERE id = :r",
+        "UPDATE channel_order_revision SET unified = jsonb_set(unified, '{buyer,extra}', "
+        "'null') WHERE id = :r",
+        "UPDATE channel_order_revision SET unified = jsonb_set(unified, '{recipient,cvs}', "
+        '\'{"brand": "x"}\') WHERE id = :r',
     ):
-        with pytest.raises(DBAPIError), shop.engine.begin() as conn:
+        with pytest.raises(DBAPIError, match="只有個資遮蔽|不能刪除"), shop.engine.begin() as conn:
             conn.execute(text(sql), {"r": rev["id"]})
+    # mask_person 的結果可以寫入
+    _age(
+        shop.engine,
+        "UPDATE channel_order_revision SET unified = jsonb_set(jsonb_set(unified, "
+        "'{recipient}', CAST(:p AS jsonb)), '{buyer}', CAST(:b AS jsonb)) WHERE id = :r",
+        r=rev["id"],
+        p=json.dumps(
+            mask_person(
+                {"name": "王小明", "phone": "0912345678", "address": "臺北市重慶南路一段 1 號"}
+            ),
+            ensure_ascii=False,
+        ),
+        b=json.dumps(
+            mask_person(
+                {
+                    "account_name": "buyer01",
+                    "name": "王小明",
+                    "phone": "0912345678",
+                    "email": "buyer@example.com",
+                }
+            ),
+            ensure_ascii=False,
+        ),
+    )
     [kept] = shop.rows("SELECT unified FROM channel_order_revision WHERE id = :r", r=rev["id"])
+    assert kept["unified"]["recipient"]["name"] == "王○○"
     assert kept["unified"]["note"] is None
     assert kept["unified"]["invoice_hint"]["carrier_id"] is None
     assert kept["unified"]["invoice_hint"]["carrier_type"] == "3J0002"
@@ -430,3 +474,79 @@ def test_purge_events_runs_in_simulation(db_engine: Engine, test_settings: Setti
             "receipt",
         }
         db.rollback()
+
+
+# --- 修正輪 1：模組關閉也遮蔽、不會被一家公司佔滿 -----------------------------------------------
+
+
+def _disable_channels(user: ChnUser) -> None:
+    _age(
+        user.engine,
+        "UPDATE workspace SET modules = array_remove(modules, 'channels') WHERE id = :c",
+        c=user.company_id,
+    )
+
+
+def _age_all(user: ChnUser, days: int) -> None:
+    _age(
+        user.engine,
+        "UPDATE channel_order SET updated_at = now() - CAST(:d AS interval) "
+        "WHERE workspace_id = :c",
+        d=f"{days} days",
+        c=user.company_id,
+    )
+
+
+def test_purge_pii_runs_with_module_off(shop: ChnUser):
+    """保存期限的義務：公司關閉通路模組也照樣遮蔽並留稽核（審查 I-1）。"""
+    order = _closed_order(shop, "ORD-OFF")
+    _age_all(shop, 181)
+    _disable_channels(shop)
+    _run(shop, retention.PII_KIND)
+    masked = _order(shop, order)
+    assert masked["pii_masked_at"] is not None
+    _assert_masked(masked["unified"])
+    for unified in _revisions(shop, order):
+        _assert_masked(unified)
+    [log] = shop.rows(
+        "SELECT actor_kind, target_id FROM audit_log WHERE event = :e", e=retention.MASK
+    )
+    assert (log["actor_kind"], log["target_id"]) == ("system", order)
+
+
+def test_purge_pii_no_starvation(
+    shop: ChnUser, erp_app: Any, prod_engine: Engine, monkeypatch: pytest.MonkeyPatch
+):
+    """依 `updated_at` 由舊到新、不分公司：關閉模組、到期訂單比每次上限還多的公司，不會讓其他
+    公司永遠輪不到（審查 I-1）。"""
+    monkeypatch.setattr(retention, "PII_MAX", 2)
+    disabled = [_closed_order(shop, f"ORD-D{n}") for n in range(3)]
+    _age_all(shop, 200)
+    _disable_channels(shop)
+    other = ChnUser(erp_app.app, prod_engine, "other@example.com")
+    other.ready_channels(tax_id=TAX_IDS[1])
+    other.channel_account("shopee", "另一家的賣場")
+    mine = _closed_order(other, "ORD-B1")
+    _age_all(other, 190)
+
+    _run(shop, retention.PII_KIND)
+    assert sum(_order(shop, o)["pii_masked_at"] is not None for o in disabled) == 2
+    _run(shop, retention.PII_KIND)
+    assert all(_order(shop, o)["pii_masked_at"] is not None for o in disabled)
+    assert _order(other, mine)["pii_masked_at"] is not None
+
+
+def test_delete_in_batches(chn_owner: ChnUser):
+    """分批刪除直到沒有符合的列（審查 m-7）。"""
+    chn_owner.ready_channels()
+    for n in range(5):
+        _age(
+            chn_owner.engine,
+            "INSERT INTO inbound_reject (source, day, count) VALUES ('test', "
+            "CAST(now() - CAST(:d AS interval) AS date), 1)",
+            d=f"{100 + n} days",
+        )
+    with Session(chn_owner.engine) as db:
+        deleted = delete_in_batches(db, "inbound_reject", "source = :s", {"s": "test"}, batch=2)
+    assert deleted == 5
+    assert chn_owner.rows("SELECT day FROM inbound_reject") == []

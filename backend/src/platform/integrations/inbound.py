@@ -43,6 +43,7 @@ from src.config.settings import Settings
 from src.core import clock
 from src.core.problem import Problem
 from src.platform import jobs, redact
+from src.platform.purge import delete_in_batches
 
 PROCESS_KIND = "integrations.process_inbound"
 PURGE_KIND = "integrations.purge_inbound"
@@ -321,22 +322,22 @@ jobs.register_kind(PROCESS_KIND, process_job, max_attempts=PROCESS_MAX_ATTEMPTS)
 
 
 def purge(db: Session, now: datetime) -> tuple[int, int]:
-    """刪除過期的通知與拒絕計數，回傳 (通知筆數, 計數筆數)。呼叫端負責提交。"""
-    events = db.execute(
-        text("DELETE FROM inbound_event WHERE received_at < :cutoff"),
-        {"cutoff": now - EVENT_RETENTION},
-    ).rowcount
-    rejects = db.execute(
-        text("DELETE FROM inbound_reject WHERE day < :day"),
+    """刪除過期的通知與拒絕計數（分批、每批各自提交），回傳 (通知筆數, 計數筆數)。"""
+    events = delete_in_batches(
+        db, "inbound_event", "received_at < :cutoff", {"cutoff": now - EVENT_RETENTION}
+    )
+    rejects = delete_in_batches(
+        db,
+        "inbound_reject",
+        "day < :day",
         {"day": (now - REJECT_RETENTION).astimezone(jobs.TAIPEI).date()},
-    ).rowcount
+    )
     return events, rejects
 
 
 def purge_job(ctx: jobs.JobContext) -> None:
     with Session(ctx.engine) as db:
         purge(db, clock.utcnow())
-        db.commit()
 
 
 jobs.register_kind(PURGE_KIND, purge_job, max_attempts=3)

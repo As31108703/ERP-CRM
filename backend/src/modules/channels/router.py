@@ -2,7 +2,7 @@
 
 讀取（`channels:read`）：
 - `GET /api/v1/channels/accounts` → `{items: [{channel_account_id, kind, kind_label, platform_name,
-  display_name, external_shop_id, connection, connection_label, status, capabilities,
+  display_name, external_shop_id, connection, connection_label, status, status_label, capabilities,
   file_kinds: [{kind, label}],
   credential: {configured, last4} | null, last_synced_at, last_import_at, attention_count,
   row_version}]}`（裁定 R-9：種類名稱是子專案 2 的 `kind_label`，句子用 `platform_name`）。

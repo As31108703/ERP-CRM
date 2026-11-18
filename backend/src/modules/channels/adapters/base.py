@@ -119,6 +119,11 @@ class ChannelAdapter(Protocol):
     ) -> TrackingInfo: ...
 
 
+class AuthFailed(Exception):
+    """平台拒絕這個帳號的憑證或授權（例如 401、授權被撤銷）。訊息不帶任何回應內容；抓單排程把
+    連線狀態改成 `disconnected`，直到使用者恢復同步。"""
+
+
 def _unsupported(adapter: Any, cap: str) -> RuntimeError:
     return RuntimeError(f"通路轉接器 {adapter.kind} 沒有能力 {cap}")
 

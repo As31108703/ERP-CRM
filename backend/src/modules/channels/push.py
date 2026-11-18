@@ -4,7 +4,8 @@
 （`POST /api/hooks/channel_{kind}/{路由碼}`）：
 - 驗章：呼叫轉接器的 `verify_push(InboundRequest)`；轉接器回傳的 `VerifiedInbound.body` 必須有
   `channel_account_id` 與 `external_order_id`，而且這個通路帳號屬於驗出來的公司、種類相同，否則
-  一律當成簽章不符（`HookRejected`，不存任何內容）。
+  一律當成簽章不符（`HookRejected`，不存任何內容）。`inbound_event.body` 只存這兩個識別，
+  轉接器交出的其他內容一律丟掉。
 - 處理（背景工作 `integrations.process_inbound`）：**不使用推播本文的金額或任何訂單內容**，以推播
   中的訂單編號呼叫 `fetch_order` 取得完整資料（之前 `ratelimit.take`），再以
   `run_system(action="channels.ingest_order", key=f"push:{inbound_event_id}")` 進件，最後更新
@@ -56,14 +57,20 @@ def _verifier(adapter_kind: str) -> Any:
             raise HookRejected("這個平台沒有推播")
         assert adapter is not None
         verified = adapter.verify_push(InboundRequest(route_token, dict(fields), raw))
-        account_id, _order = _ids(verified.body)
+        account_id, external_order_id = _ids(verified.body)
         try:
             account = load_account(db, verified.workspace_id, account_id)
         except Problem:
             raise HookRejected("推播的通路帳號不屬於這家公司") from None
         if account.kind != adapter_kind:
             raise HookRejected("推播的通路帳號不是這個平台")
-        return verified
+        # 只存這兩個識別：處理時一律重新向平台取資料，推播本文的其他內容（可能含買方個資或
+        # 簽章欄位）不寫進 inbound_event
+        return VerifiedInbound(
+            verified.workspace_id,
+            verified.dedup_key,
+            {"channel_account_id": str(account_id), "external_order_id": external_order_id},
+        )
 
     return verify
 

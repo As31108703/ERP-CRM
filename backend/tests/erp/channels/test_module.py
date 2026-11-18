@@ -162,11 +162,11 @@ def test_tables_guard_company_and_revisions(chn_owner: ChnUser, prod_engine: Eng
             ),
             {"w": chn_owner.company_id, "o": order_id, "u": json.dumps(unified)},
         ).scalar_one()
-        # 個資遮蔽：只改 unified 的 buyer、recipient 可以
+        # 個資遮蔽：只把 unified 的 buyer、recipient 改成遮蔽後的樣子可以（Task 17 收窄）
         conn.execute(
             text(
                 "UPDATE channel_order_revision SET unified = jsonb_set(jsonb_set(unified, "
-                "'{buyer,name}', '\"王**\"'), '{recipient}', '{\"name\": \"王**\"}') "
+                "'{buyer,name}', '\"王○○\"'), '{recipient}', '{\"name\": \"王○○\"}') "
                 "WHERE id = :r"
             ),
             {"r": rev},
@@ -185,7 +185,7 @@ def test_tables_guard_company_and_revisions(chn_owner: ChnUser, prod_engine: Eng
         with pytest.raises(DBAPIError), prod_engine.begin() as conn:
             conn.execute(text(sql), {"r": rev})
     [kept] = chn_owner.rows("SELECT unified FROM channel_order_revision WHERE id = :r", r=rev)
-    assert kept["unified"]["buyer"] == {"name": "王**"}
-    assert kept["unified"]["recipient"] == {"name": "王**"}
+    assert kept["unified"]["buyer"] == {"name": "王○○"}
+    assert kept["unified"]["recipient"] == {"name": "王○○"}
     assert kept["unified"]["amounts"] == {"order_total": 360}
     assert kept["unified"]["status"] == "awaiting_shipment"

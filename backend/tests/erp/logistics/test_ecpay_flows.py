@@ -326,7 +326,7 @@ def test_failed_by_sweep_then_created_keeps_ecpay_ref(
     """補救查詢與積壓的建單工作競爭（審查 T15 M-5）：補救查詢在綠界成立前查無資料而記成失敗，
     延遲的建單工作才在綠界成立。失敗的託運單照作廢的做法記下綠界的編號，`last_error` 與狀態
     說明都提醒到綠界後台取消；狀態、出貨不變。之後的貨態通知照常回 1|OK 並推進貨態（綠界那張
-    是真的寄件單）。"""
+    是真的寄件單），提醒隨之清除。"""
     account = ecpay_account(web)
     [cid] = _ids(batch(web, account, [cvs_order(web, "W9201")]))
     original = stub._create
@@ -367,3 +367,5 @@ def test_failed_by_sweep_then_created_keeps_ecpay_ref(
     after = consignment(web, cid)
     assert after["status"] == "delivered"
     assert after["shipment_id"] is None
+    # 真的在走：「請到綠界後台取消」的提醒清除（審查 T17 m-5）
+    assert after["last_error"] is None

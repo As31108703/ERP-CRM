@@ -1,8 +1,10 @@
 """通路資料的保存期限（細部設計 §5.17，子專案 5 Task 17）。全部是平台層的排程工作（台北時間）：
 
 - `channels.purge_pii`（每日 03:30）：`status` 是 `completed`、`cancelled`、`delivered`，
-  `updated_at` 早於 180 天、還沒遮蔽（`pii_masked_at` 為空）的平台訂單，一張一個系統命令
-  `channel_order.mask_pii`（稽核記「訂單內容已變更」與遮蔽時間）：把 `unified` 與它所有修訂的
+  `updated_at` 早於 180 天、還沒遮蔽（`pii_masked_at` 為空）的平台訂單，依 `updated_at` 由舊到新
+  （不分公司，一家公司不會佔滿每次的上限），一張一個系統命令 `channel_order.mask_pii`（稽核記
+  「訂單內容已變更」與遮蔽時間）。這是保存期限的義務，公司關閉通路模組時也照樣遮蔽
+  （`module_exempt`：略過模組閘，公司列鎖、history 與稽核照舊）：把 `unified` 與它所有修訂的
   買方、收件人改成 `privacy.mask_person`（姓名留第一個字加「○○」、電話只留末三碼、Email 與地址
   清空、超商門市保留），買家備註與發票載具號碼清空，寫 `pii_masked_at`。不能還原；只動平台訂單
   自己的內容，銷售訂單、出貨單、發票與傳票（帳務與法定紀錄）一律不動。`raw_digest` 不變：平台
@@ -37,6 +39,7 @@ from src.modules.channels.privacy import mask_person, masked_for_storage
 from src.platform import audit, commands, jobs
 from src.platform.commands import Command
 from src.platform.context import CommandContext
+from src.platform.purge import delete_in_batches
 
 PII_KIND = "channels.purge_pii"
 BLOBS_KIND = "channels.purge_blobs"
@@ -60,6 +63,7 @@ commands.register_production(
         "system",
         allow_system=True,
         allowed_when_read_only=True,
+        module_exempt=True,
         label="遮蔽平台訂單個資",
     ),
 )
@@ -121,17 +125,14 @@ def purge_pii(job: jobs.JobContext) -> int:
                     ChannelOrderRow.status.in_(CLOSED),  # type: ignore[attr-defined]
                     ChannelOrderRow.updated_at < cutoff,  # type: ignore[operator]
                 )
-                .order_by(ChannelOrderRow.workspace_id, ChannelOrderRow.updated_at)  # type: ignore[arg-type]
+                .order_by(ChannelOrderRow.updated_at, ChannelOrderRow.id)  # type: ignore[arg-type]
                 .limit(PII_MAX)
             ).all()
         )
-    skipped: set[uuid.UUID] = set()
     done = 0
     for company_id, order_id in targets:
         if job.lease_lost:
             break
-        if company_id in skipped:
-            continue
         try:
             job.run_system(
                 company_id=company_id,
@@ -141,10 +142,8 @@ def purge_pii(job: jobs.JobContext) -> int:
                 key=f"mask_pii:{order_id}",
             )
         except Problem as exc:
-            # 只記公司 id 與錯誤碼。公司停用通路模組（403）：這家公司這次全部略過
+            # 只記公司 id 與錯誤碼；這一張下一次排程再試，不影響其他訂單
             logger.info("channels purge_pii: company {} skipped ({})", company_id, exc.code)
-            if exc.status == 403:
-                skipped.add(company_id)
             continue
         done += 1
         if done % 100 == 0:
@@ -154,18 +153,21 @@ def purge_pii(job: jobs.JobContext) -> int:
 
 # --- 確認匯入的暫存 ---------------------------------------------------------------------------
 
-_PURGE_STAGING = text(
-    "DELETE FROM channel_import_order o USING channel_import_progress p "
-    "WHERE o.batch_id = p.batch_id AND p.status = 'done' AND p.finished_at < :cutoff"
+_STAGING_DONE = (
+    "batch_id IN (SELECT batch_id FROM channel_import_progress "
+    "WHERE status = 'done' AND finished_at < :cutoff)"
 )
 
 
 def purge_blobs(job: jobs.JobContext) -> int:
-    """刪除寫完超過 7 天的確認匯入暫存列，回傳刪除的列數。"""
+    """刪除寫完超過 7 天的確認匯入暫存列（分批提交），回傳刪除的列數。"""
     with Session(job.engine) as db:
-        deleted = db.execute(_PURGE_STAGING, {"cutoff": clock.utcnow() - STAGING_AFTER}).rowcount
-        db.commit()
-    return deleted
+        return delete_in_batches(
+            db,
+            "channel_import_order",
+            _STAGING_DONE,
+            {"cutoff": clock.utcnow() - STAGING_AFTER},
+        )
 
 
 # --- 確認匯入的進度清理 -------------------------------------------------------------------------

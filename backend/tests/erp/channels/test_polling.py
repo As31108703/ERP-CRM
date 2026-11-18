@@ -17,9 +17,10 @@ from sqlalchemy import text
 from sqlmodel import Session
 
 from src.core import clock
+from src.core.problem import Problem
 from src.modules.channels import polling, push
 from src.modules.channels.adapters import base
-from src.modules.channels.adapters.base import BaseAdapter, InboundRequest, Page
+from src.modules.channels.adapters.base import AuthFailed, BaseAdapter, InboundRequest, Page
 from src.modules.channels.ratelimit import RateLimited, take
 from src.modules.channels.unified import UnifiedOrder
 from src.modules.erp.sales.channel_entity import ChannelAccountRow
@@ -292,3 +293,150 @@ def test_take_token_bucket(chn_owner: ChnUser):
         timedelta(0),
         timedelta(milliseconds=500),
     ]
+
+
+# --- 修正輪 1 ---------------------------------------------------------------------------------
+
+
+def _failing_ingest(monkeypatch: pytest.MonkeyPatch, problem: Problem, times: int = 1) -> list[str]:
+    """前 `times` 次進件拋 `problem`，之後照常進件；回傳被拋錯的訂單編號。"""
+    real = polling.ingest_order
+    failed: list[str] = []
+
+    def fake(job: Any, company_id: Any, order: UnifiedOrder, **kw: Any) -> Any:
+        if len(failed) < times:
+            failed.append(order.source.external_order_id)
+            raise problem
+        return real(job, company_id, order, **kw)
+
+    monkeypatch.setattr(polling, "ingest_order", fake)
+    return failed
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        Problem(429, "rate_limit", "操作衝突，請稍後再試"),
+        Problem(503, "unavailable", "暫時無法處理"),
+    ],
+)
+def test_transient_ingest_error_keeps_window(
+    shop: ChnUser, fake_api: FakeApiAdapter, monkeypatch: pytest.MonkeyPatch, problem: Problem
+):
+    """進件遇到暫時的錯誤（死結、鎖逾時、5xx）：結束這個帳號、`last_synced_at` 不前進；下一次
+    從同一個時間點重抓，這張訂單照樣進件（審查 I-2）。"""
+    fake_api.listed = [_api_order(shop, "API-4001"), _api_order(shop, "API-4002")]
+    failed = _failing_ingest(monkeypatch, problem)
+    _poll(shop)
+    assert failed == ["API-4001"]
+    assert _connection(shop)["last_synced_at"] is None
+    assert _connection(shop)["poll_failures"] == 0
+    assert _count(shop, "channel_order") == 0
+
+    _poll(shop)
+    # 還沒抓過：第二次的時間窗與第一次相同（往回 FIRST_WINDOW），沒有往前跳
+    first_since = fake_api.calls[0][1]
+    assert fake_api.calls[1][1] - first_since < timedelta(seconds=30)
+    assert _count(shop, "channel_order") == 2
+    assert _connection(shop)["last_synced_at"] is not None
+
+
+def test_order_problem_holds_window_back(
+    shop: ChnUser, fake_api: FakeApiAdapter, monkeypatch: pytest.MonkeyPatch
+):
+    """這張訂單本身的問題（其他 4xx）：其他訂單照樣進件，`last_synced_at` 不超過這張訂單的時間，
+    下一次的時間窗照樣涵蓋它。"""
+    bad = _api_order(shop, "API-5001")
+    good = _api_order(shop, "API-5002")
+    fake_api.listed = [bad, good]
+    _failing_ingest(monkeypatch, Problem(422, "fields_invalid", "欄位不正確"))
+    _poll(shop)
+    assert _count(shop, "channel_order") == 1
+    assert _connection(shop)["last_synced_at"] == bad.source.observed_at
+    _poll(shop)
+    assert fake_api.calls[1][1] == bad.source.observed_at - polling.OVERLAP
+    assert _count(shop, "channel_order") == 2
+
+
+def test_auth_failure_disconnects_until_resumed(shop: ChnUser, fake_api: FakeApiAdapter):
+    """平台拒絕憑證：連線狀態改成「已中斷」（系統命令、留稽核），之後不再抓單；使用者恢復同步
+    後照常抓（審查 m-1）。"""
+    account = shop.last_channel_account_id
+    assert account is not None
+    fake_api.error = AuthFailed()
+    _poll(shop)
+    assert _connection(shop)["status"] == "disconnected"
+    view = shop.channel_account_view(account)
+    assert view["status"] == "disconnected"
+    assert "平台拒絕了憑證" in view["status_label"]
+    [log] = shop.rows(
+        "SELECT actor_kind, target_id FROM audit_log WHERE event = :e",
+        e="channel_connection.disconnect",
+    )
+    assert (log["actor_kind"], log["target_id"]) == ("system", account)
+
+    _poll(shop)
+    assert fake_api.order_calls() == 1
+    res = shop.connection_cmd(account, "resume")
+    assert res.status_code == 200, res.text
+    _poll(shop)
+    assert fake_api.order_calls() == 2
+    assert _connection(shop)["status"] == "active"
+
+
+def test_platform_errors_back_off(
+    shop: ChnUser, fake_api: FakeApiAdapter, monkeypatch: pytest.MonkeyPatch
+):
+    """平台錯誤：連續失敗次數加一、退避加長（10、20 分鐘…）；成功後歸零（審查 m-1）。"""
+    frozen = FrozenClock(clock.utcnow())
+    monkeypatch.setattr(clock, "utcnow", frozen)
+    fake_api.error = RuntimeError("platform said no")
+    _poll(shop)
+    conn = _connection(shop)
+    assert (conn["poll_failures"], conn["backoff_until"]) == (1, frozen.now + timedelta(minutes=10))
+    frozen.advance(minutes=5)
+    _poll(shop)
+    assert fake_api.order_calls() == 1
+    frozen.advance(minutes=6)
+    fake_api.error = RuntimeError("platform said no")
+    _poll(shop)
+    conn = _connection(shop)
+    assert (conn["poll_failures"], conn["backoff_until"]) == (2, frozen.now + timedelta(minutes=20))
+    assert polling.failure_backoff(20) == polling.FAILURE_BACKOFF_MAX
+    frozen.advance(minutes=21)
+    _poll(shop)
+    assert fake_api.order_calls() == 3
+    assert _connection(shop)["poll_failures"] == 0
+    assert _connection(shop)["last_synced_at"] == frozen.now
+
+
+def test_module_off_never_polled(shop: ChnUser, fake_api: FakeApiAdapter):
+    """公司關閉通路模組：不呼叫平台（審查 m-2）。"""
+    with shop.engine.begin() as conn:
+        conn.execute(
+            text("UPDATE workspace SET modules = array_remove(modules, 'channels') WHERE id = :c"),
+            {"c": shop.company_id},
+        )
+    _poll(shop)
+    assert fake_api.calls == []
+
+
+def test_push_stores_only_ids(shop: ChnUser, fake_api: FakeApiAdapter, erp_app: TestClient):
+    """推播只存通路帳號與訂單編號；轉接器交出的其他內容（金額、個資）不寫進資料庫（審查 m-3）。"""
+    fake_api.orders["API-6001"] = _api_order(shop, "API-6001")
+    body = {
+        "push_id": "p-6",
+        "channel_account_id": shop.last_channel_account_id,
+        "external_order_id": "API-6001",
+        "order_total": 1,
+    }
+    hook = f"/api/hooks/{push.source_name('shopee')}/{shop.company_id}"
+    res = TestClient(erp_app.app).post(
+        hook, content=json.dumps(body), headers={"x-fake-signature": "good"}
+    )
+    assert res.status_code == 200
+    [event] = shop.rows("SELECT body FROM inbound_event")
+    assert event["body"] == {
+        "channel_account_id": shop.last_channel_account_id,
+        "external_order_id": "API-6001",
+    }

@@ -7,7 +7,10 @@
 - 命令（模組 `channels`、權限 `channels:manage`）：
   - `channel_connection.update {connection}`：改成 `api` 而轉接器沒有 `api_orders` 時 422
     `channel_capability_missing`（「{平台}目前只能用上傳報表的方式連線」）；
-  - `channel_connection.pause`／`.resume`：`active` ↔ `paused`；
+  - `channel_connection.pause`／`.resume`：`active` → `paused`；`paused` 或 `disconnected`
+    （平台拒絕憑證）→ `active`；
+  - `channel_connection.disconnect`（系統命令，抓單排程在平台拒絕憑證時使用，Task 17）：
+    `active` → `disconnected`，加 `row_version`、記稽核；
   - `channel_connection.set_credentials {values}`：存進憑證保管庫（`ref` 是通路帳號 id，
     裁定 R-1）；轉接器沒有憑證種類時 422 `channel_capability_missing`。稽核只記
     `{"changed": true}`。
@@ -34,6 +37,7 @@ from src.modules.channels.adapters.base import ChannelAdapter, find_adapter, has
 from src.modules.channels.entity import (
     CONNECTION_CAPABILITIES,
     CONNECTION_LABELS,
+    CONNECTION_STATUS_LABELS,
     CONNECTIONS,
     DEFAULT_CONNECTION,
     DEFAULT_STATUS,
@@ -44,7 +48,8 @@ from src.modules.einvoice.platforms import platform_name
 from src.modules.erp.common import master
 from src.modules.erp.sales.channel_entity import ChannelAccountRow
 from src.modules.erp.sales.channels import KIND_LABELS, KINDS, shop_id_required
-from src.platform import audit, credentials
+from src.platform import audit, commands, credentials
+from src.platform.commands import Command
 from src.platform.context import CommandContext
 from src.platform.integrations.ssrf import blocked_category
 from src.platform.records import parse_id, parse_record_version
@@ -54,6 +59,15 @@ API_ONLY_FILE = "{platform}目前只能用上傳報表的方式連線"
 NO_CREDENTIAL = "{platform}目前不需要設定 API 憑證"
 ACTIVE = "active"
 PAUSED = "paused"
+DISCONNECTED = "disconnected"
+DISCONNECT = "channel_connection.disconnect"
+
+commands.register_production(
+    "channels",
+    Command(
+        DISCONNECT, "channels:manage", "system", allow_system=True, label="平台拒絕憑證，中斷連線"
+    ),
+)
 
 audit.register_table(
     ChannelConnectionRow.__tablename__, ("connection", "status", "authorized_until")
@@ -174,8 +188,8 @@ def _transition(ctx: CommandContext, rid: str | None, body: dict[str, Any], *, t
     master.only_keys(body, frozenset())
     account = _active_account(ctx, rid)
     row = ensure(ctx, account.id)
-    expected = ACTIVE if to == PAUSED else PAUSED
-    if row.status != expected:
+    expected = (ACTIVE,) if to == PAUSED else (PAUSED, DISCONNECTED)
+    if row.status not in expected:
         message = (
             "這個通路的同步不是進行中，不能暫停"
             if to == PAUSED
@@ -194,6 +208,21 @@ def pause(ctx: CommandContext, rid: str | None, body: dict[str, Any]) -> str:
 
 def resume(ctx: CommandContext, rid: str | None, body: dict[str, Any]) -> str:
     return _transition(ctx, rid, body, to=ACTIVE)
+
+
+def disconnect_handler(channel_account_id: uuid.UUID) -> Any:
+    """`channel_connection.disconnect`：還是 `active` 時改成 `disconnected`（其他狀態不動）。"""
+
+    def handler(ctx: CommandContext, _payload: dict[str, Any]) -> str:
+        account = load_account(ctx.db, ctx.require_workspace().id, channel_account_id, lock=True)
+        row = ensure(ctx, account.id)
+        if row.status == ACTIVE:
+            row.status = DISCONNECTED
+            _touch(ctx, row)
+        audit.note(ctx, target_kind=AUDIT_TARGET, target_id=str(account.id))
+        return str(account.id)
+
+    return handler
 
 
 def set_credentials(ctx: CommandContext, rid: str | None, body: dict[str, Any]) -> str:
@@ -221,6 +250,7 @@ def connection_of(row: ChannelConnectionRow | None) -> dict[str, Any]:
     return {
         "connection": row.connection if row is not None else DEFAULT_CONNECTION,
         "status": row.status if row is not None else DEFAULT_STATUS,
+        "status_label": CONNECTION_STATUS_LABELS[row.status if row is not None else DEFAULT_STATUS],
         "authorized_until": _iso(row.authorized_until) if row is not None else None,
         "last_synced_at": _iso(row.last_synced_at) if row is not None else None,
         "last_import_at": _iso(row.last_import_at) if row is not None else None,
@@ -315,6 +345,7 @@ def list_accounts(ctx: CommandContext) -> dict[str, Any]:
                 "connection": conn["connection"],
                 "connection_label": connection_label(conn["connection"]),
                 "status": conn["status"],
+                "status_label": conn["status_label"],
                 "capabilities": _capabilities(adapter),
                 "file_kinds": _file_kinds(adapter),
                 "credential": _credential(known, account, adapter),
