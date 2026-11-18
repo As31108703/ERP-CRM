@@ -93,7 +93,7 @@ defineExpose({ reload: load });
           </span>
           <AttentionText v-if="o.attention_text" :text="o.attention_text" />
         </div>
-        <AttentionActions v-if="o.attention" class="chn-attention__actions" :order-id="o.id" :attention="o.attention" :updated-at="o.updated_at" @done="done" @stale="stale" />
+        <AttentionActions v-if="o.attention" class="chn-attention__actions" :order-id="o.id" :attention="o.attention" :actions="o.attention_actions ?? []" :row-version="o.row_version" :updated-at="o.updated_at" @done="done" @stale="stale" />
       </li>
     </ul>
     <button v-if="nextCursor" type="button" class="btn btn--sm ppage__more" :disabled="moreBusy" data-testid="attention-more" @click="more">載入更多</button>

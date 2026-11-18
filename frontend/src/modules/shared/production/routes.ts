@@ -119,6 +119,8 @@ export const ERP_ROUTES: ErpRoute[] = [
   { path: "/erp/channels", name: "erp-channels", title: "通路", permission: "channels:read", module: "channels", component: () => import("../../channels/production/ChannelsPage.vue") },
   { path: "/erp/channels/orders/:id", name: "erp-channel-order", title: "平台訂單", permission: "channels:read", module: "channels", component: () => import("../../channels/production/ChannelOrderPage.vue") },
   { path: "/erp/channels/connect/:kind?", name: "erp-channel-connect", title: "新增通路", permission: "channels:manage", module: "channels", component: () => import("../../channels/production/ConnectWizard.vue") },
+  { path: "/erp/logistics/shipping", name: "erp-logistics-shipping", title: "出貨", permission: "logistics:read", module: "logistics", component: () => import("../../logistics/production/ShippingPage.vue") },
+  { path: "/erp/logistics/accounts/new", name: "erp-logistics-account-new", title: "新增物流帳號", permission: "logistics:manage", module: "logistics", component: () => import("../../logistics/production/LogisticsAccountWizard.vue") },
   { path: "/erp/developer", name: "erp-developer", title: "開發者", permission: "developer:manage", module: "developer", component: () => import("../../developer/DeveloperPage.vue"), props: { mode: "production" } },
   // 老闆看板：有 arap:read 就能看（業務也看得到應收、應付兩張；其他數字由後端依 accounting:read 決定給不給）
   { path: "/erp/money/dashboard", name: "erp-money-dashboard", title: "老闆看板", permission: "arap:read", module: "accounting", component: () => import("../../accounting/production/money/DashboardPage.vue") },
@@ -167,6 +169,7 @@ export const ERP_NAV: ErpNavItem[] = [
   { key: "erp-einv-channel-modes", label: "通路發票模式", to: "/erp/einvoice/channel-modes", permission: "einvoice:read", module: "einvoice", group: "einvoice", icon: "services", feature: "channel_accounts" },
   { key: "erp-einv-setup", label: "電子發票設定", to: "/erp/einvoice/setup", permission: "einvoice:manage", module: "einvoice", group: "einvoice", icon: "settings" },
   { key: "erp-channels", label: "通路訂單", to: "/erp/channels", permission: "channels:read", module: "channels", group: "channels", icon: "sales" },
+  { key: "erp-logistics-shipping", label: "出貨", to: "/erp/logistics/shipping", permission: "logistics:read", module: "logistics", group: "channels", icon: "purchasing" },
   { key: "erp-developer", label: "開發者", to: "/erp/developer", permission: "developer:manage", module: "developer", group: "channels", icon: "developer" },
   // 員工每天用的收付款（畫面不出現記帳術語）；頁面由後續任務登記路由
   { key: "erp-money-receipts", label: "收款", to: "/erp/money/receipts", permission: "arap:write", module: "accounting", group: "money", icon: "money" },

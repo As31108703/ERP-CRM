@@ -369,6 +369,40 @@ export function preference<T>(method: MutateMethod, path: string, body: unknown)
 }
 
 /**
+ * 回應不是 JSON 的寫入（例如列印託運單標籤：後端回 HTML 或 PDF，並記下列印時間）：帶 csrf、冪等鍵與公司，
+ * 不存 pending（重按一次只是再列印一次）；非 2xx 時解出 ApiError。成功回傳內容與 Content-Type。
+ */
+export async function postForBlob(path: string, body: unknown): Promise<{ blob: Blob; type: string }> {
+  const payload = JSON.stringify(body ?? {});
+  const key = newKey();
+  const send = async () => {
+    inflight.value++;
+    try {
+      let res: Response;
+      try {
+        res = await fetch(path, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { Accept: "*/*", "Content-Type": "application/json", "x-csrf-token": session.csrf, "Idempotency-Key": key, ...companyHeaders() },
+          body: payload,
+        });
+      } catch {
+        throw new ApiError(0, "network_error", "無法連線到伺服器，請確認網路後再試。");
+      }
+      if (!res.ok) throw notify(await decodeError(res));
+      try {
+        return { blob: await res.blob(), type: res.headers.get("Content-Type") ?? "" };
+      } catch {
+        throw new ApiError(res.status, "invalid_response", "內容讀取失敗，請再試一次。");
+      }
+    } finally {
+      inflight.value--;
+    }
+  };
+  return withCsrfRefresh(send, currentAccount());
+}
+
+/**
  * 正式模式帳號層級的寫入（登入、註冊、改密碼、建立／切換公司、接受邀請）：只帶 csrf
  * （沒有工作階段的路由後端不檢查），不帶冪等鍵、版本號與公司，也不存 pending。
  * 收到 403 `csrf_invalid` 時取得新的 csrf 後以同一份內容重送一次（見 `withCsrfRefresh`）。

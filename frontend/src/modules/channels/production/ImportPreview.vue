@@ -10,7 +10,8 @@ import { CHN_API, fetchSummary, PROGRESS_POLL_MS, shortTime } from "./channelsAp
 /**
  * 一份平台報表的預檢卡（`GET …/imports/{batch_id}/summary`）：標題是後端的 `headline`，三個數字
  * （新訂單、狀態更新、需要處理），一句話 `sentence`，同一份檔案匯入過時提醒是誰、什麼時候。
- * 明細可展開（每筆是後端的三段說明），可以「略過這一列」（框架的 skip；略過的那張訂單不會匯入）。
+ * 明細可展開（每筆是後端的三段說明）；後端標為 `error`（這張訂單不能匯入）的列可以「略過這一列」
+ * （框架的 skip；略過的那張訂單不會匯入），`warning` 的列會照樣匯入、進待處理，不提供略過。
  * 「確認匯入」送框架的 confirm，之後每 2 秒讀一次 `progress`，顯示「已寫入 {done}／{total}」，
  * 寫完顯示結果並通知父元件。
  */
@@ -45,14 +46,17 @@ const POLL_FAILURES_MAX = 5;
 let failures = 0;
 const pollStopped = ref(false);
 
-/** 這次讀進度的錯誤要不要停止輪詢：4xx（批次不見了、沒有權限）立刻停，其他連續失敗太多次才停。 */
+/**
+ * 這次讀進度的錯誤要不要停止輪詢：4xx（批次不見了、沒有權限）立刻停，但 429（請求太頻繁）是暫時的，
+ * 與網路或伺服器錯誤一樣連續失敗太多次才停。
+ */
 function giveUp(err: unknown): boolean {
   if (err === null) {
     failures = 0;
     return false;
   }
   failures++;
-  const clientError = err instanceof ApiError && err.status >= 400 && err.status < 500;
+  const clientError = err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 429;
   return clientError || failures >= POLL_FAILURES_MAX;
 }
 
@@ -141,7 +145,7 @@ onBeforeUnmount(() => {
           <li v-for="item in summary.attention_items" :key="item.row_no" class="ppage__row chn-preview__item" :data-testid="`preview-item-${item.row_no}`">
             <span class="ppage__meta">第 {{ item.row_no }} 列{{ item.external_order_id ? `・訂單 ${item.external_order_id}` : "" }}</span>
             <AttentionText :text="item.text" />
-            <div v-if="open" class="ppage__actions">
+            <div v-if="open && item.level === 'error'" class="ppage__actions">
               <button type="button" class="btn btn--sm" :disabled="store.busy" :data-testid="`preview-skip-${item.row_no}`" @click="skip(item.row_no)">略過這一列</button>
             </div>
           </li>

@@ -34,6 +34,7 @@ function account(over: Obj = {}): Obj {
     display_name: "蝦皮主店",
     external_shop_id: "S1",
     connection: "file",
+    connection_label: "上傳報表（後端）",
     status: "active",
     capabilities: ["file_orders", "file_settlement"],
     file_kinds: [{ kind: "orders", label: "蝦皮訂單報表" }],
@@ -62,6 +63,11 @@ function order(over: Obj = {}): Obj {
     attention_text: TEXT,
     sales_order: null,
     updated_at: "2026-11-18T09:05:00+08:00",
+    row_version: 3,
+    attention_actions: [
+      { code: "rematch", label: "重新比對（後端）" },
+      { code: "resolve", label: "標記已處理（後端）" },
+    ],
     ...over,
   };
 }
@@ -78,8 +84,8 @@ function summary(over: Obj = {}): Obj {
     orders: { total: 120, new: 100, existing: 20, status_update: 5, older_skipped: 0, attention: 2, skipped: 0 },
     unparsable_rows: 1,
     attention_items: [
-      { row_no: 4, external_order_id: "2611180004", code: "sku_unknown", text: TEXT },
-      { row_no: 9, external_order_id: null, code: "order_invalid", text: { problem: "第 9 列的數量不是數字（後端）", reason: "看不懂（後端）", fix: "修正檔案後重新上傳（後端）" } },
+      { row_no: 4, external_order_id: "2611180004", level: "warning", code: "sku_unknown", text: TEXT },
+      { row_no: 9, external_order_id: null, level: "error", code: "order_invalid", text: { problem: "第 9 列的數量不是數字（後端）", reason: "看不懂（後端）", fix: "修正檔案後重新上傳（後端）" } },
     ],
     previous_upload: null,
     progress: null,
@@ -92,7 +98,7 @@ function base(over: Obj = {}, health: Obj = PROD_HEALTH): Obj {
     "/api/health": health,
     "/api/v1/auth/me": session(),
     "/api/v1/workspace/view": chnView(),
-    [`${API}/accounts`]: { items: [account(), account({ channel_account_id: "ca2", display_name: "蝦皮二店", connection: "api", attention_count: 0, last_import_at: null, last_synced_at: "2026-11-18T10:00:00+08:00", credential: { configured: true, last4: "9912" } })] },
+    [`${API}/accounts`]: { items: [account(), account({ channel_account_id: "ca2", display_name: "蝦皮二店", connection: "api", connection_label: "API 自動抓單（後端）", attention_count: 0, last_import_at: null, last_synced_at: "2026-11-18T10:00:00+08:00", credential: { configured: true, last4: "9912" } })] },
     [`${API}/attention/count`]: { total: 3, by_account: { ca1: 3 } },
     [`${API}/orders?limit=50`]: { items: [order()], next_cursor: null },
     [`${API}/orders?limit=50&attention=any`]: { items: [order()], next_cursor: null },
@@ -146,11 +152,11 @@ describe("channels page", () => {
     const card = q("[data-testid=channel-card-ca1]")!;
     expect(card.textContent).toContain("蝦皮（後端）");
     expect(card.textContent).toContain("蝦皮主店");
-    expect(card.querySelector("[data-testid=channel-card-connection]")?.textContent).toBe("連線方式：上傳報表");
+    expect(card.querySelector("[data-testid=channel-card-connection]")?.textContent).toBe("連線方式：上傳報表（後端）");
     expect(card.querySelector("[data-testid=channel-card-latest]")?.textContent).toContain("2026-11-18 09:30");
     expect(q("[data-testid=channel-card-attention-ca1]")?.textContent?.trim()).toBe("需要處理 3 筆");
     const second = q("[data-testid=channel-card-ca2]")!;
-    expect(second.querySelector("[data-testid=channel-card-connection]")?.textContent).toBe("連線方式：API 自動抓單");
+    expect(second.querySelector("[data-testid=channel-card-connection]")?.textContent).toBe("連線方式：API 自動抓單（後端）");
     expect(second.textContent).toContain("已設定（末四碼 9912）");
     expect(q("[data-testid=channel-card-attention-ca2]")).toBeNull();
     // 分頁上的待處理數字照後端的計數；按卡片的「需要處理」切到待處理
@@ -269,6 +275,8 @@ describe("channels page", () => {
     expect(q("[data-testid=preview-sentence]")?.textContent).toBe("會新增 100 筆訂單，2 筆需要你處理（後端）");
     // 明細是後端的三段說明；略過一列送框架的 skip
     expect(q("[data-testid=preview-item-4]")?.textContent).toContain(TEXT.problem);
+    // 只有後端標為 error（不能匯入）的列可以略過；warning 的列照樣匯入、進待處理
+    expect(q("[data-testid=preview-skip-4]")).toBeNull();
     await click("[data-testid=preview-skip-9]");
     expect(bodyOf(callsTo(fetchMock, "/api/v1/imports/batches/b1/skip")[0])).toEqual({ rows: [9], skip: true });
 
@@ -335,7 +343,9 @@ describe("channels page", () => {
     await click("[data-testid=attention-rematch]");
     const [post] = callsTo(fetchMock, `${API}/orders/o1/rematch`);
     expect(bodyOf(post)).toEqual({});
-    expect(header(post, "If-Match-Record")).toBe("7");
+    // 清單每列有 row_version（Task 11），直接用它，不再讀詳情
+    expect(header(post, "If-Match-Record")).toBe("3");
+    expect(callsTo(fetchMock, `${API}/orders/o1`, "GET")).toHaveLength(0);
     expect(q("[data-testid=attention-notice]")?.textContent).toBe("已重新比對。");
   });
 
@@ -358,8 +368,9 @@ describe("channels page", () => {
     q<HTMLFormElement>("[data-testid=attention-resolve-form]")!.dispatchEvent(new Event("submit", { cancelable: true }));
     await settle();
     const [post] = callsTo(fetchMock, `${API}/orders/o1/resolve`);
-    expect(bodyOf(post)).toEqual({ note: "已開立銷貨退回單" });
-    expect(header(post, "If-Match-Record")).toBe("4");
+    // 帶畫面上的待處理代碼（後端發現已經不是這一項時回 409）
+    expect(bodyOf(post)).toEqual({ note: "已開立銷貨退回單", attention: "cancelled_after_shipped" });
+    expect(header(post, "If-Match-Record")).toBe("3");
   });
 
   it("order timeline and sales link", async () => {
@@ -410,27 +421,50 @@ describe("channels page", () => {
     expect(q("[data-testid=channels-connect]")).toBeNull();
   });
 
-  it("resolve from the list does not send when the order changed meanwhile", async () => {
-    // 清單上看到的是「貨號找不到」，但訂單已經變成「出貨後取消」：不可以把沒看過的那一項標記成已處理
+  it("resolve from the list sends the expected attention and reloads when it changed", async () => {
+    // 清單上看到的是「貨號找不到」，但訂單已經變成「出貨後取消」：後端以送出的待處理代碼判斷，回 409，清單重新讀取
     let listReads = 0;
     const fetchMock = stubApi(
       base({
         [`${API}/orders?limit=50&attention=any`]: () => {
           listReads++;
-          return json(200, { items: [listReads === 1 ? order() : order({ attention: "cancelled_after_shipped", updated_at: "2026-11-18T10:00:00+08:00" })], next_cursor: null });
+          return json(200, { items: [listReads === 1 ? order() : order({ attention: "cancelled_after_shipped", updated_at: "2026-11-18T10:00:00+08:00", row_version: 4, attention_actions: [{ code: "resolve", label: "標記已處理（後端）" }] })], next_cursor: null });
         },
-        [`${API}/orders/o1`]: { ...order({ attention: "cancelled_after_shipped", updated_at: "2026-11-18T10:00:00+08:00" }), status_raw: null, attention_params: {}, unified: {}, timeline: [], row_version: 9 },
-        [`POST ${API}/orders/o1/resolve`]: receipt("o1"),
+        [`POST ${API}/orders/o1/resolve`]: err(409, "record_stale", "這筆訂單的待處理已經變了，請重新整理（後端）"),
       }),
     );
     await mountApp("/erp/channels?tab=attention");
     await click("[data-testid=attention-resolve]");
     typeInto(q("[data-testid=attention-note]"), "已補貨號");
     q<HTMLFormElement>("[data-testid=attention-resolve-form]")!.dispatchEvent(new Event("submit", { cancelable: true }));
-    await settle();
-    expect(callsTo(fetchMock, `${API}/orders/o1/resolve`)).toHaveLength(0);
-    expect(q("[data-testid=attention-notice]")?.textContent).toBe("這筆訂單剛有更新，已重新讀取，請再看一次。");
-    expect(listReads).toBe(2);
+    await settleUntil(() => expect(listReads).toBe(2));
+    const [post] = callsTo(fetchMock, `${API}/orders/o1/resolve`);
+    expect(bodyOf(post)).toEqual({ note: "已補貨號", attention: "sku_unknown" });
+    expect(header(post, "If-Match-Record")).toBe("3");
+    // 重新讀到的新待處理只能「標記已處理」（按鈕照後端的 attention_actions）
+    expect(q("[data-testid=attention-rematch]")).toBeNull();
+    expect(q("[data-testid=attention-resolve]")?.textContent?.trim()).toBe("標記已處理（後端）");
+  });
+
+  it("only the backend actions are offered per item", async () => {
+    stubApi(
+      base({
+        [`${API}/orders?limit=50&attention=any`]: {
+          items: [
+            order(),
+            order({ id: "o2", external_order_id: "2611180002", attention: "gift_line", attention_actions: [{ code: "resolve", label: "標記已處理（後端）" }] }),
+          ],
+          next_cursor: null,
+        },
+      }),
+    );
+    await mountApp("/erp/channels?tab=attention");
+    const first = q("[data-testid=attention-o1]")!;
+    expect(first.querySelector("[data-testid=attention-rematch]")?.textContent?.trim()).toBe("重新比對（後端）");
+    expect(first.querySelector("[data-testid=attention-resolve]")?.textContent?.trim()).toBe("標記已處理（後端）");
+    const second = q("[data-testid=attention-o2]")!;
+    expect(second.querySelector("[data-testid=attention-rematch]")).toBeNull();
+    expect(second.querySelector("[data-testid=attention-resolve]")).not.toBeNull();
   });
 
   it("card attention count filters by that account", async () => {
@@ -449,10 +483,12 @@ describe("channels page", () => {
     expect(callsTo(fetchMock, `${API}/orders?limit=50&attention=any`, "GET")).toHaveLength(1);
   });
 
-  it("unknown connection value is shown as is", async () => {
-    stubApi(base({ [`${API}/accounts`]: { items: [account({ connection: "push" })] } }));
+  it("connection name comes from the backend label", async () => {
+    stubApi(base({ [`${API}/accounts`]: { items: [account({ connection: "push", connection_label: "推播（後端）" }), account({ channel_account_id: "ca3", connection: "push", connection_label: "" })] } }));
     await mountApp("/erp/channels");
-    expect(q("[data-testid=channel-card-connection]")?.textContent).toBe("連線方式：push");
+    expect(q("[data-testid=channel-card-ca1] [data-testid=channel-card-connection]")?.textContent).toBe("連線方式：推播（後端）");
+    // 後端沒有名稱時照原值顯示，不留白
+    expect(q("[data-testid=channel-card-ca3] [data-testid=channel-card-connection]")?.textContent).toBe("連線方式：push");
   });
 
   it("order page reloads after a stale action", async () => {
@@ -518,6 +554,35 @@ describe("channels page", () => {
     await vi.advanceTimersByTimeAsync(6000);
     expect(callsTo(fetchMock, `${API}/imports/b1/summary`, "GET")).toHaveLength(b1Reads);
     expect(callsTo(fetchMock, `${API}/imports/b2/summary`, "GET")).toHaveLength(b2Reads);
+  });
+
+  it("progress polling treats 429 as transient", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+    let mode: "busy" | "done" = "busy";
+    const writing = summary({ status: "committed", progress: { status: "running", total: 120, done: 50, failed: 0 } });
+    const fetchMock = stubApi(
+      base({
+        [`POST ${API}/imports`]: receipt("b1", { batch_id: "b1" }),
+        [`${API}/imports/b1/summary`]: () => {
+          const reads = callsTo(fetchMock, `${API}/imports/b1/summary`, "GET").length;
+          if (reads === 1) return json(200, writing);
+          if (mode === "busy") return json(429, { error: { code: "rate_limited", message: "請求太頻繁，請稍後再試（後端）" } });
+          return json(200, summary({ status: "committed", progress: { status: "done", total: 120, done: 120, failed: 0 } }));
+        },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/channels");
+    await pickFiles([new File(["x"], "a.xlsx")]);
+    expect(q("[data-testid=preview-progress]")?.textContent).toBe("已寫入 50／120");
+    // 429 不是永久錯誤：不停止輪詢
+    await vi.advanceTimersByTimeAsync(2000);
+    await settleUntil(() => expect(callsTo(fetchMock, `${API}/imports/b1/summary`, "GET").length).toBeGreaterThanOrEqual(2));
+    expect(q("[data-testid=preview-poll-stopped]")).toBeNull();
+    mode = "done";
+    await vi.advanceTimersByTimeAsync(2000);
+    await settleUntil(() => expect(q("[data-testid=preview-result]")?.textContent).toContain("寫入 120 筆"));
+    expect(q("[data-testid=preview-poll-stopped]")).toBeNull();
+    wrapper.unmount();
   });
 
   it("worker paused banner", async () => {

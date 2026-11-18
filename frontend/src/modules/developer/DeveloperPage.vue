@@ -10,6 +10,7 @@ import ApiKeysPanel from "./ApiKeysPanel.vue";
 import ConnectionSummary from "./ConnectionSummary.vue";
 import DeliveriesPanel from "./DeliveriesPanel.vue";
 import { DOCS_PATH, fetchOptions } from "./developerApi";
+import SandboxSimulatePanel from "./SandboxSimulatePanel.vue";
 import WebhooksPanel from "./WebhooksPanel.vue";
 
 /**
@@ -17,6 +18,7 @@ import WebhooksPanel from "./WebhooksPanel.vue";
  * 預設只給老闆看一句官網連線摘要與文件連結；金鑰、webhook 與投遞紀錄收在「進階」，
  * 展開時才掛上（才讀取），收起或離開頁面時連同只顯示一次的金鑰原文一起卸下。
  * 選項（權限範圍、webhook 事件）由這一頁讀一次，以 prop 傳給各區塊。
+ * 沙盒另有「模擬出貨」（只在模擬模式，見 `SandboxSimulatePanel`）。
  */
 const props = defineProps<{ mode: "production" | "sandbox" }>();
 const sandbox = computed(() => props.mode === "sandbox");
@@ -81,11 +83,12 @@ async function toggleAdvanced(): Promise<void> {
       :disabled="toggling"
       @click="toggleAdvanced"
     >
-      {{ advanced ? "收起進階" : "進階（API 金鑰、webhook 與投遞紀錄）" }}
+      {{ advanced ? "收起進階" : sandbox ? "進階（API 金鑰、模擬出貨、webhook 與投遞紀錄）" : "進階（API 金鑰、webhook 與投遞紀錄）" }}
     </button>
     <div v-if="advanced" id="dev-advanced" class="dev-advanced__body">
       <p v-if="optionsError" class="ppage__error" role="alert">{{ optionsError }}</p>
       <ApiKeysPanel :options="options" :sandbox="sandbox" />
+      <SandboxSimulatePanel v-if="sandbox" />
       <WebhooksPanel :options="options" :sandbox="sandbox" @changed="deliveriesToken++" />
       <DeliveriesPanel :options="options" :refresh-token="deliveriesToken" />
     </div>

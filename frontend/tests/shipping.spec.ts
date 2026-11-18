@@ -1,0 +1,490 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import ImportWizard from "../src/modules/shared/production/ImportWizard.vue";
+import { bodyOf, callsTo, header, mountApp, PROD_HEALTH, resetClient, session, settle, stubApi } from "./authHarness";
+import { err } from "./erpDocHarness";
+import { json } from "./overviewHarness";
+import { C1, roleView } from "./prodHarness";
+import "../src/modules/logistics/production/ShippingPage.vue";
+import "../src/modules/logistics/production/LogisticsAccountWizard.vue";
+
+beforeEach(resetClient);
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  document.body.innerHTML = "";
+});
+
+const API = "/api/v1/logistics";
+type Obj = Record<string, unknown>;
+
+/** 啟用物流模組的公司（SP5 Task 11：`logistics:read` 所有角色、`logistics:write` 老闆／業務／倉管、`logistics:manage` 老闆）。 */
+const LOG_MODULES = ["crm", "inventory", "purchasing", "sales", "channels", "logistics"];
+function logView(extra: string[] = ["channels:read", "logistics:read", "logistics:write", "logistics:manage"], role: Parameters<typeof roleView>[0] = "owner") {
+  const view = roleView(role, C1, "csrf-view", LOG_MODULES);
+  return { ...view, permissions: [...view.permissions, ...extra] };
+}
+const receipt = (result: string, over: Obj = {}) => ({ result, replayed: false, version: 5, csrf: "csrf-view", receipt: { version: 5 }, ...over });
+
+function logAccount(over: Obj = {}): Obj {
+  return {
+    id: "la1",
+    provider: "ecpay",
+    provider_label: "綠界科技（後端）",
+    display_name: "綠界超商",
+    merchant_ref: null,
+    environment: "test",
+    environment_label: "測試環境（後端）",
+    connection: "api",
+    connection_label: "API 自動建單（後端）",
+    status: "active",
+    status_label: "使用中（後端）",
+    services: [
+      { value: "cvs_c2c", label: "超商取貨（店到店）（後端）" },
+      { value: "cvs_b2c", label: "超商取貨（大宗寄倉）（後端）" },
+    ],
+    b2c_verified: false,
+    capabilities: ["create", "cvs_map", "print", "status_poll", "status_push"],
+    credential: { configured: true, last4: "AB12" },
+    updated_at: "2026-11-19T01:00:00Z",
+    row_version: 1,
+    push_reachable: true,
+    ...over,
+  };
+}
+
+const CARRIERS = [
+  { carrier: "tcat", label: "黑貓宅急便（後端）", tracking_url: "https://www.t-cat.com.tw/inquire/trace.aspx" },
+  { carrier: "hct", label: "新竹物流（後端）", tracking_url: "https://www.hct.com.tw/Search/SearchGoods_n.aspx" },
+  { carrier: "cvs_family", label: "全家（後端）", tracking_url: null },
+  { carrier: "other", label: "其他物流（後端）", tracking_url: null },
+];
+
+function toShip(n: number, over: Obj = {}): Obj {
+  return {
+    channel_order_id: `co${n}`,
+    external_order_id: `W${String(n).padStart(4, "0")}`,
+    account_label: "自家官網",
+    group: "cvs",
+    recipient_name: "王小明",
+    cvs_store: { brand: "cvs_family", store_id: "F001", store_name: "中和店" },
+    cod_amount: null,
+    sales_order: { id: `so${n}`, doc_no: `SO-202611-${String(n).padStart(4, "0")}` },
+    ...over,
+  };
+}
+
+function consignment(id: string, over: Obj = {}): Obj {
+  return {
+    id,
+    channel_order_id: "co1",
+    external_order_id: "W0001",
+    sales_order: { id: "so1", doc_no: "SO-202611-0001" },
+    shipment_id: "sh1",
+    provider: "ecpay",
+    provider_label: "綠界科技（後端）",
+    carrier: "cvs_family",
+    carrier_label: "全家（後端）",
+    service: "cvs_c2c",
+    service_label: "超商取貨（店到店）（後端）",
+    tracking_number: null,
+    cvs_payment_no: null,
+    cvs_store: { brand: "cvs_family", store_id: "F001", store_name: "中和店" },
+    cod_amount: null,
+    status: "created",
+    status_label: "已建立（後端）",
+    label: "已建立寄件單（全家 F123）（後端）",
+    tracking_url: null,
+    created_at: "2026-11-19T02:00:00Z",
+    closed_at: null,
+    can_void: false,
+    void_hint: null,
+    row_version: 2,
+    ...over,
+  };
+}
+
+const EMPTY_PAGE = { items: [], next_cursor: null };
+
+function base(over: Obj = {}): Obj {
+  return {
+    "/api/health": PROD_HEALTH,
+    "/api/v1/auth/me": session(),
+    "/api/v1/workspace/view": logView(),
+    [`${API}/accounts`]: { items: [logAccount()] },
+    [`${API}/carriers`]: CARRIERS,
+    [`${API}/to-ship?group=cvs`]: { items: [toShip(1)] },
+    [`${API}/to-ship?group=home`]: { items: [toShip(7, { group: "home", cvs_store: null })] },
+    [`${API}/to-ship?group=platform`]: { items: [toShip(9, { group: "platform", cvs_store: null, account_label: "蝦皮主店", external_order_id: "SP2611190009" })] },
+    [`${API}/consignments?group=cvs`]: EMPTY_PAGE,
+    [`${API}/consignments?group=home`]: EMPTY_PAGE,
+    [`${API}/consignments?group=platform`]: EMPTY_PAGE,
+    "/api/v1/imports/logistics_tracking/info": { extensions: [".xlsx", ".csv"], formats_label: "Excel 或 CSV（後端）" },
+    ...over,
+  };
+}
+
+const q = <T extends Element = HTMLElement>(sel: string) => document.querySelector(sel) as T | null;
+async function click(sel: string): Promise<void> {
+  const el = q(sel);
+  if (!el) throw new Error(`找不到 ${sel}`);
+  el.click();
+  await settle();
+}
+const typeInto = (el: Element | null, value: string) => {
+  const input = el as HTMLInputElement;
+  input.value = value;
+  input.dispatchEvent(new Event("input"));
+};
+function choose(sel: string, value: string): void {
+  const el = q<HTMLSelectElement>(sel)!;
+  el.value = value;
+  el.dispatchEvent(new Event("change"));
+}
+function check(sel: string): void {
+  const el = q<HTMLInputElement>(sel)!;
+  el.checked = !el.checked;
+  el.dispatchEvent(new Event("change"));
+}
+function enter(sel: string): void {
+  q(sel)!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+}
+/** 一直等到條件成立（每次先 settle 再檢查），不靠固定的輪數。 */
+async function settleUntil(check: () => void): Promise<void> {
+  await vi.waitFor(
+    async () => {
+      await settle();
+      check();
+    },
+    { timeout: 3000, interval: 5 },
+  );
+}
+
+describe("shipping page", () => {
+  it("grouped tabs", async () => {
+    stubApi(
+      base({
+        [`${API}/consignments?group=platform`]: { items: [consignment("c9", { provider: "platform", carrier: "platform", external_order_id: "SP2611190008", tracking_number: "TW2611190008", label: "已出貨（平台物流 TW2611190008）（後端）" })], next_cursor: null },
+      }),
+    );
+    const { router } = await mountApp("/erp/logistics/shipping");
+    // 物流帳號照後端名稱
+    expect(q("[data-testid=shipping-account-la1]")?.textContent).toContain("綠界科技（後端）・API 自動建單（後端）・使用中（後端）");
+    expect(q("[data-testid=shipping-account-la1]")?.textContent).toContain("已設定（末四碼 AB12）");
+    // 三個分頁，預設超商；門市品牌用後端業者名稱，不顯示代碼
+    expect(Array.from(document.querySelectorAll("[role=tab]")).map((t) => t.textContent?.trim())).toEqual(["超商", "宅配", "平台物流"]);
+    expect(q("[data-testid=cvs-row-co1]")?.textContent).toContain("全家（後端）中和店");
+    expect(document.body.textContent).not.toContain("cvs_family");
+
+    await click("[data-testid=shipping-tab-home]");
+    expect(router.currentRoute.value.query.tab).toBe("home");
+    expect(q("[data-testid=home-row-co7]")?.textContent).toContain("SO-202611-0007");
+    expect(q("[data-testid=cvs-panel]")).toBeNull();
+
+    await click("[data-testid=shipping-tab-platform]");
+    await settleUntil(() => expect(q("[data-testid=consignment-c9]")).not.toBeNull());
+    expect(q("[data-testid=consignment-c9]")?.textContent).toContain("SP2611190008");
+    expect(q("[data-testid=consignment-c9]")?.textContent).toContain("TW2611190008");
+    expect(q("[data-testid=consignment-c9] [data-testid=consignment-label]")?.textContent).toBe("已出貨（平台物流 TW2611190008）（後端）");
+    expect(q("[data-testid=platform-row-co9]")?.textContent).toContain("SP2611190009");
+    // 側欄「通路」分組有出貨頁
+    expect(q("[data-testid=nav-group-channels]")?.textContent).toContain("出貨");
+  });
+
+  it("void shows the backend hint before and after", async () => {
+    const HINT = "作廢後這個單號就可以用在別張訂單；原出貨單上的單號不會清除，請帶回正確的單號。（後端）";
+    let voided = false;
+    const fetchMock = stubApi(
+      base({
+        [`${API}/consignments?group=cvs`]: () =>
+          json(200, {
+            items: [
+              voided ? consignment("c1", { status: "void", label: "託運單已作廢（後端）" }) : consignment("c1", { can_void: true, void_hint: HINT }),
+              consignment("c2", { external_order_id: "W0002", can_void: false }),
+            ],
+            next_cursor: null,
+          }),
+        [`POST ${API}/consignments/c1/void`]: () => {
+          voided = true;
+          return json(200, receipt("c1"));
+        },
+      }),
+    );
+    await mountApp("/erp/logistics/shipping");
+    await settleUntil(() => expect(q("[data-testid=consignment-c1]")).not.toBeNull());
+    expect(q("[data-testid=consignment-c1] [data-testid=consignment-void-hint]")?.textContent).toBe(HINT);
+    // 後端說不能作廢的沒有按鈕
+    expect(q("[data-testid=consignment-void-c2]")).toBeNull();
+    await click("[data-testid=consignment-void-c1]");
+    const [post] = callsTo(fetchMock, `${API}/consignments/c1/void`);
+    expect(header(post, "If-Match-Record")).toBe("2");
+    await settleUntil(() => expect(q("[data-testid=consignment-notice]")?.textContent).toBe(`託運單已作廢。${HINT}`));
+    expect(q("[data-testid=consignment-void-c1]")).toBeNull();
+  });
+
+  it("cvs batch create then print", async () => {
+    const ids = Array.from({ length: 20 }, (_, i) => `c${i + 1}`);
+    const orders = Array.from({ length: 20 }, (_, i) => toShip(i + 1));
+    let created = false;
+    const fetchMock = stubApi(
+      base({
+        [`${API}/to-ship?group=cvs`]: () => json(200, { items: created ? [] : orders }),
+        [`POST ${API}/consignments/batch`]: () => {
+          created = true;
+          return json(200, receipt(ids[0], { consignment_ids: ids }));
+        },
+        [`${API}/consignments?group=cvs`]: () =>
+          json(200, { items: created ? ids.map((id, i) => consignment(id, { external_order_id: `W${String(i + 1).padStart(4, "0")}`, label: `已建立寄件單（全家 F${i}）（後端）` })) : [], next_cursor: null }),
+        [`POST ${API}/consignments/print`]: () => new Response("<html><body><h1>標籤</h1><script>window.print()</script></body></html>", { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } }),
+      }),
+    );
+    const tab = { location: { href: "" }, opener: {} as unknown, close: vi.fn() };
+    const open = vi.spyOn(window, "open").mockReturnValue(tab as unknown as Window);
+    const blobs: Blob[] = [];
+    vi.stubGlobal("URL", Object.assign(Object.create(URL), URL, { createObjectURL: vi.fn((b: Blob) => (blobs.push(b), "blob:label-1")), revokeObjectURL: vi.fn() }));
+
+    await mountApp("/erp/logistics/shipping");
+    expect(document.querySelectorAll("[data-testid^=cvs-row-]")).toHaveLength(20);
+    check("[data-testid=cvs-select-all]");
+    await settle();
+    await click("[data-testid=cvs-create-open]");
+    // 只有一個可以建單的帳號時預選
+    expect(q<HTMLSelectElement>("[data-testid=cvs-account]")?.value).toBe("la1");
+    const services = Array.from(document.querySelectorAll("[data-testid=cvs-service] option")).map((o) => o.textContent);
+    expect(services).toContain("超商取貨（店到店）（後端）");
+    choose("[data-testid=cvs-service]", "cvs_c2c");
+    await settle();
+    await click("[data-testid=cvs-create-submit]");
+
+    const posts = callsTo(fetchMock, `${API}/consignments/batch`);
+    expect(posts).toHaveLength(1);
+    expect(bodyOf(posts[0])).toEqual({ channel_order_ids: orders.map((o) => o.channel_order_id), logistics_account_id: "la1", service: "cvs_c2c" });
+    await settleUntil(() => expect(q("[data-testid=cvs-print]")).not.toBeNull());
+    expect(q("[data-testid=cvs-progress]")?.textContent).toContain("建立進度：20／20");
+    expect(q("[data-testid=cvs-progress-c3]")?.textContent).toContain("已建立寄件單（全家 F2）（後端）");
+
+    await click("[data-testid=cvs-print]");
+    await settleUntil(() => expect(tab.location.href).toBe("blob:label-1"));
+    expect(open).toHaveBeenCalledTimes(1);
+    const prints = callsTo(fetchMock, `${API}/consignments/print`);
+    expect(prints).toHaveLength(1);
+    expect(bodyOf(prints[0])).toEqual({ ids });
+    expect(header(prints[0], "x-csrf-token")).toBeTruthy();
+    // 物流商的 HTML 放進沒有 allow-same-origin 的 sandbox iframe，外層沒有程式碼
+    const page = await new Promise<string>((resolve) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result));
+      r.readAsText(blobs[0]);
+    });
+    expect(page).toContain('<iframe sandbox="allow-scripts allow-modals"');
+    expect(page).not.toContain("allow-same-origin");
+    expect(page).toContain("&lt;h1&gt;標籤&lt;/h1&gt;");
+    expect(page).not.toMatch(/<script/);
+  });
+
+  it("cvs batch validation lists each order", async () => {
+    stubApi(
+      base({
+        [`${API}/to-ship?group=cvs`]: { items: [toShip(1), toShip(2)] },
+        [`POST ${API}/consignments/batch`]: () => json(422, { error: { code: "payload_invalid", message: "有 1 張訂單不能建立寄件單（後端）", detail: { rows: [{ channel_order_id: "co2", message: "這張訂單由平台安排物流（後端）" }] } } }),
+      }),
+    );
+    await mountApp("/erp/logistics/shipping");
+    check("[data-testid=cvs-pick-co1]");
+    await settle();
+    check("[data-testid=cvs-pick-co2]");
+    await settle();
+    await click("[data-testid=cvs-create-open]");
+    choose("[data-testid=cvs-service]", "cvs_c2c");
+    await settle();
+    await click("[data-testid=cvs-create-submit]");
+    expect(q("[data-testid=cvs-create-error]")?.textContent).toBe("有 1 張訂單不能建立寄件單（後端）");
+    expect(q("[data-testid=cvs-create-problems]")?.textContent).toContain("W0002：這張訂單由平台安排物流（後端）");
+    expect(q("[data-testid=cvs-progress]")).toBeNull();
+  });
+
+  it("scan mode success and error", async () => {
+    const play = vi.fn(() => Promise.resolve());
+    const made: string[] = [];
+    vi.stubGlobal(
+      "Audio",
+      class {
+        constructor(src: string) {
+          made.push(src);
+        }
+        play = play;
+      },
+    );
+    const fetchMock = stubApi(
+      base({
+        [`POST ${API}/scan`]: (_url: string, init: RequestInit) => {
+          const body = JSON.parse(String(init.body)) as Obj;
+          if (body.tracking_barcode === "TAKEN-1") return err(409, "tracking_taken", "這張託運單號已經用在訂單 A123")();
+          return json(200, receipt("c1"));
+        },
+      }),
+    );
+    await mountApp("/erp/logistics/shipping?tab=home");
+    choose("[data-testid=home-carrier]", "tcat");
+    await settle();
+    await click("[data-testid=home-scan]");
+    const first = q<HTMLInputElement>("[data-testid=scan-order]")!;
+    const second = q<HTMLInputElement>("[data-testid=scan-tracking]")!;
+    expect(document.activeElement).toBe(first);
+    expect(q("[data-testid=scan-mode]")?.textContent).toContain("刷單號・黑貓宅急便（後端）");
+
+    typeInto(first, "SO-202611-0007");
+    enter("[data-testid=scan-order]");
+    await settle();
+    expect(document.activeElement).toBe(second);
+    typeInto(second, "907712345678");
+    enter("[data-testid=scan-tracking]");
+    await settleUntil(() => expect(q("[data-testid=scan-ok]")).not.toBeNull());
+    const [post] = callsTo(fetchMock, `${API}/scan`);
+    expect(bodyOf(post)).toEqual({ order_barcode: "SO-202611-0007", tracking_barcode: "907712345678", carrier: "tcat" });
+    expect(q("[data-testid=scan-mode]")?.classList.contains("scan--ok")).toBe(true);
+    expect(play).toHaveBeenCalledTimes(1);
+    expect(made[0]).toMatch(/^data:audio\/wav;base64,/);
+    expect(first.value).toBe("");
+    expect(second.value).toBe("");
+    expect(document.activeElement).toBe(first);
+
+    typeInto(first, "SO-202611-0008");
+    enter("[data-testid=scan-order]");
+    typeInto(second, "TAKEN-1");
+    enter("[data-testid=scan-tracking]");
+    await settleUntil(() => expect(q("[data-testid=scan-error]")).not.toBeNull());
+    expect(q("[data-testid=scan-error]")?.textContent).toBe("這張託運單號已經用在訂單 A123");
+    expect(first.value).toBe("SO-202611-0008");
+    expect(second.value).toBe("TAKEN-1");
+    expect(play).toHaveBeenCalledTimes(1);
+  });
+
+  it("scan mode stays quiet when audio is not allowed", async () => {
+    vi.stubGlobal(
+      "Audio",
+      class {
+        play() {
+          return Promise.reject(new Error("NotAllowedError"));
+        }
+      },
+    );
+    stubApi(base({ [`POST ${API}/scan`]: receipt("c1") }));
+    await mountApp("/erp/logistics/shipping?tab=home");
+    choose("[data-testid=home-carrier]", "hct");
+    await settle();
+    await click("[data-testid=home-scan]");
+    typeInto(q("[data-testid=scan-order]"), "W0007");
+    typeInto(q("[data-testid=scan-tracking]"), "8012345678");
+    enter("[data-testid=scan-tracking]");
+    await settleUntil(() => expect(q("[data-testid=scan-ok]")).not.toBeNull());
+    expect(q("[data-testid=scan-error]")).toBeNull();
+  });
+
+  it("tracking file import uses ImportWizard", async () => {
+    const { wrapper } = await (async () => {
+      stubApi(base());
+      return mountApp("/erp/logistics/shipping?tab=home");
+    })();
+    // 業者名稱是後端的
+    const options = Array.from(document.querySelectorAll("[data-testid=home-carrier] option")).map((o) => o.textContent);
+    expect(options).toContain("新竹物流（後端）");
+    expect(wrapper.findComponent(ImportWizard).exists()).toBe(false);
+    choose("[data-testid=home-carrier]", "hct");
+    await settle();
+    await click("[data-testid=home-upload]");
+    const wizard = wrapper.findComponent(ImportWizard);
+    expect(wizard.exists()).toBe(true);
+    expect(wizard.props("kind")).toBe("logistics_tracking");
+    expect(wizard.props("params")).toEqual({ carrier: "hct" });
+  });
+
+  it("read-only role has no write buttons", async () => {
+    stubApi(base({ "/api/v1/workspace/view": logView(["channels:read", "logistics:read"], "bookkeeper"), [`${API}/consignments?group=cvs`]: { items: [consignment("c1", { can_void: true, void_hint: "說明（後端）" })], next_cursor: null } }));
+    await mountApp("/erp/logistics/shipping");
+    await settleUntil(() => expect(q("[data-testid=consignment-c1]")).not.toBeNull());
+    expect(q("[data-testid=cvs-create-open]")).toBeNull();
+    expect(q("[data-testid=cvs-select-all]")).toBeNull();
+    expect(q("[data-testid=consignment-void-c1]")).toBeNull();
+    expect(q("[data-testid=shipping-add-account]")).toBeNull();
+    await click("[data-testid=shipping-tab-home]");
+    expect(q("[data-testid=home-scan]")).toBeNull();
+    expect(q("[data-testid=home-upload]")).toBeNull();
+  });
+});
+
+describe("logistics account wizard", () => {
+  it("ecpay wizard b2c and push unreachable notes", async () => {
+    let configured = false;
+    const fetchMock = stubApi(
+      base({
+        [`${API}/accounts`]: () => json(200, { items: [logAccount({ id: "la9", display_name: "綠界超商", credential: { configured, last4: configured ? "9Z8Y" : null }, push_reachable: false })] }),
+        [`POST ${API}/accounts`]: receipt("la9"),
+        [`PUT ${API}/accounts/la9/credentials`]: () => {
+          configured = true;
+          return json(200, receipt("la9"));
+        },
+      }),
+    );
+    await mountApp("/erp/logistics/accounts/new");
+    await click("[data-testid=lwiz-provider-ecpay]");
+    typeInto(q("[data-testid=lwiz-name]"), "綠界超商");
+    expect(q("[data-testid=lwiz-b2c]")).toBeNull();
+    check("[data-testid=lwiz-service-cvs_c2c]");
+    await settle();
+    check("[data-testid=lwiz-service-cvs_b2c]");
+    await settle();
+    // 大宗寄倉要先完成測標
+    expect(q("[data-testid=lwiz-b2c]")?.textContent).toContain("測標");
+    check("[data-testid=lwiz-b2c-verified]");
+    await settle();
+    await click("[data-testid=lwiz-create]");
+    const [create] = callsTo(fetchMock, `${API}/accounts`);
+    expect(bodyOf(create)).toEqual({ provider: "ecpay", display_name: "綠界超商", connection: "api", services: ["cvs_c2c", "cvs_b2c"], environment: "test", b2c_verified: true });
+
+    // 每一欄都說明去綠界後台哪裡找
+    const form = q("[data-testid=lwiz-cred-form]")!;
+    expect(form.textContent).toContain("特店編號（MerchantID）");
+    expect(form.textContent).toContain("去哪裡找");
+    expect(form.textContent).toContain("廠商管理後台");
+    expect(q("[data-testid=lwiz-cred-status]")?.textContent).toContain("尚未設定");
+    typeInto(q("[data-testid=lwiz-cred-merchant_id]"), "3000001");
+    typeInto(q("[data-testid=lwiz-cred-hash_key]"), "secret-key-001");
+    typeInto(q("[data-testid=lwiz-cred-hash_iv]"), "secret-iv-0002");
+    await settle();
+    q<HTMLFormElement>("[data-testid=lwiz-cred-form]")!.dispatchEvent(new Event("submit", { cancelable: true }));
+    await settleUntil(() => expect(q("[data-testid=lwiz-cred-status]")?.textContent).toContain("已設定（末四碼 9Z8Y）"));
+    const [put] = callsTo(fetchMock, `${API}/accounts/la9/credentials`, "PUT");
+    expect(bodyOf(put)).toEqual({ values: { merchant_id: "3000001", hash_key: "secret-key-001", hash_iv: "secret-iv-0002" } });
+    // 輸入欄已清空，畫面上沒有任何憑證值
+    for (const k of ["merchant_id", "hash_key", "hash_iv"]) expect(q<HTMLInputElement>(`[data-testid=lwiz-cred-${k}]`)?.value).toBe("");
+    expect(document.body.textContent).not.toContain("secret-key-001");
+
+    await click("[data-testid=lwiz-cred-next]");
+    expect(q("[data-testid=lwiz-poll-note]")?.textContent).toContain("貨態每 6 小時查詢一次");
+    expect(q("[data-testid=lwiz-summary]")?.textContent).toContain("綠界科技（後端）");
+  });
+
+  it("tcat wizard only needs name and customer code", async () => {
+    const fetchMock = stubApi(
+      base({
+        [`${API}/accounts`]: { items: [logAccount({ id: "la5", provider: "tcat", provider_label: "黑貓宅急便（後端）", connection: "file", capabilities: ["file_tracking"], credential: null, services: [{ value: "home", label: "宅配（後端）" }] })] },
+        [`POST ${API}/accounts`]: receipt("la5"),
+      }),
+    );
+    await mountApp("/erp/logistics/accounts/new");
+    await click("[data-testid=lwiz-provider-tcat]");
+    expect(q("[data-testid=lwiz-cred-form]")).toBeNull();
+    expect(q("[data-testid=lwiz-file-note]")?.textContent).toContain("上傳單號檔");
+    expect(q("[data-testid=lwiz-file-note]")?.textContent).toContain("刷單號");
+    typeInto(q("[data-testid=lwiz-name]"), "黑貓宅配");
+    typeInto(q("[data-testid=lwiz-merchant-ref]"), "C123456");
+    await settle();
+    await click("[data-testid=lwiz-create]");
+    expect(bodyOf(callsTo(fetchMock, `${API}/accounts`)[0])).toEqual({ provider: "tcat", display_name: "黑貓宅配", connection: "file", services: ["home"], merchant_ref: "C123456" });
+    expect(q("[data-testid=lwiz-done]")).not.toBeNull();
+    expect(q("[data-testid=lwiz-tracking-url]")?.getAttribute("href")).toBe("https://www.t-cat.com.tw/inquire/trace.aspx");
+    expect(q("[data-testid=lwiz-tracking-url]")?.textContent).toContain("黑貓宅急便（後端）");
+    expect(q("[data-testid=lwiz-poll-note]")).toBeNull();
+  });
+});

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { ApiError } from "../../../api/client";
 import type { ItemOut } from "../../../api/types";
 import { useWorkspaceStore } from "../../../stores/workspace";
@@ -8,15 +8,16 @@ import { erpErrorMessage } from "../../shared/production/errors";
 import { CHN_API, fetchOrder, searchItems } from "./channelsApi";
 
 /**
- * 一張平台訂單的待處理動作（`channels:write`）：「重新比對」（`channel_order.rematch`）與「我已處理」
- * （`channel_order.resolve {note}`，說明必填）。兩個都帶訂單的 `row_version`（`If-Match-Record`）；
- * 清單沒有版本號時，按下去才讀一次詳情取得；詳情的待處理代碼或更新時間和畫面上的不同（訂單在這之間變了），
+ * 一張平台訂單的待處理動作（`channels:write`）：只顯示後端 `attention_actions` 給的按鈕（名稱也是後端的）——
+ * `rematch`（`channel_order.rematch`）與 `resolve`（`channel_order.resolve {note, attention}`，說明必填，
+ * 並帶畫面上的待處理代碼，後端發現已經不是這一項時回 409）。兩個都帶訂單的 `row_version`（`If-Match-Record`）；
+ * 沒有版本號時（舊資料），按下去才讀一次詳情取得；詳情的待處理代碼或更新時間和畫面上的不同（訂單在這之間變了），
  * 就不送出，通知父元件重新讀取（避免把使用者沒看過的另一項待處理標記成已處理）。送出後遇到 409／412
- * （版本不符）也通知父元件重新讀取。哪一個適用由後端的「怎麼修」說明，前端不依代碼分類。
+ * （版本不符）也通知父元件重新讀取。前端不依代碼分類。
  * 貨號問題（`sku_*`）另有「用品名搜尋本系統商品」的輔助框：只呼叫商品查詢（GET），只提供
  * 「複製商品編號」，不送出任何對應。
  */
-const props = defineProps<{ orderId: string; attention: string; rowVersion?: number; updatedAt?: string; name?: string }>();
+const props = defineProps<{ orderId: string; attention: string; actions: { code: string; label: string }[]; rowVersion?: number; updatedAt?: string; name?: string }>();
 const emit = defineEmits<{ done: [message: string]; stale: [message: string] }>();
 const CHANGED = "這筆訂單剛有更新，已重新讀取，請再看一次。";
 const store = useWorkspaceStore();
@@ -58,13 +59,24 @@ async function send(path: string, body: Record<string, unknown>, done: string): 
   emit("done", done);
 }
 
+// 重新讀取後待處理換了一項：收起「我已處理」的說明框（說明是寫給上一項的）
+watch(
+  () => props.attention,
+  () => {
+    resolving.value = false;
+    note.value = "";
+  },
+);
+
+const rematchAction = computed(() => props.actions.find((a) => a.code === "rematch") ?? null);
+const resolveAction = computed(() => props.actions.find((a) => a.code === "resolve") ?? null);
 const rematch = () => send(CHN_API.rematch(props.orderId), {}, "已重新比對。");
 function resolve(): void {
   if (!note.value.trim()) {
     error.value = "請寫下怎麼處理的。";
     return;
   }
-  void send(CHN_API.resolve(props.orderId), { note: note.value.trim() }, "已標記為處理完成。");
+  void send(CHN_API.resolve(props.orderId), { note: note.value.trim(), attention: props.attention }, "已標記為處理完成。");
 }
 
 // ---- 貨號輔助框 ----
@@ -119,17 +131,17 @@ async function copy(code: string): Promise<void> {
       <p v-if="copied" class="ppage__ok" role="status" data-testid="sku-copied">{{ copied }}</p>
     </div>
 
-    <div v-if="can('channels:write')" class="ppage__actions">
-      <button type="button" class="btn btn--sm btn--primary" :disabled="store.busy" data-testid="attention-rematch" @click="rematch">重新比對</button>
-      <button v-if="!resolving" type="button" class="btn btn--sm" :disabled="store.busy" data-testid="attention-resolve" @click="resolving = true">我已處理</button>
+    <div v-if="can('channels:write') && (rematchAction || resolveAction)" class="ppage__actions">
+      <button v-if="rematchAction" type="button" class="btn btn--sm btn--primary" :disabled="store.busy" data-testid="attention-rematch" @click="rematch">{{ rematchAction.label }}</button>
+      <button v-if="resolveAction && !resolving" type="button" class="btn btn--sm" :disabled="store.busy" data-testid="attention-resolve" @click="resolving = true">{{ resolveAction.label }}</button>
     </div>
-    <form v-if="resolving" class="chn-act__resolve" novalidate data-testid="attention-resolve-form" @submit.prevent="resolve">
+    <form v-if="resolving && resolveAction" class="chn-act__resolve" novalidate data-testid="attention-resolve-form" @submit.prevent="resolve">
       <label class="field">
         <span class="field__label">怎麼處理的（必填）</span>
         <textarea v-model="note" rows="2" maxlength="500" data-testid="attention-note" />
       </label>
       <div class="ppage__actions">
-        <button type="submit" class="btn btn--sm btn--primary" :disabled="store.busy" data-testid="attention-resolve-submit">標記已處理</button>
+        <button type="submit" class="btn btn--sm btn--primary" :disabled="store.busy" data-testid="attention-resolve-submit">送出</button>
         <button type="button" class="btn btn--sm" @click="resolving = false">取消</button>
       </div>
     </form>

@@ -9,7 +9,7 @@ import { fetchChannelModes } from "../../einvoice/production/api";
 import PageHead from "../../shared/PageHead.vue";
 import { erpErrorMessage } from "../../shared/production/errors";
 import "../../shared/production/erp.css";
-import { CHANNELS_PATH, CHN_API, CONNECTION_CHOICES, fetchAccounts, fetchEnvironment, fetchPlatforms } from "./channelsApi";
+import { CHANNELS_PATH, CHN_API, CONNECTION_HELP, fetchAccounts, fetchEnvironment, fetchPlatforms } from "./channelsApi";
 
 /**
  * 通路連線精靈（`/erp/channels/connect/:kind?`）：選平台 → 賣場資料（子專案 2 的
@@ -112,7 +112,8 @@ async function createShop(): Promise<void> {
 }
 
 // ---- 連線方式 ----
-const choices = computed(() => Object.entries(CONNECTION_CHOICES).filter(([, c]) => platform.value?.capabilities.includes(c.capability)));
+/** 可以選的連線方式與名稱都來自後端平台的 `connections`；前端只補一句說明（產品文字）。 */
+const choices = computed(() => (platform.value?.connections ?? []).map((c) => ({ value: c.value, title: c.label, explain: CONNECTION_HELP[c.value] ?? "" })));
 const connection = ref("file");
 const connectionError = ref("");
 const reportHelp = computed(() => REPORT_HELP[kind.value] ?? []);
@@ -123,11 +124,8 @@ const credRetype = ref(false);
 const credNotice = ref("");
 /** 每一欄都要填（只檢查不是空白；值照輸入原樣送出，不去頭尾空白，密碼可能本來就有空白）。 */
 const canSaveCred = computed(() => !store.busy && (platform.value?.credential_fields ?? []).every((f) => (credValues[f.key] ?? "").trim() !== ""));
-/**
- * 賣場編號是否必填：後端（子專案 2 `external_shop_id_required`）只有自家官網不用填，平台資料沒有這個欄位，
- * 照通路帳號頁（ChannelAccountsPage）既有的寫法以 `website` 判斷，只影響標示，最後仍由後端檢查。
- */
-const shopIdRequired = computed(() => kind.value !== "website");
+/** 賣場編號是否必填：後端平台資料的 `shop_id_required`（子專案 2 的同一條規則），只影響標示，最後仍由後端檢查。 */
+const shopIdRequired = computed(() => platform.value?.shop_id_required ?? true);
 
 async function loadEnvironment(): Promise<void> {
   try {
@@ -272,7 +270,7 @@ onBeforeUnmount(clearCredentials);
           <span class="field__hint">自己認得的名字，例如「蝦皮主店」。</span>
         </label>
         <label class="field">
-          <span class="field__label" data-testid="wizard-shop-id-label">平台的賣場編號{{ shopIdRequired ? " *" : "（自家官網不用填）" }}</span>
+          <span class="field__label" data-testid="wizard-shop-id-label">平台的賣場編號{{ shopIdRequired ? " *" : "（可以不填）" }}</span>
           <input v-model="shop.external_shop_id" type="text" maxlength="100" data-testid="wizard-shop-id" />
           <span class="field__hint">平台後台看得到的賣場或店鋪編號；同一個賣場不能重複建立。</span>
         </label>
@@ -293,12 +291,12 @@ onBeforeUnmount(clearCredentials);
       </p>
       <fieldset v-else class="ppage__checks chn-conn">
         <legend>連線方式</legend>
-        <label v-for="[value, c] in choices" :key="value" class="ppage__check chn-conn__item">
-          <input v-model="connection" type="radio" name="chn-connection" :value="value" :data-testid="`wizard-connection-${value}`" />
+        <label v-for="c in choices" :key="c.value" class="ppage__check chn-conn__item">
+          <input v-model="connection" type="radio" name="chn-connection" :value="c.value" :data-testid="`wizard-connection-${c.value}`" />
           <span><strong>{{ c.title }}</strong><span class="chn-conn__explain">{{ c.explain }}</span></span>
         </label>
       </fieldset>
-      <p v-if="choices.length === 1" class="ppage__meta" data-testid="wizard-only-choice">{{ platform.platform_name }}目前只能用「{{ choices[0][1].title }}」的方式連線。</p>
+      <p v-if="choices.length === 1" class="ppage__meta" data-testid="wizard-only-choice">{{ platform.platform_name }}目前只能用「{{ choices[0].title }}」的方式連線。</p>
 
       <div v-if="connection === 'file' && reportHelp.length" class="chn-help" data-testid="wizard-reports">
         <h3 class="chn-help__title">要下載哪些報表</h3>

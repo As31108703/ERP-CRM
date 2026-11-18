@@ -354,11 +354,63 @@ describe("developer page", () => {
     expect(router.currentRoute.value.path).toBe("/overview");
   });
 
+  it("sandbox simulate shipping uses the test key once", async () => {
+    const SIM_HEALTH = { name: "erpcrm", version: "0.1.0", simulation: true, real_finance: false, currency: "SIM" };
+    const SIM = "/api/open/v1/sandbox/orders/W1001/simulate";
+    const fetchMock = stubApi({
+      "/api/health": SIM_HEALTH,
+      "/api/v1/workspace/view": { workspace: workspace(), csrf: "c", version: 7, report: null },
+      [`${API}/options`]: OPTIONS,
+      [`${API}/summary`]: SUMMARY,
+      [`${API}/keys`]: { items: [] },
+      [`${API}/webhooks`]: { items: [] },
+      [DELIVERIES_URL]: { items: [], next_cursor: null },
+      [`POST ${SIM}`]: { external_order_id: "W1001", status: "shipped", status_label: "已出貨（後端）", version: 2, shipments: [{ carrier: "tcat", tracking_number: "SBX0000000001", cvs_payment_no: null, status: "shipped", shipped_on: "2026-11-19" }], invoice: null },
+      "POST /api/open/v1/sandbox/orders/W404/simulate": err(409, "sandbox_transition", "這張訂單目前是「已取消」，不能模擬出貨（後端）"),
+    });
+    await mountApp("/sandbox/developer");
+    expect(q("[data-testid=sandbox-simulate]")).toBeNull();
+    await click("[data-testid=dev-advanced-toggle]");
+    expect(q("[data-testid=sandbox-simulate]")).not.toBeNull();
+    typeInto(q("[data-testid=sandbox-simulate-key]"), "erp_test_abcdefghijklmnop");
+    typeInto(q("[data-testid=sandbox-simulate-order]"), "W1001");
+    await settle();
+    await click("[data-testid=sandbox-simulate-ship]");
+    await vi.waitFor(async () => {
+      await settle();
+      expect(q("[data-testid=sandbox-simulate-result]")).not.toBeNull();
+    });
+    const [call] = callsTo(fetchMock, SIM);
+    const init = call[1] as RequestInit;
+    const headers = new Headers(init.headers);
+    expect(headers.get("Authorization")).toBe("Bearer erp_test_abcdefghijklmnop");
+    expect(headers.get("Idempotency-Key")).toBeTruthy();
+    expect(init.credentials).toBe("omit");
+    expect(bodyOf(call)).toEqual({ event: "shipped" });
+    expect(q("[data-testid=sandbox-simulate-result]")?.textContent).toContain("已出貨（後端）");
+    expect(q("[data-testid=sandbox-simulate-result]")?.textContent).toContain("SBX0000000001");
+    // 金鑰送出後就清空，不留在畫面上
+    expect(q<HTMLInputElement>("[data-testid=sandbox-simulate-key]")?.value).toBe("");
+    expect(document.body.textContent).not.toContain("erp_test_abcdefghijklmnop");
+
+    typeInto(q("[data-testid=sandbox-simulate-key]"), "erp_test_abcdefghijklmnop");
+    typeInto(q("[data-testid=sandbox-simulate-order]"), "W404");
+    await settle();
+    await click("[data-testid=sandbox-simulate-ship]");
+    await vi.waitFor(async () => {
+      await settle();
+      expect(q("[data-testid=sandbox-simulate-error]")?.textContent).toBe("這張訂單目前是「已取消」，不能模擬出貨（後端）");
+    });
+  });
+
   it("production page has no sandbox banner", async () => {
     stubApi(prodBase());
     const { router } = await mountApp("/erp/developer");
     expect(router.currentRoute.value.path).toBe("/erp/developer");
     expect(document.body.textContent).not.toContain("這是沙盒");
+    // 模擬出貨只在沙盒
+    await click("[data-testid=dev-advanced-toggle]");
+    expect(q("[data-testid=sandbox-simulate]")).toBeNull();
     expect(q("[data-testid=nav-group-channels]")?.textContent).toContain("通路");
     expect(q("[data-testid=nav-group-channels]")?.textContent).toContain("開發者");
     // 正式模式沒有 /sandbox/developer
