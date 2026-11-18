@@ -7,6 +7,8 @@
   `work_order_id`），判定「訂單全部出貨」「工單已完工」；進貨單另帶明細的商品型別（`item_types`）；
 - 會計的兩個設定步驟只看目前狀態（`_facts`）：有沒有未封存的銀行帳戶（`acc_bank_open`）、
   期初餘額的狀態（`acc_opening`：已過帳、沒有期初餘額或草稿，沖回後就不算完成）；
+- 電子發票的「開通電子發票」流程五步也只看目前狀態（`einv_steps`：設定精靈各步驟是否完成，
+  `settings_service.setup_progress`，判定與精靈畫面相同）；
 - `cost_close_hint`：今天所在月份晚於開帳月、而開帳月還沒結算時為 true，只是提示，不列入完成條件。
 """
 
@@ -20,6 +22,8 @@ from src.core import clock
 from src.modules.company.entity import MODULE as COMPANY_MODULE
 from src.modules.company.entity import InvitationRow
 from src.modules.crm.entity import CrmRecordRow
+from src.modules.einvoice import settings_service as einvoice_settings
+from src.modules.einvoice.module import MODULE as EINVOICE_MODULE
 from src.modules.erp.accounting.coa.entity import AccBankAccountRow
 from src.modules.erp.accounting.opening import service as acc_opening
 from src.modules.erp.common import docs
@@ -153,9 +157,12 @@ def _records(
 
 def _facts(db: Session, workspace: WorkspaceRow) -> dict[str, Any]:
     """完成條件要看的目前狀態（不是 history 指到的某一筆紀錄）：有沒有未封存的銀行帳戶、
-    期初餘額的狀態。"""
+    期初餘額的狀態，以及電子發票設定精靈各步驟是否完成。"""
+    facts: dict[str, Any] = {}
+    if EINVOICE_MODULE in workspace.modules:
+        facts["einv_steps"] = einvoice_settings.setup_progress(db, workspace.id, clock.utcnow())
     if "accounting" not in workspace.modules:
-        return {}
+        return facts
     state, _voucher = acc_opening.state_of(db, workspace.id)
     bank = db.exec(
         select(AccBankAccountRow.id)
@@ -165,7 +172,7 @@ def _facts(db: Session, workspace: WorkspaceRow) -> dict[str, Any]:
         )
         .limit(1)
     ).first()
-    return {"acc_opening": state, "acc_bank_open": bank is not None}
+    return {**facts, "acc_opening": state, "acc_bank_open": bank is not None}
 
 
 def _receipt_item_types(

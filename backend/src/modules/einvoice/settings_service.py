@@ -36,6 +36,7 @@
   恢復與啟用一樣要正式環境可用（特店編號、金鑰、`live_ok_at`；暫停期間換過金鑰就要再測一次），
   否則 409 `einvoice_not_ready`、`detail.missing = [{key: "live_credentials", step: "credentials",
   label}]`。
+- `setup_progress`：精靈各步驟是否完成（`{key: done}`），給新手引導判定用（Task 15）。
 - `settings_out` 另有 `status_label`、`steps[].label` 與 `actions: {activate, suspend, resume}`
   （依狀態與權限，Task 13 附錄 10、11）。
 """
@@ -283,6 +284,16 @@ def steps(
         "live": row.status == LIVE,
     }
     return [{"key": key, "label": STEP_LABELS[key], "done": done[key]} for key in STEP_KEYS]
+
+
+def setup_progress(db: Session, company_id: uuid.UUID, now: datetime) -> dict[str, bool] | None:
+    """設定精靈各步驟是否完成（與 `settings_out` 的 `steps[].done` 相同；新手引導的「開通電子
+    發票」流程用，Task 15）。公司沒有電子發票設定時回 None。"""
+    row = db.get(EinvoiceSettingRow, company_id)
+    if row is None:
+        return None
+    trial = trial_summary(db, company_id)
+    return {s["key"]: s["done"] for s in steps(db, row, trial, now)}
 
 
 def settings_out(ctx: CommandContext) -> dict[str, Any]:
