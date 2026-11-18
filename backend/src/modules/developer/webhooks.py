@@ -59,6 +59,7 @@ DISABLE_AFTER = timedelta(days=3)
 URL_MAX = 2000
 # 每家公司（或沙盒工作區）最多幾個端點：每個事件會對每個端點各送一次
 ENDPOINT_MAX = 10
+PREVIOUS_REVOKED = "上一次輪換保留的舊密鑰已立即失效，只剩剛換掉的那把在 24 小時內仍有效"
 MANUAL_REASON = "手動停用"
 AUTO_REASON = "連續 3 天送不到"
 AUTO_SUBJECT = "官網通知已暫停：webhook 端點連續 3 天送不到"
@@ -68,9 +69,10 @@ _SECRET_BYTES = 32
 _SECRET_LENGTH = 43
 _SANDBOX_SECRET = "沙盒需要伺服器設定 APP__SECRET_KEY 才能保存 webhook 密鑰，請聯絡系統管理員"
 
+# 網址不登記：路徑與查詢字串常帶著權杖。建立與修改時由 `_audit_url` 只記協定與主機
 audit.register_table(
     WebhookEndpointRow.__tablename__,
-    ("url", "events", "status", "disabled_reason", "previous_expires_at"),
+    ("events", "status", "disabled_reason", "previous_expires_at"),
 )
 audit.register_target("webhook_endpoint", "webhook 端點")
 
@@ -164,6 +166,21 @@ def load(ctx: CommandContext, rid: object, *, lock: bool = False) -> WebhookEndp
     return row
 
 
+def origin(url: str) -> str:
+    """網址的協定與主機（含非預設的連接埠），不含路徑、查詢字串。"""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        port = f":{parts.port}" if parts.port else ""
+    except ValueError:
+        return ""
+    return f"{parts.scheme}://{host}{port}"
+
+
+def _audit_url(ctx: CommandContext, changes: dict[str, Any]) -> None:
+    audit.note(ctx, changes=changes or None)
+
+
 def _touch(row: WebhookEndpointRow) -> None:
     row.row_version += 1
 
@@ -199,6 +216,14 @@ def create(ctx: CommandContext, _rid: object, body: dict[str, Any]) -> str:
     )
     ctx.db.add(row)
     ctx.db.flush()
+    _audit_url(
+        ctx,
+        {
+            "url": {"from": None, "to": origin(url)},
+            "events": {"from": None, "to": events},
+            "status": {"from": None, "to": row.status},
+        },
+    )
     ctx.reveal = {"secret": secret}
     return str(endpoint_id)
 
@@ -207,11 +232,21 @@ def update(ctx: CommandContext, rid: object, body: dict[str, Any]) -> str:
     common.only_fields(body, ("url", "events"))
     ensure(bool(body), 422, "payload_invalid", "請填要修改的網址或事件")
     row = load(ctx, rid, lock=True)
+    changes: dict[str, Any] = {}
     if "url" in body:
-        row.url = _url(ctx, body["url"])
+        url = _url(ctx, body["url"])
+        if url != row.url:
+            changes["url"] = {"from": origin(row.url), "to": origin(url)}
+            row.url = url
+            # 換了網址：舊網址的連續失敗不算在新網址上（不會因此被自動停用）
+            row.consecutive_failure_since = None
     if "events" in body:
-        row.events = _events(body["events"])
+        events = _events(body["events"])
+        if events != list(row.events):
+            changes["events"] = {"from": list(row.events), "to": events}
+            row.events = events
     _touch(row)
+    _audit_url(ctx, changes)
     return str(row.id)
 
 
@@ -220,6 +255,9 @@ def rotate_secret(ctx: CommandContext, rid: object, body: dict[str, Any]) -> str
     row = load(ctx, rid, lock=True)
     secret = _new_secret()
     new_enc = _encrypt(ctx, row.id, secret)
+    if row.previous_expires_at is not None and row.previous_expires_at > ctx.now:
+        # 只保留一把舊密鑰：上一次輪換留下、還在 24 小時重疊期內的那把立刻失效
+        ctx.warnings.append({"code": "previous_secret_revoked", "label": PREVIOUS_REVOKED})
     row.previous_secret_enc = row.secret_enc
     row.previous_expires_at = ctx.now + ROTATION_OVERLAP
     row.secret_enc = new_enc

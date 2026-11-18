@@ -10,6 +10,8 @@
   中文、沒有多餘空白）；同一次送出的簽章與內容用同一份 bytes。
 - `ping`（測試事件）只送到指定的端點；其他事件送到所有訂閱它的啟用中端點（指定
   `endpoint_id` 時只送那一個）。
+- 正式模式的公司已封存或關閉了 developer 模組時，事件照樣寫入（之後補查用），但不建立任何
+  投遞，也不排背景工作；回傳值仍是事件 id。呼叫端（例如 Task 8 的事件分派）不必自己檢查模組。
 """
 
 import json
@@ -21,6 +23,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlmodel import col, select
 
 from src.core import clock
+from src.modules.developer import common
 from src.modules.developer.entity import OutboundEventRow, WebhookDeliveryRow, WebhookEndpointRow
 from src.platform import jobs
 from src.platform.context import CommandContext
@@ -88,6 +91,8 @@ def publish(
     ).scalar_one_or_none()
     if inserted is None:
         return None
+    if common.is_production(ctx) and common.inactive_reason(ctx.workspace) is not None:
+        return event_id
     stmt = select(WebhookEndpointRow).where(
         WebhookEndpointRow.workspace_id == workspace_id,
         WebhookEndpointRow.status == "active",

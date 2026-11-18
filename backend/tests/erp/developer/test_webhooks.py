@@ -149,3 +149,43 @@ def test_sandbox_secret_unavailable(make_client: Callable[..., TestClient]) -> N
     assert error(res) == (409, "sandbox_secret_unavailable")
     assert "APP__SECRET_KEY" in res.json()["error"]["message"]
     assert api.get(f"{DEV}/webhooks").json()["items"] == []
+
+
+# --- Fix round 1 -----------------------------------------------------------------------
+
+
+def test_url_change_resets_streak_and_audits_origin(dev: DevUser, prod_engine: Engine) -> None:
+    endpoint_id, _ = dev.hook("https://hooks.example.com/erp/t0k3n-path?sig=abc")
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE webhook_endpoint SET consecutive_failure_since = now() WHERE id = :i"),
+            {"i": endpoint_id},
+        )
+    res = dev.patch(f"{DEV}/webhooks/{endpoint_id}", {"url": "https://new.example.com/n3w-path"})
+    assert res.status_code == 200, res.text
+    assert dev.endpoint(endpoint_id)["consecutive_failure_since"] is None
+
+    audit = rows(
+        prod_engine,
+        "SELECT event, changes FROM audit_log WHERE target_kind = 'webhook_endpoint' ORDER BY id",
+    )
+    assert [a["event"] for a in audit] == ["webhook_endpoint.create", "webhook_endpoint.update"]
+    assert audit[0]["changes"]["url"] == {"from": None, "to": "https://hooks.example.com"}
+    assert audit[1]["changes"] == {
+        "url": {"from": "https://hooks.example.com", "to": "https://new.example.com"}
+    }
+    found = rows(
+        prod_engine,
+        "SELECT count(*) AS n FROM audit_log t "
+        "WHERE t::text LIKE '%path%' OR t::text LIKE '%sig=%'",
+    )
+    assert found[0]["n"] == 0
+
+
+def test_second_rotation_warns(dev: DevUser) -> None:
+    endpoint_id, _ = dev.hook()
+    first = dev.hook_verb(endpoint_id, "rotate-secret").json()
+    assert first["warnings"] == []
+    second = dev.hook_verb(endpoint_id, "rotate-secret").json()
+    assert [w["code"] for w in second["warnings"]] == ["previous_secret_revoked"]
+    assert second["warnings"][0]["label"]

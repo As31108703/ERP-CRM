@@ -37,7 +37,9 @@ CREATE TABLE outbound_event (
     dedup_key TEXT NOT NULL CHECK (char_length(dedup_key) BETWEEN 1 AND 200),
     channel_order_ref TEXT,
     created_at TIMESTAMPTZ NOT NULL,
-    UNIQUE (workspace_id, dedup_key)
+    UNIQUE (workspace_id, dedup_key),
+    -- 投遞以 (workspace_id, event_id) 參照，別家公司的事件接不上來（裁定 R-14）
+    UNIQUE (workspace_id, id)
 );
 CREATE INDEX outbound_event_workspace_idx ON outbound_event (workspace_id, created_at);
 
@@ -45,8 +47,10 @@ CREATE TABLE webhook_delivery (
     id BIGSERIAL PRIMARY KEY,
     workspace_id UUID NOT NULL REFERENCES workspace (id) ON DELETE CASCADE,
     endpoint_id UUID NOT NULL,
-    event_id TEXT NOT NULL REFERENCES outbound_event (id) ON DELETE CASCADE,
+    event_id TEXT NOT NULL,
     attempt INT NOT NULL DEFAULT 0 CHECK (attempt >= 0),
+    -- 這一輪排程開始前已經送過的次數（手動重送開始新的一輪；first_attempt_at 是這一輪的第一次）
+    round_base_attempt INT NOT NULL DEFAULT 0 CHECK (round_base_attempt BETWEEN 0 AND attempt),
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered', 'failed')),
     first_attempt_at TIMESTAMPTZ,
     last_attempt_at TIMESTAMPTZ,
@@ -59,12 +63,14 @@ CREATE TABLE webhook_delivery (
     UNIQUE (endpoint_id, event_id),
     FOREIGN KEY (workspace_id, endpoint_id)
         REFERENCES webhook_endpoint (workspace_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (workspace_id, event_id)
+        REFERENCES outbound_event (workspace_id, id) ON DELETE CASCADE,
     CHECK ((status = 'delivered') = (delivered_at IS NOT NULL))
 );
 -- 投遞紀錄（新到舊）與最近 24 小時的失敗次數
 CREATE INDEX webhook_delivery_workspace_idx ON webhook_delivery (workspace_id, id DESC);
 CREATE INDEX webhook_delivery_endpoint_idx ON webhook_delivery (workspace_id, endpoint_id, id DESC);
-CREATE INDEX webhook_delivery_event_idx ON webhook_delivery (event_id);
+CREATE INDEX webhook_delivery_event_idx ON webhook_delivery (workspace_id, event_id);
 -- +goose StatementEnd
 
 -- +goose Down

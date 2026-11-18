@@ -134,3 +134,9 @@ def test_sandbox_key(sim: ApiClient, db_engine: Engine) -> None:
     assert sim.get(f"{DEV}/options").json()["channel_accounts"] == []
     res = sim.mutate("POST", f"{DEV}/keys", {"name": "沙盒", "channel_account_id": None})
     assert res.status_code == 200, res.text
+
+
+def test_expires_at_invalid(dev: DevUser) -> None:
+    dev.website()
+    for value in ("2026-13-01", "明天", 123, "2000-01-01T00:00:00+08:00"):
+        assert error(dev.create_key({"expires_at": value})) == (422, "payload_invalid"), value

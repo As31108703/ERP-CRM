@@ -8,15 +8,18 @@
    `Erp-Signature`、`User-Agent: ERP-CRM-Webhook/1`。
 3. 另一個短交易鎖住投遞列記錄結果：2xx → `delivered` 並清除端點的 `consecutive_failure_since`；
    其他（3xx、4xx、5xx、逾時、連不上、SSRF 拒絕）→ 記下狀態碼、遮蔽過的錯誤與回應開頭
-   （最多 512 字元，本次用到的密鑰與簽章都換成 `***`），依 `next_attempt_at` 排下一次，
-   超過 `GIVE_UP_AFTER`（自第一次送出起算）就標 `failed`。HTTP 失敗不拋例外。
+   （最多 512 字元，本次用到的密鑰與簽章都換成 `***`），從這次實際送出的時間往後排下一次
+   （`next_attempt_at`），超過 `GIVE_UP_AFTER`（自這一輪的第一次送出起算）就標 `failed`。
+   HTTP 失敗不拋例外。手動重送開始新的一輪（`round_base_attempt`），`attempt` 不歸零。
 4. 端點第一次失敗時記下 `consecutive_failure_since`，並排入 `developer.endpoint_health`
    （3 天後執行，裁定 R-19）：到時仍是同一段連續失敗就自動停用端點；正式模式以系統身分執行
    `webhook_endpoint.auto_disable`（寄信給 owner），模擬模式直接停用。
+5. 正式模式的公司已封存或關閉了 developer 模組時，不再送出：等待中的投遞標 `failed`
+   （「公司已封存」／「開發者模組未啟用」），之後可以手動重送；端點檢查工作不做任何事。
 """
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -29,7 +32,7 @@ from src.core.problem import Problem, ensure
 from src.modules.developer import common, outbound, signing, webhooks
 from src.modules.developer.entity import OutboundEventRow, WebhookDeliveryRow, WebhookEndpointRow
 from src.platform import audit, http, jobs, secretbox
-from src.platform.context import CommandContext
+from src.platform.context import CommandContext, WorkspaceRow
 from src.platform.integrations import ssrf
 from src.platform.jobs import JobContext
 
@@ -52,6 +55,8 @@ STATUS_LABELS = {"pending": "等待送出", "delivered": "已送達", "failed": 
 RETRYING_LABEL = "等待重試"
 ENDPOINT_DISABLED = "端點已停用"
 _SECRET_UNAVAILABLE = "無法解開 webhook 密鑰，請輪換密鑰後再手動重送"
+# 等待中的投遞超過這段時間還沒送出（例如背景工作連續出錯而停止），可以手動重送
+STALE_PENDING = timedelta(hours=1)
 PAGE_DEFAULT = 50
 PAGE_MAX = 100
 
@@ -66,16 +71,22 @@ def set_resolver_for_tests(resolver: ssrf.Resolver | None) -> None:
     _resolver = resolver
 
 
-def next_attempt_at(first: datetime, attempt: int) -> datetime | None:
-    """已經送了 `attempt` 次之後，下一次送出的時間；超過 `GIVE_UP_AFTER` 時為 None。
+def _delay(index: int) -> timedelta:
+    return RETRY_DELAYS[index] if index < len(RETRY_DELAYS) else LATER_DELAY
 
-    間隔依序是 `RETRY_DELAYS`，之後每 24 小時一次，都從第一次送出的時間累加。"""
-    total = timedelta(0)
-    for index in range(attempt):
-        total += RETRY_DELAYS[index] if index < len(RETRY_DELAYS) else LATER_DELAY
-        if total > GIVE_UP_AFTER:
-            return None
-    return first + total
+
+def next_attempt_at(first: datetime, attempt: int, last: datetime | None = None) -> datetime | None:
+    """這一輪已經送了 `attempt` 次之後，下一次送出的時間；距 `first`（這一輪的第一次送出）超過
+    `GIVE_UP_AFTER` 時為 None。
+
+    間隔依序是 `RETRY_DELAYS`，之後每 24 小時一次。`last`（上一次實際送出的時間）有值時從它
+    往後算，工作程序延誤之後也不會連續補送；沒有時依排程從 `first` 累加。"""
+    if attempt <= 0:
+        return first
+    if last is None:
+        last = first + sum((_delay(i) for i in range(attempt - 1)), timedelta(0))
+    upcoming = last + _delay(attempt - 1)
+    return upcoming if upcoming - first <= GIVE_UP_AFTER else None
 
 
 # --- 送出 ---------------------------------------------------------------------------
@@ -98,8 +109,9 @@ class _Prepared:
     url: str
     event_id: str
     event_type: str
-    body: bytes
-    secrets: list[str] | None
+    # 本文與密鑰原文不出現在 repr（日誌或追蹤訊息）
+    body: bytes = field(repr=False)
+    secrets: list[str] | None = field(repr=False)
 
 
 def _status_error(status: int) -> str:
@@ -151,19 +163,25 @@ def _prepare(jc: JobContext, delivery_id: int, now: datetime) -> _Prepared | Non
             # 早到的工作（例如手動重送已排了別的時間）：等到投遞自己的時間
             if delivery.next_attempt_at is not None and delivery.next_attempt_at > now:
                 return None
+            reason = None
+            if jc.settings.app.mode == "production":
+                reason = common.inactive_reason(db.get(WorkspaceRow, delivery.workspace_id))
             endpoint = db.get(
                 WebhookEndpointRow,
                 {"workspace_id": delivery.workspace_id, "id": delivery.endpoint_id},
             )
             event = db.get(OutboundEventRow, delivery.event_id)
             assert endpoint is not None and event is not None
-            if endpoint.status != "active":
-                _fail_disabled(db, delivery_id)
+            if reason is None and endpoint.status != "active":
+                reason = ENDPOINT_DISABLED
+            if reason is not None:
+                _fail(db, delivery_id, reason)
                 db.commit()
                 return None
             try:
                 keys: list[str] | None = webhooks.secrets_for(jc.settings, endpoint, now)
-            except secretbox.DecryptError:
+            except (secretbox.DecryptError, RuntimeError):
+                # 密文搬錯列、APP__SECRET_KEY 換過或被移除：記成這次送不到，不讓工作反覆失敗
                 keys = None
             return _Prepared(
                 delivery_id=delivery_id,
@@ -180,11 +198,12 @@ def _prepare(jc: JobContext, delivery_id: int, now: datetime) -> _Prepared | Non
             db.rollback()
 
 
-def _fail_disabled(db: Session, delivery_id: int) -> None:
+def _fail(db: Session, delivery_id: int, reason: str) -> None:
+    """不送出，投遞直接標 `failed`（之後可以手動重送）。"""
     delivery = db.get(WebhookDeliveryRow, delivery_id, with_for_update=True, populate_existing=True)
     if delivery is not None and delivery.status == "pending":
         delivery.status = "failed"
-        delivery.last_error = ENDPOINT_DISABLED
+        delivery.last_error = reason
         delivery.next_attempt_at = None
 
 
@@ -240,7 +259,7 @@ def _schedule_retry(
     db: Session, delivery: WebhookDeliveryRow, first: datetime, now: datetime
 ) -> None:
     assert delivery.id is not None
-    upcoming = next_attempt_at(first, delivery.attempt)
+    upcoming = next_attempt_at(first, delivery.attempt - delivery.round_base_attempt, last=now)
     delivery.next_attempt_at = upcoming
     if upcoming is None:
         delivery.status = "failed"
@@ -288,8 +307,12 @@ def endpoint_health_job(jc: JobContext) -> None:
     key = {"workspace_id": company_id, "id": endpoint_id}
     if jc.settings.app.mode == "production":
         with Session(jc.engine) as db:
+            # 公司已封存或關閉了 developer：不送出也不停用（系統身分會被拒絕），什麼都不做
+            inactive = common.inactive_reason(db.get(WorkspaceRow, company_id)) is not None
             failing = webhooks.still_failing(db.get(WebhookEndpointRow, key), since)
             db.rollback()
+        if inactive:
+            return
         if failing:
             jc.run_system(
                 company_id=company_id,
@@ -325,8 +348,20 @@ def _delivery_id(value: object) -> int | None:
     return int(text_value)
 
 
+def _resendable(delivery: WebhookDeliveryRow, now: datetime) -> bool:
+    """送不到的投遞，或等待中卻超過 `STALE_PENDING` 還沒送出的投遞（背景工作已停止）。"""
+    if delivery.status == "failed":
+        return True
+    return (
+        delivery.status == "pending"
+        and delivery.next_attempt_at is not None
+        and delivery.next_attempt_at < now - STALE_PENDING
+    )
+
+
 def redeliver(ctx: CommandContext, rid: object, body: dict[str, Any]) -> str:
-    """送不到（`failed`）的投遞重設為 `pending` 並立刻排入，`attempt` 不歸零。"""
+    """送不到（`failed`，或卡住的 `pending`）的投遞重設為 `pending` 並立刻排入，開始新的一輪
+    重試排程；`attempt` 不歸零。"""
     workspace_id = common.require(ctx)
     common.only_fields(body, ())
     delivery_id = _delivery_id(rid)
@@ -338,10 +373,10 @@ def redeliver(ctx: CommandContext, rid: object, body: dict[str, Any]) -> str:
     if delivery is None or delivery.workspace_id != workspace_id:
         raise _missing()
     ensure(
-        delivery.status == "failed",
+        _resendable(delivery, ctx.now),
         409,
         "webhook_delivery_not_failed",
-        "只有送不到的通知可以手動重送",
+        "只有送不到、或等待超過 1 小時還沒送出的通知可以手動重送",
     )
     endpoint = webhooks.load(ctx, str(delivery.endpoint_id))
     ensure(
@@ -352,6 +387,9 @@ def redeliver(ctx: CommandContext, rid: object, body: dict[str, Any]) -> str:
     )
     delivery.status = "pending"
     delivery.next_attempt_at = ctx.now
+    # 新的一輪：重試間隔與 3 天期限從這次重送後的第一次送出重新計算
+    delivery.round_base_attempt = delivery.attempt
+    delivery.first_attempt_at = None
     ctx.db.flush()
     stamp = int(ctx.now.timestamp() * 1000)
     jobs.enqueue(

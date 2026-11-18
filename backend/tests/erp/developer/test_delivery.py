@@ -6,8 +6,10 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine
+from sqlalchemy import Engine, text
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session
 
 from src.core import clock
@@ -17,7 +19,7 @@ from tests.erp.developer.helpers import DEV, DevUser, FrozenClock, Receiver, row
 from tests.erp.helpers import erp_ctx
 from tests.helpers import ApiClient, workspace_ctx
 from tests.integrations.test_ssrf import fake_resolver
-from tests.prod_helpers import error
+from tests.prod_helpers import TAX_IDS, error
 
 
 def test_next_attempt_schedule() -> None:
@@ -282,3 +284,163 @@ def test_deliveries_paging_and_filters(dev: DevUser, erp_app: TestClient) -> Non
     assert error(dev.get(f"{DEV}/deliveries?status=bogus")) == (422, "query_invalid")
     summary = dev.dev_get("/summary")
     assert summary["orders_24h"] == 0 and summary["endpoints_active"] == 1
+
+
+# --- Fix round 1 -----------------------------------------------------------------------
+
+
+def _set_company(engine: Engine, company_id: str, sql: str) -> None:
+    with engine.begin() as conn:
+        conn.execute(text(f"UPDATE workspace SET {sql} WHERE id = :c"), {"c": company_id})  # noqa: S608
+
+
+def test_archived_company_does_not_send(dev: DevUser, prod_engine: Engine) -> None:
+    receiver = Receiver().install()
+    dev.hook()
+    dev.publish()
+    assert dev.company_id is not None
+    _set_company(prod_engine, dev.company_id, "archived_at = now()")
+    dev.run_jobs()
+    assert receiver.requests == []
+    [row] = dev.deliveries()
+    assert (row["status"], row["last_error"], row["attempt"]) == ("failed", "公司已封存", 0)
+
+
+def test_module_off_does_not_send_or_publish(dev: DevUser, prod_engine: Engine) -> None:
+    receiver = Receiver().install()
+    dev.hook()
+    dev.publish()
+    assert dev.company_id is not None
+    _set_company(prod_engine, dev.company_id, "modules = array_remove(modules, 'developer')")
+    dev.run_jobs()
+    assert receiver.requests == []
+    [row] = dev.deliveries()
+    assert (row["status"], row["last_error"]) == ("failed", "開發者模組未啟用")
+
+    # 模組關閉時發布：事件照樣寫入，但不建立投遞
+    event_id = dev.publish()
+    assert rows(prod_engine, "SELECT id FROM outbound_event WHERE id = :i", i=event_id)
+    assert len(dev.deliveries()) == 1
+
+    # 重新開啟模組後可以手動重送
+    _set_company(prod_engine, dev.company_id, "modules = array_append(modules, 'developer')")
+    assert dev.post(f"{DEV}/deliveries/{row['id']}/redeliver").status_code == 200
+    dev.run_jobs()
+    assert dev.deliveries()[0]["status"] == "delivered"
+
+
+def test_health_job_noop_when_inactive(
+    frozen: FrozenClock, dev: DevUser, prod_engine: Engine, outbox: list[dict[str, str]]
+) -> None:
+    Receiver(lambda _r: httpx.Response(500)).install()
+    endpoint_id, _ = dev.hook()
+    dev.publish()
+    dev.run_jobs()
+    assert dev.endpoint(endpoint_id)["consecutive_failure_since"] is not None
+    assert dev.company_id is not None
+    _set_company(prod_engine, dev.company_id, "modules = array_remove(modules, 'developer')")
+    frozen.advance(days=4)
+    dev.run_jobs()
+    assert dev.endpoint(endpoint_id)["status"] == "active"
+    health = rows(
+        prod_engine,
+        "SELECT status FROM bg_job WHERE kind = :k",
+        k=delivery.HEALTH_KIND,
+    )
+    assert health == [{"status": "done"}]
+    assert outbox == []
+
+
+def test_redeliver_starts_fresh_schedule(frozen: FrozenClock, dev: DevUser) -> None:
+    status = {"code": 200}
+    receiver = Receiver(lambda _r: httpx.Response(status["code"])).install()
+    endpoint_id, _ = dev.hook()
+    dev.publish()
+    assert dev.hook_verb(endpoint_id, "disable").status_code == 200
+    dev.run_jobs()
+    [row] = dev.deliveries()
+    assert row["status"] == "failed"
+
+    # 10 天後重新啟用並手動重送，官網仍然送不到：只送一次，下一次在 1 分鐘後（不會連續補送）
+    frozen.advance(days=10)
+    dev.login()
+    assert dev.hook_verb(endpoint_id, "enable").status_code == 200
+    status["code"] = 500
+    assert dev.post(f"{DEV}/deliveries/{row['id']}/redeliver").status_code == 200
+    dev.run_jobs()
+    assert len(receiver.requests) == 1
+    [row] = dev.deliveries()
+    assert (row["status"], row["attempt"]) == ("pending", 1)
+    assert row["first_attempt_at"] == frozen.now
+    assert row["next_attempt_at"] == frozen.now + timedelta(minutes=1)
+
+
+def test_late_worker_retries_from_last_attempt(frozen: FrozenClock, dev: DevUser) -> None:
+    receiver = Receiver(lambda _r: httpx.Response(500)).install()
+    dev.hook()
+    dev.publish()
+    dev.run_jobs()
+    # 工作程序停了 3 小時才恢復：只補送一次，下一次從這次往後算 5 分鐘
+    frozen.advance(hours=3)
+    dev.run_jobs()
+    assert len(receiver.requests) == 2
+    [row] = dev.deliveries()
+    assert row["next_attempt_at"] == frozen.now + timedelta(minutes=5)
+
+
+def test_stuck_pending_can_be_resent(
+    frozen: FrozenClock, dev: DevUser, prod_engine: Engine
+) -> None:
+    receiver = Receiver().install()
+    dev.hook()
+    dev.publish()
+    [row] = dev.deliveries()
+    # 等待中、時間還沒過 1 小時：不能手動重送
+    assert error(dev.post(f"{DEV}/deliveries/{row['id']}/redeliver")) == (
+        409,
+        "webhook_delivery_not_failed",
+    )
+    # 背景工作連續出錯而停止（dead），投遞卡在等待中
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE bg_job SET status = 'dead' WHERE kind = :k"), {"k": delivery.DELIVER_KIND}
+        )
+    frozen.advance(hours=2)
+    dev.run_jobs()
+    assert receiver.requests == []
+    assert dev.post(f"{DEV}/deliveries/{row['id']}/redeliver").status_code == 200
+    dev.run_jobs()
+    assert len(receiver.requests) == 1
+    assert dev.deliveries()[0]["status"] == "delivered"
+
+
+def test_delivery_event_must_belong_to_workspace(
+    dev: DevUser, erp_app: TestClient, prod_engine: Engine
+) -> None:
+    endpoint_id, _ = dev.hook()
+    other = DevUser(erp_app.app, prod_engine, "other@example.com")
+    other.ready(tax_id=TAX_IDS[1])
+    foreign_event = other.publish()
+    with pytest.raises(IntegrityError), prod_engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO webhook_delivery (workspace_id, endpoint_id, event_id, created_at) "
+                "VALUES (:w, :e, :ev, now())"
+            ),
+            {"w": dev.company_id, "e": endpoint_id, "ev": foreign_event},
+        )
+
+
+def test_prepared_repr_hides_secrets() -> None:
+    prepared = delivery._Prepared(
+        delivery_id=1,
+        workspace_id=uuid.uuid4(),
+        endpoint_id=uuid.uuid4(),
+        attempt=1,
+        url="https://hooks.example.com/x",
+        event_id="evt_x",
+        event_type="ping",
+        body=b"body-content",
+        secrets=["whsec_topsecret"],
+    )
+    assert "whsec_topsecret" not in repr(prepared) and "body-content" not in repr(prepared)

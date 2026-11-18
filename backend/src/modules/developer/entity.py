@@ -64,6 +64,8 @@ class WebhookDeliveryRow(SQLModel, table=True):
     endpoint_id: uuid.UUID
     event_id: str
     attempt: int = 0
+    # 這一輪排程開始前已送過的次數（手動重送開始新的一輪）
+    round_base_attempt: int = 0
     status: str = "pending"
     first_attempt_at: datetime | None = Field(default=None, sa_column=_tz())
     last_attempt_at: datetime | None = Field(default=None, sa_column=_tz())

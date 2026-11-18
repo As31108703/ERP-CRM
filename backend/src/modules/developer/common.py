@@ -7,10 +7,12 @@ from typing import Any
 
 from src.core import clock
 from src.core.problem import Problem, ensure
-from src.platform.context import CommandContext
+from src.platform.context import CommandContext, WorkspaceRow
 
 MODULE = "developer"
 MANAGE = "developer:manage"
+COMPANY_ARCHIVED = "公司已封存"
+MODULE_OFF = "開發者模組未啟用"
 
 
 def require(ctx: CommandContext) -> uuid.UUID:
@@ -20,6 +22,16 @@ def require(ctx: CommandContext) -> uuid.UUID:
     if ctx.mode == "production":
         ensure(MODULE in workspace.modules, 403, "module_disabled", "模組未啟用")
     return workspace.id
+
+
+def inactive_reason(workspace: WorkspaceRow | None) -> str | None:
+    """正式模式的公司不再送 webhook 的原因（已封存、關閉了 developer 模組）；可以送時為 None。
+    只用於正式模式：沙盒工作區沒有 developer 模組，清除時投遞隨工作區一起刪除。"""
+    if workspace is None or workspace.archived_at is not None:
+        return COMPANY_ARCHIVED
+    if MODULE not in workspace.modules:
+        return MODULE_OFF
+    return None
 
 
 def is_production(ctx: CommandContext) -> bool:

@@ -131,7 +131,10 @@ def _expires_at(value: object, now: datetime) -> datetime | None:
         return None
     if not isinstance(value, str):
         raise common.payload_invalid("到期時間的格式不正確")
-    expires = clock.parse_instant(value)
+    try:
+        expires = clock.parse_instant(value)
+    except Problem:
+        raise common.payload_invalid("到期時間的格式不正確") from None
     ensure(expires > now, 422, "payload_invalid", "到期時間必須在現在之後")
     return expires
 
