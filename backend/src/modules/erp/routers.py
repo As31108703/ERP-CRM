@@ -7,6 +7,7 @@
 from fastapi import APIRouter
 
 from src.modules.einvoice.router import router as einvoice_router
+from src.modules.einvoice.settings_router import router as einvoice_settings_router
 from src.modules.erp import date_guard as _date_guard  # noqa: F401
 from src.modules.erp import modules as _modules  # noqa: F401
 from src.modules.erp.accounting.arap.router import router as accounting_arap_router
@@ -115,4 +116,6 @@ ROUTERS: list[APIRouter] = [
     accounting_recurring_router,
     # 電子發票（子專案 4）：發票請求的開立狀態（依請求、依來源單據）
     einvoice_router,
+    # 電子發票（子專案 4）：設定精靈（賣方資料、金鑰、連線測試、試開、啟用與暫停）與累積待送
+    einvoice_settings_router,
 ]

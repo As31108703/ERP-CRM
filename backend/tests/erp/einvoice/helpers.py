@@ -269,6 +269,54 @@ class EinvUser(AccUser):
             i=str(invoice_id),
         )
 
+    # --- Task 8 ------------------------------------------------------------------------
+
+    def einv_settings(self) -> dict[str, Any]:
+        res = self.get(f"{EINV}/settings")
+        assert res.status_code == 200, res.text
+        return res.json()
+
+    def put_keys(
+        self, environment: str, merchant_id: str, hash_key: str, hash_iv: str
+    ) -> httpx.Response:
+        body = {"merchant_id": merchant_id, "hash_key": hash_key, "hash_iv": hash_iv}
+        return self.send("PUT", f"{EINV}/credentials/{environment}", body)
+
+    def check_connection(self, environment: str) -> httpx.Response:
+        return self.post(f"{EINV}/settings/test-connection", {"environment": environment})
+
+    def trial(self, kind: str) -> httpx.Response:
+        return self.post(f"{EINV}/trials", {"kind": kind})
+
+    def void_trial(self, trial_id: str) -> httpx.Response:
+        return self.post(f"{EINV}/trials/{trial_id}/void", {})
+
+    def patch_einvoice(self, body: dict[str, Any]) -> httpx.Response:
+        version = self.einv_settings()["row_version"]
+        return self.patch(f"{EINV}/settings", body, record_version=version)
+
+    def activate(self, confirm: bool = True) -> httpx.Response:
+        return self.post(f"{EINV}/settings/activate", {"confirm": confirm})
+
+    def go_live(
+        self,
+        merchant_id: str = "MERCHANT1",
+        hash_key: str = "HK_TEST_KEY_00001",
+        hash_iv: str = "IV_TEST_IV_000001",
+    ) -> None:
+        """走完設定精靈（金鑰、兩個環境的連線測試、B2C 與 B2B 試開並作廢）再啟用。
+        賣方資料要先填好（例如 `ready_einvoice(live=False)`）。"""
+        for environment in ("test", "live"):
+            assert self.put_keys(environment, merchant_id, hash_key, hash_iv).status_code == 200
+            res = self.check_connection(environment)
+            assert res.status_code == 200, res.text
+        for kind in ("b2c", "b2b"):
+            trial_id = self.ok(self.trial(kind))["result"]
+            res = self.void_trial(trial_id)
+            assert res.status_code == 200, res.text
+        res = self.activate()
+        assert res.status_code == 200, res.text
+
 
 class PinnedClock:
     """固定 `clock.utcnow`（裁定 R-9）；`set` 換時間並讓使用者重新登入（閒置逾時依這個時間）。"""
