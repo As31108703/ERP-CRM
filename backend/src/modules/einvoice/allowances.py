@@ -28,6 +28,12 @@
   （不採用「以發票號碼列出折讓、依金額與時間比對」：同一張發票同金額的折讓可能有多張，比對不唯一。）
 - 綠界回了折讓單號但沒有折讓時間時，以該單號查詢折讓時間（`GetAllowanceList`），查不到才用現在。
 - 折讓作廢的原因只在送出時需要，放在工作 payload（使用者輸入的文字，不含任何密鑰或載具號碼）。
+- **人工確認（Task 7）**：`resolve_issue` 處理 `allowance_unconfirmed`——確認已開立（使用者從
+  廠商後台抄加值中心的折讓單號與折讓日期，照開立成功記錄、發事件、回呼）或確認沒有開出
+  （保持 `rejected`、`needs_query = false`、`allowance_not_issued`，不再計入已折讓金額；由退回
+  產生的可依裁定 R-14 補充撤回）；`resolve_void` 處理 `allowance_void_unconfirmed`——確認已作廢
+  （`voided`、事件 `allowance.voided`，日期由使用者填）或沒有作廢（清掉提醒，維持已開立）。
+  原因必填，寫進稽核。
 """
 
 import uuid
@@ -583,6 +589,103 @@ def _reports_adjustment(ctx: CommandContext, inv: EinvoiceRow, row: EinvoiceAllo
     if any(kind != "deposit" for _id, kind in siblings):
         return False
     return bool(siblings) and siblings[0][0] == row.id
+
+
+# --- 人工確認沒有確定結果的折讓（Task 7）-------------------------------------------------
+
+RESOLVE_ISSUED, RESOLVE_NOT_ISSUED = "issued", "not_issued"
+RESOLVE_VOIDED, RESOLVE_NOT_VOIDED = "voided", "not_voided"
+NOT_ISSUED = "allowance_not_issued"
+MSG_CONFIRMED_NOT_ISSUED = (
+    "已確認加值中心沒有開出這張折讓單，不計入已折讓金額。還需要折讓的話請重新開立折讓單"
+    "（由退回產生的，可以作廢退回單後重新過帳）。"
+)
+MSG_NOT_UNCONFIRMED = "這張折讓單目前不是「等人確認是否已開立」的狀態"
+MSG_NOT_VOID_UNCONFIRMED = "這張折讓單目前不是「等人確認是否已作廢」的狀態"
+
+
+def unconfirmed(row: EinvoiceAllowanceRow) -> bool:
+    """送出後沒有確定結果、也查不到：等人到加值中心後台確認是否已開立。"""
+    return row.status == "rejected" and row.needs_query and row.last_error_code == UNCONFIRMED
+
+
+def void_unconfirmed(row: EinvoiceAllowanceRow) -> bool:
+    """作廢送出後沒有確定結果、也查不到：等人確認是否已作廢（折讓仍是已開立）。"""
+    return row.status in ISSUED_STATUSES and row.last_error_code == VOID_UNCONFIRMED
+
+
+def resolve_issue(
+    ctx: CommandContext,
+    inv: EinvoiceRow,
+    row: EinvoiceAllowanceRow,
+    *,
+    outcome: str,
+    reason: str,
+    provider_allowance_no: str | None = None,
+    issued_at: Any = None,
+) -> None:
+    """`allowance_unconfirmed` 的人工確認（呼叫端已依序鎖住發票與折讓）：
+    - `issued`：照加值中心開出處理（折讓單號、折讓日期由使用者從廠商後台抄來），`issued`、事件
+      `allowance.issued`，由退回產生的照常回呼子專案 2；
+    - `not_issued`：確定沒有開出 → 保持 `rejected`、`needs_query = false`（不計入已折讓金額；
+      由退回產生的，依裁定 R-14 補充可以撤回）。"""
+    if not unconfirmed(row):
+        raise Problem(409, "allowance_status", MSG_NOT_UNCONFIRMED)
+    before = row.status
+    if outcome == RESOLVE_ISSUED:
+        record_issued(ctx, inv, row, AllowanceResult(provider_allowance_no, issued_at))
+    else:
+        row.needs_query = False
+        row.last_error_code = NOT_ISSUED
+        row.last_error_message = MSG_CONFIRMED_NOT_ISSUED
+        _touch(ctx, row)
+        ctx.db.flush()
+    audit.note(
+        ctx,
+        target_kind="einvoice_allowance",
+        target_id=str(row.id),
+        changes={
+            "status": {"from": before, "to": row.status},
+            "outcome": outcome,
+            "reason": reason,
+            "provider_allowance_no": provider_allowance_no,
+        },
+    )
+
+
+def resolve_void(
+    ctx: CommandContext,
+    row: EinvoiceAllowanceRow,
+    *,
+    outcome: str,
+    reason: str,
+    voided_on: Any = None,
+) -> None:
+    """`allowance_void_unconfirmed` 的人工確認（呼叫端已依序鎖住發票與折讓）：
+    - `voided`：加值中心已作廢 → `voided`、事件 `allowance.voided`（日期由使用者填）；
+    - `not_voided`：沒有作廢 → 清掉提醒，折讓維持已開立（要作廢再按一次作廢）。"""
+    if not void_unconfirmed(row):
+        raise Problem(409, "allowance_status", MSG_NOT_VOID_UNCONFIRMED)
+    before = row.status
+    row.needs_query = False
+    row.last_error_code = None
+    row.last_error_message = None
+    if outcome == RESOLVE_VOIDED:
+        row.status = "voided"
+    _touch(ctx, row)
+    ctx.db.flush()
+    if outcome == RESOLVE_VOIDED:
+        events.emit_allowance_voided(ctx, row, voided_on)
+    audit.note(
+        ctx,
+        target_kind="einvoice_allowance",
+        target_id=str(row.id),
+        changes={
+            "status": {"from": before, "to": row.status},
+            "outcome": outcome,
+            "reason": reason,
+        },
+    )
 
 
 # --- 送出前 -------------------------------------------------------------------------------

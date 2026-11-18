@@ -3,7 +3,11 @@
 - `build_invoice`：一筆 `sale`／`deposit` 請求變成一張 `einvoice`（`queued`，或資料有問題時
   `rejected` 並寫白話原因）與明細。買方有統編時開 B2B，否則 B2C；`source_seq` 是請求的 `seq`；
   存證期限先以請求的 `occurred_at` 計算，開立後以 `issued_at` 重算。扣掉訂金後金額不是正數
-  （訂金已涵蓋整張出貨）時回 None，不開發票（裁定 R-20）。
+  （訂金已涵蓋整張出貨）時回 None，不開發票（裁定 R-20）。實際的組法是 `build_from_content`
+  （Task 7：手動開立與通路彙總發票草稿共用，來源欄位以 `Source` 傳入）。
+- `b2b_delivery_problem`：有統編的發票（走綠界 B2C API 帶統編，裁定 T6-b2b-route）要有買方名稱與
+  地址（列印），或不要紙本時有 Email（會員載具），否則 `b2b_delivery_missing`。Task 7 起在組發票
+  時就檢查（模擬與正式一致），綠界轉接器送出前仍保留同一個檢查作為最後防線。
 - `resolve_tax_type`：單一稅別 → `1|2|3`；應稅＋免稅 → `9`；零稅率與其他稅別混合、或零稅率
   沒有原因 → 退回。
 - `invoice_amounts`：發票金額＝請求金額減訂金扣抵（先從應稅部分扣）；B2C 的 `sales_amount`
@@ -78,6 +82,10 @@ MSG_CARRIER = {
 MSG_CARRIER_TYPE = "不認得的載具類型。請改成手機條碼、自然人憑證或會員載具後再重送。"
 MSG_CARRIER_UNREADABLE = "載具號碼無法讀取。請重新填寫載具號碼後再重送。"
 MSG_NPOBAN = "捐贈碼的格式不正確（應為 3 到 7 碼數字）。請確認後修改再重送。"
+MSG_B2B_DELIVERY = (
+    "有統編的發票要列印時需要買方名稱與地址，不列印時需要買方 Email（綠界會員載具）。"
+    "請補上後再重送。"
+)
 
 
 class Rejected(Exception):
@@ -389,13 +397,61 @@ def _request_lines(invoice_id: uuid.UUID, lines: list[dict[str, Any]]) -> list[E
     ]
 
 
+@dataclass(frozen=True)
+class Source:
+    """發票的來源欄位：子專案 2 的請求，或手動開立（`source_kind="manual"`，其他為空）。"""
+
+    request_id: int | None
+    request_kind: str | None
+    source_kind: str | None
+    source_id: uuid.UUID | None
+    source_seq: int
+    source_doc_no: str | None
+
+
+def source_of(request: InvoiceRequestRow) -> Source:
+    return Source(
+        request_id=request.id,
+        request_kind=request.kind,
+        source_kind=request.source_kind,
+        source_id=request.source_id,
+        source_seq=request.seq,
+        source_doc_no=request.source_doc_no,
+    )
+
+
+def b2b_delivery_problem(
+    *, name: str | None, address: str | None, email: str | None, paper: bool
+) -> Rejected | None:
+    """有統編的發票怎麼交給買方（Task 6 改走綠界 B2C API 帶統編；Task 7 從轉接器移到這裡，模擬與
+    正式一致）：買方名稱與地址都有 → 列印；不要紙本且有 Email → 加值中心會員載具；都不行就退回。"""
+    if name and address:
+        return None
+    if not paper and email:
+        return None
+    return Rejected("b2b_delivery_missing", MSG_B2B_DELIVERY)
+
+
 def build_invoice(
     ctx: CommandContext, request: InvoiceRequestRow, setting: EinvoiceSettingRow
 ) -> tuple[EinvoiceRow, list[EinvoiceLineRow]] | None:
     """請求 → 發票與明細（尚未寫入）。訂金已涵蓋整張出貨時回 None（裁定 R-20）。"""
-    content = request.content
+    return build_from_content(ctx, request.content, setting, source_of(request))
+
+
+def build_from_content(
+    ctx: CommandContext,
+    content: dict[str, Any],
+    setting: EinvoiceSettingRow,
+    source: Source,
+    *,
+    draft: bool = False,
+) -> tuple[EinvoiceRow, list[EinvoiceLineRow]] | None:
+    """請求內容（形狀同子專案 2 的 `InvoiceRequest`）→ 發票與明細（尚未寫入）。金額不是正數時
+    回 None。`draft=True`（通路彙總發票草稿，Task 7）：一律 B2B、狀態 `draft`，檢查到的問題
+    記在 `last_error_*` 給畫面看（確認開立時再檢查一次），不檢查交付方式（確認時才填買方）。"""
     buyer_tax_id = (content.get("buyer_tax_id") or "").strip() or None
-    kind = "b2b" if buyer_tax_id else "b2c"
+    kind = "b2b" if buyer_tax_id or draft else "b2c"
     deposits = list(content.get("deposit_applied") or [])
     amounts = invoice_amounts(content, deposits, kind)
     if amounts.total_amount <= 0:
@@ -447,6 +503,15 @@ def build_invoice(
             delivery = Delivery(
                 content.get("carrier_type"), content.get("carrier_id_enc"), None, "N"
             )
+    elif not draft:
+        b2b_problem = b2b_delivery_problem(
+            name=content.get("buyer_name"),
+            address=content.get("buyer_address"),
+            email=content.get("buyer_email"),
+            paper=bool(content.get("want_paper")),
+        )
+        if b2b_problem is not None:
+            problems.append(b2b_problem)
     if deposits and lines:
         numbers = _deposit_numbers(ctx, [int(d["request_id"]) for d in deposits])
         deducted = sum(int(d["net"]) + int(d["tax"]) for d in deposits)
@@ -457,16 +522,16 @@ def build_invoice(
     occurred = _occurred_at(content, ctx.now)
     invoice = EinvoiceRow(
         id=invoice_id,
-        company_id=request.company_id,
+        company_id=setting.company_id,
         origin="system",
         provider=setting.provider,
         purpose="sale",
-        request_id=request.id,
-        request_kind=request.kind,
-        source_kind=request.source_kind,
-        source_id=request.source_id,
-        source_seq=request.seq,
-        source_doc_no=request.source_doc_no,
+        request_id=source.request_id,
+        request_kind=source.request_kind,
+        source_kind=source.source_kind,
+        source_id=source.source_id,
+        source_seq=source.source_seq,
+        source_doc_no=source.source_doc_no,
         channel_account_id=_uuid(content.get("channel_account_id")),
         channel_order_no=content.get("channel_order_no"),
         kind=kind,
@@ -488,7 +553,7 @@ def build_invoice(
         total_amount=max(amounts.total_amount, 0),
         taxable_net=max(amounts.taxable_net, 0),
         taxable_tax=max(amounts.taxable_tax, 0),
-        status="rejected" if first else "queued",
+        status="draft" if draft else ("rejected" if first else "queued"),
         store_deadline_at=store_deadline(occurred, kind),  # type: ignore[arg-type]
         last_error_code=first.code if first else None,
         last_error_message=first.message if first else None,

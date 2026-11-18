@@ -13,6 +13,11 @@
   source_kind="channel_settlement", …)` 寫入發票請求；`content.lines` 只放 `issue_via == "system"`
   的項目（含稅金額以 `split_inclusive` 拆出未稅與稅額），`net`、`tax`、`total` 是它們的合計。
   這張發票不產生傳票（收入已在出貨時認列）。
+- `get`、`newer_statement(db, row)`、`refresh(ctx, row, statement)`（子專案 4 Task 7，
+  裁定 R-34）：月結對帳單重做或與出貨資料不同（`outdated` 不是 None）時，子專案 4 的
+  「依最新撥款資料更新彙總發票草稿」以 `newer_statement` 找到這個月最新確認入帳的月結對帳單，
+  `refresh` 依它更新結算單據（合計、拆分、對帳號碼、撥款資料 id），回傳新的發票請求內容
+  （形狀同 `content`）。發票請求本身只能新增、不改；草稿已經開出時改由子專案 4 開折讓或作廢。
 - `PLATFORM_TAX_IDS`：平台的統一編號（產品常數；來源細部設計 §10 待查證 8，其他平台待查證，
   未知時為 None）。
 """
@@ -33,6 +38,7 @@ from src.modules.erp.accounting.recon import payouts
 from src.modules.erp.accounting.recon.entity import (
     ChannelSettlementRow,
     PayoutLineRow,
+    PayoutMatchRow,
     PayoutStatementRow,
 )
 from src.modules.erp.accounting.voucher import open_items
@@ -45,6 +51,7 @@ PLATFORM_TAX_IDS: dict[str, str] = {"shopee": "56801904"}
 COLLECTED_LABEL = "代收金額"
 SYSTEM = "system"
 SHIPMENT_KIND = "sal_shipment"
+MONTHLY_SETTLEMENT = "monthly_settlement"
 _YYYYMM = re.compile(r"[0-9]{4}(0[1-9]|1[0-2])", re.ASCII)
 
 
@@ -266,3 +273,75 @@ def request_monthly(ctx: CommandContext, body: dict[str, Any]) -> str:
         ctx, channel, yyyymm, total, _single(total), f"monthly:{channel.id}:{yyyymm}", None
     )
     return str(row.id)
+
+
+# --- 更正尚未開出的彙總發票草稿（子專案 4 Task 7，裁定 R-34）----------------------------
+
+
+def get(
+    db: Session, company_id: uuid.UUID, settlement_id: uuid.UUID
+) -> ChannelSettlementRow | None:
+    return db.get(ChannelSettlementRow, {"company_id": company_id, "id": settlement_id})
+
+
+def newer_statement(db: Session, row: ChannelSettlementRow) -> PayoutStatementRow | None:
+    """結算單據所屬月份最新確認入帳（入帳沒有被重做沖回）的月結對帳單；`outdated` 認為結算單據
+    不是依它產生、而且需要更正時回傳它，否則 None。"""
+    start, end = docs.month_range(row.yyyymm)
+    latest = (
+        db.execute(
+            select(PayoutStatementRow)
+            .join(
+                PayoutMatchRow,
+                (PayoutMatchRow.company_id == PayoutStatementRow.company_id)  # type: ignore[arg-type]
+                & (PayoutMatchRow.statement_id == PayoutStatementRow.id)
+                & PayoutMatchRow.reversed_at.is_(None),  # type: ignore[union-attr]
+            )
+            .where(
+                PayoutStatementRow.company_id == row.company_id,
+                PayoutStatementRow.channel_account_id == row.channel_account_id,
+                PayoutStatementRow.kind == MONTHLY_SETTLEMENT,
+                PayoutStatementRow.period_to >= start,
+                PayoutStatementRow.period_to < end,
+            )
+            .order_by(
+                PayoutMatchRow.confirmed_at.desc(),  # type: ignore[attr-defined]
+                PayoutStatementRow.id.desc(),  # type: ignore[attr-defined]
+            )
+            .limit(1)
+        )
+        .scalars()
+        .first()
+    )
+    if latest is None:
+        return None
+    older = {v.id for v in payouts.chain(db, row.company_id, latest) if v.version < latest.version}
+    lines = payouts.lines_of(db, row.company_id, latest.id)
+    return latest if outdated(db, latest, lines, older) is not None else None
+
+
+def refresh(
+    ctx: CommandContext, row: ChannelSettlementRow, statement: PayoutStatementRow
+) -> dict[str, Any]:
+    """依 `statement` 更新結算單據（鎖住這一列），回傳新的發票請求內容（不寫入發票請求）。"""
+    company_id = ctx.require_workspace().id
+    locked = ctx.db.execute(
+        select(ChannelSettlementRow)
+        .where(ChannelSettlementRow.company_id == company_id, ChannelSettlementRow.id == row.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one()
+    if (statement.company_id, statement.channel_account_id) != (
+        company_id,
+        locked.channel_account_id,
+    ):
+        raise ValueError("撥款資料不屬於這份結算單據的通路帳號")
+    channel = payouts.channel_of(ctx.db, company_id, locked.channel_account_id)
+    total, splits = expected(statement, payouts.lines_of(ctx.db, company_id, statement.id))
+    locked.total = total
+    locked.invoice_split = splits
+    locked.statement_key = statement.statement_key
+    locked.payout_statement_id = statement.id
+    ctx.db.add(locked)
+    ctx.db.flush()
+    return content(ctx, channel, splits, statement.statement_key)

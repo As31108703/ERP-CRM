@@ -46,6 +46,7 @@ from src.modules.einvoice.providers.base import ProviderAck, ProviderError, Void
 from src.modules.einvoice.request_mapping import (
     Delivery,
     Rejected,
+    b2b_delivery_problem,
     fit_lines,
     resolve_delivery,
 )
@@ -376,7 +377,21 @@ def validate_corrections(ctx: CommandContext, inv: EinvoiceRow, raw: object) -> 
             resolve_delivery(_delivery_content(inv, out), setting, ctx.settings)
         except Rejected as problem:
             raise Problem(422, "payload_invalid", problem.message) from None
+    else:
+        problem = _b2b_problem(inv, out)
+        if problem is not None:
+            raise Problem(422, "payload_invalid", problem.message)
     return out
+
+
+def _b2b_problem(inv: EinvoiceRow, fields: dict[str, Any]) -> Rejected | None:
+    """重開成有統編的發票時的交付方式（Task 7：組發票時就檢查，`b2b_delivery_problem`）。"""
+    return b2b_delivery_problem(
+        name=fields.get("buyer_name", inv.buyer_name),
+        address=fields.get("buyer_address", inv.buyer_address),
+        email=fields.get("buyer_email", inv.buyer_email),
+        paper=False,
+    )
 
 
 def reissue(ctx: CommandContext, inv: EinvoiceRow, row: EinvoiceVoidRow) -> EinvoiceRow:
@@ -396,6 +411,8 @@ def reissue(ctx: CommandContext, inv: EinvoiceRow, row: EinvoiceVoidRow) -> Einv
         except Rejected as err:
             problem = err
             delivery = Delivery(inv.carrier_type, inv.carrier_id_enc, inv.donate_npoban, "N")
+    else:
+        problem = _b2b_problem(inv, fields)
     if kind == "b2b":
         sales, tax_amount = inv.taxable_net, inv.taxable_tax
     else:

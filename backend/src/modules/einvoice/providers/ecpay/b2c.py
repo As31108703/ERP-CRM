@@ -52,7 +52,8 @@
 - Print 依載具：載具空白時只能 `1`（列印，CustomerName、CustomerAddr 必填）；載具 `1`／`2` 時只能
   `0`；載具 `3` 時 `0` 或 `1`。我方 B2B 沒有載具（Task 3），所以：買方名稱與地址都有、或要紙本
   時 `Print=1`、不帶載具；否則有 Email 時改用綠界會員載具（`CarrierType=1`、`Print=0`）；兩者
-  都不行就在送出前退回（`b2b_delivery_missing`）。
+  都不行就在送出前退回（`b2b_delivery_missing`）。Task 7 起組發票時已用同一個規則檢查
+  （`request_mapping.b2b_delivery_problem`），這裡是最後防線。
 - 稅額由我方帶入：`TaxAmount`（選填，「若自行帶入，差距不得超過1元」）送我方的 `tax_amount`。
   綠界的算法是「應稅品項含稅小計 ÷ 1.05 × 0.05 四捨五入」；我方稅額＝round(未稅 × 5%)，
   含稅＝未稅＋稅額，兩者的差距不會超過 1 元。
@@ -89,6 +90,7 @@ from src.modules.einvoice.providers.base import (
     VoidAllowanceRequest,
     VoidRequest,
 )
+from src.modules.einvoice.request_mapping import MSG_B2B_DELIVERY
 from src.modules.erp.common.pricing import allocate
 
 ISSUE = "/B2CInvoice/Issue"
@@ -120,10 +122,6 @@ MSG_QUERY_ALLOWANCE = (
     "沒有綠界的折讓單號，無法向綠界查詢這張折讓。請到綠界廠商後台確認是否已經開立。"
 )
 MSG_NO_ISSUED_AT = "綠界沒有回傳這張發票的開立時間；系統會稍後再查詢。"
-MSG_B2B_DELIVERY = (
-    "有統編的發票要列印時需要買方名稱與地址，不列印時需要買方 Email（綠界會員載具）。"
-    "請補上後再重送。"
-)
 TAXABLE = "1"
 
 

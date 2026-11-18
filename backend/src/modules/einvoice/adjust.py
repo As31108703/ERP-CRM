@@ -29,6 +29,10 @@ MONTHLY = "monthly"
 MSG_PREVIOUS_PERIOD = "這張發票是上一期的，不能作廢，系統會改開一張全額折讓單"
 MSG_HAS_ALLOWANCE = "這張發票已經開過折讓單，不能再作廢，請改開折讓單"
 MSG_NOT_ISSUED = "這張發票目前不是已開立的狀態，不能作廢"
+MSG_USE_RETURN = (
+    "這張發票來自出貨單 {doc_no}。要退貨請在出貨單開銷貨退回單；內容填錯請用『註銷重開』"
+)
+MSG_DEPOSIT_APPLIED = "這張訂金發票已經扣抵到出貨發票，不能作廢；請改開折讓單"
 
 
 @dataclass(frozen=True)
