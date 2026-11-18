@@ -12,4 +12,6 @@
 - `api`、`router`：給其他子專案的唯讀介面、發票狀態查詢，以及作廢、註銷重開、折讓的 HTTP。
 - `settings_service`、`trial`、`backlog`、`settings_router`（Task 8）：設定精靈（賣方資料、加值中心
   金鑰、連線測試、試開、啟用、暫停與恢復）與啟用前累積的發票。
+- `tracks`、`channel_modes`（Task 9）：字軌的同步、新增與剩餘號碼推估；通路的發票責任規則
+  （`api.responsibility`）與只能新增的通路發票模式設定。
 """

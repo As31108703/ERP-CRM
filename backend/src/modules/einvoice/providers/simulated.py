@@ -18,7 +18,7 @@ import hashlib
 import re
 import threading
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 
 from src.core import clock
@@ -245,8 +245,13 @@ class SimulatedProvider:
         ]
 
     def add_track(self, rng: TrackRange) -> ProviderAck:
+        """與綠界相同：可以安全重送（同一段已設定就不再新增），新增後即為使用中。"""
+        added = replace(rng, status="in_use", used_count=0)
         with _LOCK:
-            _STATE.extra_tracks.setdefault(self.company_id, []).append(rng)
+            extra = _STATE.extra_tracks.setdefault(self.company_id, [])
+            key = (rng.period, rng.track, rng.start_no)
+            if all((r.period, r.track, r.start_no) != key for r in extra):
+                extra.append(added)
         return ProviderAck(None)
 
     def verify_mobile_barcode(self, code: str) -> bool | None:

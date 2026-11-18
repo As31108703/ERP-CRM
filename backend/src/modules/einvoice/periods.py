@@ -30,6 +30,13 @@ def taipei_date(dt: datetime) -> date:
     return dt.astimezone(TAIPEI).date()
 
 
+def as_taipei(dt: datetime) -> datetime:
+    """不帶時區的時間視為臺灣時間；帶時區的原樣回傳（通路責任的 `at`、生效時間共用）。"""
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return dt.replace(tzinfo=TAIPEI)
+    return dt
+
+
 def invoice_period(d: date) -> str:
     """日期所屬的發票期別（民國年＋雙數月）。"""
     return f"{d.year - ROC_OFFSET:03d}{d.month + d.month % 2:02d}"
@@ -40,6 +47,22 @@ def _split(period: str) -> tuple[int, int]:
     if m is None:
         raise ValueError(f"發票期別格式不正確：{period}")
     return int(m.group(1)) + ROC_OFFSET, int(m.group(2))
+
+
+def is_period(value: object) -> bool:
+    """是不是發票期別（民國年三碼＋雙數月）。"""
+    return isinstance(value, str) and _PERIOD_RE.fullmatch(value) is not None
+
+
+def next_period(period: str) -> str:
+    """下一期。"""
+    return invoice_period(period_range(period)[1] + timedelta(days=1))
+
+
+def period_label(period: str) -> str:
+    """畫面用的期別，例如 `"11512"` → 「115 年 11–12 月」。"""
+    year, month = _split(period)
+    return f"{year - ROC_OFFSET} 年 {month - 1}–{month} 月"
 
 
 def period_range(period: str) -> tuple[date, date]:
