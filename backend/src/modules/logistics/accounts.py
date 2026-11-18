@@ -11,7 +11,8 @@
   （`ref = str(物流帳號 id)`，裁定 R-1）；轉接器沒有憑證種類 → 422 `logistics_capability_missing`。
   訊息、稽核、收據都不帶任何值（稽核只記 `{"changed": true}`）。
 
-讀取（`logistics:read`）：`GET /api/v1/logistics/accounts` → `{items: [...]}`（見 `account_out`）；
+讀取（`logistics:read`）：`GET /api/v1/logistics/accounts` → `{items: [...]}`（見 `account_out`；
+`push_reachable` 與通路的判斷相同）；
 憑證只回 `{configured, last4}`；`route_token` 不出現在任何回應；寄件人資料只給有
 `logistics:manage` 的人（其他角色為 null）。
 
@@ -26,6 +27,7 @@ from sqlalchemy import select
 
 from src.core import clock
 from src.core.problem import Problem
+from src.modules.channels import connections
 from src.modules.erp.common import master
 from src.modules.logistics import labels
 from src.modules.logistics.adapters.base import find_logistics_adapter, has_capability
@@ -297,6 +299,7 @@ def account_out(
     known: dict[tuple[str, str], credentials.CredentialStatus],
     *,
     show_sender: bool,
+    reachable: bool = False,
 ) -> dict[str, Any]:
     adapter = find_logistics_adapter(row.provider)
     kind = adapter.credential_kind if adapter is not None else None
@@ -323,6 +326,9 @@ def account_out(
         "b2c_verified": row.b2c_verified,
         "sender": dict(row.sender or {}) if show_sender else None,
         "capabilities": sorted(adapter.capabilities) if adapter is not None else [],
+        # 物流商能不能把貨態通知送進來（同通路的判斷：APP__PUBLIC_URL 是 https 的公開網址）；
+        # false 時畫面說明「貨態每 6 小時查詢一次」
+        "push_reachable": reachable and has_capability(adapter, "status_push"),
         "credential": credential,
         "updated_at": clock.iso(row.updated_at),
         "row_version": row.row_version,
@@ -338,4 +344,7 @@ def list_accounts(ctx: CommandContext) -> dict[str, Any]:
     ).scalars()
     known = credentials.statuses(ctx.db, company_id)
     show_sender = permissions.has(ctx.roles, MANAGE)
-    return {"items": [account_out(r, known, show_sender=show_sender) for r in rows]}
+    reachable = bool(connections.environment(ctx.settings)["push_reachable"])
+    return {
+        "items": [account_out(r, known, show_sender=show_sender, reachable=reachable) for r in rows]
+    }

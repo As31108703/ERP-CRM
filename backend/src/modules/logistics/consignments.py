@@ -386,7 +386,7 @@ def _draft_first(
     return shipment_id
 
 
-def _ship(
+def ship(
     ctx: CommandContext,
     resolved: order_ref.ResolvedOrder,
     channel: ChannelOrderRow | None,
@@ -442,8 +442,10 @@ def same_order(existing: ConsignmentRow, resolved: order_ref.ResolvedOrder) -> b
     )
 
 
-def _emit_attached(ctx: CommandContext, row: ConsignmentRow) -> None:
-    """事件 `consignment.tracking_attached`（帶回單號、或接回新的出貨單時）。"""
+def emit_attached(ctx: CommandContext, row: ConsignmentRow, tracking: str | None = None) -> None:
+    """事件 `consignment.tracking_attached`（帶回單號、或接回新的出貨單時）。`tracking` 是寫在
+    出貨單上的單號（綠界 7-ELEVEN 交貨便的出貨單記寄貨編號，託運單記寄貨編號加驗證碼；官網的
+    `order.shipped` 以出貨單與它的單號去重，兩邊要一致）；沒給時用託運單的單號。"""
     events.emit(
         ctx,
         TRACKING_ATTACHED,
@@ -455,7 +457,7 @@ def _emit_attached(ctx: CommandContext, row: ConsignmentRow) -> None:
             "sales_order_id": str(row.sales_order_id) if row.sales_order_id else None,
             "shipment_id": str(row.shipment_id),
             "carrier": row.carrier,
-            "tracking_number": row.tracking_number,
+            "tracking_number": tracking or row.tracking_number,
         },
     )
 
@@ -477,13 +479,13 @@ def attach_tracking(ctx: CommandContext, body: dict[str, Any], *, source: str = 
         # 沒有草稿就 ship_order），接回新的出貨單，並以新出貨單再發一次帶回單號的事件
         # （分派的 dedup 鍵帶出貨單 id，官網每張出貨單只收到一次 order.shipped）
         channel = _channel_order(ctx, resolved.channel_order_id)
-        shipment_id = _ship(ctx, resolved, channel, carrier, tracking)
+        shipment_id = ship(ctx, resolved, channel, carrier, tracking)
         existing.shipment_id = shipment_id
         if existing.sales_order_id is None:
             existing.sales_order_id = resolved.sales_order_id
         _bump(ctx, existing)
         ctx.db.flush()
-        _emit_attached(ctx, existing)
+        emit_attached(ctx, existing)
         audit.note(
             ctx,
             target_kind=AUDIT_TARGET,
@@ -492,7 +494,7 @@ def attach_tracking(ctx: CommandContext, body: dict[str, Any], *, source: str = 
         )
         return str(existing.id)
     channel = _channel_order(ctx, resolved.channel_order_id)
-    shipment_id = _ship(ctx, resolved, channel, carrier, tracking)
+    shipment_id = ship(ctx, resolved, channel, carrier, tracking)
     unified = channel.unified if channel is not None else None
     row = ConsignmentRow(
         workspace_id=ctx.require_workspace().id,
@@ -518,7 +520,7 @@ def attach_tracking(ctx: CommandContext, body: dict[str, Any], *, source: str = 
         StatusEvent(None, ATTACHED_CODE, "in_transit", ctx.now, None),
         source,
     )
-    _emit_attached(ctx, row)
+    emit_attached(ctx, row)
     audit.note(
         ctx,
         target_kind=AUDIT_TARGET,

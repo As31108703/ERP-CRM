@@ -222,6 +222,11 @@ def test_access_log_masks_hook_token():
     cvs = "/api/open/v1/sandbox/cvs-map/MAPTOKEN"
     assert logs.mask_hook_path(cvs) == "/api/open/v1/sandbox/cvs-map/***"
     assert logs.mask_hook_path(f"{cvs}?a=1") == "/api/open/v1/sandbox/cvs-map/***?a=1"
+    # 正式模式的選店連結（綠界電子地圖）與它的回傳網址
+    assert logs.mask_hook_path("/api/hooks/cvs-map/MAPTOKEN") == "/api/hooks/cvs-map/***"
+    assert (
+        logs.mask_hook_path("/api/hooks/cvs-map/MAPTOKEN/reply") == "/api/hooks/cvs-map/***/reply"
+    )
     for method in ("GET", "POST"):
         record = logging.LogRecord(
             "uvicorn.access",

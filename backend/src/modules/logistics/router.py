@@ -18,16 +18,27 @@
 - `POST /api/v1/logistics/consignments/attach {order_ref, carrier, tracking_number}`
 - `POST /api/v1/logistics/scan {order_barcode, tracking_barcode, carrier}`（同上）
 - `POST /api/v1/logistics/consignments/{id}/void {}`（`If-Match-Record`）
+- `POST /api/v1/logistics/consignments/batch {channel_order_ids, logistics_account_id, service,
+  sub_type?}`（`consignment.create_batch`，見 `ecpay_flows`）→ 命令回應加上 `consignment_ids`
+- `POST /api/v1/logistics/consignments/print {ids}`（`consignment.print`）→ 綠界的列印頁（HTML，
+  `Content-Security-Policy: sandbox`），寫 `label_printed_at`
+
+綠界的選店網址、貨態通知與貨態查詢見 `map_sessions`、`hooks`、`poll`（匯入時登記）。
 """
 
+import json
 from collections.abc import Callable
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
+from starlette.responses import Response
 
 from src.modules.erp.common import master
-from src.modules.logistics import accounts, consignments, labels
+from src.modules.logistics import accounts, consignments, ecpay_flows, labels
+from src.modules.logistics import hooks as _hooks  # noqa: F401  (登記綠界貨態通知)
+from src.modules.logistics import map_sessions as _map_sessions  # noqa: F401  (選店命令)
 from src.modules.logistics import platform_sync as _platform_sync  # noqa: F401  (登記進件後處理)
+from src.modules.logistics import poll as _poll  # noqa: F401  (貨態查詢排程)
 from src.modules.logistics import tracking_import as _tracking_import  # noqa: F401  (匯入種類)
 from src.modules.logistics.entity import MODULE
 from src.platform import commands
@@ -36,6 +47,7 @@ from src.platform.context import CommandContext
 from src.platform.pipeline import (
     CommandPipeline,
     MutationResponse,
+    company_header,
     company_read,
     get_pipeline,
     raw_body,
@@ -122,3 +134,58 @@ _add(f"{ACCOUNT}/credentials", "PUT", accounts.SET_CREDENTIALS, accounts.set_cre
 _add("/consignments/attach", "POST", consignments.ATTACH, consignments.attach)
 _add("/scan", "POST", consignments.ATTACH, consignments.scan)
 _add("/consignments/{rid}/void", "POST", consignments.VOID, consignments.void, versioned=True)
+
+
+@router.post("/consignments/batch")
+def create_batch(
+    request: Request,
+    raw: bytes = Depends(raw_body),
+    pipeline: CommandPipeline = Depends(get_pipeline),
+) -> dict[str, Any]:
+    def handler(ctx: CommandContext, body: dict[str, Any]) -> str:
+        return ecpay_flows.create_batch(ctx, None, body)
+
+    out = pipeline.mutate(
+        request, raw, action=ecpay_flows.CREATE_BATCH, handler=handler, module=MODULE
+    )
+    result = out.get("result") or ""
+    return {**out, "consignment_ids": [i for i in result.split(",") if i]}
+
+
+@router.post("/consignments/print")
+def print_labels(
+    request: Request,
+    raw: bytes = Depends(raw_body),
+    pipeline: CommandPipeline = Depends(get_pipeline),
+) -> Response:
+    """先向綠界取列印頁（取得公司鎖之前、交易外），再在命令內寫 `label_printed_at`。"""
+    settings = request.app.state.settings
+    engine = request.app.state.engine
+    labels_doc: list[Any] = []
+
+    def before_lock(company_id: Any) -> None:
+        ids = ecpay_flows.print_ids(_json(raw))
+        labels_doc.append(ecpay_flows.fetch_labels(engine, settings, company_id, ids))
+
+    pipeline.mutate(
+        request,
+        raw,
+        action=ecpay_flows.PRINT,
+        handler=lambda ctx, body: ecpay_flows.mark_printed(ctx, None, body),
+        module=MODULE,
+        before_lock=before_lock,
+    )
+    if labels_doc:
+        doc = labels_doc[0]
+    else:
+        # 同一個 Idempotency-Key 重送（命令沒有再執行）：再向綠界取一次
+        ids = ecpay_flows.print_ids(_json(raw))
+        doc = ecpay_flows.fetch_labels(engine, settings, company_header(request), ids)
+    return Response(doc.body, media_type=doc.media_type, headers=ecpay_flows.PRINT_HEADERS)
+
+
+def _json(raw: bytes) -> Any:
+    try:
+        return json.loads(raw or b"{}")
+    except ValueError:
+        return None

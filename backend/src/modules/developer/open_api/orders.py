@@ -24,6 +24,10 @@
 webhook 由事件分派（`dispatch`）在 `sales.order_voided` 時發出，帶同一個版本；沒有銷售訂單的
 訂單沒有這個事件，在這裡直接發布（dedup `cancelled:co:{channel_order_id}`）。
 
+選店（`open_cvs_map_session`）：正式模式的 `POST /cvs-map-sessions`（與沙盒同一個路徑）交給
+物流的 `map_sessions.open`（綠界電子地圖的一次性工作階段；命令 `cvs_map_session.create`，
+scope `logistics:cvs_map`）。
+
 對外版本（`channel_order.public_version`）：官網看得到的狀態每改變一次加 1（接單、取消、出貨、
 發票）；改變狀態的那一方（這裡或 `dispatch`）負責加，webhook 帶加完的值。
 """
@@ -58,6 +62,7 @@ from src.modules.einvoice import api as einvoice_api
 from src.modules.erp.common.qty import parse_qty
 from src.modules.erp.sales import api as sales_api
 from src.modules.erp.sales.channel_entity import ChannelAccountRow
+from src.modules.logistics import map_sessions
 from src.platform import audit, commands, events
 from src.platform.commands import Command
 from src.platform.context import CommandContext
@@ -450,3 +455,11 @@ def public_order(row: ChannelOrderRow, **extra: Any) -> dict[str, Any]:
         "version": row.public_version,
         **extra,
     }
+
+
+# --- 選店 ---------------------------------------------------------------------------------
+
+
+def open_cvs_map_session(ctx: CommandContext, sub_type: str, return_url: str) -> dict[str, Any]:
+    """正式模式的選店連結（綠界電子地圖）：`{url, expires_at}`。"""
+    return map_sessions.open(ctx, sub_type=sub_type, return_url=return_url, api_key=ctx.api_key)

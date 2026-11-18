@@ -20,7 +20,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import Engine
 
 from src.config.settings import Settings
@@ -28,6 +28,7 @@ from src.modules.developer.open_api import errors, sandbox_router
 from src.modules.developer.open_api.backends import backend_for
 from src.modules.developer.open_api.models import (
     CancelIn,
+    CvsMapSessionOut,
     ErrorCodeOut,
     EventPage,
     InventoryPage,
@@ -37,8 +38,17 @@ from src.modules.developer.open_api.models import (
     ProductPage,
     parse_cancel_in,
     parse_order_in,
+    validation_problem,
 )
-from src.modules.developer.open_api.orders import CANCEL, CREATE, MODULE, body_digest
+from src.modules.developer.open_api.orders import (
+    CANCEL,
+    CREATE,
+    MODULE,
+    body_digest,
+    open_cvs_map_session,
+)
+from src.modules.developer.open_api.sandbox_router import CvsMapSessionIn
+from src.modules.logistics import map_sessions
 from src.platform import commands, pipeline
 from src.platform.context import CommandContext
 
@@ -86,6 +96,8 @@ def _read(scope: str) -> Any:
 
 
 router = APIRouter(dependencies=[Depends(commands.available(MODULE))])
+# 正式模式的選店（綠界電子地圖）；模擬模式同一個路徑是沙盒的模擬選店（`sandbox_router`）
+production = APIRouter(dependencies=[Depends(commands.available(map_sessions.MODULE))])
 public = APIRouter()
 
 
@@ -221,6 +233,34 @@ def list_events(
     return backend_for(ctx.settings).events(ctx, since, cursor, limit)
 
 
+@production.post(
+    "/cvs-map-sessions",
+    summary="建立超商選店連結",
+    status_code=201,
+    responses={201: {"model": CvsMapSessionOut}},
+    openapi_extra=_write("logistics:cvs_map", CvsMapSessionIn),
+)
+def create_cvs_map_session(
+    request: Request, raw: bytes = Depends(pipeline.raw_body)
+) -> JSONResponse:
+    """一次性、30 分鐘的選店網址（綠界電子地圖）。把消費者整頁導過去（不能放在 iframe），選好門市
+    後帶著 `store_id`、`store_name`、`store_address`、`brand`（綠界的物流子類型）、`session`
+    導回 `return_url`。`return_url` 的網域必須登記在金鑰的選店導回網域，否則 422
+    return_url_not_allowed；店家沒有設定綠界物流帳號時 409 logistics_not_configured；
+    連結過期或已用過時是 410 cvs_session_expired 頁。"""
+
+    def handler(ctx: CommandContext, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        try:
+            data = CvsMapSessionIn.model_validate(body)
+        except ValidationError as exc:
+            raise validation_problem(exc) from None
+        return 201, open_cvs_map_session(ctx, data.sub_type, data.return_url)
+
+    return pipeline.run_api_key(
+        request, raw, action=map_sessions.ACTION, scope="logistics:cvs_map", handler=handler
+    )
+
+
 @public.get(
     "/errors",
     summary="錯誤代碼表",
@@ -244,9 +284,9 @@ def _openapi(app: FastAPI) -> dict[str, Any]:
     )
     components = schema.setdefault("components", {})
     schemas = components.setdefault("schemas", {})
-    bodies: list[type[BaseModel]] = [OpenOrderIn, CancelIn]
+    bodies: list[type[BaseModel]] = [OpenOrderIn, CancelIn, CvsMapSessionIn]
     if app.state.settings.app.mode != "production":
-        bodies += [sandbox_router.SimulateIn, sandbox_router.CvsMapSessionIn]
+        bodies += [sandbox_router.SimulateIn]
     for model in bodies:
         body = model.model_json_schema(ref_template="#/components/schemas/{model}")
         for name, sub in body.pop("$defs", {}).items():
@@ -279,6 +319,8 @@ def create_open_api(settings: Settings, engine: Engine) -> FastAPI:
     sub.include_router(router)
     if settings.app.mode != "production":
         sub.include_router(sandbox_router.build(_write))
+    else:
+        sub.include_router(production)
     sub.include_router(public)
     sub.openapi = lambda: _openapi(sub)  # type: ignore[method-assign]
     return sub

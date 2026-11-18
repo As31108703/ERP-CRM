@@ -90,9 +90,10 @@ LABEL_MAX = 100
 # MerchantTradeNo String(20)、英數字（/8795.md、/7418.md）；ExtraData String(20)（/8795.md）
 TRADE_NO_MAX = 20
 EXTRA_MAX = 20
-# 商品名稱 String(50)：不得含這些符號，中文與全形佔 2 字元（/8809.md GoodsName）
+# 商品名稱 String(50)：不得含這些符號，中文與全形佔 2 字元（/8809.md GoodsName）；`<`、`>` 另外
+# 去掉（綠界的列印頁是 HTML，T13 審查 M-6）
 GOODS_NAME_WIDTH = 50
-_GOODS_NAME_FORBIDDEN = frozenset("^'`!@#%&*+\"|_[]‘’“”")
+_GOODS_NAME_FORBIDDEN = frozenset("^'`!@#%&*+\"|_[]‘’“”<>")
 _CELL_PHONE = re.compile(r"09\d{8}", re.ASCII)
 _DATE_FORMAT = "%Y/%m/%d %H:%M:%S"
 # 貨態通知原樣存進 `inbound_event.body` 的欄位（不含檢查碼與收件人個資）
@@ -196,6 +197,24 @@ def push_dedup_key(form: Mapping[str, str]) -> str:
 def push_body(form: Mapping[str, str]) -> dict[str, str]:
     """要保存的通知內容：只留 `PUSH_BODY_FIELDS`（去掉 CheckMacValue 與收件人個資）。"""
     return {k: str(form[k]) for k in PUSH_BODY_FIELDS if k in form}
+
+
+def push_event(form: Mapping[str, str]) -> StatusEvent | None:
+    """貨態通知（或 `push_body` 存下的內容）→ 一筆貨態；欄位不完整時 None。不驗檢查碼
+    （`verify_status_push` 先驗過才呼叫；處理工作讀的是驗過後存下的內容）。"""
+    ref = str(form.get("AllPayLogisticsID", "")).strip()
+    code = str(form.get("RtnCode", "")).strip()
+    occurred = _parse_time(str(form.get("UpdateStatusDate", "")))
+    if not ref or not code or occurred is None:
+        return None
+    message = str(form.get("RtnMsg") or "").strip()[:MESSAGE_MAX] or None
+    return StatusEvent(
+        provider_ref=ref,
+        provider_status_code=code,
+        status=codes.status_of(str(form.get("LogisticsType", "")), code),
+        occurred_at=occurred,
+        message=message,
+    )
 
 
 def _goods_name(text: str) -> str:
@@ -408,21 +427,10 @@ class EcpayLogisticsAdapter(EcpayLogisticsSpec):
         valid = checkmac.verify(form, _plain(creds["hash_key"]), _plain(creds["hash_iv"]))
         if not (same_merchant and valid):
             raise HookRejected("檢查碼不符")
-        ref = str(form.get("AllPayLogisticsID", "")).strip()
-        code = str(form.get("RtnCode", "")).strip()
-        occurred = _parse_time(str(form.get("UpdateStatusDate", "")))
-        if not ref or not code or occurred is None:
+        event = push_event(form)
+        if event is None:
             raise HookRejected("通知欄位不完整")
-        message = str(form.get("RtnMsg") or "").strip()[:MESSAGE_MAX] or None
-        return [
-            StatusEvent(
-                provider_ref=ref,
-                provider_status_code=code,
-                status=codes.status_of(str(form.get("LogisticsType", "")), code),
-                occurred_at=occurred,
-                message=message,
-            )
-        ]
+        return [event]
 
     # --- 電子地圖 ----------------------------------------------------------------------------
 
