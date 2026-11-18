@@ -21,11 +21,11 @@
 取通路帳號登記的值。
 """
 
-import unicodedata
 from typing import ClassVar
 
 from src.modules.channels.adapters.base import FileKind, register_adapter
-from src.modules.channels.adapters.flat_report import FlatReport, FlatReportAdapter, cvs_carrier
+from src.modules.channels.adapters.cvs import cvs_carrier, is_cvs
+from src.modules.channels.adapters.flat_report import FlatReport, FlatReportAdapter
 
 KIND = "momo_store"
 ORDERS_IMPORT_KIND = "channel_orders_momo_store"
@@ -91,25 +91,13 @@ STATUS_MAP: dict[str, str] = {
     "訂單取消": "cancelled",
     "退貨": "return_requested",
 }
-# 配送方式裡的超商品牌（NFKC＋casefold 後的子字串）
-CVS_BRANDS: tuple[tuple[str, str], ...] = (
-    ("7-11", "cvs_711"),
-    ("7-eleven", "cvs_711"),
-    ("全家", "cvs_family"),
-    ("萊爾富", "cvs_hilife"),
-    ("ok mart", "cvs_ok"),
-)
-# 配送方式是超商取貨的字樣（品牌對不上時仍是超商）
-CVS_WORDS: tuple[str, ...] = ("超商", "超取")
 SKU_FIX_HINT = "請到 mo店+ 店家後台 → 商品管理 → 編輯商品，把「商品貨號」填成本系統的商品編號"
 
 
 def fulfillment_of(shipping_method: str) -> tuple[str, str | None]:
     """mo店+ 一律店家自行出貨：超商取貨 → `seller_cvs`，其他 → `seller_home`。"""
-    text = unicodedata.normalize("NFKC", shipping_method)
-    carrier = cvs_carrier(text, CVS_BRANDS)
-    if carrier is not None or any(w in text for w in CVS_WORDS):
-        return "seller_cvs", carrier
+    if is_cvs(shipping_method):
+        return "seller_cvs", cvs_carrier(shipping_method)
     return "seller_home", None
 
 

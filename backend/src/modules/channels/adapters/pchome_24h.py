@@ -23,7 +23,8 @@ import unicodedata
 from typing import ClassVar
 
 from src.modules.channels.adapters.base import FileKind, register_adapter
-from src.modules.channels.adapters.flat_report import FlatReport, FlatReportAdapter, cvs_carrier
+from src.modules.channels.adapters.cvs import cvs_carrier, is_cvs
+from src.modules.channels.adapters.flat_report import FlatReport, FlatReportAdapter
 
 KIND = "pchome_24h"
 ORDERS_IMPORT_KIND = "channel_orders_pchome_24h"
@@ -85,14 +86,6 @@ STATUS_MAP: dict[str, str] = {
 }
 # 配送方式表示 PChome 寄倉出貨的字樣
 WAREHOUSE_WORDS: tuple[str, ...] = ("寄倉",)
-CVS_BRANDS: tuple[tuple[str, str], ...] = (
-    ("7-11", "cvs_711"),
-    ("7-eleven", "cvs_711"),
-    ("全家", "cvs_family"),
-    ("萊爾富", "cvs_hilife"),
-    ("ok mart", "cvs_ok"),
-)
-CVS_WORDS: tuple[str, ...] = ("超商", "超取")
 SKU_FIX_HINT = "請到 PChome 24h 廠商後台 → 商品管理 → 編輯商品，把「廠商料號」填成本系統的商品編號"
 
 
@@ -101,9 +94,8 @@ def fulfillment_of(shipping_method: str) -> tuple[str, str | None]:
     text = unicodedata.normalize("NFKC", shipping_method)
     if any(w in text for w in WAREHOUSE_WORDS):
         return "platform_logistics", "platform"
-    carrier = cvs_carrier(text, CVS_BRANDS)
-    if carrier is not None or any(w in text for w in CVS_WORDS):
-        return "seller_cvs", carrier
+    if is_cvs(text):
+        return "seller_cvs", cvs_carrier(text)
     return "seller_home", None
 
 

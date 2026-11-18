@@ -41,12 +41,31 @@ class DetectResult:
     header_row: int
 
 
-def detect_table(table: reader.Table, file_name: str) -> DetectResult:
-    """已讀好的表格 → 辨識結果。"""
+def file_kind_of(import_kind: str) -> FileKind | None:
+    """匯入種類名稱 → 登記中的轉接器報表；沒有時 None。"""
+    return next(
+        (
+            fk
+            for adapter in all_adapters()
+            for fk in adapter.file_kinds()
+            if fk.import_kind == import_kind
+        ),
+        None,
+    )
+
+
+def detect_table(table: reader.Table, file_name: str, only: FileKind | None = None) -> DetectResult:
+    """已讀好的表格 → 辨識結果。給了 `only`（使用者選定的報表，裁定 T9-M3）時只問那個轉接器，
+    而且只有辨識出同一種報表才算候選。"""
     header_row = find_header_row(table.rows)
     headers = list(table.rows[header_row]) if header_row < len(table.rows) else []
+    adapters = all_adapters()
+    if only is not None:
+        adapters = [a for a in adapters if a.kind == only.adapter_kind]
     candidates = [
-        found for adapter in all_adapters() if (found := adapter.detect(headers, file_name))
+        found
+        for adapter in adapters
+        if (found := adapter.detect(headers, file_name)) and (only is None or found == only)
     ]
     return DetectResult(candidates, headers, header_row)
 

@@ -28,7 +28,7 @@
   `amount_not_integer`。
 - 狀態：`STATUS_MAP`（比對前做 NFKC 與去頭尾空白，所以「退貨／退款」與「退貨/退款」相同）；
   轉不出來的是 `unknown`，原值存在 `status_raw`。
-- 寄送方式：含超商品牌（`CVS_BRANDS`，NFKC＋casefold 後的子字串）時 `fulfillment.kind =
+- 寄送方式：含超商品牌（共用的 `cvs.CVS_BRANDS`，NFKC＋casefold 後的子字串）時 `fulfillment.kind =
   "platform_logistics"`、`carrier` 是對應的 `cvs_*`；其他寄送方式也是蝦皮物流，`carrier =
   "platform"`。包裹查詢號碼放在 `tracking_number`。
 - 超商門市：報表只有「門市名稱」，沒有門市代號（待樣本校正），`recipient.cvs.store_id` 為空字串。
@@ -44,6 +44,7 @@ from decimal import Decimal
 from typing import Any, ClassVar
 
 from src.modules.channels.adapters.base import BaseAdapter, FileKind, Row, register_adapter
+from src.modules.channels.adapters.cvs import cvs_carrier
 from src.modules.channels.unified import (
     ParsedOrder,
     RowError,
@@ -126,13 +127,6 @@ STATUS_MAP: dict[str, str] = {
     "已取消": "cancelled",
     "退貨/退款": "return_requested",
 }
-# 寄送方式裡的超商品牌（NFKC＋casefold 後的子字串）→ 統一的物流業者。待樣本校正。
-CVS_BRANDS: tuple[tuple[str, str], ...] = (
-    ("7-eleven", "cvs_711"),
-    ("全家", "cvs_family"),
-    ("萊爾富", "cvs_hilife"),
-    ("ok mart", "cvs_ok"),
-)
 SKU_FIX_HINT = (
     "請到蝦皮賣家中心 → 我的商品 → 編輯商品 → 規格，"
     "把「商品選項貨號」（沒有規格時是「主商品貨號」）填成本系統的商品編號"
@@ -150,8 +144,7 @@ def map_status(raw: str) -> str:
 
 def carrier_of(shipping_method: str) -> str:
     """寄送方式 → 物流業者：含超商品牌時是 `cvs_*`，其他是 `platform`（蝦皮物流）。"""
-    text = unicodedata.normalize("NFKC", shipping_method).casefold()
-    return next((carrier for brand, carrier in CVS_BRANDS if brand in text), "platform")
+    return cvs_carrier(shipping_method) or "platform"
 
 
 def _text(values: dict[str, str], key: str) -> str:

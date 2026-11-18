@@ -411,3 +411,36 @@ def test_last_attempt_finishes_progress(shop: ChnUser, monkeypatch: pytest.Monke
         b=batch_id,
     )
     assert errors[0]["error"].startswith("RuntimeError")
+
+
+class _GreedyAdapter(FakeAdapter):
+    """認得任何有「訂單編號」欄的檔案（製造辨識有多個候選的情況）。"""
+
+    def detect(self, header: Sequence[str], filename: str) -> FileKind | None:
+        return self.file_kinds()[0] if "訂單編號" in {h.strip() for h in header} else None
+
+
+def test_ambiguous_detection_then_choose_kind(shop: ChnUser):
+    """修正輪 M3：辨識有多個候選 → 409 列出候選（後端的報表名稱）；帶 `import_kind` 重送時只問
+    那個轉接器，不符合 → 422。"""
+    fk = FileKind("orders", "pchome_24h", "channel_orders_pchome_24h", "測試用的寬鬆報表")
+    with registered(_GreedyAdapter("pchome_24h", ("file_orders",), file_kinds=[fk])):
+        res = shop.upload_report(_file(BIG5), BIG5)
+        assert error(res) == (409, "file_kind_ambiguous")
+        candidates = res.json()["error"]["detail"]["candidates"]
+        assert sorted((c["import_kind"], c["label"]) for c in candidates) == [
+            ("channel_orders_pchome_24h", "測試用的寬鬆報表"),
+            ("channel_orders_shopee", "蝦皮訂單報表"),
+        ]
+        assert _count(shop, "imp_batch") == 0
+        out = shop.ok(shop.upload_report_as(_file(BIG5), BIG5, "channel_orders_shopee"))
+        assert out["import_kind"] == "channel_orders_shopee"
+        assert shop.import_summary(out["batch_id"])["headline"] == HEADLINE
+    # 選定的報表種類與檔案不符
+    res = shop.upload_report_as(_file(BIG5), BIG5, "channel_orders_momo_store")
+    assert error(res) == (422, "file_kind_mismatch")
+    assert "mo店+ E106 訂單總覽" in res.json()["error"]["message"]
+    # 不是登記中的報表種類
+    res = shop.upload_report_as(_file(BIG5), BIG5, "channel_orders_nope")
+    assert error(res) == (422, "payload_invalid")
+    assert _count(shop, "imp_batch") == 1

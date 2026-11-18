@@ -264,3 +264,20 @@ class ChnUser(EinvUser):
     def confirm_import(self, batch_id: str) -> Any:
         """框架的確認：`POST /api/v1/imports/batches/{id}/confirm`。"""
         return self.post(f"/api/v1/imports/batches/{batch_id}/confirm", {})
+
+    # --- Task 9 ------------------------------------------------------------------------
+
+    def upload_report_as(
+        self, data: bytes, file_name: str, import_kind: str, channel_account_id: str | None = None
+    ) -> Any:
+        """`POST /channels/imports` 並指定報表種類（`import_kind`，辨識有多個候選時使用者選定）。"""
+        import base64
+
+        body: dict[str, Any] = {
+            "file_name": file_name,
+            "content_base64": base64.b64encode(data).decode("ascii"),
+            "import_kind": import_kind,
+        }
+        if channel_account_id is not None:
+            body["channel_account_id"] = channel_account_id
+        return self.post(f"{CHN}/imports", body)

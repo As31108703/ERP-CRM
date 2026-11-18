@@ -1,12 +1,15 @@
 """平台報表上傳的 HTTP（正式模式，模組 `channels`；由 `erp.routers.ROUTERS` 掛上，裁定 R-17）。
 
-- `POST /api/v1/channels/imports {file_name, content_base64, channel_account_id?}`
+- `POST /api/v1/channels/imports {file_name, content_base64, channel_account_id?, import_kind?}`
   （`channel_import.upload`，`channels:write`，「上傳平台報表」）：使用者不必先選平台。
   以管線的 `before_lock` 在公司列鎖之外解碼（框架的 `decode_content`）、讀檔（`detect.read_report`，
   有列數上限，超過 422 `payload_invalid`）、辨識（`detect.detect_table`），再以框架的
   `prepare_upload` 準備批次（裁定 R-3，檔案只傳一次）：
   - 辨識不出 → 422 `file_kind_unknown`；
-  - 多個轉接器都認得 → 409 `file_kind_ambiguous`（`detail.candidates`）；
+  - 多個轉接器都認得 → 409 `file_kind_ambiguous`（`detail.candidates = [{import_kind,
+    adapter_kind, kind, label}]`，`label` 是後端的報表名稱）；使用者選定後帶 `import_kind` 重送；
+  - 帶了 `import_kind`（裁定 T9-M3）：只問那個轉接器；不是登記中的報表 422 `payload_invalid`，
+    檔案不符合那種報表 422 `file_kind_mismatch`；
   - 是撥款報表 → 409 `file_is_settlement`。
   鎖內 `detect.resolve_account` 決定賣場，再以框架的 `upload` 建立批次（預檢在這裡完成，不寫任何
   訂單）。回應是管線的結果加上 `{batch_id, import_kind, label, channel_account_id}`（重送時由
@@ -52,7 +55,7 @@ from src.platform.pipeline import (
 MODULE = "channels"
 READ = "channels:read"
 UPLOAD = "channel_import.upload"
-UPLOAD_KEYS = frozenset({"file_name", "content_base64", "channel_account_id"})
+UPLOAD_KEYS = frozenset({"file_name", "content_base64", "channel_account_id", "import_kind"})
 
 commands.register_production(MODULE, Command(UPLOAD, kinds.WRITE, "create", label="上傳平台報表"))
 
@@ -66,10 +69,32 @@ def _invalid(message: str = "參數不符") -> Problem:
 
 
 def _candidate(fk: FileKind) -> dict[str, str]:
-    return {"adapter_kind": fk.adapter_kind, "kind": fk.kind, "label": fk.label}
+    return {
+        "import_kind": fk.import_kind,
+        "adapter_kind": fk.adapter_kind,
+        "kind": fk.kind,
+        "label": fk.label,
+    }
 
 
-def _pick(found: detect.DetectResult) -> FileKind:
+def _chosen(value: Any) -> FileKind | None:
+    """使用者選定的報表（`import_kind`）；沒給時 None。"""
+    if value is None:
+        return None
+    fk = detect.file_kind_of(value) if isinstance(value, str) else None
+    if fk is None:
+        raise _invalid("選擇的報表種類不正確")
+    return fk
+
+
+def _pick(found: detect.DetectResult, chosen: FileKind | None = None) -> FileKind:
+    if chosen is not None and not found.candidates:
+        raise Problem(
+            422,
+            "file_kind_mismatch",
+            f"這份檔案不是『{chosen.label}』的格式，請確認下載的報表與選擇的種類相同，"
+            "而且沒有改過第一列的欄位名稱",
+        )
     if not found.candidates:
         raise Problem(
             422,
@@ -142,8 +167,9 @@ def upload(
         table = detect.read_report(data, file_name)
         if not table.rows:
             raise _invalid("檔案沒有任何資料")
-        found = detect.detect_table(table, file_name)
-        fk = _pick(found)
+        chosen = _chosen(body.get("import_kind"))
+        found = detect.detect_table(table, file_name, chosen)
+        fk = _pick(found, chosen)
         k = kinds.orders_kind(fk.import_kind)
         if k is None:
             raise RuntimeError(f"訂單報表 {fk.import_kind} 沒有登記匯入種類")

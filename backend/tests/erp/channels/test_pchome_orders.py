@@ -98,3 +98,40 @@ def test_amount_not_integer():
     (error,) = _parse(fb.rows_of(COLUMNS, _table([{**ROWS[0], "unit_price": "100.25"}])))
     assert isinstance(error, RowError) and error.code == "amount_not_integer"
     assert error.field == "unit_price"
+
+
+# 數字與日期儲存格（修正輪 M4）：平台匯出的 XLSX 常把訂單編號、數量、金額存成數字，訂購日期存成
+# 日期時間；讀檔後的結果要與文字儲存格的黃金結果相同
+_NUMERIC = ("order_id", "quantity", "unit_price", "shipping_fee", "order_total")
+
+
+def _typed(key: str, value: str) -> object:
+    if key in _NUMERIC and value:
+        number = float(value)
+        return int(number) if number.is_integer() else number
+    if key == "placed_at" and value:
+        return datetime.strptime(value, "%Y-%m-%d %H:%M")
+    return value
+
+
+def test_golden_with_numeric_and_datetime_cells():
+    import io
+
+    from openpyxl import Workbook
+
+    keys = list(COLUMNS)
+    wb = Workbook()
+    ws = wb.active
+    ws.append(list(COLUMNS.values()))
+    for row in ROWS:
+        ws.append([_typed(k, row.get(k, "")) for k in keys])
+    ws["A3"].number_format = "0"  # 訂單編號以數字格式顯示
+    buf = io.BytesIO()
+    wb.save(buf)
+    data = buf.getvalue()
+    table = reader.read_table(data, "pchome_typed.xlsx")
+    parsed = _parse(fb.rows_of(COLUMNS, table.rows))
+    assert all(isinstance(p, UnifiedOrder) for p in parsed), parsed
+    assert [_dump(p) for p in parsed if isinstance(p, UnifiedOrder)] == fb.expected_of(KIND)
+    found = detect_file("pchome_typed.xlsx", data)
+    assert [c.import_kind for c in found.candidates] == ["channel_orders_pchome_24h"]

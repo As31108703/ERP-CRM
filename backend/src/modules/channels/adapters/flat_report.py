@@ -67,12 +67,6 @@ def map_status(report: FlatReport, raw: str) -> str:
     return report.status_map.get(key_of(raw), "unknown")
 
 
-def cvs_carrier(text: str, brands: Sequence[tuple[str, str]]) -> str | None:
-    """配送方式裡的超商品牌（NFKC＋casefold 後的子字串）→ `cvs_*`；沒有時 None。"""
-    folded = unicodedata.normalize("NFKC", text).casefold()
-    return next((carrier for brand, carrier in brands if brand in folded), None)
-
-
 def detect(report: FlatReport, header: Sequence[str]) -> bool:
     present = {normalize_header(h) for h in header}
     return {normalize_header(report.columns[k]) for k in report.required} <= present
