@@ -38,6 +38,7 @@ commands.register_production(
     Command(REVEAL, "company:manage", "create", label="測試：只顯示一次的值"),
 )
 
+OPEN_PREFIX = "/api/open/v1"
 PROBE_PATH = "/api/open/v1/_probe/orders"
 READ_PATH = "/api/open/v1/_probe/read"
 REVEAL_PATH = "/api/v1/channels/_probe/reveal"
@@ -55,20 +56,35 @@ def _reveal_handler(ctx: CommandContext, _body: dict[str, Any]) -> str | None:
     return "revealed"
 
 
-def _probe_router() -> APIRouter:
+def _open_probe_router() -> APIRouter:
+    """開放 API 子應用（`/api/open/v1`）裡的探針路由：路徑是子應用內的相對路徑。"""
     router = APIRouter()
 
-    @router.post(PROBE_PATH)
+    @router.post(PROBE_PATH.removeprefix(OPEN_PREFIX))
     def probe(request: Request, raw: bytes = Depends(pipeline.raw_body)) -> JSONResponse:
         return pipeline.run_api_key(
             request, raw, action=PROBE, scope="orders:write", handler=_probe_handler
         )
 
-    @router.get(READ_PATH)
+    @router.get(READ_PATH.removeprefix(OPEN_PREFIX))
     def read(
         ctx: CommandContext = Depends(pipeline.api_key_read("orders:read")),
     ) -> dict[str, Any]:
         return {"workspace": ctx.workspace_id, "api_key_id": str(ctx.api_key_id)}
+
+    return router
+
+
+def _install_probes(app: Any) -> None:
+    """揭露探針掛在主應用；開放 API 探針掛進已掛載的開放 API 子應用（`/api/open/v1` 的
+    掛載點會先比對到，主應用上同前綴的路由收不到請求）。"""
+    app.include_router(_probe_router())
+    mount = next(r for r in app.routes if getattr(r, "path", None) == OPEN_PREFIX)
+    mount.app.include_router(_open_probe_router())
+
+
+def _probe_router() -> APIRouter:
+    router = APIRouter()
 
     @router.post(REVEAL_PATH)
     @router.post(REVEAL_SIM_PATH)
@@ -93,7 +109,7 @@ def _reset() -> Iterator[None]:
 @pytest.fixture
 def prod_app(make_prod_client: Callable[..., TestClient]) -> TestClient:
     client = make_prod_client(deployment="cloud", mail=CLOUD_MAIL, public_url=SITE)
-    client.app.include_router(_probe_router())
+    _install_probes(client.app)
     return client
 
 
@@ -107,7 +123,7 @@ def owner(prod_app: TestClient, prod_engine: Engine) -> User:
 @pytest.fixture
 def sim_app(make_client: Callable[..., TestClient]) -> TestClient:
     client = make_client()
-    client.app.include_router(_probe_router())
+    _install_probes(client.app)
     return client
 
 

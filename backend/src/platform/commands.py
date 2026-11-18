@@ -41,6 +41,8 @@ PLATFORM_PERMISSIONS = frozenset(
 )
 _MODULE_PERMISSION_RE = re.compile(r"[a-z_]+:(read|write)", re.ASCII)
 _API_PREFIX = "/api/v1/"
+# 開放 API（子專案 5，API 金鑰身分）：自己的子應用，路徑不屬於任何模組的集合
+OPEN_API_PREFIX = "/api/open/v1/"
 
 
 @dataclass(frozen=True)
@@ -157,8 +159,17 @@ def production_only(request: Request) -> None:
 
 def route_path(request: Request) -> str | None:
     """請求比對到的路由樣板（例如 `/api/v1/crm/contacts/{record_id}`），不是原始 URL；
-    以樣板判斷集合，不受編碼、重複斜線等 URL 寫法影響。尚未比對到路由時為 None。"""
-    return getattr(request.scope.get("route"), "path", None)
+    以樣板判斷集合，不受編碼、重複斜線等 URL 寫法影響。尚未比對到路由時為 None。
+    掛載的子應用（例如開放 API `/api/open/v1`）的樣板只有子應用內的路徑，前面補上掛載點
+    （`root_path` 去掉伺服器層級的 `app_root_path`），得到完整的樣板。"""
+    path = getattr(request.scope.get("route"), "path", None)
+    if path is None:
+        return None
+    if "app_root_path" not in request.scope:  # 沒有經過掛載點（最上層的應用）
+        return path
+    root = str(request.scope.get("root_path", ""))
+    top = str(request.scope["app_root_path"])
+    return f"{root.removeprefix(top)}{path}"
 
 
 def _platform_features() -> set[str]:
@@ -184,6 +195,10 @@ def _module_available(module: str, path: str | None, *, check_collection: bool) 
     if not spec.production_ready:
         return False
     if check_collection and spec.production_collections:
+        # 開放 API 不是模組的集合路由：模組開放（production_ready）就可用，由路由自己的
+        # 權限範圍（scope）決定能做什麼
+        if path is not None and path.startswith(OPEN_API_PREFIX):
+            return True
         return _collection(module, path) in spec.production_collections
     return True
 

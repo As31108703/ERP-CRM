@@ -92,6 +92,8 @@ MONEY_MAX = 10**12
 Money = Annotated[StrictInt, Field(ge=0, le=MONEY_MAX)]
 # 平台訂單編號的長度（與 channel_order.external_order_id 的 CHECK 相同）
 EXTERNAL_ORDER_ID_MAX = 100
+# 付款方式說明的長度（與子專案 2 訂單的 `payment_note` 相同）
+PAYMENT_NOTE_MAX = 200
 _DIGEST_RE = r"^([0-9a-f]{64})?$"
 
 
@@ -143,21 +145,22 @@ class Recipient(_Model):
     cvs: CvsStore | None = None
 
 
+# 物流業者代碼（統一格式；開放 API 的 `fulfillment.carrier` 也用這一份）
+Carrier = Literal[
+    "tcat",
+    "hct",
+    "cvs_711",
+    "cvs_family",
+    "cvs_hilife",
+    "cvs_ok",
+    "platform",
+    "other",
+]
+
+
 class Fulfillment(_Model):
     kind: Literal["platform_logistics", "seller_home", "seller_cvs", "buyer_pickup"]
-    carrier: (
-        Literal[
-            "tcat",
-            "hct",
-            "cvs_711",
-            "cvs_family",
-            "cvs_hilife",
-            "cvs_ok",
-            "platform",
-            "other",
-        ]
-        | None
-    ) = None
+    carrier: Carrier | None = None
     # 平台物流同步時才有
     tracking_number: str | None = None
     # 取貨付款金額（元）
@@ -213,6 +216,9 @@ class UnifiedOrder(_Model):
     status_raw: str | None = Field(default=None, max_length=200)
     placed_at: AwareDatetime
     paid_at: AwareDatetime | None = None
+    # 付款方式說明（官網送來的 `payment.method_note`；存進子專案 2 訂單的 `payment_note`）。
+    # 結構版本 1 之後加的欄位，沒有時是 None
+    payment_note: str | None = Field(default=None, max_length=PAYMENT_NOTE_MAX)
     buyer: Party = Party()
     recipient: Recipient = Recipient()
     fulfillment: Fulfillment

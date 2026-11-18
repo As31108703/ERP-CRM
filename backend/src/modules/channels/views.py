@@ -12,6 +12,9 @@
   `invoice`（子專案 2 的 `order_view`，裁定 R-7；出貨與發票只有日期，`at` 是 `YYYY-MM-DD`）；
   `consignment`、`webhook` 由後續 Task 以 `register_timeline` 加入。
 - `attention_count(ctx)`：`{total, by_account: {通路帳號 id: n}}`。
+- 缺貨待補：接單時庫存不足（`channel_order.accepted` 事件的 `shortages` 不是空的）而還在待出貨
+  的訂單，`status_label` 是「缺貨待補」（細部設計 §5.8）；缺貨明細取自事件紀錄（權威的接單結果），
+  不另存一份（`accepted_shortages`，開放 API 也用）。
 另一家公司的訂單與不存在一樣 404 `record_missing`。
 """
 
@@ -26,7 +29,7 @@ from sqlalchemy import func, select, tuple_
 from src.core import clock
 from src.core.problem import Problem, ensure
 from src.modules.channels.entity import ChannelOrderRevisionRow, ChannelOrderRow
-from src.modules.channels.ingest import attention_text, load_order
+from src.modules.channels.ingest import ACCEPTED_EVENT, attention_text, load_order
 from src.modules.channels.privacy import masked_unified
 from src.modules.channels.unified import ORDER_STATUSES, STATUS_LABELS
 from src.modules.erp.sales import api as sales_api
@@ -34,6 +37,7 @@ from src.modules.erp.sales.channel_entity import ChannelAccountRow
 from src.modules.erp.sales.entity import SalesOrderRow
 from src.platform import permissions
 from src.platform.context import CommandContext
+from src.platform.events import BusinessEventRow
 from src.platform.records import parse_id
 
 DEFAULT_LIMIT = 50
@@ -52,6 +56,10 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _MICRO = timedelta(microseconds=1)
 _CURSOR_RE = re.compile(r"([0-9]{1,20})_([0-9a-f-]{36})", re.ASCII)
 _LIMIT_RE = re.compile(r"[0-9]{1,3}", re.ASCII)
+
+BACKORDER_LABEL = "缺貨待補"
+# 還沒出貨的狀態（缺貨待補只標在這個狀態）
+AWAITING = "awaiting_shipment"
 
 TimelineFn = Callable[[CommandContext, ChannelOrderRow], list[dict[str, Any]]]
 _TIMELINE: list[TimelineFn] = []
@@ -127,8 +135,42 @@ def _instant(value: object) -> str | None:
         return value
 
 
+def accepted_shortages(
+    db: Any, company_id: uuid.UUID, ids: set[uuid.UUID]
+) -> dict[uuid.UUID, list[dict[str, Any]]]:
+    """各平台訂單接單時的缺貨明細 `[{item_id, code, shortfall}]`（`channel_order.accepted` 事件，
+    同一張訂單有多筆時取最後一筆）；沒有接單事件的訂單不在結果中。"""
+    if not ids:
+        return {}
+    rows = db.execute(
+        select(BusinessEventRow.doc_id, BusinessEventRow.payload)
+        .where(
+            BusinessEventRow.company_id == company_id,
+            BusinessEventRow.doc_kind == "channel_order",
+            BusinessEventRow.doc_id.in_(ids),  # type: ignore[union-attr]
+            BusinessEventRow.event_type == ACCEPTED_EVENT,
+        )
+        .order_by(BusinessEventRow.seq)  # type: ignore[arg-type]
+    ).all()
+    out: dict[uuid.UUID, list[dict[str, Any]]] = {}
+    for doc_id, payload in rows:
+        shortages = payload.get("shortages") if isinstance(payload, dict) else None
+        out[doc_id] = list(shortages) if isinstance(shortages, list) else []
+    return out
+
+
+def status_label(row: ChannelOrderRow, shortages: list[dict[str, Any]] | None) -> str:
+    """狀態的白話；接單時缺貨而還沒出貨的訂單是「缺貨待補」。"""
+    if row.status == AWAITING and shortages:
+        return BACKORDER_LABEL
+    return STATUS_LABELS.get(row.status, row.status)
+
+
 def _summary(
-    row: ChannelOrderRow, account: ChannelAccountRow | None, doc_no: str | None
+    row: ChannelOrderRow,
+    account: ChannelAccountRow | None,
+    doc_no: str | None,
+    shortages: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     unified = row.unified or {}
     amounts = unified.get("amounts") or {}
@@ -138,7 +180,7 @@ def _summary(
         "account_label": account.display_name if account is not None else None,
         "external_order_id": row.external_order_id,
         "status": row.status,
-        "status_label": STATUS_LABELS.get(row.status, row.status),
+        "status_label": status_label(row, shortages),
         "placed_at": _instant(unified.get("placed_at")),
         "order_total": amounts.get("order_total"),
         "attention": row.attention,
@@ -198,12 +240,14 @@ def list_orders(
     rows = rows[:n]
     accounts = _accounts(ctx, {r.channel_account_id for r in rows})
     doc_nos = _doc_nos(ctx, {r.sales_order_id for r in rows if r.sales_order_id is not None})
+    shortages = accepted_shortages(ctx.db, company_id, {r.id for r in rows})
     return {
         "items": [
             _summary(
                 r,
                 accounts.get(r.channel_account_id),
                 doc_nos.get(r.sales_order_id) if r.sales_order_id else None,
+                shortages.get(r.id),
             )
             for r in rows
         ],
@@ -261,7 +305,8 @@ def order_detail(ctx: CommandContext, channel_order_id: object) -> dict[str, Any
     doc_no = None
     if row.sales_order_id is not None:
         doc_no = _doc_nos(ctx, {row.sales_order_id}).get(row.sales_order_id)
-    out = _summary(row, account, doc_no)
+    shortages = accepted_shortages(ctx.db, row.workspace_id, {row.id}).get(row.id)
+    out = _summary(row, account, doc_no, shortages)
     full = permissions.has(ctx.roles, FULL_PII)
     out.update(
         {

@@ -17,6 +17,7 @@
 import json
 import secrets
 import uuid
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -45,6 +46,12 @@ def new_event_id() -> str:
     """`evt_` 加 26 字元：10 字元毫秒時間（48 位元）與 16 字元隨機值（80 位元）。"""
     millis = int(clock.utcnow().timestamp() * 1000)
     return f"evt_{_base32(millis, 10)}{_base32(secrets.randbits(80), 16)}"
+
+
+def event_id_floor(at: datetime) -> str:
+    """時間在 `at`（毫秒）之前的事件 id 都比它小（以位元組順序比較）。"""
+    millis = int(at.timestamp() * 1000)
+    return f"evt_{_base32(millis, 10)}{'0' * 16}"
 
 
 def body_bytes(event: OutboundEventRow) -> bytes:

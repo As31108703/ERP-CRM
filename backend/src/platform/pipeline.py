@@ -1343,9 +1343,12 @@ def run_api_key(
     return JSONResponse(out, status_code=status_code)
 
 
-def api_key_read(scope: str) -> Callable[[Request], Iterator[CommandContext]]:
-    """API 金鑰身分的讀取依賴：驗證金鑰 → 金鑰速率 → 金鑰所屬的公司（不加鎖）→ 權限範圍，
-    之後以單一 REPEATABLE READ 交易交出唯讀用的 context。不寫收據。
+def api_key_read(
+    scope: str, *, module: str | None = None
+) -> Callable[[Request], Iterator[CommandContext]]:
+    """API 金鑰身分的讀取依賴：驗證金鑰 → 金鑰速率 → 金鑰所屬的公司（不加鎖）→ 權限範圍 →
+    正式模式的模組閘（`module` 有 ModuleSpec 而公司沒有啟用時 403 module_disabled，與
+    `run_api_key` 相同），之後以單一 REPEATABLE READ 交易交出唯讀用的 context。不寫收據。
     功能可用性由路由的 `available(...)` 依賴負責。"""
 
     def dependency(request: Request) -> Iterator[CommandContext]:
@@ -1356,6 +1359,12 @@ def api_key_read(scope: str) -> Callable[[Request], Iterator[CommandContext]]:
             now = clock.utcnow()
             workspace, key_row, _ = _api_key_scope(db, settings, key_row, now, lock=False)
             apikeys.require_scope(key_row, scope)
+            if (
+                module is not None
+                and settings.app.mode == "production"
+                and registry.get_spec(module, registry.PRODUCTION) is not None
+            ):
+                ensure(module in workspace.modules, 403, "module_disabled", "模組未啟用")
             yield _api_key_context(db, settings, workspace, key_row, now)
 
     return dependency

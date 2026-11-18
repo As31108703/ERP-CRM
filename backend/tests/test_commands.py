@@ -6,6 +6,7 @@ from datetime import timedelta
 import pytest
 from fastapi.routing import APIRoute
 from sqlalchemy import Engine, create_engine, text
+from starlette.requests import Request
 from starlette.routing import Match
 
 from src.app import ROUTERS as SIMULATION_ROUTERS
@@ -115,6 +116,8 @@ def test_require_available_in_production(prod_settings: Settings):
     )
     commands.require_available(prod_settings, "guide.skip", None)
     commands.require_available(prod_settings, "deal.create", "crm", path="/api/v1/crm/deals")
+    # 開放 API（子專案 5）不是模組的集合路由：只開放部分集合的模組照樣可用
+    commands.require_available(prod_settings, "customer.create", "crm", path="/api/open/v1/orders")
     blocked = [
         ("wallet.fund", "wallets", None),
         ("order.create", "sales", None),
@@ -131,6 +134,23 @@ def test_require_available_in_production(prod_settings: Settings):
         with pytest.raises(Problem) as exc:
             commands.require_available(prod_settings, action, module, path=path)
         assert (exc.value.status, exc.value.code) == (404, NOT_AVAILABLE), action
+
+
+def test_route_path_includes_mount_point():
+    """掛載的子應用（開放 API）的路由樣板補上掛載點；最上層的應用照舊。"""
+
+    class _Route:
+        path = "/orders/{external_order_id}"
+
+    def path_of(scope: dict) -> str | None:
+        return commands.route_path(Request({"type": "http", "route": _Route(), **scope}))
+
+    assert path_of({}) == "/orders/{external_order_id}"
+    mounted = {"root_path": "/api/open/v1", "app_root_path": ""}
+    assert path_of(mounted) == "/api/open/v1/orders/{external_order_id}"
+    behind_proxy = {"root_path": "/erp/api/open/v1", "app_root_path": "/erp"}
+    assert path_of(behind_proxy) == "/api/open/v1/orders/{external_order_id}"
+    assert commands.route_path(Request({"type": "http"})) is None
 
 
 def test_module_specs_production_flags():
