@@ -6,6 +6,8 @@
   建立（並確認）一般訂單，回傳訂單 id；與 HTTP `POST /sales/sales-orders` 走同一套邏輯
   （`orders.create`、`orders.confirm_doc`）。`lines` 的形狀同 HTTP 明細
   （`{item_id, qty, unit_price_minor?, ...}`）。子專案 6 的訂閱費以系統身分呼叫；
+- `validate_invoice_fields(*, buyer_tax_id, carrier_type, carrier_id, npoban)`：買方發票資訊的
+  檢查，規則與錯誤和訂單表頭相同（不合法時拋出同一個 Problem）；子專案 5 建立通路訂單前預先檢查；
 - `create_channel_order(ctx, order, confirm=True) -> ChannelOrderResult`、
   `cancel_channel_order(ctx, channel_account_id, channel_order_no, reason) -> uuid.UUID`：
   見 `channel_orders`。
@@ -43,6 +45,7 @@ from src.modules.erp.sales import callbacks, channel_orders, orders, shipments
 from src.modules.erp.sales.channel_orders import ChannelOrder, ChannelOrderLine, ChannelOrderResult
 from src.modules.erp.sales.demand import OpenDemand, open_demand
 from src.modules.erp.sales.entity import SalesOrderLineRow, SalesOrderRow
+from src.modules.erp.sales.orders import validate_invoice_fields
 from src.modules.erp.sales.shipment_entity import ShipmentDepositRow, ShipmentRow
 from src.platform.context import CommandContext
 
@@ -66,6 +69,7 @@ __all__ = [
     "set_tracking",
     "ship_order",
     "shipment_invoice_nos",
+    "validate_invoice_fields",
 ]
 
 
