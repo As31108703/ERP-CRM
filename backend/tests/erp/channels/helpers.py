@@ -189,8 +189,20 @@ class ChnUser(EinvUser):
     def channel_account_view(self, account_id: str) -> dict[str, Any]:
         return next(a for a in self.channel_accounts() if a["channel_account_id"] == account_id)
 
-    def connection_cmd(self, account_id: str, verb: str, body: dict[str, Any] | None = None) -> Any:
-        """`connection`（PATCH）、`pause`／`resume`（POST）、`credentials`（PUT）。"""
+    def connection_cmd(
+        self,
+        account_id: str,
+        verb: str,
+        body: dict[str, Any] | None = None,
+        *,
+        record_version: int | None = None,
+    ) -> Any:
+        """`connection`（PATCH，帶 `If-Match-Record`）、`pause`／`resume`（POST）、
+        `credentials`（PUT）。`connection` 沒給版本時取通路頁目前的 `row_version`（看不到這個
+        帳號時用 0）。"""
         path = f"{CHN}/accounts/{account_id}/{verb}"
         method = {"connection": "PATCH", "credentials": "PUT"}.get(verb, "POST")
-        return self.send(method, path, body or {})
+        if verb == "connection" and record_version is None:
+            found = [a for a in self.channel_accounts() if a["channel_account_id"] == account_id]
+            record_version = found[0]["row_version"] if found else 0
+        return self.send(method, path, body or {}, record_version=record_version)

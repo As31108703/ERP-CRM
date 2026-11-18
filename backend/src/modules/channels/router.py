@@ -10,7 +10,8 @@
 - `GET /api/v1/channels/environment` → `{egress_ip, callback_base_url, push_reachable}`。
 
 寫入（`channels:manage`，見 `connections`）：
-- `PATCH /api/v1/channels/accounts/{id}/connection {connection}`（`channel_connection.update`）
+- `PATCH /api/v1/channels/accounts/{id}/connection {connection}`（`channel_connection.update`，
+  `If-Match-Record` 是讀取時的 `row_version`；還沒有連線附表時是 0）
 - `POST …/{id}/pause {}`、`POST …/{id}/resume {}`（`channel_connection.pause|resume`）
 - `PUT …/{id}/credentials {values}`（`channel_connection.set_credentials`）
 """
@@ -32,6 +33,7 @@ from src.platform.pipeline import (
     get_pipeline,
     raw_body,
 )
+from src.platform.records import RECORD_VERSION_HEADER
 
 MODULE = "channels"
 READ = "channels:read"
@@ -77,18 +79,23 @@ def read_environment(ctx: CommandContext = Depends(company_read(READ))) -> dict[
 
 # --- 命令 ---------------------------------------------------------------------------------
 
-Fn = Callable[[CommandContext, str | None, dict[str, Any]], str]
+Fn = Callable[..., str]
 
 
-def _add(path: str, method: str, action: str, fn: Fn) -> None:
+def _add(path: str, method: str, action: str, fn: Fn, *, versioned: bool = False) -> None:
+    """`versioned` 時把 `If-Match-Record` 原字串交給 `fn`（在 handler 內解析，未登入先回 401）。"""
+
     def endpoint(
         request: Request,
         raw: bytes = Depends(raw_body),
         pipeline: CommandPipeline = Depends(get_pipeline),
     ) -> MutationResponse:
         rid = request.path_params.get("rid")
+        header = request.headers.get(RECORD_VERSION_HEADER)
 
         def handler(ctx: CommandContext, body: dict[str, Any]) -> str:
+            if versioned:
+                return fn(ctx, rid, body, header)
             return fn(ctx, rid, body)
 
         return pipeline.mutate(request, raw, action=action, handler=handler, module=MODULE)
@@ -96,7 +103,7 @@ def _add(path: str, method: str, action: str, fn: Fn) -> None:
     router.add_api_route(path, endpoint, methods=[method], name=action)
 
 
-_add(f"{ACCOUNT}/connection", "PATCH", UPDATE, connections.update_connection)
+_add(f"{ACCOUNT}/connection", "PATCH", UPDATE, connections.update_connection, versioned=True)
 _add(f"{ACCOUNT}/pause", "POST", PAUSE, connections.pause)
 _add(f"{ACCOUNT}/resume", "POST", RESUME, connections.resume)
 _add(f"{ACCOUNT}/credentials", "PUT", SET_CREDENTIALS, connections.set_credentials)

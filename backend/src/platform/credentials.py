@@ -225,3 +225,18 @@ def status(
     if row is None:
         return CredentialStatus(configured=False, last4=None, updated_at=None)
     return CredentialStatus(configured=True, last4=row.last4, updated_at=row.updated_at)
+
+
+def statuses(db: Session, company_id: uuid.UUID | str) -> dict[tuple[str, str], CredentialStatus]:
+    """公司所有憑證的狀態 `{(種類, 識別): 狀態}`（一次查詢；畫面列出多個帳號時用）。"""
+    rows = db.exec(
+        select(IntegrationCredentialRow).where(
+            IntegrationCredentialRow.company_id == uuid.UUID(str(company_id))
+        )
+    )
+    return {
+        (row.kind, row.ref): CredentialStatus(
+            configured=True, last4=row.last4, updated_at=row.updated_at
+        )
+        for row in rows
+    }

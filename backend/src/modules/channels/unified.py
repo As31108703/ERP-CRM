@@ -8,19 +8,31 @@
 - 狀態：轉接器把平台狀態轉成 `ORDER_STATUSES` 之一；轉不出來是 `unknown`（另存 `status_raw`）。
 - `raw_digest`：排除 `source.observed_at`、`source.origin` 與 `raw_digest` 本身之後的正規化 JSON
   （鍵排序、`Decimal` 轉成最簡字串、時間轉成 UTC）的 sha256，用來判斷「內容是否有變」。
+- 值域：金額與單價是非負的 `StrictInt`、數量大於 0 且放得進 `NUMERIC(18,4)`、至少一行、
+  平台訂單編號 1–100 字；不合規時 `parse_order` 拋 `RowError(order_invalid)`（不會變成 500）。
 - `money_digest`：`amounts` 與各行（貨號、數量、單價、折扣）的雜湊，判斷接單後金額有沒有變。
 """
 
 import re
 import unicodedata
+import uuid
 from dataclasses import dataclass
 from dataclasses import field as dc_field
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from src.core.canonical import digest
 from src.platform.fileimport.values import parse_number
@@ -74,20 +86,37 @@ Origin = Literal["file", "api", "push", "open_api"]
 ORIGINS: tuple[str, ...] = ("file", "api", "push", "open_api")
 
 
+# 金額上限（元或分）：遠大於任何真實訂單，擋掉溢位與明顯錯誤的資料
+MONEY_MAX = 10**12
+# 非負的整數金額；不接受 True、"360"、360.0 這類寬鬆轉換
+Money = Annotated[StrictInt, Field(ge=0, le=MONEY_MAX)]
+# 平台訂單編號的長度（與 channel_order.external_order_id 的 CHECK 相同）
+EXTERNAL_ORDER_ID_MAX = 100
+_DIGEST_RE = r"^([0-9a-f]{64})?$"
+
+
 class _Model(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
 class Source(_Model):
-    # 本系統的通路帳號（哪一個賣場）
+    # 本系統的通路帳號（哪一個賣場）；UUID，存成標準字串
     channel_account_id: str
     # 平台訂單編號（權威鍵，原樣保存，不改大小寫）
-    external_order_id: str
+    external_order_id: str = Field(min_length=1, max_length=EXTERNAL_ORDER_ID_MAX)
     # 平台賣場編號；檔案沒有時用通路帳號登記的值
-    external_shop_id: str | None = None
+    external_shop_id: str | None = Field(default=None, max_length=100)
     origin: Origin
     # 這份資料的時間（平台的更新時間；檔案用上傳時間）
     observed_at: AwareDatetime
+
+    @field_validator("channel_account_id")
+    @classmethod
+    def _uuid(cls, value: str) -> str:
+        try:
+            return str(uuid.UUID(value))
+        except ValueError:
+            raise ValueError("通路帳號識別碼不正確") from None
 
 
 class Party(_Model):
@@ -132,38 +161,39 @@ class Fulfillment(_Model):
     # 平台物流同步時才有
     tracking_number: str | None = None
     # 取貨付款金額（元）
-    cod_amount: int | None = None
+    cod_amount: Money | None = None
 
 
 class Amounts(_Model):
     """全部是新臺幣整數「元」，含稅。"""
 
     # 商品小計
-    items_total: int
+    items_total: Money
     # 賣家負擔的折扣
-    seller_discount: int = 0
+    seller_discount: Money = 0
     # 平台負擔的折扣（不影響賣家收入，只記錄）
-    platform_discount: int = 0
+    platform_discount: Money = 0
     # 買家付的運費
-    shipping_fee_buyer: int = 0
+    shipping_fee_buyer: Money = 0
     # 買家應付總額
-    order_total: int
+    order_total: Money
 
 
 class Line(_Model):
     # 平台品項編號（沒有就用「訂單編號＋序號」）
-    external_line_id: str
-    # 賣家在平台填的貨號（比對商品的權威鍵，§5.7）
-    seller_sku: str | None = None
+    external_line_id: str = Field(min_length=1, max_length=100)
+    # 賣家在平台填的貨號（比對商品的權威鍵，§5.7）；對不上時進待處理，不在這裡拒絕
+    seller_sku: str | None = Field(default=None, max_length=200)
     # 平台商品／規格編號（只做參考與顯示，不用來比對）
-    external_item_ref: str | None = None
+    external_item_ref: str | None = Field(default=None, max_length=200)
     # 下單時的品名快照
-    name: str
-    quantity: Decimal
+    name: str = Field(min_length=1, max_length=500)
+    # 大於 0，放得進子專案 2 的 NUMERIC(18,4)
+    quantity: Decimal = Field(gt=0, max_digits=18, decimal_places=4)
     # 含稅單價，整數「分」
-    unit_price_cents: int
+    unit_price_cents: Money
     # 這一行的折扣（元）
-    line_discount: int = 0
+    line_discount: Money = 0
 
 
 class InvoiceHint(_Model):
@@ -180,19 +210,26 @@ class UnifiedOrder(_Model):
     source: Source
     status: OrderStatus
     # 平台原本的狀態值（unknown 時用來說明；其他狀態也可保留）
-    status_raw: str | None = None
+    status_raw: str | None = Field(default=None, max_length=200)
     placed_at: AwareDatetime
     paid_at: AwareDatetime | None = None
     buyer: Party = Party()
     recipient: Recipient = Recipient()
     fulfillment: Fulfillment
     amounts: Amounts
-    lines: list[Line]
+    lines: list[Line] = Field(min_length=1)
     invoice_hint: InvoiceHint | None = None
     # 買家備註
-    note: str | None = None
-    # 由 `with_digest` 填入；建立時可以先留空
-    raw_digest: str = ""
+    note: str | None = Field(default=None, max_length=2000)
+    # 內容雜湊。建立時沒有給（空字串）就在驗證時算好，所以驗證過的模型一定有值；
+    # 以 `model_copy` 改內容後要再呼叫 `with_digest`（`model_copy` 不會重新驗證）
+    raw_digest: str = Field(default="", pattern=_DIGEST_RE)
+
+    @model_validator(mode="after")
+    def _fill_digest(self) -> "UnifiedOrder":
+        if not self.raw_digest:
+            self.raw_digest = raw_digest(self)
+        return self
 
 
 # --- 雜湊 ---------------------------------------------------------------------------------
@@ -259,6 +296,22 @@ class RowError(Exception):
 
 
 ParsedOrder = UnifiedOrder | RowError
+
+
+def validation_row_error(row_no: int, exc: ValidationError) -> RowError:
+    """把 `UnifiedOrder` 的驗證錯誤轉成列層級的錯誤（`order_invalid`）：只帶欄位位置與錯誤種類，
+    不帶輸入值（可能是個資）。轉接器與開放 API 一律經這裡，不讓驗證錯誤變成 500。"""
+    first = exc.errors(include_input=False, include_url=False)[0]
+    loc = ".".join(str(part) for part in first.get("loc", ())) or None
+    return RowError(row_no, loc, "order_invalid", {"type": first.get("type")})
+
+
+def parse_order(data: Any, *, row_no: int) -> UnifiedOrder:
+    """驗證並建立統一訂單；不合規時拋 `RowError(order_invalid)`。"""
+    try:
+        return UnifiedOrder.model_validate(data)
+    except ValidationError as exc:
+        raise validation_row_error(row_no, exc) from None
 
 
 def parse_amount(s: str, *, row_no: int, field: str) -> int:

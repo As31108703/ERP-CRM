@@ -45,7 +45,7 @@ from src.modules.erp.sales.channels import KIND_LABELS, KINDS
 from src.platform import audit, credentials
 from src.platform.context import CommandContext
 from src.platform.integrations.ssrf import blocked_category
-from src.platform.records import parse_id
+from src.platform.records import parse_id, parse_record_version
 
 AUDIT_TARGET = "channel_connection"
 API_ONLY_FILE = "{platform}目前只能用上傳報表的方式連線"
@@ -131,7 +131,18 @@ def _touch(ctx: CommandContext, row: ChannelConnectionRow) -> None:
 # --- 命令 ---------------------------------------------------------------------------------
 
 
-def update_connection(ctx: CommandContext, rid: str | None, body: dict[str, Any]) -> str:
+def connection_version(header: str | None) -> int:
+    """`If-Match-Record`：連線附表還沒有資料列時是 `0`，其他照 `parse_record_version`
+    （缺少或格式不對 428 record_version_required）。"""
+    return 0 if header == "0" else parse_record_version(header)
+
+
+def update_connection(
+    ctx: CommandContext, rid: str | None, body: dict[str, Any], header: str | None
+) -> str:
+    """改連線方式。版本不符 409 record_stale（沒有附表時目前版本是 0，第一次寫入時建立）；
+    命令管線已持有公司列鎖，同一家公司的命令依序執行。"""
+    expected = connection_version(header)
     master.only_keys(body, frozenset({"connection"}))
     account = _active_account(ctx, rid)
     connection = body.get("connection")
@@ -140,6 +151,15 @@ def update_connection(ctx: CommandContext, rid: str | None, body: dict[str, Any]
     )
     if connection == "api" and not has_capability(find_adapter(account.kind), "api_orders"):
         raise capability_missing(account, API_ONLY_FILE)
+    existing = ctx.db.get(
+        ChannelConnectionRow,
+        {"workspace_id": account.company_id, "channel_account_id": account.id},
+        with_for_update=True,
+        populate_existing=True,
+    )
+    current = existing.row_version if existing is not None else 0
+    if current != expected:
+        raise master.stale(current)
     row = ensure(ctx, account.id)
     if row.connection != connection:
         row.connection = connection  # type: ignore[assignment]
@@ -222,12 +242,16 @@ def _capabilities(adapter: ChannelAdapter | None) -> list[str]:
 
 
 def _credential(
-    db: Session, company_id: uuid.UUID, account: ChannelAccountRow, adapter: ChannelAdapter | None
+    known: dict[tuple[str, str], credentials.CredentialStatus],
+    account: ChannelAccountRow,
+    adapter: ChannelAdapter | None,
 ) -> dict[str, Any] | None:
     kind = adapter.credential_kind if adapter is not None else None
     if kind is None:
         return None
-    status = credentials.status(db, company_id, kind, ref=str(account.id))
+    status = known.get((kind, str(account.id)))
+    if status is None:
+        return {"configured": False, "last4": None}
     return {"configured": status.configured, "last4": status.last4}
 
 
@@ -260,6 +284,7 @@ def list_accounts(ctx: CommandContext) -> dict[str, Any]:
             .group_by(ChannelOrderRow.channel_account_id)
         ).all()
     )
+    known = credentials.statuses(ctx.db, company_id)
     items = []
     for account in accounts:
         adapter = find_adapter(account.kind)
@@ -276,7 +301,7 @@ def list_accounts(ctx: CommandContext) -> dict[str, Any]:
                 "status": conn["status"],
                 "capabilities": _capabilities(adapter),
                 "file_kinds": _file_kinds(adapter),
-                "credential": _credential(ctx.db, company_id, account, adapter),
+                "credential": _credential(known, account, adapter),
                 "last_synced_at": conn["last_synced_at"],
                 "last_import_at": conn["last_import_at"],
                 "attention_count": int(attention.get(account.id, 0)),
@@ -308,10 +333,15 @@ def platforms() -> list[dict[str, Any]]:
     return out
 
 
+# 只在本機或區域網路使用的保留網域（RFC 6761、6762、8375，以及常見的 ICANN 保留內網後綴）
+_PRIVATE_SUFFIXES = ("localhost", "local", "internal", "lan", "home.arpa")
+
+
 def _public_host(host: str) -> bool:
-    """主機名稱在公開網際網路上：不是本機、不是單一標籤（容器名稱）、IP 不是私有或保留位址。"""
+    """網址看起來是公開主機：不是本機或內網保留網域（`.local`、`.internal`、`.lan`、
+    `.home.arpa`）、不是單一標籤（容器名稱）、IP 不是私有或保留位址。不保證平台真的連得到。"""
     host = host.rstrip(".").casefold()
-    if not host or host == "localhost" or host.endswith(".localhost"):
+    if not host or any(host == s or host.endswith(f".{s}") for s in _PRIVATE_SUFFIXES):
         return False
     try:
         ipaddress.ip_address(host)

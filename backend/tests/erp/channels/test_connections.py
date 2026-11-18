@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
 
 from src.config.settings import IntegrationsConfig
+from src.modules.channels import connections
 from tests.erp.channels.helpers import CHN, ChnUser, FakeAdapter, registered
 from tests.erp.helpers import add_member
 from tests.prod_helpers import CLOUD_MAIL, TAX_IDS
@@ -112,6 +113,19 @@ def test_api_connection_requires_capability(chn_owner: ChnUser, fake_platform: F
     )
     assert entry["changes"] == {"connection": {"from": "file", "to": "api"}}
 
+    # 版本：沒帶 If-Match-Record 428；拿舊版本（例如同時開著兩個畫面）409 record_stale
+    path = f"{CHN}/accounts/{account}/connection"
+    assert err(chn_owner.send("PATCH", path, {"connection": "file"})) == (
+        428,
+        "record_version_required",
+    )
+    stale = chn_owner.connection_cmd(
+        account, "connection", {"connection": "file"}, record_version=0
+    )
+    assert err(stale) == (409, "record_stale")
+    assert stale.json()["error"]["detail"] == {"current_version": 2}
+    assert chn_owner.channel_account_view(account)["connection"] == "api"
+
     # 暫停與恢復
     assert chn_owner.connection_cmd(account, "pause").status_code == 200
     assert chn_owner.channel_account_view(account)["status"] == "paused"
@@ -186,3 +200,15 @@ def test_environment_push_reachable(
             "callback_base_url": f"{public_url}/api/hooks",
             "push_reachable": reachable,
         }, public_url
+    # 內網保留網域（RFC 6762、8375 等）也不算公開主機
+    settings = app.app.state.settings
+    for public_url in (
+        "https://nas.local",
+        "https://erp.internal",
+        "https://erp.lan",
+        "https://erp.home.arpa",
+        "https://a.localhost",
+    ):
+        app_config = settings.app.model_copy(update={"public_url": public_url})
+        env = connections.environment(settings.model_copy(update={"app": app_config}))
+        assert env["push_reachable"] is False, public_url

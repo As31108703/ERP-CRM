@@ -1,5 +1,6 @@
 """通路、物流、開發者、撥款進件模組的登錄、權限表與既有公司的補加（子專案 5 Task 3）。"""
 
+import json
 import re
 import uuid
 from pathlib import Path
@@ -144,27 +145,47 @@ def test_tables_guard_company_and_revisions(chn_owner: ChnUser, prod_engine: Eng
     with pytest.raises(IntegrityError), prod_engine.begin() as conn:
         conn.execute(insert_order, {"w": str(other), "i": str(uuid.uuid4()), "a": account})
     order_id = str(uuid.uuid4())
+    unified = {
+        "status": "awaiting_shipment",
+        "buyer": {"name": "王小明"},
+        "recipient": {"name": "王小明", "address": "臺北市"},
+        "amounts": {"order_total": 360},
+        "lines": [{"external_line_id": "1"}],
+    }
     with prod_engine.begin() as conn:
         conn.execute(insert_order, {"w": chn_owner.company_id, "i": order_id, "a": account})
         rev = conn.execute(
             text(
                 "INSERT INTO channel_order_revision (workspace_id, channel_order_id, at, origin, "
                 "raw_digest, status_after, unified) VALUES (:w, :o, now(), 'open_api', 'r', "
-                '\'awaiting_shipment\', \'{"buyer": {"name": "王小明"}}\'::jsonb) RETURNING id'
+                "'awaiting_shipment', CAST(:u AS jsonb)) RETURNING id"
             ),
-            {"w": chn_owner.company_id, "o": order_id},
+            {"w": chn_owner.company_id, "o": order_id, "u": json.dumps(unified)},
         ).scalar_one()
-        # 個資遮蔽：只改 unified 可以
+        # 個資遮蔽：只改 unified 的 buyer、recipient 可以
         conn.execute(
             text(
-                'UPDATE channel_order_revision SET unified = \'{"buyer": {"name": "王**"}}\' '
+                "UPDATE channel_order_revision SET unified = jsonb_set(jsonb_set(unified, "
+                "'{buyer,name}', '\"王**\"'), '{recipient}', '{\"name\": \"王**\"}') "
                 "WHERE id = :r"
             ),
             {"r": rev},
         )
     for sql in (
+        # 金額、明細、狀態寫在 unified 裡也不能改
+        "UPDATE channel_order_revision SET unified = jsonb_set(unified, '{amounts,order_total}', "
+        "'1') WHERE id = :r",
+        "UPDATE channel_order_revision SET unified = jsonb_set(unified, '{lines}', '[]') "
+        "WHERE id = :r",
+        "UPDATE channel_order_revision SET unified = jsonb_set(unified, '{status}', '\"shipped\"') "
+        "WHERE id = :r",
         "UPDATE channel_order_revision SET status_after = 'shipped' WHERE id = :r",
         "DELETE FROM channel_order_revision WHERE id = :r",
     ):
         with pytest.raises(DBAPIError), prod_engine.begin() as conn:
             conn.execute(text(sql), {"r": rev})
+    [kept] = chn_owner.rows("SELECT unified FROM channel_order_revision WHERE id = :r", r=rev)
+    assert kept["unified"]["buyer"] == {"name": "王**"}
+    assert kept["unified"]["recipient"] == {"name": "王**"}
+    assert kept["unified"]["amounts"] == {"order_total": 360}
+    assert kept["unified"]["status"] == "awaiting_shipment"

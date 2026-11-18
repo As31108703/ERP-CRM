@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
+from pydantic import ValidationError
 
 from src.modules.channels.unified import (
     ORDER_STATUSES,
@@ -13,6 +14,7 @@ from src.modules.channels.unified import (
     UnifiedOrder,
     money_digest,
     parse_amount,
+    parse_order,
     parse_platform_time,
     raw_digest,
     with_digest,
@@ -109,3 +111,76 @@ def test_statuses():
     with pytest.raises(ValueError):
         # 時間一定要有時區
         _order(placed_at=datetime(2026, 11, 3, 5, 0))
+
+
+def _raw(**changes) -> dict:
+    data = _order().model_dump(mode="json", exclude={"raw_digest"})
+    for key, value in changes.items():
+        data[key] = value
+    return data
+
+
+@pytest.mark.parametrize(
+    ("change", "loc"),
+    [
+        ({"lines": []}, "lines"),
+        ({"amounts": {"items_total": 300, "order_total": -5}}, "amounts.order_total"),
+        ({"amounts": {"items_total": 300, "order_total": True}}, "amounts.order_total"),
+        ({"amounts": {"items_total": 300, "order_total": "360"}}, "amounts.order_total"),
+        ({"amounts": {"items_total": 300, "order_total": 360.0}}, "amounts.order_total"),
+        ({"amounts": {"items_total": 300, "order_total": 10**13}}, "amounts.order_total"),
+        ({"amounts": {"items_total": 300, "order_total": 360, "seller_discount": -1}}, None),
+    ],
+)
+def test_amounts_and_lines_validated(change, loc):
+    with pytest.raises(RowError) as caught:
+        parse_order(_raw(**change), row_no=7)
+    assert caught.value.code == "order_invalid" and caught.value.row_no == 7
+    if loc is not None:
+        assert caught.value.field == loc
+    # 不帶輸入值（可能是個資）
+    assert set(caught.value.params) == {"type"}
+
+
+@pytest.mark.parametrize("quantity", ["0", "-3", "1E+400", "0.00001", "1" * 15 + ".5"])
+def test_quantity_validated(quantity):
+    data = _raw()
+    data["lines"][0]["quantity"] = quantity
+    with pytest.raises(RowError) as caught:
+        parse_order(data, row_no=1)
+    assert caught.value.field == "lines.0.quantity"
+    data["lines"][0]["quantity"] = "99999999999999.9999"
+    assert parse_order(data, row_no=1).lines[0].quantity == Decimal("99999999999999.9999")
+
+
+def test_text_limits_and_account_id():
+    for source_change in (
+        {"external_order_id": ""},
+        {"external_order_id": "X" * 101},
+        {"channel_account_id": "not-a-uuid"},
+    ):
+        data = _raw()
+        data["source"].update(source_change)
+        with pytest.raises(RowError):
+            parse_order(data, row_no=1)
+    data = _raw()
+    data["source"]["external_order_id"] = "X" * 100
+    data["source"]["channel_account_id"] = ACCOUNT.upper()
+    order = parse_order(data, row_no=1)
+    assert order.source.channel_account_id == ACCOUNT
+    for line_change in ({"external_line_id": ""}, {"name": ""}):
+        data = _raw()
+        data["lines"][0].update(line_change)
+        with pytest.raises(RowError):
+            parse_order(data, row_no=1)
+    with pytest.raises(ValidationError):
+        UnifiedOrder.model_validate({**_raw(), "raw_digest": "not-a-digest"})
+
+
+def test_digest_always_filled():
+    """M-1：沒有給 raw_digest 的訂單在驗證時就算好，不會以空字串寫進資料庫。"""
+    order = UnifiedOrder.model_validate(_raw())
+    assert order.raw_digest == raw_digest(order) == _order().raw_digest
+    # JSON 來回一次（帶著雜湊）結果相同
+    again = UnifiedOrder.model_validate(order.model_dump(mode="json"))
+    assert again.raw_digest == order.raw_digest

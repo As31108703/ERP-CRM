@@ -10,8 +10,8 @@
 --   唯一是進件冪等的根本。unified 是最新採用的統一格式；money_digest 是金額與各行
 --   （貨號、數量、單價、折扣）的雜湊，accepted_money_digest 是轉成銷售訂單時的值。
 --   attention 是待處理的問題代碼（null 表示沒有問題）。
--- - channel_order_revision：只能新增；每次採用新資料寫一列。唯一可以改的是 unified（訂單結案
---   後遮蔽個資），不能刪除。
+-- - channel_order_revision：只能新增；每次採用新資料寫一列。唯一可以改的是 unified 的 buyer 與
+--   recipient（訂單結案後遮蔽個資），不能刪除。
 CREATE TABLE channel_connection (
     workspace_id UUID NOT NULL REFERENCES workspace (id),
     channel_account_id UUID NOT NULL,
@@ -82,12 +82,16 @@ CREATE TABLE channel_order_revision (
 CREATE INDEX channel_order_revision_order_idx
     ON channel_order_revision (workspace_id, channel_order_id, id);
 
--- 修訂紀錄只能新增：拒絕 DELETE 與 TRUNCATE；UPDATE 只能改 unified（個資遮蔽）
+-- 修訂紀錄只能新增：拒絕 DELETE 與 TRUNCATE；UPDATE 只能改 unified 的 buyer、recipient（個資遮蔽）
 CREATE FUNCTION channel_order_revision_guard() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
     IF TG_OP = 'UPDATE' THEN
-        IF (to_jsonb(NEW) - 'unified') IS NOT DISTINCT FROM (to_jsonb(OLD) - 'unified') THEN
+        -- 只允許遮蔽 unified 裡的買方與收件人；其他欄位與 unified 的其他內容（金額、明細、狀態、
+        -- 來源）都不能改
+        IF (to_jsonb(NEW) - 'unified') IS NOT DISTINCT FROM (to_jsonb(OLD) - 'unified')
+            AND (NEW.unified - 'buyer' - 'recipient')
+                IS NOT DISTINCT FROM (OLD.unified - 'buyer' - 'recipient') THEN
             RETURN NEW;
         END IF;
         RAISE EXCEPTION '平台訂單的修訂紀錄只能新增，只有個資遮蔽可以修改內容'
