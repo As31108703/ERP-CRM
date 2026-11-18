@@ -7,9 +7,12 @@
 --   body_digest 是它的正規化 sha256；status 是沙盒訂單的狀態，version 是對外版本（建立時 1，
 --   每次對外狀態改變加 1）。shortages 是接單時缺貨的商品 [{code, shortfall}]。
 --   模擬出貨寫 carrier／tracking_number／shipped_at；模擬開立發票寫 invoice_no（ZZ 加 8 位數，
---   每個工作區從 ZZ00000000 依序）與 invoice_issued_at，只能一次。
--- - dev_sandbox_cvs_session：沙盒的模擬選店連結（30 分鐘、一次性）。只存連結權杖的 sha256；
---   以複合外鍵綁定建立它的 API 金鑰（金鑰刪除時一起刪除）。
+--   每個工作區從 ZZ00000000 依序）與 invoice_issued_at，只能一次。模擬退回與正式相同：不改
+--   status（維持 shipped），只記 returned_at，只能一次。
+-- - dev_sandbox_cvs_session：沙盒的模擬選店連結（30 分鐘、一次性）。這張表只存連結權杖的
+--   sha256（建立連結的回應含網址，照 Idempotency 回放的需要存在 API 金鑰收據裡，24 小時清除
+--   由 Task 17 負責）；以複合外鍵綁定建立它的 API 金鑰（金鑰刪除時一起刪除，撤銷或過期時
+--   連結立即失效）。
 CREATE TABLE dev_sandbox_order (
     workspace_id UUID NOT NULL REFERENCES workspace (id) ON DELETE CASCADE,
     id UUID NOT NULL,
@@ -17,7 +20,7 @@ CREATE TABLE dev_sandbox_order (
     body JSONB NOT NULL CHECK (jsonb_typeof(body) = 'object'),
     body_digest TEXT NOT NULL CHECK (body_digest ~ '^[0-9a-f]{64}$'),
     status TEXT NOT NULL
-        CHECK (status IN ('accepted', 'cancelled', 'shipped', 'delivered', 'returned')),
+        CHECK (status IN ('accepted', 'cancelled', 'shipped', 'delivered')),
     version INT NOT NULL CHECK (version >= 1),
     backorder BOOLEAN NOT NULL,
     shortages JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(shortages) = 'array'),
@@ -26,6 +29,7 @@ CREATE TABLE dev_sandbox_order (
     shipped_at TIMESTAMPTZ,
     invoice_no TEXT CHECK (invoice_no ~ '^ZZ[0-9]{8}$'),
     invoice_issued_at TIMESTAMPTZ,
+    returned_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (workspace_id, id),
@@ -34,7 +38,9 @@ CREATE TABLE dev_sandbox_order (
     CHECK (backorder = (jsonb_array_length(shortages) > 0)),
     CHECK ((tracking_number IS NULL) = (shipped_at IS NULL)),
     CHECK ((tracking_number IS NULL) = (carrier IS NULL)),
-    CHECK ((invoice_no IS NULL) = (invoice_issued_at IS NULL))
+    CHECK ((invoice_no IS NULL) = (invoice_issued_at IS NULL)),
+    -- 退回只發生在已出貨、還沒送達的訂單（狀態維持 shipped）
+    CHECK (returned_at IS NULL OR status = 'shipped')
 );
 -- 訂單清單依 (updated_at, id) 分頁
 CREATE INDEX dev_sandbox_order_updated_idx ON dev_sandbox_order (workspace_id, updated_at, id);

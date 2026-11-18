@@ -301,8 +301,24 @@ def test_transition_rules(sandbox: Sandbox) -> None:
     assert shipped.status_code == 200, shipped.text
     assert shipped.json()["shipments"][0]["carrier"] == "hct"
     assert error(sandbox.post("/orders/W1001/cancel", {})) == (409, "already_shipped")
-    assert sandbox.simulate("W1001", "returned").json()["status"] == "returned"
+    # 退回與正式相同：狀態維持已出貨，版本加 1、發 order.returned；只能一次，退回後不能送達
+    returned = sandbox.simulate("W1001", "returned")
+    assert returned.status_code == 200, returned.text
+    assert returned.json()["status"] == "shipped" and returned.json()["version"] == 4
     assert sandbox.get("/orders/W1001").json()["version"] == 4
+    again = sandbox.simulate("W1001", "returned")
+    assert error(again) == (409, "sandbox_transition")
+    assert again.json()["error"]["detail"] == {"status": "shipped", "allowed": []}
+    assert error(sandbox.simulate("W1001", "delivered")) == (409, "sandbox_transition")
+    [event] = rows(
+        sandbox.engine, "SELECT payload FROM outbound_event WHERE type = 'order.returned'"
+    )
+    assert event["payload"]["order"] == {
+        "external_order_id": "W1001",
+        "status": "shipped",
+        "version": 4,
+    }
+    assert event["payload"]["shipment"]["tracking_number"] == "HCT123"
 
     # 同一個工作區的模擬發票號碼依序
     assert sandbox.post("/orders", sandbox.order("W1003")).status_code == 201
@@ -432,7 +448,8 @@ def test_cvs_map_page_and_return_host(sandbox: Sandbox) -> None:
     assert error(res) == (403, "scope_missing")
 
     res = sandbox.post(
-        "/cvs-map-sessions", {**body, "return_url": "https://SHOP.example.com/cvs?cart=7"}
+        "/cvs-map-sessions",
+        {**body, "return_url": "https://SHOP.example.com/cvs?cart=7&flag&q=a%20b#/shipping"},
     )
     assert res.status_code == 201, res.text
     out = res.json()
@@ -465,6 +482,9 @@ def test_cvs_map_page_and_return_host(sandbox: Sandbox) -> None:
     location = chosen.headers["location"]
     target = httpx.URL(location)
     assert target.host == "shop.example.com" and target.path == "/cvs"
+    # 原本的 query 不重新編碼、fragment 保留
+    assert location.startswith("https://SHOP.example.com/cvs?cart=7&flag&q=a%20b&store_id=")
+    assert location.endswith("#/shipping")
     params = dict(target.params)
     assert params["cart"] == "7"
     assert params["store_id"] == "SBX002" and params["store_name"] == "沙盒測試門市二"
@@ -491,6 +511,50 @@ def test_cvs_map_page_and_return_host(sandbox: Sandbox) -> None:
             text("UPDATE dev_sandbox_cvs_session SET expires_at = now() - interval '1 second'")
         )
     assert sandbox.api.get(path).status_code == 410
+
+
+def test_cvs_map_revoked_key(sandbox: Sandbox) -> None:
+    """撤銷金鑰後，它建立的選店連結立即失效（不必等 30 分鐘）。"""
+    body = {"sub_type": "UNIMARTC2C", "return_url": f"https://{RETURN_HOST}/cvs"}
+    res = sandbox.post("/cvs-map-sessions", body)
+    assert res.status_code == 201, res.text
+    path = res.json()["url"].removeprefix("http://testserver")
+    assert sandbox.api.get(path).status_code == 200
+    key_id = rows(sandbox.engine, "SELECT api_key_id FROM dev_sandbox_cvs_session")[0]["api_key_id"]
+    revoked = sandbox.ui.mutate("POST", f"{DEV}/keys/{key_id}/revoke", {})
+    assert revoked.status_code == 200, revoked.text
+    assert sandbox.api.get(path).status_code == 410
+    chosen = sandbox.api.post(path, content=b"store=1", follow_redirects=False)
+    assert chosen.status_code == 410
+    assert rows(sandbox.engine, "SELECT used_at FROM dev_sandbox_cvs_session")[0]["used_at"] is None
+
+
+def test_duplicate_codes_listed_once(sandbox: Sandbox) -> None:
+    """正規化後相同的商品編號：商品、可賣量與下單都只看最早建立的那一筆。"""
+    with sandbox.engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO product (workspace_id, id, sku, name, price_minor, cost_minor, "
+                "on_hand, reserved) SELECT workspace_id, gen_random_uuid(), 't-001', '重複', "
+                "1, 1, 99, 0 FROM product WHERE sku = 'T-001'"
+            )
+        )
+    products = sandbox.get("/products?code=T-001").json()["items"]
+    assert [p["name"] for p in products] == ["測試商品"]
+    stock = sandbox.get("/inventory").json()["items"]
+    assert [i["available"] for i in stock if i["code"].casefold() == "t-001"] == ["5"]
+    every = sandbox.get("/products").json()["items"]
+    assert sum(1 for p in every if p["code"].casefold() == "t-001") == 1
+    # 分頁時重複的那一筆也不會出現在後面的頁
+    codes: list[str] = []
+    cursor = ""
+    while True:
+        page = sandbox.get(f"/products?limit=1{cursor}").json()
+        codes += [p["code"] for p in page["items"]]
+        if page["next_cursor"] is None:
+            break
+        cursor = f"&cursor={page['next_cursor']}"
+    assert sum(1 for c in codes if c.casefold() == "t-001") == 1
 
 
 def test_record_limit(make_client: Callable[..., TestClient], db_engine: Engine) -> None:

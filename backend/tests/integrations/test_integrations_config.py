@@ -218,3 +218,22 @@ def test_access_log_masks_hook_token():
     assert "/api/hooks/ecpay_logistics/***?x=1" in message
     assert logs.mask_hook_path("/api/v1/company") == "/api/v1/company"
     assert logs.mask_hook_path("/api/hooks/a/b/c") == "/api/hooks/a/***/c"
+    # 沙盒選店連結的一次性權杖（GET 與 POST 同一個網址）
+    cvs = "/api/open/v1/sandbox/cvs-map/MAPTOKEN"
+    assert logs.mask_hook_path(cvs) == "/api/open/v1/sandbox/cvs-map/***"
+    assert logs.mask_hook_path(f"{cvs}?a=1") == "/api/open/v1/sandbox/cvs-map/***?a=1"
+    for method in ("GET", "POST"):
+        record = logging.LogRecord(
+            "uvicorn.access",
+            logging.INFO,
+            __file__,
+            1,
+            '%s - "%s %s HTTP/%s" %d',
+            ("1.2.3.4:5", method, f"{cvs}?a=1", "1.1", 302),
+            None,
+        )
+        assert access.filter(record)
+        assert "MAPTOKEN" not in record.getMessage()
+    assert logs.mask_hook_path("/api/open/v1/sandbox/orders/W1/simulate") == (
+        "/api/open/v1/sandbox/orders/W1/simulate"
+    )

@@ -3,15 +3,17 @@
 
 - `open_session(ctx, body, base_url)`：`return_url` 的主機必須在金鑰登記的 `return_url_hosts`
   （以 `keys.host_key` 的寫法比對），否則 422 `return_url_not_allowed`；建立 30 分鐘、一次性的連結
-  `{base_url}/api/open/v1/sandbox/cvs-map/{token}`，回 `{url, expires_at}`。資料庫只存權杖的
-  sha256；同一個工作區已過期或已用過的連結在這時一併刪除。
+  `{base_url}/api/open/v1/sandbox/cvs-map/{token}`，回 `{url, expires_at}`。選店工作階段只存權杖的
+  sha256；但建立連結的回應（含網址）會照 Idempotency 回放的需要存在 API 金鑰收據裡，收據的
+  24 小時清除由 Task 17 負責。存取日誌把網址中的權杖記成 `***`（`core.logs`、nginx）。
+  同一個工作區已過期或已用過的連結在建立時一併刪除。
 - `GET` 連結：伺服器產生的純 HTML（不載入任何外部資源；樣式以 nonce 允許），列出三家固定的
   「沙盒測試門市一／二／三」，以表單 POST 回同一個網址（表單不帶 action，頁面不重複寫出權杖）。
-- `POST` 連結（`store=1|2|3`）：標記已用並記下門市，302 回
-  `return_url?store_id=&store_name=&store_address=&brand=&session=`（`brand` 是建立時的
-  `sub_type`，`session` 是選店工作階段的 id）。
-- 過期、已用或不存在的連結一律 410 `cvs_session_expired` 頁「這個選店連結已經過期，請回到原網站
-  重新選擇」（不分原因）。
+- `POST` 連結（`store=1|2|3`）：標記已用並記下門市，302 回 `return_url` 並在原本的 query
+  之後附加 `store_id=&store_name=&store_address=&brand=&session=`（原本的 query 不重新編碼、
+  fragment 保留；`brand` 是建立時的 `sub_type`，`session` 是選店工作階段的 id）。
+- 過期、已用、不存在，或建立它的金鑰已撤銷、過期的連結一律 410 `cvs_session_expired` 頁
+  「這個選店連結已經過期，請回到原網站重新選擇」（不分原因）。
 頁面在 `/api` 底下，沿用安全標頭中介層（`no-store`、`nosniff`）；本頁自己的 CSP 只多允許 nonce
 樣式，仍禁止嵌入頁框。
 """
@@ -35,6 +37,8 @@ from src.core.problem import Problem
 from src.modules.developer import keys
 from src.platform import records
 from src.platform.context import CommandContext
+from src.platform.integrations import apikeys
+from src.platform.integrations.apikeys import ApiKeyRow
 
 SESSION_TTL = timedelta(minutes=30)
 PATH = "/api/open/v1/sandbox/cvs-map"
@@ -209,11 +213,16 @@ def _store_page(row: SandboxCvsSessionRow, status: int = 200) -> HTMLResponse:
 
 
 def _usable(db: Session, token: str, now: datetime, *, lock: bool) -> SandboxCvsSessionRow | None:
+    """還能用的選店工作階段：未用過、未過期，而且建立它的金鑰仍然有效（撤銷或過期的金鑰
+    建立的連結立即失效）。"""
     stmt = select(SandboxCvsSessionRow).where(SandboxCvsSessionRow.token_hash == _hash(token))
     if lock:
         stmt = stmt.with_for_update()
     row = db.exec(stmt).first()
     if row is None or row.used_at is not None or row.expires_at <= now:
+        return None
+    key = db.get(ApiKeyRow, {"workspace_id": row.workspace_id, "id": row.api_key_id})
+    if key is None or not apikeys.usable(key, now):
         return None
     return row
 
@@ -225,16 +234,20 @@ def page(engine: Engine, token: str) -> HTMLResponse:
 
 
 def _redirect_url(row: SandboxCvsSessionRow, store: SandboxStore) -> str:
+    """`return_url` 原本的 query 原樣保留（不重新編碼），在後面附加門市參數；fragment（例如
+    hash 路由的 `#/shipping`）也保留。"""
     parts = urlsplit(row.return_url)
-    query = parse_qsl(parts.query, keep_blank_values=True)
-    query += [
-        ("store_id", store.store_id),
-        ("store_name", store.name),
-        ("store_address", store.address),
-        ("brand", row.sub_type),
-        ("session", str(row.id)),
-    ]
-    return urlunsplit(parts._replace(query=urlencode(query), fragment=""))
+    added = urlencode(
+        [
+            ("store_id", store.store_id),
+            ("store_name", store.name),
+            ("store_address", store.address),
+            ("brand", row.sub_type),
+            ("session", str(row.id)),
+        ]
+    )
+    query = f"{parts.query}&{added}" if parts.query else added
+    return urlunsplit(parts._replace(query=query))
 
 
 def _chosen(raw: bytes) -> SandboxStore | None:

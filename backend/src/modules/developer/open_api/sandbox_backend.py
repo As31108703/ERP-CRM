@@ -17,7 +17,8 @@
   `order.cancelled`（dedup `cancelled:co:{id}`），內容與正式相同（不含收件人與買方）。
 - `events`：這個工作區的沙盒訂單的事件（`events_api.page`，與正式同樣的 30 天、提交延遲與分頁）。
   沙盒金鑰不綁定官網：整個工作區就是一個沙盒官網。
-- `simulate`：沙盒專用的模擬出貨、送達、退回、開立發票（見 `sandbox_router`）。
+- `simulate`：沙盒專用的模擬出貨、送達、退回、開立發票（見 `sandbox_router`）。退回與正式相同：
+  訂單狀態維持已出貨，只記 `returned_at`、版本加 1 並發 `order.returned`。
 """
 
 import secrets
@@ -57,7 +58,6 @@ CANCELLED = "cancelled"
 SHIPPED = "shipped"
 DELIVERED = "delivered"
 RETURNED = "returned"
-RETURNED_LABEL = "已退回"
 SANDBOX_UNIT = "個"
 SANDBOX_TAX_TYPE = "taxable"
 DEFAULT_CARRIER = "tcat"
@@ -97,6 +97,8 @@ class SandboxOrderRow(SQLModel, table=True):
     shipped_at: datetime | None = Field(default=None, sa_column=_tz())
     invoice_no: str | None = None
     invoice_issued_at: datetime | None = Field(default=None, sa_column=_tz())
+    # 模擬退回的時間：與正式相同，退回不改訂單狀態（維持已出貨），只記時間並通知
+    returned_at: datetime | None = Field(default=None, sa_column=_tz())
     created_at: datetime = Field(sa_column=_tz(nullable=False))
     updated_at: datetime = Field(sa_column=_tz(nullable=False))
 
@@ -113,8 +115,6 @@ def status_label(row: SandboxOrderRow) -> str:
     status = public_status(row.status)
     if status == AWAITING and row.backorder:
         return BACKORDER_LABEL
-    if status == RETURNED:
-        return RETURNED_LABEL
     return STATUS_LABELS.get(status, status)
 
 
@@ -187,13 +187,11 @@ def _workspace_id(ctx: CommandContext) -> uuid.UUID:
     return ctx.require_workspace().id
 
 
-def _active_products(ctx: CommandContext, after_seq: int | None = None) -> list[ProductRow]:
+def _active_products(ctx: CommandContext) -> list[ProductRow]:
     stmt = select(ProductRow).where(
         ProductRow.workspace_id == _workspace_id(ctx),
         col(ProductRow.active).is_(True),
     )
-    if after_seq is not None:
-        stmt = stmt.where(col(ProductRow.seq) > after_seq)
     return list(ctx.db.exec(stmt.order_by(col(ProductRow.seq))).all())
 
 
@@ -212,14 +210,22 @@ def _available(product: ProductRow) -> int:
 def _page(
     ctx: CommandContext, code: str | None, cursor: str | None, limit: str | None
 ) -> tuple[list[ProductRow], str | None]:
-    """啟用中的模擬商品，依 `seq` 分頁（與正式相同的參數與游標）。"""
+    """啟用中的模擬商品，依 `seq` 分頁（與正式相同的參數與游標）。正規化後編號相同的商品只列
+    下單時會比對到的那一筆（`_by_code`：最早建立的），商品、可賣量與下單三者一致。"""
     n = parse_limit(limit)
     after: int | None = None
     if cursor:
         if not cursor.isascii() or not cursor.isdigit() or len(cursor) > _SEQ_DIGITS:
             raise query_invalid()
         after = int(cursor)
-    rows = _active_products(ctx, after)
+    # 去重要看全部的商品（重複編號中最早的那一筆可能在前一頁）
+    every = _active_products(ctx)
+    chosen = {p.id for p in _by_code(every).values()}
+    rows = [
+        r
+        for r in every
+        if r.id in chosen and (after is None or (r.seq is not None and r.seq > after))
+    ]
     if code:
         if len(code) > CODE_MAX:
             raise query_invalid()
@@ -415,11 +421,12 @@ def cancel(ctx: CommandContext, external_order_id: str, reason: str | None) -> d
 
 
 def allowed_events(row: SandboxOrderRow) -> list[str]:
-    """目前可以模擬的事件：出貨要已接單；送達、退回要已出貨；開立發票要未取消且只能一次。"""
+    """目前可以模擬的事件：出貨要已接單；送達、退回要已出貨而且還沒退回（兩者互斥、退回只能
+    一次）；開立發票要未取消且只能一次。"""
     out: list[str] = []
     if row.status == ACCEPTED:
         out.append("shipped")
-    if row.status == SHIPPED:
+    if row.status == SHIPPED and row.returned_at is None:
         out += ["delivered", "returned"]
     if row.status != CANCELLED and row.invoice_no is None:
         out.append("invoice_issued")
@@ -489,7 +496,11 @@ def simulate(
             },
         }
     elif event in (DELIVERED, RETURNED):
-        row.status = event
+        # 與正式（物流貨態）相同：送達把狀態改成已送達；退回不改狀態，只記時間、加版本並通知
+        if event == DELIVERED:
+            row.status = DELIVERED
+        else:
+            row.returned_at = ctx.now
         _bump(ctx, row)
         webhook = f"order.{event}"
         dedup_key = f"{event}:{row.id}"

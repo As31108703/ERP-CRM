@@ -191,8 +191,8 @@ ERROR_CODES: tuple[ErrorCode, ...] = (
     ErrorCode(
         "record_limit",
         422,
-        "資料筆數超過上限",
-        "沙盒的訂單最多 500 筆：請建立新的模擬工作區再測試",
+        "資料筆數已達這個環境的上限",
+        "沙盒最多 500 筆訂單：請建立新的模擬工作區再測試；正式環境請聯絡店家",
     ),
     ErrorCode(
         "return_url_not_allowed",
@@ -210,7 +210,8 @@ ERROR_CODES: tuple[ErrorCode, ...] = (
         "sandbox_transition",
         409,
         "沙盒訂單現在不能模擬這個事件",
-        "出貨要已接單、送達與退回要已出貨、開立發票只能一次；detail.allowed 是現在可以模擬的事件",
+        "出貨要已接單；送達與退回要已出貨且還沒退回（退回後狀態仍是 shipped）；開立發票只能一次。"
+        "detail.allowed 是現在可以模擬的事件",
     ),
     ErrorCode(
         "not_available_in_production",
