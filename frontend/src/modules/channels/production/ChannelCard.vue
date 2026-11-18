@@ -2,7 +2,7 @@
 import { computed } from "vue";
 import type { ChnAccount } from "../../../api/types";
 import { taipeiTime } from "../../einvoice/production/api";
-import { CONNECTION_CHOICES, latestActivity } from "./channelsApi";
+import { latestActivity } from "./channelsApi";
 
 /**
  * 通路頁上方的一張卡片：平台（後端 `kind_label`）、賣場名稱、連線方式、最近同步或匯入時間與
@@ -11,8 +11,8 @@ import { CONNECTION_CHOICES, latestActivity } from "./channelsApi";
 const props = defineProps<{ account: ChnAccount }>();
 const emit = defineEmits<{ attention: [id: string] }>();
 
-/** 不認得的連線方式照原值顯示，不留白。 */
-const connectionText = computed(() => CONNECTION_CHOICES[props.account.connection]?.title ?? props.account.connection);
+/** 連線方式的名稱是後端的 `connection_label`（沒有時照原值顯示，不留白）。 */
+const connectionText = computed(() => props.account.connection_label || props.account.connection);
 const latest = computed(() => latestActivity(props.account));
 </script>
 

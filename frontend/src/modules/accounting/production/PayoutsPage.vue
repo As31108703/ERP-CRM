@@ -1,8 +1,11 @@
 <script setup lang="ts">
-import { onMounted, ref, shallowRef } from "vue";
+import { computed, onMounted, ref, shallowRef } from "vue";
 import { RouterLink } from "vue-router";
 import type { ApiError } from "../../../api/client";
 import type { ChannelAccountOut, PayoutListItem } from "../../../api/types";
+import { useWorkspaceStore } from "../../../stores/workspace";
+import { usePermissions } from "../../company/production";
+import PayoutUploadWizard from "../../settlement_inbox/PayoutUploadWizard.vue";
 import PageHead from "../../shared/PageHead.vue";
 import { type AccOption, asApiError } from "./components/accountingApi";
 import PlainError from "./components/PlainError.vue";
@@ -13,7 +16,12 @@ import { yuan } from "./components/voucherApi";
 /**
  * 撥款對帳：各通路寫入的撥款資料（平台撥款報表、月結對帳單）。狀態文字是後端的 `status_label`；
  * 狀態篩選的選項來自 `/erp/options` 的 `payout_statuses`，沒給就不顯示。
+ * 有 `recon:write` 而且公司啟用平台撥款報表進件（`settlement_inbox`）時，頂端是「上傳撥款報表」
+ * （SP5 Task 16），匯入完成後重新讀清單。
  */
+const store = useWorkspaceStore();
+const { can } = usePermissions();
+const canUpload = computed(() => can("recon:write") && store.companyView?.modules.includes("settlement_inbox") === true);
 const channels = shallowRef<ChannelAccountOut[]>([]);
 const statuses = shallowRef<AccOption[]>([]);
 const channel = ref("");
@@ -52,6 +60,7 @@ const period = (p: PayoutListItem) => `${p.period_from} ～ ${p.period_to}`;
 <template>
   <div class="ppage" data-testid="page-payouts">
     <PageHead code="PO" title="撥款對帳" lead="平台的撥款資料：每一筆訂單對到出貨時記的應收，看過說明再確認入帳。" />
+    <PayoutUploadWizard v-if="canUpload" @imported="load" />
     <section class="ppage__section">
       <form class="ppage__inline" novalidate @submit.prevent="load">
         <label v-if="channels.length" class="field">

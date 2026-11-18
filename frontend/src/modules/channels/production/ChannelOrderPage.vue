@@ -100,7 +100,7 @@ onMounted(() => void load());
         <section v-if="order.attention_text && order.attention" class="ppage__section chn-order__attention" data-testid="order-attention">
           <h2 class="ppage__section-title">需要處理</h2>
           <AttentionText :text="order.attention_text" />
-          <AttentionActions :order-id="order.id" :attention="order.attention" :row-version="order.row_version" :name="firstName" @done="done" @stale="stale" />
+          <AttentionActions :order-id="order.id" :attention="order.attention" :actions="order.attention_actions ?? []" :row-version="order.row_version" :name="firstName" @done="done" @stale="stale" />
         </section>
         <p v-if="coveredHint" class="erp-void" role="note" data-testid="order-covered-hint">
           另外還有一項：買方的發票資訊不正確（錯誤代碼 {{ coveredHint }}），銷售訂單沒有帶入統編與載具。處理完上面這一項之後會再提醒。

@@ -113,13 +113,13 @@ export function centsText(cents: number): string {
 }
 
 /**
- * 連線方式的選項說明（精靈「連線方式」這一步的產品文字，裁定 R-25 的 HELP 先例；卡片沿用同一句標題）。
- * 哪些選項可選由後端平台的 `capabilities` 決定（`file_orders`、`api_orders`），不在這裡判斷。
- * 後端的通路帳號清單沒有 `connection_label`，見 task-10-report 的疑慮。
+ * 連線方式的一句說明（精靈「連線方式」這一步的產品文字，裁定 R-25 的 HELP 先例）。哪些選項可選與選項名稱
+ * 都來自後端平台的 `connections: [{value, label}]`，卡片的名稱是後端的 `connection_label`；這裡只有說明句，
+ * 沒有說明的選項照樣可以選。
  */
-export const CONNECTION_CHOICES: Record<string, { title: string; explain: string; capability: string }> = {
-  file: { title: "上傳報表", explain: "從平台後台下載訂單報表，再拖到通路頁上傳。", capability: "file_orders" },
-  api: { title: "API 自動抓單", explain: "系統定時向平台抓新訂單與狀態，不用手動上傳。", capability: "api_orders" },
+export const CONNECTION_HELP: Record<string, string> = {
+  file: "從平台後台下載訂單報表，再拖到通路頁上傳。",
+  api: "系統定時向平台抓新訂單與狀態，不用手動上傳。",
 };
 
 /** 最近一次同步或匯入的時間（兩個都有時取較晚的）。 */

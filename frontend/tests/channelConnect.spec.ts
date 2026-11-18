@@ -22,10 +22,10 @@ const receipt = (result: string) => ({ result, replayed: false, version: 5, csrf
 
 /** `GET /api/v1/channels/platforms`（R-25）：名稱、能力、報表與憑證欄位都來自後端。 */
 const PLATFORMS = [
-  { kind: "shopee", kind_label: "蝦皮（後端）", platform_name: "蝦皮", capabilities: ["file_orders", "file_settlement"], file_kinds: [{ kind: "orders", label: "蝦皮訂單報表（後端）" }], credential_fields: null },
-  { kind: "momo_supplier", kind_label: "momo 購物網供應商（後端）", platform_name: "momo", capabilities: ["file_orders", "file_settlement"], file_kinds: [{ kind: "orders", label: "momo 購物網供應商訂單報表" }], credential_fields: [{ key: "vendor_code", label: "供應商編號" }, { key: "password", label: "主帳號密碼" }, { key: "otp_last3", label: "OTP 序號末三碼" }] },
-  { kind: "pchome_24h", kind_label: "PChome 24h（後端）", platform_name: "PChome", capabilities: ["file_orders", "file_settlement"], file_kinds: [{ kind: "orders", label: "PChome 24h 廠商訂單報表" }], credential_fields: [{ key: "vendor_id", label: "Vendor ID" }, { key: "encrypt_key", label: "Encrypt Key" }, { key: "encrypt_iv", label: "Encrypt IV" }] },
-  { kind: "website", kind_label: "自家官網（後端）", platform_name: "自家官網", capabilities: ["open_api"], file_kinds: [], credential_fields: null },
+  { kind: "shopee", kind_label: "蝦皮（後端）", platform_name: "蝦皮", capabilities: ["file_orders", "file_settlement"], connections: [{ value: "file", label: "上傳報表（後端）" }], shop_id_required: true, file_kinds: [{ kind: "orders", label: "蝦皮訂單報表（後端）" }], credential_fields: null },
+  { kind: "momo_supplier", kind_label: "momo 購物網供應商（後端）", platform_name: "momo", capabilities: ["file_orders", "file_settlement"], connections: [{ value: "file", label: "上傳報表（後端）" }], shop_id_required: true, file_kinds: [{ kind: "orders", label: "momo 購物網供應商訂單報表" }], credential_fields: [{ key: "vendor_code", label: "供應商編號" }, { key: "password", label: "主帳號密碼" }, { key: "otp_last3", label: "OTP 序號末三碼" }] },
+  { kind: "pchome_24h", kind_label: "PChome 24h（後端）", platform_name: "PChome", capabilities: ["file_orders", "file_settlement"], connections: [{ value: "file", label: "上傳報表（後端）" }], shop_id_required: true, file_kinds: [{ kind: "orders", label: "PChome 24h 廠商訂單報表" }], credential_fields: [{ key: "vendor_id", label: "Vendor ID" }, { key: "encrypt_key", label: "Encrypt Key" }, { key: "encrypt_iv", label: "Encrypt IV" }] },
+  { kind: "website", kind_label: "自家官網（後端）", platform_name: "自家官網", capabilities: ["open_api"], connections: [], shop_id_required: false, file_kinds: [], credential_fields: null },
 ];
 
 function account(kind: string, over: Obj = {}): Obj {
@@ -38,6 +38,7 @@ function account(kind: string, over: Obj = {}): Obj {
     display_name: "新賣場",
     external_shop_id: "S9",
     connection: "file",
+    connection_label: "上傳報表（後端）",
     status: "active",
     capabilities: p.capabilities,
     file_kinds: p.file_kinds,
@@ -99,7 +100,7 @@ describe("channel connect wizard", () => {
     // 連線方式只有「上傳報表」（後端能力沒有 api_orders）
     expect(q("[data-testid=wizard-connection-file]")).not.toBeNull();
     expect(q("[data-testid=wizard-connection-api]")).toBeNull();
-    expect(q("[data-testid=wizard-only-choice]")?.textContent).toBe("蝦皮目前只能用「上傳報表」的方式連線。");
+    expect(q("[data-testid=wizard-only-choice]")?.textContent).toBe("蝦皮目前只能用「上傳報表（後端）」的方式連線。");
     // 要下載哪兩種報表、在哪裡下載
     const reports = document.querySelectorAll("[data-testid=wizard-report]");
     expect(reports).toHaveLength(2);
@@ -192,7 +193,7 @@ describe("channel connect wizard", () => {
   it("website shop id is optional", async () => {
     stubApi(base("website"));
     await mountApp("/erp/channels/connect/website");
-    expect(q("[data-testid=wizard-shop-id-label]")?.textContent).toBe("平台的賣場編號（自家官網不用填）");
+    expect(q("[data-testid=wizard-shop-id-label]")?.textContent).toBe("平台的賣場編號（可以不填）");
   });
 
   it("invoice step posts channel mode", async () => {
@@ -239,7 +240,7 @@ describe("channel connect wizard", () => {
   });
 
   it("api connection sends patch with connection version", async () => {
-    const platforms = PLATFORMS.map((p) => (p.kind === "momo_supplier" ? { ...p, capabilities: [...p.capabilities, "api_orders"] } : p));
+    const platforms = PLATFORMS.map((p) => (p.kind === "momo_supplier" ? { ...p, capabilities: [...p.capabilities, "api_orders"], connections: [...p.connections, { value: "api", label: "API 自動抓單（後端）" }] } : p));
     const fetchMock = stubApi(
       base("momo_supplier", {
         [`${API}/platforms`]: platforms,
