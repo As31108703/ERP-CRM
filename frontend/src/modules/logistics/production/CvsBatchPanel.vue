@@ -7,12 +7,14 @@ import { useWorkspaceStore } from "../../../stores/workspace";
 import { usePermissions } from "../../company/production";
 import { erpErrorMessage } from "../../shared/production/errors";
 import ConsignmentList from "./ConsignmentList.vue";
-import { ACCOUNT_WIZARD_PATH, CREATE_POLL_MS, fetchToShip, findConsignments, LOG_API, POLL_FAILURES_MAX, printLabels, storeText, transient } from "./logisticsApi";
+import { ACCOUNT_WIZARD_PATH, BATCH_MAX, CREATE_POLL_DEADLINE_MS, CREATE_POLL_MS, fetchToShip, findConsignments, LOG_API, POLL_FAILURES_MAX, storeText, transient } from "./logisticsApi";
+import PrintGroups from "./PrintGroups.vue";
 
 /**
  * 超商分頁：待出貨的超商取貨訂單（`GET /logistics/to-ship?group=cvs`）可以勾選多張，「建立超商寄件單」
  * 選物流帳號與寄送方式後送一次（Task 15 `consignment.create_batch`），之後每 2 秒讀一次這幾張寄件單的
- * 狀態（後端 `label`），全部有結果後「列印標籤」以新分頁開啟物流商回傳的 HTML／PDF。下方是最近的超商託運單。
+ * 狀態（後端 `label`），全部有結果（或讀了 3 分鐘、或讀不到而停止）後，已建立的依物流業者與寄送方式分組
+ * 「列印標籤」，以新分頁開啟物流商回傳的頁面。一次最多 100 張。下方是最近的超商託運單（也可以列印）。
  * 可以自動建單的物流帳號：後端帳號的 `capabilities` 有 `create`；寄送方式是那個帳號的 `services`（名稱是後端的）。
  */
 const props = defineProps<{ accounts: LogAccount[]; carriers: LogCarrier[] }>();
@@ -69,23 +71,26 @@ function pickDefaultService(): void {
   if (!services.some((s) => s.value === service.value)) service.value = services.length === 1 ? services[0].value : "";
 }
 
-/** 後端 422 `detail.rows` 逐張說明（`[{channel_order_id, message}]`）；對到畫面上的訂單編號。 */
+/** 後端 422 `detail.rows` 逐張說明（`[{channel_order_id, external_order_id, code, message}]`）。 */
 function problemsOf(err: unknown): { id: string; text: string }[] {
   if (!(err instanceof ApiError) || !err.detail) return [];
   const list = (err.detail as { rows?: unknown }).rows;
   if (!Array.isArray(list)) return [];
-  return list.flatMap((r) => {
+  return list.flatMap((r, i) => {
     if (!r || typeof r !== "object") return [];
-    const row = r as { channel_order_id?: unknown; message?: unknown };
-    const id = typeof row.channel_order_id === "string" ? row.channel_order_id : "";
-    const order = rows.value.find((o) => o.channel_order_id === id);
+    const row = r as { channel_order_id?: unknown; external_order_id?: unknown; message?: unknown };
+    const id = typeof row.channel_order_id === "string" ? row.channel_order_id : String(i);
+    const no = typeof row.external_order_id === "string" ? row.external_order_id : "";
     const text = typeof row.message === "string" ? row.message : "";
-    return [{ id, text: `${order ? order.external_order_id : id}：${text}` }];
+    return [{ id, text: no ? `${no}：${text}` : text }];
   });
 }
 
+/** 超過一次的上限（後端也會擋）：先不送，請使用者少選幾張。 */
+const tooMany = computed(() => selected.size > BATCH_MAX);
+
 async function create(): Promise<void> {
-  if (store.busy || !selected.size) return;
+  if (store.busy || !selected.size || tooMany.value) return;
   if (!account.value || !service.value) {
     createError.value = "請選擇物流帳號與寄送方式。";
     return;
@@ -102,7 +107,7 @@ async function create(): Promise<void> {
   }
   composing.value = false;
   selected.clear();
-  startProgress(Array.isArray(res.consignment_ids) ? res.consignment_ids : []);
+  startProgress(res.consignment_ids ?? []);
   void load();
   emit("changed");
 }
@@ -112,15 +117,21 @@ const created = ref<string[]>([]);
 const progress = ref<Map<string, LogConsignment>>(new Map());
 const progressError = ref("");
 const pollStopped = ref(false);
+/** 讀了 3 分鐘還有建立中的：停止自動更新（背景仍會繼續建立）。 */
+const timedOut = ref(false);
 let timer: ReturnType<typeof setTimeout> | null = null;
 let alive = true;
 let failures = 0;
+let deadline = 0;
 
 /** `requested` 是還在建立中；其他狀態（已建立、失敗等）都算有結果。 */
 const settled = (c: LogConsignment | undefined) => Boolean(c && c.status !== "requested");
 const doneCount = computed(() => created.value.filter((id) => settled(progress.value.get(id))).length);
 const finished = computed(() => created.value.length > 0 && doneCount.value === created.value.length);
-const printable = computed(() => created.value.filter((id) => progress.value.get(id)?.status === "created"));
+/** 可以列印的：已建立（`created`）的寄件單；建立結束或停止自動更新後才顯示。 */
+const printable = computed(() => created.value.map((id) => progress.value.get(id)).filter((c): c is LogConsignment => c?.status === "created"));
+const pending = computed(() => created.value.length - doneCount.value);
+const showPrint = computed(() => finished.value || pollStopped.value || timedOut.value);
 
 function stop(): void {
   if (timer) clearTimeout(timer);
@@ -133,8 +144,9 @@ function startProgress(ids: string[]): void {
   progress.value = new Map();
   progressError.value = "";
   pollStopped.value = false;
+  timedOut.value = false;
   failures = 0;
-  printError.value = "";
+  deadline = Date.now() + CREATE_POLL_DEADLINE_MS;
   if (ids.length) void poll();
 }
 
@@ -160,21 +172,12 @@ async function poll(): Promise<void> {
     emit("changed");
     return;
   }
-  timer = setTimeout(() => void poll(), CREATE_POLL_MS);
-}
-
-// ---- 列印 ----
-const printError = ref("");
-const printing = ref(false);
-async function print(): Promise<void> {
-  if (printing.value || !printable.value.length) return;
-  printing.value = true;
-  printError.value = "";
-  try {
-    printError.value = (await printLabels(printable.value)) ?? "";
-  } finally {
-    printing.value = false;
+  if (Date.now() >= deadline) {
+    timedOut.value = true;
+    refreshToken.value++;
+    return;
   }
+  timer = setTimeout(() => void poll(), CREATE_POLL_MS);
 }
 
 onMounted(() => void load());
@@ -197,8 +200,9 @@ onBeforeUnmount(() => {
             <input type="checkbox" :checked="allChecked" data-testid="cvs-select-all" @change="toggleAll" />
             <span>全選（已選 {{ selected.size }} 張）</span>
           </label>
-          <button v-if="can('logistics:write')" type="button" class="btn btn--primary" :disabled="!selected.size || store.busy" data-testid="cvs-create-open" @click="startCreate">建立超商寄件單</button>
+          <button v-if="can('logistics:write')" type="button" class="btn btn--primary" :disabled="!selected.size || tooMany || store.busy" data-testid="cvs-create-open" @click="startCreate">建立超商寄件單</button>
         </div>
+        <p v-if="tooMany" class="ppage__error" role="alert" data-testid="cvs-too-many">一次最多建立 {{ BATCH_MAX }} 張寄件單，目前選了 {{ selected.size }} 張，請少選幾張再建立。</p>
 
         <form v-if="composing" class="logp__compose" novalidate data-testid="cvs-create-form" @submit.prevent="create">
           <p v-if="!creatable.length" class="ppage__meta" data-testid="cvs-no-account">
@@ -222,7 +226,7 @@ onBeforeUnmount(() => {
               </select>
             </label>
             <div class="ppage__actions">
-              <button type="submit" class="btn btn--primary" :disabled="store.busy" data-testid="cvs-create-submit">建立 {{ selected.size }} 張寄件單</button>
+              <button type="submit" class="btn btn--primary" :disabled="store.busy || tooMany" data-testid="cvs-create-submit">建立 {{ selected.size }} 張寄件單</button>
               <button type="button" class="btn" @click="composing = false">取消</button>
             </div>
           </template>
@@ -259,17 +263,17 @@ onBeforeUnmount(() => {
         </li>
       </ul>
       <p v-if="progressError" class="ppage__error" role="alert">{{ progressError }}</p>
-      <p v-if="pollStopped" class="ppage__error" role="alert" data-testid="cvs-poll-stopped">讀不到建立進度，已停止自動更新；背景仍會繼續建立，請稍後重新整理頁面查看。</p>
-      <div v-if="finished" class="ppage__actions">
-        <button v-if="printable.length" type="button" class="btn btn--primary" :disabled="printing" data-testid="cvs-print" @click="print">列印標籤（{{ printable.length }} 張）</button>
-        <p v-else class="ppage__meta">沒有建立成功的寄件單可以列印。</p>
-      </div>
-      <p v-if="printError" class="ppage__error" role="alert" data-testid="cvs-print-error">{{ printError }}</p>
+      <p v-if="pollStopped" class="ppage__error" role="alert" data-testid="cvs-poll-stopped">讀不到建立進度，已停止自動更新；背景仍會繼續建立，稍後可以在下面「最近的超商託運單」列印。</p>
+      <p v-if="timedOut" class="erp-void" role="status" data-testid="cvs-poll-timeout">還有 {{ pending }} 張在建立中，背景會繼續；已停止自動更新，稍後可以在下面「最近的超商託運單」列印。</p>
+      <template v-if="showPrint">
+        <PrintGroups v-if="printable.length" :items="printable" testid="cvs-print" />
+        <p v-else class="ppage__meta" data-testid="cvs-print-none">目前沒有建立成功的寄件單可以列印。</p>
+      </template>
     </section>
 
     <section class="ppage__section">
       <h2 class="ppage__section-title">最近的超商託運單</h2>
-      <ConsignmentList group="cvs" :refresh-token="refreshToken" @changed="load" />
+      <ConsignmentList group="cvs" printable :refresh-token="refreshToken" @changed="load" />
     </section>
   </div>
 </template>

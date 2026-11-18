@@ -26,7 +26,6 @@ const mode = ref<"" | "file" | "scan">("");
 const refreshToken = ref(0);
 
 const carrierLabel = computed(() => props.carriers.find((c) => c.carrier === carrier.value)?.label ?? "");
-const chosen = computed(() => carrier.value || props.carriers[0]?.carrier || "");
 
 async function load(): Promise<void> {
   error.value = "";
@@ -40,7 +39,6 @@ async function load(): Promise<void> {
 }
 
 function open(next: "file" | "scan"): void {
-  if (!carrier.value) carrier.value = chosen.value;
   mode.value = mode.value === next ? "" : next;
 }
 

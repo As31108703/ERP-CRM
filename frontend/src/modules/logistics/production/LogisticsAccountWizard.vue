@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { RouterLink } from "vue-router";
 import { ApiError } from "../../../api/client";
 import type { LogAccount, LogCarrier } from "../../../api/types";
@@ -32,12 +32,11 @@ interface ProviderHelp {
 const ECPAY_BACKEND = "綠界「廠商管理後台」→「系統開發管理」→「系統介接設定」";
 const HELP: Record<string, ProviderHelp> = {
   ecpay: {
-    title: "綠界科技（超商取貨、宅配）",
+    title: "綠界科技（超商取貨）",
     explain: "系統直接向綠界建立寄件單、列印標籤，貨態自動更新。要先有綠界的物流服務帳號。",
     services: [
       { value: "cvs_c2c", title: "超商店到店（C2C）", explain: "到超商櫃檯寄件，買家在指定門市取貨。" },
       { value: "cvs_b2c", title: "超商大宗寄倉（B2C）", explain: "整批送到物流中心再配到門市。要先向綠界申請並完成「測標」（印測試標籤送物流中心驗證），通過後才能正式寄件。" },
-      { value: "home", title: "宅配", explain: "由綠界合作的宅配業者到府收件。" },
     ],
     credentials: [
       { key: "merchant_id", title: "特店編號（MerchantID）", where: `登入綠界廠商管理後台，首頁右上角或${ECPAY_BACKEND}可以看到特店編號。` },
@@ -158,6 +157,9 @@ function finish(): void {
   clearCredentials();
   step.value = "done";
 }
+
+// 離開精靈時清掉還沒送出的憑證輸入
+onBeforeUnmount(clearCredentials);
 
 onMounted(() => {
   fetchCarriers()

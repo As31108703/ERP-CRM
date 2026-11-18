@@ -2383,8 +2383,8 @@ export interface LogAccount {
   credential: { configured: boolean; last4: string | null } | null;
   updated_at: string;
   row_version: number;
-  /** 貨態通知送得到這台主機（Task 15）；false 時貨態每 6 小時查詢一次。還沒有這個欄位時是 undefined。 */
-  push_reachable?: boolean;
+  /** 貨態通知送得到這台主機（Task 15）；false 時貨態每 6 小時查詢一次。 */
+  push_reachable: boolean;
 }
 
 /** 物流業者（`GET /api/v1/logistics/carriers`）。`tracking_url` 是官方貨態查詢頁（沒有時 null）。 */
@@ -2446,9 +2446,9 @@ export interface LogConsignmentPage {
   next_cursor: string | null;
 }
 
-/** 建立超商寄件單的回應（Task 15 `consignment.create_batch`；`consignment_ids` 是假設的回應欄位，見 task-16-report）。 */
+/** 建立超商寄件單的回應（Task 15 `consignment.create_batch`）。 */
 export interface LogBatchResult extends MutationResult {
-  consignment_ids?: string[];
+  consignment_ids: string[];
 }
 
 // ---- SP5 撥款報表上傳（Task 14 的契約） ----

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import ImportWizard from "../src/modules/shared/production/ImportWizard.vue";
 import { bodyOf, callsTo, header, mountApp, PROD_HEALTH, resetClient, session, settle, stubApi } from "./authHarness";
 import { err } from "./erpDocHarness";
+import { hold } from "./quiet";
 import { json } from "./overviewHarness";
 import { C1, roleView } from "./prodHarness";
 import "../src/modules/logistics/production/ShippingPage.vue";
@@ -160,6 +161,17 @@ async function settleUntil(check: () => void): Promise<void> {
   );
 }
 
+/** 超商分頁勾一張、選寄送方式、建立寄件單。 */
+async function startBatch(): Promise<void> {
+  await mountApp("/erp/logistics/shipping");
+  check("[data-testid=cvs-select-all]");
+  await settle();
+  await click("[data-testid=cvs-create-open]");
+  choose("[data-testid=cvs-service]", "cvs_c2c");
+  await settle();
+  await click("[data-testid=cvs-create-submit]");
+}
+
 describe("shipping page", () => {
   it("grouped tabs", async () => {
     stubApi(
@@ -233,13 +245,34 @@ describe("shipping page", () => {
           created = true;
           return json(200, receipt(ids[0], { consignment_ids: ids }));
         },
+        // 前 12 張是全家、後 8 張是 7-ELEVEN：要分兩次列印（Task 15 不接受混在一起）
         [`${API}/consignments?group=cvs`]: () =>
-          json(200, { items: created ? ids.map((id, i) => consignment(id, { external_order_id: `W${String(i + 1).padStart(4, "0")}`, label: `已建立寄件單（全家 F${i}）（後端）` })) : [], next_cursor: null }),
-        [`POST ${API}/consignments/print`]: () => new Response("<html><body><h1>標籤</h1><script>window.print()</script></body></html>", { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } }),
+          json(200, {
+            items: created
+              ? ids.map((id, i) =>
+                  consignment(id, {
+                    external_order_id: `W${String(i + 1).padStart(4, "0")}`,
+                    label: `已建立寄件單（全家 F${i}）（後端）`,
+                    ...(i >= 12 ? { carrier: "cvs_711", carrier_label: "7-ELEVEN（後端）" } : {}),
+                  }),
+                )
+              : [],
+            next_cursor: null,
+          }),
+        [`POST ${API}/consignments/print`]: () => {
+          order.push("fetch");
+          return new Response("<html><body><h1>標籤</h1><script>window.print()</script></body></html>", { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } });
+        },
       }),
     );
-    const tab = { location: { href: "" }, opener: {} as unknown, close: vi.fn() };
-    const open = vi.spyOn(window, "open").mockReturnValue(tab as unknown as Window);
+    const order: string[] = [];
+    const tabs: { location: { href: string }; opener: unknown; close: () => void }[] = [];
+    const open = vi.spyOn(window, "open").mockImplementation(() => {
+      order.push("open");
+      const tab = { location: { href: "" }, opener: {} as unknown, close: vi.fn() };
+      tabs.push(tab);
+      return tab as unknown as Window;
+    });
     const blobs: Blob[] = [];
     vi.stubGlobal("URL", Object.assign(Object.create(URL), URL, { createObjectURL: vi.fn((b: Blob) => (blobs.push(b), "blob:label-1")), revokeObjectURL: vi.fn() }));
 
@@ -262,31 +295,188 @@ describe("shipping page", () => {
     await settleUntil(() => expect(q("[data-testid=cvs-print]")).not.toBeNull());
     expect(q("[data-testid=cvs-progress]")?.textContent).toContain("建立進度：20／20");
     expect(q("[data-testid=cvs-progress-c3]")?.textContent).toContain("已建立寄件單（全家 F2）（後端）");
+    // 依物流業者＋寄送方式分組，每組一個按鈕（名稱是後端的）
+    const family = q("[data-testid=cvs-print-cvs_family-cvs_c2c]")!;
+    const seven = q("[data-testid=cvs-print-cvs_711-cvs_c2c]")!;
+    expect(family.textContent).toContain("全家（後端）・超商取貨（店到店）（後端）（12 張）");
+    expect(seven.textContent).toContain("7-ELEVEN（後端）・超商取貨（店到店）（後端）（8 張）");
 
-    await click("[data-testid=cvs-print]");
-    await settleUntil(() => expect(tab.location.href).toBe("blob:label-1"));
-    expect(open).toHaveBeenCalledTimes(1);
+    await click("[data-testid=cvs-print-cvs_family-cvs_c2c]");
+    await settleUntil(() => expect(tabs[0]?.location.href).toBe("blob:label-1"));
+    // 先開分頁（按下的當下）再送出列印
+    expect(order.slice(0, 2)).toEqual(["open", "fetch"]);
+    await click("[data-testid=cvs-print-cvs_711-cvs_c2c]");
+    await settleUntil(() => expect(tabs[1]?.location.href).toBe("blob:label-1"));
+    expect(order).toEqual(["open", "fetch", "open", "fetch"]);
+    expect(open).toHaveBeenCalledTimes(2);
     const prints = callsTo(fetchMock, `${API}/consignments/print`);
-    expect(prints).toHaveLength(1);
-    expect(bodyOf(prints[0])).toEqual({ ids });
+    expect(prints).toHaveLength(2);
+    expect(bodyOf(prints[0])).toEqual({ ids: ids.slice(0, 12) });
+    expect(bodyOf(prints[1])).toEqual({ ids: ids.slice(12) });
     expect(header(prints[0], "x-csrf-token")).toBeTruthy();
-    // 物流商的 HTML 放進沒有 allow-same-origin 的 sandbox iframe，外層沒有程式碼
+    // 物流商的 HTML 放進完全不允許程式碼、也不是本系統來源的 sandbox iframe，外層沒有程式碼
     const page = await new Promise<string>((resolve) => {
       const r = new FileReader();
       r.onload = () => resolve(String(r.result));
       r.readAsText(blobs[0]);
     });
-    expect(page).toContain('<iframe sandbox="allow-scripts allow-modals"');
+    expect(page).toContain('<iframe sandbox=""');
+    expect(page).not.toContain("allow-scripts");
     expect(page).not.toContain("allow-same-origin");
     expect(page).toContain("&lt;h1&gt;標籤&lt;/h1&gt;");
     expect(page).not.toMatch(/<script/);
+  });
+
+  it("cvs progress waits through requested and 429 then prints", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], shouldAdvanceTime: true });
+    let reads = 0;
+    let state: "requested" | "busy" | "created" = "requested";
+    const fetchMock = stubApi(
+      base({
+        [`POST ${API}/consignments/batch`]: receipt("c1", { consignment_ids: ["c1", "c2"] }),
+        [`${API}/consignments?group=cvs`]: () => {
+          reads++;
+          if (state === "busy") return json(429, { error: { code: "rate_limited", message: "請求太頻繁（後端）" } });
+          return json(200, {
+            items: [
+              consignment("c1", { status: state, label: state === "created" ? "已建立寄件單（後端）" : "建立中（後端）" }),
+              consignment("c2", { external_order_id: "W0002", status: "failed", label: "寄件單建立失敗（全家）（後端）" }),
+            ],
+            next_cursor: null,
+          });
+        },
+      }),
+    );
+    await startBatch();
+    await settleUntil(() => expect(q("[data-testid=cvs-progress-c1]")?.textContent).toContain("建立中（後端）"));
+    expect(q("[data-testid=cvs-progress]")?.textContent).toContain("建立進度：1／2");
+    expect(q("[data-testid=cvs-print]")).toBeNull();
+    // 429 是暫時的：繼續讀
+    state = "busy";
+    const before = reads;
+    await vi.advanceTimersByTimeAsync(2000);
+    await settleUntil(() => expect(reads).toBe(before + 1));
+    await vi.advanceTimersByTimeAsync(2000);
+    await settleUntil(() => expect(reads).toBe(before + 2));
+    expect(q("[data-testid=cvs-poll-stopped]")).toBeNull();
+    state = "created";
+    await vi.advanceTimersByTimeAsync(2000);
+    await settleUntil(() => expect(q("[data-testid=cvs-print-cvs_family-cvs_c2c]")).not.toBeNull());
+    // 只印建立成功的；失敗的照後端說明
+    expect(q("[data-testid=cvs-print-cvs_family-cvs_c2c]")?.textContent).toContain("（1 張）");
+    expect(q("[data-testid=cvs-progress-c2]")?.textContent).toContain("寄件單建立失敗（全家）（後端）");
+    // 有結果之後不再讀
+    const done = callsTo(fetchMock, `${API}/consignments?group=cvs`, "GET").length;
+    await vi.advanceTimersByTimeAsync(6000);
+    await settle();
+    expect(callsTo(fetchMock, `${API}/consignments?group=cvs`, "GET").length).toBeLessThanOrEqual(done + 1);
+  });
+
+  it("cvs progress stops on a client error", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], shouldAdvanceTime: true });
+    let gone = false;
+    const fetchMock = stubApi(
+      base({
+        [`POST ${API}/consignments/batch`]: receipt("c1", { consignment_ids: ["c1"] }),
+        [`${API}/consignments?group=cvs`]: () => (gone ? json(403, { error: { code: "permission_denied", message: "沒有權限（後端）" } }) : json(200, { items: [consignment("c1", { status: "requested", label: "建立中（後端）" })], next_cursor: null })),
+      }),
+    );
+    await startBatch();
+    await settleUntil(() => expect(q("[data-testid=cvs-progress-c1]")?.textContent).toContain("建立中（後端）"));
+    gone = true;
+    await vi.advanceTimersByTimeAsync(2000);
+    await settleUntil(() => expect(q("[data-testid=cvs-poll-stopped]")).not.toBeNull());
+    const stopped = callsTo(fetchMock, `${API}/consignments?group=cvs`, "GET").length;
+    await vi.advanceTimersByTimeAsync(6000);
+    await settle();
+    expect(callsTo(fetchMock, `${API}/consignments?group=cvs`, "GET")).toHaveLength(stopped);
+    expect(q("[data-testid=cvs-print-none]")).not.toBeNull();
+  });
+
+  it("cvs progress stops when leaving the tab", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], shouldAdvanceTime: true });
+    const fetchMock = stubApi(
+      base({
+        [`POST ${API}/consignments/batch`]: receipt("c1", { consignment_ids: ["c1"] }),
+        [`${API}/consignments?group=cvs`]: { items: [consignment("c1", { status: "requested", label: "建立中（後端）" })], next_cursor: null },
+      }),
+    );
+    await startBatch();
+    await settleUntil(() => expect(q("[data-testid=cvs-progress-c1]")).not.toBeNull());
+    await click("[data-testid=shipping-tab-home]");
+    const reads = callsTo(fetchMock, `${API}/consignments?group=cvs`, "GET").length;
+    await vi.advanceTimersByTimeAsync(6000);
+    await settle();
+    expect(callsTo(fetchMock, `${API}/consignments?group=cvs`, "GET")).toHaveLength(reads);
+  });
+
+  it("cvs progress has a time limit and prints the created ones", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], shouldAdvanceTime: true });
+    const fetchMock = stubApi(
+      base({
+        [`POST ${API}/consignments/batch`]: receipt("c1", { consignment_ids: ["c1", "c2"] }),
+        [`${API}/consignments?group=cvs`]: { items: [consignment("c1"), consignment("c2", { external_order_id: "W0002", status: "requested", label: "建立中（後端）" })], next_cursor: null },
+      }),
+    );
+    await startBatch();
+    await settleUntil(() => expect(q("[data-testid=cvs-progress-c2]")?.textContent).toContain("建立中（後端）"));
+    expect(q("[data-testid=cvs-print]")).toBeNull();
+    vi.setSystemTime(Date.now() + 4 * 60 * 1000);
+    await vi.advanceTimersByTimeAsync(2000);
+    await settleUntil(() => expect(q("[data-testid=cvs-poll-timeout]")).not.toBeNull());
+    expect(q("[data-testid=cvs-poll-timeout]")?.textContent).toContain("還有 1 張在建立中");
+    expect(q("[data-testid=cvs-print-cvs_family-cvs_c2c]")?.textContent).toContain("（1 張）");
+    const reads = callsTo(fetchMock, `${API}/consignments?group=cvs`, "GET").length;
+    await vi.advanceTimersByTimeAsync(6000);
+    await settle();
+    expect(callsTo(fetchMock, `${API}/consignments?group=cvs`, "GET")).toHaveLength(reads);
+  });
+
+  it("created consignments can be printed later from the list", async () => {
+    const fetchMock = stubApi(
+      base({
+        [`${API}/consignments?group=cvs`]: {
+          items: [consignment("c1"), consignment("c2", { carrier: "cvs_711", carrier_label: "7-ELEVEN（後端）" }), consignment("c3", { status: "in_transit", label: "已出貨（後端）" })],
+          next_cursor: null,
+        },
+        [`POST ${API}/consignments/print`]: () => new Response("<p>標籤</p>", { status: 200, headers: { "Content-Type": "text/html" } }),
+      }),
+    );
+    const tab = { location: { href: "" }, opener: {} as unknown, close: vi.fn() };
+    vi.spyOn(window, "open").mockReturnValue(tab as unknown as Window);
+    vi.stubGlobal("URL", Object.assign(Object.create(URL), URL, { createObjectURL: vi.fn(() => "blob:later"), revokeObjectURL: vi.fn() }));
+    await mountApp("/erp/logistics/shipping");
+    await settleUntil(() => expect(q("[data-testid=consignment-c1]")).not.toBeNull());
+    // 只有已建立的可以勾
+    expect(q("[data-testid=consignment-pick-c3]")).toBeNull();
+    check("[data-testid=consignment-pick-c1]");
+    await settle();
+    check("[data-testid=consignment-pick-c2]");
+    await settle();
+    expect(q("[data-testid=consignment-print-cvs_family-cvs_c2c]")?.textContent).toContain("（1 張）");
+    await click("[data-testid=consignment-print-cvs_711-cvs_c2c]");
+    await settleUntil(() => expect(tab.location.href).toBe("blob:later"));
+    expect(bodyOf(callsTo(fetchMock, `${API}/consignments/print`)[0])).toEqual({ ids: ["c2"] });
+  });
+
+  it("more than 100 orders are not sent", async () => {
+    const fetchMock = stubApi(base({ [`${API}/to-ship?group=cvs`]: { items: Array.from({ length: 101 }, (_, i) => toShip(i + 1)) } }));
+    await mountApp("/erp/logistics/shipping");
+    check("[data-testid=cvs-select-all]");
+    await settle();
+    expect(q("[data-testid=cvs-too-many]")?.textContent).toContain("一次最多建立 100 張寄件單，目前選了 101 張");
+    expect(q<HTMLButtonElement>("[data-testid=cvs-create-open]")?.disabled).toBe(true);
+    check("[data-testid=cvs-pick-co101]");
+    await settle();
+    expect(q("[data-testid=cvs-too-many]")).toBeNull();
+    expect(callsTo(fetchMock, `${API}/consignments/batch`)).toHaveLength(0);
   });
 
   it("cvs batch validation lists each order", async () => {
     stubApi(
       base({
         [`${API}/to-ship?group=cvs`]: { items: [toShip(1), toShip(2)] },
-        [`POST ${API}/consignments/batch`]: () => json(422, { error: { code: "payload_invalid", message: "有 1 張訂單不能建立寄件單（後端）", detail: { rows: [{ channel_order_id: "co2", message: "這張訂單由平台安排物流（後端）" }] } } }),
+        [`POST ${API}/consignments/batch`]: () => json(422, { error: { code: "payload_invalid", message: "有 1 張訂單不能建立寄件單（後端）", detail: { rows: [{ channel_order_id: "co2", external_order_id: "SP-0002", code: "platform_logistics", message: "這張訂單由平台安排物流（後端）" }] } } }),
       }),
     );
     await mountApp("/erp/logistics/shipping");
@@ -299,7 +489,7 @@ describe("shipping page", () => {
     await settle();
     await click("[data-testid=cvs-create-submit]");
     expect(q("[data-testid=cvs-create-error]")?.textContent).toBe("有 1 張訂單不能建立寄件單（後端）");
-    expect(q("[data-testid=cvs-create-problems]")?.textContent).toContain("W0002：這張訂單由平台安排物流（後端）");
+    expect(q("[data-testid=cvs-create-problems]")?.textContent).toContain("SP-0002：這張訂單由平台安排物流（後端）");
     expect(q("[data-testid=cvs-progress]")).toBeNull();
   });
 
@@ -358,6 +548,40 @@ describe("shipping page", () => {
     expect(first.value).toBe("SO-202611-0008");
     expect(second.value).toBe("TAKEN-1");
     expect(play).toHaveBeenCalledTimes(1);
+  });
+
+  it("scan mode queues an Enter pressed while sending", async () => {
+    vi.stubGlobal("Audio", class { play() { return Promise.resolve(); } });
+    let release: (() => void) | null = null;
+    const fetchMock = stubApi(
+      base({
+        [`POST ${API}/scan`]: async (_url: string, init: RequestInit) => {
+          const body = JSON.parse(String(init.body)) as Obj;
+          if (body.tracking_barcode === "T-1") await hold(new Promise<void>((r) => (release = r)));
+          return json(200, receipt(String(body.tracking_barcode)));
+        },
+      }),
+    );
+    await mountApp("/erp/logistics/shipping?tab=home");
+    choose("[data-testid=home-carrier]", "tcat");
+    await settle();
+    await click("[data-testid=home-scan]");
+    typeInto(q("[data-testid=scan-order]"), "W0001");
+    typeInto(q("[data-testid=scan-tracking]"), "T-1");
+    enter("[data-testid=scan-tracking]");
+    await settleUntil(() => expect(release).not.toBeNull());
+    // 送出中刷了下一張並按 Enter：說明處理中，不丟掉
+    typeInto(q("[data-testid=scan-order]"), "W0002");
+    typeInto(q("[data-testid=scan-tracking]"), "T-2");
+    enter("[data-testid=scan-tracking]");
+    await settle();
+    expect(q("[data-testid=scan-busy]")?.textContent).toContain("處理中");
+    release!();
+    await settleUntil(() => expect(callsTo(fetchMock, `${API}/scan`)).toHaveLength(2));
+    expect(bodyOf(callsTo(fetchMock, `${API}/scan`)[1])).toMatchObject({ order_barcode: "W0002", tracking_barcode: "T-2" });
+    await settleUntil(() => expect(q("[data-testid=scan-ok]")?.textContent).toContain("W0002 → T-2"));
+    expect(q("[data-testid=scan-busy]")).toBeNull();
+    expect(q<HTMLInputElement>("[data-testid=scan-order]")?.value).toBe("");
   });
 
   it("scan mode stays quiet when audio is not allowed", async () => {
@@ -430,6 +654,8 @@ describe("logistics account wizard", () => {
     await click("[data-testid=lwiz-provider-ecpay]");
     typeInto(q("[data-testid=lwiz-name]"), "綠界超商");
     expect(q("[data-testid=lwiz-b2c]")).toBeNull();
+    // 綠界目前只開放超商取貨的寄件單（Task 15），不提供宅配
+    expect(q("[data-testid=lwiz-service-home]")).toBeNull();
     check("[data-testid=lwiz-service-cvs_c2c]");
     await settle();
     check("[data-testid=lwiz-service-cvs_b2c]");

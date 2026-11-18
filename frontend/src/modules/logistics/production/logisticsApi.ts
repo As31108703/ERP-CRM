@@ -34,6 +34,10 @@ export const ACCOUNT_WIZARD_PATH = "/erp/logistics/accounts/new";
 export const CREATE_POLL_MS = 2000;
 /** 連續讀不到進度幾次就停（暫時性的錯誤才重試）。 */
 export const POLL_FAILURES_MAX = 5;
+/** 建立進度最多讀多久（之後停止自動更新，已建立的可以先列印）。 */
+export const CREATE_POLL_DEADLINE_MS = 3 * 60 * 1000;
+/** 一次最多建立幾張寄件單（Task 15 `BATCH_MAX`）。 */
+export const BATCH_MAX = 100;
 /** 讀託運單清單找這次建立的寄件單時，最多往後翻幾頁（每頁 50 筆）。 */
 const PAGES_MAX = 20;
 
@@ -111,7 +115,7 @@ export function showLabel(win: Window, blob: Blob, type: string): Promise<void> 
     const page =
       '<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><title>列印託運單標籤</title>' +
       "<style>html,body{margin:0;height:100%}iframe{border:0;width:100%;height:100%}</style></head><body>" +
-      `<iframe sandbox="allow-scripts allow-modals" title="託運單標籤" srcdoc="${attr(text)}"></iframe></body></html>`;
+      `<iframe sandbox="" title="託運單標籤" srcdoc="${attr(text)}"></iframe></body></html>`;
     done(new Blob([page], { type: "text/html" }));
   });
 }
@@ -136,6 +140,28 @@ export async function printLabels(ids: string[]): Promise<string | null> {
     win.close();
     return err instanceof ApiError ? err.message : "列印失敗，請再試一次。";
   }
+}
+
+/** 一組可以一起列印的託運單（Task 15：同一個物流業者與寄送方式才能一起印，否則 422 `label_mixed`）。 */
+export interface PrintGroup {
+  key: string;
+  title: string;
+  ids: string[];
+}
+
+/** 依後端的 `carrier` + `service` 分組（名稱用後端的 `carrier_label`、`service_label`），保持原本的順序。 */
+export function printGroups(items: LogConsignment[]): PrintGroup[] {
+  const groups = new Map<string, PrintGroup>();
+  for (const c of items) {
+    const key = `${c.carrier}-${c.service}`;
+    let g = groups.get(key);
+    if (!g) {
+      g = { key, title: `${c.carrier_label}・${c.service_label}`, ids: [] };
+      groups.set(key, g);
+    }
+    g.ids.push(c.id);
+  }
+  return [...groups.values()];
 }
 
 let beepUri: string | null = null;

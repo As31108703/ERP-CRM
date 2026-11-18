@@ -75,7 +75,7 @@ async function simulate(): Promise<void> {
     <form class="ppage__form sim-form" novalidate autocomplete="off" @submit.prevent="simulate">
       <label class="field">
         <span class="field__label">沙盒金鑰（erp_test_ 開頭，只用這一次，不會儲存）</span>
-        <input v-model="key" type="password" maxlength="200" autocomplete="off" spellcheck="false" data-testid="sandbox-simulate-key" />
+        <input v-model="key" type="password" maxlength="200" autocomplete="new-password" spellcheck="false" data-testid="sandbox-simulate-key" />
       </label>
       <label class="field">
         <span class="field__label">官網訂單編號</span>
