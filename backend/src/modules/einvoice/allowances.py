@@ -15,6 +15,7 @@
     先以 `invoice_amounts` 扣掉 `deposit_applied`（裁定 R-24）；負數調整列以 `net_lines` 併入
     同稅別的列（裁定 R-12）；純折讓列（數量 0）改成數量 1、單價＝金額。
   - `deposit_lines`：訂金扣抵沖回的部分，在訂金發票上折讓一列。
+  - `full_lines`：全額折讓（`{full: true}`，Task 13）由剩餘的各稅別金額組成，見函式說明。
   - `manual_lines`：`POST …/allowances` 的明細；單價與發票相同口徑（B2C 含稅、B2B 未稅），
     稅額以整張計算後依金額分攤。
 - 送出工作（三段，同 Task 3）：`einvoice.allowance` 開立折讓、`einvoice.void_allowance` 作廢折讓。
@@ -238,6 +239,60 @@ def manual_lines(inv: EinvoiceRow, raw: object) -> list[AllowanceLine]:
         tax = next(taxes) if code == "1" else 0
         net = amount - tax if inv.kind == "b2c" else amount
         out.append(AllowanceLine(description, qty, price, net, tax, code))
+    return out
+
+
+FULL_DESCRIPTION = "全額折讓"
+
+
+def full_lines(ctx: CommandContext, inv: EinvoiceRow) -> list[AllowanceLine]:
+    """全額折讓（`POST …/allowances {full: true}`，Task 13）：每個稅別的剩餘未稅額與稅額＝發票保存
+    的金額減去仍然有效的折讓明細（`adjust.live_allowances_filter`），依發票明細的金額分攤到同稅別
+    的各列（沒有明細時一列「全額折讓」）。不重算稅額，合計等於剩餘可折讓額；單價口徑同手動折讓
+    （B2C 含稅、B2B 未稅）。發票不是已開立或沒有可折讓的金額時由 `create_allowance` 擋下。"""
+    remaining = {
+        "1": [inv.taxable_net, inv.taxable_tax],
+        "2": [inv.zero_tax_sales_amount, 0],
+        "3": [inv.free_tax_sales_amount, 0],
+    }
+    used = ctx.db.execute(
+        select(
+            EinvoiceAllowanceLineRow.tax_type,
+            EinvoiceAllowanceLineRow.amount,
+            EinvoiceAllowanceLineRow.tax,
+        )
+        .join(
+            EinvoiceAllowanceRow,
+            EinvoiceAllowanceRow.id == EinvoiceAllowanceLineRow.allowance_id,  # type: ignore[arg-type]
+        )
+        .where(EinvoiceAllowanceRow.invoice_id == inv.id, *adjust.live_allowances_filter())
+    ).all()
+    for code, amount, tax in used:
+        if code in remaining:
+            remaining[code][0] -= int(amount)
+            remaining[code][1] -= int(tax)
+    invoice_lines = list(
+        ctx.db.execute(
+            select(EinvoiceLineRow)
+            .where(EinvoiceLineRow.invoice_id == inv.id)
+            .order_by(EinvoiceLineRow.seq)  # type: ignore[arg-type]
+        ).scalars()
+    )
+    out: list[AllowanceLine] = []
+    for code, (net, tax) in remaining.items():
+        net, tax = max(net, 0), max(tax, 0)
+        if net <= 0 and tax <= 0:
+            continue
+        group = [line for line in invoice_lines if line.tax_type == code and line.amount > 0]
+        names = [line.description for line in group] or [FULL_DESCRIPTION]
+        weights = [line.amount for line in group] or [1]
+        for name, share_net, share_tax in zip(
+            names, allocate(net, weights), allocate(tax, weights), strict=True
+        ):
+            if share_net <= 0 and share_tax <= 0:
+                continue
+            price = share_net + share_tax if inv.kind == "b2c" else share_net
+            out.append(AllowanceLine(name, Decimal(1), price * 100, share_net, share_tax, code))
     return out
 
 
@@ -524,10 +579,31 @@ def finish_void(
         events.emit_allowance_voided(ctx, row, taipei_date(ctx.now))
     else:
         status = _failure(ctx, row, outcome, step)
-        # 作廢沒有成功：仍是待作廢（重試）或回到已開立（被退回，等人處理）
-        row.status = "issued" if status == "rejected" else "void_pending"
+        # 作廢沒有成功：仍是待作廢（重試）或回到已開立（被退回，等人處理；已確認存證的回到
+        # stored，T5 M-5）
+        restored = "stored" if row.stored_at is not None else "issued"
+        row.status = restored if status == "rejected" else "void_pending"
         _touch(ctx, row)
         ctx.db.flush()
+    _note(ctx, row, before)
+    return str(row.id)
+
+
+def record_stored(ctx: CommandContext, allowance_id: uuid.UUID) -> str | None:
+    """加值中心已上傳大平台（Task 13 存證確認）：`issued` → `stored`、寫 `stored_at`；作廢處理中
+    收到的只記下 `stored_at`（作廢被退件時依它回到 `stored`，T5 M-5）。"""
+    pair = _lock_pair(ctx, allowance_id)
+    if pair is None:
+        return None
+    _inv, row = pair
+    if row.stored_at is not None or row.status not in ("issued", "void_pending"):
+        return None
+    before = row.status
+    row.stored_at = ctx.now
+    if row.status == "issued":
+        row.status = "stored"
+    _touch(ctx, row)
+    ctx.db.flush()
     _note(ctx, row, before)
     return str(row.id)
 
@@ -639,14 +715,14 @@ def check_period_open(ctx: CommandContext, day: Any, what: str) -> None:
         raise Problem(
             409,
             "period_locked",
-            f"{what}所在的 {day.month} 月已經結帳；請改填結帳之後的日期，或請記帳士重新開啟",
+            f"{what}所在的 {day.month} 月已經結帳，請記帳士重新開啟該期間後再確認",
         )
     period = vat_periods.period_of(day, adjust.vat_cycle(ctx.db, company.id))
     if vat_periods.is_filed(ctx.db, company.id, period, lock=True):
         raise Problem(
             409,
             "vat_period_filed",
-            f"{what}所在的營業稅期已經申報；請改填申報之後的日期，或請記帳士重新開啟這一期",
+            f"{what}所在的營業稅期已經申報，請記帳士重新開啟該期間後再確認",
             detail={"vat_period": period},
         )
 
@@ -754,6 +830,7 @@ def to_allowance_request(
         ],
         amount=row.amount,
         tax_amount=row.tax_amount,
+        issued_via=inv.issue_api,
     )
 
 
@@ -767,4 +844,5 @@ def to_void_request(
         allowance_number=row.allowance_number,
         provider_allowance_no=row.provider_allowance_no,
         reason=reason,
+        issued_via=inv.issue_api,
     )

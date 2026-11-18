@@ -5,7 +5,7 @@
 """
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -169,6 +169,8 @@ class EinvoiceRow(SQLModel, table=True):
     last_error_message: str | None = None
     reissued_from_id: uuid.UUID | None = None
     reissued_to_id: uuid.UUID | None = None
+    # 開出這張發票的加值中心 API（migration 000308；綠界 `b2c`／`b2b_storage`，模擬加值中心 None）
+    issue_api: str | None = None
     created_by: uuid.UUID | None = None
     created_at: datetime = tz(nullable=False)  # type: ignore[assignment]
     updated_at: datetime = tz(nullable=False)  # type: ignore[assignment]
@@ -209,6 +211,7 @@ class EinvoiceAllowanceRow(SQLModel, table=True):
     period: str | None = None
     status: str
     store_deadline_at: datetime | None = tz(nullable=True)  # type: ignore[assignment]
+    stored_at: datetime | None = tz(nullable=True)  # type: ignore[assignment]
     needs_query: bool = False
     send_generation: int = 0
     attempts: int = 0
@@ -293,4 +296,16 @@ class EinvoicePlatformReminderRow(SQLModel, table=True):
     amount: int = _money(default=None)
     status: str = "open"
     invoice_id: uuid.UUID | None = None
+    created_at: datetime = tz(nullable=False)  # type: ignore[assignment]
+
+
+class EinvoiceReconcileRunRow(SQLModel, table=True):
+    """每日字軌比對（migration 000308）：每家公司每天一列。"""
+
+    __tablename__ = "einvoice_reconcile_run"
+
+    company_id: uuid.UUID = Field(primary_key=True)
+    run_on: date = Field(primary_key=True)
+    ok: bool
+    detail: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSONB, nullable=False))
     created_at: datetime = tz(nullable=False)  # type: ignore[assignment]

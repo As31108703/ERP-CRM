@@ -542,3 +542,16 @@ def test_transcode_errors_classified_separately(provider: EcpayProvider, stub: E
     assert (exc.value.kind, exc.value.code) == ("rejected", "trans_9000001")
     assert STUB_HASH_KEY not in exc.value.message and "財政部" not in exc.value.message
     assert paths == [b2c.ISSUE]
+
+
+def test_routes_by_issue_api():
+    """Task 13（T5／T6 RM-3）：已開出的發票依開立時的 API 選端點，不看建構時的旗標。"""
+    from src.modules.einvoice.providers.ecpay.provider import EcpayProvider
+
+    provider = EcpayProvider.__new__(EcpayProvider)
+    provider.b2b_storage = True
+    assert provider._storage("b2b") is True
+    assert provider._storage("b2b", "b2c") is False
+    provider.b2b_storage = False
+    assert provider._storage("b2b") is False
+    assert provider._storage("b2c", "b2b_storage") is True

@@ -9,8 +9,10 @@
      `ambiguous` 記錄後拋例外，讓工作退避重試（下一次 `ambiguous` 會先查詢）。
   查詢本身失敗、或加值中心回 RelateNumber 重複時一律當成 `ambiguous`：不知道開了沒，
   下一次先查詢，絕不在不確定時清掉 `needs_query`。
-- `einvoice.query`（`max_attempts=48`）`{company_id, invoice_id}`：查詢已開立的發票，加值中心
-  已上傳大平台時以系統命令 `einvoice.job.query` 記為 `stored`（Task 13 的存證確認排入）。
+- `einvoice.query`（`max_attempts=48`）`{company_id, invoice_id}` 或 `{company_id, allowance_id}`：
+  查詢已開立的發票或折讓（依開立時的 API，`issue_api`），加值中心已上傳大平台時以系統命令
+  `einvoice.job.query` 記為 `stored`、寫 `stored_at`（Task 13 的存證確認 `reconcile.sweep` 排入）。
+  查詢失敗不重試，下一個時段的掃描會再排入。
 - `einvoice.callback`（`max_attempts=20`）`{company_id, request_id, op, number, date, result}`：
   以系統身分執行子專案 2 的 `sales.invoice_issued|invoice_voided|invoice_adjusted`（裁定 R-3：
   命令 payload 只帶子專案 2 認得的鍵），key `einvoice.callback:{op}:{request_id}:{number}`。
@@ -27,17 +29,21 @@
   作廢折讓；`query` 查到已作廢就當成完成；查詢不支援時不再重試，折讓回到已開立並記為
   `allowance_void_unconfirmed` 等人確認。系統命令 `einvoice.job.void_allowance`。
 
+週期工作（Task 13，規則見 `reconcile`）：`einvoice.store_sweep`（每 30 分鐘，排入存證確認的
+`einvoice.query`）、`einvoice.daily_reconcile`（每日 04:00，為每家 `live` 公司排入
+`einvoice.reconcile`），系統命令 `einvoice.job.reconcile`（「每日發票比對」）。
+
 工作屬於某家公司，系統命令一律經 `JobContext.run_system`（公司固定為工作所屬的公司）。
 """
 
 import uuid
-from datetime import date
+from datetime import date, time
 from typing import Any
 
 from sqlmodel import Session, select
 
 from src.core import clock
-from src.modules.einvoice import allowances, issuing, voiding
+from src.modules.einvoice import allowances, issuing, reconcile, voiding
 from src.modules.einvoice.entity import (
     EinvoiceAllowanceLineRow,
     EinvoiceAllowanceRow,
@@ -96,6 +102,14 @@ commands.register_production(
         allow_system=True,
         allowed_when_read_only=True,
     ),
+    Command(
+        reconcile.ACTION_RECONCILE,
+        "einvoice:manage",
+        "system",
+        label="每日發票比對",
+        allow_system=True,
+        allowed_when_read_only=True,
+    ),
     *(
         Command(
             action,
@@ -145,7 +159,12 @@ def _call(
         except ProviderError as err:
             return _as_ambiguous(err)
         if found.found and found.number and found.random_number:
-            return IssueResult(found.number, found.random_number, found.issued_at or clock.utcnow())
+            return IssueResult(
+                found.number,
+                found.random_number,
+                found.issued_at or clock.utcnow(),
+                api=found.api,
+            )
     if isinstance(req, ProviderError):
         return req
     try:
@@ -199,25 +218,44 @@ def issue_job(jctx: JobContext) -> None:
 
 
 def query_job(jctx: JobContext) -> None:
-    company_id, invoice_id = _ids(jctx.job.payload)
+    """存證確認（Task 13 的 `einvoice.store_sweep` 排入）：payload 有 `allowance_id` 時查折讓，
+    否則查發票。查詢失敗不重試（下一個 30 分鐘時段的掃描會再排入），查到已上傳才寫入。"""
+    payload = jctx.job.payload
+    company_id = uuid.UUID(str(payload["company_id"]))
+    allowance_id = payload.get("allowance_id")
     with Session(jctx.engine, expire_on_commit=False) as db:
-        inv = db.get(EinvoiceRow, invoice_id)
-        if inv is None or inv.company_id != company_id or inv.status != "issued":
+        row: EinvoiceAllowanceRow | None = None
+        if allowance_id is not None:
+            row = db.get(EinvoiceAllowanceRow, uuid.UUID(str(allowance_id)))
+            if row is None or row.company_id != company_id or row.status != "issued":
+                return
+            inv = db.get(EinvoiceRow, row.invoice_id)
+        else:
+            inv = db.get(EinvoiceRow, uuid.UUID(str(payload["invoice_id"])))
+        if inv is None or inv.company_id != company_id or inv.issued_at is None:
+            return
+        if row is None and inv.status != "issued":
             return
         provider = factory.get_provider(jctx.settings, db, company_id, environment="live")
         db.expunge_all()  # 保留已讀的值，結束讀取的交易後才呼叫加值中心
         db.rollback()
-    assert inv.issued_at is not None
-    status = provider.query(
-        ProviderRef(
-            relate_number=issuing.relate_number(inv.id),
-            kind=inv.kind,  # type: ignore[arg-type]
-            number=inv.number,
-            issued_on=taipei_date(inv.issued_at),
-        )
-    )
+    try:
+        status = provider.query(_ref(inv, row))
+    except ProviderError:
+        return
     if not (status.found and status.uploaded):
         return
+    if row is not None:
+        target = row.id
+        jctx.run_system(
+            company_id=company_id,
+            action=ACTION_QUERY,
+            handler=lambda ctx, _p: allowances.record_stored(ctx, target),
+            payload={"allowance_id": str(target)},
+            key=f"{issuing.QUERY_KIND}:allowance:{target}:stored",
+        )
+        return
+    invoice_id = inv.id
     jctx.run_system(
         company_id=company_id,
         action=ACTION_QUERY,
@@ -291,6 +329,7 @@ def _ref(inv: EinvoiceRow, row: EinvoiceAllowanceRow | None = None) -> ProviderR
         issued_on=taipei_date(inv.issued_at),
         allowance_number=row.allowance_number if row is not None else None,
         provider_allowance_no=row.provider_allowance_no if row is not None else None,
+        issued_via=inv.issue_api,
     )
 
 
@@ -400,6 +439,7 @@ def _allowance_date(
                     issued_on=ref.issued_on,
                     allowance_number=row.allowance_number,
                     provider_allowance_no=result.provider_allowance_no,
+                    issued_via=ref.issued_via,
                 )
             )
             issued_at = found.issued_at if found.found else None
@@ -516,3 +556,10 @@ jobs.register_kind(allowances.ALLOWANCE_KIND, allowance_job, max_attempts=48)
 jobs.register_kind(allowances.VOID_ALLOWANCE_KIND, void_allowance_job, max_attempts=48)
 jobs.register_kind(issuing.QUERY_KIND, query_job, max_attempts=48)
 jobs.register_kind(issuing.CALLBACK_KIND, callback_job, max_attempts=20)
+
+# 週期工作（Task 13，Asia/Taipei；平台層工作以 insert_job 為每家公司排入，裁定 R-8）
+jobs.register_kind(reconcile.SWEEP_KIND, reconcile.sweep_job)
+jobs.schedule(reconcile.SWEEP_KIND, every=reconcile.SWEEP_EVERY)
+jobs.register_kind(reconcile.DAILY_KIND, reconcile.daily_job)
+jobs.schedule(reconcile.DAILY_KIND, daily_at=time(4, 0))
+jobs.register_kind(reconcile.RECONCILE_KIND, reconcile.run_reconcile, max_attempts=8)

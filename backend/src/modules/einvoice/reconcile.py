@@ -1,0 +1,238 @@
+"""存證確認與每日字軌比對（細部設計 §5.6「時限提醒」、§10 F3；Task 13）。週期工作（Asia/Taipei）
+在 `jobs` 登記；平台層的排程工作以 `jobs.insert_job` 為每家公司排入工作（裁定 R-8）。
+
+- `einvoice.store_sweep`（每 30 分鐘，`sweep`）：開立超過 1 小時、仍是 `issued`（還沒確認存證）的
+  系統發票與折讓，各排入一筆 `einvoice.query`（`dedup_key` 含 30 分鐘時段，同一時段不重複排入）。
+  查到加值中心已上傳大平台時記為 `stored`、寫 `stored_at`（`jobs.query_job`）。作廢被退件回到
+  `issued` 的發票與折讓（T5 M-5）也由這裡重新確認。
+- `einvoice.daily_reconcile`（每日 04:00，`schedule_reconcile`）：每家設定為 `live` 的公司排入一筆
+  `einvoice.reconcile`（`dedup_key` 含日期）。
+- `einvoice.reconcile`（`run_reconcile`）：先在交易外向加值中心查昨天與今天所屬期別的字軌
+  （同 `tracks.prepare_sync`），再以系統命令 `einvoice.job.reconcile`（「每日發票比對」）寫入字軌
+  快照、比對每段字軌加值中心的已用張數（`used_count`）與系統內號碼落在該段的發票數（含作廢、
+  註銷；不含外部登錄與撤回），寫一筆 `einvoice_reconcile_run`（同一天重跑時更新那一列）。
+  不符時 `detail.mismatches` 是「加值中心顯示字軌 AB 已用 120 張，系統只有 118 張」這樣的句子，
+  「需要處理」清單列出最近一次不符的結果（`reconcile_mismatch`）。
+"""
+
+import uuid
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
+
+from sqlalchemy import text
+from sqlalchemy.dialects.postgresql import insert
+from sqlmodel import Session, select
+
+from src.core import clock
+from src.modules.einvoice import issuing, tracks
+from src.modules.einvoice.entity import (
+    LIVE,
+    TRACK_ABSENT,
+    EinvoiceReconcileRunRow,
+    EinvoiceTrackRow,
+)
+from src.modules.einvoice.periods import invoice_period, taipei_date
+from src.platform import jobs
+from src.platform.context import CommandContext
+from src.platform.jobs import JobContext
+
+SWEEP_KIND = "einvoice.store_sweep"
+DAILY_KIND = "einvoice.daily_reconcile"
+RECONCILE_KIND = "einvoice.reconcile"
+ACTION_RECONCILE = "einvoice.job.reconcile"
+SWEEP_EVERY = timedelta(minutes=30)
+SWEEP_AFTER = timedelta(hours=1)
+MSG_LESS = "加值中心顯示字軌 {track} 已用 {used} 張，系統只有 {count} 張"
+MSG_MORE = "加值中心顯示字軌 {track} 已用 {used} 張，系統卻有 {count} 張"
+
+
+def _slot(now: datetime) -> str:
+    step = int(SWEEP_EVERY.total_seconds())
+    epoch = int(now.timestamp())
+    return clock.iso(datetime.fromtimestamp(epoch - epoch % step, tz=UTC))
+
+
+# --- 存證確認 -------------------------------------------------------------------------------
+
+_SWEEP_INVOICES = text(
+    "SELECT company_id, id FROM einvoice WHERE status = 'issued' AND origin = 'system'"
+    " AND number IS NOT NULL AND issued_at <= :before ORDER BY company_id, issued_at, id"
+)
+_SWEEP_ALLOWANCES = text(
+    "SELECT company_id, id FROM einvoice_allowance WHERE status = 'issued'"
+    " AND issued_at <= :before ORDER BY company_id, issued_at, id"
+)
+
+
+def sweep(engine: Any, now: datetime) -> int:
+    """排入存證確認的查詢，回傳排入的筆數（同一時段已排入的不再排）。"""
+    slot = _slot(now)
+    count = 0
+    with Session(engine) as db:
+        params = {"before": now - SWEEP_AFTER}
+        for company_id, invoice_id in db.execute(_SWEEP_INVOICES, params).all():
+            inserted = jobs.insert_job(
+                db,
+                issuing.QUERY_KIND,
+                {"company_id": str(company_id), "invoice_id": str(invoice_id)},
+                company_id=company_id,
+                dedup_key=f"{issuing.QUERY_KIND}:{invoice_id}:{slot}",
+                now=now,
+            )
+            count += inserted is not None
+        for company_id, allowance_id in db.execute(_SWEEP_ALLOWANCES, params).all():
+            inserted = jobs.insert_job(
+                db,
+                issuing.QUERY_KIND,
+                {"company_id": str(company_id), "allowance_id": str(allowance_id)},
+                company_id=company_id,
+                dedup_key=f"{issuing.QUERY_KIND}:allowance:{allowance_id}:{slot}",
+                now=now,
+            )
+            count += inserted is not None
+        db.commit()
+    return count
+
+
+def sweep_job(jctx: JobContext) -> None:
+    sweep(jctx.engine, jctx.now)
+
+
+# --- 每日比對 -------------------------------------------------------------------------------
+
+
+def schedule_reconcile(engine: Any, now: datetime) -> int:
+    """每家 `live` 公司排入一筆比對，回傳排入的筆數。"""
+    run_on = taipei_date(now).isoformat()
+    count = 0
+    with Session(engine) as db:
+        companies = db.execute(
+            text(
+                "SELECT s.company_id FROM einvoice_setting s"
+                " JOIN workspace w ON w.id = s.company_id"
+                " WHERE s.status = :live AND 'einvoice' = ANY(w.modules) ORDER BY s.company_id"
+            ),
+            {"live": LIVE},
+        ).scalars()
+        for company_id in companies:
+            inserted = jobs.insert_job(
+                db,
+                RECONCILE_KIND,
+                {"company_id": str(company_id), "run_on": run_on},
+                company_id=company_id,
+                dedup_key=f"{RECONCILE_KIND}:{run_on}",
+                now=now,
+            )
+            count += inserted is not None
+        db.commit()
+    return count
+
+
+def daily_job(jctx: JobContext) -> None:
+    schedule_reconcile(jctx.engine, jctx.now)
+
+
+def periods_for(now: datetime) -> list[str]:
+    """比對的期別：昨天與今天所屬的期別（期初第一天也比對上一期的最後結果）。"""
+    today = taipei_date(now)
+    return sorted({invoice_period(today - timedelta(days=1)), invoice_period(today)})
+
+
+_SYSTEM_COUNT = text(
+    "SELECT count(*) FROM einvoice WHERE company_id = :c AND period = :p AND origin = 'system'"
+    " AND status <> 'withdrawn' AND number IS NOT NULL AND left(number, 2) = :t"
+    " AND CAST(substr(number, 3) AS integer) BETWEEN :s AND :e"
+)
+
+
+def compare(ctx: CommandContext, periods: list[str]) -> tuple[bool, dict[str, Any]]:
+    company_id = ctx.require_workspace().id
+    rows = list(
+        ctx.db.execute(
+            select(EinvoiceTrackRow)
+            .where(
+                EinvoiceTrackRow.company_id == company_id,
+                EinvoiceTrackRow.period.in_(periods),  # type: ignore[attr-defined]
+                EinvoiceTrackRow.provider_status.is_distinct_from(TRACK_ABSENT),  # type: ignore[union-attr]
+            )
+            .order_by(
+                EinvoiceTrackRow.period,  # type: ignore[arg-type]
+                EinvoiceTrackRow.track,  # type: ignore[arg-type]
+                EinvoiceTrackRow.start_no,  # type: ignore[arg-type]
+            )
+        ).scalars()
+    )
+    segments: dict[tuple[str, str], int] = {}
+    for row in rows:
+        segments[(row.period, row.track)] = segments.get((row.period, row.track), 0) + 1
+    ranges: list[dict[str, Any]] = []
+    mismatches: list[str] = []
+    for row in rows:
+        system = int(
+            ctx.db.execute(
+                _SYSTEM_COUNT,
+                {
+                    "c": company_id,
+                    "p": row.period,
+                    "t": row.track,
+                    "s": row.start_no,
+                    "e": row.end_no,
+                },
+            ).scalar_one()
+        )
+        ranges.append(
+            {
+                "period": row.period,
+                "track": row.track,
+                "start_no": row.start_no,
+                "end_no": row.end_no,
+                "provider_used": row.used_count,
+                "system_count": system,
+            }
+        )
+        if system != row.used_count:
+            name = row.track
+            if segments[(row.period, row.track)] > 1:
+                name = f"{row.track}（{row.start_no:08d}–{row.end_no:08d}）"
+            template = MSG_LESS if system < row.used_count else MSG_MORE
+            mismatches.append(template.format(track=name, used=row.used_count, count=system))
+    detail = {"periods": periods, "ranges": ranges, "mismatches": mismatches}
+    return not mismatches, detail
+
+
+def record(ctx: CommandContext, prepared: tracks.PreparedSync, run_on: str) -> str:
+    """系統命令 `einvoice.job.reconcile`：寫入字軌快照、比對、寫比對紀錄（同一天更新）。"""
+    company_id = ctx.require_workspace().id
+    tracks.record_sync(ctx, prepared)
+    ok, detail = compare(ctx, list(prepared.periods))
+    stmt = insert(EinvoiceReconcileRunRow.__table__).values(  # type: ignore[attr-defined]
+        company_id=company_id,
+        run_on=date.fromisoformat(run_on),
+        ok=ok,
+        detail=detail,
+        created_at=ctx.now,
+    )
+    ctx.db.execute(
+        stmt.on_conflict_do_update(
+            index_elements=["company_id", "run_on"],
+            set_={"ok": ok, "detail": detail, "created_at": ctx.now},
+        )
+    )
+    ctx.db.flush()
+    return str(company_id)
+
+
+def run_reconcile(jctx: JobContext) -> None:
+    payload = jctx.job.payload
+    company_id = uuid.UUID(str(payload["company_id"]))
+    run_on = str(payload.get("run_on") or taipei_date(jctx.now).isoformat())
+    periods = periods_for(jctx.now)
+    provider = tracks._provider(jctx.engine, jctx.settings, company_id)
+    prepared = tracks.PreparedSync(tuple(periods), tracks._fetch(provider, periods, jctx.settings))
+    jctx.run_system(
+        company_id=company_id,
+        action=ACTION_RECONCILE,
+        handler=lambda ctx, _p: record(ctx, prepared, run_on),
+        payload={"run_on": run_on},
+        key=f"{RECONCILE_KIND}:{run_on}:{jctx.job.id}:{jctx.job.attempts}",
+    )

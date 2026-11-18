@@ -14,6 +14,9 @@
 - 外部發票登錄（Task 10）：門市發票登錄處理器
   `store_invoice_hooks.register(EInvoiceStoreHandler())`、匯入種類
   `fileimport.kinds.register_kind(external.IMPORT_KIND)`（`einvoice_external`）。
+- 記帳士待辦的「發票異常」（Task 13，裁定 R-2）：
+  `register_pending_extra("einvoice_attention", "發票異常", attention.count)`（裁定 R-27：子專案 3
+  公開的登記處 `accounting.api.register_pending_extra`）。
 - 401 銷項資料來源（Task 12）：`vat.output_sources.register(EInvoiceVatSource())`（裁定 R-27：
   可以 import 子專案 3 的登記處 `accounting.vat.output_sources`）。
 
@@ -26,7 +29,7 @@ from typing import Any
 from sqlmodel import Session
 
 from src.modules.company import hooks
-from src.modules.einvoice import external
+from src.modules.einvoice import attention, external
 from src.modules.einvoice import jobs as _jobs  # noqa: F401  (登記背景工作與系統命令)
 from src.modules.einvoice.entity import (
     CARRIER_POLICY_VENDOR,
@@ -43,6 +46,7 @@ from src.modules.einvoice.providers.ecpay.provider import (
 from src.modules.einvoice.store_handler import EInvoiceStoreHandler
 from src.modules.einvoice.vat_source import EInvoiceVatSource
 from src.modules.erp import invoice_hooks, store_invoice_hooks
+from src.modules.erp.accounting.api import register_pending_extra
 from src.modules.erp.accounting.vat import output_sources
 from src.platform import audit, credentials, registry
 from src.platform.context import WorkspaceRow
@@ -51,6 +55,8 @@ from src.platform.registry import ModuleSpec
 
 MODULE = "einvoice"
 HOOK_NAME = "einvoice.settings"
+ATTENTION_KEY = "einvoice_attention"
+ATTENTION_LABEL = "發票異常"
 
 
 def _snapshot(_db: Session, _workspace_id: str) -> dict[str, Any]:
@@ -99,6 +105,7 @@ invoice_hooks.register(EInvoiceRequestHandler())
 store_invoice_hooks.register(EInvoiceStoreHandler())
 register_kind(external.IMPORT_KIND)
 output_sources.register(EInvoiceVatSource())
+register_pending_extra(ATTENTION_KEY, ATTENTION_LABEL, attention.count)
 
 for _kind in CREDENTIAL_KINDS.values():
     credentials.register_kind(_kind, CREDENTIAL_FIELDS, "hash_key", CREDENTIAL_LABELS)

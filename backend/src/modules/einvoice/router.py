@@ -39,6 +39,17 @@
   `allowance_void_unconfirmed`（`einvoice:void`；不是那個狀態 409 `allowance_status`）。
 以上帶發票或折讓 id 的命令都要 `If-Match-Record`。
 
+需要處理、首頁卡片與證明聯（Task 13；`einvoice:read`，規則見 `attention`、`pdf`）：
+- `GET /api/v1/einvoice/attention` → `{items: [{code, invoice_id, allowance_id, number,
+  source_doc_no, title, next_step, deadline_at}], count}`（`count` 是發票異常的不重複張數）。
+- `GET /api/v1/einvoice/summary` → `{status, status_label, headline, attention_count, held_count,
+  current_period, current_period_label}`。
+- `GET /api/v1/einvoice/invoices/{id}/proof.pdf` → A4 證明聯；B2C 409 `not_b2b`；不是
+  `issued|stored` 409 `invoice_status`。
+- `POST …/invoices/{id}/allowances {reason, full: true}`：全額折讓，明細由後端依剩餘可折讓額組成
+  （`allowances.full_lines`；`full` 與 `lines` 擇一）。
+- `POST /verify` 也開放給 `einvoice:void`（註銷重開要驗載具）。
+
 外部發票登錄（Task 10；`einvoice:register_external`，規則見 `external`、`backlog`）：
 - `POST /api/v1/einvoice/external {invoice_no, invoice_date, external_kind, tax_type, total, net?,
   tax?, buyer_tax_id?, voided?, customs_clearance_mark?, zero_tax_reason?, reminder_id?}`
@@ -48,8 +59,8 @@
 - CSV 匯入走共用的匯入框架（種類 `einvoice_external`，`/api/v1/imports/einvoice_external/…`）。
 
 讀取（Task 7，`views`）：
-- `GET /api/v1/einvoice/invoices?period=&status=&kind=&origin=&q=&cursor=&limit=` → `{items,
-  next_cursor}`；`GET …/invoices/{id}` → 明細（另一家公司的 id 404 `doc_missing`）。
+- `GET /api/v1/einvoice/invoices?period=|vat_period=&status=&kind=&origin=&q=&cursor=&limit=`
+  → `{items, next_cursor}`；`GET …/invoices/{id}` → 明細（另一家公司的 id 404 `doc_missing`）。
 - `GET /api/v1/einvoice/platform-reminders?status=open|registered` → `{items: [{id, label,
   amount, status, request_id, source_doc_no, text}]}`。
 - `POST /api/v1/einvoice/verify {kind: "mobile_barcode"|"love_code", code}` → `{valid, message}`
@@ -79,26 +90,34 @@ from collections.abc import Callable
 from datetime import date, datetime, time
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
+from sqlmodel import select
 
 from src.core.problem import Problem, ensure
 from src.modules.einvoice import (
     adjust,
     allowances,
     api,
+    attention,
     backlog,
     channel_modes,
     drafts,
     external,
     issuing,
     manual,
+    pdf,
     tracks,
     views,
     voiding,
 )
-from src.modules.einvoice.entity import EinvoiceAllowanceRow, EinvoiceRow
+from src.modules.einvoice.entity import (
+    EinvoiceAllowanceRow,
+    EinvoiceLineRow,
+    EinvoiceRow,
+    EinvoiceSettingRow,
+)
 from src.modules.einvoice.periods import TAIPEI, as_taipei, taipei_date
-from src.platform import audit, commands
+from src.platform import audit, commands, permissions
 from src.platform.commands import Command
 from src.platform.context import CommandContext
 from src.platform.pipeline import (
@@ -313,10 +332,15 @@ def cancel_reissue(ctx: CommandContext, body: dict[str, Any], rid: str, version:
 def create_allowance(
     ctx: CommandContext, body: dict[str, Any], rid: str, version: int | None
 ) -> str:
-    _only(body, {"reason", "lines"})
+    _only(body, {"reason", "lines", "full"})
     reason = _reason(body)
+    full = body.get("full", False)
+    if not isinstance(full, bool) or (full and "lines" in body):
+        raise _invalid("全額折讓不用填明細（full 與 lines 擇一）")
     inv = _invoice(ctx, rid, version)
-    lines = allowances.manual_lines(inv, body.get("lines"))
+    lines = (
+        allowances.full_lines(ctx, inv) if full else allowances.manual_lines(inv, body.get("lines"))
+    )
     allowance_id = allowances.create_allowance(
         ctx,
         inv,
@@ -531,6 +555,7 @@ REMINDER_STATUSES = ("open", "registered")
 @router.get("/invoices")
 def list_invoices(
     period: str | None = None,
+    vat_period: str | None = None,
     status: str | None = None,
     kind: str | None = None,
     origin: str | None = None,
@@ -542,6 +567,7 @@ def list_invoices(
     _company(ctx)
     query = {
         "period": period,
+        "vat_period": vat_period,
         "status": status,
         "kind": kind,
         "origin": origin,
@@ -577,10 +603,13 @@ VERIFY_CODE_MAX = 20
 def verify(
     request: Request,
     raw: bytes = Depends(raw_body),
-    ctx: CommandContext = Depends(company_read(ISSUE)),
+    ctx: CommandContext = Depends(company_read(READ)),
 ) -> dict[str, Any]:
-    """不寫入、不是命令；仍檢查 csrf（POST）。"""
+    """不寫入、不是命令；仍檢查 csrf（POST）。`einvoice:issue` 或 `einvoice:void`（註銷重開
+    要驗載具，T11 M-5）都可以呼叫。"""
     _company(ctx)
+    if not (permissions.has(ctx.roles, ISSUE) or permissions.has(ctx.roles, VOID)):
+        raise Problem(403, "permission_denied", "您的角色沒有這項操作的權限")
     if ctx.auth_session is not None:
         check_csrf(request, ctx.auth_session.csrf)
     body = parse_body(raw)
@@ -735,3 +764,53 @@ def _register_store_sales(ctx: CommandContext, body: dict[str, Any]) -> str:
 
 _add_simple("/external", EXTERNAL_REGISTER, external.register_manual)
 _add_simple("/backlog/store-sales", BACKLOG_STORE_SALES, _register_store_sales)
+
+
+# --- 需要處理、首頁卡片與 B2B 證明聯（Task 13）-------------------------------------------
+
+MSG_NOT_B2B = "B2C 發票不提供證明聯（第一版只提供 B2B 的 A4 證明聯）"
+MSG_PROOF_STATUS = "這張發票目前不是已開立或已存證的狀態，不能下載證明聯"
+
+
+@router.get("/attention")
+def attention_list(ctx: CommandContext = Depends(company_read(READ))) -> dict[str, Any]:
+    company_id = _company(ctx)
+    found = attention.items(ctx.db, company_id, ctx.now)
+    return {
+        "items": [attention.item_out(item) for item in found],
+        "count": attention.distinct_count(found),
+    }
+
+
+@router.get("/summary")
+def summary(ctx: CommandContext = Depends(company_read(READ))) -> dict[str, Any]:
+    company_id = _company(ctx)
+    return attention.summary(ctx.db, company_id, ctx.now)
+
+
+@router.get("/invoices/{rid}/proof.pdf")
+def proof_pdf(rid: str, ctx: CommandContext = Depends(company_read(READ))) -> Response:
+    company_id = _company(ctx)
+    inv = views.load(ctx, rid)
+    if inv.kind != "b2b":
+        raise Problem(409, "not_b2b", MSG_NOT_B2B)
+    if inv.status not in ("issued", "stored") or inv.number is None:
+        raise Problem(409, "invoice_status", MSG_PROOF_STATUS)
+    setting = ctx.db.get(EinvoiceSettingRow, company_id)
+    assert setting is not None
+    lines = list(
+        ctx.db.execute(
+            select(EinvoiceLineRow)
+            .where(EinvoiceLineRow.invoice_id == inv.id)
+            .order_by(EinvoiceLineRow.seq)  # type: ignore[arg-type]
+        ).scalars()
+    )
+    content = pdf.render_b2b_proof(
+        inv, lines, setting, ctx.settings, seller_tax_id=ctx.require_workspace().tax_id
+    )
+    filename = f"{inv.number}-proof.pdf"
+    return Response(
+        content,
+        media_type=pdf.MEDIA_TYPE,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

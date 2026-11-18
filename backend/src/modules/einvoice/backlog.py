@@ -9,7 +9,9 @@
 - **還沒登錄發票的門市銷售單**（Task 10）：已過帳、`invoices_registered = false` 而且有發票的
   門市銷售單（子專案 2 `retail.api.unregistered_store_sales`，例如電子發票啟用前匯入的）。
 
-- `page(ctx, query)`：`store_sales` 是 `[{store_sale_id, doc_no, business_date, invoice_count}]`
+- `page(ctx, query)`：另有 `actions: {send_held, register_store_sales}`（依權限與設定，Task 13）；
+  `pending_requests[].kind_label`、`held_invoices[].held_reason_label`、`kind_label`。
+  `store_sales` 是 `[{store_sale_id, doc_no, business_date, invoice_count}]`
   （依營業日，最多 `limit` 筆，發票一次查詢；補登之後下一批就會出現，所以不另外分頁）。
   兩份清單各自以游標分頁（裁定 R-32）：`requests_cursor`（上一頁最後一筆請求的 id）、
   `invoices_cursor`（上一頁最後一張發票的 `(created_at, id)`，格式同發票清單）、
@@ -40,11 +42,13 @@ from sqlmodel import select
 from src.core import clock
 from src.core.problem import Problem
 from src.modules.einvoice import issuing
+from src.modules.einvoice.api import HELD_LABELS
 from src.modules.einvoice.entity import LIVE, EinvoiceRow, EinvoiceSettingRow
 from src.modules.einvoice.handler import held_reason
 from src.modules.einvoice.store_handler import EInvoiceStoreHandler
 from src.modules.einvoice.views import decode_cursor, encode_cursor
 from src.modules.erp import invoice_requests
+from src.modules.erp.common import routes
 from src.modules.erp.retail import api as retail_api
 from src.modules.erp.retail.entity import StoreSaleRow
 from src.platform.context import CommandContext
@@ -54,6 +58,15 @@ MAX_LIMIT = 200
 # 一次放行的上限（每份清單）
 RELEASE_MAX = 200
 HELD_REASONS = ("not_live", "paused", "suspended")
+# 累積待送的種類名稱（Task 13：前端照登 `kind_label`、`held_reason_label`）
+REQUEST_KIND_LABELS = {
+    "sale": "出貨發票",
+    "deposit": "訂金發票",
+    "platform_periodic": "通路彙總發票",
+}
+MANUAL_LABEL = "手動開立"
+RELEASE_ACTION = "einvoice.backlog.release"
+REGISTER_STORE_SALES_ACTION = "einvoice.backlog.register_store_sales"
 MSG_STORE_NOT_READY = "這家公司還不能登錄門市發票（電子發票沒有啟用或還沒有設定）"
 MSG_NOT_LIVE = "電子發票還沒啟用（或已暫停），不能送出累積的發票。請先完成設定並啟用。"
 
@@ -99,6 +112,17 @@ def _held_stmt(company_id: uuid.UUID) -> Any:
     )
 
 
+def _actions(ctx: CommandContext) -> dict[str, bool]:
+    """依權限與設定狀態（Task 13 附錄 12）：`send_held` 是送出累積的請求與暫停的發票（要 `live`），
+    `register_store_sales` 是補登門市銷售發票。"""
+    setting = ctx.db.get(EinvoiceSettingRow, ctx.require_workspace().id)
+    live = setting is not None and setting.status == LIVE
+    return {
+        "send_held": routes.may_run(ctx, RELEASE_ACTION) and live,
+        "register_store_sales": routes.may_run(ctx, REGISTER_STORE_SALES_ACTION),
+    }
+
+
 def page(ctx: CommandContext, query: dict[str, str | None]) -> dict[str, Any]:
     company_id = ctx.require_workspace().id
     limit = _limit(query.get("limit"))
@@ -126,6 +150,7 @@ def page(ctx: CommandContext, query: dict[str, str | None]) -> dict[str, Any]:
             {
                 "request_id": row.id,
                 "kind": row.kind,
+                "kind_label": REQUEST_KIND_LABELS.get(row.kind, row.kind),
                 "source_doc_no": row.source_doc_no,
                 "total": _total(row.content),
                 "occurred_at": row.content.get("occurred_at") or clock.iso(row.created_at),
@@ -138,9 +163,12 @@ def page(ctx: CommandContext, query: dict[str, str | None]) -> dict[str, Any]:
                 "source_doc_no": inv.source_doc_no,
                 "total_amount": inv.total_amount,
                 "held_reason": inv.held_reason,
+                "held_reason_label": HELD_LABELS.get(inv.held_reason or "", inv.held_reason),
+                "kind_label": REQUEST_KIND_LABELS.get(inv.request_kind or "", MANUAL_LABEL),
             }
             for inv in held
         ],
+        "actions": _actions(ctx),
         "pending_requests_next_cursor": str(next_request) if next_request is not None else None,
         "held_invoices_next_cursor": encode_cursor(held[-1]) if more else None,
     }

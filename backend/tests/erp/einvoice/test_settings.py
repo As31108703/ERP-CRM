@@ -48,6 +48,10 @@ def test_credentials_flow(einv_owner: EinvUser, prod_engine: Engine, erp_app: Te
         "live",
     ]
     assert not any(s["done"] for s in before["steps"])
+    # Task 13 附錄 10、11：步驟名稱、狀態名稱與動作
+    assert before["steps"][3]["label"] == "填入測試環境金鑰並測試連線"
+    assert before["status_label"] == "尚未設定"
+    assert before["actions"] == {"activate": True, "suspend": False, "resume": False}
 
     res = o.put_keys("test", "MERCHANT1", HASH_KEY, HASH_IV)
     assert res.status_code == 200, res.text

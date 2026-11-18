@@ -21,10 +21,14 @@
   B2B 存證（`b2b_storage=True`）的查詢一定要發票號碼與日期：開立被退回時不補查（只有重複代碼
   會轉成 `duplicate_relate_number`），沒有號碼的查詢回 `unsupported`；開立與折讓的時間由我方
   帶入（見 `b2b.py`）。
+- **作廢、折讓、查詢依發票開立時用的 API 選端點**（Task 13，T5／T6 RM-3）：開立與查詢結果帶
+  `api`（`b2c` 或 `b2b_storage`），發票記在 `issue_api`；之後的請求以 `issued_via` 帶回，轉接器
+  依它選端點，不看建構時的 `b2b_storage`。`issued_via` 為 None（還沒開出）時才依 `kind` 與旗標。
 - 驗證手機條碼與捐贈碼時，查詢的號碼也當成要遮蔽的值（個資）。
 """
 
 import uuid
+from dataclasses import replace
 from typing import Literal
 
 from pydantic import SecretStr
@@ -51,6 +55,8 @@ from src.modules.einvoice.providers.ecpay.client import EcpayClient, Environment
 from src.platform import credentials
 
 CODE = "ecpay"
+API_B2C = "b2c"
+API_B2B_STORAGE = "b2b_storage"
 CREDENTIAL_KINDS: dict[str, str] = {"test": "ecpay_einvoice_test", "live": "ecpay_einvoice_live"}
 CREDENTIAL_FIELDS = ("hash_key", "hash_iv")
 CREDENTIAL_LABELS = {"hash_key": "HashKey", "hash_iv": "HashIV"}
@@ -112,15 +118,21 @@ class EcpayProvider:
 
     # --- 發票 -------------------------------------------------------------------------------
 
-    def _storage(self, kind: str) -> bool:
-        """這張要走 B2B 存證 API（預設不走：有統編的發票也用 B2C API）。"""
+    def _storage(self, kind: str, issued_via: str | None = None) -> bool:
+        """這張要走 B2B 存證 API。已開出的發票依開立時用的 API（`issued_via`）；還沒開出的依
+        `kind` 與 `b2b_storage`（預設不走：有統編的發票也用 B2C API）。"""
+        if issued_via is not None:
+            return issued_via == API_B2B_STORAGE
         return kind == "b2b" and self.b2b_storage
+
+    def _api(self, kind: str, issued_via: str | None = None) -> str:
+        return API_B2B_STORAGE if self._storage(kind, issued_via) else API_B2C
 
     def issue(self, req: IssueRequest) -> IssueResult:
         if self._storage(req.kind):
             invoice_time = b2b.send_time()
             result = self._client.call(b2b.ISSUE, b2b.issue_data(req, invoice_time), write=True)
-            return b2b.parse_issue(result, invoice_time)
+            return replace(b2b.parse_issue(result, invoice_time), api=API_B2B_STORAGE)
         carrier = b2c.carrier_num(req)
         secrets = [carrier] if carrier else []
         try:
@@ -134,7 +146,7 @@ class EcpayProvider:
             ):
                 self._check_after_rejection(req.relate_number, req.kind, err)
             raise
-        return b2c.parse_issue(result)
+        return replace(b2c.parse_issue(result), api=API_B2C)
 
     def _check_after_rejection(self, relate_number: str, kind: str, err: ProviderError) -> None:
         """開立被退回後以 RelateNumber 補查：查得到 → `duplicate_relate_number`；補查本身失敗
@@ -155,7 +167,7 @@ class EcpayProvider:
             raise ProviderError("rejected", errors.DUPLICATE_RELATE_NUMBER, errors.MSG_DUPLICATE)
 
     def void(self, req: VoidRequest) -> ProviderAck:
-        if self._storage(req.kind):
+        if self._storage(req.kind, req.issued_via):
             self._client.call(b2b.INVALID, b2b.void_data(req), write=True)
             return ProviderAck(None)
         self._client.call(b2c.INVALID, b2c.void_data(req), write=True)
@@ -167,7 +179,7 @@ class EcpayProvider:
     # --- 折讓 -------------------------------------------------------------------------------
 
     def allowance(self, req: AllowanceRequest) -> AllowanceResult:
-        if self._storage(req.kind):
+        if self._storage(req.kind, req.issued_via):
             allowance_time = b2b.send_time()
             result = self._client.call(
                 b2b.ALLOWANCE, b2b.allowance_data(req, allowance_time), write=True
@@ -177,7 +189,7 @@ class EcpayProvider:
         return b2c.parse_allowance(result)
 
     def void_allowance(self, req: VoidAllowanceRequest) -> ProviderAck:
-        if self._storage(req.kind):
+        if self._storage(req.kind, req.issued_via):
             self._client.call(b2b.CANCEL_ALLOWANCE, b2b.void_allowance_data(req), write=True)
             return ProviderAck(None)
         self._client.call(b2c.ALLOWANCE_INVALID, b2c.void_allowance_data(req), write=True)
@@ -196,7 +208,11 @@ class EcpayProvider:
         return None
 
     def query(self, ref: ProviderRef) -> ProviderStatus:
-        if self._storage(ref.kind):
+        status = self._query(ref)
+        return replace(status, api=self._api(ref.kind, ref.issued_via)) if status.found else status
+
+    def _query(self, ref: ProviderRef) -> ProviderStatus:
+        if self._storage(ref.kind, ref.issued_via):
             return self._query_b2b(ref)
         if ref.allowance_number is not None:
             data = b2c.query_allowance_data(ref)

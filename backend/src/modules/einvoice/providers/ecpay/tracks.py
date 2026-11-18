@@ -74,6 +74,8 @@ STATUSES: dict[str, str] = {
     "6": "review_rejected",
 }
 STATUS_AUTHORIZED = "authorized"
+# 不認得的 UseStatus：不當成可以開立（`entity.track_usable` 只認使用中與沒有狀態，T9 RM-1）
+STATUS_UNKNOWN = "unknown"
 ENABLE = 2
 ALL = 0
 BOOK = 50
@@ -167,7 +169,7 @@ def parse_settings(result: dict[str, Any], term: int) -> list[Setting]:
                 start=start,
                 end=end,
                 invoice_type=str(info.get("InvType") or "07").strip() or "07",
-                status=STATUSES.get(str(info.get("UseStatus") or "").strip()),
+                status=STATUSES.get(str(info.get("UseStatus") or "").strip(), STATUS_UNKNOWN),
                 used_count=used,
             )
         )
