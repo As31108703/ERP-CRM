@@ -25,6 +25,15 @@
 進入同一套步驟，差別只在身分：沒有帳號、工作階段、Origin 與 CSRF；權限改為命令是否宣告
 `allow_system=True`；收據範圍 `(system, company, key)`；稽核紀錄 `actor_kind="system"`、
 `account_id` 為空並記下代表的帳號。帳號身分的分支與模擬模式行為不變。
+
+API 金鑰身分（`run_api_key`／`api_key_read`，子專案 5 §5.11）：外部系統以
+`Authorization: Bearer <金鑰>` 呼叫開放 API。可用性 → 驗證金鑰（`apikeys.authenticate`）→
+金鑰速率（`apikeys.hit`，獨立短交易，在鎖公司列之前提交，避免與撤銷命令「公司列 → 金鑰列」
+的鎖順序相反）→ 公司＝金鑰所屬的公司，鎖公司列（模擬模式鎖沙盒工作區列），鎖內重新確認
+金鑰仍有效 → 權限範圍（scope）→ Idempotency-Key（收據範圍 `(api_key, key)`、24 小時，回放
+原本的狀態碼與本文）→ 正式模式的模組閘 → handler → 正式模式：序號、history、一致性檢查與
+稽核（`actor_kind="api_key"`、`account_id` 為空、記下 `api_key_id`）；模擬模式（沙盒）不寫
+history、不動 `workspace.seq`、不寫稽核 → 收據。
 """
 
 import hmac
@@ -39,6 +48,7 @@ from typing import Any, NoReturn, NotRequired, TypedDict, TypeVar
 
 import psycopg
 from fastapi import BackgroundTasks, Request, Response
+from fastapi.responses import JSONResponse
 from loguru import logger
 from sqlalchemy import Engine, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -65,6 +75,8 @@ from src.platform import (
     registry,
 )
 from src.platform.context import CommandContext, HistoryRow, WorkspaceRow, WorkspaceSessionRow
+from src.platform.integrations import apikeys
+from src.platform.integrations.apikeys import ApiKeyRow
 from src.platform.receipts import RECEIPT_CAP, ReceiptOut, ReceiptRow
 
 BODY_LIMIT = 32_768
@@ -98,6 +110,9 @@ class MutationResponse(TypedDict):
     replayed: bool
     # 正式模式：命令加入的提醒（`ctx.warnings`）；重送（replayed）時是空清單
     warnings: NotRequired[list[dict[str, Any]]]
+    # 只回一次的值（`ctx.reveal`，例如新建金鑰的原文）：只在第一次執行時出現，
+    # 不寫入收據與 history，重送（replayed）時沒有這個欄位
+    reveal: NotRequired[dict[str, str]]
 
 
 async def raw_body(request: Request) -> bytes:
@@ -741,7 +756,7 @@ class CommandPipeline:
                 db.rollback()
                 raise
         _deliver_mails(settings, ctx.mails, background)
-        return {
+        response: MutationResponse = {
             "result": result,
             "receipt": receipts.production_out(receipt),
             "csrf": auth_session.csrf,
@@ -749,6 +764,9 @@ class CommandPipeline:
             "replayed": False,
             "warnings": ctx.warnings,
         }
+        if ctx.reveal is not None:
+            response["reveal"] = ctx.reveal
+        return response
 
     def auth_write(
         self,
@@ -969,13 +987,16 @@ class CommandPipeline:
         )
         receipts.record(db, receipt)
         db.flush()
-        return {
+        response: MutationResponse = {
             "result": result,
             "receipt": receipts.to_out(receipt),
             "csrf": row.csrf,
             "version": row.version,
             "replayed": False,
         }
+        if ctx.reveal is not None:
+            response["reveal"] = ctx.reveal
+        return response
 
 
 def audit_hook(ctx: CommandContext, action: str, result: str | None) -> None:
@@ -1095,6 +1116,216 @@ def run_system(
     # 提交之後才寄信（與帳號身分的命令相同）；沒有請求可掛背景工作，直接寄出
     _deliver_mails(settings, ctx.mails, None)
     return SystemResult(result=result, replayed=False)
+
+
+# --- API 金鑰身分 ----------------------------------------------------------------------
+
+ApiKeyHandler = Callable[[CommandContext, dict[str, Any]], tuple[int, dict[str, Any]]]
+REPLAYED_HEADER = "Idempotent-Replayed"
+# 外部系統的 Idempotency-Key：比工作階段的格式寬鬆（1–100 字元，多允許 `.` 與 `:`）
+_API_KEY_IDEMPOTENCY_RE = _SYSTEM_KEY_RE
+
+
+def _client_ip(request: Request) -> str:
+    # 與稽核、登入節流相同：不讀 X-Forwarded-For（代理後面由 uvicorn 的 proxy headers 處理）
+    return request.client.host if request.client is not None else ""
+
+
+def _api_key_identity(request: Request, settings: Settings) -> ApiKeyRow:
+    """驗證金鑰並計入金鑰速率，在獨立的短交易提交（之後的步驟失敗也計入速率；超過上限的
+    請求不計數）。驗證失敗不記日誌。"""
+    with retry_on_lock_conflict(), Session(request.app.state.engine, expire_on_commit=False) as db:
+        try:
+            now = clock.utcnow()
+            key = apikeys.authenticate(
+                db, settings, request.headers.get("authorization"), _client_ip(request), now
+            )
+            apikeys.hit(db, key, now)
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+    return key
+
+
+def _api_key_scope(
+    db: Session, settings: Settings, key: ApiKeyRow, now: datetime, *, lock: bool
+) -> tuple[WorkspaceRow, ApiKeyRow]:
+    """金鑰所屬的公司（模擬模式是沙盒工作區），`lock` 時鎖住；之後重新讀取金鑰列，確認仍未
+    撤銷、未過期（撤銷命令同樣先鎖公司列，已經提交）。公司已封存或金鑰失效一律 401
+    api_key_invalid。"""
+    if settings.app.mode == "production":
+        try:
+            workspace = load_company(db, key.workspace_id, lock=lock)
+        except Problem:
+            raise apikeys.invalid() from None
+    else:
+        stmt = (
+            select(WorkspaceRow)
+            .where(
+                WorkspaceRow.id == key.workspace_id,
+                WorkspaceRow.session_id.is_not(None),  # type: ignore[union-attr]
+            )
+            .execution_options(populate_existing=True)
+        )
+        if lock:
+            stmt = stmt.with_for_update()
+        found = db.exec(stmt).first()
+        if found is None:
+            raise apikeys.invalid()
+        workspace = found
+    fresh = db.exec(
+        select(ApiKeyRow)
+        .where(ApiKeyRow.workspace_id == key.workspace_id, ApiKeyRow.id == key.id)
+        .execution_options(populate_existing=True)
+    ).first()
+    if fresh is None or not apikeys.usable(fresh, now):
+        raise apikeys.invalid()
+    return workspace, fresh
+
+
+def _api_key_context(
+    db: Session, settings: Settings, workspace: WorkspaceRow, key: ApiKeyRow, now: datetime
+) -> CommandContext:
+    production = settings.app.mode == "production"
+    if production:
+        db.info[records.PRODUCTION_LIMIT_KEY] = settings.app.record_limit
+        db.info[records.MODE_KEY] = records.PRODUCTION
+    return CommandContext(
+        db=db,
+        session_row=None,
+        workspace=workspace,
+        now=now,
+        settings=settings,
+        mode="production" if production else "simulation",
+        actor_kind="api_key",
+        api_key_id=key.id,
+        api_key=key,
+    )
+
+
+def _api_key_result(body: dict[str, Any]) -> str | None:
+    """history 與稽核的命令結果：回應本文的 `id`（字串）；沒有時為 None。"""
+    value = body.get("id")
+    return value if isinstance(value, str) else None
+
+
+def run_api_key(
+    request: Request,
+    raw: bytes,
+    *,
+    action: str,
+    scope: str,
+    handler: ApiKeyHandler,
+    body_limit: int = BODY_LIMIT,
+) -> JSONResponse:
+    """以 API 金鑰身分執行寫入命令（順序見模組說明）。`handler` 回傳 `(狀態碼, 回應本文)`，
+    本文必須可以轉成 JSON，而且不放密鑰與收件人個資（會存進收據供回放）。
+
+    同一把金鑰、同一個 Idempotency-Key：內容相同時回放原本的狀態碼與本文，並加上標頭
+    `Idempotent-Replayed: true`（handler 不再執行）；內容不同 409 idempotency_conflict。
+    死結或鎖逾時回 429 rate_limit。"""
+    settings = _settings(request)
+    commands.require_available(settings, action, None, path=commands.route_path(request))
+    production = settings.app.mode == "production"
+    key_row = _api_key_identity(request, settings)
+    with (
+        retry_on_lock_conflict(),
+        Session(request.app.state.engine, expire_on_commit=False) as db,
+    ):
+        try:
+            now = clock.utcnow()
+            workspace, key_row = _api_key_scope(db, settings, key_row, now, lock=True)
+            apikeys.require_scope(key_row, scope)
+            idem = request.headers.get("idempotency-key", "")
+            ensure(
+                _API_KEY_IDEMPOTENCY_RE.fullmatch(idem) is not None,
+                422,
+                "idempotency_key_required",
+                "請在 Idempotency-Key 標頭帶一個 1–100 字元的識別（英數字或 _ . : -），"
+                "重送同一個請求時帶相同的值",
+            )
+            body = parse_body(raw, body_limit) if raw.strip() else {}
+            request_hash = digest(
+                {"method": request.method, "path": request.url.path, "body": body}
+            )
+            prior = receipts.find_api_key(db, key_row.id, idem)
+            if prior is not None:
+                ensure(
+                    prior["hash"] == request_hash,
+                    409,
+                    "idempotency_conflict",
+                    "相同的 Idempotency-Key 不能用在內容不同的請求",
+                )
+                db.rollback()
+                return JSONResponse(
+                    prior["response_body"],
+                    status_code=prior["status_code"],
+                    headers={REPLAYED_HEADER: "true"},
+                )
+            if production:
+                owner = commands.module_of(action)
+                if registry.get_spec(owner, registry.PRODUCTION) is not None:
+                    ensure(owner in workspace.modules, 403, "module_disabled", "模組未啟用")
+            ctx = _api_key_context(db, settings, workspace, key_row, now)
+            expected = workspace.seq
+            if production:
+                audit.track(db, request)
+            status_code, out = handler(ctx, body)
+            db.flush()
+            if production:
+                result = _api_key_result(out)
+                workspace.seq = expected + 1
+                db.add(
+                    HistoryRow(
+                        workspace_id=workspace.id,
+                        action=action,
+                        result=result,
+                        version=workspace.seq,
+                        seq=workspace.seq,
+                        created_at=ctx.now,
+                    )
+                )
+                invariants.check_all(ctx)
+                audit_hook(ctx, action, result)
+            receipts.record_api_key(
+                db,
+                api_key_id=key_row.id,
+                company_id=workspace.id,
+                key=idem,
+                request_hash=request_hash,
+                status_code=status_code,
+                body=out,
+                now=ctx.now,
+                action=action,
+                expected_version=expected,
+                version=workspace.seq,
+            )
+            db.flush()
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+    _deliver_mails(settings, ctx.mails, None)
+    return JSONResponse(out, status_code=status_code)
+
+
+def api_key_read(scope: str) -> Callable[[Request], Iterator[CommandContext]]:
+    """API 金鑰身分的讀取依賴：驗證金鑰 → 金鑰速率 → 金鑰所屬的公司（不加鎖）→ 權限範圍，
+    之後以單一 REPEATABLE READ 交易交出唯讀用的 context。不寫收據。
+    功能可用性由路由的 `available(...)` 依賴負責。"""
+
+    def dependency(request: Request) -> Iterator[CommandContext]:
+        settings = _settings(request)
+        key_row = _api_key_identity(request, settings)
+        with Session(request.app.state.engine, expire_on_commit=False) as db:
+            db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+            now = clock.utcnow()
+            workspace, key_row = _api_key_scope(db, settings, key_row, now, lock=False)
+            apikeys.require_scope(key_row, scope)
+            yield _api_key_context(db, settings, workspace, key_row, now)
+
+    return dependency
 
 
 _PIPELINE = CommandPipeline()

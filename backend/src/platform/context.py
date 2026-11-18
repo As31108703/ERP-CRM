@@ -14,6 +14,7 @@ from src.core.problem import Problem
 
 if TYPE_CHECKING:
     from src.modules.auth.entity import AccountRow, AuthSessionRow
+    from src.platform.integrations.apikeys import ApiKeyRow
 
 
 def _tz() -> Column:  # type: ignore[type-arg]
@@ -83,7 +84,10 @@ class CommandContext:
     正式模式：`session_row` 為 None；身分是 `account`／`auth_session`，`workspace` 是請求
     `X-Company-Id` 指定、且帳號有權存取的公司，`roles` 是每次請求重新計算的有效角色，
     以記帳士身分進入時 `firm_id` 是事務所。
-    系統身分（`actor_kind="system"`）：沒有帳號與工作階段，`workspace` 是工作所屬的公司。"""
+    系統身分（`actor_kind="system"`）：沒有帳號與工作階段，`workspace` 是工作所屬的公司。
+    API 金鑰身分（`actor_kind="api_key"`，`pipeline.run_api_key`／`api_key_read`）：沒有帳號與
+    工作階段，`workspace` 是金鑰所屬的公司（模擬模式是沙盒金鑰的工作區），`api_key_id`／
+    `api_key` 是這把金鑰。"""
 
     db: Session
     session_row: WorkspaceSessionRow | None
@@ -103,6 +107,12 @@ class CommandContext:
     # 這時 `account` 為 None，`on_behalf_of_account_id` 是觸發工作的人（排程觸發時為 None）
     actor_kind: str = "account"
     on_behalf_of_account_id: uuid.UUID | None = None
+    # API 金鑰身分（`actor_kind="api_key"`）：呼叫的金鑰；其他身分為 None
+    api_key_id: uuid.UUID | None = None
+    api_key: "ApiKeyRow | None" = None
+    # 只在第一次執行時回給客戶端一次的值（例如新建金鑰的原文，`{"key": …}`）：放在寫入回應的
+    # `reveal`，不寫入收據、history 與稽核；重送（replayed）時沒有
+    reveal: dict[str, str] | None = None
 
     @property
     def workspace_id(self) -> str:

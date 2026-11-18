@@ -457,10 +457,12 @@ export interface FirmClientsPaging {
 export interface AuditEntry {
   at: string;
   actor: { id: string; display_name: string } | null;
-  /** `system` 為背景工作（`actor` 為 null）；舊版後端沒有這個欄位。 */
-  actor_kind?: "account" | "system";
+  /** `system` 為背景工作、`api_key` 為外部系統以 API 金鑰呼叫（兩者 `actor` 都是 null）；舊版後端沒有這個欄位。 */
+  actor_kind?: "account" | "system" | "api_key";
   /** 系統身分代表的帳號（例如上傳檔案的人）。 */
   on_behalf_of?: { id: string; display_name: string } | null;
+  /** API 金鑰身分的金鑰（金鑰名稱是句子的主詞）。 */
+  api_key?: { id: string; name: string } | null;
   firm: { id: string; name: string | null } | null;
   event: string;
   event_kind: string | null;
