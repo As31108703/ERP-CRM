@@ -8,8 +8,8 @@ import { LOG_API, playOk } from "./logisticsApi";
  * 刷單號（`POST /api/v1/logistics/scan {order_barcode, tracking_barcode, carrier}`，`logistics:write`）：
  * 先刷訂單或出貨單條碼（Enter 跳到下一格），再刷託運單條碼（Enter 送出）。成功時綠色閃示、播放提示音
  * （瀏覽器不允許時靜默）、清空並回到第一格；失敗時大字顯示後端的訊息（例如「這張託運單號已經用在訂單
- * A123」），輸入保留，焦點回到託運單號那一格方便重刷。上一張還在送出時又按 Enter：顯示「處理中…」並記下，
- * 上一張成功後如果兩格已經刷好新的條碼就接著送出（失敗時不自動重送）。手機 390px 寬也不需要左右捲動。
+ * A123」），輸入保留，焦點回到託運單號那一格方便重刷。送出期間兩格都是唯讀（掃描器打進來的字不會接在
+ * 原本的條碼後面），這時按 Enter 只顯示「處理中…」，不會自動再送。手機 390px 寬也不需要左右捲動。
  */
 const props = defineProps<{ carrier: string; carrierLabel: string }>();
 const emit = defineEmits<{ attached: []; close: [] }>();
@@ -22,7 +22,9 @@ const second = ref<HTMLInputElement | null>(null);
 const error = ref("");
 const ok = ref("");
 const flash = ref(false);
-/** 送出中又按了 Enter（掃描器很快）：完成後再處理一次。 */
+/** 送出中（兩格唯讀）。 */
+const sending = ref(false);
+/** 送出中又按了 Enter：只提示處理中，不自動重送。 */
 const queued = ref(false);
 let flashTimer: ReturnType<typeof setTimeout> | null = null;
 const FLASH_MS = 900;
@@ -33,7 +35,7 @@ function next(): void {
 }
 
 async function submit(): Promise<void> {
-  if (store.busy) {
+  if (sending.value || store.busy) {
     queued.value = true;
     return;
   }
@@ -49,9 +51,14 @@ async function submit(): Promise<void> {
   }
   error.value = "";
   ok.value = "";
-  const res = await store.run("POST", LOG_API.scan, { order_barcode: order, tracking_barcode: tracking, carrier: props.carrier }, { localError: true });
-  const again = queued.value;
-  queued.value = false;
+  sending.value = true;
+  let res: unknown = null;
+  try {
+    res = await store.run("POST", LOG_API.scan, { order_barcode: order, tracking_barcode: tracking, carrier: props.carrier }, { localError: true });
+  } finally {
+    sending.value = false;
+    queued.value = false;
+  }
   if (res === null) {
     error.value = store.lastError ? erpErrorMessage(store.lastError) : store.error;
     await nextTick();
@@ -60,22 +67,14 @@ async function submit(): Promise<void> {
     return;
   }
   ok.value = `已帶回：${order} → ${tracking}`;
-  // 送出期間已經刷了新的條碼（不是剛剛送出的那一組）：保留，按過 Enter 的話接著送
-  const fresh = orderCode.value.trim() !== order || trackingCode.value.trim() !== tracking;
-  if (!fresh) {
-    orderCode.value = "";
-    trackingCode.value = "";
-  }
+  orderCode.value = "";
+  trackingCode.value = "";
   flash.value = true;
   if (flashTimer) clearTimeout(flashTimer);
   flashTimer = setTimeout(() => (flash.value = false), FLASH_MS);
   playOk();
   emit("attached");
   await nextTick();
-  if (fresh && again && orderCode.value.trim() && trackingCode.value.trim()) {
-    void submit();
-    return;
-  }
   first.value?.focus();
 }
 
@@ -104,6 +103,7 @@ onBeforeUnmount(() => {
           autocapitalize="characters"
           spellcheck="false"
           maxlength="100"
+          :readonly="sending"
           data-testid="scan-order"
           @keydown.enter.prevent="next"
         />
@@ -120,13 +120,14 @@ onBeforeUnmount(() => {
           autocapitalize="characters"
           spellcheck="false"
           maxlength="100"
+          :readonly="sending"
           data-testid="scan-tracking"
           @keydown.enter.prevent="submit"
         />
       </label>
       <button type="submit" class="btn btn--primary scan__submit" :disabled="store.busy" data-testid="scan-submit">送出</button>
     </form>
-    <p v-if="queued" class="scan__ok" role="status" data-testid="scan-busy">處理中…上一張送完會接著送出</p>
+    <p v-if="queued" class="scan__ok" role="status" data-testid="scan-busy">處理中…請等上一張完成再刷</p>
     <p v-if="error" class="scan__error" role="alert" data-testid="scan-error">{{ error }}</p>
     <p v-else-if="ok" class="scan__ok" role="status" data-testid="scan-ok">{{ ok }}</p>
   </section>

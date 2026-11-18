@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { LogConsignment } from "../src/api/types";
+import { printGroups } from "../src/modules/logistics/production/logisticsApi";
 import ImportWizard from "../src/modules/shared/production/ImportWizard.vue";
 import { bodyOf, callsTo, header, mountApp, PROD_HEALTH, resetClient, session, settle, stubApi } from "./authHarness";
 import { err } from "./erpDocHarness";
@@ -464,6 +466,21 @@ describe("shipping page", () => {
     expect(callsTo(fetchMock, `${API}/consignments?group=cvs`, "GET")).toHaveLength(reads);
   });
 
+  it("print groups split at 100 per carrier and service", () => {
+    const family = Array.from({ length: 205 }, (_, i) => consignment(`f${i}`) as unknown as LogConsignment);
+    const seven = consignment("s1", { carrier: "cvs_711", carrier_label: "7-ELEVEN（後端）" }) as unknown as LogConsignment;
+    const groups = printGroups([...family.slice(0, 150), seven, ...family.slice(150)]);
+    expect(groups.map((g) => [g.key, g.ids.length])).toEqual([
+      ["cvs_family-cvs_c2c", 100],
+      ["cvs_family-cvs_c2c-2", 100],
+      ["cvs_family-cvs_c2c-3", 5],
+      ["cvs_711-cvs_c2c", 1],
+    ]);
+    expect(groups[1].title).toBe("全家（後端）・超商取貨（店到店）（後端）（第 2 批）");
+    expect(groups[3].title).toBe("7-ELEVEN（後端）・超商取貨（店到店）（後端）");
+    expect(groups.slice(0, 3).flatMap((g) => g.ids)).toEqual(family.map((c) => c.id));
+  });
+
   it("created consignments can be printed later from the list", async () => {
     const fetchMock = stubApi(
       base({
@@ -582,38 +599,60 @@ describe("shipping page", () => {
     expect(play).toHaveBeenCalledTimes(1);
   });
 
-  it("scan mode queues an Enter pressed while sending", async () => {
+  it("scan input during a request is ignored and never resent", async () => {
     vi.stubGlobal("Audio", class { play() { return Promise.resolve(); } });
     let release: (() => void) | null = null;
     const fetchMock = stubApi(
       base({
         [`POST ${API}/scan`]: async (_url: string, init: RequestInit) => {
           const body = JSON.parse(String(init.body)) as Obj;
-          if (body.tracking_barcode === "T-1") await hold(new Promise<void>((r) => (release = r)));
+          if (body.tracking_barcode === "TRK1") await hold(new Promise<void>((r) => (release = r)));
           return json(200, receipt(String(body.tracking_barcode)));
         },
       }),
     );
+    /** 鍵盤式掃描器：逐字打進目前焦點所在的欄位（唯讀時瀏覽器不收），最後按 Enter。 */
+    function scanner(text: string): void {
+      const el = document.activeElement as HTMLInputElement;
+      for (const ch of text) {
+        if (el.readOnly) continue;
+        el.value += ch;
+        el.dispatchEvent(new Event("input"));
+      }
+      el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    }
     await mountApp("/erp/logistics/shipping?tab=home");
     await click("[data-testid=home-scan]");
     choose("[data-testid=home-carrier]", "tcat");
     await settle();
-    typeInto(q("[data-testid=scan-order]"), "W0001");
-    typeInto(q("[data-testid=scan-tracking]"), "T-1");
-    enter("[data-testid=scan-tracking]");
-    await settleUntil(() => expect(release).not.toBeNull());
-    // 送出中刷了下一張並按 Enter：說明處理中，不丟掉
-    typeInto(q("[data-testid=scan-order]"), "W0002");
-    typeInto(q("[data-testid=scan-tracking]"), "T-2");
-    enter("[data-testid=scan-tracking]");
+    const first = q<HTMLInputElement>("[data-testid=scan-order]")!;
+    const second = q<HTMLInputElement>("[data-testid=scan-tracking]")!;
+    first.focus();
+    scanner("SO1");
     await settle();
+    expect(document.activeElement).toBe(second);
+    scanner("TRK1");
+    await settleUntil(() => expect(release).not.toBeNull());
+    // 送出中：兩格唯讀；焦點仍在託運單號那一格時又刷了下一張訂單，字不會接上去，Enter 只提示處理中
+    expect(first.readOnly).toBe(true);
+    expect(second.readOnly).toBe(true);
+    expect(document.activeElement).toBe(second);
+    scanner("SO2");
+    await settle();
+    expect(second.value).toBe("TRK1");
     expect(q("[data-testid=scan-busy]")?.textContent).toContain("處理中");
     release!();
-    await settleUntil(() => expect(callsTo(fetchMock, `${API}/scan`)).toHaveLength(2));
-    expect(bodyOf(callsTo(fetchMock, `${API}/scan`)[1])).toMatchObject({ order_barcode: "W0002", tracking_barcode: "T-2" });
-    await settleUntil(() => expect(q("[data-testid=scan-ok]")?.textContent).toContain("W0002 → T-2"));
+    await settleUntil(() => expect(q("[data-testid=scan-ok]")?.textContent).toContain("SO1 → TRK1"));
+    // 成功：送出的那一組清空、焦點回到第一格、提示消失；沒有自動再送
+    expect(first.value).toBe("");
+    expect(second.value).toBe("");
+    expect(first.readOnly).toBe(false);
+    expect(document.activeElement).toBe(first);
     expect(q("[data-testid=scan-busy]")).toBeNull();
-    expect(q<HTMLInputElement>("[data-testid=scan-order]")?.value).toBe("");
+    await settle();
+    const posts = callsTo(fetchMock, `${API}/scan`);
+    expect(posts).toHaveLength(1);
+    expect(bodyOf(posts[0])).toEqual({ order_barcode: "SO1", tracking_barcode: "TRK1", carrier: "tcat" });
   });
 
   it("scan mode stays quiet when audio is not allowed", async () => {

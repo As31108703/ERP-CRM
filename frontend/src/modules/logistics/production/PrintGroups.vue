@@ -37,7 +37,7 @@ async function print(key: string, ids: string[]): Promise<void> {
     >
       列印標籤：{{ g.title }}（{{ g.ids.length }} 張）
     </button>
-    <p v-if="groups.length > 1" class="ppage__meta logpr__note">不同超商或寄送方式的標籤要分開列印，每個按鈕各開一個分頁。</p>
+    <p v-if="groups.length > 1" class="ppage__meta logpr__note">不同超商或寄送方式的標籤要分開列印、一次最多 100 張，每個按鈕各開一個分頁。</p>
     <p v-if="error" class="ppage__error" role="alert" :data-testid="`${testid}-error`">{{ error }}</p>
   </div>
 </template>

@@ -155,19 +155,36 @@ export interface PrintGroup {
   ids: string[];
 }
 
-/** 依後端的 `carrier` + `service` 分組（名稱用後端的 `carrier_label`、`service_label`），保持原本的順序。 */
+/** 一次列印最多幾張（Task 15 列印的上限，與建立相同）。 */
+export const PRINT_MAX = 100;
+
+/**
+ * 依後端的 `carrier` + `service` 分組（名稱用後端的 `carrier_label`、`service_label`），保持原本的順序；
+ * 每組超過 100 張時再分成幾批（每批一個按鈕、一個分頁），第 2 批起的 `key` 加上 `-批次`。
+ */
 export function printGroups(items: LogConsignment[]): PrintGroup[] {
-  const groups = new Map<string, PrintGroup>();
+  const groups = new Map<string, { title: string; ids: string[] }>();
   for (const c of items) {
     const key = `${c.carrier}-${c.service}`;
     let g = groups.get(key);
     if (!g) {
-      g = { key, title: `${c.carrier_label}・${c.service_label}`, ids: [] };
+      g = { title: `${c.carrier_label}・${c.service_label}`, ids: [] };
       groups.set(key, g);
     }
     g.ids.push(c.id);
   }
-  return [...groups.values()];
+  const out: PrintGroup[] = [];
+  for (const [key, g] of groups) {
+    const batches = Math.ceil(g.ids.length / PRINT_MAX);
+    for (let i = 0; i < batches; i++) {
+      out.push({
+        key: i === 0 ? key : `${key}-${i + 1}`,
+        title: batches > 1 ? `${g.title}（第 ${i + 1} 批）` : g.title,
+        ids: g.ids.slice(i * PRINT_MAX, (i + 1) * PRINT_MAX),
+      });
+    }
+  }
+  return out;
 }
 
 let beepUri: string | null = null;
