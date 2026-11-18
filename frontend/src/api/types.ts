@@ -1864,6 +1864,8 @@ export interface EinvActions {
   issue_draft: boolean;
   refresh_draft: boolean;
   proof_pdf: boolean;
+  /** 作廢或註銷的送出工作已停止重試：可以重新送出（`POST …/invoices/{id}/retry-void`）。 */
+  retry_void?: boolean;
 }
 
 export interface EinvAllowance {
@@ -1882,7 +1884,8 @@ export interface EinvAllowance {
   status_label: string;
   last_error: EinvError | null;
   row_version: number;
-  actions: { void: boolean; resolve_issue: boolean; resolve_void: boolean };
+  /** `retry_void`：折讓作廢的工作已停止重試（`POST …/allowances/{id}/retry-void`）。 */
+  actions: { void: boolean; resolve_issue: boolean; resolve_void: boolean; retry_void?: boolean };
 }
 
 export interface EinvVoidRecord {

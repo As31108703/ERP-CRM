@@ -18,6 +18,8 @@ import "./einvoice.css";
  * 提醒（`warnings`，例如自動作廢的 B2B 發票要聯絡買方 `b2b_contact_buyer`）與錯誤訊息照登；
  * 作廢紀錄有來源（例如銷貨退回自動作廢）時照登後端的 `source_label`。
  * 品項金額的欄名依發票種類寫明含稅或未稅（有統編的發票明細是未稅）。
+ * 作廢或註銷、折讓作廢的送出工作停住時，後端的 `actions.retry_void` 為 true 就顯示「重新送出作廢」
+ * （`POST …/retry-void {}`，帶 `If-Match-Record`）。
  * 動作失敗是 409／412（別人或背景工作剛改過這張發票）時重新讀取明細，拿到新的版本號與按鈕，錯誤訊息留著。
  */
 const route = useRoute();
@@ -59,13 +61,23 @@ async function done(message: string): Promise<void> {
   await load();
 }
 
-/** 不需要填資料的動作（重試、依最新撥款資料更新）直接送出。 */
-async function simple(verb: "retry" | "refresh-draft", label: string): Promise<void> {
+/** 不需要填資料的動作（重試、依最新撥款資料更新、重新送出作廢）直接送出。 */
+async function simple(verb: "retry" | "refresh-draft" | "retry-void", label: string): Promise<void> {
   const d = inv.value;
-  if (!d || store.busy) return;
+  if (!d) return;
+  await post(EINV_API.invoiceVerb(d.id, verb), d.row_version, label);
+}
+
+/** 重新送出折讓單的作廢（折讓單自己的版本號）。 */
+async function retryAllowanceVoid(a: EinvAllowance): Promise<void> {
+  await post(EINV_API.allowanceRetryVoid(a.id), a.row_version, `重新送出折讓單 ${a.allowance_number} 的作廢`);
+}
+
+async function post(path: string, version: number, label: string): Promise<void> {
+  if (store.busy) return;
   error.value = "";
   notice.value = "";
-  const res = await store.run("POST", EINV_API.invoiceVerb(d.id, verb), {}, { recordVersion: d.row_version, localError: true });
+  const res = await store.run("POST", path, {}, { recordVersion: version, localError: true });
   if (res === null) {
     const err = store.lastError;
     error.value = err ? erpErrorMessage(err) : store.error;
@@ -106,7 +118,7 @@ const when = taipeiTime;
 const amountHead = computed(() => (inv.value?.kind === "b2b" ? "金額（元，未稅）" : "金額（元，含稅）"));
 const anyAction = computed(() => {
   const a = inv.value?.actions;
-  return Boolean(a && (a.void.allowed || a.cancel_reissue.allowed || a.allowance.allowed || a.retry || a.fix || a.issue_draft || a.refresh_draft || a.proof_pdf));
+  return Boolean(a && (a.void.allowed || a.cancel_reissue.allowed || a.allowance.allowed || a.retry || a.retry_void || a.fix || a.issue_draft || a.refresh_draft || a.proof_pdf));
 });
 
 watch(id, () => {
@@ -196,6 +208,7 @@ onMounted(() => void load());
           <button v-if="inv.actions.issue_draft" type="button" class="btn btn--primary" :disabled="store.busy" data-testid="einv-action-issue-draft" @click="open('issue_draft')">確認開立</button>
           <button v-if="inv.actions.refresh_draft" type="button" class="btn btn--primary" :disabled="store.busy" data-testid="einv-action-refresh-draft" @click="simple('refresh-draft', '依最新撥款資料更新')">依最新撥款資料更新</button>
           <button v-if="inv.actions.retry" type="button" class="btn btn--primary" :disabled="store.busy" data-testid="einv-action-retry" @click="simple('retry', '重試')">重試</button>
+          <button v-if="inv.actions.retry_void" type="button" class="btn btn--primary" :disabled="store.busy" data-testid="einv-action-retry-void" @click="simple('retry-void', '重新送出作廢')">重新送出作廢</button>
           <button v-if="inv.actions.fix" type="button" class="btn btn--primary" :disabled="store.busy" data-testid="einv-action-fix" @click="open('fix')">修正</button>
           <button v-if="inv.actions.void.allowed" type="button" class="btn" :disabled="store.busy" data-testid="einv-action-void" @click="open('void')">作廢</button>
           <button v-if="inv.actions.allowance.allowed" type="button" class="btn" :disabled="store.busy" data-testid="einv-action-allowance" @click="open('allowance')">折讓</button>
@@ -235,6 +248,7 @@ onMounted(() => void load());
             <div class="ppage__actions">
               <button v-if="a.actions.resolve_issue" type="button" class="btn btn--sm btn--primary" :disabled="store.busy" :data-testid="`einv-allowance-resolve-${a.id}`" @click="open('resolve_issue', a)">確認是否已開立</button>
               <button v-if="a.actions.resolve_void" type="button" class="btn btn--sm btn--primary" :disabled="store.busy" :data-testid="`einv-allowance-resolve-void-${a.id}`" @click="open('resolve_void', a)">確認是否已作廢</button>
+              <button v-if="a.actions.retry_void" type="button" class="btn btn--sm btn--primary" :disabled="store.busy" :data-testid="`einv-allowance-retry-void-${a.id}`" @click="retryAllowanceVoid(a)">重新送出作廢</button>
               <button v-if="a.actions.void" type="button" class="btn btn--sm" :disabled="store.busy" :data-testid="`einv-allowance-void-${a.id}`" @click="open('allowance_void', a)">作廢折讓單</button>
             </div>
           </li>
