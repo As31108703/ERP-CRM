@@ -53,12 +53,13 @@
 - `POST /api/v1/einvoice/tracks {period, track, start_no, end_no}`（`einvoice.track.add`）：區間
   不對 422 `track_range_invalid`；加值中心退回 422 `track_rejected`；新增後同步該期。
 - `GET /api/v1/einvoice/tracks?period=` → `{items: [{period, period_label, track, start_no, end_no,
-  status, status_label, used_count, remaining, low, estimated_run_out}], synced_at, warnings,
-  actions: {sync, add}}`；沒給期別時是本期與下期。
+  status, status_label, usable, used_count, remaining, low, estimated_run_out, enough_for_period,
+  run_out_label}], synced_at, warnings, actions: {sync, add}}`；沒給期別時是本期與下期。
 - `POST /api/v1/einvoice/channel-modes {channel_account_id, invoice_mode, effective_from?}`
   （`einvoice.channel_mode.update`，只新增一列）→ `{result: 新列 id}`。
 - `GET /api/v1/einvoice/channel-modes` → `{items: [{channel_account_id, name, kind, kind_label,
-  mode, mode_label, responsibility, responsibility_label, issuer_label, options: [{mode, label}],
+  mode, mode_label, responsibility, responsibility_label, issuer_label, upcoming: {mode, mode_label,
+  effective_from} | null, options: [{mode, label}],
   history: [{mode, mode_label, effective_from, pending, set_by_name}], actions: {update}}]}`。
 - `GET /api/v1/einvoice/responsibility?channel_account_id=&at=` → `{responsibility,
   responsibility_label, issuer_label}`；`at` 預設現在；通路帳號不屬於本公司 404 `record_missing`。
@@ -86,7 +87,7 @@ from src.modules.einvoice import (
     voiding,
 )
 from src.modules.einvoice.entity import EinvoiceAllowanceRow, EinvoiceRow
-from src.modules.einvoice.periods import TAIPEI, taipei_date
+from src.modules.einvoice.periods import TAIPEI, as_taipei, taipei_date
 from src.platform import audit, commands
 from src.platform.commands import Command
 from src.platform.context import CommandContext
@@ -671,9 +672,7 @@ def _at(value: str) -> datetime:
         when = datetime.fromisoformat(value)
     except ValueError:
         raise _query_invalid() from None
-    if when.tzinfo is None or when.utcoffset() is None:
-        when = when.replace(tzinfo=TAIPEI)
-    return when
+    return as_taipei(when)
 
 
 @router.get("/responsibility")

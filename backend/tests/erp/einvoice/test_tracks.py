@@ -1,12 +1,26 @@
 """字軌（Task 9）：新增字軌區間的檢查、同步、剩餘號碼、號碼不足與預估用完日期。"""
 
-from datetime import timedelta
+from collections.abc import Iterator
+from datetime import date, timedelta
 
+import pytest
+from pydantic import SecretStr
 from sqlalchemy import Engine, text
 
+from src.config.settings import Settings
 from src.core import clock
 from src.modules.einvoice import tracks
-from src.modules.einvoice.periods import invoice_period, next_period, taipei_date
+from src.modules.einvoice.entity import EinvoiceTrackRow
+from src.modules.einvoice.periods import invoice_period, next_period, period_range, taipei_date
+from src.modules.einvoice.providers import factory
+from src.modules.einvoice.providers.ecpay.provider import EcpayProvider
+from src.modules.einvoice.providers.ecpay.stub import (
+    STUB_HASH_IV,
+    STUB_HASH_KEY,
+    STUB_MERCHANT_ID,
+    EcpayStub,
+)
+from src.platform import http
 from tests.erp.einvoice.helpers import EINV, EinvUser
 from tests.prod_helpers import error
 
@@ -135,14 +149,17 @@ def test_remaining_low_and_estimate(einv_owner: EinvUser, prod_engine: Engine):
     today = taipei_date(clock.utcnow())
     assert item["remaining"] == 90
     assert item["low"] is True
-    assert item["estimated_run_out"] == (today + timedelta(days=9)).isoformat()
+    run_out = today + timedelta(days=9)
+    if run_out <= period_range(period)[1]:
+        assert item["estimated_run_out"] == run_out.isoformat()
+        assert item["enough_for_period"] is False
+    else:  # 期末前 9 天內執行：晚於期末的預估不給日期
+        assert (item["estimated_run_out"], item["enough_for_period"]) == (None, True)
 
 
 def test_period_stat_rules():
-    """整期計算：停用的不算；下一期從期初起算；期別結束後沒有預估。"""
-    from datetime import date
-
-    from src.modules.einvoice.entity import EinvoiceTrackRow
+    """整期計算：只算使用中（或沒有狀態）的字軌；下一期從期初起算；期別結束後沒有預估；
+    預估晚於期末時為 null 並標示夠用到期末（修正回合 1 I-1、M-1）。"""
 
     def row(start: int, end: int, used: int, status: str | None = "in_use") -> EinvoiceTrackRow:
         return EinvoiceTrackRow(
@@ -150,12 +167,98 @@ def test_period_stat_rules():
             provider_status=status,
         )  # fmt: skip
 
-    rows = [row(0, 499, 480), row(500, 999, 0), row(1000, 1999, 0, "disabled")]
-    stat = tracks.period_stat("11512", rows, 140, date(2026, 11, 18))
-    assert (stat.total, stat.remaining, stat.low) == (1000, 520, False)
-    assert stat.estimated_run_out == date(2026, 11, 18) + timedelta(days=52)
-    future = tracks.period_stat("11602", [row(0, 999, 0)], 140, date(2026, 11, 18))
-    assert future.estimated_run_out == date(2027, 1, 1) + timedelta(days=100)
-    past = tracks.period_stat("11510", [row(0, 999, 0)], 140, date(2026, 11, 18))
-    assert past.estimated_run_out is None
-    assert tracks.period_stat("11512", [row(0, 999, 0)], 0, date(2026, 11, 18)).low is False
+    nov18 = date(2026, 11, 18)
+    not_usable = [
+        row(1000, 1999, 0, status)
+        for status in ("disabled", "authorized", "not_enabled", "paused", "pending_review")
+    ]
+    rows = [row(0, 499, 480), row(500, 999, 0, None), *not_usable]
+    stat = tracks.period_stat("11512", rows, 140, nov18)
+    assert (stat.total, stat.remaining, stat.low, stat.not_set) == (1000, 520, False, 2)
+    # 520 張、每天 10 張 → 1/9 才用完，晚於 12/31 期末
+    assert (stat.estimated_run_out, stat.enough_for_period) == (None, True)
+    assert tracks.run_out_label(stat) == "依最近 14 天的開立量，目前的字軌夠用到期末"
+    soon = tracks.period_stat("11512", [row(0, 999, 600)], 140, nov18)
+    assert (soon.estimated_run_out, soon.enough_for_period) == (date(2026, 12, 28), False)
+    assert tracks.run_out_label(soon) == "依最近 14 天的開立量，預估 12 月 28 日用完"
+    future = tracks.period_stat("11602", [row(0, 999, 600)], 140, nov18)
+    assert future.estimated_run_out == date(2027, 1, 1) + timedelta(days=40)
+    assert tracks.period_stat("11602", [row(0, 999, 0)], 140, nov18).enough_for_period is True
+    past = tracks.period_stat("11510", [row(0, 999, 0)], 140, nov18)
+    assert (past.estimated_run_out, past.enough_for_period) == (None, False)
+    assert tracks.period_stat("11512", [row(0, 999, 0)], 0, nov18).low is False
+    # 只有大平台授權、還沒設定的：沒有可用張數
+    only_authorized = tracks.period_stat("11512", [row(0, 999, 0, "authorized")], 140, nov18)
+    assert (only_authorized.total, only_authorized.estimated_run_out) == (0, None)
+
+
+@pytest.fixture
+def ecpay_stub(prod_settings: Settings) -> Iterator[EcpayStub]:
+    """正式模式的字軌改由綠界轉接器（替身）回答。"""
+    stub = EcpayStub()
+    stub.default_tracks = False
+    http.set_transport_for_tests(stub.transport())
+
+    def provider(_company_id: object, environment: str) -> EcpayProvider:
+        return EcpayProvider(
+            prod_settings,
+            environment=environment,  # type: ignore[arg-type]
+            merchant_id=STUB_MERCHANT_ID,
+            hash_key=SecretStr(STUB_HASH_KEY),
+            hash_iv=SecretStr(STUB_HASH_IV),
+        )
+
+    with factory.override(provider):
+        yield stub
+    http.set_transport_for_tests(None)
+
+
+def _step(o: EinvUser, key: str) -> bool:
+    [step] = [s for s in o.einv_settings()["steps"] if s["key"] == key]
+    return bool(step["done"])
+
+
+def test_ecpay_authorized_only_is_not_usable(einv_owner: EinvUser, ecpay_stub: EcpayStub):
+    """只在大平台授權給綠界、還沒在綠界設定字軌：不算有字軌，精靈的字軌步驟不算完成。"""
+    o = einv_owner
+    o.ready_einvoice(live=False)
+    period = _current_period()
+    ecpay_stub.add_gov_allocation(period, "AB", 12345600, 12345699)
+    assert o.post(f"{EINV}/tracks/sync", {}).status_code == 200
+    listing = _listing(o, period)
+    [item] = listing["items"]
+    assert (item["status"], item["usable"], item["remaining"]) == ("authorized", False, 100)
+    assert [w["code"] for w in listing["warnings"]] == ["track_missing", "track_not_set"]
+    not_set = listing["warnings"][1]["label"]
+    assert "財政部已配號，尚未在加值中心設定／啟用" in not_set
+    assert _step(o, "tracks") is False
+
+    # 在系統內新增（綠界新增後啟用）→ 使用中，步驟完成
+    res = o.post(
+        f"{EINV}/tracks",
+        {"period": period, "track": "AB", "start_no": 12345600, "end_no": 12345699},
+    )
+    assert res.status_code == 200, res.text
+    listing = _listing(o, period)
+    assert [(i["status"], i["usable"]) for i in listing["items"]] == [("in_use", True)]
+    assert listing["warnings"] == []
+    assert _step(o, "tracks") is True
+
+
+def test_ecpay_low_counts_only_enabled_range(einv_owner: EinvUser, ecpay_stub: EcpayStub):
+    """大平台配 1,000 張、只在綠界設定並啟用前 50 張且用掉 46 張（剩 4 張，少於一成）：號碼不足
+    要提醒；沒設定的 950 張不算。"""
+    o = einv_owner
+    o.ready_einvoice(live=False)
+    period = _current_period()
+    ecpay_stub.add_gov_allocation(period, "AB", 12345000, 12345999)
+    ecpay_stub.add_track_setting(period, "AB", 12345000, 12345049, used=46)
+    assert o.post(f"{EINV}/tracks/sync", {}).status_code == 200
+    listing = _listing(o, period)
+    by_start = {i["start_no"]: i for i in listing["items"]}
+    assert (by_start[12345000]["status"], by_start[12345000]["remaining"]) == ("in_use", 4)
+    assert by_start[12345050]["status"] == "authorized"
+    assert all(i["low"] for i in listing["items"])
+    assert [w["code"] for w in listing["warnings"]] == ["track_low", "track_not_set"]
+    assert "只剩 4 張" in listing["warnings"][0]["label"]
+    assert _step(o, "tracks") is True

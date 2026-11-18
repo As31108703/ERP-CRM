@@ -11,8 +11,12 @@
   沒有任何一列時用該通路種類的預設模式；改設定以生效時間區分訂單，不回溯。
 - `update`（`einvoice.channel_mode.update`）：只新增一列。通路帳號不屬於本公司 404
   `record_missing`；模式不屬於該通路種類 422 `channel_mode_invalid`；生效時間早於現在 5 分鐘以上
-  422 `channel_mode_invalid`；沒給生效時間時是現在。不帶時區的生效時間視為臺灣時間。
-- `listing`：每個未封存的通路帳號目前的模式、可選的模式與設定紀錄（新的在前，含尚未生效的）。
+  422 `channel_mode_invalid`；沒給生效時間時是現在。
+- `listing`：每個未封存的通路帳號目前的模式、下一次排定的變更（`upcoming`）、可選的模式與設定
+  紀錄（新的在前，含尚未生效的）。新設定生效後還有排定的變更時，寫入回應帶提醒
+  `channel_mode_scheduled`（修正回合 1 M-3）。
+- 不帶時區的時間一律視為臺灣時間（`periods.as_taipei`，HTTP 與 Python 介面共用）。公司沒有啟用
+  電子發票模組時 `responsibility` 一律 `merchant`（裁定 T9-c8）。
 - `issuer_label`：`platform`、`platform_periodic` 為「由{平台}開立，不需要你開」，
   `merchant` 為 None。
 """
@@ -27,7 +31,7 @@ from sqlmodel import Session, select
 from src.core import clock
 from src.core.problem import Problem
 from src.modules.einvoice.entity import EinvoiceChannelModeRow
-from src.modules.einvoice.periods import TAIPEI
+from src.modules.einvoice.periods import TAIPEI, as_taipei
 from src.modules.einvoice.platforms import platform_name
 from src.modules.erp.common import routes
 from src.modules.erp.sales.channel_entity import ChannelAccountRow
@@ -62,6 +66,7 @@ RESPONSIBILITY_LABELS: dict[str, str] = {
     "platform": "由平台開立",
     "platform_periodic": "由平台開立，你定期開一張給平台",
 }
+MODULE = "einvoice"
 UPDATE = "einvoice.channel_mode.update"
 TARGET = "einvoice_channel_mode"
 # 生效時間可以比現在早一點（畫面送出前的時間差），超過就是回溯
@@ -101,8 +106,7 @@ def _require_account(
 
 
 def _mode_for(db: Session, account: ChannelAccountRow, at: datetime) -> str:
-    if at.tzinfo is None or at.utcoffset() is None:
-        raise ValueError("mode_at() 需要帶時區的 datetime")
+    at = as_taipei(at)
     mode = db.execute(
         select(EinvoiceChannelModeRow.invoice_mode)
         .where(
@@ -119,6 +123,35 @@ def _mode_for(db: Session, account: ChannelAccountRow, at: datetime) -> str:
     return mode if mode is not None else DEFAULT_MODE[account.kind]
 
 
+def upcoming(
+    db: Session, account: ChannelAccountRow, after: datetime
+) -> EinvoiceChannelModeRow | None:
+    """`after` 之後下一次換模式的設定列（生效時間最早；同一個生效時間以最後設定的為準）。"""
+    return db.execute(
+        select(EinvoiceChannelModeRow)
+        .where(
+            EinvoiceChannelModeRow.company_id == account.company_id,
+            EinvoiceChannelModeRow.channel_account_id == account.id,
+            EinvoiceChannelModeRow.effective_from > as_taipei(after),  # type: ignore[operator]
+        )
+        .order_by(
+            EinvoiceChannelModeRow.effective_from,  # type: ignore[arg-type]
+            EinvoiceChannelModeRow.created_at.desc(),  # type: ignore[attr-defined]
+        )
+        .limit(1)
+    ).scalar_one_or_none()
+
+
+def _upcoming_out(row: EinvoiceChannelModeRow | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    return {
+        "mode": row.invoice_mode,
+        "mode_label": MODE_LABELS.get(row.invoice_mode, row.invoice_mode),
+        "effective_from": clock.iso(row.effective_from),
+    }
+
+
 def mode_at(db: Session, company_id: uuid.UUID, channel_account_id: uuid.UUID, at: datetime) -> str:
     """`at` 當時生效的發票模式；通路帳號不屬於這家公司時拋出 LookupError。"""
     account = channel_account(db, company_id, channel_account_id)
@@ -132,10 +165,18 @@ def responsibility_of(kind: str, mode: str) -> Responsibility:
 
 
 def responsibility(
-    db: Session, company_id: uuid.UUID, channel_account_id: uuid.UUID, at: datetime
+    db: Session,
+    company_id: uuid.UUID,
+    channel_account_id: uuid.UUID,
+    at: datetime,
+    *,
+    einvoice_enabled: bool = True,
 ) -> Responsibility:
-    """`api.responsibility` 的實作；通路帳號不屬於本公司 404 `record_missing`。"""
+    """`api.responsibility` 的實作；通路帳號不屬於本公司 404 `record_missing`。公司沒有啟用
+    電子發票模組時一律 `merchant`（§5.8；裁定 T9-c8），不看模式設定。"""
     account = _require_account(db, company_id, channel_account_id)
+    if not einvoice_enabled:
+        return "merchant"
     return responsibility_of(account.kind, _mode_for(db, account, at))
 
 
@@ -167,8 +208,7 @@ def _effective_from(value: object, now: datetime) -> datetime:
         parsed = datetime.fromisoformat(value)
     except ValueError:
         raise _invalid("生效時間格式不正確") from None
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        parsed = parsed.replace(tzinfo=TAIPEI)
+    parsed = as_taipei(parsed)
     if parsed < now - BACKDATE_TOLERANCE:
         raise Problem(422, "channel_mode_invalid", MSG_NOT_RETROACTIVE)
     return parsed
@@ -191,6 +231,7 @@ def update(ctx: CommandContext, body: dict[str, Any]) -> str:
     if not isinstance(mode, str) or mode not in MODES[account.kind]:
         raise Problem(422, "channel_mode_invalid", MSG_MODE)
     effective = _effective_from(body.get("effective_from"), ctx.now)
+    scheduled = upcoming(ctx.db, account, max(effective, ctx.now))
     row = EinvoiceChannelModeRow(
         company_id=company_id,
         channel_account_id=account.id,
@@ -211,6 +252,19 @@ def update(ctx: CommandContext, body: dict[str, Any]) -> str:
             "effective_from": clock.iso(effective),
         },
     )
+    if scheduled is not None:
+        # 新設定生效後還有一個已排定的變更（§5.8：以生效時間最新且不晚於訂單時間的一列為準），
+        # 那個時間起仍會換成排定的模式（修正回合 1 M-3）
+        when = scheduled.effective_from.astimezone(TAIPEI)
+        ctx.warnings.append(
+            {
+                "code": "channel_mode_scheduled",
+                "label": f"已排定 {when:%Y-%m-%d %H:%M} 起改為「"
+                f"{MODE_LABELS.get(scheduled.invoice_mode, scheduled.invoice_mode)}」，"
+                "那時仍會切換；要取消已排定的變更，請以同一個生效時間設定一次",
+                "upcoming": _upcoming_out(scheduled),
+            }
+        )
     return str(row.id)
 
 
@@ -267,6 +321,7 @@ def listing(ctx: CommandContext) -> dict[str, Any]:
                 "issuer_label": issuer_label(
                     value, platform_name(account.kind, account.display_name)
                 ),
+                "upcoming": _upcoming_out(upcoming(ctx.db, account, ctx.now)),
                 "options": [{"mode": m, "label": MODE_LABELS[m]} for m in MODES[account.kind]],
                 "history": [
                     {

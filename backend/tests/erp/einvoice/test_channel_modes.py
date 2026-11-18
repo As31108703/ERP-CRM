@@ -212,3 +212,72 @@ def test_momo_order_not_invoiced(
     res = _responsibility(o, momo, placed)
     assert res["responsibility"] == "platform_periodic"
     assert res["issuer_label"] == "由momo開立，不需要你開"
+
+
+def test_upcoming_naive_time_and_module_disabled(
+    einv_owner: EinvUser,
+    prod_engine: Engine,
+    prod_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """修正回合 1：清單列出下一次排定的變更（M-3）；Python 介面不帶時區的時間視為臺灣時間
+    （M-2）；公司沒有啟用電子發票模組時一律 merchant（裁定 T9-c8）。"""
+    o = einv_owner
+    clk = PinnedClock(monkeypatch, NOV20)
+    o.login()
+    company = o.ready_einvoice()
+    shopee = _channel(o, "shopee")
+    momo = _channel(o, "momo_store")
+    dec1 = datetime(2026, 12, 1, 0, 0, tzinfo=TAIPEI)
+    assert _set_mode(o, shopee, "shopee_collect_and_remit", dec1).status_code == 200
+    by_id = {i["channel_account_id"]: i for i in o.ok(o.get(f"{EINV}/channel-modes"))["items"]}
+    assert by_id[shopee]["mode"] == "self_issue"
+    assert by_id[shopee]["upcoming"] == {
+        "mode": "shopee_collect_and_remit",
+        "mode_label": channel_modes.MODE_LABELS["shopee_collect_and_remit"],
+        "effective_from": "2026-11-30T16:00:00.000Z",
+    }
+    assert by_id[momo]["upcoming"] is None
+
+    # 立即改回自行開立：已排定的 12/1 變更仍會生效，回應提醒怎麼取消
+    res = _set_mode(o, shopee, "self_issue")
+    assert res.status_code == 200, res.text
+    [warning] = res.json()["warnings"]
+    assert warning["code"] == "channel_mode_scheduled"
+    assert "2026-12-01 00:00" in warning["label"]
+    assert warning["upcoming"]["mode"] == "shopee_collect_and_remit"
+    # 以同一個生效時間設定一次就取消了排定的變更（同一個生效時間以後設定的為準）
+    clk.set(NOV20 + timedelta(minutes=1), o)
+    res = _set_mode(o, shopee, "self_issue", dec1)
+    assert res.status_code == 200 and res.json()["warnings"] == []
+    [item] = [
+        i
+        for i in o.ok(o.get(f"{EINV}/channel-modes"))["items"]
+        if i["channel_account_id"] == shopee
+    ]
+    assert item["upcoming"]["mode"] == "self_issue"
+    assert _responsibility(o, shopee, dec1 + timedelta(days=1))["responsibility"] == "merchant"
+
+    with erp_ctx(prod_engine, prod_settings, company) as ctx:
+        # 不帶時區：臺灣時間 11/30 23:00 與 12/1 00:00
+        assert api.responsibility(ctx, uuid.UUID(momo), datetime(2026, 11, 30, 23)) == (
+            "platform_periodic"
+        )
+        assert channel_modes.mode_at(
+            ctx.db, ctx.require_workspace().id, uuid.UUID(shopee), datetime(2026, 11, 30, 23)
+        ) == ("self_issue")
+    # HTTP 的 at 不帶時區同樣是臺灣時間
+    path = f"{EINV}/responsibility?channel_account_id={momo}&at=2026-11-30T23:00:00"
+    assert o.ok(o.get(path))["responsibility"] == "platform_periodic"
+
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE workspace SET modules = array_remove(modules, 'einvoice') WHERE id = :c"),
+            {"c": company},
+        )
+    with erp_ctx(prod_engine, prod_settings, company) as ctx:
+        assert api.responsibility(ctx, uuid.UUID(momo), dec1) == "merchant"
+        # 別家公司的通路帳號仍是 404
+        with pytest.raises(Problem) as caught:
+            api.responsibility(ctx, uuid.uuid4(), dec1)
+        assert caught.value.code == "record_missing"

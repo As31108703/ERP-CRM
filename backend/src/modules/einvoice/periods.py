@@ -30,6 +30,13 @@ def taipei_date(dt: datetime) -> date:
     return dt.astimezone(TAIPEI).date()
 
 
+def as_taipei(dt: datetime) -> datetime:
+    """不帶時區的時間視為臺灣時間；帶時區的原樣回傳（通路責任的 `at`、生效時間共用）。"""
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return dt.replace(tzinfo=TAIPEI)
+    return dt
+
+
 def invoice_period(d: date) -> str:
     """日期所屬的發票期別（民國年＋雙數月）。"""
     return f"{d.year - ROC_OFFSET:03d}{d.month + d.month % 2:02d}"

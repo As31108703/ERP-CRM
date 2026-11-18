@@ -12,11 +12,16 @@
   為一組，§10 F10），通過後 `add_track`（可以安全重送）再同步該期。加值中心退回 422
   `track_rejected`，其他錯誤 502 `provider_error`；訊息都已遮蔽金鑰。
 - `listing`：`{items, synced_at, warnings, actions}`。每列 `remaining = end − start + 1 − used`；
-  `low` 與 `estimated_run_out` 以**整期**計算（同一期的每一段都相同，因為號碼不足是整期的事）：
-  - `low`：該期可用字軌的剩餘張數少於該期總張數的 10%；停用、審核不通過與 `absent` 的不算；
+  `low` 與 `estimated_run_out` 以**整期**計算（同一期的每一段都相同，因為號碼不足是整期的事），
+  而且只算現在就能開立的字軌（`entity.track_usable`：使用中或沒有狀態；大平台已授權但還沒設定、
+  未啟用、暫停、審核中、停用的都不算，修正回合 1 I-1）：
+  - `low`：該期能開立的剩餘張數少於該期能開立總張數的 10%；
   - `estimated_run_out`：最近 14 天系統開出的發票（不含撤回、外部登錄）的每日平均張數推估
     該期剩餘號碼用完的日期（`max(今天, 期初) + ceil(剩餘 ÷ 每日平均)`）；沒有開立紀錄或該期
-    已經結束時為 null。
+    已經結束時為 null；晚於期末時為 null 並以 `enough_for_period: true` 表示夠用到期末
+    （`run_out_label` 是畫面的一句話）。
+  - 提醒：本期沒有能開立的字軌 `track_missing`、號碼不足 `track_low`、大平台已配號但還沒在
+    加值中心設定或啟用 `track_not_set`。
 """
 
 import re
@@ -31,7 +36,12 @@ from sqlmodel import Session, select
 from src.config.settings import Settings
 from src.core import clock
 from src.core.problem import Problem
-from src.modules.einvoice.entity import TRACK_ABSENT, EinvoiceRow, EinvoiceTrackRow
+from src.modules.einvoice.entity import (
+    TRACK_ABSENT,
+    EinvoiceRow,
+    EinvoiceTrackRow,
+    track_usable,
+)
 from src.modules.einvoice.periods import (
     invoice_period,
     is_period,
@@ -63,8 +73,8 @@ GROUP = 50
 NUMBER_MAX = 99_999_999
 RATE_DAYS = 14
 LOW_PERCENT = 10
-# 不能再開立的字軌：不算進總張數與剩餘張數
-UNUSABLE = frozenset({"disabled", "review_rejected", TRACK_ABSENT})
+# 大平台已配號、還沒在加值中心設定（authorized）或還沒啟用（not_enabled）：提醒去設定
+NOT_SET = frozenset({"authorized", "not_enabled"})
 STATUS_LABELS: dict[str, str] = {
     "in_use": "使用中",
     "not_enabled": "已設定、尚未啟用",
@@ -269,21 +279,39 @@ class PeriodStat:
     remaining: int
     low: bool
     estimated_run_out: date | None
+    # 依目前的開立量，該期能開立的字軌夠用到期末（這時 `estimated_run_out` 為 None）
+    enough_for_period: bool
+    # 大平台已配號、還沒在加值中心設定或啟用的段數
+    not_set: int
 
 
 def period_stat(
     period: str, rows: list[EinvoiceTrackRow], issued_recent: int, today: date
 ) -> PeriodStat:
-    usable = [r for r in rows if r.provider_status not in UNUSABLE]
+    usable = [r for r in rows if track_usable(r.provider_status)]
     total = sum(r.end_no - r.start_no + 1 for r in usable)
     remaining = sum(remaining_of(r) for r in usable)
     low = total > 0 and remaining * 100 < total * LOW_PERCENT
+    not_set = sum(1 for r in rows if r.provider_status in NOT_SET)
     first, last = period_range(period)
     estimate: date | None = None
+    enough = False
     if issued_recent > 0 and last >= today and total > 0:
         days = -(-remaining * RATE_DAYS // issued_recent)  # 無條件進位
         estimate = max(today, first) + timedelta(days=days)
-    return PeriodStat(total, remaining, low, estimate)
+        if estimate > last:
+            # 字軌號碼只在該期有效：期末以後才用完，就是這一期夠用
+            estimate, enough = None, True
+    return PeriodStat(total, remaining, low, estimate, enough, not_set)
+
+
+def run_out_label(stat: PeriodStat) -> str | None:
+    if stat.estimated_run_out is not None:
+        day = stat.estimated_run_out
+        return f"依最近 14 天的開立量，預估 {day.month} 月 {day.day} 日用完"
+    if stat.enough_for_period:
+        return "依最近 14 天的開立量，目前的字軌夠用到期末"
+    return None
 
 
 def listing(ctx: CommandContext, period: str | None) -> dict[str, Any]:
@@ -320,6 +348,7 @@ def listing(ctx: CommandContext, period: str | None) -> dict[str, Any]:
             "end_no": r.end_no,
             "status": r.provider_status,
             "status_label": STATUS_LABELS.get(r.provider_status or "", r.provider_status),
+            "usable": track_usable(r.provider_status),
             "used_count": r.used_count,
             "remaining": remaining_of(r),
             "low": stats[r.period].low,
@@ -328,6 +357,8 @@ def listing(ctx: CommandContext, period: str | None) -> dict[str, Any]:
                 if stats[r.period].estimated_run_out is not None
                 else None
             ),
+            "enough_for_period": stats[r.period].enough_for_period,
+            "run_out_label": run_out_label(stats[r.period]),
         }
         for r in rows
     ]
@@ -366,6 +397,15 @@ def _warnings(
                     "period": p,
                     "label": f"{period_label(p)}的字軌只剩 {stat.remaining} 張，少於一成；"
                     "請向國稅局申請增加配號，取號後在這裡新增字軌區間",
+                }
+            )
+        if stat.not_set:
+            out.append(
+                {
+                    "code": "track_not_set",
+                    "period": p,
+                    "label": f"{period_label(p)}有 {stat.not_set} 段字軌財政部已配號，"
+                    "尚未在加值中心設定／啟用，還不能開立；請按「新增字軌區間」設定",
                 }
             )
     return out

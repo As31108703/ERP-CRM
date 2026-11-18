@@ -9,7 +9,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import BigInteger, Column, Numeric
+from sqlalchemy import BigInteger, Column, Numeric, or_
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlmodel import Field, SQLModel
 
@@ -85,6 +85,20 @@ class EinvoiceSettingRow(SQLModel, table=True):
 # 字軌的 `provider_status`：最近一次同步時加值中心沒有列出這一段（字軌不能刪除，以狀態標記；
 # 畫面與號碼統計都略過）。其他值是轉接器的狀態代碼（`TrackRange.status`）。
 TRACK_ABSENT = "absent"
+# 現在就能開立的字軌（白名單，修正回合 1 I-1）：加值中心回「使用中」，或沒有狀態（模擬加值中心與
+# 舊資料）。大平台已授權但還沒設定（`authorized`）、未啟用、暫停、審核中的都還不能開立。
+TRACK_IN_USE = "in_use"
+
+
+def track_usable(status: str | None) -> bool:
+    """這一段字軌現在能不能開立（號碼統計與設定精靈的「字軌」步驟共用）。"""
+    return status is None or status == TRACK_IN_USE
+
+
+def track_usable_clause() -> Any:
+    """`track_usable` 的 SQL 條件。"""
+    column = EinvoiceTrackRow.provider_status
+    return or_(column.is_(None), column == TRACK_IN_USE)  # type: ignore[union-attr]
 
 
 class EinvoiceTrackRow(SQLModel, table=True):

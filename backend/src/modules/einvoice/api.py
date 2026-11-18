@@ -10,7 +10,8 @@
 - `by_source(db, company_id, source_kind, source_id)`：一張來源單據的所有發票狀態。
 - `responsibility(ctx, channel_account_id, at) -> Responsibility`（藍圖 #37，Task 9）：通路帳號在
   `at` 當時由誰開發票（規則見 `channel_modes`）；子專案 5 建立通路訂單前呼叫，結果填進子專案 2
-  訂單的 `invoice_by`。通路帳號不屬於本公司 404 `record_missing`。
+  訂單的 `invoice_by`。通路帳號不屬於本公司 404 `record_missing`；公司沒有啟用電子發票模組時一律
+  `merchant`（§5.8，裁定 T9-c8）；不帶時區的 `at` 視為臺灣時間。
 """
 
 import uuid
@@ -163,6 +164,13 @@ def by_source(
 def responsibility(
     ctx: CommandContext, channel_account_id: uuid.UUID, at: datetime
 ) -> Responsibility:
-    """通路帳號在 `at` 當時的發票責任；通路帳號不屬於本公司 404 `record_missing`。"""
-    company_id = ctx.require_workspace().id
-    return channel_modes.responsibility(ctx.db, company_id, channel_account_id, at)
+    """通路帳號在 `at` 當時的發票責任；通路帳號不屬於本公司 404 `record_missing`。
+    公司沒有啟用電子發票模組時一律 `merchant`（裁定 T9-c8）；不帶時區的 `at` 視為臺灣時間。"""
+    company = ctx.require_workspace()
+    return channel_modes.responsibility(
+        ctx.db,
+        company.id,
+        channel_account_id,
+        at,
+        einvoice_enabled=channel_modes.MODULE in company.modules,
+    )
