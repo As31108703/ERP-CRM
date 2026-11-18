@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
+import { ApiError } from "../../../api/client";
 import type { ItemOut } from "../../../api/types";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import { usePermissions } from "../../company/production";
@@ -9,12 +10,15 @@ import { CHN_API, fetchOrder, searchItems } from "./channelsApi";
 /**
  * 一張平台訂單的待處理動作（`channels:write`）：「重新比對」（`channel_order.rematch`）與「我已處理」
  * （`channel_order.resolve {note}`，說明必填）。兩個都帶訂單的 `row_version`（`If-Match-Record`）；
- * 清單沒有版本號時，按下去才讀一次詳情取得。哪一個適用由後端的「怎麼修」說明，前端不依代碼分類。
+ * 清單沒有版本號時，按下去才讀一次詳情取得；詳情的待處理代碼或更新時間和畫面上的不同（訂單在這之間變了），
+ * 就不送出，通知父元件重新讀取（避免把使用者沒看過的另一項待處理標記成已處理）。送出後遇到 409／412
+ * （版本不符）也通知父元件重新讀取。哪一個適用由後端的「怎麼修」說明，前端不依代碼分類。
  * 貨號問題（`sku_*`）另有「用品名搜尋本系統商品」的輔助框：只呼叫商品查詢（GET），只提供
  * 「複製商品編號」，不送出任何對應。
  */
-const props = defineProps<{ orderId: string; attention: string; rowVersion?: number; name?: string }>();
-const emit = defineEmits<{ done: [message: string] }>();
+const props = defineProps<{ orderId: string; attention: string; rowVersion?: number; updatedAt?: string; name?: string }>();
+const emit = defineEmits<{ done: [message: string]; stale: [message: string] }>();
+const CHANGED = "這筆訂單剛有更新，已重新讀取，請再看一次。";
 const store = useWorkspaceStore();
 const { can } = usePermissions();
 
@@ -25,7 +29,12 @@ const note = ref("");
 async function version(): Promise<number | null> {
   if (props.rowVersion !== undefined) return props.rowVersion;
   try {
-    return (await fetchOrder(props.orderId)).row_version;
+    const fresh = await fetchOrder(props.orderId);
+    if (fresh.attention !== props.attention || (props.updatedAt !== undefined && fresh.updated_at !== props.updatedAt)) {
+      emit("stale", CHANGED);
+      return null;
+    }
+    return fresh.row_version;
   } catch (err) {
     error.value = erpErrorMessage(err);
     return null;
@@ -39,7 +48,9 @@ async function send(path: string, body: Record<string, unknown>, done: string): 
   if (v === null) return;
   const res = await store.run("POST", path, body, { recordVersion: v, localError: true });
   if (res === null) {
-    error.value = store.lastError ? erpErrorMessage(store.lastError) : store.error;
+    const err = store.lastError;
+    error.value = err ? erpErrorMessage(err) : store.error;
+    if (err instanceof ApiError && (err.status === 409 || err.status === 412)) emit("stale", "");
     return;
   }
   resolving.value = false;

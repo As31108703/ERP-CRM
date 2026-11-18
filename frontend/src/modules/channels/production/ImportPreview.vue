@@ -20,7 +20,6 @@ const store = useWorkspaceStore();
 
 const summary = ref<ChnImportSummary | null>(null);
 const error = ref("");
-const notice = ref("");
 let timer: ReturnType<typeof setTimeout> | null = null;
 let alive = true;
 
@@ -29,13 +28,32 @@ const writing = computed(() => Boolean(progress.value && progress.value.status !
 const finished = computed(() => progress.value?.status === "done");
 const open = computed(() => Boolean(summary.value && !progress.value && summary.value.status !== "committed"));
 
-async function load(): Promise<void> {
+/** 讀取失敗時回傳錯誤（成功時 null）。 */
+async function load(): Promise<unknown> {
   try {
     summary.value = await fetchSummary(props.batchId);
     error.value = "";
+    return null;
   } catch (err) {
     error.value = erpErrorMessage(err);
+    return err;
   }
+}
+
+/** 連續讀不到進度幾次就停（網路或伺服器錯誤時才重試；4xx 立刻停）。 */
+const POLL_FAILURES_MAX = 5;
+let failures = 0;
+const pollStopped = ref(false);
+
+/** 這次讀進度的錯誤要不要停止輪詢：4xx（批次不見了、沒有權限）立刻停，其他連續失敗太多次才停。 */
+function giveUp(err: unknown): boolean {
+  if (err === null) {
+    failures = 0;
+    return false;
+  }
+  failures++;
+  const clientError = err instanceof ApiError && err.status >= 400 && err.status < 500;
+  return clientError || failures >= POLL_FAILURES_MAX;
 }
 
 function stop(): void {
@@ -54,7 +72,10 @@ function schedule(): void {
   if (!writing.value) return;
   timer = setTimeout(async () => {
     timer = null;
-    await load();
+    if (giveUp(await load())) {
+      pollStopped.value = true;
+      return;
+    }
     schedule();
   }, PROGRESS_POLL_MS);
 }
@@ -73,13 +94,13 @@ async function skip(rowNo: number): Promise<void> {
 async function confirm(): Promise<void> {
   if (store.busy || !open.value) return;
   error.value = "";
-  notice.value = "";
   const res = await store.run("POST", CHN_API.confirm(props.batchId), {}, { localError: true });
   if (res === null) {
     const err = store.lastError;
-    error.value = err ? erpErrorMessage(err) : store.error;
-    // 預檢之後資料變了或還有沒處理的列：重新讀摘要，讓使用者看到最新的結果
+    const message = err ? erpErrorMessage(err) : store.error;
+    // 預檢之後資料變了或還有沒處理的列：重新讀摘要，讓使用者看到最新的結果（訊息留著，不被重讀清掉）
     if (err instanceof ApiError && err.status === 409) await load();
+    error.value = message;
     return;
   }
   await load();
@@ -131,11 +152,11 @@ onBeforeUnmount(() => {
       <div v-if="open" class="ppage__actions">
         <button type="button" class="btn btn--primary" :disabled="store.busy" data-testid="preview-confirm" @click="confirm">確認匯入</button>
       </div>
+      <p v-if="pollStopped" class="ppage__error" role="alert" data-testid="preview-poll-stopped">讀不到寫入進度，已停止自動更新；背景仍會繼續寫入，請稍後重新整理頁面查看結果。</p>
       <p v-if="writing && progress" class="erp-void" role="status" data-testid="preview-progress">已寫入 {{ progress.done }}／{{ progress.total }}</p>
       <p v-if="finished && progress" class="ppage__ok" role="status" data-testid="preview-result">
         匯入完成：寫入 {{ progress.done }} 筆{{ progress.failed ? `，${progress.failed} 筆沒有成功，可以重新上傳這份檔案再試一次` : "" }}。
       </p>
-      <p v-if="notice" class="ppage__ok" role="status">{{ notice }}</p>
     </template>
   </div>
 </template>

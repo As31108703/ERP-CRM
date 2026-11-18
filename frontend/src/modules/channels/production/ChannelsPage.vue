@@ -30,8 +30,10 @@ const attentionTotal = ref<number | null>(null);
 
 type Tab = "orders" | "attention";
 const tab = computed<Tab>(() => (route.query.tab === "attention" ? "attention" : "orders"));
-function setTab(next: Tab): void {
-  void router.replace({ query: { ...route.query, tab: next === "orders" ? undefined : next } });
+/** 待處理只看某個賣場（卡片上的「需要處理 N 筆」）；沒有時看全部。 */
+const accountFilter = computed(() => (typeof route.query.account === "string" && route.query.account ? route.query.account : null));
+function setTab(next: Tab, account: string | null = null): void {
+  void router.replace({ query: { ...route.query, tab: next === "orders" ? undefined : next, account: next === "attention" && account ? account : undefined } });
 }
 
 async function loadAccounts(): Promise<void> {
@@ -121,7 +123,7 @@ onMounted(() => {
       <p v-else-if="!accountsLoaded" class="ppage__meta" role="status">讀取中…</p>
       <p v-else-if="!accounts.length" class="ppage__empty" data-testid="channels-empty">還沒有任何通路帳號。按「新增通路」連接第一個賣場。</p>
       <div v-else class="chn-cards" data-testid="channel-cards">
-        <ChannelCard v-for="a in accounts" :key="a.channel_account_id" :account="a" @attention="setTab('attention')" />
+        <ChannelCard v-for="a in accounts" :key="a.channel_account_id" :account="a" @attention="(id) => setTab('attention', id)" />
       </div>
     </section>
 
@@ -135,7 +137,7 @@ onMounted(() => {
         </button>
       </div>
 
-      <AttentionList v-if="tab === 'attention'" @changed="refreshAll" />
+      <AttentionList v-if="tab === 'attention'" :account-id="accountFilter" @changed="refreshAll" @show-all="setTab('attention')" />
       <div v-else data-testid="channels-orders">
         <p v-if="ordersError" class="ppage__error" role="alert">{{ ordersError }}</p>
         <p v-else-if="!ordersLoaded" class="ppage__meta" role="status">讀取中…</p>

@@ -11,7 +11,8 @@ import { CONNECTION_CHOICES, latestActivity } from "./channelsApi";
 const props = defineProps<{ account: ChnAccount }>();
 const emit = defineEmits<{ attention: [id: string] }>();
 
-const connectionText = computed(() => CONNECTION_CHOICES[props.account.connection]?.title ?? "");
+/** 不認得的連線方式照原值顯示，不留白。 */
+const connectionText = computed(() => CONNECTION_CHOICES[props.account.connection]?.title ?? props.account.connection);
 const latest = computed(() => latestActivity(props.account));
 </script>
 

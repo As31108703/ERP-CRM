@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { reactive, ref } from "vue";
+import { markRaw, reactive, ref } from "vue";
 import { RouterLink } from "vue-router";
 import { ApiError } from "../../../api/client";
 import type { ChnUploadResult } from "../../../api/types";
@@ -18,7 +18,8 @@ import ImportPreview from "./ImportPreview.vue";
  * - 409 `file_kind_ambiguous`：列出 `detail.candidates[].label`，選好後帶 `import_kind` 重送；
  * - 409 `file_is_settlement`：照登訊息並連到撥款對帳頁；
  * - 成功：卡片換成預檢（`ImportPreview`）。
- * 檔案內容只留在這個元件裡，送出成功就丟掉；重送時用同一份內容。
+ * 卡片只留 `File`；輪到這個檔案時才讀成 base64、送出後就丟掉（一次只有一個檔案的內容在記憶體裡），
+ * 重送時重新讀同一個 `File`。
  */
 const emit = defineEmits<{ imported: [] }>();
 const store = useWorkspaceStore();
@@ -28,7 +29,8 @@ type State = "reading" | "sending" | "account" | "kind" | "settlement" | "error"
 interface Entry {
   key: number;
   name: string;
-  content: string | null;
+  /** 原始檔案（重送時重新讀取）；撥款報表等不會再送的清掉。 */
+  file: File | null;
   state: State;
   message: string;
   accounts: { id: string; display_name: string }[];
@@ -50,17 +52,26 @@ function detailList<T>(err: ApiError, key: string): T[] {
 }
 
 async function send(entry: Entry): Promise<void> {
-  if (entry.content === null) return;
+  if (entry.file === null) return;
   entry.state = "sending";
   entry.message = "";
-  const body: Record<string, unknown> = { file_name: entry.name, content_base64: entry.content };
+  let content: string;
+  try {
+    content = await readBase64(entry.file);
+  } catch {
+    entry.state = "error";
+    entry.message = "讀不到這個檔案，請重新選擇。";
+    entry.file = null;
+    return;
+  }
+  const body: Record<string, unknown> = { file_name: entry.name, content_base64: content };
   if (entry.accountId) body.channel_account_id = entry.accountId;
   if (entry.importKind) body.import_kind = entry.importKind;
   const res = await store.run<ChnUploadResult>("POST", CHN_API.imports, body, { localError: true });
   if (res !== null && res.batch_id) {
     entry.state = "preview";
     entry.batchId = res.batch_id;
-    entry.content = null;
+    entry.file = null;
     return;
   }
   const err = store.lastError;
@@ -75,7 +86,7 @@ async function send(entry: Entry): Promise<void> {
     entry.importKind = null;
   } else if (err instanceof ApiError && err.code === "file_is_settlement") {
     entry.state = "settlement";
-    entry.content = null;
+    entry.file = null;
   } else {
     entry.state = "error";
   }
@@ -85,26 +96,20 @@ function enqueue(entry: Entry): void {
   queue = queue.then(() => send(entry)).catch(() => undefined);
 }
 
-async function add(file: File): Promise<void> {
-  const entry = reactive<Entry>({ key: ++seq, name: file.name, content: null, state: "reading", message: "", accounts: [], candidates: [], accountId: null, importKind: null, batchId: null }) as Entry;
+function add(file: File): void {
+  const entry = reactive<Entry>({ key: ++seq, name: file.name, file: null, state: "reading", message: "", accounts: [], candidates: [], accountId: null, importKind: null, batchId: null }) as Entry;
   entries.value = [...entries.value, entry];
   if (file.size > MAX_FILE_BYTES) {
     entry.state = "error";
     entry.message = "檔案太大，單一檔案最多 20 MB。請在平台後台縮小匯出的日期範圍，分成幾個檔案上傳。";
     return;
   }
-  try {
-    entry.content = await readBase64(file);
-  } catch {
-    entry.state = "error";
-    entry.message = "讀不到這個檔案，請重新選擇。";
-    return;
-  }
+  entry.file = markRaw(file);
   enqueue(entry);
 }
 
 function addAll(files: FileList | File[] | null | undefined): void {
-  for (const f of Array.from(files ?? [])) void add(f);
+  for (const f of Array.from(files ?? [])) add(f);
 }
 
 function onChange(e: Event): void {
@@ -154,7 +159,8 @@ function remove(entry: Entry): void {
           <span class="chn-file__name">{{ e.name }}</span>
           <button v-if="e.state !== 'sending' && e.state !== 'reading'" type="button" class="btn btn--sm btn--ghost" :data-testid="`upload-remove-${e.key}`" @click="remove(e)">收起</button>
         </div>
-        <p v-if="e.state === 'reading' || e.state === 'sending'" class="ppage__meta" role="status">辨識中…</p>
+        <p v-if="e.state === 'reading'" class="ppage__meta" role="status">等前一個檔案送完…</p>
+        <p v-else-if="e.state === 'sending'" class="ppage__meta" role="status">辨識中…</p>
 
         <template v-else-if="e.state === 'account'">
           <p class="chn-file__ask" data-testid="upload-ask-account">{{ e.message }}</p>
@@ -178,7 +184,7 @@ function remove(entry: Entry): void {
 
         <template v-else-if="e.state === 'error'">
           <p class="ppage__error" role="alert" data-testid="upload-error">{{ e.message }}</p>
-          <button v-if="e.content !== null" type="button" class="btn btn--sm" :disabled="store.busy" @click="retry(e)">再試一次</button>
+          <button v-if="e.file !== null" type="button" class="btn btn--sm" :disabled="store.busy" @click="retry(e)">再試一次</button>
         </template>
 
         <ImportPreview v-else-if="e.state === 'preview' && e.batchId" :batch-id="e.batchId" @finished="emit('imported')" />

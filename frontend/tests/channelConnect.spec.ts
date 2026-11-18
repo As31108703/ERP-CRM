@@ -92,6 +92,7 @@ describe("channel connect wizard", () => {
     await mountApp("/erp/channels/connect");
     expect(q("[data-testid=wizard-platform]")?.textContent).toContain("蝦皮（後端）");
     await click("[data-testid=wizard-kind-shopee]");
+    expect(q("[data-testid=wizard-shop-id-label]")?.textContent).toBe("平台的賣場編號 *");
     await createShop();
     expect(bodyOf(callsTo(fetchMock, "/api/v1/sales/channel-accounts")[0])).toEqual({ kind: "shopee", display_name: "新賣場", external_shop_id: "S9" });
 
@@ -154,16 +155,44 @@ describe("channel connect wizard", () => {
     for (const k of ["vendor_id", "encrypt_key", "encrypt_iv"]) expect(q<HTMLInputElement>(`[data-testid=wizard-cred-${k}]`)?.type).toBe("password");
     typeInto("[data-testid=wizard-cred-vendor_id]", "V001");
     typeInto("[data-testid=wizard-cred-encrypt_key]", KEY);
-    typeInto("[data-testid=wizard-cred-encrypt_iv]", "iv-secret-0000");
+    // 值照輸入原樣送出（頭尾的空白也是密鑰的一部分）
+    typeInto("[data-testid=wizard-cred-encrypt_iv]", " iv-secret-0000 ");
     await submit("[data-testid=wizard-cred-form]");
 
     const [put] = callsTo(fetchMock, `${API}/accounts/ca9/credentials`, "PUT");
-    expect(bodyOf(put)).toEqual({ values: { vendor_id: "V001", encrypt_key: KEY, encrypt_iv: "iv-secret-0000" } });
+    expect(bodyOf(put)).toEqual({ values: { vendor_id: "V001", encrypt_key: KEY, encrypt_iv: " iv-secret-0000 " } });
     for (const k of ["vendor_id", "encrypt_key", "encrypt_iv"]) expect(q<HTMLInputElement>(`[data-testid=wizard-cred-${k}]`)?.value).toBe("");
     expect(q("[data-testid=wizard-cred-status]")?.textContent).toContain("已設定（末四碼 9912）");
     // 值不在畫面，也不存成未確認的操作
     expect(document.body.innerHTML).not.toContain(KEY);
     expect(JSON.stringify({ ...window.sessionStorage })).not.toContain(KEY);
+  });
+
+  it("credential save with unknown outcome asks to type again", async () => {
+    const KEY = "k".repeat(28) + "5555";
+    const fetchMock = stubApi(
+      base("pchome_24h", {
+        [`PUT ${API}/accounts/ca9/credentials`]: () => json(502, { error: { code: "bad_gateway", message: "伺服器暫時沒有回應（後端）" } }),
+      }),
+    );
+    await mountApp("/erp/channels/connect/pchome_24h");
+    await createShop();
+    typeInto("[data-testid=wizard-cred-vendor_id]", "V001");
+    typeInto("[data-testid=wizard-cred-encrypt_key]", KEY);
+    typeInto("[data-testid=wizard-cred-encrypt_iv]", "iv");
+    await submit("[data-testid=wizard-cred-form]");
+    expect(callsTo(fetchMock, `${API}/accounts/ca9/credentials`, "PUT")).toHaveLength(1);
+    expect(q("[data-testid=wizard-cred-retype]")?.textContent).toContain("請重新輸入每一欄");
+    for (const k of ["vendor_id", "encrypt_key", "encrypt_iv"]) expect(q<HTMLInputElement>(`[data-testid=wizard-cred-${k}]`)?.value).toBe("");
+    expect(q("[data-testid=wizard-cred-status]")?.textContent).toContain("尚未設定");
+    expect(document.body.innerHTML).not.toContain(KEY);
+    expect(JSON.stringify({ ...window.sessionStorage })).not.toContain(KEY);
+  });
+
+  it("website shop id is optional", async () => {
+    stubApi(base("website"));
+    await mountApp("/erp/channels/connect/website");
+    expect(q("[data-testid=wizard-shop-id-label]")?.textContent).toBe("平台的賣場編號（自家官網不用填）");
   });
 
   it("invoice step posts channel mode", async () => {

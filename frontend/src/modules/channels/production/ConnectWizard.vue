@@ -121,7 +121,13 @@ const credValues = reactive<Record<string, string>>({});
 const credError = ref("");
 const credRetype = ref(false);
 const credNotice = ref("");
+/** 每一欄都要填（只檢查不是空白；值照輸入原樣送出，不去頭尾空白，密碼可能本來就有空白）。 */
 const canSaveCred = computed(() => !store.busy && (platform.value?.credential_fields ?? []).every((f) => (credValues[f.key] ?? "").trim() !== ""));
+/**
+ * 賣場編號是否必填：後端（子專案 2 `external_shop_id_required`）只有自家官網不用填，平台資料沒有這個欄位，
+ * 照通路帳號頁（ChannelAccountsPage）既有的寫法以 `website` 判斷，只影響標示，最後仍由後端檢查。
+ */
+const shopIdRequired = computed(() => kind.value !== "website");
 
 async function loadEnvironment(): Promise<void> {
   try {
@@ -141,7 +147,7 @@ async function saveCredentials(): Promise<void> {
   credError.value = "";
   credNotice.value = "";
   credRetype.value = false;
-  const values = Object.fromEntries(fields.map((f) => [f.key, (credValues[f.key] ?? "").trim()]));
+  const values = Object.fromEntries(fields.map((f) => [f.key, credValues[f.key] ?? ""]));
   // 送出前就清空：值不留在畫面上
   clearCredentials();
   const res = await store.run("PUT", CHN_API.credentials(accountId.value), { values }, { localError: true });
@@ -266,7 +272,7 @@ onBeforeUnmount(clearCredentials);
           <span class="field__hint">自己認得的名字，例如「蝦皮主店」。</span>
         </label>
         <label class="field">
-          <span class="field__label">平台的賣場編號</span>
+          <span class="field__label" data-testid="wizard-shop-id-label">平台的賣場編號{{ shopIdRequired ? " *" : "（自家官網不用填）" }}</span>
           <input v-model="shop.external_shop_id" type="text" maxlength="100" data-testid="wizard-shop-id" />
           <span class="field__hint">平台後台看得到的賣場或店鋪編號；同一個賣場不能重複建立。</span>
         </label>
@@ -322,7 +328,7 @@ onBeforeUnmount(clearCredentials);
         </form>
         <p v-if="credNotice" class="ppage__ok" role="status">{{ credNotice }}</p>
         <p v-if="credError" class="ppage__error" role="alert" data-testid="wizard-cred-error">{{ credError }}</p>
-        <p v-if="credRetype" class="ppage__error" role="alert">憑證沒有確定存好，請重新輸入每一欄再儲存一次。</p>
+        <p v-if="credRetype" class="ppage__error" role="alert" data-testid="wizard-cred-retype">憑證沒有確定存好，請重新輸入每一欄再儲存一次。</p>
       </div>
 
       <p v-if="connectionError" class="ppage__error" role="alert" data-testid="wizard-connection-error">{{ connectionError }}</p>

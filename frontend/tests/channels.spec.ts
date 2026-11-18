@@ -123,12 +123,21 @@ async function pickFiles(files: File[], how: "pick" | "drop" = "pick"): Promise<
     Object.defineProperty(input, "files", { value: files, configurable: true });
     input.dispatchEvent(new Event("change"));
   }
-  // FileReader 是非同步的：等每個檔案讀完、送出、回應
-  for (let i = 0; i < 4; i++) {
-    await new Promise((r) => setTimeout(r, 0));
-    await settle();
-  }
+  // FileReader 是非同步的：等到每個檔案都送出並有結果（不是固定等幾輪）
+  await settleUntil(uploadsIdle);
 }
+
+/** 一直等到條件成立（每次先 settle 再檢查），不靠固定的輪數。 */
+async function settleUntil(check: () => void): Promise<void> {
+  await vi.waitFor(
+    async () => {
+      await settle();
+      check();
+    },
+    { timeout: 3000, interval: 5 },
+  );
+}
+const uploadsIdle = () => expect(document.body.textContent).not.toMatch(/辨識中…|等前一個檔案送完…/);
 
 describe("channels page", () => {
   it("cards show connection and attention count", async () => {
@@ -183,7 +192,7 @@ describe("channels page", () => {
     const options = ask.parentElement!.querySelectorAll("[data-testid^=upload-account-]");
     expect(options).toHaveLength(2);
     await click("[data-testid=upload-account-ca2]");
-    for (let i = 0; i < 2; i++) await settle();
+    await settleUntil(() => expect(q("[data-testid=preview-b2]")).not.toBeNull());
 
     const again = callsTo(fetchMock, `${API}/imports`, "POST");
     expect(again).toHaveLength(3);
@@ -214,7 +223,7 @@ describe("channels page", () => {
     expect(q("[data-testid=upload-settlement]")?.textContent).toBe("這是撥款報表，請到『撥款對帳』頁上傳");
     expect(q("[data-testid=upload-payouts-link]")?.getAttribute("href")).toContain("/erp/accounting/payouts");
     await click("[data-testid=upload-kind-channel_orders_pchome_24h]");
-    for (let i = 0; i < 2; i++) await settle();
+    await settleUntil(() => expect(q("[data-testid=preview-b3]")).not.toBeNull());
     const posts = callsTo(fetchMock, `${API}/imports`, "POST");
     expect(bodyOf(posts[posts.length - 1])).toMatchObject({ file_name: "orders.xlsx", import_kind: "channel_orders_pchome_24h" });
     expect(q("[data-testid=preview-b3]")).not.toBeNull();
@@ -399,6 +408,116 @@ describe("channels page", () => {
     expect(q("[data-testid=attention-resolve]")).toBeNull();
     expect(q("[data-testid=upload-zone]")).toBeNull();
     expect(q("[data-testid=channels-connect]")).toBeNull();
+  });
+
+  it("resolve from the list does not send when the order changed meanwhile", async () => {
+    // 清單上看到的是「貨號找不到」，但訂單已經變成「出貨後取消」：不可以把沒看過的那一項標記成已處理
+    let listReads = 0;
+    const fetchMock = stubApi(
+      base({
+        [`${API}/orders?limit=50&attention=any`]: () => {
+          listReads++;
+          return json(200, { items: [listReads === 1 ? order() : order({ attention: "cancelled_after_shipped", updated_at: "2026-11-18T10:00:00+08:00" })], next_cursor: null });
+        },
+        [`${API}/orders/o1`]: { ...order({ attention: "cancelled_after_shipped", updated_at: "2026-11-18T10:00:00+08:00" }), status_raw: null, attention_params: {}, unified: {}, timeline: [], row_version: 9 },
+        [`POST ${API}/orders/o1/resolve`]: receipt("o1"),
+      }),
+    );
+    await mountApp("/erp/channels?tab=attention");
+    await click("[data-testid=attention-resolve]");
+    typeInto(q("[data-testid=attention-note]"), "已補貨號");
+    q<HTMLFormElement>("[data-testid=attention-resolve-form]")!.dispatchEvent(new Event("submit", { cancelable: true }));
+    await settle();
+    expect(callsTo(fetchMock, `${API}/orders/o1/resolve`)).toHaveLength(0);
+    expect(q("[data-testid=attention-notice]")?.textContent).toBe("這筆訂單剛有更新，已重新讀取，請再看一次。");
+    expect(listReads).toBe(2);
+  });
+
+  it("card attention count filters by that account", async () => {
+    const fetchMock = stubApi(
+      base({
+        [`${API}/orders?limit=50&attention=any&channel_account_id=ca1`]: { items: [order()], next_cursor: null },
+      }),
+    );
+    const { router } = await mountApp("/erp/channels");
+    await click("[data-testid=channel-card-attention-ca1]");
+    expect(router.currentRoute.value.query).toMatchObject({ tab: "attention", account: "ca1" });
+    expect(callsTo(fetchMock, `${API}/orders?limit=50&attention=any&channel_account_id=ca1`, "GET")).toHaveLength(1);
+    expect(q("[data-testid=attention-o1]")).not.toBeNull();
+    await click("[data-testid=attention-show-all]");
+    expect(router.currentRoute.value.query.account).toBeUndefined();
+    expect(callsTo(fetchMock, `${API}/orders?limit=50&attention=any`, "GET")).toHaveLength(1);
+  });
+
+  it("unknown connection value is shown as is", async () => {
+    stubApi(base({ [`${API}/accounts`]: { items: [account({ connection: "push" })] } }));
+    await mountApp("/erp/channels");
+    expect(q("[data-testid=channel-card-connection]")?.textContent).toBe("連線方式：push");
+  });
+
+  it("order page reloads after a stale action", async () => {
+    const fetchMock = stubApi(
+      base({
+        [`${API}/orders/o1`]: { ...order(), status_raw: null, attention_params: {}, unified: {}, timeline: [], row_version: 3 },
+        [`POST ${API}/orders/o1/rematch`]: err(409, "record_stale", "資料已被其他人修改，請重新整理後再改（後端）", { current_version: 4 }),
+      }),
+    );
+    await mountApp("/erp/channels/orders/o1");
+    expect(callsTo(fetchMock, `${API}/orders/o1`, "GET")).toHaveLength(1);
+    await click("[data-testid=attention-rematch]");
+    expect(q("[data-testid=attention-error]")?.textContent).toBe("資料已被其他人修改，請重新整理後再改（後端）");
+    expect(callsTo(fetchMock, `${API}/orders/o1`, "GET")).toHaveLength(2);
+  });
+
+  it("confirm conflict re-reads the summary", async () => {
+    const fetchMock = stubApi(
+      base({
+        [`POST ${API}/imports`]: receipt("b1", { batch_id: "b1" }),
+        [`${API}/imports/b1/summary`]: summary(),
+        "POST /api/v1/imports/batches/b1/confirm": err(409, "import_unresolved", "還有有問題的列，請修正檔案後重新上傳，或略過這些列（後端）", { rows: 1 }),
+      }),
+    );
+    await mountApp("/erp/channels");
+    await pickFiles([new File(["x"], "a.xlsx")]);
+    const before = callsTo(fetchMock, `${API}/imports/b1/summary`, "GET").length;
+    await click("[data-testid=preview-confirm]");
+    expect(q("[data-testid=preview-error]")?.textContent).toBe("還有有問題的列，請修正檔案後重新上傳，或略過這些列（後端）");
+    expect(callsTo(fetchMock, `${API}/imports/b1/summary`, "GET")).toHaveLength(before + 1);
+    expect(q("[data-testid=preview-confirm]")).not.toBeNull();
+  });
+
+  it("progress polling stops on unmount and after a client error", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+    let gone = false;
+    const writing = summary({ status: "committed", progress: { status: "running", total: 120, done: 50, failed: 0 } });
+    const fetchMock = stubApi(
+      base({
+        [`POST ${API}/imports`]: (_url: string, init: RequestInit) => {
+          const name = (JSON.parse(String(init.body)) as Obj).file_name;
+          return json(200, receipt(name === "a.xlsx" ? "b1" : "b2", { batch_id: name === "a.xlsx" ? "b1" : "b2" }));
+        },
+        [`${API}/imports/b1/summary`]: writing,
+        [`${API}/imports/b2/summary`]: () => (gone ? json(404, { error: { code: "import_batch_missing", message: "找不到這批匯入資料（後端）" } }) : json(200, { ...writing, batch_id: "b2" })),
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/channels");
+    await pickFiles([new File(["x"], "a.xlsx"), new File(["y"], "b.xlsx")]);
+    expect(q("[data-testid=preview-b1] [data-testid=preview-progress]")?.textContent).toBe("已寫入 50／120");
+
+    // 讀不到（4xx）就停，並說明
+    gone = true;
+    await vi.advanceTimersByTimeAsync(2000);
+    await settle();
+    expect(q("[data-testid=preview-b2] [data-testid=preview-poll-stopped]")).not.toBeNull();
+    expect(q("[data-testid=preview-b2] [data-testid=preview-error]")?.textContent).toBe("找不到這批匯入資料（後端）");
+    const b2Reads = callsTo(fetchMock, `${API}/imports/b2/summary`, "GET").length;
+
+    // 卸載後不再讀
+    wrapper.unmount();
+    const b1Reads = callsTo(fetchMock, `${API}/imports/b1/summary`, "GET").length;
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(callsTo(fetchMock, `${API}/imports/b1/summary`, "GET")).toHaveLength(b1Reads);
+    expect(callsTo(fetchMock, `${API}/imports/b2/summary`, "GET")).toHaveLength(b2Reads);
   });
 
   it("worker paused banner", async () => {
