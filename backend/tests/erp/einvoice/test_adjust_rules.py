@@ -2,6 +2,7 @@
 原發票還沒開出時等待（裁定 R-13）與撤回（裁定 R-14）、訂金扣抵拆成訂金發票的折讓（裁定 R-24）、
 自動折讓的尾差與超額（裁定 R-31）。"""
 
+import uuid
 from datetime import UTC, datetime
 
 import pytest
@@ -12,6 +13,7 @@ from src.modules.einvoice import issuing
 from src.modules.einvoice.periods import TAIPEI
 from src.modules.einvoice.providers.base import ProviderAck, ProviderError, VoidRequest
 from src.modules.einvoice.providers.simulated import SimulatedProvider
+from src.modules.erp import invoice_requests
 from tests.erp.einvoice.helpers import EinvUser, PinnedClock
 from tests.erp.helpers import SALES_ORDERS, SALES_RETURNS, SHIPMENTS, erp_ctx
 from tests.prod_helpers import error
@@ -527,3 +529,40 @@ def test_monthly_filer_void_deadline_is_month_end(
     assert (void["status"], void["last_error_code"]) == ("withdrawn", "void_deadline_passed")
     [allowance] = o.allowances_of(inv["id"])
     assert (allowance["status"], allowance["total"]) == ("issued", 10500)
+
+
+def test_return_waiting_on_void_gets_record_after_void(
+    einv_owner: EinvUser, prod_engine: Engine, prod_settings: Settings
+):
+    """修正回合 2 RM-2：作廢中（void_pending）進來的調整請求先等待；作廢完成後建出 rejected
+    `invoice_not_issued`（請求仍是 accepted，讓人看得到），之後可以依 R-14 補充撤回。"""
+    o = einv_owner
+    company = o.ready_einvoice()
+    sale = o.make_request("sale", CONTENT)
+    o.run_jobs()
+    inv = o.invoice_of(sale)
+    o.make_request("adjustment", CONTENT, source_kind="sales_return", original_request_id=sale)
+    assert o.invoice(inv["id"])["status"] == "void_pending"
+    small = {**CONTENT, "net": 95, "tax": 5, "total": 100}
+    small["lines"] = [{**CONTENT["lines"][0], "amount": 100}]
+    second = o.make_request(
+        "adjustment", small, source_kind="sales_return", original_request_id=sale
+    )
+    assert o.allowances_of(inv["id"]) == []
+    assert len(o.voids_of(inv["id"])) == 1
+    o.run_jobs("einvoice.void")
+    assert o.invoice(inv["id"])["status"] == "voided"
+    [record] = o.allowances_of(inv["id"])
+    assert (record["status"], record["last_error_code"], record["request_id"]) == (
+        "rejected",
+        "invoice_not_issued",
+        second,
+    )
+    [request] = o.rows("SELECT status FROM evt_invoice_request WHERE id = :r", r=second)
+    assert request["status"] == "accepted"
+    with erp_ctx(prod_engine, prod_settings, company) as ctx:
+        row = invoice_requests.get(ctx.db, uuid.UUID(company), second)
+        assert invoice_requests.withdraw(ctx, row) == "withdrawn"
+    assert o.allowance_row(record["id"])["status"] == "withdrawn"
+    [request] = o.rows("SELECT status FROM evt_invoice_request WHERE id = :r", r=second)
+    assert request["status"] == "withdrawn"
