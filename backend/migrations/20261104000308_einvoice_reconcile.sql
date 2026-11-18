@@ -54,6 +54,8 @@ CREATE INDEX einvoice_allowance_issued_at_idx ON einvoice_allowance (company_id,
 
 -- +goose Down
 -- +goose StatementBegin
+-- 只供開發環境回退（SP4 最終審查 M-7）：比對紀錄、開立 API、存證與記錄時間會遺失；回退後再升級時
+-- issue_api 只回填綠界系統發票的 b2c。
 DROP INDEX IF EXISTS einvoice_allowance_issued_at_idx;
 DROP INDEX IF EXISTS einvoice_allowance_status_idx;
 DROP INDEX IF EXISTS einvoice_allowance_unstored_idx;

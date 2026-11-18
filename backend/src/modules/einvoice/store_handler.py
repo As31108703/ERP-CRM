@@ -29,14 +29,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
 from src.modules.einvoice import events, issuing
-from src.modules.einvoice.entity import EinvoiceRow, EinvoiceSettingRow
+from src.modules.einvoice.entity import EinvoiceRow
 from src.modules.einvoice.external import ExternalInvoiceIn, register_external, taken
+from src.modules.einvoice.handler import active_setting
 from src.modules.einvoice.periods import invoice_period, taipei_date
 from src.modules.erp.retail.entity import StoreSaleLineRow, StoreSaleRow
 from src.modules.erp.store_invoice_hooks import RegisterResult, StoreSaleInvoice
 from src.platform.context import CommandContext
 
-MODULE = "einvoice"
 SOURCE_KIND = "store_sale"
 STORE_EXTERNAL_KIND = "e_invoice"
 # 略過的原因代碼（寫在門市銷售單的 `skipped_invoice_reasons`，給記帳士的待辦列出）
@@ -46,11 +46,8 @@ NUMBER_INDEX = "einvoice_number_idx"
 
 
 def enabled(ctx: CommandContext) -> bool:
-    """公司啟用 `einvoice` 而且有電子發票設定（裁定 R-15）。"""
-    workspace = ctx.workspace
-    if workspace is None or MODULE not in (workspace.modules or []):
-        return False
-    return ctx.db.get(EinvoiceSettingRow, workspace.id) is not None
+    """公司啟用 `einvoice` 而且有電子發票設定（裁定 R-15；與發票請求的處理器同一個判斷）。"""
+    return active_setting(ctx) is not None
 
 
 def _split(ctx: CommandContext, store_sale_id: uuid.UUID, number: str) -> dict[str, int]:

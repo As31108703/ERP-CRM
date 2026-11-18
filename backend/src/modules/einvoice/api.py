@@ -51,7 +51,7 @@ COVERED = "covered_by_deposit"
 COVERED_LABEL = "已由訂金發票開立"
 # 還沒有號碼的狀態：invoice_ref 回 None
 _UNNUMBERED = frozenset({"draft", "queued", "issuing", "rejected", "withdrawn"})
-_ISSUE_KINDS = ("sale", "deposit")
+ISSUE_KINDS = ("sale", "deposit")
 
 
 @dataclass(frozen=True)
@@ -107,9 +107,9 @@ def view_of(inv: EinvoiceRow) -> InvoiceStatusView:
     )
 
 
-def _covered(request: InvoiceRequestRow) -> bool:
+def covered(request: InvoiceRequestRow) -> bool:
     """請求已接手卻沒有發票：訂金已涵蓋整張出貨（裁定 R-20）。"""
-    if request.kind not in _ISSUE_KINDS or request.status not in ("accepted", "done"):
+    if request.kind not in ISSUE_KINDS or request.status not in ("accepted", "done"):
         return False
     content = request.content
     kind = "b2b" if content.get("buyer_tax_id") else "b2c"
@@ -127,7 +127,7 @@ def status_for(db: Session, company_id: uuid.UUID, request_id: int) -> InvoiceSt
     if inv is not None:
         return view_of(inv)
     request = db.get(InvoiceRequestRow, request_id)
-    if request is not None and request.company_id == company_id and _covered(request):
+    if request is not None and request.company_id == company_id and covered(request):
         return InvoiceStatusView(None, None, COVERED, COVERED_LABEL, None)
     return None
 
@@ -142,7 +142,7 @@ def by_source(
             InvoiceRequestRow.company_id == company_id,
             InvoiceRequestRow.source_kind == source_kind,
             InvoiceRequestRow.source_id == source_id,
-            InvoiceRequestRow.kind.in_(_ISSUE_KINDS),  # type: ignore[attr-defined]
+            InvoiceRequestRow.kind.in_(ISSUE_KINDS),  # type: ignore[attr-defined]
         )
         .order_by(InvoiceRequestRow.id)  # type: ignore[arg-type]
     ).scalars()

@@ -54,7 +54,7 @@ from sqlmodel import Session, select
 from src.config.settings import Settings
 from src.core import clock
 from src.core.problem import Problem
-from src.modules.einvoice import backlog
+from src.modules.einvoice import backlog, inputs
 from src.modules.einvoice.entity import (
     LIVE,
     NOT_CONFIGURED,
@@ -141,7 +141,6 @@ CLEARANCE_MARKS = tuple(CUSTOMS_MARK_LABELS)
 TRIAL_STATUS_LABELS = {"issued": "已開立", "voided": "已作廢", "failed": "試開失敗"}
 TRIAL_VOID = "einvoice.trial.void"
 MERCHANT_ID_MAX = 20
-REASON_MAX = 200
 
 MSG_MISSING_KEYS = "尚未填寫{environment}的特店編號與金鑰，請先到「填入金鑰」設定。"
 MSG_CHANGED = "金鑰剛被更新，請再測試一次連線。"
@@ -629,11 +628,7 @@ def activate(ctx: CommandContext, body: dict[str, Any]) -> str:
 def _reason(body: dict[str, Any]) -> str:
     if not set(body) <= {"reason"}:
         raise _invalid("欄位不正確")
-    value = body.get("reason")
-    reason = " ".join(value.split()) if isinstance(value, str) else ""
-    if not reason or len(reason) > REASON_MAX:
-        raise Problem(422, "reason_required", f"請填寫原因（{REASON_MAX} 字以內）")
-    return reason
+    return inputs.reason_text(body.get("reason"))
 
 
 def suspend(ctx: CommandContext, body: dict[str, Any]) -> str:

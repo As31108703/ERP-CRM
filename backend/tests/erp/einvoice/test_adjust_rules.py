@@ -375,12 +375,15 @@ def test_return_waits_for_deposit_invoice_reissue(einv_owner: EinvUser):
     o.run_jobs()
     [deposit] = o.rows("SELECT * FROM sal_deposit")
     old_dep = o.invoice_of(deposit["request_id"])
-    shipment = o.ship(order)
-    o.run_jobs()
-    [row] = o.rows("SELECT sale_request_id FROM sal_shipment WHERE id = :s", s=shipment)
-    sale_inv = o.invoice_of(int(row["sale_request_id"]))
+    # 已扣抵的訂金發票不能註銷重開（SP4 最終審查 M-8）：出貨前申請，註銷中出貨扣抵
     res = o.cancel_reissue(old_dep["id"], {"reason": "買方名稱打錯", "corrections": {}})
     assert res.status_code == 200, res.text
+    shipment = o.ship(order)
+    o.run_jobs("einvoice.issue")
+    [row] = o.rows("SELECT sale_request_id FROM sal_shipment WHERE id = :s", s=shipment)
+    sale_inv = o.invoice_of(int(row["sale_request_id"]))
+    assert sale_inv["status"] == "issued"
+    assert o.invoice(old_dep["id"])["status"] == "cancel_pending"
     o.return_shipment(shipment, "1")
     assert o.voids_of(sale_inv["id"]) == []
     assert o.allowances_of(old_dep["id"]) == []

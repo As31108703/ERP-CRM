@@ -12,6 +12,7 @@ from datetime import date
 from typing import Protocol
 
 from src.core.tax import TaxType
+from src.modules.erp import invoice_hooks
 from src.platform.context import CommandContext
 
 
@@ -57,3 +58,9 @@ def current() -> StoreInvoiceHandler | None:
 
 def clear() -> None:
     _HANDLER.clear()
+
+
+def for_company(ctx: CommandContext) -> StoreInvoiceHandler | None:
+    """已登記而且適用這家公司的處理器（`invoice_hooks.applies`）；不適用時視同沒有處理器。"""
+    handler = current()
+    return handler if handler is not None and invoice_hooks.applies(handler, ctx) else None

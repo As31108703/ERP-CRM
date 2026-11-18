@@ -26,6 +26,8 @@ ALTER TABLE rtl_store_sale
 
 -- +goose Down
 -- +goose StatementBegin
+-- 只供開發環境回退（SP4 最終審查 M-7）：外部登錄的發票仍留在 einvoice（000302 的 down 才會 drop），
+-- 門市銷售單略過登錄的原因會遺失。
 ALTER TABLE rtl_store_sale DROP COLUMN IF EXISTS skipped_invoice_reasons;
 DROP INDEX IF EXISTS einvoice_external_source_idx;
 ALTER TABLE einvoice DROP CONSTRAINT IF EXISTS einvoice_number_period;

@@ -343,3 +343,32 @@ def test_retryable_on_query_path_keeps_needs_query(
     o.run_jobs("einvoice.issue")
     inv = o.invoice_of(rid)
     assert (inv["status"], inv["needs_query"], inv["last_error_code"]) == ("queued", True, "NET")
+
+
+def test_provider_unavailable_leaves_invoice_unsent(
+    einv_owner: EinvUser, monkeypatch: pytest.MonkeyPatch
+):
+    """SP4 最終審查 M-2：加值中心在開始段之前取得；金鑰解不開時工作退避重試，發票維持 queued、
+    不算送出、不標成「可能已送出」，之後照常開立。作廢工作相同。"""
+    from src.core.problem import Problem
+    from src.modules.einvoice.providers import factory
+
+    o = einv_owner
+    o.ready_einvoice()
+    _shipment, rid = o.sell()
+    real = factory.get_provider
+
+    def unreadable(*_a: object, **_k: object) -> object:
+        raise Problem(409, "credential_unreadable", "金鑰無法解開")
+
+    monkeypatch.setattr(factory, "get_provider", unreadable)
+    o.run_jobs()
+    inv = o.invoice_of(rid)
+    assert (inv["status"], inv["attempts"], inv["needs_query"]) == ("queued", 0, False)
+    [job] = o.jobs_of("einvoice.issue")
+    assert job["status"] == "failed" and job["last_error"]
+    monkeypatch.setattr(factory, "get_provider", real)
+    o.make_due()
+    o.run_jobs()
+    inv = o.invoice_of(rid)
+    assert (inv["status"], inv["attempts"]) == ("issued", 1)

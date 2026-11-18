@@ -22,6 +22,9 @@ ON CONFLICT (company_id) DO NOTHING;
 
 -- +goose Down
 -- +goose StatementBegin
--- 設定列與已加入的模組都保留（電子發票資料不能刪除；移除模組會讓已開立的發票看不到）
-SELECT 1;
+-- 只供開發環境回退（SP4 最終審查 M-7）：從所有公司的模組移除 einvoice，舊版程式不認得這個模組。
+-- 設定列保留（設定列不能刪除；000302 的 down 會整張表 drop）。正式環境已開立發票後不可回退：
+-- 移除模組會讓已開立的發票看不到。
+UPDATE workspace SET modules = array_remove(modules, 'einvoice')
+WHERE 'einvoice' = ANY (modules);
 -- +goose StatementEnd

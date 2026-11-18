@@ -18,12 +18,14 @@
   - `cancel_reissue`、`allowance {allowed, remaining}`、`retry`（`manual.may_retry`）、`fix`
     （`manual.may_fix`：可能已開出的不能改欄位）、`issue_draft`（草稿沒有建立時的問題、撥款
     資料也沒有更新）、
-    `refresh_draft`（彙總發票草稿有更新的撥款資料，裁定 R-34）、`proof_pdf`（有統編、已開出）。
+    `refresh_draft`（彙總發票草稿有更新的撥款資料，裁定 R-34）、`proof_pdf`（有統編、已開出）、
+    `retry_void`（作廢或註銷的送出工作已停止重試，`voiding.retry`）。
   - `voids[]` 帶 `source`（`return` 銷貨退回自動觸發、`manual` 使用者作廢或註銷）、
     `source_label` 與退回單號 `source_doc_no`；有統編的發票被退回自動作廢時 `warnings` 加
     `{code: "b2b_contact_buyer", label}`（手動作廢不加，Task 13）。
   - 折讓的 `actions`：`void`（作廢折讓）、`resolve_issue`（送出沒有確定結果，等人確認是否已
-    開立）、`resolve_void`（作廢沒有確定結果，等人確認是否已作廢）。
+    開立）、`resolve_void`（作廢沒有確定結果，等人確認是否已作廢）、`retry_void`（作廢工作已
+    停止重試，`allowances.retry_void`）。
 - `verify(ctx, kind, code)`：先檢查格式（手機條碼 8 碼、以 `/` 開頭；捐贈碼 3 到 7 位數字），
   格式不對直接回 `valid: false` 與說明，**不呼叫加值中心**；格式對才問加值中心（先讀完設定與
   金鑰、結束讀取交易，呼叫期間不占資料庫連線）。加值中心無法
@@ -42,7 +44,7 @@ from sqlmodel import Session, select
 
 from src.core import clock
 from src.core.problem import Problem
-from src.modules.einvoice import adjust, api, drafts, manual
+from src.modules.einvoice import adjust, allowances, api, drafts, manual, voiding
 from src.modules.einvoice.allowances import (
     ISSUED_STATUSES,
     unconfirmed,
@@ -62,9 +64,9 @@ from src.modules.einvoice.periods import TAIPEI, invoice_period, period_range, t
 from src.modules.einvoice.providers import factory
 from src.modules.einvoice.providers.base import ProviderError
 from src.modules.einvoice.request_mapping import (
-    _MOBILE_BARCODE_RE,
-    _NPOBAN_RE,
     MIXED,
+    MOBILE_BARCODE_RE,
+    NPOBAN_RE,
     TAX_LABELS,
 )
 from src.modules.erp.common import routes
@@ -358,9 +360,7 @@ def _void_action(ctx: CommandContext, inv: EinvoiceRow, remaining: int) -> dict[
     elif inv.request_kind == "sale":
         mode = None
         explanation = adjust.MSG_USE_RETURN.format(doc_no=inv.source_doc_no or "")
-    elif (
-        inv.request_kind == "deposit" and inv.request_id is not None and _deposit_applied(ctx, inv)
-    ):
+    elif adjust.deposit_applied(ctx.db, inv):
         mode, explanation = None, adjust.MSG_DEPOSIT_APPLIED
     else:
         check = adjust.can_void(ctx.db, inv, ctx.now)
@@ -376,17 +376,12 @@ def _void_action(ctx: CommandContext, inv: EinvoiceRow, remaining: int) -> dict[
     return {"allowed": permitted and mode is not None, "mode": mode, "explanation": explanation}
 
 
-def _deposit_applied(ctx: CommandContext, inv: EinvoiceRow) -> bool:
-    from src.modules.erp.sales import api as sales_api
-
-    assert inv.request_id is not None
-    return sales_api.deposit_applied_total(ctx.db, inv.company_id, inv.request_id) > 0
-
-
 def actions(ctx: CommandContext, inv: EinvoiceRow, refreshable: bool) -> dict[str, Any]:
     remaining = adjust.remaining_allowable(ctx.db, inv) if inv.number is not None else 0
     issued = inv.status in adjust.VOIDABLE_STATUSES and inv.issued_at is not None
     check = adjust.can_void(ctx.db, inv, ctx.now)
+    if check.allowed and adjust.deposit_applied(ctx.db, inv):
+        check = adjust.VoidCheck(False, adjust.MSG_DEPOSIT_APPLIED)
     cancel_allowed = routes.may_run(ctx, "einvoice.cancel_reissue") and check.allowed
     return {
         "void": _void_action(ctx, inv, remaining),
@@ -401,6 +396,7 @@ def actions(ctx: CommandContext, inv: EinvoiceRow, refreshable: bool) -> dict[st
             "remaining": remaining,
         },
         "retry": routes.may_run(ctx, "einvoice.retry") and manual.may_retry(inv),
+        "retry_void": routes.may_run(ctx, voiding.RETRY_ACTION) and _void_stalled(ctx, inv),
         "fix": routes.may_run(ctx, "einvoice.fix_rejected") and manual.may_fix(inv),
         # 草稿建立時就有的問題（例如負數明細）確認一定 422；撥款資料已更新的要先更新草稿
         "issue_draft": routes.may_run(ctx, "einvoice.draft.issue")
@@ -410,6 +406,19 @@ def actions(ctx: CommandContext, inv: EinvoiceRow, refreshable: bool) -> dict[st
         "refresh_draft": routes.may_run(ctx, "einvoice.draft.refresh") and refreshable,
         "proof_pdf": inv.kind == "b2b" and inv.number is not None and issued,
     }
+
+
+def _void_stalled(ctx: CommandContext, inv: EinvoiceRow) -> bool:
+    """作廢或註銷中的發票，送出工作已停止重試（可以按『重新送出作廢』）。"""
+    if inv.status not in voiding.PENDING.values():
+        return False
+    rows = ctx.db.execute(
+        select(EinvoiceVoidRow).where(
+            EinvoiceVoidRow.invoice_id == inv.id,
+            EinvoiceVoidRow.status.in_(("queued", "issuing")),  # type: ignore[attr-defined]
+        )
+    ).scalars()
+    return any(voiding.stalled(ctx.db, row) for row in rows)
 
 
 def _refreshable(ctx: CommandContext, inv: EinvoiceRow) -> bool:
@@ -442,6 +451,8 @@ def _allowance_out(ctx: CommandContext, row: EinvoiceAllowanceRow) -> dict[str, 
             and not void_unconfirmed(row),
             "resolve_issue": may(ctx, "einvoice.allowance.resolve") and unconfirmed(row),
             "resolve_void": may(ctx, "einvoice.allowance.resolve_void") and void_unconfirmed(row),
+            "retry_void": may(ctx, allowances.RETRY_VOID_ACTION)
+            and allowances.void_stalled(ctx.db, row),
         },
     }
 
@@ -579,7 +590,7 @@ def detail(ctx: CommandContext, rid: str) -> dict[str, Any]:
 def verify(ctx: CommandContext, kind: str, code: str) -> dict[str, Any]:
     """見模組說明；不寫入、不是命令。"""
     mobile = kind == "mobile_barcode"
-    pattern = _MOBILE_BARCODE_RE if mobile else _NPOBAN_RE
+    pattern = MOBILE_BARCODE_RE if mobile else NPOBAN_RE
     if pattern.fullmatch(code) is None:
         return {"valid": False, "message": MSG_MOBILE_FORMAT if mobile else MSG_LOVE_FORMAT}
     company_id = ctx.require_workspace().id

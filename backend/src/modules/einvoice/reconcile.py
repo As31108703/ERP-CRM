@@ -270,9 +270,11 @@ def run_reconcile(jctx: JobContext) -> None:
     company_id = uuid.UUID(str(payload["company_id"]))
     run_on = str(payload.get("run_on") or taipei_date(jctx.now).isoformat())
     periods = periods_for(jctx.now)
-    provider = tracks._provider(jctx.engine, jctx.settings, company_id)
+    provider = tracks.provider_for(jctx.engine, jctx.settings, company_id)
     snapshot_at = clock.utcnow()
-    prepared = tracks.PreparedSync(tuple(periods), tracks._fetch(provider, periods, jctx.settings))
+    prepared = tracks.PreparedSync(
+        tuple(periods), tracks.fetch_ranges(provider, periods, jctx.settings)
+    )
     jctx.run_system(
         company_id=company_id,
         action=ACTION_RECONCILE,

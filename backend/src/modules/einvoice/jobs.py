@@ -7,6 +7,8 @@
      送出前一刻才組請求（`issuing.to_issue_request`，解開載具號碼）；
   3. 系統命令（同一個 action，key `…:result`）：`issuing.finish` 記下結果。`retryable` 與
      `ambiguous` 記錄後拋例外，讓工作退避重試（下一次 `ambiguous` 會先查詢）。
+  加值中心（設定與金鑰）在開始段**之前**取得：拿不到時工作直接退避重試，發票不會被改成
+  `issuing` + `needs_query`（SP4 最終審查 M-2）。作廢、註銷與折讓的工作相同。
   查詢本身失敗、或加值中心回 RelateNumber 重複時一律當成 `ambiguous`：不知道開了沒，
   下一次先查詢，絕不在不確定時清掉 `needs_query`。
 - `einvoice.query`（`max_attempts=48`）`{company_id, invoice_id}` 或 `{company_id, allowance_id}`：
@@ -176,11 +178,22 @@ def _call(
         return _as_ambiguous(err) if err.code == DUPLICATE_RELATE_NUMBER else err
 
 
+def _provider(jctx: JobContext, company_id: uuid.UUID) -> EInvoiceProvider:
+    """開始段之前先取得加值中心（讀完設定與金鑰就結束讀取交易，SP4 最終審查 M-2）：拿不到
+    （沒有設定、金鑰不存在或解不開）時直接拋錯讓工作退避重試，紀錄維持原狀，不會被標成「可能
+    已送出」（`needs_query`）。"""
+    with Session(jctx.engine, expire_on_commit=False) as db:
+        provider = factory.get_provider(jctx.settings, db, company_id, environment="live")
+        db.rollback()
+    return provider
+
+
 def issue_job(jctx: JobContext) -> None:
     company_id, invoice_id = _ids(jctx.job.payload)
     generation = int(jctx.job.payload["generation"])
     attempt = jctx.job.attempts
     base = {"invoice_id": str(invoice_id), "generation": generation}
+    provider = _provider(jctx, company_id)
     step = jctx.run_system(
         company_id=company_id,
         action=ACTION_ISSUE,
@@ -195,7 +208,6 @@ def issue_job(jctx: JobContext) -> None:
         inv = db.get(EinvoiceRow, invoice_id)
         if inv is None:
             return
-        provider = factory.get_provider(jctx.settings, db, company_id, environment="live")
         req: IssueRequest | ProviderError
         try:
             req = issuing.to_issue_request(db, jctx.settings, inv)
@@ -368,6 +380,7 @@ def _three_phase(
     company_id = uuid.UUID(str(payload["company_id"]))
     generation = int(payload["generation"])
     attempt = jctx.job.attempts
+    provider = _provider(jctx, company_id)
     step = jctx.run_system(
         company_id=company_id,
         action=action,
@@ -381,7 +394,6 @@ def _three_phase(
         data = read(db)
         if data is None:
             return
-        provider = factory.get_provider(jctx.settings, db, company_id, environment="live")
         db.expunge_all()  # 保留已讀的值，結束讀取的交易後才呼叫加值中心
         db.rollback()
     if jctx.lease_lost or data[0].send_generation != generation:

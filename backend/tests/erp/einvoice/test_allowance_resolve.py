@@ -73,7 +73,12 @@ def test_resolve_unconfirmed_as_issued(
     company = o.ready_einvoice()
     inv, allowance_id = _unconfirmed(o, monkeypatch, 300)
     seen = _detail_allowance(o, inv["id"], allowance_id)
-    assert seen["actions"] == {"void": False, "resolve_issue": True, "resolve_void": False}
+    assert seen["actions"] == {
+        "void": False,
+        "resolve_issue": True,
+        "resolve_void": False,
+        "retry_void": False,
+    }
     assert seen["last_error"]["code"] == "allowance_unconfirmed"
 
     # 業務沒有權限
@@ -155,7 +160,12 @@ def test_resolve_void_unconfirmed(einv_owner: EinvUser, monkeypatch: pytest.Monk
         row = o.allowance_row(allowance_id)
         assert (row["status"], row["last_error_code"]) == ("issued", "allowance_void_unconfirmed")
         seen = _detail_allowance(o, inv["id"], allowance_id)
-        assert seen["actions"] == {"void": False, "resolve_issue": False, "resolve_void": True}
+        assert seen["actions"] == {
+            "void": False,
+            "resolve_issue": False,
+            "resolve_void": True,
+            "retry_void": False,
+        }
     # 確認已作廢
     body = {"outcome": "voided", "reason": "綠界後台已作廢"}
     assert error(_resolve(o, first, body, "resolve-void")) == (422, "payload_invalid")

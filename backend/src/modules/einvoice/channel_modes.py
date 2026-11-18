@@ -8,7 +8,9 @@
   `platform` 平台開給消費者、本系統不開這筆訂單的發票；`platform_periodic` 平台開給消費者、
   商家定期（例如每月）開一張給平台，由「通路結算」觸發。
 - `einvoice_channel_mode` 只能新增（trigger）。`mode_at` 取 `effective_from <= at` 中最新的一列，
-  沒有任何一列時用該通路種類的預設模式；改設定以生效時間區分訂單，不回溯。
+  沒有任何一列時用該通路種類的預設模式；改設定以生效時間區分訂單，不回溯。同一個生效時間以
+  最後設定的（`created_at`）為準；`created_at` 也相同時（固定時鐘、時鐘倒退）三處查詢
+  （`_mode_for`、`upcoming`、`listing`）都再依 `id` 排序，選到同一列（SP4 最終審查 M-3）。
 - `update`（`einvoice.channel_mode.update`）：只新增一列。通路帳號不屬於本公司 404
   `record_missing`；模式不屬於該通路種類 422 `channel_mode_invalid`；生效時間早於現在 5 分鐘以上
   422 `channel_mode_invalid`；沒給生效時間時是現在。
@@ -117,6 +119,7 @@ def _mode_for(db: Session, account: ChannelAccountRow, at: datetime) -> str:
         .order_by(
             EinvoiceChannelModeRow.effective_from.desc(),  # type: ignore[attr-defined]
             EinvoiceChannelModeRow.created_at.desc(),  # type: ignore[attr-defined]
+            EinvoiceChannelModeRow.id.desc(),  # type: ignore[attr-defined]
         )
         .limit(1)
     ).scalar_one_or_none()
@@ -139,6 +142,7 @@ def upcoming(
         .order_by(
             EinvoiceChannelModeRow.effective_from,  # type: ignore[arg-type]
             EinvoiceChannelModeRow.created_at.desc(),  # type: ignore[attr-defined]
+            EinvoiceChannelModeRow.id.desc(),  # type: ignore[attr-defined]
         )
     ).scalars()
     current = _mode_for(db, account, after)
@@ -311,6 +315,7 @@ def listing(ctx: CommandContext) -> dict[str, Any]:
             .order_by(
                 EinvoiceChannelModeRow.effective_from.desc(),  # type: ignore[attr-defined]
                 EinvoiceChannelModeRow.created_at.desc(),  # type: ignore[attr-defined]
+                EinvoiceChannelModeRow.id.desc(),  # type: ignore[attr-defined]
             )
         ).scalars()
     )

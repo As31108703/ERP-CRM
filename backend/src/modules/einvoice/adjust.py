@@ -10,6 +10,10 @@
   但沒有確定結果、可能已經開出的 `rejected` + `needs_query` 仍然算，寧可少折讓也不超過）。
 - `decide(db, inv, adjustment_total, now)`：本次調整等於剩餘可折讓額、而且可以作廢 → `void`；
   否則 `allowance`。
+- `allowance_void_problem(db, row)`：折讓作廢的期別規則（SP4 最終審查 I-2）。公司有啟用會計、
+  折讓日期（`issued_at` 的臺灣日期）所屬的營業稅期已申報時不能作廢（作廢會讓已申報 401 的退回
+  及折讓變少），回 409 `vat_period_filed` 的 `Problem`；以共享鎖讀期別列，標記已申報會等這筆
+  作廢結束。發票的作廢由 `void_window_open` 限制在同一期，不會遇到已申報的期別。
 """
 
 import uuid
@@ -20,6 +24,7 @@ from typing import Literal
 from sqlalchemy import func, or_
 from sqlmodel import Session, select
 
+from src.core.problem import Problem
 from src.modules.einvoice.entity import EinvoiceAllowanceRow, EinvoiceRow
 from src.modules.einvoice.periods import invoice_period, taipei_date
 from src.platform.context import WorkspaceRow
@@ -33,6 +38,10 @@ MSG_USE_RETURN = (
     "這張發票來自出貨單 {doc_no}。要退貨請在出貨單開銷貨退回單；內容填錯請用『註銷重開』"
 )
 MSG_DEPOSIT_APPLIED = "這張訂金發票已經扣抵到出貨發票，不能作廢；請改開折讓單"
+MSG_ALLOWANCE_VAT_FILED = (
+    "這張折讓單屬於{label}，這一期的營業稅已經申報，作廢會改變已申報的金額；"
+    "要作廢請先由記帳士重新開啟這一期"
+)
 
 
 @dataclass(frozen=True)
@@ -115,3 +124,33 @@ def decide(
     if adjustment_total == remaining_allowable(db, inv) and can_void(db, inv, now).allowed:
         return "void"
     return "allowance"
+
+
+def allowance_void_problem(db: Session, row: EinvoiceAllowanceRow) -> Problem | None:
+    """折讓所屬的營業稅期已申報時的 409 `vat_period_filed`（見模組說明）；可以作廢時回 None。"""
+    if row.issued_at is None:
+        return None
+    company = db.get(WorkspaceRow, row.company_id)
+    if company is None or "accounting" not in (company.modules or []):
+        return None
+    from src.modules.erp.accounting.vat import periods as vat_periods
+
+    cycle = vat_cycle(db, row.company_id)
+    period = vat_periods.period_of(taipei_date(row.issued_at), cycle)
+    if not vat_periods.is_filed(db, row.company_id, period, lock=True):
+        return None
+    return Problem(
+        409,
+        "vat_period_filed",
+        MSG_ALLOWANCE_VAT_FILED.format(label=vat_periods.label(period, cycle)),
+        detail={"vat_period": period},
+    )
+
+
+def deposit_applied(db: Session, inv: EinvoiceRow) -> bool:
+    """訂金發票已扣抵到出貨發票（裁定 R-30）：不能作廢、也不能註銷重開，只能折讓。"""
+    if inv.request_kind != "deposit" or inv.request_id is None:
+        return False
+    from src.modules.erp.sales import api as sales_api
+
+    return sales_api.deposit_applied_total(db, inv.company_id, inv.request_id) > 0

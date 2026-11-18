@@ -327,13 +327,7 @@ def post_sale(
     return doc
 
 
-def _handler(ctx: CommandContext) -> store_invoice_hooks.StoreInvoiceHandler | None:
-    """門市發票登錄處理器；處理器說這家公司不適用（`enabled(ctx)` 為 false，例如沒有啟用電子發票，
-    裁定 R-15）時視同沒有處理器。"""
-    handler = store_invoice_hooks.current()
-    if handler is None or not getattr(handler, "enabled", lambda _ctx: True)(ctx):
-        return None
-    return handler
+_handler = store_invoice_hooks.for_company
 
 
 def _write_registration(doc: StoreSaleRow, result: RegisterResult) -> None:

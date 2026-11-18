@@ -147,13 +147,7 @@ def _insert(
     return row
 
 
-def _handler(ctx: CommandContext) -> invoice_hooks.InvoiceRequestHandler | None:
-    """已登記且這家公司適用的處理器：處理器可以宣告 `enabled(ctx)`（例如公司沒有啟用電子發票
-    時回 False，裁定 R-15），沒有宣告視為適用。"""
-    handler = invoice_hooks.current()
-    if handler is None or not getattr(handler, "enabled", lambda _ctx: True)(ctx):
-        return None
-    return handler
+_handler = invoice_hooks.for_company
 
 
 def create(
