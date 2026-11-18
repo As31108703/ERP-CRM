@@ -274,7 +274,8 @@ describe("einvoice setup wizard", () => {
     const { wrapper, router } = await mountApp("/erp/einvoice/setup");
     // 還不能送出：照後端的 actions，不顯示送出鈕
     expect(wrapper.find("[data-testid=backlog-release]").exists()).toBe(false);
-    expect(wrapper.find("[data-testid=backlog-cannot-send]").exists()).toBe(true);
+    // 後端沒給原因：只說目前不能送出，不猜是權限還是還沒啟用
+    expect(wrapper.get("[data-testid=backlog-cannot-send]").text()).toBe("目前不能送出。");
     stubApi(einvBase({ [`${API}/settings`]: settings({ status: "live", actions: { activate: false, suspend: true, resume: false } }, KEYS), [`${API}/backlog`]: empty }));
     await router.push("/erp/einvoice/invoices");
     await router.push("/erp/einvoice/setup");
@@ -377,9 +378,93 @@ describe("einvoice setup wizard", () => {
     await wrapper.get("[data-testid=credential-live-save]").trigger("click");
     await settle();
     expect(wrapper.get("[data-testid=credential-live-error]").text()).toBe("特店編號格式不符（後端）");
+    // 後端明確拒絕：結果是確定的，不另外請使用者重新輸入
+    expect(wrapper.find("[data-testid=credential-live-retype]").exists()).toBe(false);
     expect(key.value).toBe("");
     expect(iv.value).toBe("");
     expect(document.body.innerHTML).not.toContain("pwFHCqoQZGmho4w6");
+  });
+
+  it("credential save with unknown outcome asks to enter the keys again", async () => {
+    let offline = true;
+    stubApi(
+      einvBase({
+        [`${API}/settings`]: settings(),
+        [`PUT ${API}/credentials/live`]: () => {
+          if (!offline) return new Response(JSON.stringify({ result: "c1" }), { status: 200, headers: { "Content-Type": "application/json" } });
+          offline = false;
+          throw new TypeError("Failed to fetch");
+        },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/einvoice/setup");
+    await wrapper.get("[data-testid=credential-live-merchant-input]").setValue("3002607");
+    typeInto(wrapper.get("[data-testid=credential-live-key]").element, "pwFHCqoQZGmho4w6");
+    typeInto(wrapper.get("[data-testid=credential-live-iv]").element, "EkRm7iFT261dpevs");
+    await settle();
+    await wrapper.get("[data-testid=credential-live-save]").trigger("click");
+    await settle();
+    expect(wrapper.get("[data-testid=credential-live-error]").text()).toBe("無法連線到伺服器，請確認網路後再試。");
+    expect(wrapper.get("[data-testid=credential-live-retype]").text()).toBe("金鑰沒有確定存好，請重新輸入 HashKey 與 HashIV 再儲存一次。");
+    expect(document.body.innerHTML).not.toContain("pwFHCqoQZGmho4w6");
+    // 重新輸入並存好之後清掉這句
+    typeInto(wrapper.get("[data-testid=credential-live-key]").element, "pwFHCqoQZGmho4w6");
+    typeInto(wrapper.get("[data-testid=credential-live-iv]").element, "EkRm7iFT261dpevs");
+    await settle();
+    await wrapper.get("[data-testid=credential-live-save]").trigger("click");
+    await settle();
+    expect(wrapper.find("[data-testid=credential-live-retype]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=credential-live-error]").exists()).toBe(false);
+  });
+
+  it("other reloads keep unsaved seller and defaults edits", async () => {
+    let version = 5;
+    let stale = false;
+    let saved: Obj = {};
+    const fetchMock = stubApi(
+      einvBase({
+        [`${API}/settings`]: () => new Response(JSON.stringify(settings({ row_version: version, ...saved })), { status: 200, headers: { "Content-Type": "application/json" } }),
+        [`PATCH ${API}/settings`]: (_url: string, init: RequestInit) => {
+          if (stale) {
+            stale = false;
+            version += 1;
+            return new Response(JSON.stringify({ error: { code: "record_stale", message: "這筆資料剛被別人修改，請重新整理後再改（後端）" } }), { status: 409, headers: { "Content-Type": "application/json" } });
+          }
+          const body = JSON.parse(String(init.body)) as Obj;
+          if ("seller_name" in body) saved = { ...saved, seller_name: `${String(body.seller_name)}（後端整理過）` };
+          version += 1;
+          return new Response(JSON.stringify({ result: "c1" }), { status: 200, headers: { "Content-Type": "application/json" } });
+        },
+        [`POST ${API}/tracks/sync`]: { result: "ok" },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/einvoice/setup");
+    const name = () => (wrapper.get("[data-testid=setup-seller-name]").element as HTMLInputElement).value;
+    const carrier = () => (wrapper.get("[data-testid=setup-default-carrier]").element as HTMLSelectElement).value;
+    await wrapper.get("[data-testid=setup-seller-name]").setValue("還沒儲存的名稱");
+    await wrapper.get("[data-testid=setup-default-carrier]").setValue((wrapper.get("[data-testid=setup-default-carrier]").findAll("option").at(-1)?.element as HTMLOptionElement).value);
+    const picked = carrier();
+    // 勾選、同步字軌都會重新讀設定，但不蓋掉還沒儲存的輸入
+    await wrapper.get("[data-testid=setup-ack-contract]").setValue(true);
+    await settle();
+    await wrapper.get("[data-testid=setup-tracks-sync]").trigger("click");
+    await settle();
+    expect(callsTo(fetchMock, `${API}/settings`, "GET").length).toBeGreaterThanOrEqual(3);
+    expect(name()).toBe("還沒儲存的名稱");
+    expect(carrier()).toBe(picked);
+    // 儲存失敗（409）也留著，再存一次用新的版本號
+    stale = true;
+    await wrapper.get("[data-testid=setup-step-seller] form").trigger("submit");
+    await settle();
+    expect(wrapper.get("[data-testid=setup-error-seller]").text()).toBe("這筆資料剛被別人修改，請重新整理後再改（後端）");
+    expect(name()).toBe("還沒儲存的名稱");
+    await wrapper.get("[data-testid=setup-step-seller] form").trigger("submit");
+    await settle();
+    const patches = callsTo(fetchMock, `${API}/settings`, "PATCH");
+    expect(header(patches[patches.length - 1], "If-Match-Record")).toBe(String(version - 1));
+    // 自己儲存成功後才換成後端的值；預設值表單沒存，照樣留著
+    expect(name()).toBe("還沒儲存的名稱（後端整理過）");
+    expect(carrier()).toBe(picked);
   });
 
   it("suspend and resume follow backend actions", async () => {

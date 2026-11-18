@@ -249,7 +249,6 @@ test("einvoice › shopee collect and remit monthly draft", async () => {
   // 以 SP3 的撥款資料 API 產生上個月的月結請求，發票頁出現等待確認的彙總發票草稿
   await shopeeMonthlySettlement(w.owner.api, w.company, shopee, 31500);
   await open(page, "/erp/einvoice/invoices?tab=attention", "page-einv-invoices");
-  await page.getByTestId("einv-tab-attention").click();
   const item = page.getByTestId("einv-attention-draft_waiting");
   await expect(item).toContainText("通路彙總發票草稿 31,500 元等待確認");
   await item.getByTestId("einv-attention-link").click();
@@ -363,10 +362,10 @@ test("einvoice › accountant vat data", async ({ browser }, info) => {
     expect(Number(tax.replace(/,/g, ""))).toBeGreaterThan(0);
     expect(Number(used)).toBeGreaterThanOrEqual(7);
     expect(Number(voided)).toBe(1);
-    // 畫面上「減：退回及折讓」那一列是 100 與 5
-    const returnsRow = page.getByTestId("vat-table-output").locator("tr").filter({ hasText: "減：退回及折讓" }).first();
-    await expect(returnsRow).toContainText("100");
-    await expect(returnsRow).toContainText("5");
+    // 畫面上「減：退回及折讓」那一列的數字欄正好是 100 與 5（逐格比對，不是整列含有「5」）
+    const returnsRow = page.getByTestId("vat-table-output-row").filter({ hasText: "減：退回及折讓" });
+    await expect(returnsRow).toHaveCount(1);
+    await expect(returnsRow.locator("td.num")).toHaveText([String(rows.returns.net), String(rows.returns.tax)]);
     await expect(page.locator("body")).not.toContainText(NO_DEBIT_CREDIT);
     await page.getByTestId("vat-invoices-link").click();
     await expect(page.getByTestId("page-einv-invoices")).toBeVisible();
@@ -399,5 +398,17 @@ test("einvoice › store sale external invoices", async () => {
     .toBe("checked");
   await w.owner.api.ok("POST", `/api/v1/imports/batches/${batch.result}/confirm`, {}, { company: w.company });
   for (const n of numbers) await expectInvoices(page, n, 1, "已登錄");
+
+  // 單張登錄（介面）：收銀機漏匯入的一張，登錄後在發票清單看得到
+  const single = `${letters}${base + 2}`;
   await open(page, "/erp/einvoice/external", "page-einv-external");
+  const form = page.getByTestId("external-form");
+  await expect(form).toHaveCount(1);
+  await form.getByTestId("external-no").fill(single);
+  await form.getByTestId("external-date").fill(taipeiDay());
+  await form.getByTestId("external-total").fill("105");
+  await form.getByTestId("external-submit").click();
+  await expect(page.getByTestId("external-notice")).toHaveText(`已登錄發票 ${single}。`);
+  await expect(form.getByTestId("external-error")).toHaveCount(0);
+  await expectInvoices(page, single, 1, "已登錄");
 });

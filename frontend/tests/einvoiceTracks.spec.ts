@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { bodyOf, callsTo, mountApp, resetClient, settle, stubApi } from "./authHarness";
 import { err } from "./erpDocHarness";
-import { einvBase } from "./einvoiceHarness";
+import { einvBase, EINV_PERMS } from "./einvoiceHarness";
 import "../src/modules/einvoice/production/TracksPage.vue";
 import "../src/modules/einvoice/production/ChannelModesPage.vue";
 
@@ -88,6 +88,19 @@ describe("einvoice tracks", () => {
     expect(wrapper.find("[data-testid=tracks-how-to]").exists()).toBe(false);
     expect(wrapper.find("[data-testid=tracks-sync]").exists()).toBe(false);
     expect(wrapper.find("[data-testid=tracks-add-form]").exists()).toBe(false);
+  });
+
+  it("setup link only with manage permission", async () => {
+    stubApi(einvBase({ [`${API}/tracks`]: tracks() }));
+    const first = await mountApp("/erp/einvoice/tracks");
+    expect(first.wrapper.get("[data-testid=tracks-setup-link]").attributes("href")).toContain("/erp/einvoice/setup");
+    first.wrapper.unmount();
+    document.body.innerHTML = "";
+    resetClient();
+    stubApi(einvBase({ [`${API}/tracks`]: tracks() }, EINV_PERMS.filter((p) => p !== "einvoice:manage")));
+    const second = await mountApp("/erp/einvoice/tracks");
+    expect(second.wrapper.find("[data-testid=page-einv-tracks]").exists()).toBe(true);
+    expect(second.wrapper.find("[data-testid=tracks-setup-link]").exists()).toBe(false);
   });
 
   it("add track validation message from backend", async () => {
