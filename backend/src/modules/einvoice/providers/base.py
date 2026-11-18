@@ -12,6 +12,10 @@ API 格式。
 - 錯誤一律拋 `ProviderError`，由轉接器分成四類：`retryable`（網路、逾時、5xx）、`rejected`
   （資料錯誤，需要人修正）、`ambiguous`（送出後沒收到回應，不知道有沒有成功：一律先以
   `query` 查詢）、`unsupported`（這家加值中心不支援）。`message` 是白話且已遮蔽金鑰與載具號碼。
+- 開立結果與查詢結果的 `api` 是轉接器用了哪一支 API 開立（例如綠界的 `b2c`、`b2b_storage`；
+  只有一支 API 的轉接器為 None），發票記在 `einvoice.issue_api`。之後作廢、折讓與查詢這張發票時
+  以 `issued_via` 帶回這個值，轉接器依它選端點，不依當下的設定判斷（Task 13，T5／T6 RM-3）；
+  `issued_via` 為 None（還沒開出、或舊資料）時轉接器照自己的預設規則選。
 """
 
 from dataclasses import dataclass
@@ -68,6 +72,7 @@ class IssueResult:
     random_number: str
     issued_at: datetime
     provider_ref: str | None = None
+    api: str | None = None
 
 
 @dataclass(frozen=True)
@@ -79,6 +84,7 @@ class VoidRequest:
     number: str
     issued_on: date
     reason: str
+    issued_via: str | None = None
 
 
 @dataclass(frozen=True)
@@ -93,6 +99,7 @@ class AllowanceRequest:
     lines: list[IssueLine]
     amount: int
     tax_amount: int
+    issued_via: str | None = None
 
 
 @dataclass(frozen=True)
@@ -109,6 +116,7 @@ class VoidAllowanceRequest:
     allowance_number: str
     provider_allowance_no: str | None
     reason: str
+    issued_via: str | None = None
 
 
 @dataclass(frozen=True)
@@ -122,6 +130,7 @@ class ProviderRef:
     issued_on: date | None
     allowance_number: str | None = None
     provider_allowance_no: str | None = None
+    issued_via: str | None = None
 
 
 @dataclass(frozen=True)
@@ -133,6 +142,7 @@ class ProviderStatus:
     # 加值中心已上傳大平台（存證完成）
     uploaded: bool = False
     voided: bool = False
+    api: str | None = None
 
 
 @dataclass(frozen=True)
@@ -158,6 +168,11 @@ class Capabilities:
     vendor_member_carrier: bool
     verify_mobile_barcode: bool
     verify_love_code: bool
+
+
+class ProviderUnavailable(RuntimeError):  # noqa: N818
+    """這家公司目前沒有可用的加值中心：沒有電子發票設定或沒有填特店編號（設定問題，不是程式
+    錯誤；週期工作遇到它不必重試，T13 RR-M3）。是 RuntimeError 的子類別，既有的呼叫端不受影響。"""
 
 
 class ProviderError(Exception):

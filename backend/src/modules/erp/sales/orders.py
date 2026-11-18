@@ -72,7 +72,21 @@ STATUS_LABELS = {
     SHIPPED: "已出貨",
     CLOSED: "已結案",
 }
-CARRIER_TYPES = ("3J0002", "CQ0001", "vendor")
+# 載具類型與名稱（MIG 的共通性載具與加值中心會員載具；`/erp/options` 的 `einvoice_carrier_types`
+# 與發票明細的載具名稱共用這一份）
+CARRIER_TYPE_LABELS: dict[str, str] = {
+    "3J0002": "手機條碼",
+    "CQ0001": "自然人憑證條碼",
+    "vendor": "加值中心會員載具",
+}
+CARRIER_TYPES = tuple(CARRIER_TYPE_LABELS)
+# 載具號碼的格式（前端即時檢查用；MIG：手機條碼 `/` 加 7 碼、自然人憑證 2 碼英文大寫加 14 碼數字；
+# 會員載具沒有號碼）與要不要向加值中心驗證（`POST /einvoice/verify` 的 kind）
+CARRIER_TYPE_HINTS: dict[str, dict[str, str | None]] = {
+    "3J0002": {"pattern": "^/[0-9A-Z.+-]{7}$", "verify": "mobile_barcode"},
+    "CQ0001": {"pattern": "^[A-Z]{2}[0-9]{14}$", "verify": None},
+    "vendor": {"pattern": None, "verify": None},
+}
 INVOICE_BY = ("merchant", "platform", "platform_periodic")
 PAYMENT_STATUSES = ("paid", "cod", "unpaid")
 BUYER_KEYS = ("name", "phone", "email", "address")

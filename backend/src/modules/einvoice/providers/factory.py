@@ -15,7 +15,7 @@ from sqlmodel import Session
 
 from src.config.settings import Settings
 from src.modules.einvoice.entity import PROVIDER_ECPAY, EinvoiceSettingRow
-from src.modules.einvoice.providers.base import EInvoiceProvider
+from src.modules.einvoice.providers.base import EInvoiceProvider, ProviderUnavailable
 from src.modules.einvoice.providers.ecpay.provider import EcpayProvider
 from src.modules.einvoice.providers.simulated import SimulatedProvider
 
@@ -51,7 +51,7 @@ def get_provider(
         return _OVERRIDE(company_id, environment)
     row = db.get(EinvoiceSettingRow, company_id)
     if row is None:
-        raise RuntimeError("公司沒有電子發票設定（einvoice_setting）")
+        raise ProviderUnavailable("公司沒有電子發票設定（einvoice_setting）")
     if row.provider == PROVIDER_ECPAY:
         return EcpayProvider.from_db(settings, db, company_id, environment)
     raise RuntimeError(f"不認得的加值中心：{row.provider}")

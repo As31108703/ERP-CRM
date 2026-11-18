@@ -83,6 +83,7 @@ STATUS_LABELS: dict[str, str] = {
     "pending_review": "審核中",
     "review_rejected": "審核不通過",
     "authorized": "已授權、尚未設定",
+    "unknown": "狀態不明（請到綠界廠商後台確認）",
 }
 _TRACK_RE = re.compile(r"[A-Z]{2}", re.ASCII)
 ADD_KEYS = frozenset({"period", "track", "start_no", "end_no"})

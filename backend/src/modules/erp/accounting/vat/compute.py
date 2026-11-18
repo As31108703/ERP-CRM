@@ -8,7 +8,7 @@
   `period_details` 核對：明細有資料而且應稅稅額合計和彙總不同時加提醒。來源以
   `output_sources.for_company` 取得；沒有註冊來源、或來源不適用這家公司（沒有啟用電子發票）時
   `source_registered = False`、銷項各列為 0，提醒「電子發票模組未啟用…」，其他步驟照常。
-  `101 = 銷項稅額 − 退回折讓稅額`。
+  `101 = 銷項稅額 − 退回折讓稅額`。來源提供 `filing_warnings` 時，它回的句子加進「銷項」的提醒。
 - **進項**：本期（`vat_period`）有效的 `acc_input_doc`。扣抵代號 1 進貨及費用、2 固定資產；
   3、4 不得扣抵（列在 `non_deductible`，不計入 107）。依 401 的憑證類別彙總：格式 21 統一發票
   扣抵聯、25 三聯式收銀機發票扣抵聯及一般稅額計算之電子發票、22 載有稅額之其他憑證、23／24
@@ -458,6 +458,9 @@ def compute(
         result.notice("output", NO_SOURCE_NOTICE)
     else:
         _check_details(result, source, db, company_id, period)
+        warnings = getattr(source, "filing_warnings", None)
+        for text_ in warnings(db, company_id, period) if warnings is not None else []:
+            result.notice("output", text_)
     for item in excluded:
         result.notice(
             "input",

@@ -4,7 +4,9 @@
   `/AB•••••`，規格 §5.13 的「載具：手機條碼 /AB•••••」）；沒有號碼（會員載具）時 None。
   載具號碼只在這裡解開，結果不寫進任何地方。
 - `list_invoices(ctx, query)`：`period`（預設今天所屬的期別；已有期別的看期別，還沒開出的看建立
-  時間落在這一期）、`status`、`kind`、`origin`、`q`（號碼、買方統編、來源單號，部分比對）、
+  時間落在這一期）或 `vat_period`（營業稅期，依公司的申報週期解讀：按月申報是那一個月，例如
+  `11511`；看開立時間，還沒開出的看建立時間；兩者擇一，Task 13 附錄 13）、`status`、`kind`、
+  `origin`、`q`（號碼、買方統編、來源單號，部分比對）、
   `cursor`、`limit`（預設 50，最多 200）。依建立時間新到舊。
 - `detail(ctx, invoice_id)`：清單欄位加上明細、折讓、作廢紀錄、註銷重開的連結、最近的錯誤與
   `actions`。另一家公司或不存在的 id 一律 404 `doc_missing`。
@@ -17,6 +19,9 @@
     （`manual.may_fix`：可能已開出的不能改欄位）、`issue_draft`（草稿沒有建立時的問題、撥款
     資料也沒有更新）、
     `refresh_draft`（彙總發票草稿有更新的撥款資料，裁定 R-34）、`proof_pdf`（有統編、已開出）。
+  - `voids[]` 帶 `source`（`return` 銷貨退回自動觸發、`manual` 使用者作廢或註銷）、
+    `source_label` 與退回單號 `source_doc_no`；有統編的發票被退回自動作廢時 `warnings` 加
+    `{code: "b2b_contact_buyer", label}`（手動作廢不加，Task 13）。
   - 折讓的 `actions`：`void`（作廢折讓）、`resolve_issue`（送出沒有確定結果，等人確認是否已
     開立）、`resolve_void`（作廢沒有確定結果，等人確認是否已作廢）。
 - `verify(ctx, kind, code)`：先檢查格式（手機條碼 8 碼、以 `/` 開頭；捐贈碼 3 到 7 位數字），
@@ -29,7 +34,7 @@ import base64
 import json
 import re
 import uuid
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from sqlalchemy import func, or_
@@ -59,13 +64,11 @@ from src.modules.einvoice.providers.base import ProviderError
 from src.modules.einvoice.request_mapping import (
     _MOBILE_BARCODE_RE,
     _NPOBAN_RE,
-    CITIZEN_CERT,
     MIXED,
-    MOBILE_BARCODE,
     TAX_LABELS,
-    VENDOR,
 )
 from src.modules.erp.common import routes
+from src.modules.erp.sales.orders import CARRIER_TYPE_LABELS
 from src.platform import secretbox
 from src.platform.context import CommandContext
 
@@ -76,16 +79,19 @@ MAX_LIMIT = 200
 Q_MAX = 50
 _CURSOR_MAX = 200
 _PERIOD_RE = re.compile(r"[0-9]{3}(0[2468]|1[02])", re.ASCII)
+_VAT_PERIOD_RE = re.compile(r"[0-9]{3}(0[1-9]|1[0-2])", re.ASCII)
 _LIMIT_RE = re.compile(r"[0-9]{1,3}", re.ASCII)
 KINDS = ("b2c", "b2b")
 ORIGINS = ("system", "external")
-CARRIER_LABELS = {
-    MOBILE_BARCODE: "手機條碼",
-    CITIZEN_CERT: "自然人憑證條碼",
-    VENDOR: "會員載具",
-}
+CARRIER_LABELS = CARRIER_TYPE_LABELS
 TAX_TYPE_LABELS = {**TAX_LABELS, MIXED: "混合稅率"}
 VOID_KIND_LABELS = {"void": "作廢", "cancel": "註銷重開"}
+VOID_SOURCE_RETURN = "return"
+VOID_SOURCE_MANUAL = "manual"
+VOID_SOURCE_LABELS = {VOID_SOURCE_RETURN: "銷貨退回自動作廢", VOID_SOURCE_MANUAL: "手動"}
+MSG_B2B_CONTACT_AUTO = (
+    "這張有統編的發票因銷貨退回 {doc_no} 由系統自動作廢，請聯絡買方取回或確認作廢"
+)
 VOID_STATUS_LABELS = {
     "queued": "等待送出",
     "issuing": "處理中",
@@ -239,11 +245,46 @@ def item_out(ctx: CommandContext, inv: EinvoiceRow, allowance_total: int) -> dic
     }
 
 
+def _vat_bounds(ctx: CommandContext, value: str) -> tuple[date, date]:
+    """營業稅期（`vat_period`，依公司的申報週期解讀）的第一天與最後一天。按月申報是那一個月
+    （例如 `11511`）；按雙月申報要是雙數月，與發票期別相同。"""
+    if _VAT_PERIOD_RE.fullmatch(value) is None:
+        raise _query_invalid()
+    year, month = int(value[:3]) + 1911, int(value[3:])
+    if adjust.vat_cycle(ctx.db, ctx.require_workspace().id) == adjust.MONTHLY:
+        first = date(year, month, 1)
+        nxt = date(year + 1, 1, 1) if month == 12 else date(year, month + 1, 1)
+        return first, nxt - timedelta(days=1)
+    if _PERIOD_RE.fullmatch(value) is None:
+        raise _query_invalid()
+    return period_range(value)
+
+
 def list_invoices(ctx: CommandContext, query: dict[str, str | None]) -> dict[str, Any]:
     company_id = ctx.require_workspace().id
+    vat_period = query.get("vat_period")
+    if vat_period and query.get("period"):
+        raise _query_invalid()
+    if vat_period:
+        return _list(ctx, company_id, query, *_vat_bounds(ctx, vat_period), by_period=None)
     period = query.get("period") or invoice_period(taipei_date(ctx.now))
     if _PERIOD_RE.fullmatch(period) is None:
         raise _query_invalid()
+    first, last = period_range(period)
+    return _list(ctx, company_id, query, first, last, by_period=period)
+
+
+def _list(
+    ctx: CommandContext,
+    company_id: uuid.UUID,
+    query: dict[str, str | None],
+    first: date,
+    last: date,
+    *,
+    by_period: str | None,
+) -> dict[str, Any]:
+    """`by_period` 有值時看發票期別（還沒開出的看建立時間）；None 時（營業稅期）看開立時間
+    （還沒開出的看建立時間）。"""
     status = _choice(query.get("status"), INVOICE_STATUSES)
     kind = _choice(query.get("kind"), KINDS)
     origin = _choice(query.get("origin"), ORIGINS)
@@ -251,18 +292,18 @@ def list_invoices(ctx: CommandContext, query: dict[str, str | None]) -> dict[str
     if len(q) > Q_MAX:
         raise _query_invalid()
     limit = _limit(query.get("limit"))
-    first, last = period_range(period)
     start = datetime.combine(first, time(), tzinfo=TAIPEI)
     end = datetime.combine(last + timedelta(days=1), time(), tzinfo=TAIPEI)
-    stmt = select(EinvoiceRow).where(
-        EinvoiceRow.company_id == company_id,
-        or_(
-            EinvoiceRow.period == period,
-            (EinvoiceRow.period.is_(None))  # type: ignore[union-attr]
-            & (EinvoiceRow.created_at >= start)  # type: ignore[operator]
-            & (EinvoiceRow.created_at < end),  # type: ignore[operator]
-        ),
+    unissued = (
+        (EinvoiceRow.period.is_(None))  # type: ignore[union-attr]
+        & (EinvoiceRow.created_at >= start)  # type: ignore[operator]
+        & (EinvoiceRow.created_at < end)  # type: ignore[operator]
     )
+    if by_period is not None:
+        matched = EinvoiceRow.period == by_period
+    else:
+        matched = (EinvoiceRow.issued_at >= start) & (EinvoiceRow.issued_at < end)  # type: ignore[operator]
+    stmt = select(EinvoiceRow).where(EinvoiceRow.company_id == company_id, or_(matched, unissued))
     if status is not None:
         stmt = stmt.where(EinvoiceRow.status == status)
     if kind is not None:
@@ -405,11 +446,26 @@ def _allowance_out(ctx: CommandContext, row: EinvoiceAllowanceRow) -> dict[str, 
     }
 
 
-def _void_out(row: EinvoiceVoidRow) -> dict[str, Any]:
+def _void_source(db: Session, row: EinvoiceVoidRow) -> tuple[str, str | None]:
+    """作廢的來源：`return`（銷貨退回自動觸發，紀錄帶調整請求）或 `manual`；
+    回（來源, 退回單號）。"""
+    if row.request_id is None:
+        return VOID_SOURCE_MANUAL, None
+    from src.modules.erp.invoice_requests import InvoiceRequestRow
+
+    request = db.get(InvoiceRequestRow, row.request_id)
+    return VOID_SOURCE_RETURN, request.source_doc_no if request is not None else None
+
+
+def _void_out(db: Session, row: EinvoiceVoidRow) -> dict[str, Any]:
+    source, doc_no = _void_source(db, row)
     return {
         "id": str(row.id),
         "kind": row.kind,
         "kind_label": VOID_KIND_LABELS.get(row.kind, row.kind),
+        "source": source,
+        "source_label": VOID_SOURCE_LABELS[source],
+        "source_doc_no": doc_no,
         "reason": row.reason,
         "status": row.status,
         "status_label": VOID_STATUS_LABELS.get(row.status, row.status),
@@ -453,15 +509,25 @@ def detail(ctx: CommandContext, rid: str) -> dict[str, Any]:
             .order_by(EinvoiceAllowanceRow.created_at, EinvoiceAllowanceRow.id)  # type: ignore[arg-type]
         ).scalars()
     )
-    voids = db.execute(
-        select(EinvoiceVoidRow)
-        .where(EinvoiceVoidRow.invoice_id == inv.id)
-        .order_by(EinvoiceVoidRow.created_at, EinvoiceVoidRow.id)  # type: ignore[arg-type]
-    ).scalars()
+    voids = list(
+        db.execute(
+            select(EinvoiceVoidRow)
+            .where(EinvoiceVoidRow.invoice_id == inv.id)
+            .order_by(EinvoiceVoidRow.created_at, EinvoiceVoidRow.id)  # type: ignore[arg-type]
+        ).scalars()
+    )
     refreshable = _refreshable(ctx, inv)
     warnings = [{"code": "settlement_outdated", "label": MSG_REFRESH}] if refreshable else []
     if inv.status == "draft" and inv.last_error_code and inv.last_error_message:
         warnings.append({"code": inv.last_error_code, "label": inv.last_error_message})
+    if inv.kind == "b2b":
+        # 銷貨退回自動作廢的有統編發票：提醒聯絡買方（手動作廢時使用者已勾選聯絡過，不提醒）
+        for row in voids:
+            source, doc_no = _void_source(db, row)
+            if source == VOID_SOURCE_RETURN and row.kind == "void" and row.status != "withdrawn":
+                label = MSG_B2B_CONTACT_AUTO.format(doc_no=doc_no or "")
+                warnings.append({"code": "b2b_contact_buyer", "label": label})
+                break
     return {
         **item_out(ctx, inv, adjust.allowed_total(db, inv.id)),
         "kind": inv.kind,
@@ -497,7 +563,7 @@ def detail(ctx: CommandContext, rid: str) -> dict[str, Any]:
             for line in lines
         ],
         "allowances": [_allowance_out(ctx, row) for row in allowance_rows],
-        "voids": [_void_out(row) for row in voids],
+        "voids": [_void_out(db, row) for row in voids],
         "reissued_from": _link(db, inv.reissued_from_id),
         "reissued_to": _link(db, inv.reissued_to_id),
         "last_error": _error(inv.last_error_code, inv.last_error_message),

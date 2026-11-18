@@ -24,6 +24,11 @@
 `deduction_codes` 是費用發票能不能扣抵的選項（`accounting.expense.expenses.DEDUCTION_LABELS`）。
 `money_methods` 是收付款方式（`accounting.arap.common.METHOD_LABELS`，與收款單、付款單接受的
 值同一份定義）；`check_statuses` 是支票狀態（`accounting.arap.checks.STATUS_LABELS`）。
+`einvoice_carrier_types` 是發票的載具類型（`sales.orders.CARRIER_TYPE_LABELS`，與訂單、手動開立
+接受的值同一份定義；`pattern` 是號碼格式、`verify` 是要向加值中心驗證的種類或 null；子專案 4
+Task 13）。`einvoice_external_kinds`（外部發票種類）、`einvoice_default_carrier_policies`（B2C 沒有
+載具也不捐贈時的預設）、`einvoice_zero_tax_reasons`（零稅率原因 71–79）、`einvoice_customs_marks`
+（通關方式）的名稱在 `erp.einvoice_labels`，與電子發票模組接受的值同一份定義。
 `payout_statuses` 是撥款資料的狀態（`accounting.recon.payouts.STATUS_LABELS`，與撥款清單的
 `status_label` 同一份定義）。
 `trial_balance_bases` 是試算表的計算方式（`accounting.ledger.books.BASIS_LABELS`，第一個是預設，
@@ -45,8 +50,15 @@ from src.modules.erp.accounting.settings import VAT_CYCLE_LABELS, VAT_FILER_MODE
 from src.modules.erp.accounting.vat import input_docs
 from src.modules.erp.accounting.vat.counties import COUNTY_LABELS
 from src.modules.erp.accounting.voucher import messages as voucher_messages
+from src.modules.erp.einvoice_labels import (
+    CARRIER_POLICY_LABELS,
+    CUSTOMS_MARK_LABELS,
+    EXTERNAL_KIND_LABELS,
+    ZERO_TAX_REASON_LABELS,
+)
 from src.modules.erp.inventory import bundles, items
 from src.modules.erp.sales import channels
+from src.modules.erp.sales.orders import CARRIER_TYPE_HINTS, CARRIER_TYPE_LABELS
 from src.platform.context import CommandContext
 from src.platform.pipeline import company_read
 
@@ -94,4 +106,12 @@ def read_options(ctx: CommandContext = Depends(company_read("company:read"))) ->
         "input_deduction_codes": voucher_messages.options(input_docs.DEDUCTION_LABELS),
         "deduction_codes": voucher_messages.options(expenses.DEDUCTION_LABELS),
         "payout_statuses": voucher_messages.options(payouts.STATUS_LABELS),
+        "einvoice_carrier_types": [
+            {"value": value, "label": label, **CARRIER_TYPE_HINTS[value]}
+            for value, label in CARRIER_TYPE_LABELS.items()
+        ],
+        "einvoice_external_kinds": voucher_messages.options(EXTERNAL_KIND_LABELS),
+        "einvoice_default_carrier_policies": voucher_messages.options(CARRIER_POLICY_LABELS),
+        "einvoice_zero_tax_reasons": voucher_messages.options(ZERO_TAX_REASON_LABELS),
+        "einvoice_customs_marks": voucher_messages.options(CUSTOMS_MARK_LABELS),
     }

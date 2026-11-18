@@ -155,6 +155,39 @@ def test_mark_filed_settlement_voucher(
     assert owner.role_account("vat_payable")["balance"] == 0
 
 
+class _WarningSource(FakeSource):
+    """有申報前提醒的銷項來源（子專案 4 的 `filing_warnings`）。"""
+
+    def __init__(self, data: Any) -> None:
+        super().__init__(data)
+        self.sentences: list[str] = []
+
+    def filing_warnings(self, *_args: Any) -> list[str]:
+        return list(self.sentences)
+
+
+def test_mark_filed_rechecks_output_warnings(
+    erp_app: TestClient, prod_engine: Engine, monkeypatch: pytest.MonkeyPatch
+):
+    """子專案 4 Task 13 c3／RR-M1：標記已申報時再檢查銷項來源的提醒，放進回應的 `warnings`，
+    只提醒、不擋。"""
+    owner = owner_at(erp_app, prod_engine, monkeypatch)
+    source = _WarningSource(HAND)
+    output_sources.register(source)
+    doc(owner, "AB00000001", 1_200_000, 60_000)
+    owner.post_voucher(
+        "2026-11-01", [("vat_carryforward", 3_000, 0), ("1111", 0, 3_000)], "上期留抵"
+    )
+    lock_and_prepare(owner)
+    # 準備之後才出現「還沒確定是否已開出」的發票
+    sentence = "本期有 1 張發票送出後還沒確定是否已經開出"
+    source.sentences = [sentence]
+    res = _mark(owner, {"filed_on": "2027-01-08"})
+    assert res.status_code == 200, res.text
+    assert res.json()["warnings"] == [{"code": "vat_filing_uncertain", "label": sentence}]
+    assert _row(prod_engine).status == "filed"
+
+
 def test_refund_settlement(
     erp_app: TestClient, prod_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ):
