@@ -162,7 +162,12 @@ def test_detail_actions_and_mask(
         "已開立",
         105,
     )
-    assert allowance["actions"] == {"void": True, "resolve_issue": False, "resolve_void": False}
+    assert allowance["actions"] == {
+        "void": True,
+        "resolve_issue": False,
+        "resolve_void": False,
+        "retry_void": False,
+    }
     assert detail["allowance_total"] == 105
     assert detail["actions"]["allowance"]["remaining"] == 945
 

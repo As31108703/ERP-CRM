@@ -14,12 +14,14 @@
   "allowance", label: "改開全額折讓單"}}`；B2B 沒有 `buyer_contacted: true` 422 `payload_invalid`。
 - `POST …/invoices/{id}/cancel-reissue {reason, buyer_contacted?, corrections: {buyer_tax_id?,
   buyer_name?, buyer_email?, buyer_address?, carrier_type?, carrier_id?, npoban?}}`
-  （`einvoice.cancel_reissue`）：規則同作廢（`can_void`；B2B 同樣要 `buyer_contacted: true`）。
+  （`einvoice.cancel_reissue`）：規則同作廢（`can_void`；已扣抵的訂金發票同樣 409
+  `invoice_void_deposit_applied`；B2B 同樣要 `buyer_contacted: true`）。
 - `POST …/invoices/{id}/allowances {reason, lines: [{description, qty, unit_price_minor,
   tax_type}]}`（`einvoice.allowance.create`，`source_kind = "manual"`）：超過剩餘可折讓額 422
   `allowance_exceeds`。
 - `POST /api/v1/einvoice/allowances/{id}/void {reason}`（`einvoice.allowance.void`）：折讓不是
-  已開立 409 `allowance_void_not_allowed`。
+  已開立 409 `allowance_void_not_allowed`；折讓所屬的營業稅期已申報 409 `vat_period_filed`
+  （`adjust.allowance_void_problem`，SP4 最終審查 I-2）。
 
 手動開立、重新送出、修正與彙總發票草稿（Task 7；規則見 `manual`、`drafts`）：
 - `POST /api/v1/einvoice/invoices {buyer_tax_id?, buyer_name?, buyer_email?, buyer_address?,
@@ -38,6 +40,10 @@
   `POST …/allowances/{id}/resolve-void {outcome: "voided"|"not_voided", reason, voided_on?}`
   （`einvoice.allowance.resolve_void`）：人工確認 `allowance_unconfirmed`、
   `allowance_void_unconfirmed`（`einvoice:void`；不是那個狀態 409 `allowance_status`）。
+- `POST …/invoices/{id}/retry-void {}`（`einvoice.void.retry`）、`POST …/allowances/{id}/retry-void
+  {}`（`einvoice.allowance.void_retry`）：送出工作已停止重試（`dead`）的作廢、註銷或折讓作廢以
+  新的世代重新排入（先查詢再決定是否重送；SP4 最終審查 I-1）。沒有卡住的 409 `void_status`／
+  `allowance_status`。
 以上帶發票或折讓 id 的命令都要 `If-Match-Record`。
 
 需要處理、首頁卡片與證明聯（Task 13；`einvoice:read`，規則見 `attention`、`pdf`）：
@@ -95,7 +101,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request, Response
 from sqlmodel import select
 
-from src.core.problem import Problem, ensure
+from src.core.problem import Problem
 from src.modules.einvoice import (
     adjust,
     allowances,
@@ -105,6 +111,7 @@ from src.modules.einvoice import (
     channel_modes,
     drafts,
     external,
+    inputs,
     issuing,
     manual,
     pdf,
@@ -139,7 +146,6 @@ READ = "einvoice:read"
 ISSUE = "einvoice:issue"
 VOID = "einvoice:void"
 MANAGE = "einvoice:manage"
-REASON_MAX = 200
 MSG_USE_RETURN = adjust.MSG_USE_RETURN
 MSG_DEPOSIT_APPLIED = adjust.MSG_DEPOSIT_APPLIED
 MSG_B2B_CONTACT = "作廢 B2B 發票前，請先聯絡買方取回或確認作廢"
@@ -185,6 +191,21 @@ commands.register_production(
         label="確認折讓單是否已作廢",
         allowed_when_read_only=True,
     ),
+    # SP4 最終審查 I-1：送出工作停止重試的作廢、註銷與折讓作廢
+    Command(
+        voiding.RETRY_ACTION,
+        VOID,
+        "transition",
+        label="重新送出作廢或註銷",
+        allowed_when_read_only=True,
+    ),
+    Command(
+        allowances.RETRY_VOID_ACTION,
+        VOID,
+        "transition",
+        label="重新送出折讓單作廢",
+        allowed_when_read_only=True,
+    ),
     # Task 9
     Command(tracks.SYNC, MANAGE, "system", label="同步字軌"),
     Command(tracks.ADD, MANAGE, "create", label="新增字軌區間"),
@@ -200,10 +221,7 @@ def _query_invalid() -> Problem:
     return Problem(422, "query_invalid", "查詢條件不正確")
 
 
-def _company(ctx: CommandContext) -> uuid.UUID:
-    company = ctx.require_workspace()
-    ensure(MODULE in company.modules, 403, "module_disabled", "模組未啟用")
-    return company.id
+_company = inputs.require_company
 
 
 def view_out(view: api.InvoiceStatusView) -> dict[str, Any]:
@@ -252,11 +270,7 @@ def _invalid(message: str) -> Problem:
 
 
 def _reason(body: dict[str, Any]) -> str:
-    value = body.get("reason")
-    reason = value.strip() if isinstance(value, str) else ""
-    if not reason or len(reason) > REASON_MAX:
-        raise Problem(422, "reason_required", f"請填寫原因（{REASON_MAX} 字以內）")
-    return reason
+    return inputs.reason_text(body.get("reason"))
 
 
 def _only(body: dict[str, Any], keys: set[str]) -> None:
@@ -301,6 +315,13 @@ def _require_voidable(ctx: CommandContext, inv: EinvoiceRow) -> None:
         )
 
 
+def _require_deposit_unapplied(ctx: CommandContext, inv: EinvoiceRow) -> None:
+    """已扣抵到出貨發票的訂金發票不能作廢，也不能註銷重開（綠界的註銷是作廢再重開，出貨發票
+    備註裡的訂金發票號碼會變成已作廢的號碼；裁定 R-30）。"""
+    if adjust.deposit_applied(ctx.db, inv):
+        raise Problem(409, "invoice_void_deposit_applied", MSG_DEPOSIT_APPLIED)
+
+
 def void_invoice(ctx: CommandContext, body: dict[str, Any], rid: str, version: int | None) -> str:
     _only(body, {"reason", "buyer_contacted"})
     reason = _reason(body)
@@ -309,11 +330,7 @@ def void_invoice(ctx: CommandContext, body: dict[str, Any], rid: str, version: i
         raise Problem(
             409, "invoice_void_use_return", MSG_USE_RETURN.format(doc_no=inv.source_doc_no or "")
         )
-    if inv.request_kind == "deposit" and inv.request_id is not None:
-        from src.modules.erp.sales import api as sales_api
-
-        if sales_api.deposit_applied_total(ctx.db, inv.company_id, inv.request_id) > 0:
-            raise Problem(409, "invoice_void_deposit_applied", MSG_DEPOSIT_APPLIED)
+    _require_deposit_unapplied(ctx, inv)
     _require_voidable(ctx, inv)
     if inv.kind == "b2b" and body.get("buyer_contacted") is not True:
         raise _invalid(MSG_B2B_CONTACT)
@@ -325,6 +342,7 @@ def cancel_reissue(ctx: CommandContext, body: dict[str, Any], rid: str, version:
     _only(body, {"reason", "corrections", "buyer_contacted"})
     reason = _reason(body)
     inv = _invoice(ctx, rid, version)
+    _require_deposit_unapplied(ctx, inv)
     _require_voidable(ctx, inv)
     if inv.kind == "b2b" and body.get("buyer_contacted") is not True:
         # 註銷（或加值中心不支援時改送的作廢）同樣要先聯絡買方（規格 §5.6、§10 F8）
@@ -380,6 +398,9 @@ def void_allowance(ctx: CommandContext, body: dict[str, Any], rid: str, version:
     _stale(locked.row_version, version)
     if locked.status not in allowances.ISSUED_STATUSES:
         raise Problem(409, "allowance_void_not_allowed", MSG_ALLOWANCE_VOID)
+    problem = adjust.allowance_void_problem(ctx.db, locked)
+    if problem is not None:
+        raise problem
     allowances.request_void(ctx, locked, reason)
     return str(locked.id)
 
@@ -566,7 +587,25 @@ def resolve_allowance_void(
     return str(row.id)
 
 
+def retry_void(ctx: CommandContext, body: dict[str, Any], rid: str, version: int | None) -> str:
+    _only(body, set())
+    inv = _invoice(ctx, rid, version)
+    voiding.retry(ctx, inv)
+    return str(inv.id)
+
+
+def retry_allowance_void(
+    ctx: CommandContext, body: dict[str, Any], rid: str, version: int | None
+) -> str:
+    _only(body, set())
+    _inv, row = _locked_allowance(ctx, rid, version)
+    allowances.retry_void(ctx, row)
+    return str(row.id)
+
+
 _add("/invoices/{rid}/retry", "einvoice.retry", retry_invoice)
+_add("/invoices/{rid}/retry-void", voiding.RETRY_ACTION, retry_void)
+_add("/allowances/{rid}/retry-void", allowances.RETRY_VOID_ACTION, retry_allowance_void)
 _add("/invoices/{rid}", "einvoice.fix_rejected", fix_rejected, method="PATCH")
 _add("/invoices/{rid}/issue-draft", "einvoice.draft.issue", issue_draft)
 _add("/invoices/{rid}/refresh-draft", "einvoice.draft.refresh", refresh_draft)

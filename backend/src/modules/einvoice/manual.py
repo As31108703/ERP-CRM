@@ -41,10 +41,10 @@ from src.modules.einvoice.request_mapping import (
     VENDOR,
     Rejected,
     Source,
-    _is_tax_id,
     b2b_delivery_problem,
     build_from_content,
     fit_lines,
+    is_tax_id,
     resolve_delivery,
     resolve_tax_type,
 )
@@ -412,7 +412,7 @@ def fix_rejected(ctx: CommandContext, inv: EinvoiceRow, body: dict[str, Any]) ->
         # 通路彙總發票一定開給平台（統編），不能改成開給消費者
         raise Problem(422, "draft_buyer_required", MSG_PLATFORM_BUYER)
     if tax_id is not None:
-        if not _is_tax_id(tax_id):
+        if not is_tax_id(tax_id):
             raise Problem(422, "buyer_tax_id_invalid", MSG_TAX_ID.format(tax_id=tax_id))
     kind = "b2b" if tax_id else "b2c"
     lines = _lines(ctx, inv)

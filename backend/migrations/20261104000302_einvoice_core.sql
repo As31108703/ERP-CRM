@@ -439,6 +439,7 @@ CREATE TRIGGER einvoice_platform_reminder_no_truncate
 
 -- +goose Down
 -- +goose StatementBegin
+-- 只供開發環境回退（SP4 最終審查 M-7）：所有電子發票資料連同表一起 drop，不可在正式環境執行。
 DROP TABLE IF EXISTS einvoice_platform_reminder;
 DROP TABLE IF EXISTS einvoice_trial;
 DROP TABLE IF EXISTS einvoice_channel_mode;

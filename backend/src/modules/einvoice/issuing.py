@@ -33,6 +33,7 @@ from datetime import date
 from decimal import Decimal
 
 from pydantic import SecretStr
+from sqlalchemy import text
 from sqlmodel import Session, select
 
 from src.config.settings import Settings
@@ -70,6 +71,25 @@ def issue_key(invoice_id: uuid.UUID, generation: int, attempt: int, step: str) -
 
 def callback_key(op: str, request_id: int, number: str) -> str:
     return f"{CALLBACK_KIND}:{op}:{request_id}:{number}"
+
+
+def stalled_jobs(db: Session, company_id: uuid.UUID, keys: Iterable[str]) -> set[str]:
+    """`keys`（送出工作的 `dedup_key`，含世代）中已停止重試的：工作 `dead` 或不存在。需要處理
+    清單（開立、作廢、註銷、折讓作廢卡住）與「重新送出作廢」的命令共用。"""
+    wanted = list(dict.fromkeys(keys))
+    if not wanted:
+        return set()
+    alive = {
+        key
+        for (key,) in db.execute(
+            text(
+                "SELECT dedup_key FROM bg_job WHERE company_id = :c AND dedup_key = ANY(:k)"
+                " AND status <> 'dead'"
+            ),
+            {"c": company_id, "k": wanted},
+        ).all()
+    }
+    return {key for key in wanted if key not in alive}
 
 
 def lock_invoice(ctx: CommandContext, invoice_id: uuid.UUID) -> EinvoiceRow | None:

@@ -15,7 +15,6 @@
 """
 
 import hashlib
-import re
 import threading
 import uuid
 from dataclasses import dataclass, field, replace
@@ -37,6 +36,7 @@ from src.modules.einvoice.providers.base import (
     VoidAllowanceRequest,
     VoidRequest,
 )
+from src.modules.einvoice.request_mapping import MOBILE_BARCODE_RE, NPOBAN_RE
 
 CODE = "simulated"
 TRACK = "ZZ"
@@ -46,9 +46,6 @@ TRACK_END = 999
 REJECT_TAX_ID = "00000000"
 AMBIGUOUS_CARRIER = "/SIMFAIL"
 INVALID_LOVE_CODE = "000"
-
-_MOBILE_BARCODE_RE = re.compile(r"/[0-9A-Z.+-]{7}", re.ASCII)
-_LOVE_CODE_RE = re.compile(r"[0-9]{3,7}", re.ASCII)
 
 
 @dataclass
@@ -255,10 +252,10 @@ class SimulatedProvider:
         return ProviderAck(None)
 
     def verify_mobile_barcode(self, code: str) -> bool | None:
-        return _MOBILE_BARCODE_RE.fullmatch(code) is not None
+        return MOBILE_BARCODE_RE.fullmatch(code) is not None
 
     def verify_love_code(self, code: str) -> bool | None:
-        return code != INVALID_LOVE_CODE and _LOVE_CODE_RE.fullmatch(code) is not None
+        return code != INVALID_LOVE_CODE and NPOBAN_RE.fullmatch(code) is not None
 
     def capabilities(self) -> Capabilities:
         return Capabilities(

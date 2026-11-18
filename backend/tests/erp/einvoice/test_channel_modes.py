@@ -332,3 +332,36 @@ def test_upcoming_naive_time_and_module_disabled(
         with pytest.raises(Problem) as caught:
             api.responsibility(ctx, uuid.uuid4(), dec1)
         assert caught.value.code == "record_missing"
+
+
+def test_same_instant_rows_tie_broken_by_id(einv_owner: EinvUser, monkeypatch: pytest.MonkeyPatch):
+    """SP4 最終審查 M-3：同一個生效時間、`created_at` 也相同（固定時鐘）的兩列，目前模式、排定的
+    變更與設定紀錄都以 id 決定同一列，畫面與實際生效的規則一致。"""
+    o = einv_owner
+    PinnedClock(monkeypatch, NOV20)
+    o.login()
+    o.ready_einvoice()
+    shopee = _channel(o, "shopee")
+    dec1 = datetime(2026, 12, 1, 0, 0, tzinfo=TAIPEI)
+    for mode in ("shopee_collect_and_remit", "self_issue", "shopee_collect_and_remit"):
+        assert _set_mode(o, shopee, mode).status_code == 200
+        assert _set_mode(o, shopee, mode, dec1).status_code == 200
+    rows = o.rows(
+        "SELECT invoice_mode, effective_from FROM einvoice_channel_mode"
+        " WHERE channel_account_id = :a ORDER BY effective_from DESC, created_at DESC, id DESC",
+        a=shopee,
+    )
+    assert len({r["effective_from"] for r in rows}) == 2
+    now_rows = [r for r in rows if r["effective_from"] < dec1]
+    later_rows = [r for r in rows if r["effective_from"] >= dec1]
+    [item] = [
+        i
+        for i in o.ok(o.get(f"{EINV}/channel-modes"))["items"]
+        if i["channel_account_id"] == shopee
+    ]
+    assert item["mode"] == now_rows[0]["invoice_mode"]
+    assert [h["mode"] for h in item["history"]] == [r["invoice_mode"] for r in rows]
+    later = later_rows[0]["invoice_mode"]
+    assert (item["upcoming"] or {}).get("mode", item["mode"]) == later
+    expected = channel_modes.responsibility_of("shopee", later)
+    assert _responsibility(o, shopee, dec1 + timedelta(hours=1))["responsibility"] == expected

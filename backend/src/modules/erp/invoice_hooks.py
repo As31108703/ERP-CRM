@@ -47,3 +47,16 @@ def current() -> InvoiceRequestHandler | None:
 
 def clear() -> None:
     _HANDLER.clear()
+
+
+def applies(handler: object, ctx: CommandContext) -> bool:
+    """處理器是否適用這家公司：處理器可以宣告 `enabled(ctx)`（例如公司沒有啟用電子發票時回
+    False，裁定 R-15），沒有宣告視為適用。門市發票登錄的處理器（`store_invoice_hooks`）共用。"""
+    enabled = getattr(handler, "enabled", None)
+    return enabled is None or bool(enabled(ctx))
+
+
+def for_company(ctx: CommandContext) -> InvoiceRequestHandler | None:
+    """已登記而且適用這家公司的處理器（見 `applies`）。"""
+    handler = current()
+    return handler if handler is not None and applies(handler, ctx) else None

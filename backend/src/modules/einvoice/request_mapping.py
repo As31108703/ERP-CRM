@@ -59,8 +59,8 @@ DEPOSIT_REMARK = "已扣抵訂金 {amount:,} 元（發票 {numbers}）"
 DEFAULT_DESCRIPTION = "商品"
 
 _TAX_ID_RE = re.compile(r"[0-9]{8}", re.ASCII)
-_NPOBAN_RE = re.compile(r"[0-9]{3,7}", re.ASCII)
-_MOBILE_BARCODE_RE = re.compile(r"/[0-9A-Z.+-]{7}", re.ASCII)
+NPOBAN_RE = re.compile(r"[0-9]{3,7}", re.ASCII)
+MOBILE_BARCODE_RE = re.compile(r"/[0-9A-Z.+-]{7}", re.ASCII)
 _CITIZEN_CERT_RE = re.compile(r"[A-Z]{2}[0-9]{14}", re.ASCII)
 MOBILE_BARCODE = "3J0002"
 CITIZEN_CERT = "CQ0001"
@@ -121,7 +121,7 @@ class Delivery:
 # --- 稅別 ---------------------------------------------------------------------------------
 
 
-def _code(value: str) -> str:
+def tax_code(value: str) -> str:
     """明細稅別：子專案 2 的 `taxable|zero_rated|exempt` 或已經是課稅別代碼。"""
     code = TAX_CODES.get(value, value)
     if code not in TAX_LABELS:
@@ -129,13 +129,13 @@ def _code(value: str) -> str:
     return code
 
 
-def _line_code(line: Any) -> str:
-    return _code(line["tax_type"] if isinstance(line, dict) else line.tax_type)
+def line_tax_code(line: Any) -> str:
+    return tax_code(line["tax_type"] if isinstance(line, dict) else line.tax_type)
 
 
 def resolve_tax_type(lines: list[Any], *, zero_tax_reason: str | None = None) -> str:
     """發票的課稅別；`zero_tax_reason` 是零稅率原因（設定的預設值）。不能開立時拋 `Rejected`。"""
-    codes = set(dict.fromkeys(_line_code(line) for line in lines))
+    codes = set(dict.fromkeys(line_tax_code(line) for line in lines))
     if not codes:
         return "1"
     if "2" in codes and len(codes) > 1:
@@ -149,7 +149,7 @@ def resolve_tax_type(lines: list[Any], *, zero_tax_reason: str | None = None) ->
 
 
 def _type_net(content: dict[str, Any], code: str) -> int:
-    return sum(int(line["amount"]) for line in content["lines"] if _line_code(line) == code)
+    return sum(int(line["amount"]) for line in content["lines"] if line_tax_code(line) == code)
 
 
 def invoice_amounts(content: dict[str, Any], deposits: list[dict[str, Any]], kind: str) -> Amounts:
@@ -228,15 +228,15 @@ def _capped_shares(total: int, amounts: list[int]) -> list[int]:
 def net_lines(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """負數或調整列依金額比例併入同稅別的正數列（裁定 R-12），回傳新的明細（不改原本的）。"""
     out = [dict(line) for line in lines if not _is_adjustment(line)]
-    for code in dict.fromkeys(_line_code(line) for line in lines):
+    for code in dict.fromkeys(line_tax_code(line) for line in lines):
         negative = sum(
             int(line["amount"])
             for line in lines
-            if _is_adjustment(line) and _line_code(line) == code
+            if _is_adjustment(line) and line_tax_code(line) == code
         )
         if negative == 0:
             continue
-        idx = [i for i, line in enumerate(out) if _line_code(line) == code]
+        idx = [i for i, line in enumerate(out) if line_tax_code(line) == code]
         positive = sum(int(out[i]["amount"]) for i in idx)
         if positive + negative <= 0:
             raise Rejected("negative_lines", MSG_NEGATIVE.format(label=TAX_LABELS[code]))
@@ -305,7 +305,7 @@ def _deposit_numbers(ctx: CommandContext, request_ids: list[int]) -> list[str]:
 # --- 交付方式 -----------------------------------------------------------------------------
 
 
-def _is_tax_id(value: str) -> bool:
+def is_tax_id(value: str) -> bool:
     try:
         tax_ids.validate(value)
     except Problem:
@@ -321,7 +321,7 @@ def resolve_delivery(
     npoban = (content.get("npoban") or "").strip()
     if npoban:
         # 綠界的 LoveCode 只收 3–7 碼數字（一般開立發票文件）；8 碼統編送出也會被退回
-        if not _NPOBAN_RE.fullmatch(npoban):
+        if not NPOBAN_RE.fullmatch(npoban):
             raise Rejected("carrier_invalid", MSG_NPOBAN)
         return Delivery(None, None, npoban, "N")
     carrier_type = content.get("carrier_type")
@@ -336,7 +336,7 @@ def resolve_delivery(
                 plain = secretbox.decrypt_text(settings, secretbox.CARRIER_ID, enc)
             except secretbox.DecryptError:
                 raise Rejected("carrier_invalid", MSG_CARRIER_UNREADABLE) from None
-            pattern = _MOBILE_BARCODE_RE if carrier_type == MOBILE_BARCODE else _CITIZEN_CERT_RE
+            pattern = MOBILE_BARCODE_RE if carrier_type == MOBILE_BARCODE else _CITIZEN_CERT_RE
             if pattern.fullmatch(plain) is None:
                 raise Rejected("carrier_invalid", MSG_CARRIER[carrier_type])
         return Delivery(carrier_type, enc or None, None, "N")
@@ -391,7 +391,7 @@ def _request_lines(invoice_id: uuid.UUID, lines: list[dict[str, Any]]) -> list[E
             qty=Decimal(str(line.get("qty") or "1")),
             unit_price_minor=int(line.get("unit_price_minor") or 0),
             amount=int(line["amount"]),
-            tax_type=_line_code(line),
+            tax_type=line_tax_code(line),
         )
         for i, line in enumerate(lines, start=1)
     ]
@@ -457,7 +457,7 @@ def build_from_content(
     if amounts.total_amount <= 0:
         return None
     problems: list[Rejected] = []
-    if buyer_tax_id is not None and not _is_tax_id(buyer_tax_id):
+    if buyer_tax_id is not None and not is_tax_id(buyer_tax_id):
         problems.append(Rejected("buyer_tax_id_invalid", MSG_TAX_ID.format(tax_id=buyer_tax_id)))
     invoice_id = uuid.uuid4()
     lines = _request_lines(invoice_id, content["lines"])
@@ -467,7 +467,7 @@ def build_from_content(
         ):
             raise Rejected("negative_lines", MSG_NEGATIVE.format(label="部分"))
         netted = net_lines(content["lines"])
-        present = {_line_code(line) for line in netted}
+        present = {line_tax_code(line) for line in netted}
         targets = {
             "1": amounts.sales_amount,
             "2": amounts.zero_tax_sales_amount,

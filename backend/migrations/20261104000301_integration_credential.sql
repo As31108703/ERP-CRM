@@ -33,6 +33,7 @@ CREATE TRIGGER integration_credential_no_delete
 
 -- +goose Down
 -- +goose StatementBegin
+-- 只供開發環境回退（SP4 最終審查 M-7）：整張表連同密文一起 drop，回退後公司要重新輸入金鑰。
 DROP TRIGGER IF EXISTS integration_credential_no_delete ON integration_credential;
 DROP TABLE IF EXISTS integration_credential;
 DROP FUNCTION IF EXISTS integration_credential_no_delete();

@@ -98,6 +98,14 @@ def test_manual_void_rules(
     o.ship(order)
     res = o.void_invoice(applied_inv["id"], {"reason": "訂金退回"})
     assert error(res) == (409, "invoice_void_deposit_applied")
+    # 註銷重開同樣擋下（綠界的註銷是作廢再重開；SP4 最終審查 M-8），明細也不給按
+    res = o.cancel_reissue(applied_inv["id"], {"reason": "買方打錯", "corrections": {}})
+    assert error(res) == (409, "invoice_void_deposit_applied")
+    detail = o.get(f"/api/v1/einvoice/invoices/{applied_inv['id']}").json()
+    assert detail["actions"]["cancel_reissue"] == {
+        "allowed": False,
+        "explanation": "這張訂金發票已經扣抵到出貨發票，不能作廢；請改開折讓單",
+    }
     # B2B 沒勾「已聯絡買方」
     _order, b2b_inv = _deposit_invoice(o, buyer_tax_id=TAX_IDS[1], buyer=BUYER)
     assert b2b_inv["kind"] == "b2b"

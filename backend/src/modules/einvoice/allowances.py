@@ -69,10 +69,10 @@ from src.modules.einvoice.request_mapping import (
     MSG_NEGATIVE,
     TAX_LABELS,
     Rejected,
-    _code,
-    _line_code,
     invoice_amounts,
+    line_tax_code,
     net_lines,
+    tax_code,
 )
 from src.modules.erp.common import sequence
 from src.modules.erp.common.pricing import allocate
@@ -81,6 +81,7 @@ from src.platform.context import CommandContext
 
 ALLOWANCE_KIND = "einvoice.allowance"
 VOID_ALLOWANCE_KIND = "einvoice.void_allowance"
+RETRY_VOID_ACTION = "einvoice.allowance.void_retry"
 DOC_CODE = "AL"
 ISSUED_STATUSES = ("issued", "stored")
 UNCONFIRMED = "allowance_unconfirmed"
@@ -102,6 +103,7 @@ MSG_VOID_UNCONFIRMED = (
     "送出折讓作廢後沒有收到加值中心的回應，也無法向加值中心查詢結果。"
     "請到加值中心的廠商後台確認這張折讓是否已經作廢；還沒作廢的話再作廢一次。"
 )
+MSG_VOID_NOT_STALLED = "這張折讓單的作廢仍在處理中（或已經有結果），不需要重新送出"
 MSG_ZERO = "折讓金額要大於 0 元"
 MSG_LINES = "折讓明細的格式不正確"
 DEPOSIT_DESCRIPTION = "訂金"
@@ -158,7 +160,7 @@ def request_lines(content: dict[str, Any], deposits: list[dict[str, Any]]) -> li
         raise Rejected("negative_lines", MSG_NEGATIVE.format(label="部分")) from None
     out: list[AllowanceLine] = []
     for code, goal in targets.items():
-        group = [line for line in netted if _line_code(line) == code]
+        group = [line for line in netted if line_tax_code(line) == code]
         if goal <= 0 and (code != "1" or amounts.taxable_tax <= 0):
             continue
         if not group:
@@ -223,7 +225,7 @@ def manual_lines(inv: EinvoiceRow, raw: object) -> list[AllowanceLine]:
         if isinstance(price, bool) or not isinstance(price, int) or not 0 <= price <= 10**13:
             raise Problem(422, "payload_invalid", f"折讓明細第 {n} 列的單價不正確")
         try:
-            code = _code(str(item.get("tax_type") or "taxable"))
+            code = tax_code(str(item.get("tax_type") or "taxable"))
         except ValueError:
             raise Problem(422, "payload_invalid", f"折讓明細第 {n} 列的稅別不正確") from None
         amount = round_half_up(qty * price / 100)
@@ -448,6 +450,41 @@ def enqueue(
     )
 
 
+def void_dedup_key(row: EinvoiceAllowanceRow) -> str:
+    """目前這一世代的折讓作廢工作的 `dedup_key`。"""
+    return f"{VOID_ALLOWANCE_KIND}:{row.id}:{row.send_generation}"
+
+
+def void_stalled(db: Any, row: EinvoiceAllowanceRow) -> bool:
+    """作廢中（`void_pending`）而作廢工作已停止重試（`dead` 或不存在）。"""
+    if row.status != "void_pending":
+        return False
+    return bool(issuing.stalled_jobs(db, row.company_id, [void_dedup_key(row)]))
+
+
+def retry_void(ctx: CommandContext, row: EinvoiceAllowanceRow) -> None:
+    """重新送出停止重試的折讓作廢（呼叫端已依序鎖住發票與折讓；SP4 最終審查 I-1）：以新的世代
+    排入，作廢原因沿用上一次的工作，`needs_query` 保留（先查詢）。"""
+    from src.platform.jobs import JobRow
+
+    if not void_stalled(ctx.db, row):
+        raise Problem(409, "allowance_status", MSG_VOID_NOT_STALLED)
+    payload = ctx.db.execute(
+        select(JobRow.payload).where(
+            JobRow.company_id == row.company_id, JobRow.dedup_key == void_dedup_key(row)
+        )
+    ).scalar_one_or_none()
+    reason = str((payload or {}).get("reason") or "")
+    _touch(ctx, row)
+    enqueue(ctx, row, VOID_ALLOWANCE_KIND, reason=reason)
+    audit.note(
+        ctx,
+        target_kind="einvoice_allowance",
+        target_id=str(row.id),
+        changes={"send_generation": row.send_generation},
+    )
+
+
 def request_void(ctx: CommandContext, row: EinvoiceAllowanceRow, reason: str) -> None:
     """折讓作廢：呼叫端已鎖住發票與折讓。`issued|stored` → `void_pending` 並排入作廢。"""
     before = row.status
@@ -647,7 +684,7 @@ def _reports_adjustment(ctx: CommandContext, inv: EinvoiceRow, row: EinvoiceAllo
         .where(
             EinvoiceVoidRow.company_id == company_id,
             EinvoiceVoidRow.request_id == row.request_id,
-            EinvoiceVoidRow.status != "withdrawn",
+            EinvoiceVoidRow.status.not_in(("withdrawn", "rejected")),  # type: ignore[attr-defined]
         )
         .limit(1)
     ).first()
@@ -695,10 +732,9 @@ def void_requested_at(db: Any, row: EinvoiceAllowanceRow) -> Any:
     """這張折讓目前這一次作廢是什麼時候送出的：作廢工作（`dedup_key` 含世代）的建立時間。"""
     from src.platform.jobs import JobRow
 
-    key = f"{VOID_ALLOWANCE_KIND}:{row.id}:{row.send_generation}"
     return db.execute(
         select(JobRow.created_at).where(
-            JobRow.company_id == row.company_id, JobRow.dedup_key == key
+            JobRow.company_id == row.company_id, JobRow.dedup_key == void_dedup_key(row)
         )
     ).scalar_one_or_none()
 

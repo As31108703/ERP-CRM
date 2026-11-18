@@ -152,7 +152,8 @@ class PreparedSync:
     added: TrackRange | None = None
 
 
-def _provider(engine: Engine, settings: Settings, company_id: uuid.UUID) -> EInvoiceProvider:
+def provider_for(engine: Engine, settings: Settings, company_id: uuid.UUID) -> EInvoiceProvider:
+    """這家公司目前環境的加值中心（讀完就結束讀取交易；同步字軌與每日比對共用）。"""
     with Session(engine) as db:
         try:
             environment = environment_for(db, company_id)
@@ -162,9 +163,10 @@ def _provider(engine: Engine, settings: Settings, company_id: uuid.UUID) -> EInv
     return provider
 
 
-def _fetch(
+def fetch_ranges(
     provider: EInvoiceProvider, periods: list[str], settings: Settings
 ) -> dict[str, list[TrackRange]]:
+    """向加值中心查各期的字軌；失敗 502 `provider_error`（同步字軌與每日比對共用）。"""
     try:
         return {period: list(provider.list_tracks(period)) for period in periods}
     except ProviderError as err:
@@ -176,8 +178,8 @@ def prepare_sync(
 ) -> PreparedSync:
     """`before_lock`：查加值中心的字軌設定（不寫入）。"""
     periods = parse_sync_body(body) or default_periods(clock.utcnow())
-    provider = _provider(engine, settings, company_id)
-    return PreparedSync(tuple(periods), _fetch(provider, periods, settings))
+    provider = provider_for(engine, settings, company_id)
+    return PreparedSync(tuple(periods), fetch_ranges(provider, periods, settings))
 
 
 def prepare_add(
@@ -185,7 +187,7 @@ def prepare_add(
 ) -> PreparedSync:
     """`before_lock`：檢查區間 → `add_track` → 查該期字軌（不寫入）。"""
     rng = validate_range(body)
-    provider = _provider(engine, settings, company_id)
+    provider = provider_for(engine, settings, company_id)
     try:
         provider.add_track(rng)
     except ProviderError as err:
@@ -193,7 +195,7 @@ def prepare_add(
             message = redact.redact(err.message, redact.settings_secrets(settings))
             raise Problem(422, "track_rejected", message[: redact.ERROR_MAX]) from None
         raise provider_problem(settings, err) from None
-    return PreparedSync((rng.period,), _fetch(provider, [rng.period], settings), rng)
+    return PreparedSync((rng.period,), fetch_ranges(provider, [rng.period], settings), rng)
 
 
 # --- 寫入快照（鎖內）-------------------------------------------------------------------------

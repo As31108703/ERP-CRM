@@ -17,9 +17,10 @@
   或註銷被退件回到已開立時，找出等待這張發票的調整請求並依請求順序以**當下**的日期逐筆處理：
   銷貨發票找 `original_request_id` 是它的請求，訂金發票找 `deposit_applied` 含它的請求；
   只處理 `status = accepted` 而且還沒有任何有效紀錄的請求。
-- `redo_sale_part(ctx, request, inv)`：作廢已過期限沒有送出時，重做這筆退回在銷貨發票上的部分
-  （這時不能作廢，結果是全額折讓）。
-- `has_records(ctx, request_id)`：這筆請求是否已經建立了作廢或折讓（撤回的紀錄不算）。
+- `redo_sale_part(ctx, request, inv)`：作廢已過期限沒有送出、或被加值中心退件時，把這筆退回在
+  銷貨發票上的部分改開成折讓（不再嘗試作廢，結果是全額折讓）。
+- `has_records(ctx, request_id)`：這筆請求是否已經建立了作廢或折讓（撤回的紀錄、被退件的作廢
+  不算）。
 - `withdraw(ctx, request_id)`（裁定 R-14 與其補充）：沒有紀錄 → `withdrawn`；紀錄全部是確定沒有
   開出的 `rejected`（`needs_query = false`）→ 把它們改成 `withdrawn`、回 `withdrawn`；否則
   `too_late`。先依 id 順序鎖發票，再鎖紀錄。
@@ -31,7 +32,7 @@ from sqlalchemy import text
 from sqlmodel import select
 
 from src.modules.einvoice import adjust, allowances, issuing, voiding
-from src.modules.einvoice.api import _covered
+from src.modules.einvoice.api import covered
 from src.modules.einvoice.entity import EinvoiceAllowanceRow, EinvoiceRow, EinvoiceVoidRow
 from src.modules.einvoice.request_mapping import Rejected, invoice_amounts
 from src.modules.erp.invoice_requests import InvoiceRequestRow
@@ -65,8 +66,13 @@ def _records(ctx: CommandContext, request_id: int, *, lock: bool = False) -> lis
     return out
 
 
+def _effective(record: Any) -> bool:
+    """被加值中心退件的作廢紀錄不算這筆請求的有效紀錄（發票已回到已開立，SP4 最終審查 I-1）。"""
+    return not (isinstance(record, EinvoiceVoidRow) and record.status == "rejected")
+
+
 def has_records(ctx: CommandContext, request_id: int) -> bool:
-    return bool(_records(ctx, request_id))
+    return any(_effective(r) for r in _records(ctx, request_id))
 
 
 def withdraw(ctx: CommandContext, request_id: int) -> Literal["withdrawn", "too_late"]:
@@ -117,7 +123,7 @@ def process(ctx: CommandContext, request: InvoiceRequestRow) -> bool:
         d for d in content.get("deposit_applied") or [] if int(d["net"]) + int(d["tax"]) > 0
     ]
     sale_inv = _latest_invoice(ctx, original.id)
-    if sale_inv is None and not _covered(original):
+    if sale_inv is None and not covered(original):
         return False
     if sale_inv is not None and _waiting(sale_inv):
         return False
@@ -160,13 +166,16 @@ def _sale_part(
     content: dict[str, Any],
     deposits: list[dict[str, Any]],
     reason: str,
+    *,
+    allowance_only: bool = False,
 ) -> None:
     amounts = invoice_amounts(content, deposits, "b2b")
     total = amounts.total_amount
     if total <= 0:
         return
     if (
-        inv.status in adjust.VOIDABLE_STATUSES
+        not allowance_only
+        and inv.status in adjust.VOIDABLE_STATUSES
         and adjust.decide(ctx.db, inv, total, ctx.now) == "void"
     ):
         voiding.request(ctx, inv, kind="void", reason=reason, request_id=request.id)
@@ -193,16 +202,17 @@ def _sale_part(
 
 
 def redo_sale_part(ctx: CommandContext, request: InvoiceRequestRow, inv: EinvoiceRow) -> None:
-    """作廢沒有送出（已過作廢期限）後，重新處理這筆退回在銷貨發票 `inv` 上的部分（修正回合 2
-    RI-1）；訂金發票上的折讓維持原樣。`inv` 上已經有這筆退回的有效紀錄時不做。呼叫端已鎖住
-    `inv`。"""
-    if any(r.invoice_id == inv.id for r in _records(ctx, request.id)):
+    """作廢沒有完成（已過作廢期限、或被加值中心退件）後，把這筆退回在銷貨發票 `inv` 上的部分
+    改開成折讓（修正回合 2 RI-1、SP4 最終審查 I-1；不再嘗試作廢，被退件的作廢重送一樣會被退）；
+    訂金發票上的折讓維持原樣。`inv` 上已經有這筆退回的有效紀錄時不做。呼叫端已鎖住 `inv`。"""
+    if any(r.invoice_id == inv.id and _effective(r) for r in _records(ctx, request.id)):
         return
     content = request.content
     deposits = [
         d for d in content.get("deposit_applied") or [] if int(d["net"]) + int(d["tax"]) > 0
     ]
-    _sale_part(ctx, request, inv, content, deposits, REASON.format(doc_no=request.source_doc_no))
+    reason = REASON.format(doc_no=request.source_doc_no)
+    _sale_part(ctx, request, inv, content, deposits, reason, allowance_only=True)
 
 
 _WAITING_FOR_DEPOSIT = text(

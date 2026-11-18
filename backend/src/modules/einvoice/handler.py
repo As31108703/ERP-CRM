@@ -28,6 +28,7 @@ from typing import Literal
 from sqlmodel import select
 
 from src.modules.einvoice import adjustments, drafts, issuing
+from src.modules.einvoice.api import COVERED, ISSUE_KINDS
 from src.modules.einvoice.entity import (
     EDITABLE_STATUSES,
     LIVE,
@@ -42,11 +43,12 @@ from src.platform.context import CommandContext
 
 MODULE = "einvoice"
 DISABLED = "einvoice_disabled"
-COVERED_BY_DEPOSIT = "covered_by_deposit"
-ISSUE_KINDS = ("sale", "deposit")
+COVERED_BY_DEPOSIT = COVERED
 
 
-def _setting(ctx: CommandContext) -> EinvoiceSettingRow | None:
+def active_setting(ctx: CommandContext) -> EinvoiceSettingRow | None:
+    """公司啟用 `einvoice` 而且有電子發票設定時的設定列（裁定 R-15）；否則 None。發票請求與門市
+    銷售的處理器共用（`store_handler.enabled`）。"""
     workspace = ctx.workspace
     if workspace is None or MODULE not in (workspace.modules or []):
         return None
@@ -66,10 +68,10 @@ def held_reason(setting: EinvoiceSettingRow) -> str | None:
 class EInvoiceRequestHandler:
     def enabled(self, ctx: CommandContext) -> bool:
         """公司啟用 `einvoice` 且有電子發票設定（裁定 R-15）。"""
-        return _setting(ctx) is not None
+        return active_setting(ctx) is not None
 
     def accept(self, ctx: CommandContext, request: InvoiceRequestRow) -> AcceptResult:
-        setting = _setting(ctx)
+        setting = active_setting(ctx)
         if setting is None:
             return AcceptResult(False, DISABLED)
         if request.kind == "withdraw":
@@ -108,7 +110,7 @@ class EInvoiceRequestHandler:
     def withdraw(
         self, ctx: CommandContext, request: InvoiceRequestRow
     ) -> Literal["withdrawn", "too_late"]:
-        if _setting(ctx) is None:
+        if active_setting(ctx) is None:
             return "withdrawn"
         target = request.original_request_id or request.id
         original = ctx.db.get(InvoiceRequestRow, target)

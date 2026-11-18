@@ -19,6 +19,10 @@
   （工作 `dead` 或不存在）：系統無法自動復原（T3／T6 交接）。
 - `allowance_unconfirmed`、`allowance_void_unconfirmed`：折讓或折讓作廢沒有確定結果，等人到加值
   中心後台確認（Task 5、Task 7 的確認命令）。
+- `void_rejected`：使用者的作廢或註銷被加值中心退回（或送出前已過作廢期限），發票回到已開立；
+  `void_stuck`：作廢或註銷的送出工作已停止重試（`dead`），發票停在作廢中或註銷中，動作
+  `retry_void`；`allowance_void_stuck`：折讓作廢的工作已停止重試，動作 `retry_allowance_void`
+  （SP4 最終審查 I-1，見 `_void_anomalies`）。
 
 查詢只取可能有異常的列（條件寫在 SQL 裡，T13 I-3）：已存證、沒有錯誤的折讓與暫停中的發票不載入。
 
@@ -40,11 +44,12 @@
 - `store_skipped`：門市銷售單有稅別合計是負數而沒有登錄的發票（T10 M-5）。
 - `filed_period_changed`：已申報的營業稅期在申報之後才登錄（外部發票、門市補登）或撤回（門市
   銷售單作廢）的發票（T10 c6、M-4），以及申報之後才記下開立結果（`recorded_at`；送出後沒有確定
-  結果、之後才查到已開出）而開立時間落在已申報期別的系統發票與折讓（T13 c3）；記帳士重新開啟並
-  再次申報後（申報時間晚於變動）不再列出。
+  結果、之後才查到已開出）而開立時間落在已申報期別的系統發票與折讓（T13 c3），以及申報之後才
+  作廢、開立時間落在已申報期別的折讓（SP4 最終審查 I-2）；記帳士重新開啟並再次申報後（申報
+  時間晚於變動）不再列出。
 
 每一項另有 `request_id`（只有通路彙總的兩項有值）與 `actions`（`{動作: 目前角色能不能執行}`，
-大部分是空的）。
+大部分是空的；`rebuild_draft`、`retry_void`、`retry_allowance_void` 見 `ACTIONS`）。
 
 `count(db, company_id)`（記帳士待辦 `extra` 的「發票異常」，裁定 R-2）與 `summary(db, company_id,
 now)`（`GET /summary`：`{status, status_label, headline, attention_count, held_count,
@@ -65,7 +70,7 @@ from sqlmodel import Session, select
 
 from src.core import clock
 from src.modules.einvoice import allowances as alw
-from src.modules.einvoice import api, drafts, issuing, tracks
+from src.modules.einvoice import api, drafts, issuing, tracks, voiding
 from src.modules.einvoice.entity import (
     TRACK_ABSENT,
     EinvoiceAllowanceRow,
@@ -73,6 +78,7 @@ from src.modules.einvoice.entity import (
     EinvoiceRow,
     EinvoiceSettingRow,
     EinvoiceTrackRow,
+    EinvoiceVoidRow,
     track_usable,
 )
 from src.modules.einvoice.periods import TAIPEI, invoice_period, period_label, taipei_date
@@ -90,6 +96,9 @@ ANOMALY_CODES = frozenset(
         "needs_manual_check",
         "allowance_unconfirmed",
         "allowance_void_unconfirmed",
+        "void_rejected",
+        "void_stuck",
+        "allowance_void_stuck",
     }
 )
 # 會盯存證期限的狀態（還沒存證、也沒有失效）
@@ -173,9 +182,32 @@ FILED_ALLOWANCE = (
     "折讓單 {no}（發票 {number}）在營業稅已申報之後才確認已開出，已申報的 401 的退回及折讓沒有"
     "包含它"
 )
+FILED_ALLOWANCE_VOIDED = (
+    "折讓單 {no}（發票 {number}）在營業稅已申報之後才作廢，已申報的 401 的退回及折讓仍包含它"
+)
 FILED_NEXT = "請記帳士重新開啟該期營業稅、重新準備並更正申報"
+VOID_KIND_NAMES = {"void": "作廢", "cancel": "註銷重開"}
+VOID_REJECTED_TITLE = "{kind}沒有完成：{message}"
+VOID_REJECTED_NEXT = {
+    "void": "確認加值中心的原因後可以再作廢一次；不能作廢的請改開全額折讓單",
+    "cancel": "確認加值中心的原因後可以再註銷重開一次；不能作廢的請改開全額折讓單後另開新發票",
+}
+VOID_DEADLINE_NEXT = {
+    "void": "請在發票明細按『折讓』改開全額折讓單",
+    "cancel": "請在發票明細按『折讓』改開全額折讓單，再手動開立正確的發票",
+}
+VOID_STUCK_TITLE = "{kind}送出後沒有收到加值中心的確定結果，系統已經停止重試，發票停在{kind}中"
+VOID_STUCK_TITLE_UNSENT = "{kind}一直送不出去，系統已經停止重試，發票停在{kind}中"
+VOID_STUCK_NEXT = (
+    "確認加值中心的連線與金鑰後按『重新送出作廢』，系統會先向加值中心查詢、確定沒有作廢才重送"
+)
+ALLOWANCE_VOID_STUCK = "作廢一直沒有確定結果，系統已經停止重試，折讓單停在作廢中"
 # 項目上的動作 → 命令（`item_out` 依角色算 True／False）
-ACTIONS = {"rebuild_draft": drafts.REBUILD_ACTION}
+ACTIONS = {
+    "rebuild_draft": drafts.REBUILD_ACTION,
+    "retry_void": voiding.RETRY_ACTION,
+    "retry_allowance_void": alw.RETRY_VOID_ACTION,
+}
 
 
 @dataclass
@@ -244,20 +276,8 @@ def _deadline_item(
 
 def _dead_issue_jobs(db: Session, company_id: uuid.UUID, invs: list[EinvoiceRow]) -> set[str]:
     """`issuing` + `needs_query` 的發票中，送出工作已停止重試（dead 或不存在）的 id。"""
-    if not invs:
-        return set()
     keys = {f"{issuing.ISSUE_KIND}:{inv.id}:{inv.send_generation}": str(inv.id) for inv in invs}
-    alive = {
-        key
-        for (key,) in db.execute(
-            text(
-                "SELECT dedup_key FROM bg_job WHERE company_id = :c AND dedup_key = ANY(:k)"
-                " AND status <> 'dead'"
-            ),
-            {"c": company_id, "k": list(keys)},
-        ).all()
-    }
-    return {invoice_id for key, invoice_id in keys.items() if key not in alive}
+    return {keys[key] for key in issuing.stalled_jobs(db, company_id, keys)}
 
 
 def _invoice_anomalies(db: Session, company_id: uuid.UUID, now: datetime) -> list[AttentionItem]:
@@ -313,6 +333,70 @@ def _invoice_anomalies(db: Session, company_id: uuid.UUID, now: datetime) -> lis
     return out
 
 
+def _void_anomalies(db: Session, company_id: uuid.UUID) -> list[AttentionItem]:
+    """發票的作廢或註銷沒有完成（SP4 最終審查 I-1）：
+    - `void_rejected`：使用者的作廢或註銷被加值中心退回（或送出前已過作廢期限），發票回到已開立。
+      只列這張發票最新的一筆作廢紀錄；之後又作廢、註銷或開了折讓（發票不再是已開立、或有更新的
+      紀錄與有效的折讓）就不再列。退回觸發的作廢被退件時已改開全額折讓（紀錄是 `withdrawn`），
+      不在這裡。
+    - `void_stuck`：還沒有結果（`queued|issuing`）而送出工作已停止重試（`dead`），發票停在
+      作廢中或註銷中；動作 `retry_void`（`voiding.retry`）。"""
+    v, e = EinvoiceVoidRow, EinvoiceRow
+    rows = db.execute(
+        text(
+            "SELECT v.id FROM einvoice_void v JOIN einvoice e ON e.id = v.invoice_id"
+            " WHERE v.company_id = :c AND ("
+            "   v.status IN ('queued', 'issuing')"
+            "   OR (v.status = 'rejected' AND e.status IN ('issued', 'stored')"
+            "     AND NOT EXISTS (SELECT 1 FROM einvoice_void n WHERE n.invoice_id = v.invoice_id"
+            "       AND n.id <> v.id AND n.created_at >= v.created_at)"
+            "     AND NOT EXISTS (SELECT 1 FROM einvoice_allowance a"
+            "       WHERE a.invoice_id = v.invoice_id AND a.created_at >= v.updated_at"
+            "       AND a.status NOT IN ('voided', 'withdrawn')"
+            "       AND (a.status <> 'rejected' OR a.needs_query)))"
+            " ) ORDER BY v.created_at, v.id"
+        ),
+        {"c": company_id},
+    ).scalars()
+    ids = [uuid.UUID(str(r)) for r in rows]
+    if not ids:
+        return []
+    pairs = db.execute(
+        select(EinvoiceVoidRow, EinvoiceRow)
+        .join(EinvoiceRow, e.id == v.invoice_id)  # type: ignore[arg-type]
+        .where(v.id.in_(ids))  # type: ignore[attr-defined]
+        .order_by(v.created_at, v.id)  # type: ignore[arg-type]
+    ).all()
+    pending = [row for row, _inv in pairs if row.status in ("queued", "issuing")]
+    stuck = issuing.stalled_jobs(db, company_id, [voiding.dedup_key(r) for r in pending])
+    out: list[AttentionItem] = []
+    for row, inv in pairs:
+        kind = VOID_KIND_NAMES.get(row.kind, row.kind)
+        base = (inv.id, None, inv.number, inv.source_doc_no)
+        if row.status == "rejected":
+            message = row.last_error_message or "加值中心退回"
+            title = VOID_REJECTED_TITLE.format(kind=kind, message=message)
+            nexts = (
+                VOID_DEADLINE_NEXT
+                if row.last_error_code == voiding.DEADLINE_PASSED
+                else VOID_REJECTED_NEXT
+            )
+            out.append(AttentionItem("void_rejected", *base, title, nexts[row.kind], None))
+        elif voiding.dedup_key(row) in stuck:
+            template = VOID_STUCK_TITLE if row.needs_query else VOID_STUCK_TITLE_UNSENT
+            out.append(
+                AttentionItem(
+                    "void_stuck",
+                    *base,
+                    template.format(kind=kind),
+                    VOID_STUCK_NEXT,
+                    None,
+                    actions=("retry_void",),
+                )
+            )
+    return out
+
+
 def _allowance_anomalies(db: Session, company_id: uuid.UUID, now: datetime) -> list[AttentionItem]:
     a = EinvoiceAllowanceRow
     rows = db.execute(
@@ -334,10 +418,13 @@ def _allowance_anomalies(db: Session, company_id: uuid.UUID, now: datetime) -> l
                     a.status.in_(alw.ISSUED_STATUSES),  # type: ignore[attr-defined]
                     a.last_error_code == alw.VOID_UNCONFIRMED,
                 ),
+                a.status == "void_pending",
             ),
         )
         .order_by(EinvoiceAllowanceRow.created_at, EinvoiceAllowanceRow.id)  # type: ignore[arg-type]
     ).all()
+    voiding_rows = [row for row, _inv in rows if row.status == "void_pending"]
+    void_stuck = issuing.stalled_jobs(db, company_id, [alw.void_dedup_key(r) for r in voiding_rows])
     out: list[AttentionItem] = []
     for row, inv in rows:
         prefix = ALLOWANCE_PREFIX.format(no=row.allowance_number)
@@ -355,6 +442,17 @@ def _allowance_anomalies(db: Session, company_id: uuid.UUID, now: datetime) -> l
             )
         elif row.status == "rejected" and row.last_error_code != alw.NOT_ISSUED:
             out.append(AttentionItem("rejected", *ref, message, ALLOWANCE_REJECTED_NEXT, None))
+        elif row.status == "void_pending" and alw.void_dedup_key(row) in void_stuck:
+            out.append(
+                AttentionItem(
+                    "allowance_void_stuck",
+                    *ref,
+                    prefix + ALLOWANCE_VOID_STUCK,
+                    VOID_STUCK_NEXT,
+                    None,
+                    actions=("retry_allowance_void",),
+                )
+            )
         if row.status in _ALLOWANCE_DEADLINE and row.stored_at is None:
             item = _deadline_item(
                 inv,
@@ -371,7 +469,11 @@ def _allowance_anomalies(db: Session, company_id: uuid.UUID, now: datetime) -> l
 
 def anomalies(db: Session, company_id: uuid.UUID | str, now: datetime) -> list[AttentionItem]:
     cid = _cid(company_id)
-    return _invoice_anomalies(db, cid, now) + _allowance_anomalies(db, cid, now)
+    return [
+        *_invoice_anomalies(db, cid, now),
+        *_void_anomalies(db, cid),
+        *_allowance_anomalies(db, cid, now),
+    ]
 
 
 def distinct_count(found: Iterable[AttentionItem]) -> int:
@@ -645,7 +747,8 @@ def _latest(db: Session, company_id: uuid.UUID, request_id: int) -> EinvoiceRow 
 
 
 def _returns(db: Session, company_id: uuid.UUID) -> list[AttentionItem]:
-    """還是 accepted、沒有任何有效作廢或折讓紀錄的退回（調整請求）。"""
+    """還是 accepted、沒有任何有效作廢或折讓紀錄的退回（調整請求；被退件的作廢不算有效，與
+    `adjustments.has_records` 相同）。"""
     from src.modules.erp.invoice_requests import InvoiceRequestRow
 
     rows = db.execute(
@@ -653,7 +756,7 @@ def _returns(db: Session, company_id: uuid.UUID) -> list[AttentionItem]:
             "SELECT r.id FROM evt_invoice_request r"
             " WHERE r.company_id = :c AND r.kind = 'adjustment' AND r.status = 'accepted'"
             " AND NOT EXISTS (SELECT 1 FROM einvoice_void v WHERE v.company_id = r.company_id"
-            "   AND v.request_id = r.id AND v.status <> 'withdrawn')"
+            "   AND v.request_id = r.id AND v.status NOT IN ('withdrawn', 'rejected'))"
             " AND NOT EXISTS (SELECT 1 FROM einvoice_allowance a WHERE a.company_id = r.company_id"
             "   AND a.request_id = r.id AND a.status <> 'withdrawn')"
             " ORDER BY r.id"
@@ -670,7 +773,7 @@ def _returns(db: Session, company_id: uuid.UUID) -> list[AttentionItem]:
             continue
         sale = _latest(db, company_id, original.id)
         relevant: list[EinvoiceRow | None] = []
-        if sale is not None or not api._covered(original):
+        if sale is not None or not api.covered(original):
             relevant.append(sale)
         for dep in request.content.get("deposit_applied") or []:
             if int(dep["net"]) + int(dep["tax"]) > 0:
@@ -802,6 +905,16 @@ _LATE_ALLOWANCES = text(
     " AND a.recorded_at > :filed AND a.status IN ('issued', 'stored')"
     " ORDER BY a.issued_at, a.allowance_number"
 )
+# 申報前已記下開立結果（已計入申報）、申報之後才作廢的折讓（SP4 最終審查 I-2）：作廢的折讓不再
+# 計入 401，作廢後不會再更新，`updated_at` 就是記下作廢的時間
+_VOIDED_ALLOWANCES = text(
+    "SELECT a.id, a.allowance_number, e.id AS invoice_id, e.number, e.source_doc_no"
+    " FROM einvoice_allowance a JOIN einvoice e ON e.id = a.invoice_id"
+    " WHERE a.company_id = :c AND a.issued_at >= :start AND a.issued_at < :end"
+    " AND a.status = 'voided' AND a.updated_at > :filed"
+    " AND (a.recorded_at IS NULL OR a.recorded_at <= :filed)"
+    " ORDER BY a.issued_at, a.allowance_number"
+)
 
 
 def _filed_late_records(db: Session, company_id: uuid.UUID) -> list[AttentionItem]:
@@ -840,19 +953,23 @@ def _filed_late_records(db: Session, company_id: uuid.UUID) -> list[AttentionIte
                     None,
                 )
             )
-        for row in db.execute(_LATE_ALLOWANCES, params).all():
-            out.append(
-                AttentionItem(
-                    "filed_period_changed",
-                    row.invoice_id,
-                    row.id,
-                    row.number,
-                    row.source_doc_no,
-                    FILED_ALLOWANCE.format(no=row.allowance_number, number=row.number or ""),
-                    FILED_NEXT,
-                    None,
+        for query, template in (
+            (_LATE_ALLOWANCES, FILED_ALLOWANCE),
+            (_VOIDED_ALLOWANCES, FILED_ALLOWANCE_VOIDED),
+        ):
+            for row in db.execute(query, params).all():
+                out.append(
+                    AttentionItem(
+                        "filed_period_changed",
+                        row.invoice_id,
+                        row.id,
+                        row.number,
+                        row.source_doc_no,
+                        template.format(no=row.allowance_number, number=row.number or ""),
+                        FILED_NEXT,
+                        None,
+                    )
                 )
-            )
     return out
 
 

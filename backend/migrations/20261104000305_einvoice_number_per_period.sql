@@ -11,6 +11,18 @@ CREATE UNIQUE INDEX einvoice_number_idx
 
 -- +goose Down
 -- +goose StatementBegin
+-- 只供開發環境回退（SP4 最終審查 M-7）：不同期別有相同號碼時，舊的「公司內唯一」索引建不起來；
+-- 這時明確拒絕回退，不刪改發票。
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM einvoice WHERE number IS NOT NULL AND status <> 'withdrawn'
+        GROUP BY company_id, number HAVING count(*) > 1
+    ) THEN
+        RAISE EXCEPTION '不同期別有相同的發票號碼，不能回退到 000304';
+    END IF;
+END;
+$$;
 DROP INDEX einvoice_number_idx;
 CREATE UNIQUE INDEX einvoice_number_idx
     ON einvoice (company_id, number)

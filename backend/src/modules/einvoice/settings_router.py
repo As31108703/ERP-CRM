@@ -38,8 +38,8 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 from sqlmodel import Session
 
-from src.core.problem import Problem, ensure
-from src.modules.einvoice import backlog, settings_service, trial
+from src.core.problem import Problem
+from src.modules.einvoice import backlog, inputs, settings_service, trial
 from src.platform import commands
 from src.platform.commands import Command
 from src.platform.context import CommandContext
@@ -84,10 +84,7 @@ commands.register_production(
 router = APIRouter(prefix="/api/v1/einvoice", dependencies=[Depends(commands.available(MODULE))])
 
 
-def _company(ctx: CommandContext) -> uuid.UUID:
-    company = ctx.require_workspace()
-    ensure(MODULE in company.modules, 403, "module_disabled", "模組未啟用")
-    return company.id
+_company = inputs.require_company
 
 
 # --- 讀取 ---------------------------------------------------------------------------------
