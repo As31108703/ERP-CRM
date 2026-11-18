@@ -20,8 +20,10 @@
 - `consignment.void`（`logistics:write`，transition，「作廢託運單」，`If-Match-Record`）：
   `requested`、`created` 可以作廢；沒有物流商 API 的託運單（自行輸入、檔案帶回，不含平台物流）在
   運送中而還沒有任何貨態時也可以（更正帶錯的單號）。作廢後單號釋放。其他 409 `consignment_status`。
+  清單每列有 `can_void` 與 `void_hint`（`VOID_HINT`：原出貨單上的單號不會清除，請帶回正確的單號）。
 - `consignment.release_shipment`（system）：讀取方 `logistics.shipments` 讀到出貨單作廢
-  （`sales.shipment_posted` 的反向事件）時，指向它而還沒結案的託運單一起作廢。
+  （`sales.shipment_posted` 的反向事件）時，指向它而可以作廢的託運單一起作廢；物流商或平台正在
+  追蹤的只清掉 `shipment_id`，保留單號。
 - `consignment.apply_status`（system，`allow_system=True`，「更新貨態」）：見 `apply_status`。
 
 HTTP 讀取（`logistics:read`）：`to_ship`、`list_consignments`（見各函式）。收件人姓名只給有
@@ -78,6 +80,8 @@ ATTACH = "consignment.attach_tracking"
 VOID = "consignment.void"
 APPLY_STATUS = "consignment.apply_status"
 RELEASE = "consignment.release_shipment"
+# 作廢託運單的說明（畫面在作廢按鈕旁與作廢成功後顯示，Carry T16）：原出貨單上的單號不會清掉
+VOID_HINT = "作廢後這個單號就可以用在別張訂單；原出貨單上的單號不會清除，請帶回正確的單號。"
 SHIPMENT_CONSUMER = "logistics.shipments"
 DRAFT = "draft"
 POSTED = "posted"
@@ -535,9 +539,11 @@ def carrier_events(ctx: CommandContext, row: ConsignmentRow) -> bool:
     return found is not None
 
 
-def voidable(ctx: CommandContext, row: ConsignmentRow) -> bool:
+def voidable(ctx: CommandContext, row: ConsignmentRow, *, has_events: bool | None = None) -> bool:
     """可以作廢：還沒交寄（`requested`、`created`）；或沒有物流商 API 的託運單（自行輸入、檔案
-    帶回，不含平台物流）在運送中但還沒有任何貨態——也就是單號帶錯時的更正，作廢後單號釋放。"""
+    帶回，不含平台物流）在運送中但還沒有任何貨態——也就是單號帶錯時的更正，作廢後單號釋放。
+    物流商或平台正在追蹤的單號一律不能由本系統作廢。`has_events` 是已經查好的「有沒有貨態」
+    （清單一次查好時傳入）。"""
     if row.status in VOIDABLE:
         return True
     if row.status != "in_transit" or row.provider == "platform":
@@ -545,7 +551,23 @@ def voidable(ctx: CommandContext, row: ConsignmentRow) -> bool:
     adapter = find_logistics_adapter(row.provider)
     if adapter is not None and adapter.capabilities & CARRIER_API:
         return False
-    return not carrier_events(ctx, row)
+    return not (carrier_events(ctx, row) if has_events is None else has_events)
+
+
+def _with_carrier_events(ctx: CommandContext, ids: set[uuid.UUID]) -> set[uuid.UUID]:
+    """這些託運單中有物流商或平台貨態的（一次查詢）。"""
+    if not ids:
+        return set()
+    rows = ctx.db.execute(
+        select(ConsignmentEventRow.consignment_id)
+        .where(
+            ConsignmentEventRow.workspace_id == ctx.require_workspace().id,
+            ConsignmentEventRow.consignment_id.in_(ids),  # type: ignore[attr-defined]
+            ConsignmentEventRow.provider_status_code != ATTACHED_CODE,
+        )
+        .distinct()
+    ).scalars()
+    return set(rows)
 
 
 def _void_row(ctx: CommandContext, row: ConsignmentRow, source: str) -> None:
@@ -596,10 +618,22 @@ def _open_of_shipment(
 
 
 def release_shipment(ctx: CommandContext, shipment_id: uuid.UUID) -> str:
-    """命令 `consignment.release_shipment` 的內容：出貨單已作廢，指向它而還沒結案的託運單一起
-    作廢（單號釋放，可以帶回別張訂單）。"""
+    """命令 `consignment.release_shipment` 的內容：出貨單已作廢。指向它而還沒結案的託運單中，
+    可以作廢的（`voidable`：還沒交寄、或沒有物流商追蹤的帶錯單號）一起作廢，單號釋放；其他的
+    （平台物流、物流商 API 建的寄件單、已經有貨態的）只把 `shipment_id` 清成 NULL，保留託運單與
+    單號，由物流商或平台之後的貨態決定結果。"""
     for row in _open_of_shipment(ctx.db, ctx.require_workspace().id, shipment_id, lock=True):
-        _void_row(ctx, row, "manual")
+        if voidable(ctx, row):
+            _void_row(ctx, row, "manual")
+            continue
+        row.shipment_id = None
+        _bump(ctx, row)
+        audit.note(
+            ctx,
+            target_kind=AUDIT_TARGET,
+            target_id=str(row.id),
+            changes={"shipment_id": {"from": str(shipment_id), "to": None}},
+        )
     return str(shipment_id)
 
 
@@ -743,7 +777,11 @@ def _decode_cursor(value: str) -> tuple[datetime, uuid.UUID]:
 
 
 def consignment_out(
-    row: ConsignmentRow, doc_no: str | None, external_order_id: str | None
+    row: ConsignmentRow,
+    doc_no: str | None,
+    external_order_id: str | None,
+    *,
+    can_void: bool = False,
 ) -> dict[str, Any]:
     return {
         "id": str(row.id),
@@ -771,6 +809,9 @@ def consignment_out(
         "tracking_url": labels.TRACKING_URLS.get(row.carrier),
         "created_at": clock.iso(row.created_at),
         "closed_at": clock.iso(row.closed_at) if row.closed_at else None,
+        "can_void": can_void,
+        # 可以作廢時畫面顯示的說明（作廢成功後也顯示同一句）
+        "void_hint": VOID_HINT if can_void else None,
         "row_version": row.row_version,
     }
 
@@ -814,12 +855,14 @@ def list_consignments(
     rows = rows[:DEFAULT_LIMIT]
     doc_nos = _doc_nos(ctx, {r.sales_order_id for r in rows if r.sales_order_id})
     externals = _externals(ctx, {r.channel_order_id for r in rows if r.channel_order_id})
+    tracked = _with_carrier_events(ctx, {r.id for r in rows})
     return {
         "items": [
             consignment_out(
                 r,
                 doc_nos.get(r.sales_order_id) if r.sales_order_id else None,
                 externals.get(r.channel_order_id) if r.channel_order_id else None,
+                can_void=voidable(ctx, r, has_events=r.id in tracked),
             )
             for r in rows
         ],

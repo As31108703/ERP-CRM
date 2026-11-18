@@ -154,6 +154,8 @@ def test_wrong_number_void_and_reattach(shop: LogUser) -> None:
     wrong, right = shop.accepted(), shop.accepted()
     assert shop.attach(wrong["doc_no"], "8012345678").status_code == 200
     [c] = shop.consignments()["items"]
+    assert c["can_void"] is True
+    assert c["void_hint"] and "請帶回正確的單號" in c["void_hint"]
     res = shop.post(f"{LOG}/consignments/{c['id']}/void", {}, record_version=9)
     assert err(res) == (409, "record_stale")
     res = shop.post(f"{LOG}/consignments/{c['id']}/void", {}, record_version=c["row_version"])
@@ -181,6 +183,7 @@ def test_void_refused_after_carrier_status(shop: LogUser) -> None:
         key=uuid.uuid4().hex,
     )
     [c] = shop.consignments()["items"]
+    assert c["can_void"] is False and c["void_hint"] is None
     res = shop.post(f"{LOG}/consignments/{c['id']}/void", {}, record_version=c["row_version"])
     assert err(res) == (409, "consignment_status")
 
@@ -242,3 +245,50 @@ def test_draft_post_failure_attaches_nothing(shop: LogUser) -> None:
     assert (shipment["status"], shipment["tracking_no"]) == ("draft", None)
     assert shop.consignments()["items"] == []
     assert shop.events("consignment.tracking_attached") == []
+
+
+def test_shipment_void_keeps_tracked_numbers(shop: LogUser) -> None:
+    """出貨單作廢時，物流商或平台正在追蹤的託運單不作廢：只清掉出貨單，單號仍被占用。"""
+    # 平台物流：蝦皮帶單號、已出貨
+    shop.ingest(
+        shop.unified(
+            status="shipped",
+            fulfillment={
+                "kind": "platform_logistics",
+                "carrier": "platform",
+                "tracking_number": "SP1",
+            },
+        )
+    )
+    platform_so = str(shop.last_outcome.sales_order_id)
+    # 自行輸入而已經有物流商貨態
+    manual = shop.accepted()
+    assert shop.attach(manual["doc_no"], "8012345678").status_code == 200
+    [manual_c] = [c for c in shop.consignments()["items"] if c["provider"] == "hct"]
+    consignments.run_apply_status(
+        shop.engine,
+        shop.app_settings,
+        company_id=uuid.UUID(shop.company_id),
+        consignment_id=uuid.UUID(manual_c["id"]),
+        event=StatusEvent(None, "arrived", "arrived_store", clock.utcnow(), None),
+        source="poll",
+        key=uuid.uuid4().hex,
+    )
+    for so in (platform_so, manual["sales_order_id"]):
+        [shipment] = shop.shipments_of(so)
+        res = shop.verb(SHIPMENTS, str(shipment["id"]), "void", {"reason": "批號選錯"})
+        assert res.status_code == 200, res.text
+    events.consume(shop.engine, consignments.SHIPMENT_CONSUMER, settings=shop.app_settings)
+
+    rows = {r["tracking_number"]: r for r in shop.rows("SELECT * FROM consignment")}
+    assert rows["SP1"]["status"] == "in_transit" and rows["SP1"]["shipment_id"] is None
+    assert rows["8012345678"]["status"] == "arrived_store"
+    assert rows["8012345678"]["shipment_id"] is None
+    other = shop.accepted()
+    assert err(shop.attach(other["doc_no"], "8012345678")) == (409, "tracking_taken")
+    [audit] = shop.rows(
+        "SELECT changes FROM audit_log WHERE event = 'consignment.release_shipment' "
+        "AND target_id = :t",
+        t=manual_c["id"],
+    )
+    assert audit["changes"]["shipment_id"]["to"] is None
