@@ -1,0 +1,113 @@
+[
+  {
+    "schema_version": 1,
+    "source": {
+      "channel_account_id": "00000000-0000-0000-0000-000000000001",
+      "external_order_id": "B26110100001",
+      "external_shop_id": "shop-001",
+      "origin": "file"
+    },
+    "status": "awaiting_shipment",
+    "status_raw": "未出貨",
+    "placed_at": "2026-11-01T08:00:00+08:00",
+    "paid_at": null,
+    "buyer": {
+      "account_name": null,
+      "name": null,
+      "phone": null,
+      "email": null
+    },
+    "recipient": {
+      "cvs": null,
+      "name": "測試收件人4",
+      "phone": "0900000104",
+      "address": "臺中市西區測試路 4 號"
+    },
+    "fulfillment": {
+      "tracking_number": null,
+      "cod_amount": null,
+      "kind": "platform_logistics",
+      "carrier": "platform"
+    },
+    "amounts": {
+      "items_total": 250,
+      "seller_discount": 0,
+      "platform_discount": 0,
+      "shipping_fee_buyer": 0,
+      "order_total": 250
+    },
+    "lines": [
+      {
+        "external_line_id": "B26110100001-1",
+        "seller_sku": "A001",
+        "external_item_ref": "10001",
+        "name": "帆布包",
+        "quantity": "1",
+        "unit_price_cents": 10000,
+        "line_discount": 0
+      },
+      {
+        "external_line_id": "B26110100001-2",
+        "seller_sku": "A002",
+        "external_item_ref": "10002",
+        "name": "筆記本",
+        "quantity": "1",
+        "unit_price_cents": 15000,
+        "line_discount": 0
+      }
+    ],
+    "invoice_hint": null,
+    "note": null
+  },
+  {
+    "schema_version": 1,
+    "source": {
+      "channel_account_id": "00000000-0000-0000-0000-000000000001",
+      "external_order_id": "B26110100002",
+      "external_shop_id": "shop-001",
+      "origin": "file"
+    },
+    "status": "shipped",
+    "status_raw": "已出貨",
+    "placed_at": "2026-11-01T09:30:00+08:00",
+    "paid_at": null,
+    "buyer": {
+      "account_name": null,
+      "name": null,
+      "phone": null,
+      "email": null
+    },
+    "recipient": {
+      "cvs": null,
+      "name": "測試收件人5",
+      "phone": "0900000105",
+      "address": "高雄市前金區測試路 5 號"
+    },
+    "fulfillment": {
+      "tracking_number": "M000000002",
+      "cod_amount": null,
+      "kind": "platform_logistics",
+      "carrier": "platform"
+    },
+    "amounts": {
+      "items_total": 200,
+      "seller_discount": 0,
+      "platform_discount": 0,
+      "shipping_fee_buyer": 0,
+      "order_total": 200
+    },
+    "lines": [
+      {
+        "external_line_id": "B26110100002-1",
+        "seller_sku": "A003",
+        "external_item_ref": "10003",
+        "name": "原子筆",
+        "quantity": "4",
+        "unit_price_cents": 5000,
+        "line_discount": 0
+      }
+    ],
+    "invoice_hint": null,
+    "note": null
+  }
+]

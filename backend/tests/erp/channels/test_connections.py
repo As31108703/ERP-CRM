@@ -151,7 +151,7 @@ def test_accounts_and_platforms(chn_owner: ChnUser, fake_platform: FakeAdapter):
     platforms = {p["kind"]: p for p in chn_owner.ok(chn_owner.get(f"{CHN}/platforms"))}
     assert list(platforms) == ["shopee", "momo_supplier", "momo_store", "pchome_24h", "website"]
     assert platforms["website"]["platform_name"] == "自家官網"
-    assert platforms["momo_store"]["capabilities"] == []
+    assert platforms["momo_store"]["capabilities"] == ["file_orders", "file_settlement"]
     assert platforms["shopee"]["capabilities"] == ["file_orders"]
     assert platforms["shopee"]["credential_fields"] is None
 
