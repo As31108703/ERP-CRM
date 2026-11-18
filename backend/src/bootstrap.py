@@ -25,6 +25,10 @@ import src.modules
 
 
 def load() -> None:
-    """匯入 `src.modules` 底下的所有模組（已匯入的不會重新執行，重複呼叫沒有副作用）。"""
+    """匯入 `src.modules` 底下的所有模組（已匯入的不會重新執行，重複呼叫沒有副作用）。
+
+    平台層登記背景工作種類的元件不在 `src.modules` 底下，也在這裡匯入：進站通知的處理工作
+    （`integrations.process_inbound`）。"""
+    importlib.import_module("src.platform.integrations.inbound")
     for info in pkgutil.walk_packages(src.modules.__path__, f"{src.modules.__name__}."):
         importlib.import_module(info.name)

@@ -8,7 +8,12 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session
 
 from src import bootstrap
-from src.config.settings import Settings, check_production_settings, check_simulation_env
+from src.config.settings import (
+    Settings,
+    check_integrations,
+    check_production_settings,
+    check_simulation_env,
+)
 from src.core import clock, logs
 from src.core.db import make_engine
 from src.middleware.errors import register_error_handlers
@@ -41,6 +46,7 @@ from src.modules.workspace.retention import start_scheduler
 from src.modules.workspace.router import router as workspace_router
 from src.platform import commands, jobs
 from src.platform.instance import check_instance
+from src.platform.integrations import inbound
 
 APP_NAME = "erpcrm"
 APP_VERSION = "0.1.0"
@@ -108,6 +114,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
     # Settings 的 validator 已檢查過，但 model_copy(update=...) 會略過 validator，這裡再檢查一次
     check_production_settings(settings.app, settings.mail)
+    # 雲端版不能讓 webhook 送到內部網路（APP__WEBHOOK_ALLOW_PRIVATE）
+    check_integrations(settings.app)
     # 模擬模式不能帶電子發票／綠界相關的環境變數（訊息只列變數名稱）
     check_simulation_env(settings.app.mode, os.environ, loaded=settings.model_fields_set)
     # 自動建立工作區的預設值不合法時直接啟動失敗，不要等到每個新 session 才出錯
@@ -161,4 +169,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.include_router(audit_router)
         # 記帳事務所只在雲端版提供；自架版的路由一律 404 not_available_in_production
         app.include_router(firm_router)
+        # 進站通知（物流貨態、平台推播）：外部服務呼叫，不經 Origin／CSRF，只在正式模式提供
+        app.include_router(inbound.router)
     return app

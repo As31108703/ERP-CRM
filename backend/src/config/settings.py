@@ -1,3 +1,4 @@
+import ipaddress
 from collections.abc import Iterable, Mapping
 from typing import Literal, Self
 from urllib.parse import urlsplit
@@ -43,6 +44,9 @@ class AppConfig(BaseModel):
     pdf_font: str = "/usr/share/fonts/truetype/arphic/uming.ttc"
     # 上傳檔案（例如原始憑證附件）的存放目錄；容器內掛 volume，不進資料庫也不進版控
     storage_dir: str = "/data/storage"
+    # true：webhook 可以送到私有網路、本機等內部位址（只限自架版，例如公司內網的官網）；
+    # 雲端版開啟會拒絕啟動（見 check_integrations）
+    webhook_allow_private: bool = False
 
     @field_validator("public_url")
     @classmethod
@@ -130,8 +134,79 @@ class EInvoiceConfig(BaseModel):
         return value
 
 
+# 綠界物流網址覆寫只能指向本機的測試替身（整合測試與 e2e 的 ecpay-logistics-stub）
+_ECPAY_LOGISTICS_STUB_HOSTS = frozenset({"localhost", "127.0.0.1", "ecpay-logistics-stub"})
+# webhook 測試替身（假官網接收器）的主機：容器名稱或在主機上執行的 e2e 替身
+_WEBHOOK_STUB_HOSTS = frozenset({"website-stub", "localhost", "127.0.0.1"})
+
+
+class IntegrationsConfig(BaseModel):
+    """通路與物流串接（子專案 5）。驗證訊息只說明規則，不帶入輸入值。"""
+
+    model_config = _HIDE_INPUT
+
+    # 只給測試把綠界物流網址換成本機替身；正式部署不設定
+    ecpay_logistics_base_url_override: str | None = None
+    # 只給測試：這個主機名稱的 webhook 不受 SSRF 位址限制（官網測試替身）；正式部署不設定
+    webhook_stub_host: str | None = None
+    # 固定對外 IP，只用於畫面顯示（請平台把這個 IP 加進白名單）
+    egress_ip: str | None = None
+    # 進站通知（`/api/hooks/…`）的本文上限（位元組）
+    hook_body_limit: int = 65536
+    # 每個（來源、路由碼）每分鐘最多幾次進站通知
+    hook_rate_per_minute: int = 300
+
+    @field_validator("ecpay_logistics_base_url_override")
+    @classmethod
+    def _check_override(cls, value: str | None) -> str | None:
+        if value is None or value.strip() == "":
+            return None
+        try:
+            parts = urlsplit(value.strip())
+            scheme, host = parts.scheme, (parts.hostname or "").casefold()
+        except ValueError:
+            scheme, host = "", ""
+        if scheme not in ("http", "https") or host not in _ECPAY_LOGISTICS_STUB_HOSTS:
+            # 不帶入輸入值
+            raise ValueError(
+                "INTEGRATIONS__ECPAY_LOGISTICS_BASE_URL_OVERRIDE 只能指向本機的綠界物流測試替身"
+            )
+        return value.strip().rstrip("/")
+
+    @field_validator("webhook_stub_host")
+    @classmethod
+    def _check_stub_host(cls, value: str | None) -> str | None:
+        if value is None or value.strip() == "":
+            return None
+        host = value.strip().casefold()
+        if host not in _WEBHOOK_STUB_HOSTS:
+            raise ValueError(
+                "INTEGRATIONS__WEBHOOK_STUB_HOST 只能是官網測試替身"
+                "（website-stub、localhost 或 127.0.0.1）"
+            )
+        return host
+
+    @field_validator("egress_ip")
+    @classmethod
+    def _check_egress_ip(cls, value: str | None) -> str | None:
+        if value is None or value.strip() == "":
+            return None
+        try:
+            return str(ipaddress.ip_address(value.strip()))
+        except ValueError:
+            raise ValueError("INTEGRATIONS__EGRESS_IP 必須是 IP 位址") from None
+
+    @field_validator("hook_body_limit", "hook_rate_per_minute")
+    @classmethod
+    def _check_positive(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("INTEGRATIONS__HOOK_BODY_LIMIT 與 HOOK_RATE_PER_MINUTE 至少是 1")
+        return value
+
+
 # 模擬模式不接受的環境變數字首（比對前一律轉小寫）：電子發票設定與綠界金鑰相關的變數
-_SIMULATION_FORBIDDEN_PREFIXES = ("einvoice__", "ecpay")
+# （含綠界物流的網址覆寫 `INTEGRATIONS__ECPAY_LOGISTICS_*`）
+_SIMULATION_FORBIDDEN_PREFIXES = ("einvoice__", "ecpay", "integrations__ecpay")
 
 
 def check_simulation_env(
@@ -165,6 +240,13 @@ def check_production_app(app: AppConfig) -> None:
         raise ValueError("正式模式缺少 APP__SECRET_KEY")
     if len(app.secret_key.get_secret_value()) < SECRET_KEY_MIN_LENGTH:
         raise ValueError(f"APP__SECRET_KEY 長度不足，至少需要 {SECRET_KEY_MIN_LENGTH} 字元")
+
+
+def check_integrations(app: AppConfig) -> None:
+    """串接設定的部署規則（兩種模式都檢查）。create_app 與背景工作程序會再呼叫一次：
+    `model_copy(update=...)` 不會重跑 validator。"""
+    if app.deployment == "cloud" and app.webhook_allow_private:
+        raise ValueError("APP__WEBHOOK_ALLOW_PRIVATE 只能用在自架版")
 
 
 def check_production_settings(app: AppConfig, mail: MailConfig) -> None:
@@ -202,8 +284,10 @@ class Settings(BaseSettings):
     mail: MailConfig = MailConfig()
     database: DatabaseConfig = DatabaseConfig()
     einvoice: EInvoiceConfig = EInvoiceConfig()
+    integrations: IntegrationsConfig = IntegrationsConfig()
 
     @model_validator(mode="after")
     def _check_production(self) -> Self:
         check_production_settings(self.app, self.mail)
+        check_integrations(self.app)
         return self
