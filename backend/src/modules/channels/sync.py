@@ -168,7 +168,7 @@ def to_channel_order(
         npoban=hint.npoban if hint is not None else None,
         payment_status=_payment_status(order),
         paid_at=order.paid_at,
-        payment_note=None,
+        payment_note=order.payment_note,
         order_discount=order.amounts.seller_discount,
         platform_discount=order.amounts.platform_discount,
         shipping_fee=order.amounts.shipping_fee_buyer,

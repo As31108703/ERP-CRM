@@ -11,6 +11,7 @@
     "status_raw": "待出貨",
     "placed_at": "2026-11-01T10:15:00+08:00",
     "paid_at": "2026-11-01T10:16:00+08:00",
+    "payment_note": null,
     "buyer": {
       "account_name": "buyer_a",
       "name": null,
@@ -75,6 +76,7 @@
     "status_raw": "待出貨",
     "placed_at": "2026-11-01T11:00:00+08:00",
     "paid_at": "2026-11-01T11:05:00+08:00",
+    "payment_note": null,
     "buyer": {
       "account_name": "buyer_b",
       "name": null,
@@ -126,6 +128,7 @@
     "status_raw": "待出貨",
     "placed_at": "2026-11-02T09:00:00+08:00",
     "paid_at": "2026-11-02T09:01:00+08:00",
+    "payment_note": null,
     "buyer": {
       "account_name": "buyer_c",
       "name": null,
@@ -190,6 +193,7 @@
     "status_raw": "待出貨",
     "placed_at": "2026-11-02T12:00:00+08:00",
     "paid_at": "2026-11-02T12:00:00+08:00",
+    "payment_note": null,
     "buyer": {
       "account_name": "buyer_d",
       "name": null,
@@ -241,6 +245,7 @@
     "status_raw": "待出貨",
     "placed_at": "2026-11-03T08:30:00+08:00",
     "paid_at": null,
+    "payment_note": null,
     "buyer": {
       "account_name": "buyer_e",
       "name": null,

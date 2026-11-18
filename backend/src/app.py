@@ -32,6 +32,8 @@ from src.modules.company.router import router as company_router
 # 匯入時登記 crm 紀錄在稽核紀錄中的個資欄位
 from src.modules.crm import personal as _crm_audit_fields  # noqa: F401
 from src.modules.crm.router import router as crm_router
+from src.modules.developer.open_api.app import PREFIX as OPEN_API_PREFIX
+from src.modules.developer.open_api.app import create_open_api
 from src.modules.developer.router import router as developer_router
 from src.modules.erp.routers import ROUTERS as ERP_ROUTERS
 from src.modules.firm.router import router as firm_router
@@ -178,4 +180,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.include_router(firm_router)
         # 進站通知（物流貨態、平台推播）：外部服務呼叫，不經 Origin／CSRF，只在正式模式提供
         app.include_router(inbound.router)
+    # 開放 API（子專案 5，API 金鑰身分）：自己的子應用，兩種模式都掛（模擬模式是沙盒）；
+    # 子應用有自己的 state 與錯誤處理器（裁定 R-22），安全標頭 middleware 照樣套用
+    app.mount(OPEN_API_PREFIX, create_open_api(settings, engine))
     return app

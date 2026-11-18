@@ -11,9 +11,14 @@ API="$ERP_BASE/api/open/v1"
 # 1. 查商品編號（訂單的品項以商品編號 code 指定）
 curl -sS "$API/products" -H "Authorization: Bearer $ERP_API_KEY"
 
-# 2. 建立第一張訂單。external_order_id 是官網自己的訂單編號（權威鍵）；
+# 2. 建立第一張訂單。external_order_id 是官網自己的訂單編號（權威鍵，1–64 個可見 ASCII 字元）；
 #    寫入請求一定要帶 Idempotency-Key，網路逾時重送時用同一把，就不會重複建立。
+#    lines[].code 換成第 1 步查到的商品編號（下面的 A001 只是範例）；quantity 用整數或
+#    十進位字串（例如 "1.5"），不要用浮點數。
 #    金額單位：unit_price_cents 是「分」，amounts 是「元」；品項小計 + 運費 - 折扣 = 訂單總額。
+#    payment.status 只能是 paid（已收款）或 cod（貨到付款、超商取貨付款）。
+#    buyer 可以省略；超商取貨用 "fulfillment": { "kind": "seller_cvs" }，收件人改填
+#    "cvs": { "brand": "7-11", "store_id": "123456", "store_name": "測試門市" }，不填 address。
 curl -sS -X POST "$API/orders" \
   -H "Authorization: Bearer $ERP_API_KEY" \
   -H "Content-Type: application/json" \
