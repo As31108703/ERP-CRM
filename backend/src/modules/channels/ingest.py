@@ -9,9 +9,13 @@
    - `origin == "file"` 而 `STATUS_RANK[新] < STATUS_RANK[現存]` → `older_skipped`（舊檔不讓狀態
      倒退）；
    - 否則採用並寫一列 `channel_order_revision`。
-3. **比對商品**（`matching.match_lines`）；有問題 → 設 `attention`，停在這裡。
-4. **同步子專案 2**（`sync.apply`；子專案 2 的錯誤在 SAVEPOINT 內轉成待處理）。沒有問題時清除
-   先前的 `attention`。
+3. **比對商品**（`matching.match_lines`）：只在要建立銷售訂單時執行（細部設計 §5.7）；有問題 →
+   設 `attention`，停在這裡。已有銷售訂單的取消、出貨不比對（只用銷售訂單的明細）。
+4. **同步子專案 2**（`sync.apply`；子專案 2／4 的 4xx 錯誤在 SAVEPOINT 內轉成待處理）。沒有問題時
+   清除先前的 `attention`；`STATUS_FACTS`（退貨、出貨後取消、認不得的狀態、銷售訂單已不能出貨）
+   只在狀態改變的那次設定，標記已處理後不再出現；`invoice_hint_invalid` 保留到標記已處理。
+   內容雜湊相同但有 `RETRYABLE` 的待處理時，照樣重跑第 3–6 步（不寫修訂，結果仍是 `unchanged`）。
+   已封存的通路帳號 409 `record_archived`。
 5. **事件**：建立銷售訂單時 `channel_order.accepted {schema, channel_order_id, channel_account_id,
    external_order_id, sales_order_id, origin, backorder, shortages: [{item_id, code, shortfall}]}`
    （裁定 R-30：`backorder = bool(shortages)`，`code` 由 `item_id` 查出）；狀態改變時
@@ -73,6 +77,16 @@ STATUS_EVENT = "channel_order.status_changed"
 # 依「觀察時間」判斷新舊的來源（檔案沒有可靠的更新時間，改以狀態先後判斷）
 TIMED_ORIGINS = frozenset({"api", "push", "open_api"})
 NOTE_MAX = 500
+# 內容沒變也會在下次同步自動重試的待處理（細部設計 §5.7「下次同步時自動重試」）：外部條件
+# （商品編號、庫存、關帳、倉庫）可能已經修好
+RETRYABLE = frozenset({"sku_missing", "sku_unknown", "stock_insufficient", "sync_failed"})
+# 由平台狀態這個事實引起的待處理：只在狀態改變的那次採用時設定；使用者標記已處理後，
+# 狀態沒再改變就不會再出現（重新比對與內容更新都不會讓它回來）
+STATUS_FACTS = frozenset(
+    {"return_requested", "cancelled_after_shipped", "unknown_status", sync.SO_NOT_OPEN}
+)
+# 銷售訂單建立後仍成立的提醒（發票資訊被丟掉）：之後沒有新問題時保留，直到標記已處理
+STICKY = frozenset({sync.HINT_INVALID})
 AUDIT_FIELDS = ("status", "unified", "sales_order_id", "attention")
 PERSONAL = frozenset({"unified"})
 
@@ -131,6 +145,15 @@ def load_order(
     if row is None:
         raise _order_missing()
     return row
+
+
+def _open_account(ctx: CommandContext, channel_account_id: object) -> ChannelAccountRow:
+    """公司自己、未封存的通路帳號：別家公司的 404 `record_missing`；已封存的 409
+    `record_archived`（封存的帳號不再接收訂單；檔案匯入在預檢時轉成該列的錯誤）。"""
+    account = load_account(ctx.db, ctx.require_workspace().id, channel_account_id)
+    if account.archived_at is not None:
+        raise Problem(409, "record_archived", "這個通路帳號已封存，不再接收訂單")
+    return account
 
 
 def _order_missing() -> Problem:
@@ -253,14 +276,18 @@ def _shortages(ctx: CommandContext, shortages: list[dict[str, Any]]) -> list[dic
             )
         ).all()
         codes = {str(item_id): code for item_id, code in rows}
-    return [
-        {
-            "item_id": str(s.get("item_id")),
-            "code": codes.get(str(s.get("item_id"))),
-            "shortfall": str(s.get("shortfall")),
-        }
-        for s in shortages
-    ]
+    out = []
+    for s in shortages:
+        item_id = str(s["item_id"]) if s.get("item_id") is not None else None
+        shortfall = s.get("shortfall")
+        out.append(
+            {
+                "item_id": item_id,
+                "code": codes.get(item_id) if item_id is not None else None,
+                "shortfall": str(shortfall) if shortfall is not None else None,
+            }
+        )
+    return out
 
 
 def _doc(row: ChannelOrderRow) -> events.DocRef:
@@ -268,10 +295,22 @@ def _doc(row: ChannelOrderRow) -> events.DocRef:
 
 
 def _process(
-    ctx: CommandContext, row: ChannelOrderRow, order: UnifiedOrder, account: ChannelAccountRow
+    ctx: CommandContext,
+    row: ChannelOrderRow,
+    order: UnifiedOrder,
+    account: ChannelAccountRow,
+    *,
+    status_changed: bool,
 ) -> None:
-    """第 3–4 步與「建立銷售訂單」的事件、第 6 步；結果寫在 `row`。"""
-    problems = matching.match_lines(ctx, order)
+    """第 3–4 步與「建立銷售訂單」的事件、第 6 步；結果寫在 `row`。
+
+    商品比對只在「要建立銷售訂單」時執行（細部設計 §5.7）：已有銷售訂單的取消、出貨與金額檢查
+    只用銷售訂單自己的明細，商品之後被封存或改編號也不受影響；還沒接單就取消或未付款的訂單
+    不需要比對，先前的比對待處理會被清除。`status_changed` 為假（重新比對、內容沒變的重試、
+    狀態沒變的更新）時，`STATUS_FACTS` 的待處理不會重新出現。"""
+    prior, prior_params = row.attention, dict(row.attention_params or {})
+    creating = row.sales_order_id is None and order.status in sync.CREATE_ON
+    problems = matching.match_lines(ctx, order) if creating else []
     attention: str | None = None
     params: dict[str, Any] = {}
     if problems:
@@ -299,6 +338,11 @@ def _process(
                     "shortages": shortages,
                 },
             )
+    if attention in STATUS_FACTS and not status_changed:
+        # 已標記處理（或本來就沒有）就不再出現；還沒處理的照舊保留
+        attention, params = (prior, prior_params) if prior == attention else (None, {})
+    elif attention is None and prior in STICKY:
+        attention, params = prior, prior_params
     row.attention = attention
     row.attention_params = params
     ctx.db.add(row)
@@ -336,8 +380,7 @@ def _finish(
 
 def ingest(ctx: CommandContext, order: UnifiedOrder) -> IngestOutcome:
     """進件一張平台訂單（流程見模組說明）。"""
-    company_id = ctx.require_workspace().id
-    account = load_account(ctx.db, company_id, order.source.channel_account_id)
+    account = _open_account(ctx, order.source.channel_account_id)
     digest = raw_digest(order)
     row, created = _lock_row(ctx, account, order, digest)
     state_before: dict[str, Any] | None = None
@@ -346,6 +389,12 @@ def ingest(ctx: CommandContext, order: UnifiedOrder) -> IngestOutcome:
         status_before: str | None = None
     else:
         decided = _decide(row, order, digest)
+        if decided == "unchanged" and row.attention in RETRYABLE:
+            # 內容沒變，但待處理可能已經修好（商品、庫存、關帳）：重試第 3–6 步，不寫修訂
+            before, state_before = _snapshot(row), _state(row)
+            _process(ctx, row, order, account, status_changed=False)
+            _finish(ctx, row, before, state_before)
+            return IngestOutcome(row.id, decided, row.attention, row.sales_order_id)
         if decided is not None:
             audit.note(ctx, target_kind=AUDIT_TARGET, target_id=str(row.id), changes=None)
             return IngestOutcome(row.id, decided, row.attention, row.sales_order_id)
@@ -369,7 +418,7 @@ def ingest(ctx: CommandContext, order: UnifiedOrder) -> IngestOutcome:
                 "status_after": row.status,
             },
         )
-    _process(ctx, row, order, account)
+    _process(ctx, row, order, account, status_changed=status_before != row.status)
     _finish(ctx, row, before, state_before)
     return IngestOutcome(
         row.id, "created" if created else "updated", row.attention, row.sales_order_id
@@ -391,9 +440,9 @@ def rematch(ctx: CommandContext, rid: str | None, body: dict[str, Any], header: 
     row = load_order(ctx, rid, lock=True)
     if row.row_version != expected:
         raise master.stale(row.row_version)
-    account = load_account(ctx.db, row.workspace_id, row.channel_account_id)
+    account = _open_account(ctx, row.channel_account_id)
     before, state_before = _snapshot(row), _state(row)
-    _process(ctx, row, stored_order(row), account)
+    _process(ctx, row, stored_order(row), account, status_changed=False)
     _finish(ctx, row, before, state_before)
     return str(row.id)
 

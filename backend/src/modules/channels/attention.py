@@ -6,7 +6,8 @@
 - 貨號的修正說明取自轉接器的 `sku_fix_hint`（平台後台哪裡改）；沒有轉接器時用通用句子。
 - 待處理代碼（`attention`）：`sku_missing`、`sku_unknown`、`amount_mismatch`、
   `amount_changed_after_accept`、`stock_insufficient`、`cancelled_after_shipped`、
-  `return_requested`、`unknown_status`、`amount_not_integer`。不認得的代碼回通用說明。
+  `return_requested`、`unknown_status`、`amount_not_integer`、`sync_failed`（`params` 只有錯誤碼與
+  步驟名稱）、`invoice_hint_invalid`、`so_not_open`。不認得的代碼回通用說明。
 """
 
 from dataclasses import asdict, dataclass
@@ -106,6 +107,27 @@ def explain(
             f"{name}報表上這張訂單的金額「{p.get('value', '')}」不是整數元。",
             "單據金額以新臺幣整數元記錄，系統不自行四捨五入。",
             f"請到{name}後台確認這張訂單的金額，重新下載報表後再匯入。",
+        )
+    if code == "sync_failed":
+        return AttentionText(
+            f"{name}訂單在「{p.get('label', '同步')}」時被系統擋下"
+            f"（錯誤代碼 {p.get('code', '')}）。",
+            "平台訂單已經收下，但銷售訂單這一步沒有完成；系統不會自己猜怎麼改。",
+            f"請依錯誤代碼檢查設定（例如倉庫是否封存、月份是否已關帳），修好後{RETRY}。",
+        )
+    if code == "invoice_hint_invalid":
+        return AttentionText(
+            f"{name}訂單的買方發票資訊不正確（錯誤代碼 {p.get('code', '')}），"
+            "系統已建立銷售訂單，但沒有帶入統編與載具。",
+            "統編或載具不合法時開不出發票；為了不擋住出貨，先不帶這些資訊。",
+            "請向買家確認統編或載具，到銷售訂單補上正確的發票資訊，完成後按『標記已處理』。",
+        )
+    if code == "so_not_open":
+        state = "作廢" if p.get("so_status") == "voided" else "結案"
+        return AttentionText(
+            f"{name}已出貨，但本系統的銷售訂單已經{state}，沒有建立出貨單。",
+            "已作廢或已結案的銷售訂單不能再出貨，系統不會自動處理。",
+            "請確認這張訂單實際是否出貨，需要時重新建立訂單並出貨，完成後按『標記已處理』。",
         )
     return AttentionText(
         "這張平台訂單需要處理。",

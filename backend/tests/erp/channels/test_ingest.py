@@ -234,6 +234,7 @@ def test_api_older_observed_at_skipped(shop: ChnUser):
 
 
 def test_concurrent_ingest_same_order(shop: ChnUser, prod_engine: Engine):
+    """管線先鎖公司列，兩邊實際上依序執行；`ON CONFLICT` 是第二層保險，這裡只是剛好走到。"""
     order = shop.unified()
     barrier = threading.Barrier(2)
     errors: list[BaseException] = []
@@ -293,6 +294,13 @@ def test_cancel_before_and_after_ship(shop: ChnUser, prod_engine: Engine):
         "SELECT id, status, row_version FROM sal_shipment WHERE workspace_id = :c",
         c=shop.company_id,
     )
+    invoices_sql = (
+        "SELECT r.id, r.status, e.id AS invoice_id, e.status AS invoice_status "
+        "FROM evt_invoice_request r LEFT JOIN einvoice e ON e.request_id = r.id "
+        "WHERE r.company_id = :c ORDER BY r.id"
+    )
+    invoices_before = shop.rows(invoices_sql, c=shop.company_id)
+    assert invoices_before  # 出貨過帳寫了發票請求（invoice_by = merchant）
     shop.ingest(_changed(shipped, status="cancelled"))
     assert shop.last_outcome.attention == "cancelled_after_shipped"
     assert _sales_order(shop, ext)["status"] == "shipped"  # type: ignore[index]
@@ -303,6 +311,7 @@ def test_cancel_before_and_after_ship(shop: ChnUser, prod_engine: Engine):
         )
         == shipments_before
     )
+    assert shop.rows(invoices_sql, c=shop.company_id) == invoices_before
     assert len(_events(shop, "sales.order_voided")) == 1
     detail = shop.channel_order(str(shop.last_outcome.channel_order_id))
     assert detail["attention_text"]["problem"] == "蝦皮已取消這張訂單，但本系統已經出貨。"
@@ -348,7 +357,12 @@ def test_shipped_autoships_and_stock_insufficient(shop: ChnUser):
     assert str(shipment["warehouse_id"]) == shop.main_warehouse()
     assert shop.doc(SHIPMENTS, str(shipment["id"]))["status"] == "posted"
 
-    b1, b2 = shop.item("B001"), shop.item("B002")
+    # B001 夠（1 件要出，有 5 件）、B002 不夠：出貨過帳寫到一半失敗，SAVEPOINT 要把 B001 已寫的
+    # 庫存異動與出貨事件一起回滾
+    b1, b2 = shop.item("B001", qty_on_hand=5), shop.item("B002")
+    moves_sql = "SELECT count(*) AS n FROM inv_move WHERE workspace_id = :c AND item_id = :i"
+    moves_before = shop.rows(moves_sql, c=shop.company_id, i=b1)
+    posted_before = len(_events(shop, "sales.shipment_posted"))
     short = shop.unified(status="shipped", fulfillment=SHIPPED, lines=_lines("B001", "B002"))
     shop.ingest(short)
     outcome = shop.last_outcome
@@ -359,9 +373,10 @@ def test_shipped_autoships_and_stock_insufficient(shop: ChnUser):
     assert detail["attention_text"]["fix"] == "請補進貨或調撥到總倉後按『重試』"
     shipped = shop.rows("SELECT id FROM sal_shipment WHERE order_id = :o", o=outcome.sales_order_id)
     assert shipped == []
+    assert shop.rows(moves_sql, c=shop.company_id, i=b1) == moves_before
+    assert len(_events(shop, "sales.shipment_posted")) == posted_before
 
-    for item in (b1, b2):
-        shop.stock(item, shop.main_warehouse(), "5")
+    shop.stock(b2, shop.main_warehouse(), "5")
     res = shop.order_cmd(order_id, "rematch")
     assert res.status_code == 200, res.text
     detail = shop.channel_order(order_id)

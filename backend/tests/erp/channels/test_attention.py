@@ -224,6 +224,9 @@ def test_explain_covers_every_code():
         "return_requested",
         "unknown_status",
         "amount_not_integer",
+        "sync_failed",
+        "invoice_hint_invalid",
+        "so_not_open",
     )
     for code in codes:
         out = explain(code, params.get(code, {"name": "包", "sku": "X"}), adapter, platform="蝦皮")
