@@ -12,8 +12,9 @@ from sqlalchemy import Engine, text
 
 from src.config.settings import Settings
 from src.modules.developer import delivery, outbound
-from src.platform import http, jobs
+from src.platform import http
 from tests.erp.helpers import CHANNELS, ErpUser, erp_ctx
+from tests.job_helpers import run_due_once
 
 DEV = "/api/v1/developer"
 HOOK_URL = "https://hooks.example.com/erp/webhook"
@@ -58,7 +59,7 @@ def run_jobs(engine: Engine, settings: Settings) -> int:
     """執行到期的投遞與端點檢查工作，直到沒有可執行的。"""
     total = 0
     while True:
-        ran = sum(jobs.run_once(engine, settings, kind=k) for k in _KINDS)
+        ran = sum(run_due_once(engine, settings, kind=k) for k in _KINDS)
         if not ran:
             return total
         total += ran

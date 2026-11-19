@@ -11,7 +11,8 @@
   connections: [{value, label}], shop_id_required, file_kinds: [{kind, label}], credential_fields:
   [{key, label}] | null}]`（裁定 R-25；`connections` 依轉接器能力，`shop_id_required` 是子專案 2
   建立通路帳號的規則）。
-- `GET /api/v1/channels/environment` → `{egress_ip, callback_base_url, push_reachable}`。
+- `GET /api/v1/channels/environment` → `{egress_ip, callback_base_url, push_reachable, stubs,
+  webhook_stub}`。
 - `GET /api/v1/channels/orders?channel_account_id=&status=&attention=&q=&cursor=&limit=`、
   `GET /api/v1/channels/orders/{id}`、`GET /api/v1/channels/attention/count`（Task 6，見 `views`）。
 

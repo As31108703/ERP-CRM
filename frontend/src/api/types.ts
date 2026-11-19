@@ -2246,8 +2246,12 @@ export interface ChnAccount {
   connection: string;
   /** 連線方式的白話名稱（後端，Task 11）。 */
   connection_label: string;
-  /** `active` 或 `paused`。 */
+  /** `active`、`paused` 或 `disconnected`。 */
   status: string;
+  /** 連線狀態的白話（後端，Task 17）：中斷時說明要怎麼恢復，有訂單寫不進去時一併說明。 */
+  status_label?: string | null;
+  /** 抓單或推播寫不進去的訂單（後端，Task 17）；沒有時 null。 */
+  ingest_failures?: { count: number; last_external_order_id: string | null; last_code: string | null } | null;
   capabilities: string[];
   file_kinds: ChnFileKind[];
   /** 平台 API 憑證只回有沒有設定與末四碼；這個平台不需要憑證時為 null。 */
@@ -2278,6 +2282,10 @@ export interface ChnEnvironment {
   egress_ip: string | null;
   callback_base_url: string | null;
   push_reachable: boolean;
+  /** 這個後端連的是測試替身（端對端寫入前確認；正式上線永遠是 false）。 */
+  stubs?: boolean;
+  /** webhook 可以送到官網替身（設了 `INTEGRATIONS__WEBHOOK_STUB_HOST`）。 */
+  webhook_stub?: boolean;
 }
 
 /** 待處理的三段說明（後端 `channels.attention.explain`）。 */

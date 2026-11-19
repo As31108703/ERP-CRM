@@ -1,0 +1,32 @@
+# 公開文件的 webhook 簽章範例（verify.py、verify.php、verify.js）對同一組向量的檢查。
+# 不需要資料庫，也不部署任何東西；後端完整測試另外在本機執行（見 README「測試」）。
+name: webhook-examples
+
+on:
+  push:
+    paths:
+      - "frontend/src/modules/developer/docs/examples/**"
+      - "scripts/check_webhook_examples.py"
+      - ".github/workflows/webhook-examples.yml"
+  pull_request:
+    paths:
+      - "frontend/src/modules/developer/docs/examples/**"
+      - "scripts/check_webhook_examples.py"
+      - ".github/workflows/webhook-examples.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-examples:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: 安裝 php-cli
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends php-cli
+      - name: 檢查三種語言的範例
+        run: python3 scripts/check_webhook_examples.py --require-php

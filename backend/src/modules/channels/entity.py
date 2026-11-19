@@ -28,9 +28,10 @@ CONNECTION_STATUS_LABELS: dict[str, str] = {
     "paused": "已暫停",
     "disconnected": "已中斷：平台拒絕了憑證，請確認授權後按「恢復同步」",
 }
-# 有訂單寫不進去時（`ingest_failures > 0`）的狀態白話
+# 有訂單寫不進去時（`ingest_failures > 0`）的狀態白話。`ingest_failures` 是失敗的次數（同一張重抓
+# 或推播兩次就算兩次），不是訂單張數，所以句子不帶數字；只在記下的那一張成功寫入時清除
 INGEST_FAILURE_LABEL = (
-    "{status}：有 {count} 張訂單無法寫入（最近一張是平台訂單 {order}），"
+    "{status}：最近有訂單無法寫入（最近一張是平台訂單 {order}），"
     "請到平台確認這張訂單的內容，平台更新後會自動重新寫入"
 )
 DEFAULT_CONNECTION = "file"

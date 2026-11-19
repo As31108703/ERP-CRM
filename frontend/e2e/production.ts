@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { expect, type APIRequestContext, type APIResponse, type Page } from "@playwright/test";
 
 /**
@@ -579,4 +581,155 @@ export async function invoicesOf(api: ProdApi, company: string, sourceKind: stri
     company,
   );
   return out.items;
+}
+
+// ── 子專案 5：通路、物流與開放 API 的替身與輔助 ──────────────────────────────
+
+/**
+ * 官網測試替身（後端 `developer/website_stub.py`）與綠界物流測試替身的網址，沒有預設值、只能是本機。
+ * 兩者都在主機上啟動，或以獨立的 `docker-compose.channels-e2e.yaml`（自己的 compose project）啟動。
+ */
+export const WEBSITE_STUB_URL = process.env.E2E_WEBSITE_STUB_URL?.trim() ?? "";
+export const LOGISTICS_STUB_URL = process.env.E2E_ECPAY_LOGISTICS_STUB_URL?.trim() ?? "";
+/**
+ * 綠界物流替身在容器裡、ERP 後端在主機上時，替身送貨態通知要改連的 `scheme://主機:埠`
+ * （例如 `http://host.docker.internal:18381`）；替身也在主機上時不用設定。
+ */
+export const HOOK_ORIGIN = process.env.E2E_HOOK_ORIGIN?.trim() ?? "";
+/** 綠界物流替身的特店編號與金鑰：自編的假值（後端 `providers/ecpay/stub.py`），不是綠界的測試帳號。 */
+export const LOGISTICS_STUB_KEYS = { merchant_id: "STUB0002", hash_key: "STUBLOGKEY123456", hash_iv: "STUBLOGIV1234567" };
+
+function localUrlProblem(name: string, value: string): string | null {
+  if (!value) return `需要 ${name}（測試替身的本機網址，見 README「測試」）`;
+  let host: string;
+  try {
+    host = new URL(value).hostname;
+  } catch {
+    return `${name} 不是正確的網址（例如 http://127.0.0.1:18291）`;
+  }
+  return ["localhost", "127.0.0.1"].includes(host) ? null : `${name} 只能指向本機的測試替身`;
+}
+
+/** 正式模式通路情境需要兩個替身；回傳第一個問題（都沒問題時 null）。 */
+export function channelStubProblem(): string | null {
+  return localUrlProblem("E2E_WEBSITE_STUB_URL", WEBSITE_STUB_URL) ?? localUrlProblem("E2E_ECPAY_LOGISTICS_STUB_URL", LOGISTICS_STUB_URL);
+}
+
+/** 沙盒情境只需要官網替身。 */
+export function websiteStubProblem(): string | null {
+  return localUrlProblem("E2E_WEBSITE_STUB_URL", WEBSITE_STUB_URL);
+}
+
+/** 這個情境在官網替身上用的路徑（每個情境各自一條，收到的事件不會混在一起）。 */
+export function stubHookPath(tag: string): string {
+  return `/hooks/${uniqueName(tag).replace(/[^A-Za-z0-9_-]/g, "")}-${randomUUID().slice(0, 8)}`;
+}
+
+/** 把 webhook 密鑰（只在建立時顯示一次）交給官網替身，替身以它驗簽章。 */
+export async function websiteStubSecret(request: APIRequestContext, path: string, secret: string): Promise<void> {
+  const res = await request.post(`${WEBSITE_STUB_URL}/__stub/secret`, { data: { path, secret } });
+  expect(res.ok(), `設定官網替身的密鑰 → ${res.status()}`).toBeTruthy();
+  expect(((await res.json()) as { path?: string }).path).toBe(path);
+}
+
+export interface StubEvent {
+  path: string;
+  event_id: string | null;
+  type: string | null;
+  verified: boolean;
+  data: { order?: { external_order_id?: string; status?: string; version?: number }; shipment?: { tracking_number?: string | null; carrier?: string } } | null;
+}
+
+/** 官網替身在某條路徑收到的事件（依收到的順序）。 */
+export async function websiteReceived(request: APIRequestContext, path: string): Promise<StubEvent[]> {
+  const res = await request.get(`${WEBSITE_STUB_URL}/received?path=${encodeURIComponent(path)}`);
+  expect(res.ok(), `讀官網替身 → ${res.status()}`).toBeTruthy();
+  return (await res.json()) as StubEvent[];
+}
+
+/** 等官網替身收到驗過簽章的 `type` 事件（webhook 在背景送出），回傳那一則。 */
+export async function expectStubEvent(request: APIRequestContext, path: string, type: string, match: (e: StubEvent) => boolean = () => true): Promise<StubEvent> {
+  let found: StubEvent | undefined;
+  await expect
+    .poll(
+      async () => {
+        found = (await websiteReceived(request, path)).find((e) => e.type === type && e.verified && match(e));
+        return Boolean(found);
+      },
+      { timeout: 90_000, message: `官網替身沒有收到驗過簽章的 ${type}` },
+    )
+    .toBe(true);
+  return found as StubEvent;
+}
+
+/**
+ * 綠界物流替身送出有正確檢查碼的貨態通知（`code` 是綠界的貨態代碼，例如 2067「已取貨」）。
+ * 通知網址用建單時帶來的 `ServerReplyURL`；`HOOK_ORIGIN` 有設定時換掉主機與埠。
+ */
+export async function logisticsNotify(request: APIRequestContext, code: string, merchantTradeNo?: string): Promise<void> {
+  const data: Record<string, string> = { code };
+  if (merchantTradeNo) data.merchant_trade_no = merchantTradeNo;
+  if (HOOK_ORIGIN) data.origin = HOOK_ORIGIN;
+  const res = await request.post(`${LOGISTICS_STUB_URL}/_stub/notify`, { data });
+  expect(res.ok(), `替身送貨態 → ${res.status()}`).toBeTruthy();
+  const out = (await res.json()) as { status?: number; body?: string; error?: string };
+  expect(out.error, `替身送貨態：${out.error}`).toBeUndefined();
+  expect(out.status, `ERP 回應貨態通知 ${out.status} ${out.body}`).toBe(200);
+  expect(out.body).toBe("1|OK");
+}
+
+/** 以子專案 2 的 API 建立通路帳號，回傳 id。 */
+export async function createChannelAccount(api: ProdApi, company: string, kind: string, name: string, shopId?: string): Promise<string> {
+  const body: Record<string, string> = { kind, display_name: name };
+  if (shopId) body.external_shop_id = shopId;
+  return (await api.ok<{ result: string }>("POST", "/api/v1/sales/channel-accounts", body, { company })).result;
+}
+
+export interface ChannelOrderRow {
+  id: string;
+  external_order_id: string;
+  status: string;
+  status_label: string;
+  attention: string | null;
+  sales_order: { id: string; doc_no: string } | null;
+}
+
+/** 平台訂單（以平台訂單編號查；`q` 省略時列出全部，最多 200 張）。 */
+export async function channelOrders(api: ProdApi, company: string, q?: string): Promise<ChannelOrderRow[]> {
+  const query = q ? `&q=${encodeURIComponent(q)}` : "";
+  return (await apiGet<{ items: ChannelOrderRow[] }>(api, `/api/v1/channels/orders?limit=200${query}`, company)).items;
+}
+
+/** 測試用的平台報表與撥款檔（與後端黃金測試同一份，`backend/tests/fixtures/channels`；個資都是假資料）。 */
+export function channelFixture(name: string): { name: string; mimeType: string; buffer: Buffer } {
+  const path = fileURLToPath(new URL(`../../backend/tests/fixtures/channels/${name}`, import.meta.url));
+  const mimeType = name.endsWith(".csv") ? "text/csv" : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+  return { name, mimeType, buffer: readFileSync(path) };
+}
+
+/** 一張官網訂單（開放 API 的本文）；`fulfillment` 與 `recipient` 依取貨方式給。 */
+export function websiteOrderBody(externalOrderId: string, code: string, kind: "seller_home" | "seller_cvs"): Record<string, unknown> {
+  const recipient =
+    kind === "seller_cvs"
+      ? { name: "陳收件", phone: "0922333444", cvs: { brand: "7-11", store_id: "131386", store_name: "測試門市" } }
+      : { name: "陳收件", phone: "0922333444", address: "臺北市中正區測試路 1 號" };
+  return {
+    external_order_id: externalOrderId,
+    placed_at: new Date().toISOString(),
+    payment: { status: "paid", paid_at: new Date().toISOString(), method_note: "信用卡" },
+    recipient,
+    fulfillment: { kind },
+    lines: [{ code, quantity: 1, unit_price_cents: 15000 }],
+    amounts: { items_total: 150, shipping_fee_buyer: 60, order_total: 210 },
+  };
+}
+
+/** 以開放 API 金鑰呼叫（沒有 cookie；寫入帶新的 Idempotency-Key）。 */
+export async function openApi(request: APIRequestContext, baseURL: string, key: string, method: "GET" | "POST", path: string, body?: unknown): Promise<APIResponse> {
+  const headers: Record<string, string> = { Authorization: `Bearer ${key}` };
+  if (method === "POST") {
+    headers["Idempotency-Key"] = randomUUID();
+    headers["Content-Type"] = "application/json";
+  }
+  return request.fetch(new URL(`/api/open/v1${path}`, baseURL).toString(), { method, headers, data: body === undefined ? undefined : JSON.stringify(body) });
 }

@@ -262,7 +262,7 @@ PostgreSQL 只在 `./data/postgres` 第一次建立時設定密碼，之後一�
 
 正式模式（`APP__MODE=production`）有真實的帳號、公司、成員、記帳事務所與操作紀錄，幣別是新臺幣（`/api/health` 回 `"simulation":false,"currency":"TWD"`，並多了 `mode` 與 `deployment`）。前端依 `/api/health` 切換畫面：頂列固定顯示紅色的「正式環境」標籤與色帶，模擬模式的 SIM 標示不會出現。模擬模式的行為、畫面與資料格式都不受影響。
 
-正式模式目前開放客戶管理（crm 的「客戶」與「聯絡人」，子專案 1）、進銷存與零售（子專案 2A，見下方「進銷存與零售」）、製造（子專案 2B，見下方「製造」）、會計（子專案 3，見下方「會計」）以及電子發票（子專案 4，見下方「電子發票」）。其他模組在正式模式回 404 `not_available_in_production`，之後的子專案再逐一開放。
+正式模式目前開放客戶管理（crm 的「客戶」與「聯絡人」，子專案 1）、進銷存與零售（子專案 2A，見下方「進銷存與零售」）、製造（子專案 2B，見下方「製造」）、會計（子專案 3，見下方「會計」）、電子發票（子專案 4，見下方「電子發票」）以及通路、物流與開放 API（子專案 5，見下方「通路、物流與開放 API」）。其他模組在正式模式回 404 `not_available_in_production`，之後的子專案再逐一開放。
 
 資料庫需要 **PostgreSQL 15 以上**：去除重複用的唯一索引使用 `NULLS NOT DISTINCT`（例如背景工作的 `bg_job (company_id, dedup_key)`，平台層工作的公司欄位是空的，也要彼此不重複），15 以前的版本建立 migration 時會失敗。docker compose 使用的是 `postgres:16-alpine`。
 
@@ -294,6 +294,12 @@ PostgreSQL 只在 `./data/postgres` 第一次建立時設定密碼，之後一�
 | `MAIL__TLS` | `starttls` | `starttls`（伺服器必須支援，不會退回明文）、`ssl`（直接以 TLS 連線，通常是 465 埠）或 `none`（不加密，雲端版只允許主機是 `localhost` 或 `mailpit`） |
 | `EINVOICE__HTTP_TIMEOUT_SECONDS` | `20` | 呼叫加值中心（綠界）的逾時秒數，至少 1 秒 |
 | `EINVOICE__ECPAY_BASE_URL_OVERRIDE` | 未設定 | 只給測試把綠界的網址換成本機的測試替身，主機只能是 `localhost`、`127.0.0.1` 或 `ecpay-stub`；正式上線不要設定 |
+| `APP__WEBHOOK_ALLOW_PRIVATE` | `false` | 只限自架版：webhook 可以送到公司內網、本機等內部位址（例如內網的官網）。協定與連接埠規則照舊（正式模式要 https、443），雲端中繼資料與鏈結本地位址仍一律擋下。雲端版開啟會拒絕啟動 |
+| `INTEGRATIONS__EGRESS_IP` | 未設定 | 固定對外 IP，只用於畫面顯示：通路連線精靈請你把這個 IP 加進 momo、PChome 與物流商的白名單 |
+| `INTEGRATIONS__HOOK_BODY_LIMIT` | `65536` | 進站通知（`/api/hooks/…`，例如綠界貨態通知）的本文上限（位元組） |
+| `INTEGRATIONS__HOOK_RATE_PER_MINUTE` | `300` | 每個來源、每個路由碼每分鐘最多幾次進站通知 |
+| `INTEGRATIONS__ECPAY_LOGISTICS_BASE_URL_OVERRIDE` | 未設定 | 只給測試把綠界物流的網址換成本機的測試替身，主機只能是 `localhost`、`127.0.0.1` 或 `ecpay-logistics-stub`；正式上線不要設定 |
+| `INTEGRATIONS__WEBHOOK_STUB_HOST` | 未設定 | 只給測試：送往這個主機的 webhook 不檢查協定、連接埠與內部位址（官網測試替身），只能是 `website-stub`、`localhost` 或 `127.0.0.1`。正式模式要同時開啟 `APP__WEBHOOK_ALLOW_PRIVATE`（也就是只能在自架版的測試環境），啟動時日誌會提醒；正式上線不要設定 |
 
 以下情況後端拒絕啟動，錯誤訊息只說明原因，不印出設定值：
 
@@ -302,10 +308,11 @@ PostgreSQL 只在 `./data/postgres` 第一次建立時設定密碼，之後一�
 - 雲端版的 `MAIL__BACKEND=disabled`；
 - 寄信卻沒有設定 `APP__PUBLIC_URL`；
 - 雲端版的 `MAIL__TLS=none`，但主機不是 `localhost` 或 `mailpit`；
-- `EINVOICE__ECPAY_BASE_URL_OVERRIDE` 指向本機替身以外的主機；
-- 模擬模式帶了任何 `EINVOICE__*` 或 `ECPAY*` 開頭的變數（模擬模式不會連到加值中心）。
+- `EINVOICE__ECPAY_BASE_URL_OVERRIDE` 或 `INTEGRATIONS__ECPAY_LOGISTICS_BASE_URL_OVERRIDE` 指向本機替身以外的主機；
+- 雲端版開啟 `APP__WEBHOOK_ALLOW_PRIVATE`，或正式模式設了 `INTEGRATIONS__WEBHOOK_STUB_HOST` 卻沒有開啟 `APP__WEBHOOK_ALLOW_PRIVATE`；
+- 模擬模式帶了任何 `EINVOICE__*`、`ECPAY*` 或 `INTEGRATIONS__ECPAY*` 開頭的變數（模擬模式不會連到加值中心或綠界物流）。
 
-綠界的特店編號與金鑰不是環境變數，由老闆在電子發票設定精靈輸入，存在資料庫的憑證保管庫（以 `APP__SECRET_KEY` 加密，畫面只顯示末四碼）。`EINVOICE__*` 只設在正式模式的服務（例如 compose 覆寫檔的 `environment`），不要寫進模擬模式也會讀到的根目錄 `.env`。
+綠界（電子發票與物流）、momo、PChome 的特店編號、帳號與金鑰都不是環境變數，由老闆在設定精靈輸入，存在資料庫的憑證保管庫（以 `APP__SECRET_KEY` 加密，畫面只顯示末四碼）。`EINVOICE__*` 只設在正式模式的服務（例如 compose 覆寫檔的 `environment`），不要寫進模擬模式也會讀到的根目錄 `.env`。
 
 `docker-compose.production.yaml` 另外讀取兩個 compose 變數（寫在根目錄 `.env`）：
 
@@ -524,6 +531,49 @@ STAGE_ECPAY_MERCHANT_ID=<你的測試特店編號> STAGE_ECPAY_HASH_KEY=<HashKey
   uv run pytest -m ecpay_stage tests/erp/einvoice/test_ecpay_stage.py
 ```
 
+### 通路、物流與開放 API（子專案 5）
+
+零售與製造範本多了四個模組：通路（`channels`）、物流（`logistics`）、開發者（`developer`）與撥款報表（`settlement_inbox`）。左側選單的「通路」分組有通路訂單、出貨與開發者；「撥款對帳」頁多了上傳平台撥款報表的入口。
+
+**通路與平台報表**
+
+- 「通路」頁上方每個賣場一張卡片：平台、賣場名稱、連線方式、最近同步或匯入的時間、API 憑證（只顯示「已設定（末四碼）」）與「需要處理 N 筆」。連線中斷（平台拒絕了憑證）或有訂單寫不進去時，卡片照後端的說明顯示原因與下一步。
+- 「新增通路」是連線精靈：選平台（蝦皮、momo 商店、momo 購物網供應商、PChome 24h、自家官網）→ 賣場資料 → 連線方式（蝦皮目前只能上傳報表；有 API 的平台填憑證，精靈說明要先把固定對外 IP 加進平台白名單）→ 這個通路的發票由誰開 → 完成。
+- 把平台匯出的訂單報表（CSV 或 XLSX，Big5 或 UTF-8）拖進通路頁：系統自己認出是哪個平台、哪個賣場的報表，先預檢（新訂單、狀態更新、需要處理幾筆），確認後在背景寫入並顯示進度。同一份檔案再上傳會提示「這份檔案在 … 匯入過」，確認後訂單不會重複。
+- 平台訂單以平台自己的訂單編號為權威鍵；接單後建立銷售訂單並預留庫存，出貨、取消、退貨跟著平台狀態走。
+- **待處理**：貨號沒填或找不到商品、金額對不上、出貨後被取消、庫存不夠等，都列在「待處理」分頁，每一筆寫出「發生什麼事、為什麼、怎麼修」。照說明修好後按「重新比對」；需要人判斷的按「標記已處理」並寫原因。
+
+**物流與綠界替身**
+
+- 「出貨」頁分三個分頁：超商（勾選訂單、批次建立綠界超商寄件單、列印標籤）、宅配（上傳「訂單編號＋託運單號」檔案，或用刷單模式一張一張刷）與平台物流（蝦皮店到店、momo 物流等由平台處理的）。
+- 綠界物流帳號在「新增物流帳號」精靈設定：測試或正式環境、寄送方式（7-ELEVEN、全家、萊爾富、OK 的 C2C 或 B2C；B2C 要先通過綠界的測標）、寄件人姓名與手機（超商寄件一定要有寄件人手機）、特店編號與金鑰。黑貓與新竹物流沒有 API，在對方的系統建單，再把單號帶回來。
+- 綠界的貨態通知送到 `{APP__PUBLIC_URL}/api/hooks/ecpay_logistics/<路由碼>`；沒有從網際網路連得到的 HTTPS 網址時，系統自動改為每 6 小時向綠界查詢一次貨態。
+- 後端測試一律用程序內的綠界物流替身（`backend/src/modules/logistics/providers/ecpay/stub.py`），不連外；替身的特店編號與金鑰是自編的假值（`STUB0002`、`STUBLOGKEY123456`、`STUBLOGIV1234567`）。
+- 連綠界物流測試環境的整合測試也標記為 `ecpay_stage`，預設排除，要用你自己的測試帳號（或綠界公開的 C2C 測試特店）手動執行，不要寫進程式、`.env` 或版本庫：
+
+```sh
+cd backend
+ECPAY_LOGISTICS_STAGE_MERCHANT_ID=<測試特店編號> ECPAY_LOGISTICS_STAGE_HASH_KEY=<HashKey> ECPAY_LOGISTICS_STAGE_HASH_IV=<HashIV> \
+  uv run pytest -m ecpay_stage tests/integrations/test_ecpay_logistics_stage.py
+```
+
+**開放 API、webhook 與沙盒**
+
+- 自家官網以開放 API（`/api/open/v1`）送訂單、查訂單、商品與庫存、開超商選店頁，並補查事件（`/events`）。金鑰在「開發者」頁建立：正式環境是 `erp_live_` 開頭、模擬模式的沙盒是 `erp_test_` 開頭，只在建立當下顯示一次；可以限定權限範圍、來源 IP 與到期日。寫入請求一定要帶 `Idempotency-Key`。
+- webhook 端點也在「開發者」頁設定。正式環境的網址必須是 https、連接埠 443，不能指向內部網路（自架版可用 `APP__WEBHOOK_ALLOW_PRIVATE` 放行內網）。每個請求都有 `Erp-Event-Id`、`Erp-Event-Type` 與 `Erp-Signature`（`t=<unix 秒>,v1=<HMAC-SHA256>`；輪換密鑰後 24 小時內有兩個 `v1`），失敗會退避重送，連續失敗 3 天自動停用。
+- **webhook 是公司層級的**：一個端點會收到這家公司所有官網通路帳號的事件。公司有兩個以上官網時，接收端請以 `data.order.external_order_id`（官網自己的訂單編號）過濾自己的訂單，不要假設收到的都是自己的。
+- 串接文件在 `/#/developers`（不登入也能讀）：快速開始（沙盒 → 第一張訂單 → 收 webhook → 換正式金鑰）、每個端點與錯誤代碼、curl／PHP／Node.js／Python 的簽章驗證範例與 `openapi.json`。範例檔在 `frontend/src/modules/developer/docs/examples/`：後端測試照快速開始的每一步對沙盒實際執行並以 `verify.py` 驗簽章，`verify.js` 在 Vitest 執行，`scripts/check_webhook_examples.py` 讓 Python、PHP、Node.js 三份範例驗同一組向量（GitHub Actions 的 `webhook-examples` 會安裝 php-cli 執行）。
+- **沙盒**（模擬模式的 `/sandbox/developer`）：用 `erp_test_` 金鑰對模擬工作區下單，不動到模擬工作區的資料；頁面的「模擬出貨」貼上沙盒金鑰與官網訂單編號，就會送出和正式環境格式相同的 `order.shipped`。沙盒的 webhook 簽章需要 `APP__SECRET_KEY`：docker compose 的模擬模式沒有設定，建立 webhook 時會回 409 `sandbox_secret_unavailable`；公開試用要提供沙盒 webhook 時，請在模擬模式的後端設定 `APP__SECRET_KEY`（至少 32 字元，和正式模式用不同的值）。同一把沙盒金鑰呼叫正式環境回 401 `api_key_wrong_environment`。
+
+**撥款報表**
+
+- 會計在「撥款對帳」頁上傳平台的撥款報表（例如蝦皮「我的進帳」、momo、PChome 的對帳檔）：先預檢每一次撥款的期間、筆數與淨額，金額不符或可能重複的列會標出來，確認後撥款進入撥款對帳（「還沒入帳」），再照子專案 3 的流程比對與入帳。
+
+**背景同步與資料保存**
+
+- 有 API 的平台每 10 分鐘抓一次單（有推播時跳過），依平台的速率限制排隊；平台拒絕憑證時中斷並在通路卡片說明，按「恢復同步」繼續。
+- 訂單結案 180 天後遮蔽買方與收件人的個資；上傳的報表在寫入後清除原始檔，暫存列 7 天後刪除；webhook 事件保留 30 天。
+
 ### 帳號、公司與事務所
 
 **帳號**
@@ -601,13 +651,31 @@ STAGE_ECPAY_MERCHANT_ID=<你的測試特店編號> STAGE_ECPAY_HASH_KEY=<HashKey
 | `einvoice:void` 作廢、註銷重開、折讓與作廢折讓單 | ✓ | ✓ | | | |
 | `einvoice:register_external` 登錄外部發票 | ✓ | ✓ | | | ✓ |
 | `einvoice:manage` 電子發票設定精靈、綠界金鑰、字軌、通路發票模式、啟用與暫停 | ✓ | | | | |
+| `channels:read` 查看通路帳號、平台訂單與待處理 | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `channels:write` 上傳平台報表、重新比對與標記已處理 | ✓ | | ✓ | ✓ | |
+| `channels:manage` 新增通路與連線精靈、平台 API 憑證、恢復同步 | ✓ | | | | |
+| `logistics:read` 查看出貨、寄件單與貨態 | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `logistics:write` 建立寄件單、列印標籤、上傳單號檔、刷單號、作廢託運單 | ✓ | | ✓ | ✓ | |
+| `logistics:manage` 物流帳號與綠界物流金鑰 | ✓ | | | | |
+| `developer:manage` 開發者頁：API 金鑰、webhook 端點與投遞紀錄 | ✓ | | | | |
 
+- 平台的撥款報表在「撥款對帳」頁上傳，沿用 `recon:write`；上傳訂單報表用 `channels:write`。
 - 沒有 `cost:read` 的人在所有畫面都看不到成本、毛利與存貨金額（包括 BOM 展開的估計成本與在製品明細帳），後端回應直接不帶這些欄位。
 - 委外加工費要 `purchasing:write`（應付帳款的來源）；只有 `manufacturing:write` 的人可以做委外完工入庫，但加工費欄位留空，過帳後再由有權限的人補填。
 - 供應商那一邊的應付資料（應付帳齡與對帳單、付給供應商的付款、開出的支票）除了 `arap:read` 還要 `purchasing:read`；業務在老闆看板只看得到應收。
 - 沒有權限時回 403 `permission_denied`，畫面上也不顯示對應的入口。
 - 雲端版的記帳士只能經由委任取得；自架版沒有事務所，記帳士是公司內可以直接指派的角色。
 - 事務所內的操作（邀請同仁、委任、指派）只看事務所的身分：負責人全部可以，同仁只能查看客戶清單。
+
+### 正式部署前檢查
+
+上線前請逐項確認（本機的覆寫檔只用於驗證，以下都不成立）：
+
+- **固定對外 IP**：momo、PChome 的 API 與部分物流商只接受登記過的來源 IP。主機對外連線要走固定的 IP，把它設在 `INTEGRATIONS__EGRESS_IP`（只用於畫面顯示），通路與物流精靈會請使用者把它加進平台白名單。
+- **從網際網路連得到的 HTTPS 回呼網址**：`APP__PUBLIC_URL` 要是 `https://` 開頭、公開的網域（例如 `https://erp.example.com`），綠界的貨態通知才送得進來（`/api/hooks/…`）。沒有時系統自動改為每 6 小時查詢一次貨態，物流帳號精靈會說明這件事；超商選店也需要 `APP__PUBLIC_URL`。
+- **`APP__PUBLIC_URL`**：信件連結、貨態通知網址與錯誤說明的文件連結都以它開頭，不從請求的 Host 推得。
+- **主機時間同步（NTP）**：開放 API 的事件 id 與 `/events` 的游標依主機時間的先後排序，主機（與資料庫主機）要開啟 NTP 校時；時間往回跳時，補查事件可能漏掉或重複其中幾則（接收端本來就要以 `Erp-Event-Id` 去重）。
+- 測試用的變數 `INTEGRATIONS__WEBHOOK_STUB_HOST`、`INTEGRATIONS__ECPAY_LOGISTICS_BASE_URL_OVERRIDE`、`EINVOICE__ECPAY_BASE_URL_OVERRIDE` 都不要設定；雲端版不要開啟 `APP__WEBHOOK_ALLOW_PRIVATE`。
 
 ### 正式模式關閉的功能
 
@@ -732,6 +800,8 @@ E2E_PROD_BASE_URL=<專用 e2e 環境的網址> E2E_MAILPIT_URL=<該環境的 Mai
 # 情境二（production-manufacturing.spec.ts，製造公司：兩階 BOM、MRP 轉單、工單、委外、出貨、含工費的成本結算）、
 # 會計情境（production-accounting.spec.ts）、年結（production-accounting-year.spec.ts）
 # 與電子發票情境（production-einvoice.spec.ts，另需 E2E_ECPAY_STUB_URL，見下方說明）
+# 通路情境（production-channels.spec.ts，另需 E2E_WEBSITE_STUB_URL 與 E2E_ECPAY_LOGISTICS_STUB_URL）
+# 與模擬模式的沙盒情境（sandbox-open-api.spec.ts，另需 E2E_WEBSITE_STUB_URL）
 
 # 全庫文字檢查：參考專案名稱與簡體字
 uv run --with opencc-python-reimplemented python scripts/check_repo_text.py
@@ -799,11 +869,40 @@ Playwright 測試位於 `frontend/e2e/`。每個測試都使用全新的瀏覽�
 2. 兩張消費者訂單（手機條碼、捐贈碼）出貨，發票清單各出現一張「已開立」，明細的載具顯示 `/AB•••••`
 3. 有統編的訂單出貨，發票明細下載證明聯得到 PDF
 4. 通路發票模式把蝦皮設為「蝦皮代收轉付」，以撥款資料 API 寫入上個月的月結對帳單並確認入帳，「需要處理」出現「通路彙總發票草稿 … 元等待確認」，明細是統編 56801904，補上買方名稱與地址後確認開立，變成「已開立」
-5. momo 商店的通路帳號預設由 momo 開立：通路發票模式頁與 `GET /einvoice/responsibility` 顯示「由momo開立，不需要你開」（通路訂單要等子專案 5 的通路串接才有建立的入口，出貨單畫面的部分屆時補上）
+5. momo 商店的通路帳號預設由 momo 開立：通路發票模式頁與 `GET /einvoice/responsibility` 顯示「由momo開立，不需要你開」；出貨單畫面的部分在通路情境的第 7 步（上傳 momo 商店 E106 報表、出貨後出貨單顯示這句話，也沒有開出任何發票）
 6. 部分退回開出折讓單；另一張同一期整筆退回，原發票「已作廢」
 7. 把替身切到斷線（`down`，HTTP 503）後出貨：發票是「處理中」並說明「已經送到綠界，但沒有收到確定的回應；系統會先查詢是否已完成，再決定是否重送」；切回 `ok` 後不用任何操作，背景查詢後開出（約一到兩分鐘）
 8. 會計開啟本期營業稅頁：銷項那一步的「銷項稅額 X 元；使用發票 N 份、作廢 M 張」中稅額大於 0、使用至少 7 份、作廢 1 張；「減：退回及折讓」是銷售額 100、稅額 5（畫面與 `GET /accounting/vat-periods/{期別}` 相同）；點「看這一期開出的發票」進入當期的發票清單
 9. 以 API 匯入含發票號碼的門市銷售檔，發票清單查得到那些號碼、狀態「已登錄」
+
+通路情境（`frontend/e2e/production-channels.spec.ts`）與沙盒情境（`frontend/e2e/sandbox-open-api.spec.ts`）也只對專用的 e2e 環境執行，絕對不要指向你平常使用的 docker compose 環境。兩個替身（官網替身：收 webhook、以設定的密鑰驗簽章、`GET /received` 回收到的事件；綠界物流替身）在主機上啟動，或以獨立的 compose 檔啟動（自己的 compose project `erpcrm-channels-stub`，只有這兩個服務，不是覆寫檔；只綁 `127.0.0.1:18291`、`127.0.0.1:18292`，沒有 volume、不自動重新啟動；容器裡以 `--host 0.0.0.0` 執行）：
+
+```sh
+# 二擇一：主機上直接啟動
+cd backend
+uv run python -m src.modules.developer.website_stub --host 127.0.0.1 --port 18291
+uv run python -m src.modules.logistics.providers.ecpay.stub_server --host 127.0.0.1 --port 18292
+# 或用獨立的 compose 檔（用完 down；沒有 volume）
+docker compose -f docker-compose.channels-e2e.yaml up -d --build
+docker compose -f docker-compose.channels-e2e.yaml down
+```
+
+- e2e 的正式模式後端與 worker 照下方開發者備註跑在另外的埠、連全新的資料庫，設 `INTEGRATIONS__ECPAY_LOGISTICS_BASE_URL_OVERRIDE=http://127.0.0.1:18292`，`APP__PUBLIC_URL` 設成 e2e 前端的網址（綠界替身把貨態通知送到建單時帶的網址）；替身在容器裡、後端在主機上時，另設 `E2E_HOOK_ORIGIN=http://host.docker.internal:<e2e 前端的埠>`。
+- 模擬模式的 e2e 後端與 worker 另設 `APP__SECRET_KEY`（沙盒 webhook 的簽章）與 `INTEGRATIONS__WEBHOOK_STUB_HOST=127.0.0.1`（webhook 才送得到本機的替身）。
+- 再以 `E2E_WEBSITE_STUB_URL=http://127.0.0.1:18291`、`E2E_ECPAY_LOGISTICS_STUB_URL=http://127.0.0.1:18292` 指定替身（沒有預設值、只能是本機；沒設時整個檔案略過）。通路情境建立公司後、寫入其他資料前，先確認 `GET /api/v1/channels/environment` 回 `stubs: true`。
+- 正式模式的 webhook 要送到本機替身，後端得設 `INTEGRATIONS__WEBHOOK_STUB_HOST`，而這在正式模式只限自架版（要搭配 `APP__WEBHOOK_ALLOW_PRIVATE`）；通路情境以雲端版註冊帳號，所以 `webhook_stub` 是 false 時，「官網替身收到 webhook」的檢查標成略過，其他步驟照常。webhook 的簽章與投遞由沙盒情境與後端測試（`tests/erp/developer/test_website_stub.py`）涵蓋。
+
+通路情境七個步驟依序共用同一家零售公司；帳號、公司、商品與庫存走 API 準備：
+
+1. 連線精靈連接蝦皮（只有上傳報表），拖進測試用蝦皮報表：預檢說「3 筆需要你處理」，確認後有銷售訂單；待處理照說明建立商品 A003 後「重新比對」成功；同一份檔案再上傳提示「匯入過」，確認後訂單數不變
+2. 開發者頁建立 `erp_live_` 金鑰；webhook 填 `http://` 的外部網址被拒；以金鑰對 `/api/open/v1/orders` 建單（後端允許官網替身時，替身收到驗過簽章的 `order.accepted`）
+3. 物流帳號精靈設定綠界（替身的自編金鑰，只顯示末四碼），官網送進 3 張 7-ELEVEN 取貨訂單，出貨頁勾選後建立寄件單、等「建立進度：3／3」並列印；替身送「已取貨」（2067）通知後，訂單時間軸出現「已送達」（允許官網替身時另驗 `order.shipped` 與 `order.delivered`）
+4. 宅配上傳「訂單編號＋託運單號」檔案（欄名不是系統的名稱，點選兩欄），訂單變已出貨；再以 390px 視窗刷單號完成一張，畫面不左右捲動
+5. 受邀的會計在撥款對帳頁上傳蝦皮「我的進帳」測試檔，預檢看到兩次撥款與淨額，確認後清單出現兩筆「還沒入帳」的撥款
+6. 連線精靈輸入 momo 供應商的主帳號密碼後只看到「已設定（末四碼 …）」，重新整理後通路頁也看不到原文
+7. momo 商店上傳 E106 測試報表並確認，出貨後出貨單顯示「由momo開立，不需要你開」，也沒有開出任何發票（子專案 4 情境五的延續）
+
+沙盒情境：建立模擬工作區 → 開發者頁產生 `erp_test_` 金鑰、設定指向官網替身的 webhook → 以金鑰建單（替身收到 `order.accepted`）→ 頁面「模擬出貨」→ 替身收到帶單號的 `order.shipped`；有設 `E2E_PROD_BASE_URL` 時，同一把金鑰呼叫正式環境回 401 `api_key_wrong_environment`；`/#/developers` 不登入可讀。
 
 每次執行都用新的 email、公司名稱與統一編號，可以重複執行。註冊、驗證、登入、以邀請建立帳號這類沒有工作階段的請求，每個 IP 每分鐘最多 30 次；`production.spec.ts` 一次完整執行約 23 次（後五個測試共用同一組帳號），會計情境約 7 次、年結約 3 次。短時間內連續重跑碰到這種 429（`rate_limit`）時，測試的 API 步驟會依 `Retry-After` 等待後重試，其他 429 直接讓測試失敗；若仍被擋，等一分鐘再跑即可。要在本機立刻清掉節流計數，可以刪除正式模式資料庫中的計數（只限本機的 `erpcrm_prod`，不要對真正上線的資料庫這樣做）：
 
@@ -811,7 +910,7 @@ Playwright 測試位於 `frontend/e2e/`。每個測試都使用全新的瀏覽�
 docker compose exec db sh -c 'psql -U "$POSTGRES_USER" -d erpcrm_prod -c "DELETE FROM login_attempt"'
 ```
 
-開發者備註：要在 git worktree 驗證某個分支、又不想重建正在使用的容器時，也可以在主機上直接啟動分支的程式：建立全新的資料庫並以 `./scripts/migrate.sh up` 套用 migration，用 `uv run uvicorn main:app` 與 `uv run python -m src.worker` 啟動後端與 worker（正式模式另設 `APP__*`、`MAIL__*`，寄到自己另開的 Mailpit），前端 `npm run build` 後用 `npx vite preview --config <只設定 preview.proxy 把 /api 轉到該後端的設定檔>`，再以 `E2E_BASE_URL`、`E2E_PROD_BASE_URL`、`E2E_MAILPIT_URL` 指過去。這時 uvicorn 要加 `--no-proxy-headers`：vite preview 會原樣轉送 `X-Forwarded-For`，而 uvicorn 預設信任來自 127.0.0.1 的這個標頭，偽造 IP 的測試就會失敗。電子發票情境另在主機上啟動綠界替身（見上方說明），後端與 worker 都設 `EINVOICE__ECPAY_BASE_URL_OVERRIDE`，並以 `E2E_ECPAY_STUB_URL` 指過去。模擬模式的端對端測試照上面用 docker compose 即可；正式模式的端對端測試會寫入資料，請用這種專用環境，不要對 docker compose 的正式模式執行。
+開發者備註：要在 git worktree 驗證某個分支、又不想重建正在使用的容器時，也可以在主機上直接啟動分支的程式：建立全新的資料庫並以 `./scripts/migrate.sh up` 套用 migration，用 `uv run uvicorn main:app` 與 `uv run python -m src.worker` 啟動後端與 worker（正式模式另設 `APP__*`、`MAIL__*`，寄到自己另開的 Mailpit），前端 `npm run build` 後用 `npx vite preview --config <只設定 preview.proxy 把 /api 轉到該後端的設定檔>`，再以 `E2E_BASE_URL`、`E2E_PROD_BASE_URL`、`E2E_MAILPIT_URL` 指過去。這時 uvicorn 要加 `--no-proxy-headers`：vite preview 會原樣轉送 `X-Forwarded-For`，而 uvicorn 預設信任來自 127.0.0.1 的這個標頭，偽造 IP 的測試就會失敗。電子發票情境另在主機上啟動綠界替身（見上方說明），後端與 worker 都設 `EINVOICE__ECPAY_BASE_URL_OVERRIDE`，並以 `E2E_ECPAY_STUB_URL` 指過去。通路與沙盒情境另在主機上啟動官網替身與綠界物流替身（見上方說明）。模擬模式的端對端測試照上面用 docker compose 即可；正式模式的端對端測試會寫入資料，請用這種專用環境，不要對 docker compose 的正式模式執行。
 
 ## 備份與還原
 

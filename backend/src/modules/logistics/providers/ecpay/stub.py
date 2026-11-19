@@ -13,7 +13,8 @@
 - 模式：`ok`；`down`（一律拋 `httpx.ConnectError`，直到改回 `ok`）；`timeout_after_accept`（下一個
   建單照常處理、記下後拋 `httpx.ReadTimeout`，只一次）。`reject_next(message)`：下一個建單以指定
   訊息退回；`reply_raw_next(body)`：下一個請求原樣回 `body`（看不懂的回應）。
-- `notify(url, account, code)`：以該特店的金鑰簽好貨態通知（`notify_form`）並 POST 到 `url`；
+- `notify(url, account, code)`：以該特店的金鑰簽好貨態通知（`notify_form`）並 POST 到 `url`
+  （`reply_url` 取建單時帶來的 `ServerReplyURL`）；
   `set_status` 只改替身裡的狀態（給「沒有推播、靠查詢補漏」的測試）。
 - `received` 依序記下每個請求 `{"path", "form"}`。
 """
@@ -101,6 +102,22 @@ class EcpayLogisticsStub:
     def forms_of(self, path: str) -> list[dict[str, str]]:
         """某個路徑收到的表單（依序；路徑不分大小寫）。"""
         return [r["form"] for r in self.received if r["path"].casefold() == path.casefold()]
+
+    def reply_url(self, account: str, merchant_trade_no: str | None = None) -> str:
+        """建單時帶來的 `ServerReplyURL`（貨態通知要送去的網址）：指定的那張，或該特店最近
+        建立的一張。端對端以 `/_stub/notify` 不帶 `url` 時用這個，不必知道系統內部的路由碼。"""
+        with self._lock:
+            forms = [
+                r["form"]
+                for r in self.received
+                if r["path"].casefold() == "/express/create"
+                and r["form"].get("MerchantID") == account
+                and merchant_trade_no in (None, r["form"].get("MerchantTradeNo"))
+                and (account, r["form"].get("MerchantTradeNo", "")) in self.orders
+            ]
+        if not forms or not forms[-1].get("ServerReplyURL"):
+            raise KeyError("沒有這張物流訂單的通知網址")
+        return forms[-1]["ServerReplyURL"]
 
     def order(self, merchant_trade_no: str, account: str = STUB_MERCHANT_ID) -> dict[str, str]:
         return self.orders[(account, merchant_trade_no)]

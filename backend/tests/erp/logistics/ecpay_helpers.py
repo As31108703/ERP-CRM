@@ -15,8 +15,9 @@ from src.modules.logistics.providers.ecpay.stub import (
     STUB_MERCHANT_ID,
     EcpayLogisticsStub,
 )
-from src.platform import http, jobs
+from src.platform import http
 from tests.erp.developer.open_helpers import OpenUser, order_body
+from tests.job_helpers import run_due_once
 
 LOG = "/api/v1/logistics"
 STORE = {"brand": "FAMIC2C", "store_id": "006598", "store_name": "替身全家門市"}
@@ -90,7 +91,7 @@ def batch(user: OpenUser, account_id: str, ids: list[str], **extra: Any) -> Any:
 def run_create_jobs(user: OpenUser) -> int:
     """執行到期的建立寄件單工作，直到沒有可執行的。"""
     total = 0
-    while jobs.run_once(user.engine, user.app_settings, kind=create_job.KIND):
+    while run_due_once(user.engine, user.app_settings, kind=create_job.KIND):
         total += 1
         assert total <= 200
     return total

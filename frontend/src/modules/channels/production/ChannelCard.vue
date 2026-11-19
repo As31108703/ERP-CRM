@@ -14,15 +14,24 @@ const emit = defineEmits<{ attention: [id: string] }>();
 /** 連線方式的名稱是後端的 `connection_label`（沒有時照原值顯示，不留白）。 */
 const connectionText = computed(() => props.account.connection_label || props.account.connection);
 const latest = computed(() => latestActivity(props.account));
+/**
+ * 連線狀態的一句話照後端的 `status_label` 顯示（暫停、中斷、有訂單寫不進去）；一切正常（`active`
+ * 且沒有寫入失敗）時不顯示，避免每張卡片都多一行「同步中」。
+ */
+const statusNotice = computed(() => {
+  const a = props.account;
+  if (a.status === "active" && !a.ingest_failures) return null;
+  return a.status_label || (a.status === "paused" ? "同步已暫停" : a.status);
+});
 </script>
 
 <template>
   <article class="chn-card" :data-testid="`channel-card-${account.channel_account_id}`">
     <header class="chn-card__head">
       <span class="chn-card__platform">{{ account.kind_label }}</span>
-      <span v-if="account.status === 'paused'" class="chn-card__paused" data-testid="channel-card-paused">同步已暫停</span>
     </header>
     <h3 class="chn-card__name">{{ account.display_name }}</h3>
+    <p v-if="statusNotice" class="chn-card__meta chn-card__status" data-testid="channel-card-status">{{ statusNotice }}</p>
     <p class="chn-card__meta" data-testid="channel-card-connection">連線方式：{{ connectionText }}</p>
     <p class="chn-card__meta" data-testid="channel-card-latest">
       {{ latest ? `最近同步或匯入：${taipeiTime(latest)}` : "還沒有同步或匯入過" }}
@@ -64,8 +73,7 @@ const latest = computed(() => latestActivity(props.account));
   font-size: 0.8rem;
   color: var(--ink-dim);
 }
-.chn-card__paused {
-  font-size: 0.75rem;
+.chn-card__status {
   font-weight: 600;
   color: var(--warn, var(--danger));
 }

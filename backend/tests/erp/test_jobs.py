@@ -545,3 +545,32 @@ def test_worker_heartbeat_during_single_long_job(
     assert w.cycle(clock.utcnow()) == 1
     # 一輪開始一次，執行期間至少再寫三次
     assert len(beats) >= 4
+
+
+def test_run_due_once_tolerates_clock_stepping_back(
+    owner: ErpUser,
+    prod_engine: Engine,
+    prod_settings: Settings,
+    kinds: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """測試的共用輔助 `run_due_once`：工作以「現在」排入後主機時鐘往回跳 1 秒，正式的取工作規則
+    取不到（`run_after <= now`），輔助仍取得到；刻意排到之後的工作（例如 2 秒後）照樣不取。"""
+    from tests.job_helpers import run_due_once
+
+    company_id = owner.ready()
+    ran: list[int] = []
+    jobs.register_kind("test.skew", lambda ctx: ran.append(ctx.job.id))
+    kinds.append("test.skew")
+    enqueued_at = clock.utcnow()
+    monkeypatch.setattr(clock, "utcnow", lambda: enqueued_at)
+    with erp_ctx(prod_engine, prod_settings, company_id) as ctx:
+        due = jobs.enqueue(ctx, "test.skew", {})
+        later = jobs.enqueue(ctx, "test.skew", {}, run_after=enqueued_at + timedelta(seconds=2))
+    # 時鐘往回跳 1 秒：正式規則取不到
+    monkeypatch.setattr(clock, "utcnow", lambda: enqueued_at - timedelta(seconds=1))
+    assert jobs.run_once(prod_engine, prod_settings, kind="test.skew") == 0
+    assert run_due_once(prod_engine, prod_settings, kind="test.skew") == 1
+    assert run_due_once(prod_engine, prod_settings, kind="test.skew") == 0
+    assert ran == [due]
+    assert _job(prod_engine, later)["status"] == "queued"

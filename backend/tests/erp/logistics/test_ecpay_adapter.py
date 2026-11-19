@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Iterator
 from datetime import datetime
 from types import SimpleNamespace
-from urllib.parse import quote_plus
+from urllib.parse import parse_qsl, quote_plus
 
 import httpx
 import pytest
@@ -529,3 +529,53 @@ def test_stub_server_routes():
     res = client.post("/Express/Create", data=signed)
     assert res.status_code == 200 and res.text.startswith("1|")
     assert target.order("T1")["AllPayLogisticsID"] == "2000001"
+
+
+def test_stub_server_notify_uses_reply_url():
+    """`/_stub/notify` 沒給 `url` 時送到建單帶來的 `ServerReplyURL`；`origin` 換掉主機與埠
+    （容器裡的替身通知主機上的 ERP 後端）；沒有這張物流訂單時說明原因。"""
+    target = EcpayLogisticsStub()
+    client = TestClient(stub_server.create_app(target))
+    assert "error" in client.post("/_stub/notify", json={"code": "2067"}).json()
+    reply_to = "http://127.0.0.1:18381/api/hooks/ecpay_logistics/route-1?x=1"
+    signed = checkmac.sign(
+        {
+            "MerchantID": STUB_MERCHANT_ID,
+            "MerchantTradeNo": "T1",
+            "LogisticsType": "CVS",
+            "LogisticsSubType": "FAMIC2C",
+            "GoodsAmount": "100",
+            "ReceiverName": RECEIVER,
+            "ReceiverCellPhone": RECEIVER_PHONE,
+            "ServerReplyURL": reply_to,
+        },
+        STUB_HASH_KEY,
+        STUB_HASH_IV,
+    )
+    assert client.post("/Express/Create", data=signed).text.startswith("1|")
+    assert target.reply_url(STUB_MERCHANT_ID) == reply_to
+    sent: list[httpx.Request] = []
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, text="1|OK")
+
+    real_client = httpx.Client
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(capture))
+        )
+        out = client.post(
+            "/_stub/notify", json={"code": "2067", "origin": "http://host.docker.internal:18381"}
+        ).json()
+    assert out == {
+        "status": 200,
+        "body": "1|OK",
+        "url": "http://host.docker.internal:18381/api/hooks/ecpay_logistics/route-1?x=1",
+    }
+    [request] = sent
+    form = dict(parse_qsl(request.content.decode(), keep_blank_values=True))
+    assert form["RtnCode"] == "2067" and form["MerchantTradeNo"] == "T1"
+    assert checkmac.verify(form, STUB_HASH_KEY, STUB_HASH_IV)
+    bad = client.post("/_stub/notify", json={"code": "2067", "origin": "ftp://x"}).json()
+    assert "error" in bad
