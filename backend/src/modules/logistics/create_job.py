@@ -28,7 +28,8 @@
   重試。
 - 查詢本身的錯誤（`safe_query`）一律當成 `retryable`，不會把寄件單記成失敗（審查 I-1）。
 - 重試用完仍停在 `requested`＋`needs_query` 的，由貨態查詢的補救（`poll`）只查詢、不建立。
-- 建單途中被作廢而綠界已成立：作廢的託運單記下綠界的編號，`last_error` 提醒到綠界後台取消。
+- 建單途中被作廢、或已被補救查詢記成失敗（審查 T15 M-5），而綠界已成立：託運單記下綠界的編號，
+  `last_error` 提醒到綠界後台取消（狀態不變）。
 綠界的呼叫一律在交易外；`MerchantTradeNo` 由託運單 id 決定，重送永遠用同一個。
 """
 
@@ -63,6 +64,8 @@ FAILED_CODE = "create_failed"
 ERROR_MAX = 500
 GOODS_NAME_FALLBACK = "商品"
 VOIDED_BUT_CREATED = "綠界已建立這張寄件單，作廢不會取消綠界的訂單，請到綠界後台取消"
+# 補救查詢記成失敗之後，延遲的建單工作才把綠界的結果送回來（審查 T15 M-5）
+FAILED_BUT_CREATED = "這張寄件單已記為建立失敗，但綠界其實已建立；請到綠界後台取消，以免重複寄送"
 
 commands.register_production(
     MODULE,
@@ -275,16 +278,19 @@ def ship_tracking(created: ConsignmentCreated) -> str | None:
 
 
 def _keep_voided(ctx: CommandContext, row: ConsignmentRow, created: ConsignmentCreated) -> None:
-    """建單途中被作廢、綠界卻已成立（審查 M-1）：在作廢的託運單記下綠界的物流交易編號與單號，
-    `last_error` 提醒到綠界後台取消；狀態、出貨與貨態不變。之後的貨態通知找得到這張託運單，
-    照常回 `1|OK` 並記下貨態（終結狀態不再改變），不會一直重試。"""
+    """建單途中被作廢（審查 M-1）或已被補救查詢記成失敗（審查 T15 M-5：工作積壓時，補救查詢
+    在綠界還沒成立前查無資料而記成失敗，延遲的建單工作才成立），綠界卻已成立：在託運單記下綠界
+    的物流交易編號與單號，`last_error` 提醒到綠界後台取消；狀態與出貨不變（不自動出貨）。之後的
+    貨態通知找得到這張託運單，照常回 `1|OK` 並記下貨態，不會一直重試：作廢是終結狀態不再改變；
+    記成失敗的，綠界那張是真的寄件單，貨態照 `entity.advances` 往前推進（沒有取消而真的寄出時，
+    畫面看得到實際的貨態）。"""
     if row.provider_ref is not None or created.provider_ref is None:
         return
     row.provider_ref = created.provider_ref
     row.tracking_number = created.tracking_number
     row.cvs_payment_no = created.cvs_payment_no
     row.needs_query = False
-    row.last_error = VOIDED_BUT_CREATED
+    row.last_error = VOIDED_BUT_CREATED if row.status == "void" else FAILED_BUT_CREATED
     _bump(ctx, row)
     audit.note(
         ctx,
@@ -302,7 +308,7 @@ def record_created(
 
     def handler(ctx: CommandContext, _payload: dict[str, Any]) -> str:
         row = load_consignment(ctx, cid, lock=True)
-        if row.status == "void":
+        if row.status in ("void", "failed"):
             _keep_voided(ctx, row, created)
             return str(row.id)
         if row.status != "requested":

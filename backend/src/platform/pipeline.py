@@ -1024,7 +1024,8 @@ def run_system(
     on_behalf_of_account_id: uuid.UUID | None = None,
 ) -> SystemResult:
     """以系統身分執行命令（背景工作用）：可用性 → 鎖公司列 → `allow_system`（403
-    permission_denied）→ 收據 `(system, company, key)`、24 小時 → 模組閘 → handler →
+    permission_denied）→ 收據 `(system, company, key)`、24 小時 → 模組閘（`module_exempt` 的
+    保存期限命令略過）→ handler →
     `workspace.seq` 與 history → 一致性檢查 → 稽核（`actor_kind="system"`）→ 收據。
     全部在同一個交易，任何一步失敗整筆回滾；死結或鎖逾時回 429 rate_limit。
 
@@ -1068,7 +1069,10 @@ def run_system(
                         403, "permission_denied", "代表的帳號不是這家公司的成員"
                     ) from None
             owner = commands.module_of(action)
-            if registry.get_spec(owner, registry.PRODUCTION) is not None:
+            if (
+                not command.module_exempt
+                and registry.get_spec(owner, registry.PRODUCTION) is not None
+            ):
                 ensure(owner in workspace.modules, 403, "module_disabled", "模組未啟用")
             db.info[records.PRODUCTION_LIMIT_KEY] = settings.app.record_limit
             db.info[records.MODE_KEY] = records.PRODUCTION

@@ -6,7 +6,8 @@ import httpx
 from sqlalchemy import text
 
 from src.modules.channels import dispatch
-from src.modules.logistics.create_job import VOIDED_BUT_CREATED
+from src.modules.logistics.create_job import FAILED_BUT_CREATED, VOIDED_BUT_CREATED
+from src.modules.logistics.poll import MSG_NOT_FOUND
 from src.modules.logistics.providers.ecpay.adapter import merchant_trade_no_for
 from src.modules.logistics.providers.ecpay.client import CREATE, QUERY
 from src.modules.logistics.providers.ecpay.stub import STUB_MERCHANT_ID, EcpayLogisticsStub
@@ -317,3 +318,54 @@ def test_void_during_create_keeps_ecpay_ref(web: OpenUser, stub: EcpayLogisticsS
     ]
     assert "2067" in codes
     assert consignment(web, cid)["status"] == "void"
+
+
+def test_failed_by_sweep_then_created_keeps_ecpay_ref(
+    web: OpenUser, stub: EcpayLogisticsStub
+) -> None:
+    """補救查詢與積壓的建單工作競爭（審查 T15 M-5）：補救查詢在綠界成立前查無資料而記成失敗，
+    延遲的建單工作才在綠界成立。失敗的託運單照作廢的做法記下綠界的編號，`last_error` 與狀態
+    說明都提醒到綠界後台取消；狀態、出貨不變。之後的貨態通知照常回 1|OK 並推進貨態（綠界那張
+    是真的寄件單），提醒隨之清除。"""
+    account = ecpay_account(web)
+    [cid] = _ids(batch(web, account, [cvs_order(web, "W9201")]))
+    original = stub._create
+
+    def swept(request: Any, form: dict[str, str], keys: tuple[str, str]) -> Any:
+        # 與 poll.sweep_stuck 查無資料時寫入的相同（record_create_error，failed=True）
+        with web.engine.begin() as conn:
+            conn.execute(
+                text(
+                    "UPDATE consignment SET status = 'failed', needs_query = false, "
+                    "last_error = :e WHERE id = :i"
+                ),
+                {"i": cid, "e": MSG_NOT_FOUND},
+            )
+        return original(request, form, keys)
+
+    stub._create = swept  # type: ignore[method-assign]
+    run_create_jobs(web)
+    row = consignment(web, cid)
+    assert row["status"] == "failed"
+    assert row["provider_ref"] and row["cvs_payment_no"]
+    assert row["last_error"] == FAILED_BUT_CREATED
+    assert row["shipment_id"] is None
+    assert web.rows("SELECT id FROM sal_shipment") == []
+    [item] = web.ok(web.get(f"{LOG}/consignments"))["items"]
+    assert item["last_error"] == FAILED_BUT_CREATED
+    assert "請到綠界後台取消" in item["label"]
+    assert row["cvs_payment_no"] in item["label"] or row["tracking_number"] in item["label"]
+
+    [acc] = web.rows("SELECT route_token FROM logistics_account WHERE id = :i", i=account)
+    form = stub.notify_form(STUB_MERCHANT_ID, "2067", merchant_trade_no=row["merchant_trade_no"])
+    res = web.api.post(f"/api/hooks/ecpay_logistics/{acc['route_token']}", data=form)
+    assert (res.status_code, res.text) == (200, "1|OK")
+    while jobs.run_once(web.engine, web.app_settings, kind=inbound.PROCESS_KIND):
+        pass
+    [event] = web.rows("SELECT processed_at, error FROM inbound_event")
+    assert event["processed_at"] is not None and event["error"] is None
+    after = consignment(web, cid)
+    assert after["status"] == "delivered"
+    assert after["shipment_id"] is None
+    # 真的在走：「請到綠界後台取消」的提醒清除（審查 T17 m-5）
+    assert after["last_error"] is None

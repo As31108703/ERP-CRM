@@ -79,7 +79,12 @@ def publish(
     channel_order_ref: str | None = None,
     endpoint_id: uuid.UUID | None = None,
 ) -> str | None:
-    """發布一個事件，回傳事件 id；`dedup_key` 重複時回 None（不建立投遞）。"""
+    """發布一個事件，回傳事件 id；`dedup_key` 重複時回 None（不建立投遞）。
+
+    只能在**短交易**裡呼叫（命令的 handler、事件讀取方的一筆處理）：事件 id 的前 48 位元是呼叫
+    當下的毫秒時間，`/events` 的游標與 30 天保存期限都依這個順序。交易拖得越久，提交時這個 id
+    就越可能排在其他已經提交、時間較晚的事件前面，以游標補查的官網會漏掉它（審查 T8 m-1）。
+    不要在長時間的批次或會呼叫外部服務的交易裡呼叫。"""
     workspace_id = ctx.require_workspace().id
     event_id = new_event_id()
     inserted = ctx.db.execute(

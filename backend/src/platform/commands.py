@@ -61,6 +61,10 @@ class Command:
     # 公司唯讀（例如訂閱到期）時仍可執行的命令（例如作廢已開出的發票、匯出資料）；
     # 這裡只宣告，唯讀檢查由子專案 6 實作
     allowed_when_read_only: bool = False
+    # 保存期限的義務（例如個資遮蔽）：模組關閉時也要執行，`pipeline.run_system` 不檢查模組閘
+    # （其餘步驟照舊：公司列鎖、收據、history、一致性檢查、稽核）。只能用在 `allow_system` 的
+    # `system` 命令（HTTP 與 API 金鑰的路徑照樣有模組閘）
+    module_exempt: bool = False
 
 
 # action → (宣告的模組, 命令)；同一模組重新載入時取代原本的宣告
@@ -71,6 +75,8 @@ _PRODUCTION_ACTIONS: set[str] = set()
 
 def _declare(module: str, cmds: tuple[Command, ...]) -> None:
     for cmd in cmds:
+        if cmd.module_exempt and not (cmd.allow_system and cmd.kind == "system"):
+            raise ValueError(f"命令 {cmd.action} 不是系統命令，不能略過模組閘")
         prior = _COMMANDS.get(cmd.action)
         if prior is not None and prior[0] != module:
             raise ValueError(f"命令 {cmd.action} 已由 {prior[0]} 宣告，不能再由 {module} 宣告")

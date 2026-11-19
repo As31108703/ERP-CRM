@@ -221,15 +221,19 @@ def add_event(ctx: CommandContext, row: ConsignmentRow, ev: StatusEvent, source:
 def apply_status(ctx: CommandContext, row: ConsignmentRow, ev: StatusEvent, source: str) -> bool:
     """在呼叫方的命令交易內套用一筆貨態（`row` 已加列鎖）：寫 `consignment_event`（唯一鍵衝突
     視為已處理）；狀態只往前推進（`entity.advances`：`returning` 之後只能 `returned`，終結之後
-    不變）；改變時寫 `consignment.status_changed {schema: 1, consignment_id, channel_order_id,
-    sales_order_id, status, occurred_at}`，`delivered`、`returned` 寫 `closed_at`。回傳狀態是否
-    改變。"""
+    不變；從 `failed` 往前推進時清除 `last_error`）；改變時寫 `consignment.status_changed
+    {schema: 1, consignment_id, channel_order_id, sales_order_id, status, occurred_at}`，
+    `delivered`、`returned` 寫 `closed_at`。回傳狀態是否改變。"""
     if not add_event(ctx, row, ev, source):
         return False
     if not advances(row.status, ev.status):
         return False
     before = row.status
     row.status = ev.status  # type: ignore[assignment]
+    if before == "failed":
+        # 記成失敗之後綠界才成立、而且真的在走（審查 T15 M-5）：「建立失敗／請到綠界後台取消」
+        # 的提醒已經不符實際
+        row.last_error = None
     if row.status in CLOSING:
         row.closed_at = ctx.now
     _bump(ctx, row)

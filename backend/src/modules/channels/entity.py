@@ -22,6 +22,17 @@ CONNECTIONS = ("file", "api")
 CONNECTION_LABELS: dict[str, str] = {"file": "上傳報表", "api": "API 自動抓單"}
 CONNECTION_CAPABILITIES: dict[str, str] = {"file": "file_orders", "api": "api_orders"}
 CONNECTION_STATUSES = ("active", "paused", "disconnected")
+# 連線狀態的白話（產品常數；通路頁讀後端給的 `status_label`）
+CONNECTION_STATUS_LABELS: dict[str, str] = {
+    "active": "同步中",
+    "paused": "已暫停",
+    "disconnected": "已中斷：平台拒絕了憑證，請確認授權後按「恢復同步」",
+}
+# 有訂單寫不進去時（`ingest_failures > 0`）的狀態白話
+INGEST_FAILURE_LABEL = (
+    "{status}：有 {count} 張訂單無法寫入（最近一張是平台訂單 {order}），"
+    "請到平台確認這張訂單的內容，平台更新後會自動重新寫入"
+)
 DEFAULT_CONNECTION = "file"
 DEFAULT_STATUS = "active"
 
@@ -38,6 +49,10 @@ class ChannelConnectionRow(SQLModel, table=True):
     last_import_at: datetime | None = tz(nullable=True)  # type: ignore[assignment]
     last_push_at: datetime | None = tz(nullable=True)  # type: ignore[assignment]
     backoff_until: datetime | None = tz(nullable=True)  # type: ignore[assignment]
+    # 抓單或推播時因為訂單本身的問題寫不進去的張數與最近一張（Task 17，作業紀錄）
+    ingest_failures: int = 0
+    last_failed_order: str | None = None
+    last_failed_code: str | None = None
     row_version: int = 1
     updated_at: datetime = tz(nullable=False)  # type: ignore[assignment]
 
