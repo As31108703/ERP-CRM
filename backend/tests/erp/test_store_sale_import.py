@@ -309,8 +309,10 @@ def test_split_by_date_and_payments(owner: ErpUser, prod_engine: Engine):
     ]
     batch_id = _upload(owner, store, _csv(rows))
     batch = owner.import_batch(batch_id)
-    assert batch["enum_unmapped"] == {"payment": ["現金", "信用卡"]}
+    # 「現金」是 cash 宣告的名稱，直接採用（裁定 R-13.2）；「信用卡」不是任何選項的名稱
+    assert batch["enum_unmapped"] == {"payment": ["信用卡"]}
     assert {r["code"] for r in batch["rows"]} == {"enum_unmapped"}
+    assert len(batch["rows"]) == 2
     res = owner.import_verb(
         batch_id,
         "mapping",

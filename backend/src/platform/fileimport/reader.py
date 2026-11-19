@@ -4,9 +4,13 @@
   `file_encoding`，請使用者另存為「CSV UTF-8」。含 NUL 字元的內容視為二進位檔，同樣 422。
 - XLSX：openpyxl 唯讀模式（`read_only=True, data_only=True`，公式取上次計算的值）。
   第一個不叫 `_fields` 的工作表是資料；有名為 `_fields` 的工作表（範本的隱藏頁）時，
-  它的第一列是各欄的欄位鍵。除了這兩個以外不能有其他工作表（422 `file_structure`），
+  它的第一列是各欄的欄位鍵，A2 是範本種類（`Table.template_id`，例如 `migration.item@1`）。
+  範本另可有說明頁（`INFO_SHEETS`：「說明」「範例」），只在有 `_fields` 時允許並略過。
+  除此之外不能有其他工作表（422 `file_structure`），
   解壓後的總大小超過 `MAX_UNCOMPRESSED_BYTES` 也是 422 `file_structure`（壓縮炸彈），
   都在 openpyxl 解析之前檢查。數字儲存格的欄序記在 `Table.numeric`（Excel 日期序號只認這些）。
+- XLS（Excel 97-2003，只有種類宣告 `.xls` 時接受）：xlrd 讀取，工作表的規則與 XLSX 相同；
+  日期儲存格以 `xlrd.xldate_as_datetime` 轉成 `YYYY-MM-DD`（不是數字儲存格）。
 - TXT（只有種類宣告 `.txt` 時接受）：與 CSV 相同的解碼；內容有定位字元時以定位字元分欄，
   否則以逗號分欄（網銀匯出的文字檔）。
 - CSV／TXT 的格子以 `'` 開頭、後面像公式時去掉 `'`（問題清單 CSV 的防公式注入加的，
@@ -35,10 +39,19 @@ MAX_COLUMNS = 256
 # XLSX（zip）解壓後的總大小上限
 MAX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024
 TEMPLATE_SHEET = "_fields"
+# 範本的說明頁：有 `_fields` 時允許並略過，沒有時與其他多餘的工作表一樣 422
+INFO_SHEETS = ("說明", "範例")
 
-Encoding = Literal["utf-8", "cp950", "xlsx"]
+Encoding = Literal["utf-8", "cp950", "xlsx", "xls"]
 # 支援的副檔名與白話名稱（匯入精靈的說明文字）
-EXTENSIONS: dict[str, str] = {".csv": "CSV", ".xlsx": "Excel（.xlsx）", ".txt": "文字檔（.txt）"}
+EXTENSIONS: dict[str, str] = {
+    ".csv": "CSV",
+    ".xlsx": "Excel（.xlsx）",
+    ".xls": "Excel 97-2003（.xls）",
+    ".txt": "文字檔（.txt）",
+}
+# 以試算表讀取的編碼（問題清單下載成 XLSX）
+SPREADSHEETS: tuple[Encoding, ...] = ("xlsx", "xls")
 DEFAULT_EXTENSIONS = (".csv", ".xlsx")
 
 
@@ -50,6 +63,8 @@ class Table:
     field_keys: list[str] | None = None
     # 與 rows 對齊：每列中 XLSX 數字儲存格的欄序；CSV 沒有（空串列）
     numeric: list[tuple[int, ...]] = field(default_factory=list)
+    # 範本隱藏頁 `_fields` 的 A2（範本種類，例如 `migration.item@1`）；沒有時為 None
+    template_id: str | None = None
 
     def numeric_cols(self, index: int) -> tuple[int, ...]:
         return self.numeric[index] if index < len(self.numeric) else ()
@@ -170,6 +185,52 @@ def cell_text(value: Any) -> str:
     return str(value).strip()
 
 
+def _pick_sheets(titles: list[str]) -> tuple[int, int | None]:
+    """工作表名稱 → (資料頁的序號, `_fields` 的序號或 None)。有 `_fields` 時略過說明頁；
+    剩下的工作表必須剛好一個。"""
+    template = next((i for i, t in enumerate(titles) if t == TEMPLATE_SHEET), None)
+    skipped = {TEMPLATE_SHEET, *INFO_SHEETS} if template is not None else {TEMPLATE_SHEET}
+    data = [i for i, t in enumerate(titles) if t not in skipped]
+    if not data:
+        raise _encoding_problem()
+    if len(data) > 1:
+        raise _structure_problem(
+            "檔案只能有一個工作表（範本的隱藏頁與說明頁除外），請刪除其他工作表後再上傳"
+        )
+    return data[0], template
+
+
+def _template_info(first: list[str], second: list[str]) -> tuple[list[str], str | None]:
+    """`_fields` 前兩列 → (欄位鍵, 範本種類)。"""
+    keys = _trim(first[:MAX_COLUMNS])
+    template_id = second[0].strip() if second and second[0].strip() else None
+    return keys, template_id
+
+
+class _Rows:
+    """逐列收集儲存格與數字欄序，並檢查列數與欄數。"""
+
+    def __init__(self, max_rows: int | None) -> None:
+        self.max_rows = max_rows
+        self.rows: list[list[str]] = []
+        self.numeric: list[tuple[int, ...]] = []
+        self.count = 0
+
+    def add(self, cells: list[str], numeric: tuple[int, ...]) -> None:
+        cells = _trim(cells)
+        if cells:
+            self.count += 1
+        _check_row(cells, self.count, self.max_rows)
+        self.rows.append(cells)
+        self.numeric.append(tuple(i for i in numeric if i < len(cells)))
+
+    def table(
+        self, encoding: Encoding, field_keys: list[str] | None, template_id: str | None
+    ) -> Table:
+        rows = _finish(self.rows)
+        return Table(rows, encoding, field_keys, self.numeric[: len(rows)], template_id)
+
+
 def _xlsx_rows(data: bytes, max_rows: int | None) -> Table:
     from openpyxl import load_workbook
 
@@ -177,38 +238,81 @@ def _xlsx_rows(data: bytes, max_rows: int | None) -> Table:
     wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
     try:
         sheets = wb.worksheets
-        data_sheets = [ws for ws in sheets if ws.title != TEMPLATE_SHEET]
-        if not data_sheets:
-            raise _encoding_problem()
-        if len(data_sheets) > 1:
-            raise _structure_problem(
-                "檔案只能有一個工作表（範本的隱藏頁除外），請刪除其他工作表後再上傳"
-            )
+        data_index, template_index = _pick_sheets([ws.title for ws in sheets])
         field_keys: list[str] | None = None
-        template = next((ws for ws in sheets if ws.title == TEMPLATE_SHEET), None)
-        if template is not None:
-            first = next(template.iter_rows(max_row=1, values_only=True), ())
-            field_keys = _trim([cell_text(v) for v in first[:MAX_COLUMNS]])
-        rows: list[list[str]] = []
-        numeric: list[tuple[int, ...]] = []
-        count = 0
-        for values in data_sheets[0].iter_rows(values_only=True):
-            cells = _trim([cell_text(v) for v in values])
-            if cells:
-                count += 1
-            _check_row(cells, count, max_rows)
-            rows.append(cells)
-            numeric.append(
+        template_id: str | None = None
+        if template_index is not None:
+            head = [
+                [cell_text(v) for v in values]
+                for values in sheets[template_index].iter_rows(max_row=2, values_only=True)
+            ]
+            head += [[]] * (2 - len(head))
+            field_keys, template_id = _template_info(head[0], head[1])
+        out = _Rows(max_rows)
+        for values in sheets[data_index].iter_rows(values_only=True):
+            out.add(
+                [cell_text(v) for v in values],
                 tuple(
                     i
-                    for i, v in enumerate(values[: len(cells)])
+                    for i, v in enumerate(values)
                     if isinstance(v, int | float) and not isinstance(v, bool)
-                )
+                ),
             )
     finally:
         wb.close()
-    rows = _finish(rows)
-    return Table(rows, "xlsx", field_keys, numeric[: len(rows)])
+    return out.table("xlsx", field_keys, template_id)
+
+
+def _xls_cell(cell: Any, datemode: int) -> tuple[str, bool]:
+    """xlrd 儲存格 → (文字, 是否為數字儲存格)。日期儲存格轉成 `YYYY-MM-DD`，錯誤值為空白。"""
+    import xlrd
+
+    if cell.ctype == xlrd.XL_CELL_DATE:
+        return cell_text(xlrd.xldate_as_datetime(cell.value, datemode)), False
+    if cell.ctype == xlrd.XL_CELL_NUMBER:
+        return cell_text(cell.value), True
+    if cell.ctype == xlrd.XL_CELL_BOOLEAN:
+        return cell_text(bool(cell.value)), False
+    if cell.ctype == xlrd.XL_CELL_TEXT:
+        return cell_text(cell.value), False
+    return "", False
+
+
+def _xls_row(sheet: Any, index: int, datemode: int) -> tuple[list[str], tuple[int, ...]]:
+    cells: list[str] = []
+    numeric: list[int] = []
+    for i, cell in enumerate(sheet.row(index)[: MAX_COLUMNS + 1]):
+        text, is_number = _xls_cell(cell, datemode)
+        cells.append(text)
+        if is_number:
+            numeric.append(i)
+    return cells, tuple(numeric)
+
+
+def _xls_rows(data: bytes, max_rows: int | None) -> Table:
+    import xlrd
+
+    # xlrd 預設把警告寫到 stdout（可能含工作表名稱）；丟掉，不記錄任何檔案內容
+    book = xlrd.open_workbook(file_contents=data, on_demand=True, logfile=io.StringIO())
+    try:
+        names = book.sheet_names()
+        data_index, template_index = _pick_sheets(names)
+        field_keys: list[str] | None = None
+        template_id: str | None = None
+        if template_index is not None:
+            hidden = book.sheet_by_index(template_index)
+            head = [
+                _xls_row(hidden, i, book.datemode)[0] if i < hidden.nrows else [] for i in range(2)
+            ]
+            field_keys, template_id = _template_info(head[0], head[1])
+        sheet = book.sheet_by_index(data_index)
+        out = _Rows(max_rows)
+        for index in range(sheet.nrows):
+            cells, numeric = _xls_row(sheet, index, book.datemode)
+            out.add(cells, numeric)
+    finally:
+        book.release_resources()
+    return out.table("xls", field_keys, template_id)
 
 
 def _read_xlsx(data: bytes, max_rows: int | None) -> Table:
@@ -217,6 +321,15 @@ def _read_xlsx(data: bytes, max_rows: int | None) -> Table:
     except Problem:
         raise
     except Exception:  # 壞掉或不是 XLSX 的檔案：openpyxl 依損壞的位置拋出各種例外
+        raise _encoding_problem() from None
+
+
+def _read_xls(data: bytes, max_rows: int | None) -> Table:
+    try:
+        return _xls_rows(data, max_rows)
+    except Problem:
+        raise
+    except Exception:  # 壞掉或不是 XLS 的檔案：xlrd 依損壞的位置拋出各種例外
         raise _encoding_problem() from None
 
 
@@ -255,4 +368,6 @@ def read_table(
         raise _unsupported(extensions)
     if suffix == ".xlsx":
         return _read_xlsx(data, max_rows)
+    if suffix == ".xls":
+        return _read_xls(data, max_rows)
     return _read_csv(data, max_rows, text_file=suffix == ".txt")
