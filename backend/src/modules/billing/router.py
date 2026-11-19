@@ -7,15 +7,24 @@
   - `usage`：各集合的筆數與上限 `[{collection, label, count, limit}]`；`seats`：`{used, limit}`。
 - `POST /api/v1/billing/choose-plan {plan_code, cycle, extra_seats}`（命令 `billing.choose_plan`，
   唯讀時也可以執行）。
+- `GET /api/v1/billing/bills`（`billing:manage`）→ 本公司的帳單
+  `[{id, period_start, period_end, plan_name, total, status, due_date, einvoice_no, paid_at}]`，
+  依期間由新到舊；發票號碼以營運公司出貨單為準（Task 9）。
+- `GET /api/v1/billing/bills/{id}/invoice.pdf`（`billing:manage`）：營運公司開給本公司的 B2B
+  電子發票證明聯（子專案 4 的 `einvoice.api.b2b_proof`）。別家公司的帳單一律 404 `bill_missing`；
+  發票還沒開立 409 `invoice_status`。
 """
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
 
-from src.core.problem import ensure
-from src.modules.billing import plans, subscription
+from src.core import clock
+from src.core.problem import Problem, ensure
+from src.modules.billing import bills, plans, subscription
 from src.modules.billing.entity import SubscriptionRow
+from src.modules.einvoice import api as einvoice_api
+from src.modules.einvoice import pdf as einvoice_pdf
 from src.platform import limits, limits_counted
 from src.platform.context import CommandContext
 from src.platform.pipeline import (
@@ -77,4 +86,56 @@ def choose_plan(
 
     return pipeline.mutate(
         request, raw, action=subscription.CHOOSE_PLAN, handler=handler, module=None
+    )
+
+
+@router.get("/bills")
+def list_bills(
+    ctx: CommandContext = Depends(company_read(subscription.MANAGE)),
+) -> list[dict[str, Any]]:
+    rows = bills.of_company(ctx.db, ctx.require_workspace().id)
+    names = bills.plan_names(ctx.db, rows)
+    numbers = bills.invoice_nos(ctx.db, rows)
+    return [
+        {
+            "id": str(r.id),
+            "period_start": r.period_start.isoformat(),
+            "period_end": r.period_end.isoformat(),
+            "plan_name": names.get(r.plan_code),
+            "total": r.total,
+            "status": r.status,
+            "due_date": r.due_date.isoformat(),
+            "einvoice_no": numbers.get(r.id),
+            "paid_at": clock.iso(r.paid_at) if r.paid_at is not None else None,
+        }
+        for r in rows
+    ]
+
+
+INVOICE_NOT_READY = "這張帳單的電子發票還沒有開立，開立後就可以下載"
+
+
+@router.get("/bills/{bill_id}/invoice.pdf")
+def bill_invoice(
+    bill_id: str, ctx: CommandContext = Depends(company_read(subscription.MANAGE))
+) -> Response:
+    row = ctx.db.get(bills.BillRow, bills.parse_id(bill_id))
+    if row is None or row.company_id != ctx.require_workspace().id:
+        raise bills.missing()
+    found = None
+    if row.operator_sales_doc_id is not None:
+        found = einvoice_api.b2b_proof(
+            ctx.db,
+            ctx.settings,
+            row.operator_company_id,
+            source_kind="shipment",
+            source_id=row.operator_sales_doc_id,
+        )
+    if found is None:
+        raise Problem(409, "invoice_status", INVOICE_NOT_READY)
+    number, content = found
+    return Response(
+        content,
+        media_type=einvoice_pdf.MEDIA_TYPE,
+        headers={"Content-Disposition": f'attachment; filename="{number}-proof.pdf"'},
     )

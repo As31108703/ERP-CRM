@@ -13,14 +13,15 @@
    「方案狀態變更」。收據 key 帶日期：同一天重跑不會重複轉換。
 2. 停用或試用到期滿 90 天（`purge_after`）：排入 Task 10 的平台工作 `billing.purge`
    （`dedup_key` 每家公司一次）。
-3. 提醒信（`mails.due` → `mails.send`，以 `billing_reminder_log` 去重）。
+3. 付費中與逾期（沒有申請停止訂閱）在本期結束前 7 天內：下一期還沒有帳單時排入 Task 9 的
+   平台工作 `billing.issue_bill`（計畫裁定 22；`dedup_key = bill:{公司}:{下一期開始日}`）。
+4. 提醒信（`mails.due` → `mails.send`，以 `billing_reminder_log` 去重）。
 
 一家公司失敗只記下（不含資料內容）並繼續下一家；整個工作照樣完成，隔天再算。
 沒有啟用訂閱（preflight R-6）時不做任何事。
 
-`billing.issue_bill`（Task 9）與 `billing.purge`（Task 10）在這裡先登記成「稍後再試」的工作
-種類（6 小時後再試，不計次數），讓選擇方案與排程能排入；兩個 Task 以同名 `jobs.register_kind`
-取代並刪掉佔位。
+`billing.purge`（Task 10）在這裡先登記成「稍後再試」的工作種類（6 小時後再試，不計次數），
+讓排程能排入；Task 10 以同名 `jobs.register_kind` 取代並刪掉佔位。
 """
 
 import uuid
@@ -32,7 +33,7 @@ from loguru import logger
 from sqlmodel import Session, col, select
 
 from src.core.problem import Problem
-from src.modules.billing import mails, subscription
+from src.modules.billing import bills, mails, subscription
 from src.modules.billing.entity import (
     CANCELLED,
     CLOSED,
@@ -49,8 +50,10 @@ PURGE = "billing.purge"
 STATUS_CHANGED = "billing.status_changed"
 PERIOD_RENEWED = "billing.period_renewed"
 BACKFILLED = "billing.subscription_backfilled"
-# 還沒有實作的工作（Task 9、10）稍後再試的間隔
+# 還沒有實作的工作（Task 10）稍後再試的間隔
 PENDING_DEFER = timedelta(hours=6)
+# 下一期的帳單在本期結束前幾天開立（計畫裁定 22）
+BILL_LEAD_DAYS = 7
 
 
 class _Unchanged(Problem):
@@ -139,18 +142,34 @@ def _purge_due(db: Session, row: SubscriptionRow, now: datetime) -> None:
     )
 
 
+def _bill_due(db: Session, row: SubscriptionRow, now: datetime) -> None:
+    """本期結束前 7 天內、下一期還沒有帳單時排入開帳單（停止訂閱的不開）。"""
+    end = row.current_period_end
+    if (
+        row.status not in subscription.RENEWING_STATUSES
+        or row.cancel_requested_at is not None
+        or end is None
+        or subscription.days_until(end, now) > BILL_LEAD_DAYS
+    ):
+        return
+    start = subscription.taipei_date(end)
+    if bills.current(db, row.company_id, start) is None:
+        subscription.enqueue_bill(db, row.company_id, start, now)
+
+
 def _company_name(db: Session, company_id: uuid.UUID) -> str:
     company = db.get(WorkspaceRow, company_id)
     return company.company_name if company is not None else ""
 
 
 def _after(job: jobs.JobContext, company_id: uuid.UUID, now: datetime) -> None:
-    """轉換之後：到期的刪除排入工作，該寄的提醒信寄出。"""
+    """轉換之後：到期的刪除與下一期的帳單排入工作，該寄的提醒信寄出。"""
     with Session(job.engine) as db:
         row = db.get(SubscriptionRow, company_id)
         if row is None:
             return
         _purge_due(db, row, now)
+        _bill_due(db, row, now)
         db.commit()
         reminders = mails.due(row, _company_name(db, company_id), now)
     for reminder in reminders:
@@ -203,14 +222,13 @@ def handle(job: jobs.JobContext) -> None:
 
 
 def _not_yet(_job: jobs.JobContext) -> None:
-    """Task 9／10 還沒有實作時，工作留在佇列稍後再試（不計次數、不會變成 dead）。"""
+    """Task 10 還沒有實作時，工作留在佇列稍後再試（不計次數、不會變成 dead）。"""
     raise jobs.Deferred(PENDING_DEFER)
 
 
 jobs.register_kind(TICK_KIND, handle)
 jobs.schedule(TICK_KIND, daily_at=TICK_AT)
 # 先佔位：實作的 Task 已登記（先匯入）時不取代；之後才匯入的實作以同名登記取代這裡。
-# Task 9／10 完成後刪掉這兩行
-for _kind in (subscription.ISSUE_BILL, PURGE):
-    if _kind not in jobs.registered_kinds():
-        jobs.register_kind(_kind, _not_yet)
+# Task 10 完成後刪掉這兩行
+if PURGE not in jobs.registered_kinds():
+    jobs.register_kind(PURGE, _not_yet)

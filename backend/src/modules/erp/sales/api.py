@@ -2,10 +2,12 @@
 
 都在呼叫方的命令交易內執行（帳號或系統身分都可以），本身不檢查角色權限。
 
-- `create_order(ctx, *, customer_id, doc_date, lines, price_includes_tax, confirm=True)`：
-  建立（並確認）一般訂單，回傳訂單 id；與 HTTP `POST /sales/sales-orders` 走同一套邏輯
-  （`orders.create`、`orders.confirm_doc`）。`lines` 的形狀同 HTTP 明細
-  （`{item_id, qty, unit_price_minor?, ...}`）。子專案 6 的訂閱費以系統身分呼叫；
+- `create_order(ctx, *, customer_id, doc_date, lines, price_includes_tax, confirm=True,
+  buyer=None)`：建立（並確認）一般訂單，回傳訂單 id；與 HTTP `POST /sales/sales-orders` 走同一套
+  邏輯（`orders.create`、`orders.confirm_doc`）。`lines` 的形狀同 HTTP 明細
+  （`{item_id, qty, unit_price_minor?, ...}`），`buyer` 同 HTTP 的買方快照
+  （`{name, phone, email, address}`，發票請求的 `buyer_email` 取自這裡）。子專案 6 的訂閱費以系統
+  身分呼叫（買方 email 是客戶公司的老闆，B2B 發票以 email 寄送）；
 - `validate_invoice_fields(*, buyer_tax_id, carrier_type, carrier_id, npoban)`：買方發票資訊的
   檢查，規則與錯誤和訂單表頭相同（不合法時拋出同一個 Problem）；子專案 5 建立通路訂單前預先檢查；
 - `create_channel_order(ctx, order, confirm=True) -> ChannelOrderResult`、
@@ -88,13 +90,16 @@ def create_order(
     lines: list[dict[str, Any]],
     price_includes_tax: bool,
     confirm: bool = True,
+    buyer: dict[str, str | None] | None = None,
 ) -> uuid.UUID:
-    body = {
+    body: dict[str, Any] = {
         "customer_id": str(customer_id),
         "doc_date": doc_date.isoformat(),
         "price_includes_tax": price_includes_tax,
         "lines": [{k: _plain(v) for k, v in line.items()} for line in lines],
     }
+    if buyer is not None:
+        body["buyer"] = buyer
     order_id = orders.create(ctx, body)
     if confirm:
         orders.confirm_doc(ctx, docs.load(ctx, SalesOrderRow, order_id))

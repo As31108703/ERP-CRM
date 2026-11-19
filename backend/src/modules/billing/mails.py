@@ -90,7 +90,7 @@ def _key(value: datetime) -> str:
     return value.astimezone(clock.TAIPEI).date().isoformat()
 
 
-def _body(company: str, text_: str) -> str:
+def body(company: str, text_: str) -> str:
     return f"{auth_service.MAIL_GREETING}\n\n「{company}」{text_}\n"
 
 
@@ -108,7 +108,7 @@ def due(row: SubscriptionRow, company: str, now: datetime) -> list[Reminder]:
                         kind,
                         _key(row.trial_ends_at),
                         f"試用還有 {left} 天到期",
-                        _body(
+                        body(
                             company,
                             f"的試用期到 {ends} 結束，當天起資料都會保留，但只能查詢與匯出。"
                             f"要繼續使用，{NEXT_STEP}選擇方案。",
@@ -124,7 +124,7 @@ def due(row: SubscriptionRow, company: str, now: datetime) -> list[Reminder]:
                     GRACE_7D,
                     _key(row.grace_ends_at),
                     f"帳單逾期，{grace_left} 天後轉為唯讀",
-                    _body(
+                    body(
                         company,
                         f"的訂閱帳單尚未付款，{_day(row.grace_ends_at)} 起只能查詢與匯出。"
                         f"{NEXT_STEP}查看帳單與繳費方式。",
@@ -156,7 +156,7 @@ def _read_only(row: SubscriptionRow, company: str, now: datetime) -> list[Remind
                 READ_ONLY_MAIL,
                 f"{row.status}:{row.read_only_reason}:{_key(since)}",
                 "公司已轉為唯讀",
-                _body(
+                body(
                     company,
                     "目前只能查詢與匯出，資料都還在。"
                     f"{NEXT_STEP}選擇方案或查看帳單，付款後立即恢復。",
@@ -174,7 +174,7 @@ def _read_only(row: SubscriptionRow, company: str, now: datetime) -> list[Remind
                 PURGE_7D,
                 _key(purge),
                 f"公司資料將在 {left} 天後刪除",
-                _body(
+                body(
                     company,
                     f"的資料將在 {_day(purge)} 刪除，刪除後無法復原。請先下載完整資料匯出包；"
                     f"要繼續使用，{NEXT_STEP}選擇方案。",
@@ -189,7 +189,7 @@ def _read_only(row: SubscriptionRow, company: str, now: datetime) -> list[Remind
                     STOPPED_30D,
                     f"{_key(stopped)}:{periods}",
                     "公司資料保留中，請記得下載完整資料",
-                    _body(
+                    body(
                         company,
                         f"目前只能查詢與匯出，資料將保留到 {_day(purge)}，之後會刪除。"
                         f"請先下載完整資料匯出包；要繼續使用，{NEXT_STEP}選擇方案。",

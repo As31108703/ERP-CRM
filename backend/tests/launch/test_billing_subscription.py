@@ -53,10 +53,12 @@ def cloud(make_prod_client: Callable[..., TestClient]) -> TestClient:
 @pytest.fixture(autouse=True)
 def _billing(prod_engine: Engine) -> Iterator[None]:
     """`billing` 的限制來源、方案查詢與說明（conftest 先換成測試來源），以及種子方案。"""
+    saved = list(subscription._PAID_CHECK)
     limits_source.install()
     seed_plans(prod_engine)
     yield
-    subscription.unregister_paid_check()
+    # 測試登記的查詢換回模組登記的（Task 9 的 `bills.paid_for`）
+    subscription._PAID_CHECK[:] = saved
 
 
 @pytest.fixture
@@ -649,10 +651,11 @@ def test_choose_plan_from_trial_enqueues_bill(
     _set(prod_engine, company, status="suspended")
     res = boss.post(CHOOSE, {"plan_code": "standard", "cycle": "monthly", "extra_seats": 0})
     assert error(res) == (409, "subscription_status")
-    # 開帳單（Task 9）還沒有實作：工作留在佇列稍後再試，不會變成 dead
+    # 開帳單（Task 9）執行時公司已暫停：這筆工作不再適用，結束且不開帳單
     assert run_due_once(prod_engine, _settings(cloud), kind="billing.issue_bill") == 1
     status = _scalar(prod_engine, "SELECT status FROM bg_job WHERE kind = 'billing.issue_bill'")
-    assert status == "queued"
+    assert status == "done"
+    assert _scalar(prod_engine, "SELECT count(*) FROM billing_bill") == 0
 
 
 # --- 用量與權限 ------------------------------------------------------------------------
