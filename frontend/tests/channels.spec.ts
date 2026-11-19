@@ -491,6 +491,29 @@ describe("channels page", () => {
     expect(q("[data-testid=channel-card-ca3] [data-testid=channel-card-connection]")?.textContent).toBe("連線方式：push");
   });
 
+  it("card shows the backend status label when disconnected or failing", async () => {
+    const disconnected = "已中斷：平台拒絕了憑證，請確認授權後按「恢復同步」（後端）";
+    const failing = "同步中：最近有訂單無法寫入（最近一張是平台訂單 API-5001）（後端）";
+    stubApi(
+      base({
+        [`${API}/accounts`]: {
+          items: [
+            account({ status: "disconnected", status_label: disconnected }),
+            account({ channel_account_id: "ca2", status: "active", status_label: failing, ingest_failures: { count: 2, last_external_order_id: "API-5001", last_code: "fields_invalid" } }),
+            account({ channel_account_id: "ca3", status: "active", status_label: "同步中（後端）", ingest_failures: null }),
+            account({ channel_account_id: "ca4", status: "paused", status_label: "已暫停（後端）" }),
+          ],
+        },
+      }),
+    );
+    await mountApp("/erp/channels");
+    expect(q("[data-testid=channel-card-ca1] [data-testid=channel-card-status]")?.textContent).toBe(disconnected);
+    expect(q("[data-testid=channel-card-ca2] [data-testid=channel-card-status]")?.textContent).toBe(failing);
+    // 一切正常時不多一行狀態
+    expect(q("[data-testid=channel-card-ca3] [data-testid=channel-card-status]")).toBeNull();
+    expect(q("[data-testid=channel-card-ca4] [data-testid=channel-card-status]")?.textContent).toBe("已暫停（後端）");
+  });
+
   it("order page reloads after a stale action", async () => {
     const fetchMock = stubApi(
       base({

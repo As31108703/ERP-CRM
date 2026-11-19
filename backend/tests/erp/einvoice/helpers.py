@@ -15,11 +15,12 @@ from sqlalchemy import Engine, text
 from src.config.settings import Settings
 from src.core import clock
 from src.modules.erp import invoice_requests
-from src.platform import jobs, pipeline
+from src.platform import pipeline
 from src.platform.context import CommandContext
 from tests.erp.accounting.helpers import AccUser
 from tests.erp.helpers import SALES_ORDERS
 from tests.erp.system_helpers import EMIT
+from tests.job_helpers import run_due_once
 
 SELLER = {
     "seller_name": "測試商行有限公司",
@@ -112,7 +113,7 @@ class EinvUser(AccUser):
     def run_jobs(self, kind: str | None = None) -> int:
         """反覆執行背景工作直到沒有可執行的工作，回傳執行的件數。"""
         total = 0
-        while jobs.run_once(self.engine, self.app_settings, kind=kind):
+        while run_due_once(self.engine, self.app_settings, kind=kind):
             total += 1
             assert total <= MAX_JOBS, "背景工作一直沒有做完"
         return total

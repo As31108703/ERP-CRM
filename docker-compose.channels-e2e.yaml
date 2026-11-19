@@ -1,0 +1,60 @@
+# 通路與物流端對端測試的兩個替身。獨立的 compose project，不是覆寫檔（裁定 R-27，沿用電子發票的做法）：
+#
+#   docker compose -f docker-compose.channels-e2e.yaml up -d --build
+#   docker compose -f docker-compose.channels-e2e.yaml down      # 用完就停（沒有 volume）
+#
+# - 有自己的 project 名稱（下方 `name:`），只有 website-stub 與 ecpay-logistics-stub 兩個服務，不會碰到
+#   erp-crm 這個 project 的 db、backend、worker、frontend 或 mailpit，也不會改它們的設定。
+# - 只綁本機：官網替身 127.0.0.1:${WEBSITE_STUB_PORT:-18291}、綠界物流替身
+#   127.0.0.1:${ECPAY_LOGISTICS_STUB_PORT:-18292}（避開 5436、8000、8025、18080、18081、18290）。
+#   容器裡的程式以 `--host 0.0.0.0` 執行，埠才轉得出來。
+# - 端對端的後端與 worker 跑在主機上、另外的埠、連全新的資料庫（README「測試」一節的開發者備註），設：
+#     INTEGRATIONS__WEBHOOK_STUB_HOST=127.0.0.1
+#     INTEGRATIONS__ECPAY_LOGISTICS_BASE_URL_OVERRIDE=http://127.0.0.1:18292
+#   端對端測試以 E2E_WEBSITE_STUB_URL=http://127.0.0.1:18291 與
+#   E2E_ECPAY_LOGISTICS_STUB_URL=http://127.0.0.1:18292 指到這裡。
+# - 綠界物流替身送貨態通知時要連回主機上的 ERP 後端，所以設了 host.docker.internal（host-gateway）；
+#   端對端送通知時帶 `origin: http://host.docker.internal:<後端的埠>`。
+# - 替身的特店編號與金鑰是自編的假值（STUB0002／STUBLOGKEY123456／STUBLOGIV1234567）；webhook 密鑰
+#   由測試在建立 webhook 後交給官網替身（POST /__stub/secret）。資料只在記憶體，重新啟動就清空。
+#   不設定重新啟動（restart 預設 "no"）。
+# - 絕對不要把你平常使用的 docker compose 環境（18080、18081、8025 那一套）改連這些替身。
+
+name: erpcrm-channels-stub
+
+services:
+  website-stub:
+    # 兩個替身用同一個映像檔：只在這裡建一次，綠界物流替身直接沿用（m-7）
+    build:
+      context: ./backend
+    image: erpcrm-channels-stub-backend:local
+    # 替身不連資料庫，也不跑 migration
+    entrypoint: []
+    command:
+      - python
+      - -m
+      - src.modules.developer.website_stub
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8090"
+    ports:
+      - 127.0.0.1:${WEBSITE_STUB_PORT:-18291}:8090
+
+  ecpay-logistics-stub:
+    image: erpcrm-channels-stub-backend:local
+    # 映像檔由 website-stub 建立，不從網路拉
+    pull_policy: never
+    entrypoint: []
+    command:
+      - python
+      - -m
+      - src.modules.logistics.providers.ecpay.stub_server
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+    ports:
+      - 127.0.0.1:${ECPAY_LOGISTICS_STUB_PORT:-18292}:8080
+    extra_hosts:
+      - host.docker.internal:host-gateway

@@ -298,6 +298,17 @@ def _einvoice_step(key: str) -> StateDone:
     return done
 
 
+def _has_channel_account(world: World) -> bool:
+    """公司有未封存的通路帳號（`world["chn_account"]`，由 `guide.production` 查出）。"""
+    return bool(world.get("chn_account"))
+
+
+def _has_channel_order(world: World) -> bool:
+    """公司有任何一張平台訂單（`world["has_channel_order"]`）：上傳報表確認匯入、平台 API
+    抓單或官網以開放 API 送進來的都算（裁定 R-33）。"""
+    return bool(world.get("has_channel_order"))
+
+
 def _collection(name: str) -> Done:
     def done(_world: World, record: Record) -> bool:
         return record.get("collection") == name
@@ -731,6 +742,32 @@ PRODUCTION_FLOWS: dict[str, GuideFlow] = {
                 "啟用電子發票",
                 "填入正式環境的金鑰並測試連線，勾選確認後按「啟用電子發票」，之後出貨就會開立發票。",
                 _einvoice_step("live"),
+            ),
+        ),
+    ),
+    # 通路（子專案 5）：沒有開店的平台也能先用其他功能，所以不加入第一段的設定步驟。兩步都只看
+    # 目前狀態（沿用其他引導的寬鬆判定，不要求特定平台或特定的匯入方式）
+    "channel-connect": GuideFlow(
+        id="channel-connect",
+        title="連接第一個銷售通路",
+        modules=("channels",),
+        setup=(),
+        steps=(
+            _state_step(
+                "account",
+                "channel_account.create",
+                "erp-channel-connect",
+                "新增通路帳號",
+                "到通路頁按「新增通路」，選平台（蝦皮、momo、PChome 或自家官網）並填好賣場資料。",
+                _has_channel_account,
+            ),
+            _state_step(
+                "first-order",
+                "channel_import.upload",
+                "erp-channels",
+                "收進第一張平台訂單",
+                "把平台匯出的訂單報表拖進通路頁並確認匯入；官網以開放 API 送進來的訂單也算。",
+                _has_channel_order,
             ),
         ),
     ),

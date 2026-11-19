@@ -379,13 +379,18 @@ def test_permanent_order_failure_is_visible_and_window_advances(
         "last_external_order_id": "API-5001",
         "last_code": "fields_invalid",
     }
-    assert "API-5001" in view["status_label"] and "無法寫入" in view["status_label"]
+    assert view["status_label"] == (
+        "同步中：最近有訂單無法寫入（最近一張是平台訂單 API-5001），"
+        "請到平台確認這張訂單的內容，平台更新後會自動重新寫入"
+    )
 
     # 下一次的時間窗照常前進；同一張又失敗一次，計數累加
     _poll(shop)
     assert fake_api.calls[1][1] == conn["last_synced_at"] - polling.OVERLAP
     assert failed == ["API-5001", "API-5001"]
     assert _connection(shop)["ingest_failures"] == 2
+    # 計數是失敗次數，不是訂單張數：句子不帶數字（審查 m-11）
+    assert "2" not in shop.channel_account_view(account)["status_label"].split("API-5001")[0]
 
     # 平台修正後再出現（這次寫得進去）：清除
     _poll(shop)

@@ -269,9 +269,7 @@ def status_label(row: ChannelConnectionRow | None) -> str:
     failures = ingest_failures_of(row)
     if failures is None or status == DISCONNECTED:
         return label
-    return INGEST_FAILURE_LABEL.format(
-        status=label, count=failures["count"], order=failures["last_external_order_id"]
-    )
+    return INGEST_FAILURE_LABEL.format(status=label, order=failures["last_external_order_id"])
 
 
 def connection_of(row: ChannelConnectionRow | None) -> dict[str, Any]:
@@ -433,7 +431,18 @@ def _public_host(host: str) -> bool:
 def environment(settings: Settings) -> dict[str, Any]:
     """`GET /api/v1/channels/environment`：固定對外 IP、推播回呼網址的開頭與平台能不能推播進來。
 
-    `push_reachable`：`APP__PUBLIC_URL` 是 https，而且主機不是本機或私有位址。"""
+    `push_reachable`：`APP__PUBLIC_URL` 是 https，而且主機不是本機或私有位址。
+    三個替身旗標只反映設定，沒有任何機制保證正式上線時是 false；正式上線不應設定這些變數，
+    部署前檢查要確認三個都是 false：
+    - `logistics_stub`：綠界物流連的是替身（設了
+      `INTEGRATIONS__ECPAY_LOGISTICS_BASE_URL_OVERRIDE`）；通路端對端寫入資料前先確認它是
+      true（裁定 R-27），因為情境會建立綠界寄件單；
+    - `webhook_stub`：webhook 可以送到官網替身（設了 `INTEGRATIONS__WEBHOOK_STUB_HOST`；正式模式另需
+      自架版的 `APP__WEBHOOK_ALLOW_PRIVATE`，裁定 T2-stubhost），端對端依它決定要不要驗官網替身
+      收到的 webhook；
+    - `stubs`：上面任一個是 true。"""
+    logistics_stub = bool(settings.integrations.ecpay_logistics_base_url_override)
+    webhook_stub = bool(settings.integrations.webhook_stub_host)
     public_url = settings.app.public_url
     reachable = False
     if public_url:
@@ -446,4 +455,7 @@ def environment(settings: Settings) -> dict[str, Any]:
         "egress_ip": settings.integrations.egress_ip,
         "callback_base_url": f"{public_url}/api/hooks" if public_url else None,
         "push_reachable": reachable,
+        "stubs": logistics_stub or webhook_stub,
+        "logistics_stub": logistics_stub,
+        "webhook_stub": webhook_stub,
     }

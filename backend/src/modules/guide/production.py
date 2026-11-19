@@ -9,6 +9,8 @@
   期初餘額的狀態（`acc_opening`：已過帳、沒有期初餘額或草稿，沖回後就不算完成）；
 - 電子發票的「開通電子發票」流程五步也只看目前狀態（`einv_steps`：設定精靈各步驟是否完成，
   `settings_service.setup_progress`，判定與精靈畫面相同）；
+- 通路的「連接第一個銷售通路」流程兩步也只看目前狀態（`chn_account`：有沒有未封存的通路帳號；
+  `has_channel_order`：有沒有任何一張平台訂單，報表匯入、API 抓單與開放 API 都算）；
 - `cost_close_hint`：今天所在月份晚於開帳月、而開帳月還沒結算時為 true，只是提示，不列入完成條件。
 """
 
@@ -19,6 +21,8 @@ from sqlalchemy import select as sa_select
 from sqlmodel import Session, col, select
 
 from src.core import clock
+from src.modules.channels.entity import ChannelOrderRow
+from src.modules.channels.module import MODULE as CHANNELS_MODULE
 from src.modules.company.entity import MODULE as COMPANY_MODULE
 from src.modules.company.entity import InvitationRow
 from src.modules.crm.entity import CrmRecordRow
@@ -32,6 +36,7 @@ from src.modules.erp.costing.compute import month_of
 from src.modules.erp.inventory.entity import ItemRow
 from src.modules.erp.manufacturing.entity import MfgBomRow
 from src.modules.erp.purchasing.entity import ReceiptLineRow, ReceiptRow
+from src.modules.erp.sales.channel_entity import ChannelAccountRow
 from src.modules.guide.entity import GUIDED, GuideStateRow
 from src.modules.guide.evaluate import evaluate_production
 from src.modules.guide.flows import (
@@ -157,10 +162,12 @@ def _records(
 
 def _facts(db: Session, workspace: WorkspaceRow) -> dict[str, Any]:
     """完成條件要看的目前狀態（不是 history 指到的某一筆紀錄）：有沒有未封存的銀行帳戶、
-    期初餘額的狀態，以及電子發票設定精靈各步驟是否完成。"""
+    期初餘額的狀態、電子發票設定精靈各步驟是否完成，以及通路帳號與平台訂單是否存在。"""
     facts: dict[str, Any] = {}
     if EINVOICE_MODULE in workspace.modules:
         facts["einv_steps"] = einvoice_settings.setup_progress(db, workspace.id, clock.utcnow())
+    if CHANNELS_MODULE in workspace.modules:
+        facts.update(_channel_facts(db, workspace))
     if "accounting" not in workspace.modules:
         return facts
     state, _voucher = acc_opening.state_of(db, workspace.id)
@@ -173,6 +180,22 @@ def _facts(db: Session, workspace: WorkspaceRow) -> dict[str, Any]:
         .limit(1)
     ).first()
     return {**facts, "acc_opening": state, "acc_bank_open": bank is not None}
+
+
+def _channel_facts(db: Session, workspace: WorkspaceRow) -> dict[str, bool]:
+    """有沒有未封存的通路帳號、有沒有任何一張平台訂單（各查一列）。"""
+    account = db.exec(
+        select(ChannelAccountRow.id)
+        .where(
+            ChannelAccountRow.company_id == workspace.id,
+            col(ChannelAccountRow.archived_at).is_(None),
+        )
+        .limit(1)
+    ).first()
+    order = db.exec(
+        select(ChannelOrderRow.id).where(ChannelOrderRow.workspace_id == workspace.id).limit(1)
+    ).first()
+    return {"chn_account": account is not None, "has_channel_order": order is not None}
 
 
 def _receipt_item_types(

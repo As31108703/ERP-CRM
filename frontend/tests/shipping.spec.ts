@@ -746,9 +746,25 @@ describe("logistics account wizard", () => {
     expect(q("[data-testid=lwiz-b2c]")?.textContent).toContain("測標");
     check("[data-testid=lwiz-b2c-verified]");
     await settle();
+    // 勾了店到店：寄件人手機必填，沒填不送出（格式由後端檢查）
+    typeInto(q("[data-testid=lwiz-sender-name]"), " 林老闆 ");
+    expect(q("[data-testid=lwiz-basic]")?.textContent).toContain("寄件人手機（必填）");
+    expect(q<HTMLInputElement>("[data-testid=lwiz-sender-phone]")?.required).toBe(true);
+    await click("[data-testid=lwiz-create]");
+    expect(q("[data-testid=lwiz-basic-error]")?.textContent).toContain("請填寄件人手機");
+    expect(callsTo(fetchMock, `${API}/accounts`, "POST")).toHaveLength(0);
+    typeInto(q("[data-testid=lwiz-sender-phone]"), "0912345678");
     await click("[data-testid=lwiz-create]");
     const [create] = callsTo(fetchMock, `${API}/accounts`);
-    expect(bodyOf(create)).toEqual({ provider: "ecpay", display_name: "綠界超商", connection: "api", services: ["cvs_c2c", "cvs_b2c"], environment: "test", b2c_verified: true });
+    expect(bodyOf(create)).toEqual({
+      provider: "ecpay",
+      display_name: "綠界超商",
+      connection: "api",
+      services: ["cvs_c2c", "cvs_b2c"],
+      environment: "test",
+      b2c_verified: true,
+      sender: { name: "林老闆", phone: "0912345678" },
+    });
 
     // 每一欄都說明去綠界後台哪裡找
     const form = q("[data-testid=lwiz-cred-form]")!;
@@ -784,6 +800,8 @@ describe("logistics account wizard", () => {
     await mountApp("/erp/logistics/accounts/new");
     await click("[data-testid=lwiz-provider-tcat]");
     expect(q("[data-testid=lwiz-cred-form]")).toBeNull();
+    // 沒有 API 的物流商不在這裡建單，不問寄件人
+    expect(q("[data-testid=lwiz-sender-phone]")).toBeNull();
     expect(q("[data-testid=lwiz-file-note]")?.textContent).toContain("上傳單號檔");
     expect(q("[data-testid=lwiz-file-note]")?.textContent).toContain("刷單號");
     typeInto(q("[data-testid=lwiz-name]"), "黑貓宅配");

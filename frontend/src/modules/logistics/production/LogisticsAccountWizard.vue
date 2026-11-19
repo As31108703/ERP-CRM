@@ -31,7 +31,7 @@ const chosen = computed(() => providers.value.find((p) => p.provider === provide
 const api = computed(() => Boolean(chosen.value?.connections.some((c) => c.value === "api")));
 const credentialFields = computed(() => chosen.value?.credential_fields ?? []);
 
-const form = reactive({ display_name: "", merchant_ref: "", environment: "test", services: [] as string[], b2c_verified: false });
+const form = reactive({ display_name: "", merchant_ref: "", environment: "test", services: [] as string[], b2c_verified: false, sender_name: "", sender_phone: "" });
 const basicError = ref("");
 const accountId = ref("");
 const account = ref<LogAccount | null>(null);
@@ -55,6 +55,9 @@ async function reloadAccount(): Promise<void> {
   }
 }
 
+/** 以 API 建超商店到店寄件單時一定要有寄件人手機；格式（09 開頭 10 碼）由後端檢查並回原因。 */
+const needsCell = computed(() => api.value && form.services.includes("cvs_c2c"));
+
 async function createAccount(): Promise<void> {
   if (store.busy || !chosen.value) return;
   basicError.value = "";
@@ -66,6 +69,10 @@ async function createAccount(): Promise<void> {
     basicError.value = "請至少選一種寄送方式。";
     return;
   }
+  if (needsCell.value && !form.sender_phone.trim()) {
+    basicError.value = "請填寄件人手機。";
+    return;
+  }
   const body: Record<string, unknown> = {
     provider: provider.value,
     display_name: form.display_name.trim(),
@@ -75,6 +82,11 @@ async function createAccount(): Promise<void> {
   if (api.value) {
     body.environment = form.environment;
     body.b2c_verified = form.services.includes("cvs_b2c") && form.b2c_verified;
+    // 寄件人（印在託運單上）；後端把電話正規化（全形、空白、-），不是數字或店到店不是手機時回 422
+    const sender: Record<string, string> = {};
+    if (form.sender_name.trim()) sender.name = form.sender_name.trim();
+    if (form.sender_phone.trim()) sender.phone = form.sender_phone.trim();
+    if (Object.keys(sender).length) body.sender = sender;
   } else {
     body.merchant_ref = form.merchant_ref.trim() || null;
   }
@@ -187,6 +199,15 @@ onMounted(() => {
             <p class="ppage__meta">大宗寄倉（B2C）要先完成物流商的測標驗證：在物流商後台申請，印出測試標籤送到物流中心，通過後才可以正式寄件。還沒通過時先不要勾，系統不會用大宗寄倉建正式寄件單。</p>
             <label class="ppage__check"><input v-model="form.b2c_verified" type="checkbox" data-testid="lwiz-b2c-verified" /> 已完成 B2C 測標</label>
           </div>
+          <label class="field">
+            <span class="field__label">寄件人姓名</span>
+            <input v-model="form.sender_name" type="text" maxlength="100" autocomplete="off" data-testid="lwiz-sender-name" />
+          </label>
+          <label class="field">
+            <span class="field__label">寄件人手機<template v-if="needsCell">（必填）</template></span>
+            <input v-model="form.sender_phone" type="tel" inputmode="tel" maxlength="20" autocomplete="off" :required="needsCell" :aria-required="needsCell" data-testid="lwiz-sender-phone" />
+            <span class="field__hint">印在託運單上。</span>
+          </label>
         </template>
         <label v-else class="field">
           <span class="field__label">客代（可以不填）</span>

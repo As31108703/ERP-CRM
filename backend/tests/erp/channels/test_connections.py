@@ -199,6 +199,9 @@ def test_environment_push_reachable(
             "egress_ip": "203.0.113.10",
             "callback_base_url": f"{public_url}/api/hooks",
             "push_reachable": reachable,
+            "stubs": False,
+            "logistics_stub": False,
+            "webhook_stub": False,
         }, public_url
     # 內網保留網域（RFC 6762、8375 等）也不算公開主機
     settings = app.app.state.settings
@@ -212,3 +215,18 @@ def test_environment_push_reachable(
         app_config = settings.app.model_copy(update={"public_url": public_url})
         env = connections.environment(settings.model_copy(update={"app": app_config}))
         assert env["push_reachable"] is False, public_url
+    # 連的是測試替身時各自的旗標是 true，`stubs` 是任一個（端對端寫入前先確認，裁定 R-27）
+    for stub, logistics, webhook in (
+        (IntegrationsConfig(webhook_stub_host="127.0.0.1"), False, True),
+        (
+            IntegrationsConfig(ecpay_logistics_base_url_override="http://127.0.0.1:18292"),
+            True,
+            False,
+        ),
+    ):
+        env = connections.environment(settings.model_copy(update={"integrations": stub}))
+        assert (env["stubs"], env["logistics_stub"], env["webhook_stub"]) == (
+            True,
+            logistics,
+            webhook,
+        )
