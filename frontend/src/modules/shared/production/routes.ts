@@ -7,6 +7,8 @@ export interface ErpRoute {
   component: () => Promise<unknown>;
   /** 傳給頁面元件的 props（例如開發者頁的 `mode`）。 */
   props?: Record<string, unknown>;
+  /** 除了 `permission` 之外，這一頁的操作還需要的權限（守衛與入口按鈕用同一份判斷）。 */
+  alsoRequires?: string[];
 }
 
 export type ErpGroup = "inventory" | "purchasing" | "sales" | "channels" | "einvoice" | "retail" | "manufacturing" | "costing" | "money" | "accounting";
@@ -118,7 +120,8 @@ export const ERP_ROUTES: ErpRoute[] = [
   // SP5 通路（Task 10）：通路頁（卡片、上傳平台報表、訂單與待處理）、平台訂單詳情、通路連線精靈
   { path: "/erp/channels", name: "erp-channels", title: "通路", permission: "channels:read", module: "channels", component: () => import("../../channels/production/ChannelsPage.vue") },
   { path: "/erp/channels/orders/:id", name: "erp-channel-order", title: "平台訂單", permission: "channels:read", module: "channels", component: () => import("../../channels/production/ChannelOrderPage.vue") },
-  { path: "/erp/channels/connect/:kind?", name: "erp-channel-connect", title: "新增通路", permission: "channels:manage", module: "channels", component: () => import("../../channels/production/ConnectWizard.vue") },
+  // 精靈第 2 步建立通路帳號（子專案 2 的 `channel_account.create`）要 `sales:write`
+  { path: "/erp/channels/connect/:kind?", name: "erp-channel-connect", title: "新增通路", permission: "channels:manage", alsoRequires: ["sales:write"], module: "channels", component: () => import("../../channels/production/ConnectWizard.vue") },
   { path: "/erp/logistics/shipping", name: "erp-logistics-shipping", title: "出貨", permission: "logistics:read", module: "logistics", component: () => import("../../logistics/production/ShippingPage.vue") },
   { path: "/erp/logistics/accounts/new", name: "erp-logistics-account-new", title: "新增物流帳號", permission: "logistics:manage", module: "logistics", component: () => import("../../logistics/production/LogisticsAccountWizard.vue") },
   { path: "/erp/developer", name: "erp-developer", title: "開發者", permission: "developer:manage", module: "developer", component: () => import("../../developer/DeveloperPage.vue"), props: { mode: "production" } },
@@ -258,6 +261,17 @@ export function docListPath(kind: string | null | undefined): string | null {
 export function docPath(kind: string, id: string): string | null {
   const base = DOC_PATHS[kind];
   return base ? `${base}/${encodeURIComponent(id)}` : null;
+}
+
+/**
+ * 目前的公司能不能打開這一頁（與路由守衛同一個判斷：模組已啟用、有頁面權限與 `alsoRequires`）。
+ * 頁面上連到別頁的按鈕都用這個判斷，入口與守衛不會不一致；不認得的路由名稱回 false。
+ */
+export function routeOpen(name: string, view: { modules: string[]; permissions: string[] } | null | undefined): boolean {
+  const route = ERP_ROUTES.find((r) => r.name === name);
+  if (!route || !view) return false;
+  const perms = new Set(view.permissions);
+  return view.modules.includes(route.module) && perms.has(route.permission) && (route.alsoRequires ?? []).every((p) => perms.has(p));
 }
 
 /**

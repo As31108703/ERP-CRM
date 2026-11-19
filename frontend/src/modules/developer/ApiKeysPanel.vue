@@ -4,7 +4,7 @@ import type { DevApiKey, DevOptions, MutationResult } from "../../api/types";
 import { useWorkspaceStore } from "../../stores/workspace";
 import Dialog from "../../ui/Dialog.vue";
 import { taipeiTime } from "../einvoice/production/api";
-import { erpErrorMessage } from "../shared/production/errors";
+import { erpErrorMessage, staleAfter } from "../shared/production/errors";
 import { DEV_API, fetchKeys, labelOf, listOf, maskedKey, revealed } from "./developerApi";
 import SecretOnceDialog from "./SecretOnceDialog.vue";
 
@@ -102,7 +102,13 @@ async function revoke(key: DevApiKey): Promise<void> {
   rowError.value = { ...rowError.value, [key.id]: "" };
   const res = await store.run("POST", DEV_API.keyRevoke(key.id), {}, { localError: true });
   if (res === null) {
-    rowError.value = { ...rowError.value, [key.id]: store.lastError ? erpErrorMessage(store.lastError) : store.error };
+    const err = store.lastError;
+    rowError.value = { ...rowError.value, [key.id]: err ? erpErrorMessage(err) : store.error };
+    // 被拒絕（例如另一個分頁已經撤銷）：清單可能過期，重新讀取一次
+    if (staleAfter(err)) {
+      confirming.value = null;
+      await load();
+    }
     return;
   }
   confirming.value = null;

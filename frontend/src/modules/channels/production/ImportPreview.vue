@@ -3,9 +3,9 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { ApiError } from "../../../api/client";
 import type { ChnImportSummary } from "../../../api/types";
 import { useWorkspaceStore } from "../../../stores/workspace";
-import { erpErrorMessage } from "../../shared/production/errors";
+import { erpErrorMessage, staleAfter } from "../../shared/production/errors";
 import AttentionText from "./AttentionText.vue";
-import { CHN_API, fetchSummary, PROGRESS_POLL_MS, shortTime } from "./channelsApi";
+import { CHN_API, fetchSummary, PROGRESS_POLL_DEADLINE_MS, PROGRESS_POLL_MS, shortTime } from "./channelsApi";
 
 /**
  * 一份平台報表的預檢卡（`GET …/imports/{batch_id}/summary`）：標題是後端的 `headline`，三個數字
@@ -13,7 +13,8 @@ import { CHN_API, fetchSummary, PROGRESS_POLL_MS, shortTime } from "./channelsAp
  * 明細可展開（每筆是後端的三段說明）；後端標為 `error`（這張訂單不能匯入）的列可以「略過這一列」
  * （框架的 skip；略過的那張訂單不會匯入），`warning` 的列會照樣匯入、進待處理，不提供略過。
  * 「確認匯入」送框架的 confirm，之後每 2 秒讀一次 `progress`，顯示「已寫入 {done}／{total}」，
- * 寫完顯示結果並通知父元件。
+ * 寫完顯示結果並通知父元件。進度最多自動讀 `PROGRESS_POLL_DEADLINE_MS`（背景工作暫停時不會無限讀下去），
+ * 之後停止自動更新並說明背景仍會繼續寫入。略過被拒絕（4xx）時重新讀取一次並保留錯誤訊息。
  */
 const props = defineProps<{ batchId: string }>();
 const emit = defineEmits<{ finished: [] }>();
@@ -45,6 +46,9 @@ async function load(): Promise<unknown> {
 const POLL_FAILURES_MAX = 5;
 let failures = 0;
 const pollStopped = ref(false);
+/** 讀了 `PROGRESS_POLL_DEADLINE_MS` 還沒寫完：停止自動更新（背景仍會繼續寫入）。 */
+const timedOut = ref(false);
+let deadline = 0;
 
 /**
  * 這次讀進度的錯誤要不要停止輪詢：4xx（批次不見了、沒有權限）立刻停，但 429（請求太頻繁）是暫時的，
@@ -74,6 +78,11 @@ function schedule(): void {
     return;
   }
   if (!writing.value) return;
+  if (!deadline) deadline = Date.now() + PROGRESS_POLL_DEADLINE_MS;
+  if (Date.now() >= deadline) {
+    timedOut.value = true;
+    return;
+  }
   timer = setTimeout(async () => {
     timer = null;
     if (giveUp(await load())) {
@@ -89,7 +98,11 @@ async function skip(rowNo: number): Promise<void> {
   error.value = "";
   const res = await store.run("POST", CHN_API.skip(props.batchId), { rows: [rowNo], skip: true }, { localError: true });
   if (res === null) {
-    error.value = store.lastError ? erpErrorMessage(store.lastError) : store.error;
+    const err = store.lastError;
+    const message = err ? erpErrorMessage(err) : store.error;
+    // 被拒絕（例如另一個分頁已經確認或略過）：摘要可能過期，重讀一次，訊息留著
+    if (staleAfter(err)) await load();
+    error.value = message;
     return;
   }
   await load();
@@ -157,6 +170,7 @@ onBeforeUnmount(() => {
         <button type="button" class="btn btn--primary" :disabled="store.busy" data-testid="preview-confirm" @click="confirm">確認匯入</button>
       </div>
       <p v-if="pollStopped" class="ppage__error" role="alert" data-testid="preview-poll-stopped">讀不到寫入進度，已停止自動更新；背景仍會繼續寫入，請稍後重新整理頁面查看結果。</p>
+      <p v-if="timedOut && writing" class="erp-void" role="status" data-testid="preview-poll-timeout">還沒寫完，已停止自動更新；背景仍會繼續寫入，請稍後重新整理頁面查看結果。</p>
       <p v-if="writing && progress" class="erp-void" role="status" data-testid="preview-progress">已寫入 {{ progress.done }}／{{ progress.total }}</p>
       <p v-if="finished && progress" class="ppage__ok" role="status" data-testid="preview-result">
         匯入完成：寫入 {{ progress.done }} 筆{{ progress.failed ? `，${progress.failed} 筆沒有成功，可以重新上傳這份檔案再試一次` : "" }}。

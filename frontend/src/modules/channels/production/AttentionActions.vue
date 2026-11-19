@@ -14,10 +14,10 @@ import { CHN_API, fetchOrder, searchItems } from "./channelsApi";
  * 沒有版本號時（舊資料），按下去才讀一次詳情取得；詳情的待處理代碼或更新時間和畫面上的不同（訂單在這之間變了），
  * 就不送出，通知父元件重新讀取（避免把使用者沒看過的另一項待處理標記成已處理）。送出後遇到 409／412
  * （版本不符）也通知父元件重新讀取。前端不依代碼分類。
- * 貨號問題（`sku_*`）另有「用品名搜尋本系統商品」的輔助框：只呼叫商品查詢（GET），只提供
+ * 後端的 `attention_helpers` 有 `item_search`（貨號問題）時另有「用品名搜尋本系統商品」的輔助框：只呼叫商品查詢（GET），只提供
  * 「複製商品編號」，不送出任何對應。
  */
-const props = defineProps<{ orderId: string; attention: string; actions: { code: string; label: string }[]; rowVersion?: number; updatedAt?: string; name?: string }>();
+const props = defineProps<{ orderId: string; attention: string; actions: { code: string; label: string }[]; helpers?: string[]; rowVersion?: number; updatedAt?: string; name?: string }>();
 const emit = defineEmits<{ done: [message: string]; stale: [message: string] }>();
 const CHANGED = "這筆訂單剛有更新，已重新讀取，請再看一次。";
 const store = useWorkspaceStore();
@@ -80,7 +80,7 @@ function resolve(): void {
 }
 
 // ---- 貨號輔助框 ----
-const skuProblem = computed(() => props.attention.startsWith("sku_") && can("inventory:read"));
+const skuProblem = computed(() => (props.helpers ?? []).includes("item_search") && can("inventory:read"));
 const query = ref(props.name ?? "");
 const results = ref<ItemOut[] | null>(null);
 const searchError = ref("");

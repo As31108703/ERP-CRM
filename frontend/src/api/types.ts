@@ -2154,6 +2154,8 @@ export interface DevOptions {
   webhook_events: { value: string; label: string }[];
   /** 建立金鑰時可以綁定的自家官網通路帳號（SP5 Task 5；沙盒是空清單）。 */
   channel_accounts: { id: string; display_name: string }[];
+  /** 輪換密鑰前的說明（後端依重疊期產生）。 */
+  rotation_note: string;
 }
 
 /** 官網連線摘要（`GET /api/v1/developer/summary`，SP5 Task 5）。 */
@@ -2187,12 +2189,14 @@ export interface DevWebhook {
   url: string;
   events: string[];
   status: string;
-  status_label?: string;
+  status_label: string;
   disabled_reason: string | null;
   consecutive_failure_since: string | null;
   /** 輪換後舊密鑰到這個時間為止仍有效；沒有重疊期時為 null。 */
   previous_expires_at: string | null;
   created_at?: string;
+  /** 這個端點目前可以按的動作（後端依狀態計算）。 */
+  actions: { test: boolean; rotate_secret: boolean; disable: boolean; enable: boolean };
 }
 
 /** 一筆 webhook 投遞（`GET /api/v1/developer/deliveries`）；`last_response_excerpt` 已遮蔽、最多 512 字元。 */
@@ -2202,13 +2206,15 @@ export interface DevDelivery {
   event_type: string;
   attempt: number;
   status: string;
-  status_label?: string;
+  status_label: string;
   last_status_code: number | null;
   last_error: string | null;
   last_response_excerpt: string | null;
   next_attempt_at: string | null;
   delivered_at: string | null;
   created_at: string;
+  /** 能不能手動重送（後端與重送命令同一個規則：送不到、或等待超過 1 小時還沒送出）。 */
+  can_redeliver: boolean;
 }
 
 export interface DevDeliveryPage {
@@ -2250,12 +2256,18 @@ export interface ChnAccount {
   status: string;
   /** 連線狀態的白話（後端，Task 17）：中斷時說明要怎麼恢復，有訂單寫不進去時一併說明。 */
   status_label: string;
+  /** 卡片要特別提醒的狀態句（暫停、中斷、有訂單寫不進去）；一切正常時 null。 */
+  status_notice: string | null;
   /** 抓單或推播寫不進去的訂單（後端，Task 17）；沒有時 null。 */
   ingest_failures?: { count: number; last_external_order_id: string | null; last_code: string | null } | null;
   capabilities: string[];
   file_kinds: ChnFileKind[];
   /** 平台 API 憑證只回有沒有設定與末四碼；這個平台不需要憑證時為 null。 */
   credential: { configured: boolean; last4: string | null } | null;
+  /** 要設定的平台 API 憑證欄位；這個平台不需要憑證時為 null。 */
+  credential_fields: { key: string; label: string }[] | null;
+  /** 目前角色在這個帳號可以按的動作（後端依權限與連線狀態計算）。 */
+  actions: { pause: boolean; resume: boolean; set_credentials: boolean };
   last_synced_at: string | null;
   last_import_at: string | null;
   attention_count: number;
@@ -2316,6 +2328,8 @@ export interface ChnOrder {
   row_version: number;
   /** 這項待處理可以按的動作（`rematch`／`resolve`，名稱是後端的；沒有待處理時是空的）。 */
   attention_actions: { code: string; label: string }[];
+  /** 待處理旁邊要顯示的輔助工具（`item_search`：用品名找本系統商品）。 */
+  attention_helpers: string[];
 }
 
 export interface ChnOrderPage {
@@ -2343,6 +2357,8 @@ export interface ChnTimelineEntry {
 export interface ChnOrderDetail extends ChnOrder {
   status_raw: string | null;
   attention_params: Record<string, unknown>;
+  /** 被目前的待處理蓋住、之後還會再提醒的發票資訊問題（後端的三段說明）；沒有時 null。 */
+  covered_hint: ChnAttentionText | null;
   unified: ChnUnified;
   timeline: ChnTimelineEntry[];
 }
@@ -2391,10 +2407,16 @@ export interface LogAccount {
   b2c_verified: boolean;
   capabilities: string[];
   credential: { configured: boolean; last4: string | null } | null;
+  /** 要設定的 API 憑證（`hint` 是去哪裡找）；沒有 API 的物流服務是空的。 */
+  credential_fields: { name: string; label: string; hint: string | null }[];
+  /** 目前角色在這個帳號可以按的動作（後端依權限與帳號狀態計算）。 */
+  actions: { pause: boolean; resume: boolean; set_credentials: boolean };
   updated_at: string;
   row_version: number;
-  /** 貨態通知送得到這台主機（Task 15）；false 時貨態每 6 小時查詢一次。 */
+  /** 貨態通知送得到這台主機（Task 15）。 */
   push_reachable: boolean;
+  /** 改由排程查詢貨態時的說明句（後端依查詢間隔產生）；其他情況 null。 */
+  poll_note: string | null;
 }
 
 /**
@@ -2414,7 +2436,10 @@ export interface LogProvider {
   provider: string;
   label: string;
   capabilities: string[];
-  services: { value: string; label: string }[];
+  /** `needs_sender_cell`：以 API 建單時要填寄件人手機；`needs_b2c_verification`：要確認完成 B2C 測標。 */
+  services: { value: string; label: string; needs_sender_cell: boolean; needs_b2c_verification: boolean }[];
+  /** 環境選項（名稱與說明是後端的）。 */
+  environments: { value: string; label: string; hint: string | null }[];
   connections: { value: string; label: string }[];
   /** 要設定的 API 憑證（`hint` 是去哪裡找）；沒有 API 的物流服務是空的。 */
   credential_fields: { name: string; label: string; hint: string | null }[];
@@ -2469,6 +2494,10 @@ export interface LogConsignment {
   label_printed_at: string | null;
   can_void: boolean;
   void_hint: string | null;
+  /** 還在建立中（綠界建單還沒有結果）。 */
+  creating: boolean;
+  /** 可以列印標籤。 */
+  can_print: boolean;
   row_version: number;
 }
 
@@ -2532,6 +2561,8 @@ export interface SettlementSummary {
   channel_account: { id: string; display_name: string };
   headline: string;
   details_purged: boolean;
+  /** 明細已清除時的說明句（後端）；沒有清除時 null。 */
+  details_purged_note: string | null;
   statements: SettlementStatement[];
   other_fee_columns: string[];
   notices: string[];

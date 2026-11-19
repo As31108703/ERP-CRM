@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { bodyOf, callsTo, mountApp, PROD_HEALTH, resetClient, session, settle, stubApi } from "./authHarness";
 import { hold } from "./quiet";
 import { err } from "./erpDocHarness";
+import { json } from "./overviewHarness";
 import { workspace } from "./pageHarness";
 import { C1, roleView } from "./prodHarness";
 import "../src/modules/developer/DeveloperPage.vue";
@@ -36,6 +37,7 @@ const OPTIONS = {
     { value: "order.accepted", label: "訂單成立（後端）" },
     { value: "order.shipped", label: "已出貨（後端）" },
   ],
+  rotation_note: "輪換後會產生新的密鑰。新舊密鑰在 24 小時內都有效（後端）",
 };
 
 const SUMMARY = { orders_24h: 35, failures_24h: 0, last_order_at: "2026-11-18T09:00:00+08:00", endpoints_active: 1, worker_ok: true };
@@ -70,6 +72,7 @@ function endpoint(over: Obj = {}): Obj {
     consecutive_failure_since: null,
     previous_expires_at: null,
     created_at: "2026-11-10T10:00:00+08:00",
+    actions: { test: true, rotate_secret: true, disable: true, enable: false },
     ...over,
   };
 }
@@ -88,6 +91,7 @@ function delivery(over: Obj = {}): Obj {
     next_attempt_at: null,
     delivered_at: "2026-11-18T09:00:01+08:00",
     created_at: "2026-11-18T09:00:00+08:00",
+    can_redeliver: false,
     ...over,
   };
 }
@@ -233,7 +237,11 @@ describe("developer page", () => {
         [`${API}/webhooks`]: { items: [endpoint()] },
         [DELIVERIES_URL]: {
           items: [
-            delivery({ id: 2, status: "failed", status_label: "送不到（後端）", last_status_code: 500, last_response_excerpt: "Internal Server Error", attempt: 9, delivered_at: null }),
+            delivery({ id: 2, status: "failed", status_label: "送不到（後端）", last_status_code: 500, last_response_excerpt: "Internal Server Error", attempt: 9, delivered_at: null, can_redeliver: true }),
+            // 卡住的等待中（背景工作停了）：後端說可以重送就有按鈕（不依狀態推論）
+            delivery({ id: 3, status: "pending", status_label: "等待重試（後端）", attempt: 2, delivered_at: null, next_attempt_at: "2026-11-18T07:00:00+08:00", can_redeliver: true }),
+            // 等待中、還沒卡住：沒有按鈕
+            delivery({ id: 4, status: "pending", status_label: "等待重試（後端）", attempt: 1, delivered_at: null, next_attempt_at: "2026-11-18T10:00:00+08:00", can_redeliver: false }),
             delivery(),
           ],
           next_cursor: null,
@@ -262,6 +270,45 @@ describe("developer page", () => {
     expect(failed.textContent).toContain("送不到（後端）");
     await click("[data-testid=delivery-redeliver-2]");
     expect(callsTo(fetchMock, `${API}/deliveries/2/redeliver`)).toHaveLength(1);
+    expect(q("[data-testid=delivery-redeliver-3]")).not.toBeNull();
+    expect(q("[data-testid=delivery-redeliver-4]")).toBeNull();
+  });
+
+  it("rejected actions reload the list and keep the message", async () => {
+    let revoked = false;
+    const fetchMock = stubApi(
+      prodBase({
+        [`${API}/keys`]: () => json(200, { items: [keyRow(revoked ? { revoked_at: "2026-11-18T10:00:00+08:00" } : {})] }),
+        [`POST ${API}/keys/k1/revoke`]: () => {
+          revoked = true;
+          return err(409, "api_key_revoked", "這把金鑰已經撤銷（後端）")();
+        },
+        [`${API}/webhooks`]: { items: [endpoint()] },
+        [`POST ${API}/webhooks/w1/disable`]: err(409, "webhook_endpoint_disabled", "這個端點已經停用（後端）"),
+        [DELIVERIES_URL]: { items: [delivery({ id: 2, status: "failed", status_label: "送不到（後端）", can_redeliver: true })], next_cursor: null },
+        [`POST ${API}/deliveries/2/redeliver`]: err(409, "webhook_endpoint_disabled", "這個端點已停用，請先重新啟用再重送（後端）"),
+      }),
+    );
+    await mountApp("/erp/developer");
+    await click("[data-testid=dev-advanced-toggle]");
+    const keyReads = callsTo(fetchMock, `${API}/keys`, "GET").length;
+    await click("[data-testid=key-revoke-k1]");
+    await click("[data-testid=key-revoke-confirm-k1]");
+    await vi.waitFor(() => expect(callsTo(fetchMock, `${API}/keys`, "GET").length).toBeGreaterThan(keyReads));
+    await settle();
+    expect(document.body.textContent).toContain("這把金鑰已經撤銷（後端）");
+
+    const hookReads = callsTo(fetchMock, `${API}/webhooks`, "GET").length;
+    await click("[data-testid=webhook-disable-w1]");
+    await vi.waitFor(() => expect(callsTo(fetchMock, `${API}/webhooks`, "GET").length).toBeGreaterThan(hookReads));
+    await settle();
+    expect(q("[data-testid=webhook-error-w1]")?.textContent).toBe("這個端點已經停用（後端）");
+
+    const deliveryReads = callsTo(fetchMock, DELIVERIES_URL, "GET").length;
+    await click("[data-testid=delivery-redeliver-2]");
+    await vi.waitFor(() => expect(callsTo(fetchMock, DELIVERIES_URL, "GET").length).toBeGreaterThan(deliveryReads));
+    await settle();
+    expect(q("[data-testid=delivery-2]")?.textContent).toContain("這個端點已停用，請先重新啟用再重送（後端）");
   });
 
   it("webhook secret once, rotate overlap and disabled reason", async () => {
@@ -269,7 +316,7 @@ describe("developer page", () => {
     const ROTATED = "whsec_" + "b".repeat(43);
     const fetchMock = stubApi(
       prodBase({
-        [`${API}/webhooks`]: { items: [endpoint(), endpoint({ id: "w2", status: "disabled", status_label: "已停用（後端）", disabled_reason: "連續 3 天送不到" })] },
+        [`${API}/webhooks`]: { items: [endpoint(), endpoint({ id: "w2", status: "disabled", status_label: "已停用（後端）", disabled_reason: "連續 3 天送不到", actions: { test: false, rotate_secret: false, disable: false, enable: true } })] },
         [`POST ${API}/webhooks`]: { result: "w3", reveal: { secret: WHSEC }, version: 4, csrf: "csrf-view", receipt: { version: 4 } },
         [`POST ${API}/webhooks/w1/rotate-secret`]: { result: "w1", reveal: { secret: ROTATED }, version: 5, csrf: "csrf-view", receipt: { version: 5 } },
         [`POST ${API}/webhooks/w2/enable`]: { result: "w2", version: 6, csrf: "csrf-view", receipt: { version: 6 } },
@@ -298,7 +345,8 @@ describe("developer page", () => {
     expect(document.body.innerHTML).not.toContain(WHSEC);
 
     await click("[data-testid=webhook-rotate-w1]");
-    expect(q("[data-testid=webhook-rotate-explain-w1]")?.textContent).toContain("新舊密鑰在 24 小時內都有效");
+    // 輪換前的說明是後端的 rotation_note（重疊期改了也跟著變）
+    expect(q("[data-testid=webhook-rotate-explain-w1]")?.textContent).toContain("新舊密鑰在 24 小時內都有效（後端）");
     await click("[data-testid=webhook-rotate-confirm-w1]");
     expect(q("[data-testid=secret-value]")?.textContent).toBe(ROTATED);
 

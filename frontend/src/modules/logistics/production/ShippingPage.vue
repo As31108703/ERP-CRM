@@ -4,18 +4,20 @@ import { RouterLink, useRoute, useRouter } from "vue-router";
 import type { LogAccount, LogCarrier } from "../../../api/types";
 import { usePermissions } from "../../company/production";
 import PageHead from "../../shared/PageHead.vue";
+import AccountManage from "../../shared/production/AccountManage.vue";
 import { erpErrorMessage } from "../../shared/production/errors";
 import WorkerBanner from "../../shared/production/WorkerBanner.vue";
 import "../../shared/production/erp.css";
 import CvsBatchPanel from "./CvsBatchPanel.vue";
 import HomeDeliveryPanel from "./HomeDeliveryPanel.vue";
-import { ACCOUNT_WIZARD_PATH, fetchCarriers, fetchLogAccounts } from "./logisticsApi";
+import { ACCOUNT_WIZARD_PATH, fetchCarriers, fetchLogAccounts, LOG_API } from "./logisticsApi";
 import PlatformLogisticsPanel from "./PlatformLogisticsPanel.vue";
 
 /**
  * 出貨頁（`/erp/logistics/shipping`，`logistics:read`）：上方是物流帳號（名稱、物流服務、狀態都是後端的
  * `*_label`；憑證只顯示有沒有設定與末四碼），下方分頁「超商」「宅配」「平台物流」（`?tab=`）。
- * 寫入按鈕依權限（`logistics:write` 出貨、`logistics:manage` 新增物流帳號）。
+ * 寫入按鈕依權限（`logistics:write` 出貨、`logistics:manage` 新增物流帳號）；每個物流帳號的暫停、恢復與
+ * 設定或更新憑證照後端的 `actions`（見 `AccountManage`，精靈裡「先跳過」的憑證在這裡補）。
  */
 const route = useRoute();
 const router = useRouter();
@@ -71,27 +73,39 @@ onMounted(() => {
       <p v-else-if="!accounts.length" class="ppage__empty">還沒有物流帳號。超商寄件單要先新增綠界物流帳號；黑貓、新竹可以直接帶回單號。</p>
       <ul class="ppage__list">
         <li v-for="a in accounts" :key="a.id" class="ppage__row" :data-testid="`shipping-account-${a.id}`">
-          <span class="ppage__main">
+          <div class="ppage__main">
             <span class="ppage__name">{{ a.display_name }}</span>
             <span class="ppage__meta">
               {{ a.provider_label }}・{{ a.connection_label }}・{{ a.status_label }}<template v-if="a.services.length">・{{ a.services.map((s) => s.label).join("、") }}</template><template v-if="a.credential">・API 憑證{{ a.credential.configured ? `已設定（末四碼 ${a.credential.last4 ?? "—"}）` : "尚未設定" }}</template>
             </span>
-            <span v-if="a.push_reachable === false && a.capabilities.includes('status_poll')" class="ppage__meta" data-testid="shipping-poll-note">貨態每 6 小時查詢一次。</span>
-          </span>
+            <span v-if="a.poll_note" class="ppage__meta" data-testid="shipping-poll-note">{{ a.poll_note }}</span>
+            <AccountManage
+              :actions="a.actions"
+              :pause-url="LOG_API.pause(a.id)"
+              :resume-url="LOG_API.resume(a.id)"
+              :credentials-url="LOG_API.credentials(a.id)"
+              :fields="a.credential_fields"
+              :configured="Boolean(a.credential?.configured)"
+              pause-label="暫停使用"
+              resume-label="恢復使用"
+              :testid="`shipping-account-${a.id}`"
+              @changed="loadAccounts"
+            />
+          </div>
         </li>
       </ul>
     </section>
 
     <section class="ppage__section">
-      <div class="ship-tabs" role="tablist">
+      <!-- 切換寄送方式的一般按鈕（aria-pressed 表示目前顯示哪一個），不是 ARIA 分頁元件 -->
+      <div class="ship-tabs" role="group" aria-label="寄送方式">
         <button
           v-for="t in TABS"
           :key="t.key"
           type="button"
-          role="tab"
           class="btn btn--sm"
           :class="{ 'btn--primary': tab === t.key }"
-          :aria-selected="tab === t.key"
+          :aria-pressed="tab === t.key"
           :data-testid="`shipping-tab-${t.key}`"
           @click="setTab(t.key)"
         >

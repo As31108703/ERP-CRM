@@ -21,7 +21,7 @@ import UploadDropZone from "./UploadDropZone.vue";
  */
 const route = useRoute();
 const router = useRouter();
-const { can } = usePermissions();
+const { can, canOpen } = usePermissions();
 
 const accounts = ref<ChnAccount[]>([]);
 const accountsLoaded = ref(false);
@@ -114,7 +114,7 @@ onMounted(() => {
 <template>
   <div class="ppage" data-testid="page-channels">
     <PageHead code="CHN" title="通路" lead="各平台賣場的訂單集中在這裡：上傳平台報表，系統自動建立銷售訂單；對不上的列在「待處理」。">
-      <RouterLink v-if="can('channels:manage') && can('sales:write')" :to="connectPath()" class="btn btn--primary" data-testid="channels-connect">新增通路</RouterLink>
+      <RouterLink v-if="canOpen('erp-channel-connect')" :to="connectPath()" class="btn btn--primary" data-testid="channels-connect">新增通路</RouterLink>
     </PageHead>
     <WorkerBanner message="背景同步暫停中，請聯絡系統管理員。" />
 
@@ -123,16 +123,17 @@ onMounted(() => {
       <p v-else-if="!accountsLoaded" class="ppage__meta" role="status">讀取中…</p>
       <p v-else-if="!accounts.length" class="ppage__empty" data-testid="channels-empty">還沒有任何通路帳號。按「新增通路」連接第一個賣場。</p>
       <div v-else class="chn-cards" data-testid="channel-cards">
-        <ChannelCard v-for="a in accounts" :key="a.channel_account_id" :account="a" @attention="(id) => setTab('attention', id)" />
+        <ChannelCard v-for="a in accounts" :key="a.channel_account_id" :account="a" @attention="(id) => setTab('attention', id)" @changed="loadAccounts" />
       </div>
     </section>
 
     <UploadDropZone v-if="can('channels:write')" @imported="refreshAll" />
 
     <section class="ppage__section">
-      <div class="chn-tabs" role="tablist">
-        <button type="button" role="tab" class="btn btn--sm" :class="{ 'btn--primary': tab === 'orders' }" :aria-selected="tab === 'orders'" data-testid="channels-tab-orders" @click="setTab('orders')">訂單</button>
-        <button type="button" role="tab" class="btn btn--sm" :class="{ 'btn--primary': tab === 'attention' }" :aria-selected="tab === 'attention'" data-testid="channels-tab-attention" @click="setTab('attention')">
+      <!-- 切換清單的一般按鈕（aria-pressed 表示目前顯示哪一個），不是 ARIA 分頁元件 -->
+      <div class="chn-tabs" role="group" aria-label="切換清單">
+        <button type="button" class="btn btn--sm" :class="{ 'btn--primary': tab === 'orders' }" :aria-pressed="tab === 'orders'" data-testid="channels-tab-orders" @click="setTab('orders')">訂單</button>
+        <button type="button" class="btn btn--sm" :class="{ 'btn--primary': tab === 'attention' }" :aria-pressed="tab === 'attention'" data-testid="channels-tab-attention" @click="setTab('attention')">
           待處理{{ attentionTotal ? `（${attentionTotal}）` : "" }}
         </button>
       </div>

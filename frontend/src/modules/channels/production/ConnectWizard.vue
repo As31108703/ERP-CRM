@@ -7,7 +7,7 @@ import { useWorkspaceStore } from "../../../stores/workspace";
 import { usePermissions } from "../../company/production";
 import { fetchChannelModes } from "../../einvoice/production/api";
 import PageHead from "../../shared/PageHead.vue";
-import { erpErrorMessage } from "../../shared/production/errors";
+import { erpErrorMessage, staleAfter } from "../../shared/production/errors";
 import "../../shared/production/erp.css";
 import { CHANNELS_PATH, CHN_API, CONNECTION_HELP, fetchAccounts, fetchEnvironment, fetchPlatforms } from "./channelsApi";
 
@@ -24,7 +24,7 @@ import { CHANNELS_PATH, CHN_API, CONNECTION_HELP, fetchAccounts, fetchEnvironmen
  */
 const route = useRoute();
 const store = useWorkspaceStore();
-const { can } = usePermissions();
+const { can, canOpen } = usePermissions();
 
 const STEPS = [
   { key: "platform", label: "選平台" },
@@ -208,7 +208,11 @@ async function saveMode(): Promise<void> {
   if (modeChoice.value !== (m.upcoming?.mode ?? m.mode)) {
     const res = await store.run("POST", CHN_API.channelModes, { channel_account_id: accountId.value, invoice_mode: modeChoice.value }, { localError: true });
     if (res === null) {
-      modeError.value = store.lastError ? erpErrorMessage(store.lastError) : store.error;
+      const err = store.lastError;
+      const message = err ? erpErrorMessage(err) : store.error;
+      // 被拒絕（例如發票模式在別處已經改了）：重新讀取一次，訊息留著
+      if (staleAfter(err)) await loadMode();
+      modeError.value = message;
       return;
     }
   }
@@ -287,7 +291,7 @@ onBeforeUnmount(clearCredentials);
       <h2 class="ppage__section-title">訂單怎麼進來？</h2>
       <p v-if="!choices.length" class="ppage__meta" data-testid="wizard-no-choice">
         {{ platform.kind_label }}用開放 API 串接，請把開發者頁交給官網工程師建立金鑰。
-        <RouterLink v-if="can('developer:manage')" to="/erp/developer">打開開發者頁</RouterLink>
+        <RouterLink v-if="canOpen('erp-developer')" to="/erp/developer">打開開發者頁</RouterLink>
       </p>
       <fieldset v-else class="ppage__checks chn-conn">
         <legend>連線方式</legend>

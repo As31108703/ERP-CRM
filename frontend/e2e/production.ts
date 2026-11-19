@@ -599,15 +599,20 @@ export const HOOK_ORIGIN = process.env.E2E_HOOK_ORIGIN?.trim() ?? "";
 /** 綠界物流替身的特店編號與金鑰：自編的假值（後端 `providers/ecpay/stub.py`），不是綠界的測試帳號。 */
 export const LOGISTICS_STUB_KEYS = { merchant_id: "STUB0002", hash_key: "STUBLOGKEY123456", hash_iv: "STUBLOGIV1234567" };
 
+/** 本機平常使用的 docker compose 環境的埠（18080、18081）：測試替身不能指到這裡（README「測試」）。 */
+const RESERVED_PORTS = new Set(["18080", "18081"]);
+
 function localUrlProblem(name: string, value: string): string | null {
   if (!value) return `需要 ${name}（測試替身的本機網址，見 README「測試」）`;
-  let host: string;
+  let url: URL;
   try {
-    host = new URL(value).hostname;
+    url = new URL(value);
   } catch {
     return `${name} 不是正確的網址（例如 http://127.0.0.1:18291）`;
   }
-  return ["localhost", "127.0.0.1"].includes(host) ? null : `${name} 只能指向本機的測試替身`;
+  if (!["localhost", "127.0.0.1"].includes(url.hostname)) return `${name} 只能指向本機的測試替身`;
+  if (RESERVED_PORTS.has(url.port)) return `${name} 指到本機開發環境的埠，請改用測試替身自己的埠（例如 18291）`;
+  return null;
 }
 
 /** 正式模式通路情境需要兩個替身；回傳第一個問題（都沒問題時 null）。 */

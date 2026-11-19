@@ -36,9 +36,13 @@ function account(over: Obj = {}): Obj {
     connection: "file",
     connection_label: "上傳報表（後端）",
     status: "active",
+    status_label: "同步中（後端）",
+    status_notice: null,
     capabilities: ["file_orders", "file_settlement"],
     file_kinds: [{ kind: "orders", label: "蝦皮訂單報表" }],
     credential: null,
+    credential_fields: null,
+    actions: { pause: true, resume: false, set_credentials: false },
     last_synced_at: null,
     last_import_at: "2026-11-18T09:30:00+08:00",
     attention_count: 3,
@@ -68,6 +72,7 @@ function order(over: Obj = {}): Obj {
       { code: "rematch", label: "重新比對（後端）" },
       { code: "resolve", label: "標記已處理（後端）" },
     ],
+    attention_helpers: ["item_search"],
     ...over,
   };
 }
@@ -210,7 +215,8 @@ describe("channels page", () => {
   it("ambiguous file retries with the chosen import kind and settlement links to payouts", async () => {
     const fetchMock = stubApi(
       base({
-        "/api/v1/workspace/view": chnView(["channels:read", "channels:write", "channels:manage", "recon:write"]),
+        // 撥款對帳頁要會計模組、撥款報表進件（settlement_inbox）與 recon:write（與撥款對帳頁的判斷相同）
+        "/api/v1/workspace/view": { ...chnView(["channels:read", "channels:write", "channels:manage", "recon:write"]), modules: [...CHN_MODULES, "accounting", "settlement_inbox"] },
         [`POST ${API}/imports`]: (_url: string, init: RequestInit) => {
           const body = JSON.parse(String(init.body)) as Obj;
           if (body.file_name === "pay.csv") return err(409, "file_is_settlement", "這是撥款報表，請到『撥款對帳』頁上傳")();
@@ -352,8 +358,9 @@ describe("channels page", () => {
   it("resolve requires a note", async () => {
     const fetchMock = stubApi(
       base({
-        [`${API}/orders?limit=50&attention=any`]: { items: [order({ attention: "cancelled_after_shipped" })], next_cursor: null },
-        [`${API}/orders/o1`]: { ...order({ attention: "cancelled_after_shipped" }), status_raw: null, attention_params: {}, unified: {}, timeline: [], row_version: 4 },
+        // 後端沒有給 item_search 輔助：不顯示貨號輔助框（前端不依代碼前綴推論）
+        [`${API}/orders?limit=50&attention=any`]: { items: [order({ attention: "cancelled_after_shipped", attention_helpers: [] })], next_cursor: null },
+        [`${API}/orders/o1`]: { ...order({ attention: "cancelled_after_shipped", attention_helpers: [] }), status_raw: null, attention_params: {}, covered_hint: null, unified: {}, timeline: [], row_version: 4 },
         [`POST ${API}/orders/o1/resolve`]: receipt("o1"),
       }),
     );
@@ -380,6 +387,7 @@ describe("channels page", () => {
           ...order({ attention: "sku_unknown", sales_order: { id: "so1", doc_no: "SO-202611-0007" } }),
           status_raw: "待出貨",
           attention_params: { name: "藍色杯子", sku: "B-01", invoice_hint_invalid: "tax_id_invalid" },
+          covered_hint: { problem: "蝦皮訂單的買方發票資訊不正確（後端）", reason: "統編或載具不合法時開不出發票（後端）", fix: "請向買家確認統編或載具（後端）" },
           unified: { buyer: { name: "王**" , phone: "*******678" }, recipient: { name: "王**", phone: "*******678", address: null, cvs: { brand: "cvs_711", store_id: "", store_name: "台北門市" } }, lines: [{ external_line_id: "1", seller_sku: "B-01", name: "藍色杯子", quantity: "2", unit_price_cents: 52500 }] },
           timeline: [
             { at: "2026-11-18T09:00:00+08:00", kind: "revision", text: "上傳報表：收到訂單（待出貨）（後端）" },
@@ -405,7 +413,10 @@ describe("channels page", () => {
     expect(document.body.textContent).toContain("王**・*******678");
     expect(document.body.textContent).toContain("超商門市 台北門市");
     expect(document.body.textContent).not.toContain("cvs_711");
-    expect(q("[data-testid=order-covered-hint]")?.textContent).toContain("tax_id_invalid");
+    // 被蓋住的發票提醒照後端的三段說明顯示，不秀錯誤代碼
+    expect(q("[data-testid=order-covered-hint]")?.textContent).toContain("蝦皮訂單的買方發票資訊不正確（後端）");
+    expect(q("[data-testid=order-covered-hint]")?.textContent).toContain("請向買家確認統編或載具（後端）");
+    expect(q("[data-testid=order-covered-hint]")?.textContent).not.toContain("tax_id_invalid");
     expect(document.body.textContent).toContain("2 × 525 元");
     // 貨號問題的搜尋框預先填好品名
     expect(q<HTMLInputElement>("[data-testid=sku-query]")?.value).toBe("藍色杯子");
@@ -498,10 +509,11 @@ describe("channels page", () => {
       base({
         [`${API}/accounts`]: {
           items: [
-            account({ status: "disconnected", status_label: disconnected }),
-            account({ channel_account_id: "ca2", status: "active", status_label: failing, ingest_failures: { count: 2, last_external_order_id: "API-5001", last_code: "fields_invalid" } }),
-            account({ channel_account_id: "ca3", status: "active", status_label: "同步中（後端）", ingest_failures: null }),
-            account({ channel_account_id: "ca4", status: "paused", status_label: "已暫停（後端）" }),
+            // 要不要多一行提醒照後端的 status_notice（前端不依狀態推論）
+            account({ status: "disconnected", status_label: disconnected, status_notice: disconnected }),
+            account({ channel_account_id: "ca2", status: "active", status_label: failing, status_notice: failing, ingest_failures: { count: 2, last_external_order_id: "API-5001", last_code: "fields_invalid" } }),
+            account({ channel_account_id: "ca3", status: "active", status_label: "同步中（後端）", status_notice: null, ingest_failures: null }),
+            account({ channel_account_id: "ca4", status: "paused", status_label: "已暫停（後端）", status_notice: "已暫停（後端）" }),
           ],
         },
       }),
@@ -512,6 +524,70 @@ describe("channels page", () => {
     // 一切正常時不多一行狀態
     expect(q("[data-testid=channel-card-ca3] [data-testid=channel-card-status]")).toBeNull();
     expect(q("[data-testid=channel-card-ca4] [data-testid=channel-card-status]")?.textContent).toBe("已暫停（後端）");
+  });
+
+  it("disconnected account can resume and re-enter platform credentials from the card", async () => {
+    let state = "disconnected";
+    const fields = [
+      { key: "vendor_code", label: "供應商編號（後端）" },
+      { key: "password", label: "主帳號密碼（後端）" },
+    ];
+    const current = () =>
+      account({
+        status: state,
+        status_label: state === "active" ? "同步中（後端）" : "已中斷：平台拒絕了憑證（後端）",
+        status_notice: state === "active" ? null : "已中斷：平台拒絕了憑證（後端）",
+        credential: { configured: true, last4: "9912" },
+        credential_fields: fields,
+        actions: { pause: state === "active", resume: state !== "active", set_credentials: true },
+      });
+    const fetchMock = stubApi(
+      base({
+        [`${API}/accounts`]: () => json(200, { items: [current()] }),
+        [`POST ${API}/accounts/ca1/resume`]: () => {
+          state = "active";
+          return json(200, receipt("ca1"));
+        },
+        [`PUT ${API}/accounts/ca1/credentials`]: receipt("ca1"),
+      }),
+    );
+    await mountApp("/erp/channels");
+    const card = "[data-testid=channel-card-ca1]";
+    // 按鈕照後端的 actions：中斷時有「恢復同步」，沒有「暫停同步」
+    expect(q(`${card} [data-testid=channel-card-ca1-resume]`)?.textContent).toBe("恢復同步");
+    expect(q(`${card} [data-testid=channel-card-ca1-pause]`)).toBeNull();
+
+    // 重新輸入憑證：每一欄都是密碼欄，送出前清空，不進 sessionStorage
+    await click("[data-testid=channel-card-ca1-credentials]");
+    const inputs = document.querySelectorAll<HTMLInputElement>("[data-testid=channel-card-ca1-cred-form] input");
+    expect([...inputs].map((i) => i.type)).toEqual(["password", "password"]);
+    typeInto(q("[data-testid=channel-card-ca1-cred-vendor_code]"), "V001");
+    typeInto(q("[data-testid=channel-card-ca1-cred-password]"), "Secret9912");
+    await settle();
+    q<HTMLFormElement>("[data-testid=channel-card-ca1-cred-form]")!.dispatchEvent(new Event("submit", { cancelable: true }));
+    await vi.waitFor(() => expect(callsTo(fetchMock, `${API}/accounts/ca1/credentials`, "PUT")).toHaveLength(1));
+    const [put] = callsTo(fetchMock, `${API}/accounts/ca1/credentials`, "PUT");
+    expect(bodyOf(put)).toEqual({ values: { vendor_code: "V001", password: "Secret9912" } });
+    await settleUntil(() => expect(q("[data-testid=channel-card-ca1-notice]")?.textContent).toBe("憑證已儲存。"));
+    expect(q("[data-testid=channel-card-ca1-cred-form]")).toBeNull();
+    expect(JSON.stringify({ ...sessionStorage })).not.toContain("Secret9912");
+    expect(document.body.innerHTML).not.toContain("Secret9912");
+
+    // 恢復同步：送出後重新讀取，按鈕換成「暫停同步」
+    const before = callsTo(fetchMock, `${API}/accounts`, "GET").length;
+    await click("[data-testid=channel-card-ca1-resume]");
+    await settleUntil(() => expect(callsTo(fetchMock, `${API}/accounts`, "GET").length).toBeGreaterThan(before));
+    expect(bodyOf(callsTo(fetchMock, `${API}/accounts/ca1/resume`, "POST")[0])).toEqual({});
+    await settleUntil(() => expect(q("[data-testid=channel-card-ca1-pause]")).not.toBeNull());
+    expect(q("[data-testid=channel-card-ca1-resume]")).toBeNull();
+    expect(q(`${card} [data-testid=channel-card-status]`)).toBeNull();
+  });
+
+  it("card manage buttons hidden when the backend gives no actions", async () => {
+    stubApi(base({ [`${API}/accounts`]: { items: [account({ actions: { pause: false, resume: false, set_credentials: false } })] } }));
+    await mountApp("/erp/channels");
+    expect(q("[data-testid=channel-card-ca1]")).not.toBeNull();
+    expect(q("[data-testid=channel-card-ca1-manage]")).toBeNull();
   });
 
   it("order page reloads after a stale action", async () => {
@@ -606,6 +682,56 @@ describe("channels page", () => {
     await settleUntil(() => expect(q("[data-testid=preview-result]")?.textContent).toContain("寫入 120 筆"));
     expect(q("[data-testid=preview-poll-stopped]")).toBeNull();
     wrapper.unmount();
+  });
+
+  it("progress polling has a time limit", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], shouldAdvanceTime: true });
+    const writing = summary({ status: "committed", progress: { status: "running", total: 120, done: 50, failed: 0 } });
+    const fetchMock = stubApi(
+      base({
+        [`POST ${API}/imports`]: receipt("b1", { batch_id: "b1" }),
+        [`${API}/imports/b1/summary`]: () => json(200, writing),
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/channels");
+    await pickFiles([new File(["x"], "a.xlsx")]);
+    expect(q("[data-testid=preview-progress]")?.textContent).toBe("已寫入 50／120");
+    expect(q("[data-testid=preview-poll-timeout]")).toBeNull();
+    // 背景工作暫停時不會一直讀下去：超過時限就停止自動更新並說明
+    await vi.advanceTimersByTimeAsync(3 * 60 * 1000 + 4000);
+    await settleUntil(() => expect(q("[data-testid=preview-poll-timeout]")?.textContent).toContain("背景仍會繼續寫入"));
+    const reads = callsTo(fetchMock, `${API}/imports/b1/summary`, "GET").length;
+    await vi.advanceTimersByTimeAsync(10_000);
+    await settle();
+    expect(callsTo(fetchMock, `${API}/imports/b1/summary`, "GET")).toHaveLength(reads);
+    wrapper.unmount();
+  });
+
+  it("entry points use the same module and permission check as the routes", async () => {
+    // 有 channels:manage 但沒有 sales:write：精靈第 2 步會被拒絕，所以入口都不出現，路由也進不去
+    const noSales = chnView();
+    noSales.permissions = noSales.permissions.filter((p: string) => p !== "sales:write");
+    stubApi(
+      base({
+        "/api/v1/workspace/view": noSales,
+        [`POST ${API}/imports`]: (_url: string, init: RequestInit) => {
+          const body = JSON.parse(String(init.body)) as Obj;
+          if (body.file_name === "pay.csv") return err(409, "file_is_settlement", "這是撥款報表（後端）")();
+          return json(409, { error: { code: "channel_account_required", message: "是哪個賣場的？（後端）", detail: { accounts: [] } } });
+        },
+      }),
+    );
+    const { router } = await mountApp("/erp/channels");
+    expect(q("[data-testid=channels-connect]")).toBeNull();
+    await pickFiles([new File(["x"], "orders.xlsx"), new File(["y"], "pay.csv")]);
+    expect(q("[data-testid=upload-ask-account]")).not.toBeNull();
+    expect(q("[data-testid=upload-connect]")).toBeNull();
+    // 公司沒有啟用會計與撥款報表進件：不給一個會被守衛彈回的連結
+    expect(q("[data-testid=upload-settlement]")).not.toBeNull();
+    expect(q("[data-testid=upload-payouts-link]")).toBeNull();
+    await router.push("/erp/channels/connect");
+    await settle();
+    expect(router.currentRoute.value.path).toBe("/overview");
   });
 
   it("worker paused banner", async () => {

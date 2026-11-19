@@ -1,6 +1,7 @@
 import { computed } from "vue";
 import { useAuthStore } from "../../stores/auth";
 import { useWorkspaceStore } from "../../stores/workspace";
+import { routeOpen } from "../shared/production/routes";
 
 /** 正式模式公司、成員、委任與稽核的 API 路徑。 */
 export const COMPANY_API = {
@@ -31,7 +32,14 @@ export function rolesText(holder: { roles: readonly string[]; role_labels?: read
 export function usePermissions() {
   const store = useWorkspaceStore();
   const perms = computed(() => new Set(store.companyView?.permissions ?? []));
-  return { perms, can: (permission: string) => perms.value.has(permission) };
+  return {
+    perms,
+    can: (permission: string) => perms.value.has(permission),
+    /** 能不能打開這一頁（模組與權限，與路由守衛同一個判斷）。 */
+    canOpen: (routeName: string) => routeOpen(routeName, store.companyView),
+    /** 公司有沒有啟用這個模組。 */
+    hasModule: (module: string) => (store.companyView?.modules ?? []).includes(module),
+  };
 }
 
 /**

@@ -124,12 +124,12 @@ let alive = true;
 let failures = 0;
 let deadline = 0;
 
-/** `requested` 是還在建立中；其他狀態（已建立、失敗等）都算有結果。 */
-const settled = (c: LogConsignment | undefined) => Boolean(c && c.status !== "requested");
+/** 後端說還在建立中（`creating`）的以外，其他（已建立、失敗等）都算有結果。 */
+const settled = (c: LogConsignment | undefined) => Boolean(c && !c.creating);
 const doneCount = computed(() => created.value.filter((id) => settled(progress.value.get(id))).length);
 const finished = computed(() => created.value.length > 0 && doneCount.value === created.value.length);
-/** 可以列印的：已建立（`created`）的寄件單；建立結束或停止自動更新後才顯示。 */
-const printable = computed(() => created.value.map((id) => progress.value.get(id)).filter((c): c is LogConsignment => c?.status === "created"));
+/** 可以列印的：後端說可以列印（`can_print`）的寄件單；建立結束或停止自動更新後才顯示。 */
+const printable = computed(() => created.value.map((id) => progress.value.get(id)).filter((c): c is LogConsignment => Boolean(c?.can_print)));
 const pending = computed(() => created.value.length - doneCount.value);
 const showPrint = computed(() => finished.value || pollStopped.value || timedOut.value);
 
@@ -208,7 +208,7 @@ onBeforeUnmount(() => {
           <p v-if="!creatable.length" class="ppage__meta" data-testid="cvs-no-account">
             還沒有可以自動建立寄件單的物流帳號。
             <RouterLink v-if="can('logistics:manage')" :to="ACCOUNT_WIZARD_PATH">新增物流帳號</RouterLink>
-            <template v-else>請老闆先新增綠界物流帳號。</template>
+            <template v-else>請有物流設定權限的人先新增可以自動建單的物流帳號。</template>
           </p>
           <template v-else>
             <label class="field">

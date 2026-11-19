@@ -24,7 +24,7 @@ const props = defineProps<{ mode: "production" | "sandbox" }>();
 const sandbox = computed(() => props.mode === "sandbox");
 
 const advanced = ref(false);
-const options = ref<DevOptions>({ scopes: [], webhook_events: [], channel_accounts: [] });
+const options = ref<DevOptions>({ scopes: [], webhook_events: [], channel_accounts: [], rotation_note: "" });
 const optionsError = ref("");
 let optionsLoaded = false;
 /** 送出測試事件、重新啟用之後讓投遞紀錄重新讀取。 */
