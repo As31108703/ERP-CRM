@@ -312,6 +312,11 @@ ITEM_MONEY = ("sale_price", "wholesale_price", "purchase_price")
 ITEM_QTY = ("safety_stock", "reorder_point")
 
 
+def _item_checked(ref: lookup.ItemRef | None, policy: str) -> bool:
+    """這一列會檢查其他欄位（新商品，或 `update` 時未封存的既有商品）。"""
+    return ref is None or (not ref.archived and policy == kinds.UPDATE)
+
+
 def _item_precheck(
     ctx: CommandContext, batch: ImpBatchRow, rows: list[NormalizedRow]
 ) -> list[RowResult]:
@@ -324,7 +329,11 @@ def _item_precheck(
     barcodes = [r.values["barcode"] for r in rows if r.values.get("barcode")]
     by_barcode = lookup.items_by_barcode(ctx.db, company_id, barcodes)
     code_dups = _dups(rows, lambda r: normalize_code(r.values["code"]))
-    barcode_dups = _dups(rows, lambda r: normalize_barcode(r.values.get("barcode") or ""))
+    # 條碼重複只看會檢查欄位的列（`skip` 時已存在的列與封存的不寫入，不算）
+    checked = [
+        r for r in rows if _item_checked(by_code.get(normalize_code(r.values["code"])), policy)
+    ]
+    barcode_dups = _dups(checked, lambda r: normalize_barcode(r.values.get("barcode") or ""))
     for r in rows:
         v = r.values
         code = v["code"]
@@ -572,15 +581,42 @@ def _bundle_precheck(
             code = "quantity_fraction" if exc.code == "quantity_fraction" else "qty_invalid"
             checks.error(r.row_no, code, value=_num(v["qty"]), component_code=component_code)
     # 同一個組合商品的組成整份取代：有一列有問題，其他列也不能單獨寫入
+    codes = {r.row_no: r.values["bundle_code"] for r in rows}
     for group in groups.values():
         bad = next((n for n in group if checks.failed(n)), None)
         if bad is None:
             continue
         for n in group:
             if not checks.failed(n):
-                code = next(r.values["bundle_code"] for r in rows if r.row_no == n)
-                checks.error(n, "bundle_group_invalid", value=code, other_row=bad)
+                checks.error(n, "bundle_group_invalid", value=codes[n], other_row=bad)
     return checks.out()
+
+
+def _left_out(ctx: CommandContext, batch: ImpBatchRow) -> dict[str, int]:
+    """這批略過或有錯誤（不會寫入）的列：正規化的組合商品編號 → 第一個這樣的列號。
+    框架檢查就有問題的列（例如每組數量空白）不會進預檢，所以在寫入時整批再看一次。"""
+    stmt = (
+        select(ImpRowRow.row_no, ImpRowRow.values)
+        .where(ImpRowRow.batch_id == batch.id)
+        .where((ImpRowRow.skipped.is_(True)) | (ImpRowRow.level == "error"))
+        .order_by(ImpRowRow.row_no)
+    )
+    out: dict[str, int] = {}
+    for row_no, values in ctx.db.execute(stmt):
+        code = (values or {}).get("bundle_code")
+        if isinstance(code, str) and normalize_code(code):
+            out.setdefault(normalize_code(code), row_no)
+    return out
+
+
+def _group_left_out(bundle_code: str, row_no: int) -> Problem:
+    return Problem(
+        409,
+        "bundle_group_invalid",
+        f"組合商品 {bundle_code} 的第 {row_no} 列略過了或有問題。同一個組合商品的組成要一起匯入"
+        "（組成會整份取代），請修正那一列，或把這個組合商品的每一列都略過",
+        detail={"bundle_code": bundle_code, "other_row": row_no},
+    )
 
 
 def _bundle_commit(ctx: CommandContext, batch: ImpBatchRow, rows: list[ImpRowRow]) -> CommitResult:
@@ -594,6 +630,7 @@ def _bundle_commit(ctx: CommandContext, batch: ImpBatchRow, rows: list[ImpRowRow
             raise RowCommitError(r.row_no, _total_row_problem())
     refs = _bundle_refs(ctx, (v for _r, v in typed))
     groups: dict[uuid.UUID, list[tuple[ImpRowRow, lookup.ItemRef, Decimal]]] = {}
+    group_codes: dict[uuid.UUID, str] = {}
     existing = 0
     for r, v in typed:
         bundle = refs.get(normalize_code(v["bundle_code"]))
@@ -607,9 +644,15 @@ def _bundle_commit(ctx: CommandContext, batch: ImpBatchRow, rows: list[ImpRowRow
             if policy != kinds.UPDATE:
                 continue
         groups.setdefault(bundle.id, []).append((r, component, v["qty"]))
+        group_codes.setdefault(bundle.id, v["bundle_code"])
+    left_out = _left_out(ctx, batch)
     created = updated = 0
     for bundle_id, lines in groups.items():
         first = lines[0][0]
+        bundle_code = group_codes[bundle_id]
+        if normalize_code(bundle_code) in left_out:
+            problem = _group_left_out(bundle_code, left_out[normalize_code(bundle_code)])
+            raise RowCommitError(first.row_no, problem)
         body = {
             "bundle_lines": [
                 {"component_item_id": str(c.id), "qty": format_qty(qty)} for _r, c, qty in lines
@@ -820,7 +863,21 @@ def _party_update(collection: str) -> Updater:
 
     def write(ctx: CommandContext, v: dict[str, Any], target: str) -> str:
         record = crm_records.find_record(ctx, collection, target)
-        return update(ctx, _party_body(collection, v, with_code=False), target, record.row_version)
+        body = _party_body(collection, v, with_code=False)
+        file_banks = body["profile"].pop("bank_accounts", None)
+        if file_banks:
+            # 範本只有一組銀行帳號：併入既有的帳號（以銀行代號＋帳號為鍵），不取代整份清單
+            kept = parties.banks_of(ctx.db, record.workspace_id, record.id)
+            merged = [{"bank_code": b, "account_no": a} for b, a in kept]
+            known = set(kept)
+            for bank in file_banks:
+                key = (digits_only(bank["bank_code"]), digits_only(bank["account_no"]))
+                if key not in known:
+                    merged.append(bank)
+                    known.add(key)
+            if len(merged) != len(kept):
+                body["profile"]["bank_accounts"] = merged
+        return update(ctx, body, target, record.row_version)
 
     return write
 

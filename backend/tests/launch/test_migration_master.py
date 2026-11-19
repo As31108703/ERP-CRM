@@ -7,6 +7,7 @@
 import base64
 import csv
 import io
+from datetime import datetime
 from typing import Any
 
 import pytest
@@ -19,6 +20,7 @@ from src.modules.erp.common import docs
 from src.modules.erp.inventory import items as items_service
 from src.modules.erp.parties import service as parties_service
 from src.modules.migration import lookup
+from src.platform.events import TAIPEI
 from src.platform.fileimport import service
 
 # fixture：雲端版正式模式的 app 與 owner
@@ -648,3 +650,113 @@ def test_template_roundtrip_with_problem_file(owner: ErpUser):  # noqa: F811
     problems = owner.get(f"{BATCHES}/{batch_id}/problems")
     sheet = load_workbook(io.BytesIO(problems.content))
     assert sheet["_fields"]["A2"].value == "migration.item@1"
+
+
+# --- 修正第 1 輪 ------------------------------------------------------------------------
+
+
+def _bundle_setup(user: ErpUser, app: TestClient) -> dict[str, dict[str, Any]]:
+    rows = [
+        ITEM_HEADER,
+        ["A-1001", "紅茶", "", "", "瓶", "", "45"],
+        ["B-2001", "手工皂", "", "", "個", "", "120"],
+        ["C-3001", "茶杯", "", "", "個", "", "80"],
+        ["SET-1", "紅茶禮盒", "", "組合商品", "組", "", "500"],
+        ["SET-2", "茶杯組", "", "組合商品", "組", "", "300"],
+    ]
+    assert _commit(user, app, _upload(user, "migration.item", rows))["status"] == "committed"
+    return _items(user)
+
+
+def test_bundle_group_with_left_out_line_is_rejected(owner: ErpUser, erp_app: TestClient):  # noqa: F811
+    """同一個組合商品有一列略過（或框架檢查就有問題）時不能只寫入其他列：整批失敗、組成不變；
+    把整個組合商品的列都略過時，其他組合商品照常匯入。"""
+    owner.ready()
+    got = _bundle_setup(owner, erp_app)
+    header = ["組合商品編號", "單品編號", "每組數量"]
+    rows = [
+        header,
+        ["SET-1", "A-1001", "6"],
+        ["SET-1", "B-2001", "1"],
+        ["SET-1", "C-3001", ""],
+        ["SET-2", "C-3001", "2"],
+    ]
+    batch_id = _upload(owner, "migration.bundle_line", rows)
+    row = _rows(_batch(owner, batch_id))[4]
+    assert (row["level"], row["code"]) == ("error", "required_missing")
+    owner.ok(owner.import_verb(batch_id, "skip", {"rows": [4], "skip": True}))
+    batch = _commit(owner, erp_app, batch_id)
+    assert batch["status"] == "failed"
+    error_ = batch["commit_error"]
+    assert (error_["code"], error_["row_no"]) == ("bundle_group_invalid", 2)
+    assert "SET-1 的第 4 列" in error_["message"]
+    assert _items(owner)["SET-1"]["bundle_lines"] == []
+    assert _items(owner)["SET-2"]["bundle_lines"] == []
+
+    # 略過沒有問題的一列也一樣
+    clean = _upload(owner, "migration.bundle_line", [header, *rows[1:3], rows[4]])
+    owner.ok(owner.import_verb(clean, "skip", {"rows": [3], "skip": True}))
+    batch = _commit(owner, erp_app, clean)
+    assert (batch["status"], batch["commit_error"]["code"]) == ("failed", "bundle_group_invalid")
+
+    # 整個 SET-1 都略過：SET-2 照常寫入（其他組合商品仍可部分匯入）
+    owner.ok(owner.import_verb(batch_id, "recheck"))
+    owner.ok(owner.import_verb(batch_id, "skip", {"rows": [2, 3, 4], "skip": True}))
+    batch = _commit(owner, erp_app, batch_id)
+    assert batch["status"] == "committed"
+    after = _items(owner)
+    assert after["SET-1"]["bundle_lines"] == []
+    assert [(x["code"], x["qty"]) for x in after["SET-2"]["bundle_lines"]] == [("C-3001", "2")]
+    assert got["SET-2"]["id"] == after["SET-2"]["id"]
+
+
+def test_supplier_update_merges_bank_accounts(owner: ErpUser, erp_app: TestClient):  # noqa: F811
+    owner.ready()
+    banks = [
+        {"bank_code": "812", "account_no": "1111111111"},
+        {"bank_code": "700", "account_no": "2222222222"},
+    ]
+    supplier = owner.supplier("茶葉行", code="S-1", bank_accounts=banks)
+    header = ["供應商編號", "供應商名稱", "銀行代號", "銀行帳號"]
+    for account, expected in (
+        ("2222-2222-22", 2),  # 已有的帳號：不變
+        ("3333-3333-33", 3),  # 新帳號：併入，不取代
+    ):
+        batch_id = _upload(owner, "migration.supplier", [header, ["S-1", "茶葉行", "700", account]])
+        owner.ok(owner.import_verb(batch_id, "params", {"params": {"existing_policy": "update"}}))
+        assert _commit(owner, erp_app, batch_id)["status"] == "committed"
+        stored = owner.ok(owner.get(f"{SUPPLIERS}/{supplier}"))["profile"]["bank_accounts"]
+        assert len(stored) == expected
+    assert {(b["bank_code"], b["account_no"]) for b in stored} == {
+        ("812", "1111111111"),
+        ("700", "2222222222"),
+        ("700", "3333333333"),
+    }
+
+
+def test_item_purchase_price(owner: ErpUser, erp_app: TestClient):  # noqa: F811
+    owner.ready()
+    header = ["商品編號", "品名", "庫存單位", "最近進價"]
+    batch_id = _upload(owner, "migration.item", [header, ["A-1", "紅茶", "瓶", "30.5"]])
+    _commit(owner, erp_app, batch_id)
+    item = _items(owner)["A-1"]
+    assert item["purchase_price_minor"] == 3050
+    update = _upload(owner, "migration.item", [header, ["A-1", "紅茶", "瓶", "35"]])
+    owner.ok(owner.import_verb(update, "params", {"params": {"existing_policy": "update"}}))
+    _commit(owner, erp_app, update)
+    assert owner.doc(ITEMS, item["id"])["purchase_price_minor"] == 3500
+
+
+def test_store_sale_import_rejects_empty_bundle(owner: ErpUser, erp_app: TestClient):  # noqa: F811
+    owner.ready()
+    rows = [ITEM_HEADER, ["SET-1", "紅茶禮盒", "4710000000017", "組合商品", "組", "", "500"]]
+    _commit(owner, erp_app, _upload(owner, "migration.item", rows))
+    store = owner.warehouse("中山店", kind="store")
+    today = datetime.now(TAIPEI).date().isoformat()
+    data = _csv([["日期", "條碼", "數量", "含稅金額"], [today, "4710000000017", "1", "500"]])
+    batch_id = owner.upload_import(
+        "store_sale", data, {"warehouse_id": store, "key_type": "barcode"}, "pos.csv"
+    )
+    row = owner.import_batch(batch_id)["rows"][0]
+    assert (row["level"], row["code"]) == ("error", "bundle_empty")
+    assert row["message"] == "組合商品「4710000000017」還沒有設定組成，請先到商品頁設定組成的單品"
