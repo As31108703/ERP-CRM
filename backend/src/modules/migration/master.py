@@ -20,7 +20,7 @@
 """
 
 import uuid
-from collections.abc import Callable, Hashable, Iterable
+from collections.abc import Callable, Iterable
 from decimal import Decimal
 from typing import Any
 
@@ -39,15 +39,14 @@ from src.modules.erp.inventory.codes import normalize_barcode, normalize_code
 from src.modules.erp.inventory.entity import BundleLineRow
 from src.modules.erp.parties import service as parties
 from src.modules.erp.retail import members
-from src.modules.migration import fields, kinds, lookup, state
+from src.modules.migration import fields, kinds, lookup, rules
 from src.modules.migration.messages import PHONE_TAKEN_ERROR, PHONE_TAKEN_EXISTING
-from src.platform import audit, registry
+from src.platform import registry
 from src.platform.context import CommandContext
 from src.platform.fileimport import kinds as fileimport
 from src.platform.fileimport.entity import ImpBatchRow, ImpRowRow
 from src.platform.fileimport.kinds import (
     CommitResult,
-    Level,
     NormalizedRow,
     RowCommitError,
     RowResult,
@@ -64,51 +63,9 @@ PARTY_LABELS = {"customers": "客戶", "suppliers": "供應商"}
 
 # --- 共用 -------------------------------------------------------------------------------
 
-_RANK: dict[str, int] = {"warning": 0, "existing": 1, "error": 2}
-
-
-class _Checks:
-    """每列只留一個結果：等級高的（error > existing > warning）取代等級低的，同等級先到先贏。"""
-
-    def __init__(self) -> None:
-        self.results: dict[int, RowResult] = {}
-
-    def add(self, row_no: int, level: Level, code: str, **params: Any) -> None:
-        current = self.results.get(row_no)
-        if current is None or _RANK[level] > _RANK[current.level]:
-            self.results[row_no] = RowResult(row_no, level, code, params)
-
-    def error(self, row_no: int, code: str, **params: Any) -> None:
-        self.add(row_no, "error", code, **params)
-
-    def failed(self, row_no: int) -> bool:
-        current = self.results.get(row_no)
-        return current is not None and current.level == "error"
-
-    def out(self) -> list[RowResult]:
-        return [self.results[n] for n in sorted(self.results)]
-
-
-def _dups(
-    rows: Iterable[NormalizedRow], key: Callable[[NormalizedRow], Hashable]
-) -> dict[int, int]:
-    """檔案內權威鍵重複的列 → 同一個鍵的另一列（第一個不是自己的）列號；空的鍵不算。"""
-    groups: dict[Hashable, list[int]] = {}
-    for row in rows:
-        k = key(row)
-        if k:
-            groups.setdefault(k, []).append(row.row_no)
-    out: dict[int, int] = {}
-    for nos in groups.values():
-        if len(nos) > 1:
-            for n in nos:
-                out[n] = next(o for o in nos if o != n)
-    return out
-
-
-def _num(value: Decimal) -> str:
-    """數字參數的顯示（不用科學記號）：`45.123`、`-3`。"""
-    return format(value.normalize(), "f") if value == value else str(value)
+_Checks = rules.Checks
+_dups = rules.dups
+_num = rules.num
 
 
 def _policy(batch: ImpBatchRow) -> str:
@@ -123,18 +80,8 @@ def _label(kdef: fields.KindDef, key: str) -> str:
     return kdef.field(key).label
 
 
-def _f(kdef: fields.KindDef, key: str) -> dict[str, str]:
-    """問題參數的欄位：`field`（問題清單標紅的格子）與 `field_label`（句子裡的欄位名稱）。"""
-    return {"field": key, "field_label": _label(kdef, key)}
-
-
-def _too_long(
-    checks: _Checks, row: NormalizedRow, kdef: fields.KindDef, limits: dict[str, int]
-) -> None:
-    for key, max_len in limits.items():
-        value = row.values.get(key)
-        if isinstance(value, str) and len(value) > max_len:
-            checks.error(row.row_no, "text_too_long", **_f(kdef, key), max=max_len)
+_f = rules.field_params
+_too_long = rules.too_long
 
 
 def _check_money(checks: _Checks, row: NormalizedRow, kdef: fields.KindDef, key: str) -> None:
@@ -166,10 +113,7 @@ def _module_off(ctx: CommandContext, module: str) -> bool:
     return module not in ctx.require_workspace().modules
 
 
-def _total_row_problem() -> Problem:
-    return Problem(
-        422, "total_row", "這一列是合計列，不能匯入；請在預檢結果把它略過，或從檔案刪掉這一列"
-    )
+_total_row_problem = rules.total_row_problem
 
 
 def _existing_id(row: ImpRowRow) -> str:
@@ -178,26 +122,13 @@ def _existing_id(row: ImpRowRow) -> str:
 
 def _write_problem(row_no: int, call: Callable[[], str]) -> uuid.UUID:
     """呼叫服務層函式；`Problem` 轉成 `RowCommitError`（整批回滾，批次記下列號）。"""
-    try:
-        return uuid.UUID(call())
-    except Problem as exc:
-        raise RowCommitError(row_no, exc) from None
+    return uuid.UUID(rules.row_call(row_no, call))
 
 
 def _finish(
     ctx: CommandContext, batch: ImpBatchRow, kind: str, created: int, updated: int, existing: int
 ) -> CommitResult:
-    audit.note(
-        ctx,
-        target_kind=fileimport.TARGET_KIND,
-        target_id=str(batch.id),
-        changes={
-            "kind": {"to": kind},
-            "rows": {"to": created + updated},
-            "existing": {"to": existing},
-        },
-    )
-    state.mark_in_progress(ctx)
+    rules.finish(ctx, batch, kind, {"rows": created + updated, "existing": existing})
     return CommitResult(
         str(batch.id),
         {"created": created, "updated": updated, "skipped": existing - updated},
@@ -579,7 +510,9 @@ def _bundle_precheck(
             parse_qty(v["qty"], allow_fraction=component.allow_fraction)
         except Problem as exc:
             code = "quantity_fraction" if exc.code == "quantity_fraction" else "qty_invalid"
-            checks.error(r.row_no, code, value=_num(v["qty"]), component_code=component_code)
+            checks.error(
+                r.row_no, code, **_f(kdef, "qty"), value=_num(v["qty"]), item_code=component_code
+            )
     # 同一個組合商品的組成整份取代：有一列有問題，其他列也不能單獨寫入
     codes = {r.row_no: r.values["bundle_code"] for r in rows}
     for group in groups.values():

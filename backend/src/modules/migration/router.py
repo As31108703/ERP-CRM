@@ -6,10 +6,11 @@
   opening_status, completed_at, accounting_enabled, steps, row_version}`：
   - `row_version` 是開帳日設定（`erp_company_setting`）的紀錄版本，`migration.set_opening_date`
     的 `If-Match-Record` 用它；
-  - `steps` 依精靈順序 `[{key, label, order, status, batches: [{id, status, rows, committed_at}],
-    skipped}]`，`status` 是 `todo`｜`done`（有寫入完成的批次）｜`skipped`（使用者略過）｜
+  - `steps` 依精靈順序 `[{key, label, order, status, batches: [{id, status, rows, committed_at,
+    voided}], skipped}]`，`status` 是 `todo`｜`done`（有寫入完成的批次）｜`skipped`（使用者略過）｜
     `locked`（這一步要的模組沒有啟用：會計步驟要會計模組、會員要門市模組）。
-    `batches` 是這一步還沒過期的匯入批次（`rows` 是沒有略過的列數）。
+    `batches` 是這一步還沒過期的匯入批次（`rows` 是沒有略過的列數，`voided` 是批次建立的
+    期初資料已經作廢重匯）；確認的批次全部作廢時，這一步回到 `todo`。
 - `GET /api/v1/migration/templates/{kind}.xlsx`（`migration:read`）：範本下載，檔名
   「{種類名稱}範本.xlsx」；不是搬遷種類 404 `migration_kind_missing`。
 - `POST /api/v1/migration/opening-date {opening_date}`（`migration.set_opening_date`，
@@ -18,6 +19,11 @@
 - `POST /api/v1/migration/skip {kind}`、`/unskip {kind}`（`migration.skip_step`／`unskip_step`）：
   略過或取消略過一個步驟；命令權限是 `migration:read`，另外要有那一步的權限
   （`KindDef.permission`）。已完成開帳 409 `opening_completed`。
+- `POST /api/v1/migration/void-opening-batch {batch_id}`（`migration.void_opening_batch`，
+  `migration:inventory`）：作廢期初庫存批次建立的期初開帳單，之後可以重新匯入
+  （`opening_stock.void_batch`）；批次結果記下 `voided_at`、`voided_docs`。已完成開帳 409
+  `opening_completed`；開帳傳票已過帳 409 `opening_posted`（先到期初餘額沖回開帳傳票）；
+  批次不存在 404 `import_batch_missing`。
 
 搬遷種類的問題說明由框架的批次輸出帶出（`rows[].message`；裁定 R-15），這裡不另給訊息清單。
 """
@@ -34,8 +40,9 @@ from sqlmodel import Session, col
 from src.core.problem import Problem, ensure
 from src.modules.erp.common import docs, settings
 from src.modules.erp.common.settings_router import parse_opening_date
-from src.modules.migration import fields, state, templates
+from src.modules.migration import fields, opening_stock, state, templates
 from src.modules.migration import master as _master  # noqa: F401  （登記主檔的搬遷種類）
+from src.modules.migration import open_items as _open_items  # noqa: F401  （期初應收應付）
 from src.platform import commands, permissions
 from src.platform.commands import Command
 from src.platform.context import CommandContext
@@ -61,6 +68,12 @@ commands.register_production(
     Command(SET_OPENING_DATE, "migration:complete", "update", label="設定開帳日"),
     Command(SKIP_STEP, READ, "update", label="略過搬遷步驟"),
     Command(UNSKIP_STEP, READ, "update", label="取消略過搬遷步驟"),
+    Command(
+        opening_stock.VOID_ACTION,
+        fields.OPENING_STOCK.permission,
+        "transition",
+        label="作廢搬遷的期初庫存",
+    ),
 )
 
 router = APIRouter(prefix="/api/v1/migration")
@@ -69,14 +82,6 @@ TODO = "todo"
 DONE = "done"
 SKIPPED = "skipped"
 LOCKED = "locked"
-
-
-def opening_completed_problem() -> Problem:
-    return Problem(
-        409,
-        "opening_completed",
-        "已經完成開帳，期初資料已鎖定。要修改請先『重新開帳』",
-    )
 
 
 def _live(batch: ImpBatchRow, now: datetime) -> bool:
@@ -116,7 +121,8 @@ def _step_status(
 ) -> str:
     if kdef.requires_module is not None and kdef.requires_module not in modules:
         return LOCKED
-    if any(b.status == COMMITTED for b in batches):
+    # 已作廢的批次（作廢重匯的期初庫存）不算完成：全部作廢時這一步回到 todo
+    if any(b.status == COMMITTED and not opening_stock.voided(b) for b in batches):
         return DONE
     if kdef.kind in skipped:
         return SKIPPED
@@ -148,6 +154,7 @@ def status_out(ctx: CommandContext) -> dict[str, Any]:
                         "status": b.status,
                         "rows": counts.get(b.id, 0),
                         "committed_at": b.committed_at.isoformat() if b.committed_at else None,
+                        "voided": opening_stock.voided(b),
                     }
                     for b in batches
                 ],
@@ -180,7 +187,7 @@ def set_skipped(ctx: CommandContext, body: dict[str, Any], *, skipped: bool) -> 
     company = ctx.require_workspace()
     row = state.ensure(ctx.db, company.id)
     if row.opening_status == state.COMPLETED:
-        raise opening_completed_problem()
+        raise state.opening_completed_problem()
     current = list(row.skipped)
     if skipped:
         wanted = current if kdef.kind in current else [*current, kdef.kind]
@@ -251,3 +258,18 @@ def unskip_step(
         return set_skipped(ctx, body, skipped=False)
 
     return pipeline.mutate(request, raw, action=UNSKIP_STEP, handler=handler, module=None)
+
+
+@router.post("/void-opening-batch")
+def void_opening_batch(
+    request: Request,
+    raw: bytes = Depends(raw_body),
+    pipeline: CommandPipeline = Depends(get_pipeline),
+) -> MutationResponse:
+    return pipeline.mutate(
+        request,
+        raw,
+        action=opening_stock.VOID_ACTION,
+        handler=opening_stock.void_batch,
+        module=None,
+    )
