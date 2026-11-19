@@ -290,7 +290,18 @@ def _lines_view(ctx: CommandContext, row: ItemRow) -> list[dict[str, str]]:
 # --- 命令 -------------------------------------------------------------------------------
 
 
-def create_item(ctx: CommandContext, body: dict[str, Any], *_: Any) -> str:
+def create_item(
+    ctx: CommandContext,
+    body: dict[str, Any],
+    *_: Any,
+    purchase_price_minor: int | None = None,
+    bundle_lines_later: bool = False,
+) -> str:
+    """`item.create`。服務層另外接受（HTTP 不開放）：
+    - `purchase_price_minor`：最近進價（分），搬遷時帶入舊系統的進價；
+    - `bundle_lines_later=True`：組合商品先建立、沒有組成，組成接著以 `update_item` 的
+      `bundle_lines` 設定（搬遷的「組合商品組成」範本）。沒有組成的組合商品不能開單據
+      （`sales.lines` 409 `bundle_empty`）。"""
     company = ctx.require_workspace()
     fields = _parse_fields(ctx, body)
     ensure("name" in fields, 422, "fields_invalid", "請填商品名稱")
@@ -306,11 +317,17 @@ def create_item(ctx: CommandContext, body: dict[str, Any], *_: Any) -> str:
     if "replenish" not in fields:
         fields["replenish"] = DEFAULT_REPLENISH.get(item_type)
     lines_raw = body.get("bundle_lines")
-    if item_type == "bundle":
+    if item_type == "bundle" and bundle_lines_later and lines_raw is None:
+        lines = []
+    elif item_type == "bundle":
         lines = bundles.parse_lines(ctx, lines_raw)
     else:
         ensure(lines_raw is None, 422, "bundle_invalid", "只有組合商品可以設定組成")
         lines = []
+    if purchase_price_minor is not None:
+        fields["purchase_price_minor"] = _money(
+            purchase_price_minor, "purchase_price_minor", nullable=False
+        )
     row = ItemRow(
         workspace_id=company.id,
         code=code,
@@ -355,8 +372,15 @@ def _check_component_tax(ctx: CommandContext, row: ItemRow) -> None:
 
 
 def update_item(
-    ctx: CommandContext, body: dict[str, Any], rid: str | None, version: int | None
+    ctx: CommandContext,
+    body: dict[str, Any],
+    rid: str | None,
+    version: int | None,
+    *,
+    purchase_price_minor: int | None = None,
 ) -> str:
+    """`item.update`；服務層另外接受 `purchase_price_minor`（最近進價，分；搬遷的「用檔案內容
+    更新」，HTTP 不開放）。"""
     row = get_item(ctx, rid, expect_version=version)
     ensure(row.archived_at is None, 409, "record_archived", "這筆資料已封存")
     before = _view(row, _lines_view(ctx, row))
@@ -381,6 +405,10 @@ def update_item(
         row.barcode = _parse_barcode(ctx, body["barcode"], exclude=row.id)
     for key, value in fields.items():
         setattr(row, key, value)
+    if purchase_price_minor is not None:
+        row.purchase_price_minor = _money(
+            purchase_price_minor, "purchase_price_minor", nullable=False
+        )
     if "purchase_unit" in body and row.purchase_unit is None:
         row.purchase_unit = row.stock_unit
     lines = None

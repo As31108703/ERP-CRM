@@ -194,6 +194,13 @@ def item_line[T: SalesLine](
     snapshot = (
         bundles.snapshot(ctx.db, item.workspace_id, item.id) if item.item_type == "bundle" else None
     )
+    if snapshot == []:
+        # 搬遷先建立、還沒匯入組成的組合商品（`items.create_item(bundle_lines_later=True)`）
+        raise Problem(
+            409,
+            "bundle_empty",
+            f"組合商品『{item.name}』還沒有設定組成，請先到商品頁設定組成的單品",
+        )
     return model(
         workspace_id=item.workspace_id,
         doc_id=uuid.uuid4(),

@@ -35,6 +35,7 @@ from src.core.problem import Problem, ensure
 from src.modules.erp.common import docs, settings
 from src.modules.erp.common.settings_router import parse_opening_date
 from src.modules.migration import fields, state, templates
+from src.modules.migration import master as _master  # noqa: F401  （登記主檔的搬遷種類）
 from src.platform import commands, permissions
 from src.platform.commands import Command
 from src.platform.context import CommandContext

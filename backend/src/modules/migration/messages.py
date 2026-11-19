@@ -6,7 +6,7 @@
 種類自己的 `item_code`、`warehouses`、`other_row` 等）；框架代碼（例如 `number_invalid`）在這裡
 有句子時以這裡為準。
 
-Task 4–6 的種類把自己的代碼加進 `MESSAGES`。
+Task 4–6 的種類把自己的代碼加進 `MESSAGES`（主檔種類共用同一份，參數由種類帶入）。
 """
 
 MESSAGES: dict[str, str] = {
@@ -30,7 +30,106 @@ MESSAGES: dict[str, str] = {
         "條碼 {value} 和第 {other_row} 列重複。一個條碼只能對應一項商品，"
         "請刪掉其中一列，或把其中一列的條碼清空"
     ),
+    # --- 主檔（Task 4）：共同 ---
+    "code_taken": "{field_label} {value} 已經在系統裡，會依匯入選項「略過」或「用檔案內容更新」",
+    "archived_taken": (
+        "『{field_label}』{value} 屬於已封存的資料。請先到原本的頁面還原它，或改用其他編號"
+    ),
+    "text_too_long": "『{field_label}』太長了，最多 {max} 個字",
+    "money_invalid": "『{field_label}』是『{value}』，金額要是 0 以上的數字",
+    "number_negative": "『{field_label}』是『{value}』，不能是負數",
+    "qty_format": "『{field_label}』是『{value}』，要填 0 以上的數字，最多 4 位小數",
+    "module_off": "要先啟用『{module_label}』模組，才能匯入{kind_label}",
+    # 倉庫
+    "warehouse_kind_locked": (
+        "倉庫 {value} 在系統裡是『{current_label}』，檔案是『{kind_label}』。"
+        "倉庫類型建立後不能改，請把『倉庫類型』改成『{current_label}』"
+    ),
+    # 商品
+    "barcode_invalid": "『條碼』{value} 不正確：條碼只能是數字，最多 32 碼",
+    "barcode_taken_in_system": (
+        "條碼 {value} 已經屬於商品 {other_code}。一個條碼只能對應一項商品，"
+        "請清空這一列的條碼，或先修改商品 {other_code} 的條碼"
+    ),
+    "purchase_factor_invalid": "『採購單位換算』是『{value}』，要填正整數，例如 24",
+    "unit_price_zero": "『零售含稅價』是 0，這項商品會以 0 元賣出；如果不是贈品，請填售價",
+    "bundle_lot_invalid": "{item_type_label}不能做批號管理，請把『批號管理』改成「否」",
+    "shelf_life_invalid": "『保存天數』是『{value}』，要填 1 到 36500 的整數",
+    "shelf_life_without_lot": (
+        "只有批號管理的商品可以填『保存天數』，請把『批號管理』改成「是」，或清空保存天數"
+    ),
+    "item_type_manufacturing": (
+        "『商品型態』是『{item_type_label}』，要先啟用製造模組才能使用；請改成一般商品或原物料"
+    ),
+    "item_type_locked": (
+        "商品 {value} 在系統裡是『{current_label}』，檔案是『{item_type_label}』。"
+        "商品型態建立後不能改"
+    ),
+    "bundle_lines_pending": (
+        "組合商品 {value} 匯入後還沒有組成，請接著用『組合商品組成』範本匯入它的單品；"
+        "設定組成之前不能開單據"
+    ),
+    # 組合商品組成
+    "bundle_missing": (
+        "『組合商品編號』{value} 不是系統裡的組合商品。請先在商品範本把它的『商品型態』"
+        "填成組合商品並確認匯入"
+    ),
+    "component_missing": "『單品編號』{value} 不在系統裡，請先匯入這項商品",
+    "component_invalid": (
+        "單品 {value} 是『{item_type_label}』，不能當組成：組成只能是有庫存的單品"
+    ),
+    "bundle_mixed_tax": (
+        "單品 {value} 的稅別是『{component_tax}』，和組合商品 {bundle_code} 的『{bundle_tax}』"
+        "不同。組合商品的組成必須是同一種稅別"
+    ),
+    "qty_invalid": "『每組數量』是『{value}』，要大於 0，最多 4 位小數",
+    "quantity_fraction": "單品 {component_code} 的數量不能有小數，『每組數量』是『{value}』",
+    "bundle_too_many_lines": "組合商品 {value} 的組成超過 {max} 個單品",
+    "bundle_lines_exist": (
+        "組合商品 {value} 已經有組成，會依匯入選項「略過」或「用檔案內容整份取代」"
+    ),
+    "bundle_group_invalid": (
+        "組合商品 {value} 的第 {other_row} 列有問題。同一個組合商品的組成要一起匯入，請先修正那一列"
+    ),
+    # 客戶、供應商
+    "tax_id_invalid": "『統一編號』{value} 不是 8 位數字，請對照發票或經濟部商工登記資料再填一次。",
+    "tax_id_duplicate_in_file": (
+        "『統一編號』{value} 和第 {other_row} 列重複。一個統一編號只能對應一個{party_label}，"
+        "請刪掉其中一列"
+    ),
+    "tax_id_taken": (
+        "『統一編號』{value} 已經屬於{party_label} {other_code}。如果是同一個{party_label}，"
+        "請把『{code_label}』改成 {other_code}"
+    ),
+    "possible_duplicate": (
+        "可能和{party_label} {other_codes} 是同一位（電子郵件或電話相同）。"
+        "系統不會合併，確認是不同的對象就可以匯入"
+    ),
+    "bank_account_invalid": (
+        "『銀行代號』要 3 位數字、『銀行帳號』要 6 到 16 位數字，兩個要一起填"
+    ),
+    "bank_account_taken": (
+        "這個銀行帳號已經登記在供應商 {other_code}，同一個帳號只能屬於一個往來對象"
+    ),
+    "bank_account_duplicate_in_file": (
+        "這個銀行帳號和第 {other_row} 列相同，同一個帳號只能屬於一個往來對象"
+    ),
+    "terms_days_invalid": "『月結天數』是『{value}』，要填 0 到 180 的整數",
+    "payment_terms_invalid": "條件是現結時不能填月結天數；要月結請把條件改成「月結」",
+    # 會員（手機是個資：句子不帶手機號碼）
+    "phone_invalid": "『手機』要有數字",
+    "email_invalid": "『電子郵件』格式不正確，要有 @",
+    "phone_duplicate_in_file": (
+        "『手機』和第 {other_row} 列相同。一支手機只能登記給一位會員，請刪掉其中一列"
+    ),
+    "phone_taken": "『手機』已經登記給會員 {other_no}{hint}",
 }
+
+# `phone_taken` 的後半句：已存在（以手機比對到同一位會員）或錯誤（會員編號不同）
+PHONE_TAKEN_EXISTING = "，視為同一位會員，會依匯入選項「略過」或「用檔案內容更新」"
+PHONE_TAKEN_ERROR = (
+    "。如果是同一位，請把『會員編號』改成 {other_no} 或清空；不是同一位的話請清空手機"
+)
 
 
 def warehouses_text(rows: list[tuple[str, str]]) -> str:
