@@ -82,6 +82,11 @@ READ_ONLY_REQUIRED: tuple[str, ...] = (
     "pii.reveal",
     "diagnostics.generate",
     "channel_order.mask_pii",
+    # 會計年度封存包的匯出（取回資料）
+    "archive.export_all",
+    # 只減少存取權（離職同仁、未接受的邀請），與安全有關
+    "company.member_remove",
+    "company.invitation_revoke",
 )
 
 LIMITS_KEY = "limits"
@@ -232,7 +237,6 @@ def _hit_rate(ctx: CommandContext, limit: int) -> None:
 
 def check_command(
     ctx: CommandContext,
-    action: str,
     cmd: Command,
     owner_module: str | None,
     *,
@@ -306,6 +310,12 @@ def check_seats(
 
 def required_read_only(action: str) -> bool:
     return any(fnmatchcase(action, pattern) for pattern in READ_ONLY_REQUIRED)
+
+
+def unmatched_patterns(commands: Iterable[tuple[str, Command]]) -> list[str]:
+    """還沒有任何已登記命令符合的樣式（之後的子專案才會登記的命令，例如 `billing.*`）。"""
+    actions = [cmd.action for _, cmd in commands]
+    return [p for p in READ_ONLY_REQUIRED if not any(fnmatchcase(a, p) for a in actions)]
 
 
 def validate_read_only(commands: Iterable[tuple[str, Command]]) -> list[str]:

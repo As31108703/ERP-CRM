@@ -477,18 +477,20 @@ def _precheck_access(
     company_id: uuid.UUID,
     action: str,
     module: str | None,
+    *,
+    limits_check: bool = True,
 ) -> None:
     """`before_lock` 之前的唯讀檢查（不加鎖）：成員資格（不是成員 404 company_missing）、
     命令權限（403 permission_denied）、方案（唯讀與方案模組，不計速率）與模組閘（403
-    module_disabled）。鎖內照常重新檢查。"""
+    module_disabled）。鎖內照常重新檢查。重送（`limits_check=False`）不做方案檢查：重送不寫入
+    任何資料，鎖內直接回原本的結果（preflight R-3）。"""
     with Session(request.app.state.engine, expire_on_commit=False) as db:
         try:
             ctx = company_context(db, settings, account, auth_session, company_id, lock=False)
             command = commands.get(action)
             permissions.check(ctx, command.permission)
-            limits.check_command(
-                ctx, action, command, _plan_module(action, module), count_rate=False
-            )
+            if limits_check:
+                limits.check_command(ctx, command, _plan_module(action, module), count_rate=False)
             module_gate(ctx.require_workspace(), module)
         finally:
             db.rollback()
@@ -706,13 +708,24 @@ class CommandPipeline:
         company_id = company_header(request)
         # 鎖外的準備工作（例如解析上傳檔），不佔公司列鎖；先確認成員、權限與模組閘
         if before_lock is not None:
-            _precheck_access(request, settings, account, auth_session, company_id, action, module)
+            # 重送（已有同一個 Idempotency-Key 的收據）時鎖內直接回原本的結果，不必做準備工作，
+            # 也不做方案檢查（唯讀或降級之後重送照樣拿到原本的結果）
+            replay = _has_receipt(request, auth_session, company_id)
+            _precheck_access(
+                request,
+                settings,
+                account,
+                auth_session,
+                company_id,
+                action,
+                module,
+                limits_check=not replay,
+            )
             # 準備工作可能呼叫外部服務（例如加值中心）：沒有合格的 Idempotency-Key 時先擋下，
             # 不讓一個鎖內才會被拒絕（422 key_required）的請求在外部留下結果
             key = request.headers.get("idempotency-key", "")
             ensure(_KEY_RE.fullmatch(key) is not None, 422, "key_required", "請提供操作識別")
-            # 重送（已有同一個 Idempotency-Key 的收據）時鎖內直接回原本的結果，不必做準備工作
-            if not _has_receipt(request, auth_session, company_id):
+            if not replay:
                 before_lock(company_id)
         with (
             retry_on_lock_conflict(),
@@ -751,7 +764,7 @@ class CommandPipeline:
                         "warnings": [],
                     }
                 # 方案檢查（唯讀、方案模組、公司寫入速率），重送不檢查（不寫入任何資料）
-                limits.check_command(ctx, action, command, _plan_module(action, module))
+                limits.check_command(ctx, command, _plan_module(action, module))
                 module_gate(workspace, module)
                 # 11：業務邏輯；稽核紀錄從這裡開始記下資料列的變動
                 expected = workspace.seq
@@ -1125,7 +1138,7 @@ def run_system(
             )
             production_limits(ctx)
             # 方案檢查：唯讀與方案模組（系統身分不計公司寫入速率；保存期限的義務不檢查方案模組）
-            limits.check_command(ctx, action, command, None if command.module_exempt else owner)
+            limits.check_command(ctx, command, None if command.module_exempt else owner)
             if not command.module_exempt:
                 module_gate(workspace, owner)
             expected = workspace.seq
@@ -1340,7 +1353,7 @@ def run_api_key(
             ctx = _api_key_context(db, settings, workspace, key_row, now, session_row)
             if production:
                 owner = commands.module_of(action)
-                limits.check_command(ctx, action, commands.get(action), owner)
+                limits.check_command(ctx, commands.get(action), owner)
                 module_gate(workspace, owner)
             expected = workspace.seq
             if production:

@@ -4,7 +4,7 @@ import dataclasses
 import re
 import uuid
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -21,7 +21,7 @@ from tests.erp.developer.helpers import DevUser
 from tests.erp.helpers import BOMS, ITEMS, WORK_ORDERS, add_member
 from tests.erp.system_helpers import emit_handler
 from tests.job_helpers import run_due_once
-from tests.launch.helpers import LaunchUser
+from tests.launch.helpers import LaunchUser, set_limits
 from tests.prod_helpers import CLOUD_MAIL, COMPANY, CUSTOMERS, SITE, TAX_IDS, error
 
 TRIAL_MESSAGE = "試用已結束，目前只能查詢與匯出。請老闆到『方案與帳單』選擇方案"
@@ -34,25 +34,32 @@ EMIT_ALLOWED = "test_launch.emit"
 TOUCH = "test_launch.touch"
 JOB_KIND = "test_launch.job"
 CONSUMER = "test_launch.consumer"
-commands.register_production(
-    "inventory",
-    Command(
-        ALLOWED_HTTP,
-        "inventory:write",
-        "update",
-        label="測試：唯讀放行",
-        allowed_when_read_only=True,
-    ),
-    Command(
-        EMIT_ALLOWED,
-        "inventory:write",
-        "system",
-        allow_system=True,
-        allowed_when_read_only=True,
-        label="測試：唯讀時寫入事件",
-    ),
-    Command(TOUCH, "inventory:write", "system", allow_system=True, label="測試：唯讀時被擋"),
-)
+
+
+@pytest.fixture(autouse=True)
+def _launch_commands(monkeypatch: pytest.MonkeyPatch) -> None:
+    """測試命令只在這個模組的測試期間登記（測試後還原命令表，不影響其他測試）。"""
+    monkeypatch.setattr(commands, "_COMMANDS", dict(commands._COMMANDS))
+    monkeypatch.setattr(commands, "_PRODUCTION_ACTIONS", set(commands._PRODUCTION_ACTIONS))
+    commands.register_production(
+        "inventory",
+        Command(
+            ALLOWED_HTTP,
+            "inventory:write",
+            "update",
+            label="測試：唯讀放行",
+            allowed_when_read_only=True,
+        ),
+        Command(
+            EMIT_ALLOWED,
+            "inventory:write",
+            "system",
+            allow_system=True,
+            allowed_when_read_only=True,
+            label="測試：唯讀時寫入事件",
+        ),
+        Command(TOUCH, "inventory:write", "system", allow_system=True, label="測試：唯讀時被擋"),
+    )
 
 
 def _noop(_ctx: CommandContext, _payload: dict[str, Any]) -> str | None:
@@ -548,3 +555,100 @@ def _workspace(user: LaunchUser) -> Any:
         found = db.get(WorkspaceRow, _company(user))
         assert found is not None
         return found
+
+
+# --- 修正第 1 輪 -----------------------------------------------------------------------
+
+
+def test_offboarding_and_export_allowed_while_read_only(
+    owner: LaunchUser, erp_app: TestClient, prod_engine: Engine, outbox: list[dict[str, str]]
+) -> None:
+    """移除成員、作廢邀請（只減少存取權）與會計封存包匯出（取回資料）在唯讀時放行；
+    新的邀請照樣被擋。"""
+    company = owner.ready()
+    leaver = LaunchUser(erp_app.app, prod_engine, "leaver@example.com")
+    add_member(prod_engine, leaver, company, "sales")
+    res = owner.post(f"{COMPANY}/members/invite", {"email": "p@example.com", "roles": ["sales"]})
+    assert res.status_code == 200, res.text
+    invitation = res.json()["result"]
+
+    owner.set_limits(write_allowed=False, read_only_reason="cancelled")
+    res = owner.post(f"{COMPANY}/members/invite", {"email": "q@example.com", "roles": ["sales"]})
+    assert error(res) == (403, "read_only")
+    res = owner.send("DELETE", f"{COMPANY}/invitations/{invitation}")
+    assert res.status_code == 200, res.text
+    res = owner.send("DELETE", f"{COMPANY}/members/{leaver.account_id}")
+    assert res.status_code == 200, res.text
+    assert leaver.get(COMPANY).status_code == 404
+
+    for action in ("archive.export_all", "company.member_remove", "company.invitation_revoke"):
+        assert commands.get(action).allowed_when_read_only, action
+        assert limits.required_read_only(action), action
+
+
+def test_unmatched_patterns_listed_not_fatal(prod_settings: Settings) -> None:
+    unmatched = limits.unmatched_patterns(commands.all_commands())
+    # 之後的子專案才登記的命令：只列出，不擋啟動
+    assert "billing.choose_plan" in unmatched
+    assert "posting.post_event" not in unmatched
+    commands.validate_all(prod_settings)
+
+
+def test_platform_job_skips_read_only_company(
+    erp_app: TestClient,
+    prod_engine: Engine,
+    prod_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """平台層工作（`company_id` 為空）逐公司處理：唯讀的公司照樣拋 403、由工作略過，後面的
+    公司照常產生；工作完成（done），不會延後也不會堆積（修正第 1 輪 C-1）。"""
+    from src.modules.erp import jobs as erp_jobs
+    from tests.erp.accounting.helpers import AccUser
+    from tests.erp.accounting.year_helpers import RECURRING, pin
+
+    nov20 = datetime(2026, 11, 20, 2, 0, tzinfo=UTC)
+    dec5 = datetime(2026, 12, 4, 23, 0, tzinfo=UTC)  # 台北 12/05 07:00
+    pin(monkeypatch, nov20)
+    companies: list[str] = []
+    for index, email in enumerate(("a@example.com", "b@example.com")):
+        user = AccUser(erp_app.app, prod_engine, email)
+        companies.append(user.ready_books(tax_id=TAX_IDS[index]))
+        user.set_opening("2026-10-01")
+        source = user.post_voucher(
+            "2026-11-05", [("depreciation", 1000, 0), ("1432", 0, 1000)], "每月提列折舊"
+        )
+        body = {"from_voucher_id": source, "name": "每月折舊", "day_of_month": 5}
+        user.ok(user.post(RECURRING, body))
+    # 到期清單依公司 id 排序：讓排在前面的那家唯讀
+    first, second = sorted(companies)
+    set_limits(first, write_allowed=False, read_only_reason="cancelled")
+
+    pin(monkeypatch, dec5)
+
+    def drafts(company: str) -> int:
+        return int(
+            _scalar(
+                prod_engine,
+                "SELECT count(*) FROM acc_voucher"
+                " WHERE company_id = :c AND source_kind = 'recurring'",
+                c=company,
+            )
+        )
+
+    for _ in range(2):
+        with Session(prod_engine) as db:
+            jobs.insert_job(db, erp_jobs.RECURRING_KIND, {}, company_id=None)
+            db.commit()
+        assert jobs.run_once(prod_engine, prod_settings, kind=erp_jobs.RECURRING_KIND) == 1
+    assert drafts(first) == 0
+    assert drafts(second) == 1
+    failure = _scalar(
+        prod_engine, "SELECT last_failure FROM acc_recurring WHERE company_id = :c", c=first
+    )
+    assert "read_only" in failure
+    statuses = _scalar(
+        prod_engine,
+        "SELECT array_agg(status ORDER BY id) FROM bg_job WHERE kind = :k",
+        k=erp_jobs.RECURRING_KIND,
+    )
+    assert statuses == ["done", "done"]

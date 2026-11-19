@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from fastapi import Request
+from loguru import logger
 
 from src.config.settings import Settings
 from src.core.problem import Problem
@@ -148,6 +149,10 @@ def validate_all(settings: Settings) -> None:
         from src.platform import limits
 
         errors.extend(limits.validate_read_only(all_commands()))
+        # 還沒有命令符合的樣式只記下（之後的子專案才登記），不擋啟動
+        unmatched = limits.unmatched_patterns(all_commands())
+        if unmatched:
+            logger.info("唯讀放行清單中尚未有命令符合的樣式：{}", "、".join(unmatched))
     if errors:
         raise ValueError("命令表檢查失敗：" + "；".join(errors))
 

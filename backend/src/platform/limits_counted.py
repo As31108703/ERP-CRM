@@ -6,7 +6,9 @@
 - 集合名稱：資料表名稱；同一張表以 `collection` 欄位區分集合時（crm 的通用紀錄）是
   `"{資料表}.{collection}"`（`collection_key`）。
 - `before_flush` 監聽器把 `Session.new` 的集合名稱記進 `db.info["inserted"]`；只有本次命令
-  新增了該集合的列時才計數（修改既有資料不受上限影響）。
+  新增了該集合的列時才計數（修改既有資料不受上限影響）。只看 ORM 新增的物件：以 Core 語句
+  （`insert(...)`／`pg_insert(...)`）直接寫入的列不會被記下，該次命令也就不檢查那個集合
+  （例如託外加工自動建立的協力廠倉庫 `manufacturing/subcontract.py`）。
 - `check_plan_records(ctx)`：命令管線在 handler 之後、一致性檢查之前呼叫。有方案或授權來源、
   `record_limit` 不是 None，且新增的集合筆數超過上限時 403 `plan_record_limit`。沒有來源時
   不做事（沿用地基的 422 `record_limit`，見 `records.record_limit`）。

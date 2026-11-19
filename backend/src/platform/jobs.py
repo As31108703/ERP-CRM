@@ -151,8 +151,9 @@ class JobContext:
         `job.company_id` 有值而 `company_id` 不同時拋 RuntimeError。平台層工作
         （`company_id` 為空，例如排程）可以指定任何公司。
 
-        公司唯讀而命令沒有宣告 `allowed_when_read_only`（403 read_only）時拋 `Deferred`：
-        工作改回 `queued`、1 小時後再試，不計執行次數。"""
+        公司唯讀而命令沒有宣告 `allowed_when_read_only`（403 read_only）時：公司的工作拋
+        `Deferred`（改回 `queued`、1 小時後再試，不計執行次數）；平台層工作照樣拋出 403，
+        由工作自己的逐公司錯誤處理略過那家公司。"""
         if self.job.company_id is not None and company_id != self.job.company_id:
             raise RuntimeError("背景工作只能寫入它所屬的公司")
         from src.platform import pipeline
@@ -169,8 +170,11 @@ class JobContext:
                 on_behalf_of_account_id=on_behalf_of_account_id,
             )
         except Exception as exc:
-            # 公司唯讀：工作延後 1 小時再試，不計失敗次數（計畫裁定 9）
-            if is_read_only(exc):
+            # 公司唯讀：公司的工作延後 1 小時再試，不計失敗次數（計畫裁定 9）。平台層工作
+            # （`company_id` 為空，例如每日定期傳票、通路輪詢）逐公司處理，照樣拋出原本的 403，
+            # 讓它們的逐公司錯誤處理略過這家公司、繼續處理其他公司（延後整個工作會擋住後面的
+            # 公司，每個排程時間也會再堆一筆延後的工作）
+            if is_read_only(exc) and self.job.company_id is not None:
                 raise Deferred(READ_ONLY_DEFER) from None
             raise
 

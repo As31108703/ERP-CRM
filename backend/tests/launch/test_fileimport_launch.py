@@ -849,3 +849,31 @@ def test_background_commit_deferred_while_read_only(
     assert _run_jobs(erp_app) == 1
     assert _batch(owner, batch_id)["status"] == "committed"
     assert _items(prod_engine) == 2
+
+
+def test_upload_replay_while_read_only(
+    owner: ErpUser,  # noqa: F811
+    bg_kind: None,
+):
+    """上傳（鎖外先做準備工作的命令）的重送：唯讀或降級之後以同一個 Idempotency-Key 重送，
+    拿到原本的結果（重送不寫入，preflight R-3）；新的上傳照樣被擋（修正第 1 輪 I-1）。"""
+    from tests.launch.helpers import set_limits
+
+    company = owner.ready()
+    body = _body(_csv([["商品編號", "數量"], ["A1", "1"]]), "items.csv")
+    first = owner.post(UPLOAD, body, key="upload-replay-0001")
+    assert first.status_code == 200, first.text
+
+    set_limits(company, write_allowed=False, read_only_reason="trial_expired")
+    again = owner.post(UPLOAD, body, key="upload-replay-0001")
+    assert again.status_code == 200, again.text
+    assert again.json()["replayed"] is True
+    assert again.json()["result"] == first.json()["result"]
+    assert error(owner.post(UPLOAD, body, key="upload-replay-0002")) == (403, "read_only")
+
+    # 降級（方案不含這個模組）之後的重送也一樣
+    set_limits(company, modules=["sales", "crm"])
+    again = owner.post(UPLOAD, body, key="upload-replay-0001")
+    assert again.status_code == 200, again.text
+    assert again.json()["replayed"] is True
+    assert error(owner.post(UPLOAD, body, key="upload-replay-0003")) == (403, "plan_module")
