@@ -20,6 +20,29 @@
 
 未確認的批次保留 `RETENTION`（7 天），過期後視同不存在，由 `purge_expired` 清除
 （排程由 Task 7 登記）。確認匯入後清除原檔（`file_data`），批次與列保留。
+
+子專案 6 的擴充：
+- 上傳的檔案是範本（`Table.template_id`）而種類的 `template_id_prefix` 不是它的前綴時 422
+  `template_kind_mismatch`（說出它是哪一種範本）。
+- 合計列：資料列最後連續幾列 `k.total_row(row)` 為真者，先於必填檢查標為 warning
+  `total_row_skipped` 並預先略過（使用者可以取消略過；之後重新檢查不會再自動略過）。
+- `update_params`：修改上傳參數（`k.params` 重新檢查）並重跑預檢（`params_editable` 的種類）。
+- `allow_partial=False` 的種類不能略過 error 列，也不能帶著 error 列確認。
+- 背景種類（`k.background`）：確認時同樣重跑預檢與檢查，通過後批次 `committing`、排入
+  背景工作 `fileimport.commit`（命令結果是批次 id）。工作以系統身分（代表確認的人）執行
+  `import.{kind}.commit`：重跑預檢（不同時 409 `batch_changed`）、確認的人仍有 `k.permission`
+  （否則 403 `permission_denied`）、呼叫 `k.commit`，成功時同一個交易標為 `committed`；
+  任何 Problem 或 `RowCommitError` 都整批回滾，另開交易標為 `failed` 並記下
+  `commit_error = {code, message, row_no, params}`，工作記為完成（不重試）；429 `rate_limit`
+  照工作的重試規則。`failed` 的批次重新檢查後回到 `checked`，可以再確認。原檔在寫入成功時才清除。
+- 背景寫入整段在 `pipeline.run_system` 的單一交易內，期間一直持有公司列鎖：同一家公司的其他
+  寫入命令都要等它寫完（專案沒有設定 lock_timeout／statement_timeout 的慣例，這裡也不設）。
+  種類的 `commit` 要讓每一列的工作量小（批次查詢、整批寫入），不要每列各做多次查詢。
+- 工作程序在最後一次執行中當掉（租期逾時且次數用完，工作被標成 `dead`，handler 沒機會標 failed）
+  時，批次會停在 `committing`：`committing` 而這個批次已經沒有還會執行的工作（`_LIVE_JOB`）時，
+  `recheck` 視同 `failed` 照常重新檢查；週期工作 `fileimport.commit_sweep`（每 10 分鐘）也把
+  這種批次標成 `failed`（`import_commit_aborted`），並放掉舊工作的 dedup_key。
+- `committing` 的批次已經確認，不隨 7 天過期，也不被 `purge_expired` 刪除（`failed` 照舊會過期）。
 """
 
 import base64
@@ -35,13 +58,15 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+from loguru import logger
 from sqlalchemy import delete, insert, update
+from sqlalchemy import text as sql_text
 from sqlmodel import Session, col, select
 
-from src.core import xlsx_text
+from src.core import clock, xlsx_text
 from src.core.problem import Problem, ensure
 from src.modules.auth.entity import AccountRow
-from src.platform import audit
+from src.platform import audit, jobs, permissions
 from src.platform.context import CommandContext
 from src.platform.fileimport import reader
 from src.platform.fileimport.entity import ImpBatchRow, ImpFormatRow, ImpRowRow
@@ -52,13 +77,19 @@ from src.platform.fileimport.header import (
     normalize_header,
 )
 from src.platform.fileimport.kinds import (
+    COMMIT_VERB,
     FRAMEWORK_MESSAGES,
     LEVELS,
     TARGET_KIND,
     CommitResult,
     ImportKind,
     NormalizedRow,
+    RowCommitError,
+    action,
+    get_kind,
     message,
+    retained_kinds,
+    template_owner,
 )
 from src.platform.fileimport.values import parse_date, parse_number
 
@@ -72,7 +103,20 @@ _MAX_BASE64 = (reader.MAX_FILE_BYTES + 2) // 3 * 4
 
 NEEDS_MAPPING = "needs_mapping"
 CHECKED = "checked"
+COMMITTING = "committing"
 COMMITTED = "committed"
+FAILED = "failed"
+TOTAL_ROW = "total_row_skipped"
+# 背景寫入的工作種類與次數上限（只有 429 rate_limit 與非預期的錯誤會重試）
+COMMIT_JOB = "fileimport.commit"
+COMMIT_ATTEMPTS = 3
+# 停在 committing、又沒有工作會再執行的批次：週期清理（與 channels.import_sweep 相同的做法）
+SWEEP_JOB = "fileimport.commit_sweep"
+SWEEP_EVERY = timedelta(minutes=10)
+# 確認後至少等一個租期才清理（確認與排入工作在同一個交易，這只是保險）
+SWEEP_AFTER = jobs.LEASE
+ABORTED = "import_commit_aborted"
+ABORTED_MESSAGE = "背景寫入中斷了（工作程序沒有完成這批資料），請重新檢查後再確認一次"
 
 
 def _payload_invalid(message: str = "參數不符") -> Problem:
@@ -263,7 +307,16 @@ def _normalize_row(
             code = "date_invalid" if value is None else None
         elif f.type == "enum":
             norm = normalize_header(text)
-            value = next((v for v in f.enum_values if normalize_header(v) == norm), None)
+            # 列舉值本身或它唯一宣告的名稱（機械規則：一個值一個名稱，不是別名表）
+            labels_of = f.enum_labels or f.enum_values
+            value = next(
+                (
+                    v
+                    for v, name in zip(f.enum_values, labels_of, strict=True)
+                    if norm in (normalize_header(v), normalize_header(name))
+                ),
+                None,
+            )
             value = value or enum_values.get(f.key, {}).get(norm)
             code = "enum_unmapped" if value is None else None
         else:
@@ -274,17 +327,33 @@ def _normalize_row(
     return values, problem
 
 
+def _total_rows(k: ImportKind, normalized: list[tuple[DataRow, dict[str, Any], Any]]) -> set[int]:
+    """資料列最後連續幾列 `k.total_row` 為真的列號（種類沒有宣告時為空）。"""
+    if k.total_row is None:
+        return set()
+    out: set[int] = set()
+    for d, values, _problem in reversed(normalized):
+        if not k.total_row(NormalizedRow(d.row_no, values, d.raw)):
+            break
+        out.add(d.row_no)
+    return out
+
+
 def _evaluate(
     ctx: CommandContext, k: ImportKind, batch: ImpBatchRow, data: list[DataRow]
 ) -> list[_Evaluated]:
     out: list[_Evaluated] = []
     clean: list[NormalizedRow] = []
     labels = k.labels(batch.params)
-    for d in data:
-        values, problem = _normalize_row(
-            k, batch.mapping, batch.enum_values, d.raw, d.numeric, labels
-        )
-        if problem is None:
+    normalized = [
+        (d, *_normalize_row(k, batch.mapping, batch.enum_values, d.raw, d.numeric, labels))
+        for d in data
+    ]
+    totals = _total_rows(k, normalized)
+    for d, values, problem in normalized:
+        if d.row_no in totals:
+            out.append(_Evaluated(d.row_no, d.raw, d.numeric, values, "warning", TOTAL_ROW, {}))
+        elif problem is None:
             clean.append(NormalizedRow(d.row_no, values, d.raw))
             out.append(_Evaluated(d.row_no, d.raw, d.numeric, values, "ok", None, {}))
         else:
@@ -341,15 +410,22 @@ def _run(
     k: ImportKind,
     batch: ImpBatchRow,
     data: list[DataRow],
-    skipped: set[int],
+    stored: list[ImpRowRow] | None = None,
 ) -> None:
-    """依目前的對應重跑預檢並存下結果；還有必填欄位沒有對應時不跑預檢（等級為空）。"""
+    """依目前的對應重跑預檢並存下結果；還有必填欄位沒有對應時不跑預檢（等級為空）。
+    `stored` 是這批原本的列：保留仍存在的列的略過設定；新出現的合計列自動略過（原本就是
+    合計列、使用者取消了略過的不再略過）。"""
+    before = stored or []
+    skipped = {r.row_no for r in before if r.skipped}
+    known_total = {r.row_no for r in before if r.code == TOTAL_ROW}
     if unmapped_required(k, batch.mapping):
         batch.status = NEEDS_MAPPING
         evaluated = _unchecked(data)
     else:
         batch.status = CHECKED
         evaluated = _evaluate(ctx, k, batch, data)
+    skipped |= {e.row_no for e in evaluated if e.code == TOTAL_ROW} - known_total
+    batch.commit_error = None
     batch.updated_at = ctx.now
     ctx.db.add(batch)
     ctx.db.flush()
@@ -377,7 +453,8 @@ def _summary(levels: Iterable[tuple[str | None, bool]]) -> dict[str, int]:
 
 
 def _expired(batch: ImpBatchRow, now: datetime) -> bool:
-    return batch.status != COMMITTED and batch.created_at + RETENTION <= now
+    """未確認、上傳超過 7 天。已確認（committed、committing）的批次不過期。"""
+    return batch.status not in (COMMITTED, COMMITTING) and batch.created_at + RETENTION <= now
 
 
 def owned_batch(ctx: CommandContext, k: ImportKind, batch_id: uuid.UUID) -> ImpBatchRow:
@@ -394,6 +471,24 @@ def owned_batch(ctx: CommandContext, k: ImportKind, batch_id: uuid.UUID) -> ImpB
 def _require_open(batch: ImpBatchRow) -> None:
     if batch.status == COMMITTED:
         raise Problem(409, "import_committed", "這批資料已經匯入，不能再修改或重複匯入")
+    if batch.status == COMMITTING:
+        raise Problem(409, "import_committing", "這批資料正在背景寫入，請等寫入完成或失敗後再操作")
+
+
+def _template_mismatch(k: ImportKind, template_id: str | None) -> None:
+    """檔案是範本而不是這個種類的範本時 422 `template_kind_mismatch`；名稱取自前綴相符的
+    種類（`get_kind(...).label`），找不到時只說不是這一步的範本。"""
+    if template_id is None:
+        return
+    if k.template_id_prefix is not None and template_id.startswith(k.template_id_prefix):
+        return
+    owner = template_owner(template_id)
+    sentence = (
+        f"這是「{owner.label}」的範本，請到對應的步驟上傳"
+        if owner is not None
+        else "這不是這一步的範本"
+    )
+    raise Problem(422, "template_kind_mismatch", sentence)
 
 
 def clean_file_name(value: Any) -> str:
@@ -460,6 +555,7 @@ def prepare_upload(k: ImportKind, body: dict[str, Any]) -> PreparedUpload:
     if not isinstance(raw_params, dict):
         raise _payload_invalid()
     table = _read(k, data, file_name)
+    _template_mismatch(k, table.template_id)
     _check_rows(k, _data_rows(table, find_header_row(table.rows)))
     return PreparedUpload(file_name, data, hashlib.sha256(data).hexdigest(), table, raw_params)
 
@@ -495,10 +591,11 @@ def upload(ctx: CommandContext, k: ImportKind, prepared: PreparedUpload) -> str:
         created_by=ctx.account.id if ctx.account is not None else None,
         created_at=ctx.now,
         updated_at=ctx.now,
+        template_id=table.template_id,
     )
     ctx.db.add(batch)
     ctx.db.flush()
-    _run(ctx, k, batch, data_rows, set())
+    _run(ctx, k, batch, data_rows)
     audit.note(ctx, target_kind=TARGET_KIND, target_id=str(batch.id))
     return str(batch.id)
 
@@ -575,12 +672,12 @@ def apply_mapping(
     fmt.updated_at = ctx.now
     ctx.db.add(fmt)
 
-    skipped = {r.row_no for r in _stored_rows(ctx.db, batch.id) if r.skipped}
+    stored = _stored_rows(ctx.db, batch.id)
     batch.header_row = header_row
     batch.headers = list(table.rows[header_row])
     batch.mapping = mapping
     batch.enum_values = merged
-    _run(ctx, k, batch, data_rows, skipped)
+    _run(ctx, k, batch, data_rows, stored)
     audit.note(ctx, target_kind=TARGET_KIND, target_id=str(batch.id))
     return str(batch.id)
 
@@ -593,8 +690,12 @@ def skip_rows(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow, body: dict
     if not isinstance(rows, list) or not isinstance(skip, bool) or len(rows) > k.max_rows:
         raise _payload_invalid()
     wanted = {_int(n) for n in rows}
-    existing = {r.row_no for r in _stored_rows(ctx.db, batch.id)}
+    stored = _stored_rows(ctx.db, batch.id)
+    existing = {r.row_no for r in stored}
     ensure(wanted <= existing, 422, "payload_invalid", "列號不在這批資料內")
+    if skip and not k.allow_partial:
+        if any(r.level == "error" for r in stored if r.row_no in wanted):
+            raise _partial_disallowed()
     if wanted:
         ctx.db.execute(
             update(ImpRowRow)
@@ -618,19 +719,40 @@ def _rerun(
 
 
 def recheck(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> str:
-    """依目前的資料重跑預檢並存下結果。"""
+    """依目前的資料重跑預檢並存下結果（背景寫入失敗的批次因此回到 `checked`）。
+    `committing` 而已經沒有工作會再執行的批次（工作程序中斷）視同 `failed`。"""
+    if batch.status == COMMITTING and _abandoned(ctx.db, batch.id, ctx.now):
+        _release_dedup(ctx.db, batch.id)
+        batch.status = FAILED
     _require_open(batch)
     stored = _stored_rows(ctx.db, batch.id)
-    _run(ctx, k, batch, _stored_data(stored), {r.row_no for r in stored if r.skipped})
+    _run(ctx, k, batch, _stored_data(stored), stored)
     audit.note(ctx, target_kind=TARGET_KIND, target_id=str(batch.id))
     return str(batch.id)
 
 
-def confirm(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> str:
-    """重跑預檢：結果與上次不同 409 `batch_changed`（detail 帶新的摘要，請先重新檢查）；
-    仍有沒有略過的 error 列 409 `import_unresolved`。通過後呼叫種類的 `commit`，命令結果
-    是它的回傳值。"""
+def update_params(
+    ctx: CommandContext, k: ImportKind, batch: ImpBatchRow, body: dict[str, Any]
+) -> str:
+    """`{params}`：以種類的 `params` 重新檢查後存回批次並重跑預檢（`params_editable` 的種類）。"""
     _require_open(batch)
+    ensure(set(body) == {"params"}, 422, "payload_invalid", "參數不符")
+    if not isinstance(body["params"], dict):
+        raise _payload_invalid()
+    batch.params = _jsonable(k.params(ctx, body["params"]))
+    stored = _stored_rows(ctx.db, batch.id)
+    _run(ctx, k, batch, _stored_data(stored), stored)
+    audit.note(ctx, target_kind=TARGET_KIND, target_id=str(batch.id))
+    return str(batch.id)
+
+
+def _partial_disallowed() -> Problem:
+    return Problem(409, "import_unresolved", "這一類資料不能只匯入部分列，請修正檔案後重新上傳")
+
+
+def _verified_rows(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> list[ImpRowRow]:
+    """確認前的檢查（確認命令與背景寫入共用）：重跑預檢與上次相同、沒有未略過的 error 列
+    （`allow_partial=False` 的種類連略過的 error 列也不行）。回傳要寫入的列。"""
     if batch.status == NEEDS_MAPPING:
         raise Problem(409, "import_needs_mapping", "還有必填欄位沒有對應到檔案的欄，請先設定欄位")
     stored, fresh = _rerun(ctx, k, batch)
@@ -652,21 +774,202 @@ def confirm(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> str:
             "還有有問題的列，請修正檔案後重新上傳，或略過這些列",
             detail={"rows": unresolved},
         )
-    audit.note(ctx, target_kind=TARGET_KIND, target_id=str(batch.id))
-    rows = [r for r in stored if not r.skipped and r.level != "error"]
+    if not k.allow_partial and any(r.level == "error" for r in stored):
+        raise _partial_disallowed()
+    return [r for r in stored if not r.skipped and r.level != "error"]
+
+
+def _write(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow, rows: list[ImpRowRow]) -> str:
+    """呼叫種類的 `commit` 並把批次標為 committed（清除原檔）。"""
     outcome = k.commit(ctx, batch, rows)
     if isinstance(outcome, CommitResult):
         result, batch.result = outcome.result_id, _jsonable(outcome.data)
     else:
         result = outcome
     batch.status = COMMITTED
-    batch.committed_by = ctx.account.id if ctx.account is not None else None
     batch.committed_at = ctx.now
     batch.commit_result = result
+    batch.commit_error = None
     batch.file_data = None
     batch.updated_at = ctx.now
     ctx.db.add(batch)
     return result
+
+
+def confirm(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> str:
+    """重跑預檢：結果與上次不同 409 `batch_changed`（detail 帶新的摘要，請先重新檢查）；
+    仍有沒有略過的 error 列 409 `import_unresolved`。通過後呼叫種類的 `commit`，命令結果
+    是它的回傳值。背景種類改為標成 `committing` 並排入 `fileimport.commit`，命令結果是批次 id。"""
+    _require_open(batch)
+    if batch.status == FAILED:
+        raise Problem(409, "import_failed", "上次背景寫入沒有成功，請先重新檢查這批資料後再確認")
+    rows = _verified_rows(ctx, k, batch)
+    audit.note(ctx, target_kind=TARGET_KIND, target_id=str(batch.id))
+    batch.committed_by = ctx.account.id if ctx.account is not None else None
+    if not k.background:
+        return _write(ctx, k, batch, rows)
+    batch.status = COMMITTING
+    batch.commit_error = None
+    batch.updated_at = ctx.now
+    ctx.db.add(batch)
+    job = jobs.enqueue(ctx, COMMIT_JOB, {"batch_id": str(batch.id)}, dedup_key=f"commit:{batch.id}")
+    if job is None:  # 失敗的工作會放掉 dedup_key（`_mark_failed`），不應該發生
+        raise RuntimeError("匯入批次的背景寫入工作已經存在")
+    return str(batch.id)
+
+
+# --- 背景寫入 --------------------------------------------------------------------------
+
+
+def _background_commit(
+    ctx: CommandContext, k: ImportKind, batch_id: uuid.UUID, by: uuid.UUID | None
+) -> str:
+    """系統命令 `import.{kind}.commit` 的 handler：重跑預檢、確認的人仍有權限、寫入。"""
+    batch = ctx.db.get(ImpBatchRow, batch_id, populate_existing=True)
+    if batch is None or batch.status != COMMITTING:
+        raise Problem(409, "import_committed", "這批資料已經不是等待寫入的狀態")
+    rows = _verified_rows(ctx, k, batch)
+    denied = Problem(403, "permission_denied", "確認匯入的人已經沒有這項操作的權限")
+    if by is None:
+        raise denied
+    try:
+        roles, _firm = permissions.effective_roles(
+            ctx.db, by, batch.company_id, deployment=ctx.settings.app.deployment
+        )
+    except Problem:
+        raise denied from None
+    if not permissions.has(roles, k.permission):
+        raise denied
+    audit.note(ctx, target_kind=TARGET_KIND, target_id=str(batch.id))
+    return _write(ctx, k, batch, rows)
+
+
+def _mark_failed(
+    job: jobs.JobContext, batch_id: uuid.UUID, problem: Problem, row_no: int | None
+) -> None:
+    """另開交易：批次標為 failed 並記下原因；放掉工作的 dedup_key，讓重新確認可以再排入。"""
+    error = {
+        "code": problem.code,
+        "message": problem.message,
+        "row_no": row_no,
+        "params": _jsonable(dict(problem.detail or {})),
+    }
+    with Session(job.engine) as db:
+        db.execute(
+            update(ImpBatchRow)
+            .where(col(ImpBatchRow.id) == batch_id, col(ImpBatchRow.status) == COMMITTING)
+            .values(status=FAILED, commit_error=error, updated_at=job.now)
+        )
+        db.execute(
+            update(jobs.JobRow).where(col(jobs.JobRow.id) == job.job.id).values(dedup_key=None)
+        )
+        db.commit()
+
+
+def run_commit_job(job: jobs.JobContext) -> None:
+    """背景工作 `fileimport.commit`（payload `{batch_id}`）。"""
+    batch_id = uuid.UUID(str(job.job.payload["batch_id"]))
+    with Session(job.engine) as db:
+        batch = db.get(ImpBatchRow, batch_id)
+        if batch is None or batch.status != COMMITTING:
+            return
+        company_id, kind, by = batch.company_id, batch.kind, batch.committed_by
+    k = get_kind(kind)
+    if k is None or not k.background:
+        _mark_failed(job, batch_id, Problem(409, "import_kind_missing", "這一類匯入已不提供"), None)
+        return
+    try:
+        job.run_system(
+            company_id=company_id,
+            action=action(k.kind, COMMIT_VERB),
+            handler=lambda ctx, _payload: _background_commit(ctx, k, batch_id, by),
+            payload={"batch_id": str(batch_id)},
+            key=f"import-commit:{batch_id}",
+            on_behalf_of_account_id=by,
+        )
+    except RowCommitError as exc:
+        _mark_failed(job, batch_id, exc.problem, exc.row_no)
+    except Problem as exc:
+        if exc.status == 429 and job.job.attempts < job.job.max_attempts:
+            raise
+        _mark_failed(job, batch_id, exc, None)
+    except Exception:
+        # 非預期的錯誤照工作規則重試；最後一次仍失敗時批次標為 failed（工作記為 dead）
+        if job.job.attempts >= job.job.max_attempts:
+            _mark_failed(
+                job,
+                batch_id,
+                Problem(500, "import_commit_error", "背景寫入時發生錯誤，請重新檢查後再確認一次"),
+                None,
+            )
+        raise
+
+
+# 這個批次還有會執行的背景寫入工作：排隊中、等重試，或執行中而租期未過（租期過了但次數還沒用完
+# 的會被再取走）。租期過了而次數用完的，下一次取工作時就會標成 dead，這裡先視同不會再執行
+_LIVE_JOB = (
+    "EXISTS (SELECT 1 FROM bg_job j WHERE j.kind = :kind "
+    "AND j.payload ->> 'batch_id' = b.id::text "
+    "AND (j.status IN ('queued', 'failed') OR (j.status = 'running' "
+    "AND (j.locked_until >= :now OR j.attempts < j.max_attempts))))"
+)
+_ABANDONED = sql_text(f"SELECT 1 FROM imp_batch b WHERE b.id = :batch AND NOT {_LIVE_JOB}")
+_STALLED = sql_text(
+    "SELECT b.id FROM imp_batch b "
+    f"WHERE b.status = 'committing' AND b.updated_at < :before AND NOT {_LIVE_JOB} "
+    "ORDER BY b.updated_at LIMIT 100"
+)
+_LOCK_STALLED = sql_text(
+    "SELECT b.id FROM imp_batch b "
+    f"WHERE b.id = :batch AND b.status = 'committing' AND NOT {_LIVE_JOB} FOR UPDATE"
+)
+_RELEASE = sql_text("UPDATE bg_job SET dedup_key = NULL WHERE kind = :kind AND dedup_key = :key")
+
+
+def _abandoned(db: Session, batch_id: uuid.UUID, now: datetime) -> bool:
+    found = db.execute(_ABANDONED, {"batch": batch_id, "kind": COMMIT_JOB, "now": now}).first()
+    return found is not None
+
+
+def _release_dedup(db: Session, batch_id: uuid.UUID) -> None:
+    """放掉這個批次舊工作的 dedup_key，重新確認時才排得進新的工作。"""
+    db.execute(_RELEASE, {"kind": COMMIT_JOB, "key": f"commit:{batch_id}"})
+
+
+def sweep_stalled(job: jobs.JobContext) -> int:
+    """把停在 committing、已經沒有工作會再執行的批次標成 failed，回傳處理的批次數。"""
+    now = clock.utcnow()
+    params = {"kind": COMMIT_JOB, "now": now}
+    with Session(job.engine) as db:
+        stalled = list(db.execute(_STALLED, {**params, "before": now - SWEEP_AFTER}).scalars())
+    swept = 0
+    for batch_id in stalled:
+        with Session(job.engine) as db:
+            # 鎖住批次後再確認一次：沒有工作會再動這個批次
+            if db.execute(_LOCK_STALLED, {**params, "batch": batch_id}).first() is None:
+                db.rollback()
+                continue
+            error = {"code": ABORTED, "message": ABORTED_MESSAGE, "row_no": None, "params": {}}
+            db.execute(
+                update(ImpBatchRow)
+                .where(col(ImpBatchRow.id) == batch_id)
+                .values(status=FAILED, commit_error=error, updated_at=now)
+            )
+            _release_dedup(db, batch_id)
+            db.commit()
+        # 只記批次 id
+        logger.warning("fileimport commit {} stalled; marked failed", batch_id)
+        swept += 1
+    return swept
+
+
+def _run_sweep(job: jobs.JobContext) -> None:
+    sweep_stalled(job)
+
+
+jobs.register_kind(COMMIT_JOB, run_commit_job, max_attempts=COMMIT_ATTEMPTS)
+jobs.register_kind(SWEEP_JOB, _run_sweep, max_attempts=3)
+jobs.schedule(SWEEP_JOB, every=SWEEP_EVERY)
 
 
 # --- 讀取 ------------------------------------------------------------------------------
@@ -749,6 +1052,9 @@ def batch_out(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> dict[st
         ),
         "commit_result": batch.commit_result,
         "result": batch.result,
+        "commit_error": batch.commit_error,
+        "allow_partial": k.allow_partial,
+        "template_id": batch.template_id,
         "fields": k.fields_out(batch.params),
         "notices": (
             k.notices(ctx, batch, rows)
@@ -771,7 +1077,8 @@ def problems_file(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> tup
     """原檔的值多一欄「問題說明」：XLSX 另把問題格子標紅，CSV 只加欄（輸出為 UTF-8 BOM）。
     XLSX 以 write_only 活頁簿重新寫出（不以完整模式載入原檔）。
     回傳 (內容, media type, 下載檔名)。"""
-    _require_open(batch)
+    if batch.status == COMMITTED:
+        raise Problem(409, "import_committed", "這批資料已經匯入，不能再修改或重複匯入")
     if batch.file_data is None:
         raise RuntimeError("未確認的匯入批次沒有原檔")
     notes: dict[int, tuple[str, int | None]] = {}
@@ -783,7 +1090,7 @@ def problems_file(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> tup
         notes[r.row_no] = (message(k, r.code, r.params) or r.level or "", column)
     table = reader.read_table(batch.file_data, batch.file_name, extensions=k.extensions)
     header_no = batch.header_row + 1
-    if table.encoding != "xlsx":
+    if table.encoding not in reader.SPREADSHEETS:
         name = _download_name(batch.file_name, "csv")
         width = _width(table.rows)
         buf = io.StringIO()
@@ -794,6 +1101,7 @@ def problems_file(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> tup
             safe = [reader.csv_guard(c) for c in cells]
             writer.writerow([*safe, *[""] * (width - len(cells)), note])
         return buf.getvalue().encode("utf-8-sig"), "text/csv; charset=utf-8", name
+    # .xls 的問題清單也寫成 .xlsx（才能標紅）
     return (
         _problems_xlsx(table, header_no, notes),
         XLSX_MEDIA_TYPE,
@@ -842,6 +1150,8 @@ def _problems_xlsx(
         hidden = wb.create_sheet(reader.TEMPLATE_SHEET)
         hidden.sheet_state = "hidden"
         hidden.append(table.field_keys)
+        if table.template_id is not None:
+            hidden.append([table.template_id])
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
@@ -852,15 +1162,17 @@ def _problems_xlsx(
 
 def purge_expired(db: Session, now: datetime) -> int:
     """刪除未確認、而且上傳超過 7 天的批次（列一併刪除），回傳刪除的批次數。
-    確認超過 7 天的批次只刪除它的列（原始儲存格可能含個資），批次保留給同檔提示用。"""
+    確認超過 7 天的批次只刪除它的列（原始儲存格可能含個資），批次保留給同檔提示用；
+    `retain_rows` 的種類（搬遷資料）保留列，`created_ref` 才能追溯。"""
     committed = select(ImpBatchRow.id).where(
         col(ImpBatchRow.status) == COMMITTED,
         col(ImpBatchRow.committed_at) < now - RETENTION,
+        col(ImpBatchRow.kind).not_in(retained_kinds()),
     )
     db.execute(delete(ImpRowRow).where(col(ImpRowRow.batch_id).in_(committed)))
     result = db.execute(
         delete(ImpBatchRow).where(
-            col(ImpBatchRow.status) != COMMITTED,
+            col(ImpBatchRow.status).not_in((COMMITTED, COMMITTING)),
             col(ImpBatchRow.created_at) < now - RETENTION,
         )
     )
