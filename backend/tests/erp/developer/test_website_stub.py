@@ -30,7 +30,8 @@ def test_verifies_with_path_secret_and_filters():
     assert stub.post("/__stub/secret", json={"path": PATH, "secret": "whsec_a"}).json() == {
         "path": PATH
     }
-    assert "error" in stub.post("/__stub/secret", json={"path": "/x", "secret": "s"}).json()
+    assert stub.post("/__stub/secret", json={"path": "/x", "secret": "s"}).status_code == 422
+    assert stub.post("/__stub/secret", json={"path": "/hooks/x", "secret": ""}).status_code == 422
 
     body = {"type": "order.accepted", "data": {"order": {"external_order_id": "W1"}}}
     assert _post(stub, PATH, "whsec_a", body).status_code == 200

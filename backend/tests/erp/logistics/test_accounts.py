@@ -40,7 +40,7 @@ def test_account_and_credentials_owner_only(
                 environment="test",
                 connection="api",
                 services=["cvs_c2c", "home"],
-                sender={"name": "甲公司", "phone": "0223456789"},
+                sender={"name": "甲公司", "phone": "０９１２-345 678"},
             )
         )["result"]
         hct = shop.ok(shop.new_logistics_account(provider="hct", display_name="新竹物流"))["result"]
@@ -59,7 +59,7 @@ def test_account_and_credentials_owner_only(
             {"value": "home", "label": "宅配"},
             {"value": "cvs_c2c", "label": "超商取貨（店到店）"},
         ]
-        assert view["sender"] == {"name": "甲公司", "phone": "0223456789"}
+        assert view["sender"] == {"name": "甲公司", "phone": "0912345678"}
         assert "route_token" not in view
         assert items[hct]["credential"] is None
         assert items[hct]["capabilities"] == ["file_tracking"]
@@ -125,6 +125,44 @@ def test_update_pause_and_isolation(
     assert err(other.post(f"{LOG}/accounts/{hct}/pause", {})) == (404, "record_missing")
     res = other.patch(f"{LOG}/accounts/{hct}", {"merchant_ref": "X"}, record_version=4)
     assert err(res) == (404, "record_missing")
+
+
+def test_sender_phone_normalized_and_c2c_needs_cell(shop: LogUser) -> None:
+    def ecpay(**kw: Any) -> Any:
+        base: dict[str, Any] = {
+            "provider": "ecpay",
+            "display_name": "綠界",
+            "environment": "test",
+            "connection": "api",
+            "services": ["cvs_c2c"],
+        }
+        return shop.new_logistics_account(**{**base, **kw})
+
+    with fake_ecpay():
+        res = ecpay(sender={"phone": "abc0912"})
+        assert err(res) == (422, "fields_invalid")
+        problem = res.json()["error"]
+        assert problem["detail"] == {"field": "sender.phone"}
+        assert "abc0912" not in res.text
+        # 店到店要手機：沒填、市話都擋
+        for sender in ({"name": "甲"}, {"phone": "02-2345-6789"}):
+            res = ecpay(sender=sender)
+            assert err(res) == (422, "fields_invalid")
+            assert res.json()["error"]["detail"] == {"field": "sender.phone"}
+        # 不走 API 或沒勾店到店時，市話可以
+        manual = shop.ok(ecpay(connection="file", sender={"phone": "02 2345 6789"}))["result"]
+        shop.ok(ecpay(services=["home"], sender={"phone": "02-23456789"}))
+        acc = shop.ok(ecpay(sender={"phone": "0912-345-678"}))["result"]
+    views = {a["id"]: a for a in shop.logistics_accounts()}
+    assert views[manual]["sender"] == {"phone": "0223456789"}
+    assert views[acc]["sender"] == {"phone": "0912345678"}
+    # 改成 API 建單時要檢查合併後的資料；只改名稱的舊帳號不受影響
+    res = shop.patch(f"{LOG}/accounts/{manual}", {"connection": "api"}, record_version=1)
+    assert err(res) == (422, "fields_invalid")
+    res = shop.patch(f"{LOG}/accounts/{manual}", {"display_name": "綠界手動"}, record_version=1)
+    assert res.status_code == 200, res.text
+    res = shop.patch(f"{LOG}/accounts/{acc}", {"sender": {"phone": "0223456789"}}, record_version=1)
+    assert err(res) == (422, "fields_invalid")
 
 
 def test_carriers(shop: LogUser) -> None:

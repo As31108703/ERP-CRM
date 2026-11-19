@@ -2,10 +2,10 @@
 
 用法：
     python3 scripts/check_webhook_examples.py              # 沒有 php 或 node 時略過該語言
-    python3 scripts/check_webhook_examples.py --require-php  # CI：沒有 php 就失敗
+    python3 scripts/check_webhook_examples.py --require-php --require-node  # CI：缺任一種就失敗
 
 向量以標準函式庫的 HMAC-SHA256 自行產生（與後端 `developer.signing` 相同的規則，但不匯入後端），
-涵蓋：正確、輪換中的兩個 v1、密鑰錯、逾時、本文被改、標頭格式錯。三種語言的結果都要與預期相同。
+涵蓋：正確、輪換中的兩個 v1、密鑰錯、逾時、時間戳在未來超過容忍範圍、本文被改、標頭格式錯。三種語言的結果都要與預期相同。
 後端測試 `tests/erp/developer/test_docs_examples.py` 另以後端的簽章程式產生向量做同樣的檢查。
 """
 
@@ -42,6 +42,7 @@ def vectors() -> list[tuple[str, str, bytes, int, bool]]:
         (rotated, "whsec_old", BODY, T, True),
         (good, "whsec_other", BODY, T, False),
         (good, "whsec_new", BODY, T + 301, False),
+        (good, "whsec_new", BODY, T - 301, False),
         (good, "whsec_new", BODY + b" ", T, False),
         ("v1=abc", "whsec_new", BODY, T, False),
     ]
@@ -101,6 +102,7 @@ def check_node(node: str) -> list[bool]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--require-php", action="store_true")
+    parser.add_argument("--require-node", action="store_true")
     args = parser.parse_args()
     expected = [v[-1] for v in vectors()]
     failed = False
@@ -115,6 +117,9 @@ def main() -> int:
         results["php"] = check_php(php)
     node = shutil.which("node")
     if node is None:
+        if args.require_node:
+            print("node：找不到 node（CI 需要先安裝 Node.js）")
+            return 1
         print("node：略過（測試機沒有 node）")
     else:
         results["node"] = check_node(node)

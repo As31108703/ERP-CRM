@@ -511,7 +511,8 @@ def test_stub_server_routes():
     client = TestClient(stub_server.create_app(target))
     assert client.post("/_stub/mode", json={"mode": "down"}).json() == {"mode": "down"}
     assert client.post("/Express/Create", data={"MerchantID": "x"}).status_code == 503
-    assert client.post("/_stub/mode", json={"mode": "nope"}).json() == {"error": "不認得的模式"}
+    bad_mode = client.post("/_stub/mode", json={"mode": "nope"})
+    assert (bad_mode.status_code, bad_mode.json()) == (422, {"detail": "不認得的模式"})
     client.post("/_stub/mode", json={"mode": "ok"})
     signed = checkmac.sign(
         {
@@ -536,7 +537,7 @@ def test_stub_server_notify_uses_reply_url():
     （容器裡的替身通知主機上的 ERP 後端）；沒有這張物流訂單時說明原因。"""
     target = EcpayLogisticsStub()
     client = TestClient(stub_server.create_app(target))
-    assert "error" in client.post("/_stub/notify", json={"code": "2067"}).json()
+    assert client.post("/_stub/notify", json={"code": "2067"}).status_code == 422
     reply_to = "http://127.0.0.1:18381/api/hooks/ecpay_logistics/route-1?x=1"
     signed = checkmac.sign(
         {
@@ -577,5 +578,5 @@ def test_stub_server_notify_uses_reply_url():
     form = dict(parse_qsl(request.content.decode(), keep_blank_values=True))
     assert form["RtnCode"] == "2067" and form["MerchantTradeNo"] == "T1"
     assert checkmac.verify(form, STUB_HASH_KEY, STUB_HASH_IV)
-    bad = client.post("/_stub/notify", json={"code": "2067", "origin": "ftp://x"}).json()
-    assert "error" in bad
+    bad = client.post("/_stub/notify", json={"code": "2067", "origin": "ftp://x"})
+    assert bad.status_code == 422

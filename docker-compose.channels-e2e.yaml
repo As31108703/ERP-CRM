@@ -24,8 +24,10 @@ name: erpcrm-channels-stub
 
 services:
   website-stub:
+    # 兩個替身用同一個映像檔：只在這裡建一次，綠界物流替身直接沿用（m-7）
     build:
       context: ./backend
+    image: erpcrm-channels-stub-backend:local
     # 替身不連資料庫，也不跑 migration
     entrypoint: []
     command:
@@ -40,8 +42,9 @@ services:
       - 127.0.0.1:${WEBSITE_STUB_PORT:-18291}:8090
 
   ecpay-logistics-stub:
-    build:
-      context: ./backend
+    image: erpcrm-channels-stub-backend:local
+    # 映像檔由 website-stub 建立，不從網路拉
+    pull_policy: never
     entrypoint: []
     command:
       - python

@@ -21,7 +21,7 @@ const latest = computed(() => latestActivity(props.account));
 const statusNotice = computed(() => {
   const a = props.account;
   if (a.status === "active" && !a.ingest_failures) return null;
-  return a.status_label || (a.status === "paused" ? "同步已暫停" : a.status);
+  return a.status_label;
 });
 </script>
 

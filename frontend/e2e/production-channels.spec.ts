@@ -34,7 +34,7 @@ import {
  *   project，只有兩個替身）啟動；e2e 的後端與 worker 設 `INTEGRATIONS__WEBHOOK_STUB_HOST` 與
  *   `INTEGRATIONS__ECPAY_LOGISTICS_BASE_URL_OVERRIDE` 指到替身；
  * - `E2E_WEBSITE_STUB_URL`、`E2E_ECPAY_LOGISTICS_STUB_URL` 沒有預設值、只能是本機，沒設時整個檔案略過；
- * - 建立公司後、寫入其他資料前，先確認後端的 `GET /api/v1/channels/environment` 回 `stubs: true`（裁定 R-27）。
+ * - 建立公司後、寫入其他資料前，先確認後端的 `GET /api/v1/channels/environment` 回 `logistics_stub: true`（綠界物流連的是替身，裁定 R-27）。
  * - 正式模式的 webhook 只有在後端設了 `INTEGRATIONS__WEBHOOK_STUB_HOST` 時才送得到本機的官網替身，而這個
  *   設定在正式模式要搭配只限自架版的 `APP__WEBHOOK_ALLOW_PRIVATE`（裁定 T2-stubhost）；這份情境以雲端版
  *   註冊帳號，所以 `webhook_stub` 是 false 時，「官網替身收到 webhook」的檢查標成略過（附註原因），
@@ -115,8 +115,8 @@ test.beforeAll(async ({ browser }, info) => {
   const owner = await actor(browser, baseURL, "chn-owner", "林老闆");
   const company = await createCompany(owner.api, uniqueName("好日子選物"));
   // 先確認後端連的是測試替身，再寫入任何業務資料（裁定 R-27）
-  const env = await apiGet<{ stubs?: boolean; webhook_stub?: boolean }>(owner.api, "/api/v1/channels/environment", company);
-  expect(env.stubs, "後端沒有設定 INTEGRATIONS__ECPAY_LOGISTICS_BASE_URL_OVERRIDE（綠界物流測試替身）").toBe(true);
+  const env = await apiGet<{ logistics_stub?: boolean; webhook_stub?: boolean }>(owner.api, "/api/v1/channels/environment", company);
+  expect(env.logistics_stub, "後端沒有設定 INTEGRATIONS__ECPAY_LOGISTICS_BASE_URL_OVERRIDE（綠界物流測試替身）").toBe(true);
   w = { baseURL, owner, company, shopee: "", website: "", liveKey: "", hookPath: "", webhookStub: env.webhook_stub === true };
   // A001、A002 有庫存；A003 故意先不建立（蝦皮報表裡用到它的兩張訂單會是待處理）
   const a001 = await createItem("A001");

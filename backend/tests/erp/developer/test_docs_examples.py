@@ -130,7 +130,8 @@ def test_python_example_against_sandbox(sandbox_ui: ApiClient, db_engine: Engine
 
 
 def _vectors() -> list[tuple[str, str, bytes, int, bool]]:
-    """（標頭、密鑰、原始本文、現在時間、預期）：正確、輪換中的兩個 v1、密鑰錯、逾時、格式錯。"""
+    """（標頭、密鑰、原始本文、現在時間、預期）：正確、輪換中的兩個 v1、密鑰錯、
+    逾時（過去與未來）、本文被改、格式錯。"""
     body = b'{"type":"order.shipped","data":{"order":{"external_order_id":"W1001"}}}'
     t = 1_793_679_776
     good = signing.signature_header(t, ["whsec_new"], body)
@@ -140,6 +141,7 @@ def _vectors() -> list[tuple[str, str, bytes, int, bool]]:
         (rotated, "whsec_old", body, t, True),
         (good, "whsec_other", body, t, False),
         (good, "whsec_new", body, t + 301, False),
+        (good, "whsec_new", body, t - 301, False),
         (good, "whsec_new", body + b" ", t, False),
         ("v1=abc", "whsec_new", body, t, False),
     ]

@@ -671,9 +671,9 @@ export async function logisticsNotify(request: APIRequestContext, code: string, 
   if (merchantTradeNo) data.merchant_trade_no = merchantTradeNo;
   if (HOOK_ORIGIN) data.origin = HOOK_ORIGIN;
   const res = await request.post(`${LOGISTICS_STUB_URL}/_stub/notify`, { data });
-  expect(res.ok(), `替身送貨態 → ${res.status()}`).toBeTruthy();
-  const out = (await res.json()) as { status?: number; body?: string; error?: string };
-  expect(out.error, `替身送貨態：${out.error}`).toBeUndefined();
+  // 參數不對時替身回 422、送不出時回 502，`detail` 是原因
+  expect(res.ok(), `替身送貨態 → ${res.status()} ${res.ok() ? "" : await res.text()}`).toBeTruthy();
+  const out = (await res.json()) as { status?: number; body?: string };
   expect(out.status, `ERP 回應貨態通知 ${out.status} ${out.body}`).toBe(200);
   expect(out.body).toBe("1|OK");
 }

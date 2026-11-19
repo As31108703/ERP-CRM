@@ -2249,7 +2249,7 @@ export interface ChnAccount {
   /** `active`、`paused` 或 `disconnected`。 */
   status: string;
   /** 連線狀態的白話（後端，Task 17）：中斷時說明要怎麼恢復，有訂單寫不進去時一併說明。 */
-  status_label?: string | null;
+  status_label: string;
   /** 抓單或推播寫不進去的訂單（後端，Task 17）；沒有時 null。 */
   ingest_failures?: { count: number; last_external_order_id: string | null; last_code: string | null } | null;
   capabilities: string[];
@@ -2282,8 +2282,10 @@ export interface ChnEnvironment {
   egress_ip: string | null;
   callback_base_url: string | null;
   push_reachable: boolean;
-  /** 這個後端連的是測試替身（端對端寫入前確認；正式上線永遠是 false）。 */
+  /** 任一個替身旗標是 true（只反映設定；正式上線不應設定替身變數）。 */
   stubs?: boolean;
+  /** 綠界物流連的是替身（設了 `INTEGRATIONS__ECPAY_LOGISTICS_BASE_URL_OVERRIDE`）。 */
+  logistics_stub?: boolean;
   /** webhook 可以送到官網替身（設了 `INTEGRATIONS__WEBHOOK_STUB_HOST`）。 */
   webhook_stub?: boolean;
 }

@@ -5,7 +5,7 @@
   （與公開文件的 `verify.py` 相同的規則，`signing.verify`），記下 `{path, event_id, type, verified,
   data}`，一律回 200（驗不過的也記下，`verified` 是 false，讓測試看得出原因）；
 - `POST /__stub/secret {"path", "secret"}`：設定某個路徑的密鑰（開發者頁建立 webhook 時只顯示一次的
-  `whsec_…`）；每個端對端情境用自己的路徑，彼此不混；
+  `whsec_…`）；每個端對端情境用自己的路徑，彼此不混；路徑不是 `/hooks/` 開頭或密鑰空白時回 422；
 - `GET /received[?path=…]`：收到的事件（依收到順序）；`POST /__stub/reset` 清空；`GET /health`。
 
 密鑰與事件只在記憶體，重新啟動就清空；不連資料庫、不讀 `.env`。預設密鑰可用
@@ -22,7 +22,7 @@ import threading
 import time
 from typing import Any
 
-from fastapi import Body, FastAPI, Request
+from fastapi import Body, FastAPI, HTTPException, Request
 
 from src.modules.developer import signing
 
@@ -44,7 +44,7 @@ def create_app(default_secret: str | None = None) -> FastAPI:
     def set_secret(body: dict[str, Any] = Body(...)) -> dict[str, str]:  # noqa: B008
         path, secret = str(body.get("path") or ""), str(body.get("secret") or "")
         if not path.startswith("/hooks/") or not secret:
-            return {"error": "path 要以 /hooks/ 開頭，secret 不能是空的"}
+            raise HTTPException(422, "path 要以 /hooks/ 開頭，secret 不能是空的")
         with lock:
             secrets[path] = secret
         return {"path": path}

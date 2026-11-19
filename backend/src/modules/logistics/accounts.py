@@ -24,7 +24,9 @@
 別家公司（或不存在）的物流帳號一律 404 `record_missing`。
 """
 
+import re
 import secrets
+import unicodedata
 import uuid
 from typing import Any
 
@@ -58,6 +60,10 @@ NAME_MAX = 100
 REF_MAX = 100
 SENDER_KEYS = frozenset({"name", "phone", "zip", "address"})
 SENDER_MAX = 200
+# 店到店（C2C）的寄件人手機：物流商要 09 開頭 10 碼（綠界 /8809.md SenderCellPhone）
+CELL_PHONE = re.compile(r"09\d{8}", re.ASCII)
+MSG_PHONE = "寄件人電話只能有數字（可以用空白或 - 分隔）"
+MSG_C2C_CELL = "勾選超商店到店時要填寄件人手機（09 開頭 10 碼）"
 PERSONAL = frozenset({"sender"})
 CREATE_KEYS = frozenset(
     {
@@ -153,8 +159,24 @@ def _sender(value: object) -> dict[str, str]:
     for key in sorted(SENDER_KEYS):
         text = master.text_value(value.get(key), field=f"sender.{key}", max_len=SENDER_MAX)
         if text is not None:
-            out[key] = text
+            out[key] = _phone(text) if key == "phone" else text
     return out
+
+
+def _phone(text: str) -> str:
+    """通用機械正規化：NFKC（全形轉半形），去掉空白與 `-`；剩下的要全是數字。"""
+    phone = "".join(c for c in unicodedata.normalize("NFKC", text) if not c.isspace() and c != "-")
+    if not phone.isascii() or not phone.isdigit():
+        raise Problem(422, "fields_invalid", MSG_PHONE, detail={"field": "sender.phone"})
+    return phone
+
+
+def _check_c2c_sender(row: LogisticsAccountRow) -> None:
+    """以 API 建超商店到店寄件單時，寄件人手機要是 09 開頭 10 碼（不然每張寄件單都會失敗）。"""
+    if row.connection != "api" or "cvs_c2c" not in row.services:
+        return
+    if not CELL_PHONE.fullmatch(str((row.sender or {}).get("phone") or "")):
+        raise Problem(422, "fields_invalid", MSG_C2C_CELL, detail={"field": "sender.phone"})
 
 
 def _apply(row: LogisticsAccountRow, body: dict[str, Any]) -> None:
@@ -180,6 +202,9 @@ def _apply(row: LogisticsAccountRow, body: dict[str, Any]) -> None:
         row.b2c_verified = master.bool_value(body["b2c_verified"], "b2c_verified")
     if "sender" in body:
         row.sender = _sender(body["sender"])
+    # 只在這次有改到相關欄位時檢查，舊帳號改名稱等不受影響
+    if body.keys() & {"connection", "services", "sender"}:
+        _check_c2c_sender(row)
     if row.connection == "api" and not has_capability(
         find_logistics_adapter(row.provider), "create"
     ):

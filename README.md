@@ -546,7 +546,7 @@ STAGE_ECPAY_MERCHANT_ID=<你的測試特店編號> STAGE_ECPAY_HASH_KEY=<HashKey
 **物流與綠界替身**
 
 - 「出貨」頁分三個分頁：超商（勾選訂單、批次建立綠界超商寄件單、列印標籤）、宅配（上傳「訂單編號＋託運單號」檔案，或用刷單模式一張一張刷）與平台物流（蝦皮店到店、momo 物流等由平台處理的）。
-- 綠界物流帳號在「新增物流帳號」精靈設定：測試或正式環境、寄送方式（7-ELEVEN、全家、萊爾富、OK 的 C2C 或 B2C；B2C 要先通過綠界的測標）、寄件人姓名與手機（超商寄件一定要有寄件人手機）、特店編號與金鑰。黑貓與新竹物流沒有 API，在對方的系統建單，再把單號帶回來。
+- 綠界物流帳號在「新增物流帳號」精靈設定：測試或正式環境、寄送方式（7-ELEVEN、全家、萊爾富、OK 的 C2C 或 B2C；B2C 要先通過綠界的測標）、寄件人姓名與手機（勾了店到店 C2C 時一定要填 09 開頭的手機；全形數字、空白與 `-` 會自動去掉）、特店編號與金鑰。黑貓與新竹物流沒有 API，在對方的系統建單，再把單號帶回來。
 - 綠界的貨態通知送到 `{APP__PUBLIC_URL}/api/hooks/ecpay_logistics/<路由碼>`；沒有從網際網路連得到的 HTTPS 網址時，系統自動改為每 6 小時向綠界查詢一次貨態。
 - 後端測試一律用程序內的綠界物流替身（`backend/src/modules/logistics/providers/ecpay/stub.py`），不連外；替身的特店編號與金鑰是自編的假值（`STUB0002`、`STUBLOGKEY123456`、`STUBLOGIV1234567`）。
 - 連綠界物流測試環境的整合測試也標記為 `ecpay_stage`，預設排除，要用你自己的測試帳號（或綠界公開的 C2C 測試特店）手動執行，不要寫進程式、`.env` 或版本庫：
@@ -562,7 +562,7 @@ ECPAY_LOGISTICS_STAGE_MERCHANT_ID=<測試特店編號> ECPAY_LOGISTICS_STAGE_HAS
 - 自家官網以開放 API（`/api/open/v1`）送訂單、查訂單、商品與庫存、開超商選店頁，並補查事件（`/events`）。金鑰在「開發者」頁建立：正式環境是 `erp_live_` 開頭、模擬模式的沙盒是 `erp_test_` 開頭，只在建立當下顯示一次；可以限定權限範圍、來源 IP 與到期日。寫入請求一定要帶 `Idempotency-Key`。
 - webhook 端點也在「開發者」頁設定。正式環境的網址必須是 https、連接埠 443，不能指向內部網路（自架版可用 `APP__WEBHOOK_ALLOW_PRIVATE` 放行內網）。每個請求都有 `Erp-Event-Id`、`Erp-Event-Type` 與 `Erp-Signature`（`t=<unix 秒>,v1=<HMAC-SHA256>`；輪換密鑰後 24 小時內有兩個 `v1`），失敗會退避重送，連續失敗 3 天自動停用。
 - **webhook 是公司層級的**：一個端點會收到這家公司所有官網通路帳號的事件。公司有兩個以上官網時，接收端請以 `data.order.external_order_id`（官網自己的訂單編號）過濾自己的訂單，不要假設收到的都是自己的。
-- 串接文件在 `/#/developers`（不登入也能讀）：快速開始（沙盒 → 第一張訂單 → 收 webhook → 換正式金鑰）、每個端點與錯誤代碼、curl／PHP／Node.js／Python 的簽章驗證範例與 `openapi.json`。範例檔在 `frontend/src/modules/developer/docs/examples/`：後端測試照快速開始的每一步對沙盒實際執行並以 `verify.py` 驗簽章，`verify.js` 在 Vitest 執行，`scripts/check_webhook_examples.py` 讓 Python、PHP、Node.js 三份範例驗同一組向量（GitHub Actions 的 `webhook-examples` 會安裝 php-cli 執行）。
+- 串接文件在 `/#/developers`（不登入也能讀）：快速開始（沙盒 → 第一張訂單 → 收 webhook → 換正式金鑰）、每個端點與錯誤代碼、curl／PHP／Node.js／Python 的簽章驗證範例與 `openapi.json`。範例檔在 `frontend/src/modules/developer/docs/examples/`：後端測試照快速開始的每一步對沙盒實際執行並以 `verify.py` 驗簽章，`verify.js` 在 Vitest 執行，`scripts/check_webhook_examples.py` 讓 Python、PHP、Node.js 三份範例驗同一組向量（GitHub Actions 的 `webhook-examples` 會安裝 php-cli 與 Node.js 執行，缺任一種就失敗）。
 - **沙盒**（模擬模式的 `/sandbox/developer`）：用 `erp_test_` 金鑰對模擬工作區下單，不動到模擬工作區的資料；頁面的「模擬出貨」貼上沙盒金鑰與官網訂單編號，就會送出和正式環境格式相同的 `order.shipped`。沙盒的 webhook 簽章需要 `APP__SECRET_KEY`：docker compose 的模擬模式沒有設定，建立 webhook 時會回 409 `sandbox_secret_unavailable`；公開試用要提供沙盒 webhook 時，請在模擬模式的後端設定 `APP__SECRET_KEY`（至少 32 字元，和正式模式用不同的值）。同一把沙盒金鑰呼叫正式環境回 401 `api_key_wrong_environment`。
 
 **撥款報表**
@@ -675,7 +675,7 @@ ECPAY_LOGISTICS_STAGE_MERCHANT_ID=<測試特店編號> ECPAY_LOGISTICS_STAGE_HAS
 - **從網際網路連得到的 HTTPS 回呼網址**：`APP__PUBLIC_URL` 要是 `https://` 開頭、公開的網域（例如 `https://erp.example.com`），綠界的貨態通知才送得進來（`/api/hooks/…`）。沒有時系統自動改為每 6 小時查詢一次貨態，物流帳號精靈會說明這件事；超商選店也需要 `APP__PUBLIC_URL`。
 - **`APP__PUBLIC_URL`**：信件連結、貨態通知網址與錯誤說明的文件連結都以它開頭，不從請求的 Host 推得。
 - **主機時間同步（NTP）**：開放 API 的事件 id 與 `/events` 的游標依主機時間的先後排序，主機（與資料庫主機）要開啟 NTP 校時；時間往回跳時，補查事件可能漏掉或重複其中幾則（接收端本來就要以 `Erp-Event-Id` 去重）。
-- 測試用的變數 `INTEGRATIONS__WEBHOOK_STUB_HOST`、`INTEGRATIONS__ECPAY_LOGISTICS_BASE_URL_OVERRIDE`、`EINVOICE__ECPAY_BASE_URL_OVERRIDE` 都不要設定；雲端版不要開啟 `APP__WEBHOOK_ALLOW_PRIVATE`。
+- 測試用的變數 `INTEGRATIONS__WEBHOOK_STUB_HOST`、`INTEGRATIONS__ECPAY_LOGISTICS_BASE_URL_OVERRIDE`、`EINVOICE__ECPAY_BASE_URL_OVERRIDE` 都不要設定（上線後 `GET /api/v1/channels/environment` 的 `stubs` 要是 false；系統不會替你擋）；雲端版不要開啟 `APP__WEBHOOK_ALLOW_PRIVATE`。
 
 ### 正式模式關閉的功能
 
@@ -889,7 +889,7 @@ docker compose -f docker-compose.channels-e2e.yaml down
 
 - e2e 的正式模式後端與 worker 照下方開發者備註跑在另外的埠、連全新的資料庫，設 `INTEGRATIONS__ECPAY_LOGISTICS_BASE_URL_OVERRIDE=http://127.0.0.1:18292`，`APP__PUBLIC_URL` 設成 e2e 前端的網址（綠界替身把貨態通知送到建單時帶的網址）；替身在容器裡、後端在主機上時，另設 `E2E_HOOK_ORIGIN=http://host.docker.internal:<e2e 前端的埠>`。
 - 模擬模式的 e2e 後端與 worker 另設 `APP__SECRET_KEY`（沙盒 webhook 的簽章）與 `INTEGRATIONS__WEBHOOK_STUB_HOST=127.0.0.1`（webhook 才送得到本機的替身）。
-- 再以 `E2E_WEBSITE_STUB_URL=http://127.0.0.1:18291`、`E2E_ECPAY_LOGISTICS_STUB_URL=http://127.0.0.1:18292` 指定替身（沒有預設值、只能是本機；沒設時整個檔案略過）。通路情境建立公司後、寫入其他資料前，先確認 `GET /api/v1/channels/environment` 回 `stubs: true`。
+- 再以 `E2E_WEBSITE_STUB_URL=http://127.0.0.1:18291`、`E2E_ECPAY_LOGISTICS_STUB_URL=http://127.0.0.1:18292` 指定替身（沒有預設值、只能是本機；沒設時整個檔案略過）。通路情境建立公司後、寫入其他資料前，先確認 `GET /api/v1/channels/environment` 回 `logistics_stub: true`（綠界物流連的是替身）。
 - 正式模式的 webhook 要送到本機替身，後端得設 `INTEGRATIONS__WEBHOOK_STUB_HOST`，而這在正式模式只限自架版（要搭配 `APP__WEBHOOK_ALLOW_PRIVATE`）；通路情境以雲端版註冊帳號，所以 `webhook_stub` 是 false 時，「官網替身收到 webhook」的檢查標成略過，其他步驟照常。webhook 的簽章與投遞由沙盒情境與後端測試（`tests/erp/developer/test_website_stub.py`）涵蓋。
 
 通路情境七個步驟依序共用同一家零售公司；帳號、公司、商品與庫存走 API 準備：

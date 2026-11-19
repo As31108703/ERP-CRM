@@ -746,8 +746,13 @@ describe("logistics account wizard", () => {
     expect(q("[data-testid=lwiz-b2c]")?.textContent).toContain("測標");
     check("[data-testid=lwiz-b2c-verified]");
     await settle();
-    // 寄件人（綠界超商寄件要有寄件人手機；格式由後端檢查）
+    // 勾了店到店：寄件人手機必填，沒填不送出（格式由後端檢查）
     typeInto(q("[data-testid=lwiz-sender-name]"), " 林老闆 ");
+    expect(q("[data-testid=lwiz-basic]")?.textContent).toContain("寄件人手機（必填）");
+    expect(q<HTMLInputElement>("[data-testid=lwiz-sender-phone]")?.required).toBe(true);
+    await click("[data-testid=lwiz-create]");
+    expect(q("[data-testid=lwiz-basic-error]")?.textContent).toContain("請填寄件人手機");
+    expect(callsTo(fetchMock, `${API}/accounts`, "POST")).toHaveLength(0);
     typeInto(q("[data-testid=lwiz-sender-phone]"), "0912345678");
     await click("[data-testid=lwiz-create]");
     const [create] = callsTo(fetchMock, `${API}/accounts`);

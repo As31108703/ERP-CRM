@@ -12,6 +12,8 @@
   （`stub.reply_url`）；`origin`（例如 `http://host.docker.internal:18381`）換掉網址的
   `scheme://主機:埠`，給在容器裡、而 ERP 後端跑在主機上的端對端用（compose 檔設定了
   `host.docker.internal`）。
+- 參數不對（不認得的模式、缺 `code`、找不到物流訂單、`origin` 格式錯）回 422，送不出通知回 502，
+  原因放在 `detail`。
 
 `bootstrap.load()` 會匯入每個模組（裁定 R-28），所以這裡只定義 `create_app()` 工廠，匯入時不建立
 任何服務；只有以 `python -m` 執行時才啟動。
@@ -22,7 +24,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
-from fastapi import Body, FastAPI, Request, Response
+from fastapi import Body, FastAPI, HTTPException, Request, Response
 
 from src.modules.logistics.providers.ecpay.stub import MODES, STUB_MERCHANT_ID, EcpayLogisticsStub
 
@@ -47,7 +49,7 @@ def create_app(stub: EcpayLogisticsStub | None = None) -> FastAPI:
             target.reject_next(str(body.get("message") or "替身：拒絕建單"))
             return {"mode": mode}
         if mode not in MODES:
-            return {"error": "不認得的模式"}
+            raise HTTPException(422, "不認得的模式")
         target.set_mode(mode)  # type: ignore[arg-type]
         return {"mode": mode}
 
@@ -61,9 +63,9 @@ def create_app(stub: EcpayLogisticsStub | None = None) -> FastAPI:
                 url = _with_origin(url, str(body["origin"]))
             reply = target.notify(url, account, str(body["code"]), merchant_trade_no=trade_no)
         except (KeyError, IndexError, ValueError):
-            return {"error": "缺少欄位或沒有這張物流訂單"}
+            raise HTTPException(422, "缺少欄位或沒有這張物流訂單") from None
         except httpx.HTTPError:
-            return {"error": "送不出通知"}
+            raise HTTPException(502, "送不出通知") from None
         return {"status": reply.status_code, "body": reply.text[:200], "url": url}
 
     @app.post("/{path:path}")
