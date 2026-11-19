@@ -19,6 +19,8 @@ export const CHN_API = {
   resolve: (id: string) => `${BASE}/orders/${seg(id)}/resolve`,
   connection: (id: string) => `${BASE}/accounts/${seg(id)}/connection`,
   credentials: (id: string) => `${BASE}/accounts/${seg(id)}/credentials`,
+  pause: (id: string) => `${BASE}/accounts/${seg(id)}/pause`,
+  resume: (id: string) => `${BASE}/accounts/${seg(id)}/resume`,
   imports: `${BASE}/imports`,
   summary: (batchId: string) => `${BASE}/imports/${seg(batchId)}/summary`,
   /** 確認與略過列沿用檔案匯入框架（`import.channel_orders_<平台>.*`）。 */
@@ -43,6 +45,8 @@ export const MAX_FILE_BYTES = 20 * 1024 * 1024;
 export const ORDER_PAGE = 50;
 /** 確認匯入後多久讀一次進度。 */
 export const PROGRESS_POLL_MS = 2000;
+/** 確認匯入後最多自動讀多久的進度（之後停止自動更新，背景仍會繼續寫入）。 */
+export const PROGRESS_POLL_DEADLINE_MS = 3 * 60 * 1000;
 
 export async function fetchAccounts(): Promise<ChnAccount[]> {
   const res = await get<{ items?: ChnAccount[] }>(CHN_API.accounts);

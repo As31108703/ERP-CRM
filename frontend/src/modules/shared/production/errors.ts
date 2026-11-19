@@ -18,3 +18,11 @@ export function erpErrorMessage(err: unknown): string {
   if (seconds === null || text.includes(`${seconds} 秒`)) return text;
   return `${text}（約 ${seconds} 秒後再試）`;
 }
+
+/**
+ * 命令被後端拒絕（4xx，例如另一個分頁已經改了狀態而回 409）：畫面上的清單可能已經過期，呼叫端應該
+ * 重新讀取一次並保留錯誤訊息。網路錯誤、429 與 5xx 不算（狀態沒有變，重讀也一樣）。
+ */
+export function staleAfter(err: unknown): boolean {
+  return err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 429;
+}

@@ -138,6 +138,8 @@ class EInvoiceConfig(BaseModel):
 _ECPAY_LOGISTICS_STUB_HOSTS = frozenset({"localhost", "127.0.0.1", "ecpay-logistics-stub"})
 # webhook 測試替身（假官網接收器）的主機：容器名稱或在主機上執行的 e2e 替身
 _WEBHOOK_STUB_HOSTS = frozenset({"website-stub", "localhost", "127.0.0.1"})
+# 模擬模式只接受本機（e2e 的模擬模式後端在主機上單獨啟動）
+_LOOPBACK_STUB_HOSTS = frozenset({"localhost", "127.0.0.1"})
 
 
 class IntegrationsConfig(BaseModel):
@@ -258,6 +260,22 @@ def check_integrations(app: AppConfig, integrations: IntegrationsConfig | None =
             "正式模式設定 INTEGRATIONS__WEBHOOK_STUB_HOST 時，必須同時開啟 "
             "APP__WEBHOOK_ALLOW_PRIVATE（只限自架版的測試環境）"
         )
+    if (
+        app.mode != "production"
+        and integrations is not None
+        and integrations.webhook_stub_host is not None
+    ):
+        # 模擬模式（教學、公開展示）任何訪客都能登記沙盒端點：替身主機只限本機上單獨啟動的
+        # e2e 後端（localhost、127.0.0.1），公開試用站一律不接受（最終審查 M-3）
+        if integrations.webhook_stub_host not in _LOOPBACK_STUB_HOSTS:
+            raise ValueError(
+                "模擬模式的 INTEGRATIONS__WEBHOOK_STUB_HOST 只能是 localhost 或 127.0.0.1"
+                "（只限在本機執行的 e2e 測試）"
+            )
+        if app.public_demo:
+            raise ValueError(
+                "公開試用模式（APP__PUBLIC_DEMO）不能設定 INTEGRATIONS__WEBHOOK_STUB_HOST"
+            )
 
 
 def integration_warnings(settings: "Settings") -> list[str]:

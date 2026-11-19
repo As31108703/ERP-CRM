@@ -13,7 +13,7 @@ import PrintGroups from "./PrintGroups.vue";
  * 後端的一句話（`label`，例如「已在全家中和店等待取貨」）、後端的白話錯誤（`last_error`，有時才顯示）
  * 與官方貨態查詢頁連結。後端說可以作廢
  * （`can_void`）的才有「作廢」按鈕（`logistics:write`），旁邊顯示後端的 `void_hint`，作廢成功後再顯示一次。
- * `printable` 時已建立（`created`）的寄件單可以勾選後列印標籤（依物流業者與寄送方式分組，見 `PrintGroups`），
+ * `printable` 時後端說可以列印（`can_print`）的寄件單可以勾選後列印標籤（依物流業者與寄送方式分組，見 `PrintGroups`），
  * 離開建立進度畫面後也能補印。
  */
 const props = defineProps<{ group: string; refreshToken?: number; showTracking?: boolean; printable?: boolean }>();
@@ -30,7 +30,7 @@ const moreBusy = ref(false);
 let generation = 0;
 
 const picked = reactive(new Set<string>());
-const canPrint = (c: LogConsignment) => Boolean(props.printable) && c.status === "created" && can("logistics:write");
+const canPrint = (c: LogConsignment) => Boolean(props.printable) && c.can_print && can("logistics:write");
 const toPrint = computed(() => items.value.filter((c) => picked.has(c.id) && canPrint(c)));
 function togglePick(id: string): void {
   if (picked.has(id)) picked.delete(id);

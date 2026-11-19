@@ -30,11 +30,16 @@ from sqlalchemy import func, select, tuple_
 
 from src.core import clock
 from src.core.problem import Problem, ensure
+from src.modules.channels import ingest, sync
+from src.modules.channels.adapters.base import find_adapter
 from src.modules.channels.attention import actions as attention_actions
+from src.modules.channels.attention import explain
+from src.modules.channels.attention import helpers as attention_helpers
 from src.modules.channels.entity import ChannelOrderRevisionRow, ChannelOrderRow
 from src.modules.channels.ingest import ACCEPTED_EVENT, attention_text, load_order
 from src.modules.channels.privacy import masked_unified
 from src.modules.channels.unified import ORDER_STATUSES, STATUS_LABELS
+from src.modules.einvoice.platforms import platform_name
 from src.modules.erp.sales import api as sales_api
 from src.modules.erp.sales.channel_entity import ChannelAccountRow
 from src.modules.erp.sales.entity import SalesOrderRow
@@ -189,6 +194,7 @@ def _summary(
         "attention": row.attention,
         "attention_text": attention_text(row, account),
         "attention_actions": attention_actions(row.attention),
+        "attention_helpers": attention_helpers(row.attention),
         "sales_order": (
             {"id": str(row.sales_order_id), "doc_no": doc_no}
             if row.sales_order_id is not None
@@ -304,6 +310,18 @@ def _timeline(ctx: CommandContext, row: ChannelOrderRow) -> list[dict[str, Any]]
     return out
 
 
+def covered_hint(row: ChannelOrderRow, account: ChannelAccountRow | None) -> dict[str, str] | None:
+    """被目前的待處理蓋住、之後還會再提醒的發票資訊問題（三段說明）；沒有時 None。"""
+    params = row.attention_params or {}
+    code = params.get(ingest.HINT_KEY)
+    if row.attention is None or row.attention == sync.HINT_INVALID or not isinstance(code, str):
+        return None
+    kind = account.kind if account is not None else None
+    platform = platform_name(kind, account.display_name if account is not None else None)
+    adapter = find_adapter(kind) if kind is not None else None
+    return explain(sync.HINT_INVALID, {"code": code}, adapter, platform=platform).out()
+
+
 def order_detail(ctx: CommandContext, channel_order_id: object) -> dict[str, Any]:
     row = load_order(ctx, channel_order_id)
     account = _accounts(ctx, {row.channel_account_id}).get(row.channel_account_id)
@@ -317,6 +335,7 @@ def order_detail(ctx: CommandContext, channel_order_id: object) -> dict[str, Any
         {
             "status_raw": row.status_raw,
             "attention_params": row.attention_params or {},
+            "covered_hint": covered_hint(row, account),
             "unified": row.unified if full else masked_unified(row.unified),
             "timeline": _timeline(ctx, row),
             "row_version": row.row_version,

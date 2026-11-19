@@ -216,6 +216,7 @@ describe("payout upload", () => {
         [`${API}/s1/summary`]: summary({
           status: "committed",
           details_purged: true,
+          details_purged_note: "這份檔案的明細已經清除（確認超過 7 天），以下是確認時的結果。（後端）",
           headline: "已匯入：撥款 1 次（後端）",
           statements: [],
           other_fee_columns: [],
@@ -226,7 +227,8 @@ describe("payout upload", () => {
     );
     await mountApp("/erp/accounting/payouts");
     await pick(new File(["x"], "old.xlsx"));
-    expect(q("[data-testid=payout-preview-purged]")?.textContent).toContain("明細已經清除");
+    // 天數是後端的句子（保存期限改了也跟著變）
+    expect(q("[data-testid=payout-preview-purged]")?.textContent).toBe("這份檔案的明細已經清除（確認超過 7 天），以下是確認時的結果。（後端）");
     expect(q("[data-testid=payout-result-SP-1]")?.textContent).toContain("沒有變動（後端）");
     expect(q("[data-testid=payout-confirm]")).toBeNull();
   });
@@ -254,6 +256,26 @@ describe("payout upload", () => {
     await pick(new File(["x"], "orders.xlsx"));
     expect(q("[data-testid=payout-upload-orders]")?.textContent).toBe("這是訂單報表，請到『通路』頁上傳（後端）");
     expect(q("[data-testid=payout-upload-channels-link]")?.getAttribute("href")).toContain("/erp/channels");
+  });
+
+  it("no matching shop guides to the channels page", async () => {
+    const accountRequired = () => json(409, { error: { code: "channel_account_required", message: "這份報表是哪個賣場的？請選擇（後端）", detail: { accounts: [] } } });
+    const view = roleView("owner", C1, "csrf-view", MODULES);
+    stubApi(base({ [`POST ${API}`]: accountRequired }, [...view.permissions, "channels:manage", "sales:write"]));
+    await mountApp("/erp/accounting/payouts");
+    await pick(new File(["x"], "h101.xlsx"));
+    await settleUntil(() => expect(q("[data-testid=payout-upload-ask-account]")).not.toBeNull());
+    expect(q("[data-testid=payout-upload-no-account]")?.textContent).toContain("請先到通路頁新增這個平台的賣場");
+    expect(q("[data-testid=payout-upload-to-channels]")?.getAttribute("href")).toContain("/erp/channels");
+    document.body.innerHTML = "";
+
+    // 不能新增通路的角色：只有說明，沒有連結
+    resetClient();
+    stubApi(base({ [`POST ${API}`]: accountRequired }, view.permissions.filter((p: string) => p !== "channels:manage")));
+    await mountApp("/erp/accounting/payouts");
+    await pick(new File(["x"], "h101.xlsx"));
+    await settleUntil(() => expect(q("[data-testid=payout-upload-no-account]")).not.toBeNull());
+    expect(q("[data-testid=payout-upload-to-channels]")).toBeNull();
   });
 
   it("ambiguous file and account choice retry with the choice", async () => {

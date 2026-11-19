@@ -426,6 +426,12 @@ def summary_out(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> dict[
             _purged_headline(fk.label, results) if purged else _headline(fk.label, statements)
         ),
         "details_purged": purged,
+        # 明細已清除時畫面顯示的說明（天數取自檔案匯入框架的保存期限）
+        "details_purged_note": (
+            f"這份檔案的明細已經清除（確認超過 {service.RETENTION.days} 天），以下是確認時的結果。"
+            if purged
+            else None
+        ),
         "statements": out_statements,
         "other_fee_columns": outcome.other_fees if outcome is not None else [],
         "notices": outcome.notices() if outcome is not None else [],

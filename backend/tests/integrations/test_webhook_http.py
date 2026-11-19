@@ -322,3 +322,21 @@ def test_ignores_proxy_environment(prod_settings: Settings, monkeypatch: pytest.
     )
     http.request(prod_settings, "POST", "https://einvoice-stage.ecpay.com.tw/x")
     assert seen == [False, True]
+
+
+def test_webhook_connect_timeout_is_short(test_settings: Settings):
+    """連線階段的逾時比總時限短（最終審查 I-3）：收下連線卻不回應的端點不會每個位址都耗滿。"""
+    transport = Recorder(lambda _r: httpx.Response(200))
+    http.set_transport_for_tests(transport)
+    http.request_webhook(
+        test_settings,
+        "http://hooks.example.com/h",
+        body=b"{}",
+        headers={},
+        timeout=10.0,
+        connect_timeout=3.0,
+        resolver=fake_resolver("93.184.216.34"),
+    )
+    timeout = transport.requests[0].extensions["timeout"]
+    assert timeout["connect"] == 3.0
+    assert 9.0 < timeout["read"] <= 10.0

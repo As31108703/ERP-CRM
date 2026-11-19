@@ -35,7 +35,7 @@ from sqlalchemy import select
 from src.core import clock
 from src.core.problem import Problem
 from src.modules.channels import connections
-from src.modules.erp.common import master
+from src.modules.erp.common import master, routes
 from src.modules.logistics import labels
 from src.modules.logistics.adapters.base import find_logistics_adapter, has_capability
 from src.modules.logistics.entity import (
@@ -43,6 +43,7 @@ from src.modules.logistics.entity import (
     ENVIRONMENTS,
     PROVIDERS,
     SERVICES,
+    STATUS_POLL_EVERY,
     LogisticsAccountRow,
 )
 from src.platform import audit, credentials, permissions
@@ -80,6 +81,11 @@ CREATE_KEYS = frozenset(
 UPDATE_KEYS = CREATE_KEYS - {"provider"}
 NO_API = "{provider}目前沒有 API，請在物流商的系統建單後把託運單號帶回"
 NO_CREDENTIAL = "{provider}目前不需要設定 API 憑證"
+# 收不到物流商貨態通知時的說明（依貨態查詢的間隔）
+POLL_NOTE = f"貨態每 {int(STATUS_POLL_EVERY.total_seconds() // 3600)} 小時查詢一次。"
+# 以 API 建單時，勾了這些寄送方式要填的欄位（畫面照 `/providers` 的旗標顯示，規則見 `_apply`）
+SENDER_CELL_SERVICES = frozenset({"cvs_c2c"})
+B2C_VERIFY_SERVICES = frozenset({"cvs_b2c"})
 
 audit.register_table(
     LogisticsAccountRow.__tablename__,
@@ -173,7 +179,7 @@ def _phone(text: str) -> str:
 
 def _check_c2c_sender(row: LogisticsAccountRow) -> None:
     """以 API 建超商店到店寄件單時，寄件人手機要是 09 開頭 10 碼（不然每張寄件單都會失敗）。"""
-    if row.connection != "api" or "cvs_c2c" not in row.services:
+    if row.connection != "api" or not SENDER_CELL_SERVICES & set(row.services):
         return
     if not CELL_PHONE.fullmatch(str((row.sender or {}).get("phone") or "")):
         raise Problem(422, "fields_invalid", MSG_C2C_CELL, detail={"field": "sender.phone"})
@@ -337,12 +343,36 @@ def set_credentials(ctx: CommandContext, rid: str | None, body: dict[str, Any]) 
 # --- 讀取 ---------------------------------------------------------------------------------
 
 
+def _credential_fields(adapter: Any) -> list[dict[str, Any]]:
+    """憑證欄位 `[{name, label, hint}]`（含「去哪裡找」）；沒有 API 憑證的物流服務是空的。"""
+    kind = adapter.credential_kind if adapter is not None else None
+    if kind is None:
+        return []
+    hints: dict[str, str] = getattr(adapter, "credential_hints", {}) or {}
+    return [
+        {"name": f["key"], "label": f["label"], "hint": hints.get(f["key"])}
+        for f in credentials.fields_of(kind)
+    ]
+
+
+def account_actions(ctx: CommandContext, row: LogisticsAccountRow) -> dict[str, bool]:
+    """物流帳號列可以按的動作（依目前角色能執行的命令與帳號狀態，SP4 actions 的先例）。"""
+    adapter = find_logistics_adapter(row.provider)
+    has_credential = adapter is not None and adapter.credential_kind is not None
+    return {
+        "pause": row.status == "active" and routes.may_run(ctx, PAUSE),
+        "resume": row.status == "paused" and routes.may_run(ctx, RESUME),
+        "set_credentials": has_credential and routes.may_run(ctx, SET_CREDENTIALS),
+    }
+
+
 def account_out(
     row: LogisticsAccountRow,
     known: dict[tuple[str, str], credentials.CredentialStatus],
     *,
     show_sender: bool,
     reachable: bool = False,
+    actions: dict[str, bool] | None = None,
 ) -> dict[str, Any]:
     adapter = find_logistics_adapter(row.provider)
     kind = adapter.credential_kind if adapter is not None else None
@@ -369,10 +399,18 @@ def account_out(
         "b2c_verified": row.b2c_verified,
         "sender": dict(row.sender or {}) if show_sender else None,
         "capabilities": sorted(adapter.capabilities) if adapter is not None else [],
-        # 物流商能不能把貨態通知送進來（同通路的判斷：APP__PUBLIC_URL 是 https 的公開網址）；
-        # false 時畫面說明「貨態每 6 小時查詢一次」
+        # 物流商能不能把貨態通知送進來（同通路的判斷：APP__PUBLIC_URL 是 https 的公開網址）
         "push_reachable": reachable and has_capability(adapter, "status_push"),
+        # 收不到通知、改由排程查詢貨態時的說明句（其他情況 null）
+        "poll_note": (
+            POLL_NOTE
+            if not (reachable and has_capability(adapter, "status_push"))
+            and has_capability(adapter, "status_poll")
+            else None
+        ),
         "credential": credential,
+        "credential_fields": _credential_fields(adapter),
+        "actions": actions or {"pause": False, "resume": False, "set_credentials": False},
         "updated_at": clock.iso(row.updated_at),
         "row_version": row.row_version,
     }
@@ -389,7 +427,16 @@ def list_accounts(ctx: CommandContext) -> dict[str, Any]:
     show_sender = permissions.has(ctx.roles, MANAGE)
     reachable = bool(connections.environment(ctx.settings)["push_reachable"])
     return {
-        "items": [account_out(r, known, show_sender=show_sender, reachable=reachable) for r in rows]
+        "items": [
+            account_out(
+                r,
+                known,
+                show_sender=show_sender,
+                reachable=reachable,
+                actions=account_actions(ctx, r),
+            )
+            for r in rows
+        ]
     }
 
 
@@ -398,22 +445,15 @@ def providers() -> list[dict[str, Any]]:
     （畫面不另存清單）。每筆 `{provider, label, capabilities, services: [{value, label}],
     connections: [{value, label}], credential_fields: [{name, label, hint}]}`；沒有 API 憑證的
     物流服務 `credential_fields` 是空的；`connections` 的 `api` 只給有建單能力的；
+    `environments: [{value, label, hint}]`；`services[]` 另有 `needs_sender_cell`（以 API 建單時
+    要填寄件人手機）與 `needs_b2c_verification`（要確認完成 B2C 測標）；
     `account_creatable`：能不能建立物流帳號（取自轉接器宣告，平台物流與自行輸入單號是 false）。"""
     out: list[dict[str, Any]] = []
     for provider in PROVIDERS:
         adapter = find_logistics_adapter(provider)
         if adapter is None:
             continue
-        kind = adapter.credential_kind
-        hints: dict[str, str] = getattr(adapter, "credential_hints", {}) or {}
-        fields = (
-            [
-                {"name": f["key"], "label": f["label"], "hint": hints.get(f["key"])}
-                for f in credentials.fields_of(kind)
-            ]
-            if kind is not None
-            else []
-        )
+        fields = _credential_fields(adapter)
         services = getattr(adapter, "services", SERVICES)
         connections = [c for c in CONNECTIONS if c != "api" or has_capability(adapter, "create")]
         out.append(
@@ -423,9 +463,23 @@ def providers() -> list[dict[str, Any]]:
                 "capabilities": sorted(adapter.capabilities),
                 "account_creatable": account_creatable(provider),
                 "services": [
-                    {"value": v, "label": labels.SERVICE_LABELS.get(v, v)}
+                    {
+                        "value": v,
+                        "label": labels.SERVICE_LABELS.get(v, v),
+                        # 以 API 建單時要填寄件人手機、要確認完成 B2C 測標
+                        "needs_sender_cell": v in SENDER_CELL_SERVICES,
+                        "needs_b2c_verification": v in B2C_VERIFY_SERVICES,
+                    }
                     for v in SERVICES
                     if v in services
+                ],
+                "environments": [
+                    {
+                        "value": e,
+                        "label": labels.ENVIRONMENT_LABELS.get(e, e),
+                        "hint": labels.ENVIRONMENT_HINTS.get(e) or None,
+                    }
+                    for e in ENVIRONMENTS
                 ],
                 "connections": [
                     {"value": c, "label": labels.CONNECTION_LABELS.get(c, c)} for c in connections

@@ -31,6 +31,9 @@ class WebhookEndpointRow(SQLModel, table=True):
     status: str = "active"
     disabled_reason: str | None = None
     consecutive_failure_since: datetime | None = Field(default=None, sa_column=_tz())
+    # 端點斷路器（`delivery.py`）：連續送不到的次數、下一次可以探測的時間
+    consecutive_failures: int = 0
+    probe_after: datetime | None = Field(default=None, sa_column=_tz())
     created_by: uuid.UUID | None = None
     created_at: datetime = Field(sa_column=_tz(nullable=False))
     row_version: int = 1

@@ -14,7 +14,13 @@
 4. 端點第一次失敗時記下 `consecutive_failure_since`，並排入 `developer.endpoint_health`
    （3 天後執行，裁定 R-19）：到時仍是同一段連續失敗就自動停用端點；正式模式以系統身分執行
    `webhook_endpoint.auto_disable`（寄信給 owner），模擬模式直接停用。
-5. 正式模式的公司已封存或關閉了 developer 模組時，不再送出：等待中的投遞標 `failed`
+5. 端點斷路器（最終審查 I-3）：端點連續送不到 `BREAKER_AFTER` 次之後，同一個端點同時只送一筆
+   「探測」（`probe_after` 是探測的租期，探測失敗之後是冷卻期，依 `jobs.backoff` 加長到 30 分鐘）；
+   其他投遞順延到 `probe_after`，不實際送出，也不算重試次數（`attempt`、這一輪的重試排程與
+   3 天期限都不變）。探測送達時斷路器關閉，順延的投遞到時照常送出。一個卡住的官網端點因此最多
+   同時佔一個工作程序，不會拖住其他公司的背景工作。送出的連線階段另有較短的逾時
+   （`CONNECT_TIMEOUT`），總時限照舊。
+6. 正式模式的公司已封存或關閉了 developer 模組時，不再送出：等待中的投遞標 `failed`
    （「公司已封存」／「開發者模組未啟用」），之後可以手動重送；端點檢查工作不做任何事。
 """
 
@@ -55,6 +61,12 @@ STATUS_LABELS = {"pending": "等待送出", "delivered": "已送達", "failed": 
 RETRYING_LABEL = "等待重試"
 ENDPOINT_DISABLED = "端點已停用"
 _SECRET_UNAVAILABLE = "無法解開 webhook 密鑰，請輪換密鑰後再手動重送"
+# 斷路器：連續送不到幾次之後只送探測；探測送出期間的租期（大於送出的總時限）
+BREAKER_AFTER = 5
+PROBE_LEASE = timedelta(seconds=60)
+# 送出的總時限與連線階段的逾時（秒）
+SEND_TIMEOUT = 10.0
+CONNECT_TIMEOUT = 3.0
 # 等待中的投遞超過這段時間還沒送出（例如背景工作連續出錯而停止），可以手動重送
 STALE_PENDING = timedelta(hours=1)
 PAGE_DEFAULT = 50
@@ -136,7 +148,13 @@ def _send(settings: Settings, prepared: _Prepared, now: datetime) -> _Outcome:
     }
     try:
         response = http.request_webhook(
-            settings, prepared.url, body=prepared.body, headers=headers, resolver=_resolver
+            settings,
+            prepared.url,
+            body=prepared.body,
+            headers=headers,
+            timeout=SEND_TIMEOUT,
+            connect_timeout=CONNECT_TIMEOUT,
+            resolver=_resolver,
         )
     except http.OutboundError as exc:
         return _Outcome(False, None, http.mask(exc.safe_message, hidden), None)
@@ -178,6 +196,12 @@ def _prepare(jc: JobContext, delivery_id: int, now: datetime) -> _Prepared | Non
                 _fail(db, delivery_id, reason)
                 db.commit()
                 return None
+            if endpoint.consecutive_failures >= BREAKER_AFTER:
+                if not _claim_probe(db, delivery_id, endpoint, now):
+                    db.commit()
+                    return None
+                # 這一筆是探測：先提交探測的租期，送出期間不持有任何鎖
+                db.commit()
             try:
                 keys: list[str] | None = webhooks.secrets_for(jc.settings, endpoint, now)
             except (secretbox.DecryptError, RuntimeError):
@@ -196,6 +220,46 @@ def _prepare(jc: JobContext, delivery_id: int, now: datetime) -> _Prepared | Non
             )
         finally:
             db.rollback()
+
+
+def _claim_probe(
+    db: Session, delivery_id: int, endpoint: WebhookEndpointRow, now: datetime
+) -> bool:
+    """斷路器打開時（鎖的順序：投遞列 → 端點列）：沒有探測在送、也過了冷卻期時，這一筆成為
+    探測（回 True）；否則把這一筆順延到 `probe_after`（不送出、不算次數），回 False。"""
+    delivery = db.get(WebhookDeliveryRow, delivery_id, with_for_update=True, populate_existing=True)
+    if delivery is None or delivery.status != "pending":
+        return False
+    row = db.get(
+        WebhookEndpointRow,
+        {"workspace_id": endpoint.workspace_id, "id": endpoint.id},
+        with_for_update=True,
+        populate_existing=True,
+    )
+    assert row is not None
+    if row.consecutive_failures < BREAKER_AFTER:
+        # 剛被別的投遞送達而關閉
+        return True
+    if row.probe_after is not None and row.probe_after > now:
+        _defer(db, delivery, row.probe_after, now)
+        return False
+    row.probe_after = now + PROBE_LEASE
+    return True
+
+
+def _defer(db: Session, delivery: WebhookDeliveryRow, wake: datetime, now: datetime) -> None:
+    """斷路器打開：投遞順延到 `wake`，不送出、不算次數（重試排程與 3 天期限都不變）。"""
+    assert delivery.id is not None
+    delivery.next_attempt_at = wake
+    jobs.insert_job(
+        db,
+        DELIVER_KIND,
+        {"delivery_id": delivery.id},
+        company_id=delivery.workspace_id,
+        run_after=wake,
+        dedup_key=f"defer:{delivery.id}:{int(wake.timestamp() * 1000)}",
+        now=now,
+    )
 
 
 def _fail(db: Session, delivery_id: int, reason: str) -> None:
@@ -242,10 +306,17 @@ def _record(jc: JobContext, prepared: _Prepared, outcome: _Outcome, now: datetim
                 delivery.delivered_at = now
                 delivery.next_attempt_at = None
                 delivery.last_error = None
-                endpoint.consecutive_failure_since = None
+                webhooks.reset_failures(endpoint)
             else:
                 delivery.last_error = outcome.error
                 _schedule_retry(db, delivery, first, now)
+                endpoint.consecutive_failures += 1
+                # 達到門檻之後（含探測失敗）：冷卻一段時間才再探測，期間其他投遞順延
+                endpoint.probe_after = (
+                    now + jobs.backoff(endpoint.consecutive_failures - BREAKER_AFTER + 1)
+                    if endpoint.consecutive_failures >= BREAKER_AFTER
+                    else None
+                )
                 if endpoint.status == "active" and endpoint.consecutive_failure_since is None:
                     endpoint.consecutive_failure_since = now
                     _schedule_health(db, endpoint, now)
@@ -457,12 +528,12 @@ def list_deliveries(
             raise _query_invalid()
         stmt = stmt.where(col(WebhookDeliveryRow.id) < before)
     rows = ctx.db.exec(stmt.order_by(col(WebhookDeliveryRow.id).desc()).limit(size + 1)).all()
-    items = [_view(row, event_type) for row, event_type in rows[:size]]
+    items = [_view(row, event_type, ctx.now) for row, event_type in rows[:size]]
     more = len(rows) > size
     return {"items": items, "next_cursor": str(items[-1]["id"]) if more else None}
 
 
-def _view(row: WebhookDeliveryRow, event_type: str) -> dict[str, Any]:
+def _view(row: WebhookDeliveryRow, event_type: str, now: datetime) -> dict[str, Any]:
     return {
         "id": row.id,
         "endpoint_id": str(row.endpoint_id),
@@ -477,6 +548,8 @@ def _view(row: WebhookDeliveryRow, event_type: str) -> dict[str, Any]:
         "next_attempt_at": common.iso(row.next_attempt_at),
         "delivered_at": common.iso(row.delivered_at),
         "created_at": common.iso(row.created_at),
+        # 能不能手動重送（與 `redeliver` 同一個規則；端點停用時重送會回 409 並說明）
+        "can_redeliver": _resendable(row, now),
     }
 
 

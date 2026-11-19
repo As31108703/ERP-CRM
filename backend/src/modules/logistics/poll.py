@@ -39,6 +39,7 @@ from src.modules.logistics.adapters.base import (
 from src.modules.logistics.consignments import AUDIT_TARGET, WRITE, _bump, load_consignment
 from src.modules.logistics.entity import (
     MODULE,
+    STATUS_POLL_EVERY,
     TERMINAL,
     ConsignmentEventRow,
     ConsignmentRow,
@@ -55,7 +56,7 @@ from src.platform.commands import Command
 from src.platform.context import CommandContext
 
 KIND = "logistics.poll_tracking"
-EVERY = timedelta(hours=6)
+EVERY = STATUS_POLL_EVERY
 WINDOW = timedelta(days=30)
 # 一個帳號一次最多查這麼多張（綠界呼叫太頻繁會被暫停 30 分鐘）；最久沒查的先查，超過的下一輪輪到
 PER_ACCOUNT_MAX = 200

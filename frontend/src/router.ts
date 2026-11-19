@@ -147,12 +147,12 @@ export const routes: RouteRecordRaw[] = [
     component,
     meta: { title, production: true, permission },
   })),
-  ...ERP_ROUTES.map(({ path, name, title, permission, module, component, props }) => ({
+  ...ERP_ROUTES.map(({ path, name, title, permission, module, component, props, alsoRequires }) => ({
     path,
     name,
     component,
     ...(props ? { props } : {}),
-    meta: { title, production: true, permission, module },
+    meta: { title, production: true, permission, module, alsoRequires },
   })),
   docsRoute,
   sandboxDeveloperRoute,
@@ -289,6 +289,8 @@ export function createAppRouter(history: RouterHistory = createWebHashHistory())
     if (typeof needModule === "string" && !(store.companyView?.modules ?? []).includes(needModule)) return { path: "/overview" };
     const permission = to.meta.permission;
     if (typeof permission === "string" && !(store.companyView?.permissions ?? []).includes(permission)) return { path: "/overview" };
+    const also = to.meta.alsoRequires;
+    if (Array.isArray(also) && !also.every((p) => (store.companyView?.permissions ?? []).includes(String(p)))) return { path: "/overview" };
     return true;
   }
 

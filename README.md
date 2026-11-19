@@ -299,7 +299,7 @@ PostgreSQL 只在 `./data/postgres` 第一次建立時設定密碼，之後一�
 | `INTEGRATIONS__HOOK_BODY_LIMIT` | `65536` | 進站通知（`/api/hooks/…`，例如綠界貨態通知）的本文上限（位元組） |
 | `INTEGRATIONS__HOOK_RATE_PER_MINUTE` | `300` | 每個來源、每個路由碼每分鐘最多幾次進站通知 |
 | `INTEGRATIONS__ECPAY_LOGISTICS_BASE_URL_OVERRIDE` | 未設定 | 只給測試把綠界物流的網址換成本機的測試替身，主機只能是 `localhost`、`127.0.0.1` 或 `ecpay-logistics-stub`；正式上線不要設定 |
-| `INTEGRATIONS__WEBHOOK_STUB_HOST` | 未設定 | 只給測試：送往這個主機的 webhook 不檢查協定、連接埠與內部位址（官網測試替身），只能是 `website-stub`、`localhost` 或 `127.0.0.1`。正式模式要同時開啟 `APP__WEBHOOK_ALLOW_PRIVATE`（也就是只能在自架版的測試環境），啟動時日誌會提醒；正式上線不要設定 |
+| `INTEGRATIONS__WEBHOOK_STUB_HOST` | 未設定 | 只給測試：送往這個主機的 webhook 不檢查協定、連接埠與內部位址（官網測試替身），只能是 `website-stub`、`localhost` 或 `127.0.0.1`。正式模式要同時開啟 `APP__WEBHOOK_ALLOW_PRIVATE`（也就是只能在自架版的測試環境）；模擬模式只接受 `localhost` 或 `127.0.0.1`，公開試用（`APP__PUBLIC_DEMO=true`）一律不接受。啟動時日誌會提醒；正式上線不要設定 |
 
 以下情況後端拒絕啟動，錯誤訊息只說明原因，不印出設定值：
 
@@ -310,6 +310,7 @@ PostgreSQL 只在 `./data/postgres` 第一次建立時設定密碼，之後一�
 - 雲端版的 `MAIL__TLS=none`，但主機不是 `localhost` 或 `mailpit`；
 - `EINVOICE__ECPAY_BASE_URL_OVERRIDE` 或 `INTEGRATIONS__ECPAY_LOGISTICS_BASE_URL_OVERRIDE` 指向本機替身以外的主機；
 - 雲端版開啟 `APP__WEBHOOK_ALLOW_PRIVATE`，或正式模式設了 `INTEGRATIONS__WEBHOOK_STUB_HOST` 卻沒有開啟 `APP__WEBHOOK_ALLOW_PRIVATE`；
+- 模擬模式的 `INTEGRATIONS__WEBHOOK_STUB_HOST` 不是 `localhost` 或 `127.0.0.1`，或公開試用模式設了它；
 - 模擬模式帶了任何 `EINVOICE__*`、`ECPAY*` 或 `INTEGRATIONS__ECPAY*` 開頭的變數（模擬模式不會連到加值中心或綠界物流）。
 
 綠界（電子發票與物流）、momo、PChome 的特店編號、帳號與金鑰都不是環境變數，由老闆在設定精靈輸入，存在資料庫的憑證保管庫（以 `APP__SECRET_KEY` 加密，畫面只顯示末四碼）。`EINVOICE__*` 只設在正式模式的服務（例如 compose 覆寫檔的 `environment`），不要寫進模擬模式也會讀到的根目錄 `.env`。

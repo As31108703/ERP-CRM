@@ -49,9 +49,16 @@ function logAccount(over: Obj = {}): Obj {
     b2c_verified: false,
     capabilities: ["create", "cvs_map", "print", "status_poll", "status_push"],
     credential: { configured: true, last4: "AB12" },
+    credential_fields: [
+      { name: "merchant_id", label: "特店編號（後端）", hint: "綠界廠商後台（後端）" },
+      { name: "hash_key", label: "HashKey（後端）", hint: null },
+      { name: "hash_iv", label: "HashIV（後端）", hint: null },
+    ],
+    actions: { pause: true, resume: false, set_credentials: true },
     updated_at: "2026-11-19T01:00:00Z",
     row_version: 1,
     push_reachable: true,
+    poll_note: null,
     ...over,
   };
 }
@@ -71,8 +78,12 @@ const PROVIDERS = [
     label: "綠界科技（後端）",
     capabilities: ["create", "cvs_map", "print", "status_poll", "status_push"],
     services: [
-      { value: "cvs_c2c", label: "超商取貨（店到店）（後端）" },
-      { value: "cvs_b2c", label: "超商取貨（大宗寄倉）（後端）" },
+      { value: "cvs_c2c", label: "超商取貨（店到店）（後端）", needs_sender_cell: true, needs_b2c_verification: false },
+      { value: "cvs_b2c", label: "超商取貨（大宗寄倉）（後端）", needs_sender_cell: false, needs_b2c_verification: true },
+    ],
+    environments: [
+      { value: "test", label: "測試環境（後端）", hint: "先試著建單，不會真的寄出（後端）" },
+      { value: "live", label: "正式環境（後端）", hint: null },
     ],
     connections: [
       { value: "api", label: "API 自動建單（後端）" },
@@ -85,9 +96,9 @@ const PROVIDERS = [
     ],
     account_creatable: true,
   },
-  { provider: "tcat", label: "黑貓宅急便（後端）", capabilities: ["file_tracking"], services: [{ value: "home", label: "宅配（後端）" }], connections: [{ value: "file", label: "自行建單後帶回單號（後端）" }], credential_fields: [], account_creatable: true },
-  { provider: "platform", label: "平台物流（後端）", capabilities: ["file_tracking"], services: [], connections: [{ value: "file", label: "自行建單後帶回單號（後端）" }], credential_fields: [], account_creatable: false },
-  { provider: "manual", label: "自行輸入單號（後端）", capabilities: ["file_tracking"], services: [], connections: [{ value: "file", label: "自行建單後帶回單號（後端）" }], credential_fields: [], account_creatable: false },
+  { provider: "tcat", label: "黑貓宅急便（後端）", capabilities: ["file_tracking"], services: [{ value: "home", label: "宅配（後端）", needs_sender_cell: false, needs_b2c_verification: false }], environments: [], connections: [{ value: "file", label: "自行建單後帶回單號（後端）" }], credential_fields: [], account_creatable: true },
+  { provider: "platform", label: "平台物流（後端）", capabilities: ["file_tracking"], services: [], environments: [], connections: [{ value: "file", label: "自行建單後帶回單號（後端）" }], credential_fields: [], account_creatable: false },
+  { provider: "manual", label: "自行輸入單號（後端）", capabilities: ["file_tracking"], services: [], environments: [], connections: [{ value: "file", label: "自行建單後帶回單號（後端）" }], credential_fields: [], account_creatable: false },
 ];
 
 function toShip(n: number, over: Obj = {}): Obj {
@@ -105,7 +116,11 @@ function toShip(n: number, over: Obj = {}): Obj {
 }
 
 function consignment(id: string, over: Obj = {}): Obj {
+  const status = (over.status as string | undefined) ?? "created";
   return {
+    // 後端的 creating／can_print（測試資料依狀態給預設值；個別測試可以覆寫）
+    creating: status === "requested",
+    can_print: status === "created",
     id,
     channel_order_id: "co1",
     external_order_id: "W0001",
@@ -216,7 +231,11 @@ describe("shipping page", () => {
     expect(q("[data-testid=shipping-account-la1]")?.textContent).toContain("綠界科技（後端）・API 自動建單（後端）・使用中（後端）");
     expect(q("[data-testid=shipping-account-la1]")?.textContent).toContain("已設定（末四碼 AB12）");
     // 三個分頁，預設超商；門市品牌用後端業者名稱，不顯示代碼
-    expect(Array.from(document.querySelectorAll("[role=tab]")).map((t) => t.textContent?.trim())).toEqual(["超商", "宅配", "平台物流"]);
+    // 切換按鈕是一般按鈕（aria-pressed），不是沒有分頁內容區的 role=tab
+    expect(document.querySelectorAll("[role=tab]")).toHaveLength(0);
+    const switches = Array.from(document.querySelectorAll("[data-testid^=shipping-tab-]"));
+    expect(switches.map((t) => t.textContent?.trim())).toEqual(["超商", "宅配", "平台物流"]);
+    expect(switches.map((t) => t.getAttribute("aria-pressed"))).toEqual(["true", "false", "false"]);
     expect(q("[data-testid=cvs-row-co1]")?.textContent).toContain("全家（後端）中和店");
     expect(document.body.textContent).not.toContain("cvs_family");
 
@@ -714,12 +733,93 @@ describe("shipping page", () => {
   });
 });
 
+describe("logistics account management", () => {
+  it("skipped credentials can be set later, and a paused account resumed, from the shipping page", async () => {
+    let status = "paused";
+    let configured = false;
+    const current = () =>
+      logAccount({
+        status,
+        status_label: status === "active" ? "使用中（後端）" : "已暫停（後端）",
+        credential: { configured, last4: configured ? "9Z8Y" : null },
+        actions: { pause: status === "active", resume: status === "paused", set_credentials: true },
+      });
+    const fetchMock = stubApi(
+      base({
+        [`${API}/accounts`]: () => json(200, { items: [current()] }),
+        [`POST ${API}/accounts/la1/resume`]: () => {
+          status = "active";
+          return json(200, receipt("la1"));
+        },
+        [`PUT ${API}/accounts/la1/credentials`]: () => {
+          configured = true;
+          return json(200, receipt("la1"));
+        },
+      }),
+    );
+    await mountApp("/erp/logistics/shipping");
+    const row = "[data-testid=shipping-account-la1]";
+    expect(q(row)?.textContent).toContain("尚未設定");
+    expect(q("[data-testid=shipping-account-la1-pause]")).toBeNull();
+    // 憑證還沒設定：「設定憑證」（欄位與說明是後端的 credential_fields）
+    expect(q("[data-testid=shipping-account-la1-credentials]")?.textContent).toBe("設定憑證");
+    await click("[data-testid=shipping-account-la1-credentials]");
+    const form = q("[data-testid=shipping-account-la1-cred-form]")!;
+    expect(form.textContent).toContain("去哪裡找：綠界廠商後台（後端）");
+    typeInto(q("[data-testid=shipping-account-la1-cred-merchant_id]"), "3000001");
+    typeInto(q("[data-testid=shipping-account-la1-cred-hash_key]"), "secret-key-777");
+    typeInto(q("[data-testid=shipping-account-la1-cred-hash_iv]"), "secret-iv-7777");
+    await settle();
+    form.dispatchEvent(new Event("submit", { cancelable: true }));
+    await settleUntil(() => expect(q(row)?.textContent).toContain("已設定（末四碼 9Z8Y）"));
+    const [put] = callsTo(fetchMock, `${API}/accounts/la1/credentials`, "PUT");
+    expect(bodyOf(put)).toEqual({ values: { merchant_id: "3000001", hash_key: "secret-key-777", hash_iv: "secret-iv-7777" } });
+    expect(document.body.innerHTML).not.toContain("secret-key-777");
+    expect(JSON.stringify({ ...sessionStorage })).not.toContain("secret-key-777");
+    expect(q("[data-testid=shipping-account-la1-credentials]")?.textContent).toBe("更新憑證");
+
+    await click("[data-testid=shipping-account-la1-resume]");
+    await settleUntil(() => expect(q("[data-testid=shipping-account-la1-pause]")).not.toBeNull());
+    expect(callsTo(fetchMock, `${API}/accounts/la1/resume`)).toHaveLength(1);
+    expect(q(row)?.textContent).toContain("使用中（後端）");
+    expect(q("[data-testid=shipping-account-la1-resume]")).toBeNull();
+  });
+
+  it("rejected resume reloads and keeps the message; no actions means no buttons", async () => {
+    const fetchMock = stubApi(
+      base({
+        [`${API}/accounts`]: { items: [logAccount({ status: "paused", actions: { pause: false, resume: true, set_credentials: false } }), logAccount({ id: "la2", actions: { pause: false, resume: false, set_credentials: false } })] },
+        [`POST ${API}/accounts/la1/resume`]: err(409, "account_status", "這個物流帳號沒有暫停，不需要恢復（後端）"),
+      }),
+    );
+    await mountApp("/erp/logistics/shipping");
+    expect(q("[data-testid=shipping-account-la2-manage]")).toBeNull();
+    const reads = callsTo(fetchMock, `${API}/accounts`, "GET").length;
+    await click("[data-testid=shipping-account-la1-resume]");
+    await settleUntil(() => expect(callsTo(fetchMock, `${API}/accounts`, "GET").length).toBeGreaterThan(reads));
+    expect(q("[data-testid=shipping-account-la1-error]")?.textContent).toBe("這個物流帳號沒有暫停，不需要恢復（後端）");
+  });
+
+  it("consignment print and progress follow the backend flags", async () => {
+    stubApi(
+      base({
+        // 狀態是 created，但後端說不能列印：沒有勾選框
+        [`${API}/consignments?group=cvs`]: { items: [consignment("c1", { can_print: false }), consignment("c2")], next_cursor: null },
+      }),
+    );
+    await mountApp("/erp/logistics/shipping");
+    await settleUntil(() => expect(q("[data-testid=consignment-c2]")).not.toBeNull());
+    expect(q("[data-testid=consignment-c1] input[type=checkbox]")).toBeNull();
+    expect(q("[data-testid=consignment-c2] input[type=checkbox]")).not.toBeNull();
+  });
+});
+
 describe("logistics account wizard", () => {
   it("ecpay wizard b2c and push unreachable notes", async () => {
     let configured = false;
     const fetchMock = stubApi(
       base({
-        [`${API}/accounts`]: () => json(200, { items: [logAccount({ id: "la9", display_name: "綠界超商", credential: { configured, last4: configured ? "9Z8Y" : null }, push_reachable: false })] }),
+        [`${API}/accounts`]: () => json(200, { items: [logAccount({ id: "la9", display_name: "綠界超商", credential: { configured, last4: configured ? "9Z8Y" : null }, push_reachable: false, poll_note: "貨態每 6 小時查詢一次。（後端）" })] }),
         [`POST ${API}/accounts`]: receipt("la9"),
         [`PUT ${API}/accounts/la9/credentials`]: () => {
           configured = true;
@@ -786,8 +886,40 @@ describe("logistics account wizard", () => {
     expect(document.body.textContent).not.toContain("secret-key-001");
 
     await click("[data-testid=lwiz-cred-next]");
-    expect(q("[data-testid=lwiz-poll-note]")?.textContent).toContain("貨態每 6 小時查詢一次");
+    // 查詢間隔的說明句是後端的 poll_note
+    expect(q("[data-testid=lwiz-poll-note]")?.textContent).toContain("貨態每 6 小時查詢一次。（後端）");
     expect(q("[data-testid=lwiz-summary]")?.textContent).toContain("綠界科技（後端）");
+    // 物流憑證不落地（M9）
+    expect(JSON.stringify({ ...sessionStorage })).not.toContain("secret-key-001");
+    expect(JSON.stringify({ ...sessionStorage })).not.toContain("secret-iv-0002");
+  });
+
+  it("environment options and required fields come from the backend", async () => {
+    const providers = [
+      {
+        ...PROVIDERS[0],
+        // 後端改了規則：店到店不要求手機、大宗寄倉不要求測標；環境只有一個選項
+        services: [
+          { value: "cvs_c2c", label: "超商取貨（店到店）（後端）", needs_sender_cell: false, needs_b2c_verification: false },
+          { value: "cvs_b2c", label: "超商取貨（大宗寄倉）（後端）", needs_sender_cell: false, needs_b2c_verification: false },
+        ],
+        environments: [{ value: "live", label: "正式環境（後端）", hint: null }],
+      },
+    ];
+    const fetchMock = stubApi(base({ [`${API}/providers`]: providers, [`POST ${API}/accounts`]: receipt("la9"), [`${API}/accounts`]: { items: [logAccount({ id: "la9" })] } }));
+    await mountApp("/erp/logistics/accounts/new");
+    await click("[data-testid=lwiz-provider-ecpay]");
+    expect(Array.from(document.querySelectorAll("[data-testid^=lwiz-env-]")).map((e) => e.getAttribute("data-testid"))).toEqual(["lwiz-env-live"]);
+    expect(q("[data-testid=lwiz-basic]")?.textContent).toContain("正式環境（後端）");
+    check("[data-testid=lwiz-service-cvs_c2c]");
+    check("[data-testid=lwiz-service-cvs_b2c]");
+    await settle();
+    expect(q("[data-testid=lwiz-b2c]")).toBeNull();
+    expect(q("[data-testid=lwiz-basic]")?.textContent).not.toContain("寄件人手機（必填）");
+    typeInto(q("[data-testid=lwiz-name]"), "綠界");
+    await settle();
+    await click("[data-testid=lwiz-create]");
+    expect(bodyOf(callsTo(fetchMock, `${API}/accounts`)[0])).toMatchObject({ environment: "live", b2c_verified: false });
   });
 
   it("tcat wizard only needs name and customer code", async () => {

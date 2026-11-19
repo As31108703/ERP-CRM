@@ -4,6 +4,7 @@ import { RouterLink } from "vue-router";
 import { ApiError } from "../../api/client";
 import type { SettlementSummary, SettlementUploadResult } from "../../api/types";
 import { useWorkspaceStore } from "../../stores/workspace";
+import { usePermissions } from "../company/production";
 import { yuan } from "../accounting/production/components/voucherApi";
 import { MAX_FILE_BYTES, readBase64, shortTime } from "../channels/production/channelsApi";
 import { erpErrorMessage } from "../shared/production/errors";
@@ -20,6 +21,7 @@ import { CHANNELS_PATH, fetchProblemRows, fetchSettlementSummary, SETTLEMENT_API
  */
 const emit = defineEmits<{ imported: [] }>();
 const store = useWorkspaceStore();
+const { canOpen } = usePermissions();
 
 type State = "idle" | "sending" | "account" | "kind" | "orders" | "error" | "preview";
 const state = ref<State>("idle");
@@ -211,7 +213,11 @@ const rowsText = (rows: number[]) => rows.map((n) => `第 ${n} 列`).join("、")
 
       <template v-else-if="state === 'account'">
         <p class="pup-ask" data-testid="payout-upload-ask-account">{{ message }}</p>
-        <div class="ppage__actions">
+        <p v-if="!accounts.length" class="ppage__meta" data-testid="payout-upload-no-account">
+          請先到通路頁新增這個平台的賣場，再重新上傳這份報表。
+          <RouterLink v-if="canOpen('erp-channel-connect')" :to="CHANNELS_PATH" data-testid="payout-upload-to-channels">到通路頁</RouterLink>
+        </p>
+        <div v-else class="ppage__actions">
           <button v-for="a in accounts" :key="a.id" type="button" class="btn btn--sm" :disabled="store.busy" :data-testid="`payout-upload-account-${a.id}`" @click="chooseAccount(a.id)">{{ a.display_name }}</button>
         </div>
       </template>
@@ -281,7 +287,7 @@ const rowsText = (rows: number[]) => rows.map((n) => `第 ${n} 列`).join("、")
           </div>
 
           <template v-if="committed">
-            <p v-if="summary.details_purged" class="ppage__meta" data-testid="payout-preview-purged">這份檔案的明細已經清除（確認超過 7 天），以下是確認時的結果。</p>
+            <p v-if="summary.details_purged" class="ppage__meta" data-testid="payout-preview-purged">{{ summary.details_purged_note ?? "這份檔案的明細已經清除，以下是確認時的結果。" }}</p>
             <p v-else-if="done" class="ppage__ok" role="status" data-testid="payout-preview-done">已匯入，撥款清單已更新。</p>
             <ul class="ppage__list" data-testid="payout-preview-results">
               <li v-for="r in summary.results" :key="r.statement_key" class="ppage__row" :data-testid="`payout-result-${r.statement_key}`">

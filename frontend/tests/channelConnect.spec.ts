@@ -196,6 +196,21 @@ describe("channel connect wizard", () => {
     expect(q("[data-testid=wizard-shop-id-label]")?.textContent).toBe("平台的賣場編號（可以不填）");
   });
 
+  it("developer link needs the developer module as well as the permission", async () => {
+    for (const modules of [[...MODULES, "developer"], MODULES]) {
+      resetClient();
+      stubApi(base("website", { "/api/v1/workspace/view": { ...view(["developer:manage"]), modules } }));
+      await mountApp("/erp/channels/connect/website");
+      typeInto("[data-testid=wizard-shop-name]", "官網");
+      await submit("[data-testid=wizard-shop-form]");
+      await vi.waitFor(() => expect(q("[data-testid=wizard-no-choice]")).not.toBeNull());
+      const link = q("[data-testid=wizard-no-choice] a");
+      if (modules.includes("developer")) expect(link?.getAttribute("href")).toContain("/erp/developer");
+      else expect(link).toBeNull();
+      document.body.innerHTML = "";
+    }
+  });
+
   it("invoice step posts channel mode", async () => {
     const fetchMock = stubApi(
       base("shopee", {

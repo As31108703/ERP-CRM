@@ -4,13 +4,15 @@ import type { DevOptions, DevWebhook, MutationResult } from "../../api/types";
 import { useWorkspaceStore } from "../../stores/workspace";
 import Dialog from "../../ui/Dialog.vue";
 import { taipeiTime } from "../einvoice/production/api";
-import { erpErrorMessage } from "../shared/production/errors";
+import { erpErrorMessage, staleAfter } from "../shared/production/errors";
 import { DEV_API, fetchWebhooks, labelOf, revealed, type WebhookVerb } from "./developerApi";
 import SecretOnceDialog from "./SecretOnceDialog.vue";
 
 /**
  * webhook 端點（`webhook_endpoint.*`）：新增（網址與事件）、傳送測試事件、輪換密鑰、停用與重新啟用。
- * 事件名稱來自後端的 `options.webhook_events`；狀態名稱與停用原因照後端的 `status_label`、`disabled_reason`。
+ * 事件名稱來自後端的 `options.webhook_events`；狀態名稱與停用原因照後端的 `status_label`、`disabled_reason`；
+ * 每個端點能按哪些按鈕照後端的 `actions`，輪換前的說明是後端的 `options.rotation_note`。
+ * 動作被拒絕（4xx，例如排程已經自動停用了端點）時重新讀取一次並保留錯誤訊息。
  * 新增與輪換回應的密鑰（`reveal.secret`）只放在這個元件的區域狀態，關閉對話框或離開頁面就清掉。
  * 送出測試事件、重新啟用之後通知父元件重新讀取投遞紀錄（`changed`）。
  */
@@ -89,6 +91,10 @@ async function act(ep: DevWebhook, verb: WebhookVerb): Promise<void> {
   const res = await store.run<MutationResult>("POST", DEV_API.webhookVerb(ep.id, verb), {}, { localError: true });
   if (res === null) {
     rowError.value = { ...rowError.value, [ep.id]: failMessage() };
+    if (staleAfter(store.lastError)) {
+      rotating.value = null;
+      await load();
+    }
     return;
   }
   if (verb === "rotate-secret") {
@@ -126,21 +132,19 @@ onBeforeUnmount(() => {
         <div class="ppage__main">
           <span class="ppage__name dev-url">{{ ep.url }}</span>
           <span class="ppage__meta">事件：{{ ep.events.map(eventLabel).join("、") }}</span>
-          <span class="ppage__meta">狀態：{{ ep.status_label ?? (ep.status === "active" ? "" : "已停用") }}</span>
-          <span v-if="ep.status !== 'active' && ep.disabled_reason" class="ppage__meta dev-warn" data-testid="webhook-disabled-reason">原因：{{ ep.disabled_reason }}</span>
-          <span v-else-if="ep.status === 'active' && ep.consecutive_failure_since" class="ppage__meta dev-warn">從 {{ taipeiTime(ep.consecutive_failure_since) }} 起一直送不到，持續送不到會自動停用。</span>
+          <span class="ppage__meta">狀態：{{ ep.status_label }}</span>
+          <span v-if="ep.disabled_reason" class="ppage__meta dev-warn" data-testid="webhook-disabled-reason">原因：{{ ep.disabled_reason }}</span>
+          <span v-else-if="ep.consecutive_failure_since" class="ppage__meta dev-warn">從 {{ taipeiTime(ep.consecutive_failure_since) }} 起一直送不到，持續送不到會自動停用。</span>
           <span v-if="ep.previous_expires_at" class="ppage__meta">舊密鑰到 {{ taipeiTime(ep.previous_expires_at) }} 前仍有效。</span>
         </div>
         <div class="ppage__actions">
-          <template v-if="ep.status === 'active'">
-            <button type="button" class="btn btn--sm" :disabled="store.busy" :data-testid="`webhook-test-${ep.id}`" @click="act(ep, 'test')">傳送測試事件</button>
-            <button type="button" class="btn btn--sm" :disabled="store.busy" :data-testid="`webhook-rotate-${ep.id}`" @click="rotating = rotating === ep.id ? null : ep.id">輪換密鑰</button>
-            <button type="button" class="btn btn--sm" :disabled="store.busy" :data-testid="`webhook-disable-${ep.id}`" @click="act(ep, 'disable')">停用</button>
-          </template>
-          <button v-else type="button" class="btn btn--sm" :disabled="store.busy" :data-testid="`webhook-enable-${ep.id}`" @click="act(ep, 'enable')">重新啟用</button>
+          <button v-if="ep.actions.test" type="button" class="btn btn--sm" :disabled="store.busy" :data-testid="`webhook-test-${ep.id}`" @click="act(ep, 'test')">傳送測試事件</button>
+          <button v-if="ep.actions.rotate_secret" type="button" class="btn btn--sm" :disabled="store.busy" :data-testid="`webhook-rotate-${ep.id}`" @click="rotating = rotating === ep.id ? null : ep.id">輪換密鑰</button>
+          <button v-if="ep.actions.disable" type="button" class="btn btn--sm" :disabled="store.busy" :data-testid="`webhook-disable-${ep.id}`" @click="act(ep, 'disable')">停用</button>
+          <button v-if="ep.actions.enable" type="button" class="btn btn--sm" :disabled="store.busy" :data-testid="`webhook-enable-${ep.id}`" @click="act(ep, 'enable')">重新啟用</button>
         </div>
-        <div v-if="rotating === ep.id" class="erp-void dev-rotate" role="status" :data-testid="`webhook-rotate-explain-${ep.id}`">
-          <span>輪換後會產生新的密鑰。新舊密鑰在 24 小時內都有效，請在這段時間內把官網換成新的密鑰。</span>
+        <div v-if="rotating === ep.id && ep.actions.rotate_secret" class="erp-void dev-rotate" role="status" :data-testid="`webhook-rotate-explain-${ep.id}`">
+          <span>{{ options.rotation_note || "輪換後會產生新的密鑰，請盡快把官網換成新的密鑰。" }}</span>
           <div class="ppage__actions">
             <button type="button" class="btn btn--sm btn--primary" :disabled="store.busy" :data-testid="`webhook-rotate-confirm-${ep.id}`" @click="act(ep, 'rotate-secret')">產生新密鑰</button>
             <button type="button" class="btn btn--sm" @click="rotating = null">取消</button>

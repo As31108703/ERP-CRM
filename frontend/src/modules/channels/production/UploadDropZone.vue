@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { markRaw, reactive, ref } from "vue";
+import { computed, markRaw, reactive, ref } from "vue";
 import { RouterLink } from "vue-router";
 import { ApiError } from "../../../api/client";
 import type { ChnUploadResult } from "../../../api/types";
@@ -23,7 +23,9 @@ import ImportPreview from "./ImportPreview.vue";
  */
 const emit = defineEmits<{ imported: [] }>();
 const store = useWorkspaceStore();
-const { can } = usePermissions();
+const { can, canOpen, hasModule } = usePermissions();
+/** 撥款報表在撥款對帳頁上傳：要能打開那一頁、公司啟用撥款報表進件，而且能上傳（與撥款對帳頁的判斷相同）。 */
+const payoutsOpen = computed(() => canOpen("erp-acc-payouts") && hasModule("settlement_inbox") && can("recon:write"));
 
 type State = "reading" | "sending" | "account" | "kind" | "settlement" | "error" | "preview";
 interface Entry {
@@ -167,7 +169,7 @@ function remove(entry: Entry): void {
           <div v-if="e.accounts.length" class="ppage__actions">
             <button v-for="a in e.accounts" :key="a.id" type="button" class="btn btn--sm" :disabled="store.busy" :data-testid="`upload-account-${a.id}`" @click="chooseAccount(e, a.id)">{{ a.display_name }}</button>
           </div>
-          <RouterLink v-else-if="can('channels:manage')" :to="connectPath()" class="btn btn--sm btn--primary" data-testid="upload-connect">新增通路</RouterLink>
+          <RouterLink v-else-if="canOpen('erp-channel-connect')" :to="connectPath()" class="btn btn--sm btn--primary" data-testid="upload-connect">新增通路</RouterLink>
         </template>
 
         <template v-else-if="e.state === 'kind'">
@@ -179,7 +181,7 @@ function remove(entry: Entry): void {
 
         <template v-else-if="e.state === 'settlement'">
           <p class="erp-void" role="status" data-testid="upload-settlement">{{ e.message }}</p>
-          <RouterLink v-if="can('recon:write')" :to="PAYOUTS_PATH" class="btn btn--sm" data-testid="upload-payouts-link">到撥款對帳頁</RouterLink>
+          <RouterLink v-if="payoutsOpen" :to="PAYOUTS_PATH" class="btn btn--sm" data-testid="upload-payouts-link">到撥款對帳頁</RouterLink>
         </template>
 
         <template v-else-if="e.state === 'error'">

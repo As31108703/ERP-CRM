@@ -541,6 +541,148 @@ def test_purge_pii_no_starvation(
     assert _order(other, mine)["pii_masked_at"] is not None
 
 
+def test_mask_person_non_ascii_digits(chn_owner: ChnUser):
+    """全形數字與其他文字的數字：遮蔽後只留 ASCII 的末三碼，資料庫的遮蔽檢查也接受
+    （最終審查 I-1）。"""
+    full_width = mask_person({"name": "王小明", "phone": "０９１２－３４５－６７８"})
+    assert full_width == {"name": "王○○", "phone": "*******678"}
+    # 阿拉伯－印度數字不是 ASCII 數字，NFKC 也不會轉換：不留任何數字
+    arabic = mask_person({"phone": "٠٩١٢٣٤٥٦٧٨"})
+    assert arabic == {"phone": None}
+    mixed = mask_person({"phone": "09١٢345678"})
+    assert mixed == {"phone": "*****678"}
+    # 已遮蔽、但寫成全形：轉成 ASCII
+    assert mask_person({"phone": "＊＊＊６７８"}) == {"phone": "***678"}
+    with chn_owner.engine.connect() as conn:
+        for original, masked in (
+            ({"name": "王小明", "phone": "０９１２－３４５－６７８"}, full_width),
+            ({"phone": "٠٩١٢٣٤٥٦٧٨"}, arabic),
+            ({"phone": "09١٢345678"}, mixed),
+        ):
+            ok = conn.execute(
+                text("SELECT channel_masked_party(CAST(:n AS jsonb), CAST(:o AS jsonb))"),
+                {"n": json.dumps(masked), "o": json.dumps(original)},
+            ).scalar_one()
+            assert ok is True
+
+
+def test_purge_pii_full_width_phone(shop: ChnUser):
+    """電話是全形數字的訂單照樣遮蔽，修訂紀錄的檢查也通過（最終審查 I-1）。"""
+    source = {"external_order_id": "ORD-FW"}
+    party = {"name": "王小明", "phone": "０９１２３４５６７８"}
+    shop.ingest(shop.unified(source=source, status="pending_payment", recipient=party))
+    shop.ingest(shop.unified(source=source, status="cancelled", recipient=party))
+    [row] = shop.rows("SELECT id FROM channel_order WHERE external_order_id = 'ORD-FW'")
+    order = str(row["id"])
+    _age_all(shop, 181)
+    _run(shop, retention.PII_KIND)
+    masked = _order(shop, order)
+    assert masked["pii_masked_at"] is not None
+    assert masked["unified"]["recipient"]["phone"] == "*******678"
+    for unified in _revisions(shop, order):
+        assert unified["recipient"]["phone"] == "*******678"
+
+
+def _failing_for(monkeypatch: pytest.MonkeyPatch, bad: set[str]) -> None:
+    """讓 `bad` 裡的訂單在遮蔽時拋出非 Problem 的例外（模擬資料庫拒絕或程式錯誤）。"""
+    real = retention.mask_handler
+
+    def handler(order_id: uuid.UUID, cutoff: Any) -> Any:
+        if str(order_id) in bad:
+
+            def boom(_ctx: Any, _payload: dict[str, Any]) -> str:
+                raise RuntimeError("王小明 0912345678")
+
+            return boom
+        return real(order_id, cutoff)
+
+    monkeypatch.setattr(retention, "mask_handler", handler)
+
+
+def test_purge_pii_continues_after_unexpected_error(shop: ChnUser, monkeypatch: pytest.MonkeyPatch):
+    """一張訂單遮蔽失敗（非 Problem 的例外）只記公司 id 與例外種類，其他訂單照樣遮蔽，
+    工作本身成功（最終審查 I-1）。"""
+    bad = _closed_order(shop, "ORD-BAD")
+    good = _closed_order(shop, "ORD-GOOD")
+    _age_all(shop, 181)
+    _failing_for(monkeypatch, {bad})
+    messages: list[str] = []
+    handler_id = retention.logger.add(lambda m: messages.append(str(m)), level="INFO")
+    try:
+        _run(shop, retention.PII_KIND)
+    finally:
+        retention.logger.remove(handler_id)
+    assert _order(shop, bad)["pii_masked_at"] is None
+    assert _order(shop, good)["pii_masked_at"] is not None
+    joined = "\n".join(messages)
+    assert "RuntimeError" in joined and shop.company_id in joined
+    assert "王小明" not in joined and "0912345678" not in joined
+
+
+def test_purge_pii_archived_company(shop: ChnUser):
+    """已封存公司的訂單照樣遮蔽並留稽核（保存期限的義務，最終審查 I-2）。"""
+    order = _closed_order(shop, "ORD-ARC")
+    _age_all(shop, 181)
+    _age(shop.engine, "UPDATE workspace SET archived_at = now() WHERE id = :c", c=shop.company_id)
+    _run(shop, retention.PII_KIND)
+    masked = _order(shop, order)
+    assert masked["pii_masked_at"] is not None
+    _assert_masked(masked["unified"])
+    [log] = shop.rows(
+        "SELECT actor_kind, target_id FROM audit_log WHERE event = :e", e=retention.MASK
+    )
+    assert (log["actor_kind"], log["target_id"]) == ("system", order)
+
+
+def test_archived_company_refuses_other_system_commands(shop: ChnUser):
+    """已封存的公司只能執行 `module_exempt` 的系統命令；其他系統命令照樣 404。"""
+    from src.core.problem import Problem
+    from src.modules.developer.delivery import AUTO_DISABLE
+    from src.platform import pipeline
+
+    _age(shop.engine, "UPDATE workspace SET archived_at = now() WHERE id = :c", c=shop.company_id)
+    with pytest.raises(Problem) as exc:
+        pipeline.run_system(
+            shop.engine,
+            shop.app_settings,
+            company_id=uuid.UUID(shop.company_id),
+            action=AUTO_DISABLE,
+            handler=lambda _ctx, _payload: None,
+            payload={},
+            key="archived-check",
+        )
+    assert (exc.value.status, exc.value.code) == (404, "company_missing")
+
+
+def test_purge_pii_fairness_keyset(
+    shop: ChnUser, erp_app: Any, prod_engine: Engine, monkeypatch: pytest.MonkeyPatch
+):
+    """一家公司排在最前面、一直遮蔽失敗的訂單比每次上限還多，其他公司的訂單照樣輪得到：
+    候選從上一次停下的 `(updated_at, id)` 之後繼續（最終審查 I-2）。"""
+    monkeypatch.setattr(retention, "PII_MAX", 2)
+    original = retention.mask_handler
+    stuck = [_closed_order(shop, f"ORD-S{n}") for n in range(3)]
+    _age_all(shop, 200)
+    _failing_for(monkeypatch, set(stuck))
+    other = ChnUser(erp_app.app, prod_engine, "fair@example.com")
+    other.ready_channels(tax_id=TAX_IDS[1])
+    other.channel_account("shopee", "另一家的賣場")
+    mine = _closed_order(other, "ORD-F1")
+    _age_all(other, 190)
+
+    _run(shop, retention.PII_KIND)
+    assert _order(other, mine)["pii_masked_at"] is None
+    _run(shop, retention.PII_KIND)
+    # 第二次從上一次停下的位置之後繼續：越過失敗的那幾張，輪到另一家公司
+    assert _order(other, mine)["pii_masked_at"] is not None
+    assert all(_order(shop, o)["pii_masked_at"] is None for o in stuck)
+    # 到尾端之後再從頭開始：失敗的訂單之後照樣會再試
+    monkeypatch.setattr(retention, "mask_handler", original)
+    _run(shop, retention.PII_KIND)
+    _run(shop, retention.PII_KIND)
+    assert all(_order(shop, o)["pii_masked_at"] is not None for o in stuck)
+
+
 def test_delete_in_batches(chn_owner: ChnUser):
     """分批刪除直到沒有符合的列（審查 m-7）。"""
     chn_owner.ready_channels()

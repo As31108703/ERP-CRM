@@ -276,7 +276,11 @@ test("channels › cvs batch and status push", async ({ request }) => {
   await expect(page.getByTestId("cvs-progress")).toContainText("建立進度：3／3", { timeout: 90_000 });
   const popup = page.waitForEvent("popup");
   await page.getByTestId("cvs-print").getByRole("button").first().click();
-  await (await popup).close();
+  // 分頁有開出來、沒有錯誤訊息；物流商的標籤放在沒有任何權限的 sandbox iframe 裡
+  const label = await popup;
+  await expect(label.locator("iframe[sandbox='']")).toHaveCount(1, { timeout: 30_000 });
+  await expect(page.getByTestId("cvs-print-error")).toHaveCount(0);
+  await label.close();
 
   // 替身送「已取貨」（2067）：訂單時間軸出現已送達，官網收到 order.shipped 與 order.delivered
   await logisticsNotify(request, "2067");
@@ -406,7 +410,15 @@ test("channels › momo store e106 invoice by momo", async () => {
   const shipment = await shipOrder(w.owner.api, w.company, order.sales_order!.id);
   await open(page, `/erp/sales/shipments/${shipment.id}`, "invoice-panel");
   await expect(page.getByTestId("invoice-panel-issuer")).toHaveText("由momo開立，不需要你開");
-  // 背景處理一輪後仍沒有任何發票
-  await page.waitForTimeout(5_000);
+  // 開不開發票在出貨單過帳時就決定了（同一個交易）；再等背景的事件處理確實讀過這張出貨單
+  // （入帳的讀取方已經為它建立傳票、或記成入帳待處理），之後仍沒有任何發票。只用條件等待，不固定 sleep
+  await expect
+    .poll(async () => {
+      const vouchers = await apiGet<{ items: unknown[] }>(w.owner.api, `/api/v1/accounting/vouchers?source_doc_id=${encodeURIComponent(shipment.id)}`, w.company);
+      if (vouchers.items.length) return true;
+      const pending = await apiGet<{ items: { doc_id: string | null }[] }>(w.owner.api, "/api/v1/accounting/posting/pending", w.company);
+      return pending.items.some((p) => p.doc_id === shipment.id);
+    }, { timeout: 60_000 })
+    .toBe(true);
   expect(await invoicesOf(w.owner.api, w.company, "shipment", shipment.id)).toEqual([]);
 });

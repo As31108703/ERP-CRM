@@ -13,6 +13,8 @@ const seg = (id: string) => encodeURIComponent(id);
 export const LOG_API = {
   accounts: `${BASE}/accounts`,
   credentials: (id: string) => `${BASE}/accounts/${seg(id)}/credentials`,
+  pause: (id: string) => `${BASE}/accounts/${seg(id)}/pause`,
+  resume: (id: string) => `${BASE}/accounts/${seg(id)}/resume`,
   carriers: `${BASE}/carriers`,
   providers: `${BASE}/providers`,
   toShip: (group: string) => `${BASE}/to-ship?group=${encodeURIComponent(group)}`,

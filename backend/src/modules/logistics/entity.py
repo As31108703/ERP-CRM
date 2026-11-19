@@ -10,7 +10,7 @@
 """
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import ARRAY, BigInteger, Column, FetchedValue, Text
@@ -27,6 +27,8 @@ CONNECTIONS = ("api", "file")
 ACCOUNT_STATUSES = ("active", "paused")
 SERVICES = ("home", "cvs_c2c", "cvs_b2c")
 SOURCES = ("push", "poll", "file", "manual", "platform")
+# 貨態查詢（`logistics.poll_tracking`）的間隔；畫面的說明句由後端依這個值產生
+STATUS_POLL_EVERY = timedelta(hours=6)
 
 STATUSES = (
     "requested",

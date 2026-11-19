@@ -12,9 +12,10 @@ import { fetchCarriers, fetchLogAccounts, fetchProviders, LOG_API, SHIPPING_PATH
 /**
  * 新增物流帳號（`/erp/logistics/accounts/new`，`logistics:manage`）。可以選的物流服務、寄送方式、連線方式與
  * 憑證欄位（含「去哪裡找」的 `hint`）全部來自後端 `GET /api/v1/logistics/providers`，前端不另存清單：
- * - 有 API 連線（`connections` 有 `api`）的物流服務（例如綠界）：名稱與環境 → 寄送方式（勾了大宗寄倉
- *   `cvs_b2c` 時說明測標並有「已完成 B2C 測標」）→ 憑證（送出前清空輸入，之後只顯示「已設定（末四碼）」）
- *   → 完成；後端的 `push_reachable` 是 false 時說明「貨態每 6 小時查詢一次」。
+ * - 有 API 連線（`connections` 有 `api`）的物流服務（例如綠界）：名稱與環境（選項是後端的 `environments`）→
+ *   寄送方式（勾了後端標為 `needs_b2c_verification` 的寄送方式時說明測標並有「已完成 B2C 測標」；標為
+ *   `needs_sender_cell` 的要填寄件人手機）→ 憑證（送出前清空輸入，之後只顯示「已設定（末四碼）」）
+ *   → 完成；排程查詢貨態時照後端的 `poll_note` 說明。
  * - 沒有 API 的（例如黑貓、新竹）：名稱與客代；說明第一版以「上傳單號檔」或「刷單號」帶回單號，並連到
  *   後端 `/carriers` 給的官方貨態查詢頁。
  */
@@ -31,7 +32,10 @@ const chosen = computed(() => providers.value.find((p) => p.provider === provide
 const api = computed(() => Boolean(chosen.value?.connections.some((c) => c.value === "api")));
 const credentialFields = computed(() => chosen.value?.credential_fields ?? []);
 
-const form = reactive({ display_name: "", merchant_ref: "", environment: "test", services: [] as string[], b2c_verified: false, sender_name: "", sender_phone: "" });
+const form = reactive({ display_name: "", merchant_ref: "", environment: "", services: [] as string[], b2c_verified: false, sender_name: "", sender_phone: "" });
+/** 勾選的寄送方式裡，後端標為要填某個欄位的（規則在後端 `/providers`，前端不另存）。 */
+const pickedServices = computed(() => (chosen.value?.services ?? []).filter((s) => form.services.includes(s.value)));
+const needsB2c = computed(() => api.value && pickedServices.value.some((s) => s.needs_b2c_verification));
 const basicError = ref("");
 const accountId = ref("");
 const account = ref<LogAccount | null>(null);
@@ -43,6 +47,8 @@ function choose(next: LogProvider): void {
   provider.value = next.provider;
   form.services = next.services.length === 1 ? [next.services[0].value] : [];
   form.b2c_verified = false;
+  // 預設第一個環境選項（後端依序給，第一個是測試環境）
+  form.environment = next.environments[0]?.value ?? "";
   basicError.value = "";
   step.value = "basic";
 }
@@ -56,7 +62,7 @@ async function reloadAccount(): Promise<void> {
 }
 
 /** 以 API 建超商店到店寄件單時一定要有寄件人手機；格式（09 開頭 10 碼）由後端檢查並回原因。 */
-const needsCell = computed(() => api.value && form.services.includes("cvs_c2c"));
+const needsCell = computed(() => api.value && pickedServices.value.some((s) => s.needs_sender_cell));
 
 async function createAccount(): Promise<void> {
   if (store.busy || !chosen.value) return;
@@ -80,8 +86,8 @@ async function createAccount(): Promise<void> {
     services: form.services,
   };
   if (api.value) {
-    body.environment = form.environment;
-    body.b2c_verified = form.services.includes("cvs_b2c") && form.b2c_verified;
+    if (form.environment) body.environment = form.environment;
+    body.b2c_verified = needsB2c.value && form.b2c_verified;
     // 寄件人（印在託運單上）；後端把電話正規化（全形、空白、-），不是數字或店到店不是手機時回 422
     const sender: Record<string, string> = {};
     if (form.sender_name.trim()) sender.name = form.sender_name.trim();
@@ -180,10 +186,9 @@ onMounted(() => {
         </label>
 
         <template v-if="api">
-          <fieldset class="ppage__checks">
+          <fieldset v-if="chosen.environments.length" class="ppage__checks">
             <legend>環境</legend>
-            <label class="ppage__check"><input v-model="form.environment" type="radio" value="test" data-testid="lwiz-env-test" /> 測試環境（先試著建單，不會真的寄出）</label>
-            <label class="ppage__check"><input v-model="form.environment" type="radio" value="live" data-testid="lwiz-env-live" /> 正式環境</label>
+            <label v-for="e in chosen.environments" :key="e.value" class="ppage__check"><input v-model="form.environment" type="radio" :value="e.value" :data-testid="`lwiz-env-${e.value}`" /> {{ e.label }}<template v-if="e.hint">（{{ e.hint }}）</template></label>
           </fieldset>
           <p class="field__hint">測試帳號與正式帳號是分開的，下一步填的憑證要和這裡選的環境相同。</p>
         </template>
@@ -195,7 +200,7 @@ onMounted(() => {
           </label>
         </fieldset>
         <template v-if="api">
-          <div v-if="form.services.includes('cvs_b2c')" class="lwiz-b2c" data-testid="lwiz-b2c">
+          <div v-if="needsB2c" class="lwiz-b2c" data-testid="lwiz-b2c">
             <p class="ppage__meta">大宗寄倉（B2C）要先完成物流商的測標驗證：在物流商後台申請，印出測試標籤送到物流中心，通過後才可以正式寄件。還沒通過時先不要勾，系統不會用大宗寄倉建正式寄件單。</p>
             <label class="ppage__check"><input v-model="form.b2c_verified" type="checkbox" data-testid="lwiz-b2c-verified" /> 已完成 B2C 測標</label>
           </div>
@@ -246,7 +251,7 @@ onMounted(() => {
       <p v-if="credError" class="ppage__error" role="alert" data-testid="lwiz-cred-error">{{ credError }}</p>
       <p v-if="credRetype" class="ppage__error" role="alert" data-testid="lwiz-cred-retype">憑證沒有確定存好，請重新輸入每一欄再儲存一次。</p>
       <div class="ppage__actions">
-        <button type="button" class="btn btn--primary" :disabled="store.busy" data-testid="lwiz-cred-next" @click="finish">{{ account?.credential?.configured ? "完成" : "先跳過，之後再設定" }}</button>
+        <button type="button" class="btn btn--primary" :disabled="store.busy" data-testid="lwiz-cred-next" @click="finish">{{ account?.credential?.configured ? "完成" : "先跳過，之後到出貨頁的物流帳號設定" }}</button>
       </div>
     </section>
 
@@ -257,9 +262,10 @@ onMounted(() => {
         {{ account.display_name }}：{{ account.provider_label }}・{{ account.environment_label }}・{{ account.status_label }}<template v-if="account.services.length">・{{ account.services.map((s) => s.label).join("、") }}</template>
       </p>
       <template v-if="api">
-        <p v-if="account?.push_reachable === false" class="erp-void" role="note" data-testid="lwiz-poll-note">
-          這台系統目前收不到{{ chosen?.label ?? "物流商" }}的貨態通知（網址不是對外的 https），貨態每 6 小時查詢一次。
+        <p v-if="account?.poll_note" class="erp-void" role="note" data-testid="lwiz-poll-note">
+          這台系統目前收不到{{ chosen?.label ?? "物流商" }}的貨態通知（網址不是對外的 https）。{{ account.poll_note }}
         </p>
+        <p v-if="account?.credential && !account.credential.configured" class="ppage__meta" data-testid="lwiz-cred-later">API 憑證還沒設定：之後到出貨頁的物流帳號按「設定憑證」補上，才能建立寄件單。</p>
         <p class="ppage__meta">到出貨頁的「超商」勾選訂單，就可以建立超商寄件單並列印標籤。</p>
       </template>
       <template v-else>

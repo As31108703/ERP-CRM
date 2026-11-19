@@ -3,12 +3,13 @@ import { onMounted, ref, watch } from "vue";
 import type { DevDelivery, DevOptions } from "../../api/types";
 import { useWorkspaceStore } from "../../stores/workspace";
 import { taipeiTime } from "../einvoice/production/api";
-import { erpErrorMessage } from "../shared/production/errors";
+import { erpErrorMessage, staleAfter } from "../shared/production/errors";
 import { DEV_API, fetchDeliveries, labelOf } from "./developerApi";
 
 /**
  * 投遞紀錄（`GET /api/v1/developer/deliveries`）：每次投遞的時間、事件、狀態碼、回應前 512 字元
- * （後端已遮蔽）與下次重送時間。送不到（`failed`）的可以「手動重送」（`webhook_delivery.redeliver`）。
+ * （後端已遮蔽）與下次重送時間。後端說可以重送（`can_redeliver`：送不到、或等待太久還沒送出）的才有
+ * 「手動重送」（`webhook_delivery.redeliver`）；被拒絕（4xx）時重新讀取一次並保留錯誤訊息。
  * `refreshToken` 變動時重新讀取（例如送出測試事件之後）。
  */
 const props = defineProps<{ options: DevOptions; refreshToken: number }>();
@@ -61,7 +62,9 @@ async function redeliver(d: DevDelivery): Promise<void> {
   rowError.value = { ...rowError.value, [id]: "" };
   const res = await store.run("POST", DEV_API.redeliver(d.id), {}, { localError: true });
   if (res === null) {
-    rowError.value = { ...rowError.value, [id]: store.lastError ? erpErrorMessage(store.lastError) : store.error };
+    const err = store.lastError;
+    rowError.value = { ...rowError.value, [id]: err ? erpErrorMessage(err) : store.error };
+    if (staleAfter(err)) await load();
     return;
   }
   await load();
@@ -92,7 +95,7 @@ onMounted(() => void load());
         <div class="ppage__main">
           <span class="ppage__name">{{ eventLabel(d.event_type) }}</span>
           <span class="ppage__meta">
-            {{ taipeiTime(d.created_at) }}・{{ d.status_label ?? d.status }}・第 {{ d.attempt }} 次・狀態碼
+            {{ taipeiTime(d.created_at) }}・{{ d.status_label }}・第 {{ d.attempt }} 次・狀態碼
             <span class="num" data-testid="delivery-code">{{ d.last_status_code ?? "—" }}</span>
           </span>
           <span class="ppage__meta dev-mono">{{ d.event_id }}</span>
@@ -100,7 +103,7 @@ onMounted(() => void load());
           <span v-if="d.next_attempt_at" class="ppage__meta">下次重送：{{ taipeiTime(d.next_attempt_at) }}</span>
           <pre v-if="excerpt(d)" class="dev-excerpt" data-testid="delivery-excerpt">{{ excerpt(d) }}</pre>
         </div>
-        <div v-if="d.status === 'failed'" class="ppage__actions">
+        <div v-if="d.can_redeliver" class="ppage__actions">
           <button type="button" class="btn btn--sm" :disabled="store.busy" :data-testid="`delivery-redeliver-${d.id}`" @click="redeliver(d)">手動重送</button>
         </div>
         <p v-if="rowError[String(d.id)]" class="ppage__error" role="alert">{{ rowError[String(d.id)] }}</p>

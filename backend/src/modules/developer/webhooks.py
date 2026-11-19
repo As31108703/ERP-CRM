@@ -59,6 +59,11 @@ DISABLE_AFTER = timedelta(days=3)
 URL_MAX = 2000
 # 每家公司（或沙盒工作區）最多幾個端點：每個事件會對每個端點各送一次
 ENDPOINT_MAX = 10
+# 輪換前的說明（畫面照這句顯示，重疊期改了也跟著變）
+ROTATION_NOTE = (
+    f"輪換後會產生新的密鑰。新舊密鑰在 {int(ROTATION_OVERLAP.total_seconds() // 3600)} 小時內"
+    "都有效，請在這段時間內把官網換成新的密鑰。"
+)
 PREVIOUS_REVOKED = "上一次輪換保留的舊密鑰已立即失效，只剩剛換掉的那把在 24 小時內仍有效"
 MANUAL_REASON = "手動停用"
 AUTO_REASON = "連續 3 天送不到"
@@ -238,8 +243,8 @@ def update(ctx: CommandContext, rid: object, body: dict[str, Any]) -> str:
         if url != row.url:
             changes["url"] = {"from": origin(row.url), "to": origin(url)}
             row.url = url
-            # 換了網址：舊網址的連續失敗不算在新網址上（不會因此被自動停用）
-            row.consecutive_failure_since = None
+            # 換了網址：舊網址的連續失敗不算在新網址上（不會因此被自動停用，斷路器也關閉）
+            reset_failures(row)
     if "events" in body:
         events = _events(body["events"])
         if events != list(row.events):
@@ -282,7 +287,7 @@ def enable(ctx: CommandContext, rid: object, body: dict[str, Any]) -> str:
     ensure(row.status == "disabled", 409, "webhook_endpoint_active", "這個端點已經是啟用中")
     row.status = "active"
     row.disabled_reason = None
-    row.consecutive_failure_since = None
+    reset_failures(row)
     _touch(row)
     return str(row.id)
 
@@ -346,6 +351,13 @@ def _auto_mail(ctx: CommandContext, row: WebhookEndpointRow) -> str:
     )
 
 
+def reset_failures(row: WebhookEndpointRow) -> None:
+    """清除連續失敗的紀錄（送達、重新啟用、換網址）：自動停用的計時與斷路器都重來。"""
+    row.consecutive_failure_since = None
+    row.consecutive_failures = 0
+    row.probe_after = None
+
+
 def still_failing(row: WebhookEndpointRow | None, since: datetime) -> bool:
     """端點仍啟用、而且從 `since` 起一直送不到（中間沒有送達或重新啟用）。"""
     return (
@@ -404,6 +416,13 @@ def view(row: WebhookEndpointRow, now: datetime) -> dict[str, Any]:
         "previous_expires_at": common.iso(overlap),
         "created_at": common.iso(row.created_at),
         "row_version": row.row_version,
+        # 這個端點目前可以按的動作（依狀態；讀寫都要 developer:manage，見 router）
+        "actions": {
+            "test": row.status == "active",
+            "rotate_secret": row.status == "active",
+            "disable": row.status == "active",
+            "enable": row.status == "disabled",
+        },
     }
 
 

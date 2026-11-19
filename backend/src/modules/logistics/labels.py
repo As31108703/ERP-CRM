@@ -42,6 +42,8 @@ SERVICE_LABELS: dict[str, str] = {
 }
 
 ENVIRONMENT_LABELS: dict[str, str] = {"test": "測試環境", "live": "正式環境"}
+# 環境選項的說明（設定精靈）
+ENVIRONMENT_HINTS: dict[str, str] = {"test": "先試著建單，不會真的寄出", "live": ""}
 CONNECTION_LABELS: dict[str, str] = {"api": "API 自動建單", "file": "自行建單後帶回單號"}
 ACCOUNT_STATUS_LABELS: dict[str, str] = {"active": "使用中", "paused": "已暫停"}
 

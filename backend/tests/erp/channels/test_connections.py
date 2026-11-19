@@ -230,3 +230,48 @@ def test_environment_push_reachable(
             logistics,
             webhook,
         )
+
+
+def test_account_actions_and_status_notice(
+    chn_owner: ChnUser, momo: FakeAdapter, erp_app: TestClient, prod_engine: Engine
+):
+    """通路帳號列的 `actions` 依角色與連線狀態，中斷或暫停後可以恢復、可以重新輸入憑證；卡片的
+    提醒句 `status_notice` 一切正常時是 null（最終審查前端 I-1、M1）。"""
+    chn_owner.ready_channels()
+    account = chn_owner.channel_account("momo_supplier", "momo 供應商", "V002")
+    shopee = chn_owner.channel_account("shopee", "蝦皮賣場", "S-2")
+    view = chn_owner.channel_account_view(account)
+    assert view["actions"] == {"pause": True, "resume": False, "set_credentials": True}
+    assert view["status_notice"] is None
+    assert [f["key"] for f in view["credential_fields"]] == ["vendor_code", "password", "otp_last3"]
+    plain = chn_owner.channel_account_view(shopee)
+    assert plain["actions"]["set_credentials"] is False
+    assert plain["credential_fields"] is None
+
+    # 平台拒絕憑證（抓單排程以系統命令中斷）：可以恢復，也可以重新輸入憑證
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO channel_connection (workspace_id, channel_account_id, connection, "
+                "status, row_version) VALUES (:w, :a, 'file', 'disconnected', 1) "
+                "ON CONFLICT (workspace_id, channel_account_id) "
+                "DO UPDATE SET status = 'disconnected'"
+            ),
+            {"w": chn_owner.company_id, "a": account},
+        )
+    view = chn_owner.channel_account_view(account)
+    assert view["actions"] == {"pause": False, "resume": True, "set_credentials": True}
+    assert view["status_notice"] == view["status_label"]
+    assert chn_owner.connection_cmd(account, "resume").status_code == 200
+    view = chn_owner.channel_account_view(account)
+    assert view["status"] == "active" and view["actions"]["pause"] is True
+    assert chn_owner.connection_cmd(account, "pause").status_code == 200
+    view = chn_owner.channel_account_view(account)
+    assert view["actions"] == {"pause": False, "resume": True, "set_credentials": True}
+    assert view["status_notice"] == view["status_label"]
+
+    # 沒有 channels:manage 的角色看不到任何動作
+    clerk = ChnUser(erp_app.app, prod_engine, "accountant@example.com")
+    add_member(prod_engine, clerk, chn_owner.company_id, "accountant")
+    for item in clerk.channel_accounts():
+        assert item["actions"] == {"pause": False, "resume": False, "set_credentials": False}

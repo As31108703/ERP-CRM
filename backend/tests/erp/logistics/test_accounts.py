@@ -202,7 +202,23 @@ def test_providers(shop: LogUser) -> None:
     assert all(f["hint"] for f in ecpay["credential_fields"])
     assert "create" in ecpay["capabilities"]
     tcat = by["tcat"]
-    assert tcat["services"] == [{"value": "home", "label": "宅配"}]
+    assert tcat["services"] == [
+        {
+            "value": "home",
+            "label": "宅配",
+            "needs_sender_cell": False,
+            "needs_b2c_verification": False,
+        }
+    ]
+    # 寄送方式要填的欄位與環境選項也由後端提供（最終審查 M2）
+    flags = {
+        s["value"]: (s["needs_sender_cell"], s["needs_b2c_verification"]) for s in ecpay["services"]
+    }
+    assert flags == {"cvs_c2c": (True, False), "cvs_b2c": (False, True)}
+    assert [(e["value"], e["label"]) for e in ecpay["environments"]] == [
+        ("test", "測試環境"),
+        ("live", "正式環境"),
+    ]
     assert [c["value"] for c in tcat["connections"]] == ["file"]
     assert tcat["credential_fields"] == []
     assert len(by["manual"]["services"]) == 3
@@ -223,3 +239,43 @@ def test_no_account_for_platform_or_manual(shop: LogUser) -> None:
         assert (error["code"], error["detail"]) == ("fields_invalid", {"field": "provider"})
         assert "不需要建立物流帳號" in error["message"]
     assert shop.logistics_accounts() == []
+
+
+def test_account_actions_and_poll_note(
+    shop: LogUser, erp_app: TestClient, prod_engine: Engine
+) -> None:
+    """帳號列的 `actions` 依角色與狀態（最終審查前端 I-2）；`poll_note` 是排程查詢貨態的說明句。"""
+    from src.modules.logistics import accounts
+
+    with fake_ecpay():
+        ecpay = shop.ok(
+            shop.new_logistics_account(
+                provider="ecpay",
+                display_name="綠界",
+                environment="test",
+                connection="api",
+                services=["home"],
+            )
+        )["result"]
+        hct = shop.ok(shop.new_logistics_account(provider="hct", display_name="新竹物流"))["result"]
+        views = {a["id"]: a for a in shop.logistics_accounts()}
+        assert views[ecpay]["actions"] == {"pause": True, "resume": False, "set_credentials": True}
+        assert views[hct]["actions"] == {"pause": True, "resume": False, "set_credentials": False}
+        assert [f["name"] for f in views[ecpay]["credential_fields"]] == [
+            "merchant_id",
+            "hash_key",
+            "hash_iv",
+        ]
+        assert views[hct]["credential_fields"] == []
+        poll = "status_poll" in views[ecpay]["capabilities"]
+        assert views[ecpay]["poll_note"] == (accounts.POLL_NOTE if poll else None)
+        assert views[hct]["poll_note"] is None
+
+        assert shop.post(f"{LOG}/accounts/{ecpay}/pause", {}).status_code == 200
+        [paused] = [a for a in shop.logistics_accounts() if a["id"] == ecpay]
+        assert paused["actions"] == {"pause": False, "resume": True, "set_credentials": True}
+
+        clerk = LogUser(erp_app.app, prod_engine, "warehouse@example.com")
+        add_member(prod_engine, clerk, shop.company_id, "warehouse")
+        for view in clerk.logistics_accounts():
+            assert view["actions"] == {"pause": False, "resume": False, "set_credentials": False}
