@@ -103,10 +103,10 @@ def test_override_hosts_restricted():
 
 
 def test_integrations_from_env(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("INTEGRATIONS__WEBHOOK_STUB_HOST", "website-stub")
+    monkeypatch.setenv("INTEGRATIONS__WEBHOOK_STUB_HOST", "127.0.0.1")
     monkeypatch.setenv("INTEGRATIONS__HOOK_RATE_PER_MINUTE", "5")
     settings = Settings()
-    assert settings.integrations.webhook_stub_host == "website-stub"
+    assert settings.integrations.webhook_stub_host == "127.0.0.1"
     assert settings.integrations.hook_rate_per_minute == 5
 
     monkeypatch.setenv(
@@ -155,8 +155,8 @@ STUB_RULE = (
 
 def test_stub_host_in_production_requires_allow_private(prod_settings: Settings):
     stub = IntegrationsConfig(webhook_stub_host="website-stub")
-    # 模擬模式不需要
-    check_integrations(AppConfig(), stub)
+    # 模擬模式不需要（但只接受本機，見下一個測試）
+    check_integrations(AppConfig(), IntegrationsConfig(webhook_stub_host="localhost"))
     with pytest.raises(ValueError) as exc:
         check_integrations(prod_settings.app, stub)
     assert STUB_RULE in str(exc.value)
@@ -176,6 +176,35 @@ def test_stub_host_in_production_requires_allow_private(prod_settings: Settings)
     with pytest.raises(ValueError) as exc:
         create_app(prod_settings.model_copy(update={"integrations": stub}))
     assert STUB_RULE in str(exc.value)
+
+
+SIM_STUB_RULE = "模擬模式的 INTEGRATIONS__WEBHOOK_STUB_HOST 只能是 localhost 或 127.0.0.1"
+
+
+def test_stub_host_in_simulation_only_loopback(test_settings: Settings):
+    """模擬模式的替身主機只限本機，公開試用站一律不接受（最終審查 M-3）。"""
+    simulation = AppConfig()
+    assert simulation.mode != "production"
+    for host in ("localhost", "127.0.0.1"):
+        check_integrations(simulation, IntegrationsConfig(webhook_stub_host=host))
+    remote = IntegrationsConfig(webhook_stub_host="website-stub")
+    with pytest.raises(ValueError) as exc:
+        check_integrations(simulation, remote)
+    assert SIM_STUB_RULE in str(exc.value)
+    assert "website-stub" not in str(exc.value)
+    demo = simulation.model_copy(update={"public_demo": True})
+    with pytest.raises(ValueError) as exc:
+        check_integrations(demo, IntegrationsConfig(webhook_stub_host="127.0.0.1"))
+    assert "APP__PUBLIC_DEMO" in str(exc.value)
+    assert "127.0.0.1" not in str(exc.value)
+    # Settings 的 validator 與 create_app 的再檢查
+    with pytest.raises(ValidationError) as verr:
+        Settings(app=simulation, integrations=remote)
+    assert SIM_STUB_RULE in str(verr.value)
+    assert "website-stub" not in str(verr.value)
+    with pytest.raises(ValueError) as exc:
+        create_app(test_settings.model_copy(update={"integrations": remote}))
+    assert SIM_STUB_RULE in str(exc.value)
 
 
 def test_stub_host_startup_warning(test_settings: Settings):

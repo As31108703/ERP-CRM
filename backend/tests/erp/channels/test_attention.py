@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
 
-from src.modules.channels.attention import explain
+from src.modules.channels.attention import explain, helpers
 from tests.erp.channels.helpers import ChnUser, FakeAdapter, registered
 from tests.erp.helpers import add_member
 from tests.prod_helpers import TAX_IDS
@@ -237,3 +237,11 @@ def test_explain_covers_every_code():
     assert "1,360" in explain("amount_mismatch", params["amount_mismatch"], adapter).problem
     assert "WEIRD" in explain("unknown_status", params["unknown_status"], adapter).problem
     assert "12.5" in explain("amount_not_integer", params["amount_not_integer"], None).problem
+
+
+def test_attention_helpers():
+    """待處理旁邊的輔助工具由後端宣告（畫面不依代碼前綴推論，最終審查前端 M1）。"""
+    assert helpers("sku_missing") == ["item_search"]
+    assert helpers("sku_unknown") == ["item_search"]
+    assert helpers("amount_mismatch") == []
+    assert helpers(None) == []

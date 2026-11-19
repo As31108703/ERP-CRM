@@ -1,15 +1,17 @@
 """通路資料的保存期限（細部設計 §5.17，子專案 5 Task 17）。全部是平台層的排程工作（台北時間）：
 
 - `channels.purge_pii`（每日 03:30）：`status` 是 `completed`、`cancelled`、`delivered`，
-  `updated_at` 早於 180 天、還沒遮蔽（`pii_masked_at` 為空）的平台訂單，依 `updated_at` 由舊到新
-  （不分公司，一家公司不會佔滿每次的上限），一張一個系統命令 `channel_order.mask_pii`（稽核記
-  「訂單內容已變更」與遮蔽時間）。這是保存期限的義務，公司關閉通路模組時也照樣遮蔽
-  （`module_exempt`：略過模組閘，公司列鎖、history 與稽核照舊）：把 `unified` 與它所有修訂的
-  買方、收件人改成 `privacy.mask_person`（姓名留第一個字加「○○」、電話只留末三碼、Email 與地址
-  清空、超商門市保留），買家備註與發票載具號碼清空，寫 `pii_masked_at`。不能還原；只動平台訂單
-  自己的內容，銷售訂單、出貨單、發票與傳票（帳務與法定紀錄）一律不動。`raw_digest` 不變：平台
-  之後再送同樣的內容只是 `unchanged`，不會把個資寫回來；內容真的改變而重新採用時，`ingest` 會
-  清除 `pii_masked_at`，等結案 180 天後再遮蔽一次。
+  `updated_at` 早於 180 天、還沒遮蔽（`pii_masked_at` 為空）的平台訂單，依 `(updated_at, id)`
+  由舊到新、從上一次停下的位置繼續（keyset，`channel_pii_cursor`；不分公司，遮蔽失敗的訂單不會
+  一直佔住前段名額），一張一個系統命令 `channel_order.mask_pii`（稽核記
+  「訂單內容已變更」與遮蔽時間）。這是保存期限的義務，公司關閉通路模組或已封存時也照樣遮蔽
+  （`module_exempt`：略過模組閘、可以在已封存的公司執行，公司列鎖、history 與稽核照舊）：
+  把 `unified` 與它所有修訂的買方、收件人改成 `privacy.mask_person`（姓名留第一個字加
+  「○○」、電話只留末三碼、Email 與地址清空、超商門市保留），買家備註與發票載具號碼清空，
+  寫 `pii_masked_at`。不能還原；只動平台訂單自己的內容，銷售訂單、出貨單、發票與傳票
+  （帳務與法定紀錄）一律不動。`raw_digest` 不變：平台之後再送同樣的內容只是 `unchanged`，
+  不會把個資寫回來；內容真的改變而重新採用時，`ingest` 會清除 `pii_masked_at`，等結案
+  180 天後再遮蔽一次。
 - `channels.purge_blobs`（每日 03:40，裁定 R-5）：原始上傳檔由檔案匯入框架在確認時清除（批次的
   `file_sha256` 保留，「同一份檔案」的提示照常）；這裡只刪除確認匯入的暫存 `channel_import_order`
   （含收件人個資的作業紀錄，不是正式資料）：所屬批次已寫完（`channel_import_progress.status =
@@ -27,7 +29,7 @@ from datetime import datetime, time, timedelta
 from typing import Any
 
 from loguru import logger
-from sqlalchemy import text
+from sqlalchemy import text, tuple_
 from sqlmodel import Session, select
 
 from src.core import clock
@@ -112,42 +114,118 @@ def mask_handler(channel_order_id: uuid.UUID, cutoff: datetime) -> Any:
     return handler
 
 
+_CURSOR_READ = text("SELECT after_updated_at, after_id FROM channel_pii_cursor")
+_CURSOR_WRITE = text(
+    "INSERT INTO channel_pii_cursor (singleton, after_updated_at, after_id) "
+    "VALUES (TRUE, :at, :id) ON CONFLICT (singleton) DO UPDATE "
+    "SET after_updated_at = EXCLUDED.after_updated_at, after_id = EXCLUDED.after_id"
+)
+_CURSOR_CLEAR = text("DELETE FROM channel_pii_cursor")
+# 一次讀幾張候選（keyset 分頁）
+PII_PAGE = 500
+
+Position = tuple[datetime, uuid.UUID]
+
+
+def _load_cursor(job: jobs.JobContext) -> Position | None:
+    with Session(job.engine) as db:
+        row = db.execute(_CURSOR_READ).first()
+        db.rollback()
+    return None if row is None else (row.after_updated_at, row.after_id)
+
+
+def _save_cursor(job: jobs.JobContext, position: Position | None) -> None:
+    """記下停下的位置（短交易；不在任何命令的交易裡）。None 表示下一次從頭開始。"""
+    with Session(job.engine) as db:
+        if position is None:
+            db.execute(_CURSOR_CLEAR)
+        else:
+            db.execute(_CURSOR_WRITE, {"at": position[0], "id": position[1]})
+        db.commit()
+
+
+def _candidates(
+    job: jobs.JobContext,
+    cutoff: datetime,
+    *,
+    after: Position | None,
+    until: Position | None,
+    limit: int,
+) -> list[Any]:
+    """依 `(updated_at, id)` 由舊到新、在 `after` 之後（不含）到 `until`（含）之間的候選。
+    不分公司，也包含已封存的公司（保存期限的義務，裁定 I-2）。"""
+    key = tuple_(ChannelOrderRow.updated_at, ChannelOrderRow.id)
+    stmt = select(
+        ChannelOrderRow.workspace_id, ChannelOrderRow.id, ChannelOrderRow.updated_at
+    ).where(
+        ChannelOrderRow.pii_masked_at.is_(None),  # type: ignore[union-attr]
+        ChannelOrderRow.status.in_(CLOSED),  # type: ignore[attr-defined]
+        ChannelOrderRow.updated_at < cutoff,  # type: ignore[operator]
+    )
+    if after is not None:
+        stmt = stmt.where(key > tuple_(*after))
+    if until is not None:
+        stmt = stmt.where(key <= tuple_(*until))
+    stmt = stmt.order_by(ChannelOrderRow.updated_at, ChannelOrderRow.id).limit(limit)  # type: ignore[arg-type]
+    with Session(job.engine) as db:
+        rows = list(db.execute(stmt).all())
+        db.rollback()
+    return rows
+
+
 def purge_pii(job: jobs.JobContext) -> int:
-    """遮蔽結案超過 180 天的平台訂單，回傳遮蔽的張數。"""
+    """遮蔽結案超過 180 天的平台訂單，回傳遮蔽的張數。
+
+    候選以 `(updated_at, id)` 的 keyset 分頁，從上一次停下的位置（`channel_pii_cursor`）之後
+    繼續，到尾端再從頭補到起點為止；每次最多試 `PII_MAX` 張。遮蔽失敗的訂單（任何例外）只記公司
+    id 與錯誤種類，下一輪再試，不會一直佔住前段的名額，讓其他公司排不到。"""
     now = clock.utcnow()
     cutoff = now - PII_AFTER
-    with Session(job.engine) as db:
-        targets = list(
-            db.execute(
-                select(ChannelOrderRow.workspace_id, ChannelOrderRow.id)
-                .where(
-                    ChannelOrderRow.pii_masked_at.is_(None),  # type: ignore[union-attr]
-                    ChannelOrderRow.status.in_(CLOSED),  # type: ignore[attr-defined]
-                    ChannelOrderRow.updated_at < cutoff,  # type: ignore[operator]
-                )
-                .order_by(ChannelOrderRow.updated_at, ChannelOrderRow.id)  # type: ignore[arg-type]
-                .limit(PII_MAX)
-            ).all()
+    start = _load_cursor(job)
+    position = start
+    # 從起點之後掃到尾端，再從頭掃到起點（含）；沒有起點時只掃一遍
+    until: Position | None = None
+    wrapped = start is None
+    done = attempted = 0
+    while attempted < PII_MAX and not job.lease_lost:
+        page = _candidates(
+            job, cutoff, after=position, until=until, limit=min(PII_PAGE, PII_MAX - attempted)
         )
-    done = 0
-    for company_id, order_id in targets:
-        if job.lease_lost:
-            break
-        try:
-            job.run_system(
-                company_id=company_id,
-                action=MASK,
-                handler=mask_handler(order_id, cutoff),
-                payload={"channel_order_id": str(order_id)},
-                key=f"mask_pii:{order_id}",
-            )
-        except Problem as exc:
-            # 只記公司 id 與錯誤碼；這一張下一次排程再試，不影響其他訂單
-            logger.info("channels purge_pii: company {} skipped ({})", company_id, exc.code)
+        if not page:
+            if wrapped:
+                position = None
+                break
+            wrapped, position, until = True, None, start
             continue
-        done += 1
-        if done % 100 == 0:
-            job.extend_lease()
+        for company_id, order_id, updated_at in page:
+            if job.lease_lost:
+                break
+            attempted += 1
+            position = (updated_at, order_id)
+            try:
+                job.run_system(
+                    company_id=company_id,
+                    action=MASK,
+                    handler=mask_handler(order_id, cutoff),
+                    payload={"channel_order_id": str(order_id)},
+                    key=f"mask_pii:{order_id}",
+                )
+            except Problem as exc:
+                # 只記公司 id 與錯誤碼；這一張下一輪再試，不影響其他訂單
+                logger.info("channels purge_pii: company {} skipped ({})", company_id, exc.code)
+                continue
+            except Exception as exc:
+                # 資料庫拒絕（例如修訂紀錄的遮蔽檢查）或程式錯誤：只記公司 id 與例外種類，
+                # 不記訊息（可能帶著訂單內容）；不讓一張壞資料擋住所有公司的遮蔽
+                logger.warning(
+                    "channels purge_pii: company {} failed ({})", company_id, type(exc).__name__
+                )
+                continue
+            done += 1
+            if done % 100 == 0:
+                job.extend_lease()
+        _save_cursor(job, position)
+    _save_cursor(job, position)
     return done
 
 

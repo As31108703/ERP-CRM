@@ -1,7 +1,9 @@
 """物流的 HTTP（子專案 5 Task 11；只在正式模式掛上，模組 `logistics`）。
 
 讀取（`logistics:read`）：
-- `GET /api/v1/logistics/accounts` → `{items: [...]}`（`accounts.account_out`）
+- `GET /api/v1/logistics/accounts` → `{items: [...]}`（`accounts.account_out`；每列的
+  `actions: {pause, resume, set_credentials}` 依角色能執行的命令與帳號狀態，`poll_note` 是排程
+  查詢貨態的說明句）
 - `GET /api/v1/logistics/to-ship?group=cvs|home|platform` → `{items: [{channel_order_id,
   external_order_id, account_label, group, recipient_name, cvs_store, cod_amount, sales_order:
   {id, doc_no}}]}`

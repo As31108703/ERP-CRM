@@ -62,6 +62,15 @@ def actions(code: str | None) -> list[dict[str, str]]:
     return [{"code": c, "label": ACTION_LABELS[c]} for c in codes]
 
 
+# 待處理旁邊要顯示的輔助工具：`item_search`（用品名搜尋本系統商品，找出該填的貨號）
+_ITEM_SEARCH = frozenset({"sku_missing", "sku_unknown"})
+
+
+def helpers(code: str | None) -> list[str]:
+    """這項待處理旁邊要顯示的輔助工具（畫面照這份清單顯示，不依代碼推論）。"""
+    return ["item_search"] if code in _ITEM_SEARCH else []
+
+
 def _hint(adapter: ChannelAdapter | None, platform: str) -> str:
     hint = adapter.sku_fix_hint if adapter is not None else ""
     return hint or f"請到{platform}後台，把商品的貨號填成本系統的商品編號"

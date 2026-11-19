@@ -21,7 +21,8 @@
 - `consignment.void`（`logistics:write`，transition，「作廢託運單」，`If-Match-Record`）：
   `requested`、`created` 可以作廢；沒有物流商 API 的託運單（自行輸入、檔案帶回，不含平台物流）在
   運送中而還沒有任何貨態時也可以（更正帶錯的單號）。作廢後單號釋放。其他 409 `consignment_status`。
-  清單每列有 `can_void` 與 `void_hint`（`VOID_HINT`：原出貨單上的單號不會清除，請帶回正確的單號）。
+  清單每列有 `creating`（還在建立中）、`can_print`（可以列印標籤）、`can_void` 與
+  `void_hint`（`VOID_HINT`：原出貨單上的單號不會清除，請帶回正確的單號）。
 - `consignment.release_shipment`（system）：讀取方 `logistics.shipments` 讀到出貨單作廢
   （`sales.shipment_posted` 的反向事件）時，指向它而可以作廢的託運單一起作廢；物流商或平台正在
   追蹤的只清掉 `shipment_id`，保留單號。
@@ -844,6 +845,10 @@ def consignment_out(
         "last_error": row.last_error,
         "label_printed_at": clock.iso(row.label_printed_at) if row.label_printed_at else None,
         "can_void": can_void,
+        # 還在建立中（綠界建單的背景工作還沒有結果）
+        "creating": row.status == "requested",
+        # 可以列印標籤：綠界已建立的寄件單（列印依物流帳號、業者與寄送方式分組）
+        "can_print": row.provider == "ecpay" and row.status == "created",
         # 可以作廢時畫面顯示的說明（作廢成功後也顯示同一句）
         "void_hint": VOID_HINT if can_void else None,
         "row_version": row.row_version,

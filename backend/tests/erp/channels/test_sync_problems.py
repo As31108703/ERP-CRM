@@ -283,13 +283,18 @@ def test_hint_notice_survives_shortage_on_first_ship(shop: ChnUser):
     outcome = shop.last_outcome
     order_id = str(outcome.channel_order_id)
     assert outcome.attention == "stock_insufficient"
-    params = shop.channel_order(order_id)["attention_params"]
+    detail = shop.channel_order(order_id)
+    params = detail["attention_params"]
     assert params["invoice_hint_invalid"] == "tax_id_invalid"
+    # 被蓋住的發票提醒：後端給三段說明，畫面照它顯示（最終審查前端 M3）
+    assert "發票資訊不正確" in detail["covered_hint"]["problem"]
+    assert set(detail["covered_hint"]) == {"problem", "reason", "fix"}
 
     shop.stock(item, shop.main_warehouse(), "3")
     assert shop.order_cmd(order_id, "rematch").status_code == 200
     detail = shop.channel_order(order_id)
     assert detail["attention"] == "invoice_hint_invalid"
+    assert detail["covered_hint"] is None
     assert detail["attention_params"] == {"code": "tax_id_invalid"}
     assert _so(shop, outcome.sales_order_id)["status"] == "shipped"
     # 只有對發票提醒本身標記已處理才清除

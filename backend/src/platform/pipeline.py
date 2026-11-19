@@ -324,17 +324,20 @@ def _production_account(request: Request, settings: Settings) -> tuple[AccountRo
     return account, auth_session
 
 
-def load_company(db: Session, company_id: uuid.UUID, *, lock: bool = False) -> WorkspaceRow:
-    """正式模式的公司（未封存）；`lock` 時以 `SELECT … FOR UPDATE` 鎖住。不存在時 404。"""
-    stmt = (
-        select(WorkspaceRow)
-        .where(
-            WorkspaceRow.id == company_id,
-            WorkspaceRow.tax_id.is_not(None),  # type: ignore[union-attr]
-            WorkspaceRow.archived_at.is_(None),  # type: ignore[union-attr]
-        )
-        .execution_options(populate_existing=True)
-    )
+def load_company(
+    db: Session, company_id: uuid.UUID, *, lock: bool = False, include_archived: bool = False
+) -> WorkspaceRow:
+    """正式模式的公司（未封存）；`lock` 時以 `SELECT … FOR UPDATE` 鎖住。不存在時 404。
+
+    `include_archived` 只給 `run_system` 執行 `module_exempt` 的保存期限命令（例如個資遮蔽）：
+    已封存公司的法定義務照樣要執行。其他路徑一律不帶，已封存的公司照樣 404。"""
+    conditions = [
+        WorkspaceRow.id == company_id,
+        WorkspaceRow.tax_id.is_not(None),  # type: ignore[union-attr]
+    ]
+    if not include_archived:
+        conditions.append(WorkspaceRow.archived_at.is_(None))  # type: ignore[union-attr]
+    stmt = select(WorkspaceRow).where(*conditions).execution_options(populate_existing=True)
     if lock:
         stmt = stmt.with_for_update()
     workspace = db.exec(stmt).first()
@@ -1023,7 +1026,8 @@ def run_system(
     key: str,
     on_behalf_of_account_id: uuid.UUID | None = None,
 ) -> SystemResult:
-    """以系統身分執行命令（背景工作用）：可用性 → 鎖公司列 → `allow_system`（403
+    """以系統身分執行命令（背景工作用）：可用性 → 鎖公司列（已封存的公司只有 `module_exempt`
+    的保存期限命令可以執行，其餘 404 company_missing）→ `allow_system`（403
     permission_denied）→ 收據 `(system, company, key)`、24 小時 → 模組閘（`module_exempt` 的
     保存期限命令略過）→ handler →
     `workspace.seq` 與 history → 一致性檢查 → 稽核（`actor_kind="system"`）→ 收據。
@@ -1040,10 +1044,16 @@ def run_system(
         raise RuntimeError("系統身分只用於正式模式")
     ensure(_SYSTEM_KEY_RE.fullmatch(key) is not None, 422, "key_required", "請提供操作識別")
     commands.require_available(settings, action, None)
+    command = commands.get(action)
     with retry_on_lock_conflict(), Session(engine, expire_on_commit=False) as db:
         try:
-            workspace = load_company(db, company_id, lock=True)
-            command = commands.get(action)
+            # 已封存的公司只能執行保存期限的義務（`module_exempt` 的系統命令），其餘照樣 404
+            workspace = load_company(
+                db,
+                company_id,
+                lock=True,
+                include_archived=command.allow_system and command.module_exempt,
+            )
             ensure(command.allow_system, 403, "permission_denied", "沒有權限執行這項操作")
             request_hash = digest({"action": action, "payload": payload})
             prior = receipts.find_system(db, workspace.id, key)

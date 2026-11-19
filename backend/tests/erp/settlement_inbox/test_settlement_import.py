@@ -361,6 +361,9 @@ def test_summary_after_rows_purged(pay_owner: PayUser):
         conn.execute(text("DELETE FROM imp_row WHERE batch_id = :b"), {"b": batch_id})
     summary = pay_owner.settlement_summary(batch_id)
     assert summary["details_purged"] is True
+    assert summary["details_purged_note"] == (
+        "這份檔案的明細已經清除（確認超過 7 天），以下是確認時的結果。"
+    )
     assert summary["headline"] == (
         "這是PChome 24h 廠商對帳報表：已匯入 2 份撥款資料。檔案的逐列明細已清除，"
         "撥款明細請到撥款頁查看"

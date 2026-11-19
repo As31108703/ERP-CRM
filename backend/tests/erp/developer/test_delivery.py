@@ -459,3 +459,160 @@ def test_prepared_repr_hides_secrets() -> None:
         secrets=["whsec_topsecret"],
     )
     assert "whsec_topsecret" not in repr(prepared) and "body-content" not in repr(prepared)
+
+
+# --- 端點斷路器（最終審查 I-3） ---------------------------------------------------------
+
+
+def test_breaker_single_probe_defers_others(frozen: FrozenClock, dev: DevUser) -> None:
+    """連續送不到 `BREAKER_AFTER` 次之後只送一筆探測，其他投遞順延、不算次數；探測送達後
+    斷路器關閉，順延的投遞照常送出。"""
+    status = {"code": 500}
+    receiver = Receiver(lambda _r: httpx.Response(status["code"])).install()
+    endpoint_id, _ = dev.hook()
+    for _ in range(delivery.BREAKER_AFTER):
+        dev.publish()
+    dev.run_jobs()
+    assert len(receiver.requests) == delivery.BREAKER_AFTER
+    endpoint = dev.endpoint(endpoint_id)
+    assert endpoint["consecutive_failures"] == delivery.BREAKER_AFTER
+    assert endpoint["probe_after"] == frozen.now + timedelta(minutes=1)
+
+    # 冷卻期間新的事件不送出，順延到可以探測的時間，次數不變
+    for _ in range(3):
+        dev.publish()
+    dev.run_jobs()
+    assert len(receiver.requests) == delivery.BREAKER_AFTER
+    fresh = dev.deliveries()[delivery.BREAKER_AFTER :]
+    assert [(r["attempt"], r["next_attempt_at"]) for r in fresh] == [
+        (0, endpoint["probe_after"])
+    ] * 3
+
+    # 冷卻期過了：所有到期的投遞裡只有一筆真的送出（探測），失敗後冷卻加長
+    frozen.advance(minutes=1)
+    dev.run_jobs()
+    assert len(receiver.requests) == delivery.BREAKER_AFTER + 1
+    endpoint = dev.endpoint(endpoint_id)
+    assert endpoint["consecutive_failures"] == delivery.BREAKER_AFTER + 1
+    assert endpoint["probe_after"] == frozen.now + timedelta(minutes=2)
+    # 重試次數只算真的送出的那幾次
+    assert sum(r["attempt"] for r in dev.deliveries()) == len(receiver.requests)
+    assert all(r["status"] == "pending" for r in dev.deliveries())
+
+    # 官網恢復：探測送達、斷路器關閉，其他投遞在同一輪照常送出
+    status["code"] = 204
+    frozen.advance(minutes=2)
+    dev.run_jobs()
+    # 上一次探測失敗的那一筆照自己的重試排程（5 分鐘後）再送，其他都已送達
+    waiting = [r for r in dev.deliveries() if r["status"] != "delivered"]
+    assert [(r["attempt"], r["status"]) for r in waiting] == [(2, "pending")]
+    frozen.advance(minutes=5)
+    dev.run_jobs()
+    assert all(r["status"] == "delivered" for r in dev.deliveries())
+    assert sum(r["attempt"] for r in dev.deliveries()) == len(receiver.requests)
+    endpoint = dev.endpoint(endpoint_id)
+    assert (
+        endpoint["consecutive_failures"],
+        endpoint["probe_after"],
+        endpoint["consecutive_failure_since"],
+    ) == (0, None, None)
+
+
+def _job_context(dev: DevUser) -> jobs.JobContext:
+    now = clock.utcnow()
+    row = jobs.JobRow(
+        id=0,
+        kind=delivery.DELIVER_KIND,
+        company_id=uuid.UUID(dev.company_id),
+        payload={},
+        run_after=now,
+        created_at=now,
+    )
+    return jobs.JobContext(engine=dev.engine, settings=dev.app_settings, job=row, now=now)
+
+
+def test_breaker_only_one_probe_in_flight(
+    frozen: FrozenClock, dev: DevUser, prod_engine: Engine
+) -> None:
+    """探測送出期間（還沒記下結果），同一個端點的其他投遞不送出、順延到探測的租期之後。"""
+    Receiver(lambda _r: httpx.Response(500)).install()
+    endpoint_id, _ = dev.hook()
+    dev.publish()
+    dev.publish()
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE webhook_endpoint SET consecutive_failures = :n WHERE id = :i"),
+            {"n": delivery.BREAKER_AFTER, "i": endpoint_id},
+        )
+    first, second = dev.deliveries()
+    jc = _job_context(dev)
+    probe = delivery._prepare(jc, first["id"], frozen.now)
+    assert probe is not None
+    assert dev.endpoint(endpoint_id)["probe_after"] == frozen.now + delivery.PROBE_LEASE
+    assert delivery._prepare(jc, second["id"], frozen.now) is None
+    [deferred] = [r for r in dev.deliveries() if r["id"] == second["id"]]
+    assert (deferred["attempt"], deferred["next_attempt_at"]) == (
+        0,
+        frozen.now + delivery.PROBE_LEASE,
+    )
+
+
+def test_breaker_reset_on_enable_and_url_change(dev: DevUser, prod_engine: Engine) -> None:
+    endpoint_id, _ = dev.hook()
+    for verb in ("enable", "url"):
+        with prod_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "UPDATE webhook_endpoint SET consecutive_failures = 9, probe_after = now(), "
+                    "status = CASE WHEN :v = 'enable' THEN 'disabled' ELSE status END, "
+                    "disabled_reason = CASE WHEN :v = 'enable' THEN '手動停用' "
+                    "ELSE disabled_reason END WHERE id = :i"
+                ),
+                {"v": verb, "i": endpoint_id},
+            )
+        if verb == "enable":
+            assert dev.hook_verb(endpoint_id, "enable").status_code == 200
+        else:
+            res = dev.patch(
+                f"{DEV}/webhooks/{endpoint_id}",
+                {"url": "https://hooks.example.com/other"},
+            )
+            assert res.status_code == 200, res.text
+        endpoint = dev.endpoint(endpoint_id)
+        assert (endpoint["consecutive_failures"], endpoint["probe_after"]) == (0, None)
+
+
+def test_can_redeliver_matches_rule(frozen: FrozenClock, dev: DevUser, prod_engine: Engine) -> None:
+    """投遞紀錄的 `can_redeliver` 與手動重送同一個規則：送不到、或卡住超過 1 小時的等待中
+    （最終審查前端 I-3）；端點的 `actions` 依狀態。"""
+    Receiver().install()
+    endpoint_id, _ = dev.hook()
+    dev.publish()
+
+    def listed() -> dict:
+        [item] = dev.ok(dev.get(f"{DEV}/deliveries"))["items"]
+        return item
+
+    assert listed()["can_redeliver"] is False
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE bg_job SET status = 'dead' WHERE kind = :k"), {"k": delivery.DELIVER_KIND}
+        )
+    frozen.advance(hours=2)
+    item = listed()
+    assert (item["status"], item["can_redeliver"]) == ("pending", True)
+    assert dev.post(f"{DEV}/deliveries/{item['id']}/redeliver").status_code == 200
+    dev.run_jobs()
+    assert listed()["can_redeliver"] is False
+
+    [ep] = dev.ok(dev.get(f"{DEV}/webhooks"))["items"]
+    assert ep["actions"] == {"test": True, "rotate_secret": True, "disable": True, "enable": False}
+    assert dev.hook_verb(endpoint_id, "disable").status_code == 200
+    [ep] = dev.ok(dev.get(f"{DEV}/webhooks"))["items"]
+    assert ep["actions"] == {
+        "test": False,
+        "rotate_secret": False,
+        "disable": False,
+        "enable": True,
+    }
+    assert "24 小時" in dev.ok(dev.get(f"{DEV}/options"))["rotation_note"]

@@ -8,16 +8,18 @@
 
 讀取：
 - `GET /api/v1/developer/options` → `{scopes: [{value, label, default}], webhook_events:
-  [{value, label}], channel_accounts: [{id, display_name}]}`（裁定 R-25；`channel_accounts` 是
-  建立金鑰時可以綁定的官網通路帳號，沙盒為空清單）
+  [{value, label}], channel_accounts: [{id, display_name}], rotation_note}`（裁定 R-25；
+  `channel_accounts` 是建立金鑰時可以綁定的官網通路帳號，沙盒為空清單；`rotation_note` 是輪換
+  密鑰前的說明）
 - `GET /api/v1/developer/summary` → `{orders_24h, failures_24h, last_order_at, endpoints_active,
   worker_ok}`
 - `GET /api/v1/developer/keys` → `{items: [{id, name, prefix, last4, scopes, ip_allowlist,
   return_url_hosts, channel_account_id, expires_at, last_used_at, revoked_at, created_at}]}`
 - `GET /api/v1/developer/webhooks` → `{items: [{id, url, events, status, status_label,
-  disabled_reason, consecutive_failure_since, previous_expires_at, created_at, row_version}]}`
+  disabled_reason, consecutive_failure_since, previous_expires_at, created_at, row_version,
+  actions: {test, rotate_secret, disable, enable}}]}`
 - `GET /api/v1/developer/deliveries?endpoint_id=&status=&cursor=&limit=` → `{items: [...],
-  next_cursor}`
+  next_cursor}`（每筆的 `can_redeliver` 與手動重送的規則相同）
 
 寫入（回應是 `MutationResponse`；建立金鑰、新增端點與輪換密鑰第一次執行時帶 `reveal`）：
 - `POST /keys {name, scopes?, ip_allowlist?, expires_at?, return_url_hosts?,
@@ -85,6 +87,7 @@ def read_options(ctx: CommandContext = Depends(_read)) -> dict[str, Any]:
         "scopes": keys.scope_options(),
         "webhook_events": webhooks.event_options(),
         "channel_accounts": keys.website_accounts(ctx),
+        "rotation_note": webhooks.ROTATION_NOTE,
     }
 
 

@@ -18,11 +18,12 @@
   [{statement_key, key_from_file, key_note, kind, kind_label, payout_date, period_from, period_to,
   lines, net_amount, mismatched_lines: [row_no], status: "new"|"unchanged"|"new_version"|null,
   status_label, problem: {code, message} | null, warnings: [{code, label}]}], other_fee_columns:
-  [name], notices, unparsable_rows, previous_upload, details_purged, results: [{statement_key, kind,
-  kind_label, status, status_label, statement_id, mismatched_lines}]}`。`status` 在確認前是子專案 3
+  [name], notices, unparsable_rows, previous_upload, details_purged, details_purged_note,
+  results: [{statement_key, kind, kind_label, status, status_label, statement_id,
+  mismatched_lines}]}`。`status` 在確認前是子專案 3
   `payout_status` 的結果（它拒絕這份撥款資料時是 null，原因在 `problem`），確認後是 null（看
-  `results`）。確認超過 7 天、檔案明細已清除時 `details_purged` 為 true，`headline` 改由 `results`
-  組成。別家公司、過期或不是
+  `results`）。確認超過 7 天、檔案明細已清除時 `details_purged` 為 true（說明句在
+  `details_purged_note`），`headline` 改由 `results` 組成。別家公司、過期或不是
   撥款報表的批次 404 `import_batch_missing`。
 
 確認與略過列沿用框架的 `POST /api/v1/imports/batches/{id}/confirm|skip`（命令

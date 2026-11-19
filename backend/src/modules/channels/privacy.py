@@ -10,11 +10,20 @@
 
 import copy
 import re
+import unicodedata
 from typing import Any
 
 MASK = "•••"
 # `mask_person` 遮蔽後的電話（與資料庫 channel_masked_party 的規則相同）
 _MASKED_PHONE = re.compile(r"\*+(?:[0-9]{3})?", re.ASCII)
+_ASCII_DIGITS = frozenset("0123456789")
+
+
+def _phone_digits(value: str) -> list[str]:
+    """電話裡的數字：先做 NFKC（全形數字 `０` 轉成 `0`），只取 ASCII 的 0–9，與資料庫
+    `channel_masked_party` 的 `[0-9]` 同一個定義（`str.isdigit()` 也接受其他文字的數字，
+    例如 `٣`，遮蔽後的值會被資料庫拒絕）。"""
+    return [c for c in unicodedata.normalize("NFKC", value) if c in _ASCII_DIGITS]
 
 
 def mask_name(value: object) -> str | None:
@@ -29,7 +38,7 @@ def mask_phone(value: object) -> str | None:
     """電話只留末三碼。"""
     if not isinstance(value, str):
         return None
-    digits = [c for c in value if c.isdigit()]
+    digits = _phone_digits(value)
     if len(digits) < 3:
         return MASK if value.strip() else None
     return MASK + "".join(digits[-3:])
@@ -69,11 +78,12 @@ def mask_person(person: dict[str, Any]) -> dict[str, Any]:
     if isinstance(name, str) and name.strip():
         out["name"] = name.strip()[0] + "○○"
     phone = person.get("phone")
-    if isinstance(phone, str) and _MASKED_PHONE.fullmatch(phone):
+    normalized = unicodedata.normalize("NFKC", phone) if isinstance(phone, str) else None
+    if normalized is not None and _MASKED_PHONE.fullmatch(normalized):
         # 已經遮蔽過（例如重新遮蔽舊的修訂）：原樣保留，不再少掉末三碼
-        out["phone"] = phone
+        out["phone"] = normalized
     elif isinstance(phone, str):
-        digits = [c for c in phone if c.isdigit()]
+        digits = _phone_digits(phone)
         if len(digits) > 3:
             out["phone"] = "*" * (len(digits) - 3) + "".join(digits[-3:])
         elif digits:

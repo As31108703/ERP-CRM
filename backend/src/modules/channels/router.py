@@ -3,10 +3,12 @@
 讀取（`channels:read`）：
 - `GET /api/v1/channels/accounts` → `{items: [{channel_account_id, kind, kind_label, platform_name,
   display_name, external_shop_id, connection, connection_label, status, status_label,
-  ingest_failures: {count, last_external_order_id, last_code} | null, capabilities,
-  file_kinds: [{kind, label}],
-  credential: {configured, last4} | null, last_synced_at, last_import_at, attention_count,
-  row_version}]}`（裁定 R-9：種類名稱是子專案 2 的 `kind_label`，句子用 `platform_name`）。
+  status_notice, ingest_failures: {count, last_external_order_id, last_code} | null,
+  capabilities, file_kinds: [{kind, label}],
+  credential: {configured, last4} | null, credential_fields: [{key, label}] | null,
+  actions: {pause, resume, set_credentials}, last_synced_at, last_import_at, attention_count,
+  row_version}]}`（`status_notice` 是卡片要提醒的狀態句，一切正常時 null；`actions` 依角色
+  能執行的命令與連線狀態）（裁定 R-9：種類名稱是子專案 2 的 `kind_label`，句子用 `platform_name`）。
 - `GET /api/v1/channels/platforms` → `[{kind, kind_label, platform_name, capabilities,
   connections: [{value, label}], shop_id_required, file_kinds: [{kind, label}], credential_fields:
   [{key, label}] | null}]`（裁定 R-25；`connections` 依轉接器能力，`shop_id_required` 是子專案 2
@@ -51,10 +53,10 @@ MODULE = "channels"
 READ = "channels:read"
 MANAGE = "channels:manage"
 
-UPDATE = "channel_connection.update"
-PAUSE = "channel_connection.pause"
-RESUME = "channel_connection.resume"
-SET_CREDENTIALS = "channel_connection.set_credentials"
+UPDATE = connections.UPDATE_ACTION
+PAUSE = connections.PAUSE_ACTION
+RESUME = connections.RESUME_ACTION
+SET_CREDENTIALS = connections.SET_CREDENTIALS_ACTION
 
 commands.register_production(
     MODULE,

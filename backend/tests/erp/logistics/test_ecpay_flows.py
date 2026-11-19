@@ -40,9 +40,13 @@ def test_batch_create_20_orders(web: OpenUser, stub: EcpayLogisticsStub) -> None
     assert {str(r["logistics_account_id"]) for r in rows} == {account}
     assert all(r["merchant_trade_no"] == merchant_trade_no_for(r["id"]) for r in rows)
 
+    listed = web.ok(web.get("/api/v1/logistics/consignments?group=cvs"))["items"]
+    assert {(c["creating"], c["can_print"]) for c in listed} == {(True, False)}
     assert run_create_jobs(web) == 20
     rows = [consignment(web, i) for i in ids]
     assert {r["status"] for r in rows} == {"created"}
+    listed = web.ok(web.get("/api/v1/logistics/consignments?group=cvs"))["items"]
+    assert {(c["creating"], c["can_print"]) for c in listed} == {(False, True)}
     assert len({r["provider_ref"] for r in rows}) == 20
     assert len(stub.forms_of(CREATE)) == 20
     for r in rows:

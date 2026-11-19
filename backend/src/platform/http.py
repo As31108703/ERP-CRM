@@ -111,10 +111,12 @@ def _exchange(
     secrets: Sequence[str],
     send: dict[str, Any],
     trust_env: bool = True,
+    connect_seconds: float | None = None,
 ) -> OutboundResponse:
     """送出一個請求並讀回應（兩個公開函式共用）。
 
-    `seconds` 同時是每個階段的逾時與總時限；回應超過 `cap` 位元組時，`truncate` 為真就只留前
+    `seconds` 同時是每個階段的逾時與總時限（`connect_seconds` 有值時，連線階段改用較短的
+    那一個）；回應超過 `cap` 位元組時，`truncate` 為真就只留前
     `cap` 位元組並停止讀取，否則拋 `OutboundError`。日誌只記一行方法、主機、路徑、結果與耗時。"""
     started = time.monotonic()
     deadline = started + seconds
@@ -125,7 +127,10 @@ def _exchange(
             httpx.Client(
                 transport=_transport,
                 follow_redirects=False,
-                timeout=seconds,
+                timeout=httpx.Timeout(
+                    seconds,
+                    connect=seconds if connect_seconds is None else min(connect_seconds, seconds),
+                ),
                 trust_env=trust_env,
             ) as client,
             client.stream(verb, url, **send) as raw,
@@ -231,6 +236,7 @@ def request_webhook(
     body: bytes,
     headers: dict[str, str],
     timeout: float = 10.0,
+    connect_timeout: float = 3.0,
     resolver: Callable[..., list] | None = None,
 ) -> OutboundResponse:
     """送出 webhook（POST），兩種模式都可用（沙盒的 webhook 也走這裡）。
@@ -241,7 +247,8 @@ def request_webhook(
     3. 依解析順序逐一連線（全部位址都已通過檢查；連不上才換下一個），`Host` 標頭與 TLS 的 SNI
        用原主機名稱。DNS 之後改指向別處（DNS rebinding）也不會再解析；
     4. 不跟隨轉址（3xx 照常回傳給呼叫端）；回應本文最多讀 `WEBHOOK_RESPONSE_BYTES`，其餘捨棄；
-    5. `timeout` 是含 DNS 解析在內的總時限；不使用環境變數的代理設定（`trust_env=False`）：
+    5. `timeout` 是含 DNS 解析在內的總時限，連線階段（TCP 與 TLS 交握）另以 `connect_timeout`
+       為上限（收下連線卻不回應的端點不會每個位址都耗滿總時限）；不使用環境變數的代理設定（`trust_env=False`）：
        代理的通道不帶 SNI，憑證會改以 IP 比對而失敗，連線也不再是檢查過的位址。
 
     非 2xx 照常回傳；解析失敗、連線失敗或逾時拋 `OutboundError`。日誌只記方法、協定與主機
@@ -309,6 +316,7 @@ def request_webhook(
                     "extensions": {"sni_hostname": parsed.host},
                 },
                 trust_env=False,
+                connect_seconds=connect_timeout,
             )
         except OutboundError as exc:
             # 只有連不上（還沒送出任何內容）才換下一個位址；逾時或協定錯誤可能已經送達

@@ -46,7 +46,7 @@ from src.modules.channels.entity import (
     ChannelOrderRow,
 )
 from src.modules.einvoice.platforms import platform_name
-from src.modules.erp.common import master
+from src.modules.erp.common import master, routes
 from src.modules.erp.sales.channel_entity import ChannelAccountRow
 from src.modules.erp.sales.channels import KIND_LABELS, KINDS, shop_id_required
 from src.platform import audit, commands, credentials
@@ -62,6 +62,11 @@ ACTIVE = "active"
 PAUSED = "paused"
 DISCONNECTED = "disconnected"
 DISCONNECT = "channel_connection.disconnect"
+# 通路頁的命令（`router` 宣告；這裡只用來算帳號列的 `actions`）
+UPDATE_ACTION = "channel_connection.update"
+PAUSE_ACTION = "channel_connection.pause"
+RESUME_ACTION = "channel_connection.resume"
+SET_CREDENTIALS_ACTION = "channel_connection.set_credentials"
 
 commands.register_production(
     "channels",
@@ -272,12 +277,35 @@ def status_label(row: ChannelConnectionRow | None) -> str:
     return INGEST_FAILURE_LABEL.format(status=label, order=failures["last_external_order_id"])
 
 
+def status_notice(row: ChannelConnectionRow | None) -> str | None:
+    """卡片上要特別提醒的狀態句：暫停、中斷或有訂單寫不進去時是 `status_label`；一切正常時 None
+    （卡片不必每張都多一行「同步中」）。"""
+    status = row.status if row is not None else DEFAULT_STATUS
+    if status == ACTIVE and ingest_failures_of(row) is None:
+        return None
+    return status_label(row)
+
+
+def account_actions(
+    ctx: CommandContext, status: str, adapter: ChannelAdapter | None
+) -> dict[str, bool]:
+    """通路帳號列可以按的動作（依目前角色能執行的命令與連線狀態，SP4 actions 的先例）：
+    `pause`（同步中）、`resume`（暫停或中斷）、`set_credentials`（平台有 API 憑證）。"""
+    has_credential = adapter is not None and adapter.credential_kind is not None
+    return {
+        "pause": status == ACTIVE and routes.may_run(ctx, PAUSE_ACTION),
+        "resume": status in (PAUSED, DISCONNECTED) and routes.may_run(ctx, RESUME_ACTION),
+        "set_credentials": has_credential and routes.may_run(ctx, SET_CREDENTIALS_ACTION),
+    }
+
+
 def connection_of(row: ChannelConnectionRow | None) -> dict[str, Any]:
     """連線附表的欄位；沒有資料列時是預設值。"""
     return {
         "connection": row.connection if row is not None else DEFAULT_CONNECTION,
         "status": row.status if row is not None else DEFAULT_STATUS,
         "status_label": status_label(row),
+        "status_notice": status_notice(row),
         "ingest_failures": ingest_failures_of(row),
         "authorized_until": _iso(row.authorized_until) if row is not None else None,
         "last_synced_at": _iso(row.last_synced_at) if row is not None else None,
@@ -374,10 +402,13 @@ def list_accounts(ctx: CommandContext) -> dict[str, Any]:
                 "connection_label": connection_label(conn["connection"]),
                 "status": conn["status"],
                 "status_label": conn["status_label"],
+                "status_notice": conn["status_notice"],
                 "ingest_failures": conn["ingest_failures"],
                 "capabilities": _capabilities(adapter),
                 "file_kinds": _file_kinds(adapter),
                 "credential": _credential(known, account, adapter),
+                "credential_fields": _credential_fields(adapter),
+                "actions": account_actions(ctx, conn["status"], adapter),
                 "last_synced_at": conn["last_synced_at"],
                 "last_import_at": conn["last_import_at"],
                 "attention_count": int(attention.get(account.id, 0)),
@@ -387,13 +418,17 @@ def list_accounts(ctx: CommandContext) -> dict[str, Any]:
     return {"items": items}
 
 
+def _credential_fields(adapter: ChannelAdapter | None) -> list[dict[str, str]] | None:
+    kind = adapter.credential_kind if adapter is not None else None
+    return credentials.fields_of(kind) if kind is not None else None
+
+
 def platforms() -> list[dict[str, Any]]:
     """`GET /api/v1/channels/platforms`（裁定 R-25）：每個通路種類的能力、報表與憑證欄位，由
     轉接器與憑證種類的登記推得；還沒有轉接器的種類能力是空的。"""
     out = []
     for kind in KINDS:
         adapter = find_adapter(kind)
-        credential_kind = adapter.credential_kind if adapter is not None else None
         out.append(
             {
                 "kind": kind,
@@ -403,9 +438,7 @@ def platforms() -> list[dict[str, Any]]:
                 "connections": _connections(adapter),
                 "shop_id_required": shop_id_required(kind),
                 "file_kinds": _file_kinds(adapter),
-                "credential_fields": (
-                    credentials.fields_of(credential_kind) if credential_kind is not None else None
-                ),
+                "credential_fields": _credential_fields(adapter),
             }
         )
     return out
