@@ -1,7 +1,6 @@
 """搬遷範本（細部設計 §5.3.3）、開帳狀態與開帳日設定（§5.3.1、§5.3.9）。"""
 
 import base64
-import dataclasses
 import io
 import re
 from collections.abc import Iterator
@@ -34,7 +33,7 @@ SKIP = "/api/v1/migration/skip"
 UNSKIP = "/api/v1/migration/unskip"
 MIGRATION_SQL = Path(__file__).resolve().parents[2] / "migrations" / "20261104000503_migration.sql"
 # Task 4 之前代替 `migration.item` 的測試種類：同一份欄位定義與範本種類，模組用已啟用的 inventory
-STAND_IN = "migration.test_item"
+ITEM_KIND = "migration.item"
 
 
 def _template(user: ErpUser, kind: str) -> Any:
@@ -157,27 +156,16 @@ def test_opening_stock_dropdown_lists_warehouses(owner: ErpUser):  # noqa: F811
 
 
 @pytest.fixture
-def stand_in(monkeypatch: pytest.MonkeyPatch) -> Iterator[ImportKind]:
+def item_kind(monkeypatch: pytest.MonkeyPatch) -> Iterator[ImportKind]:
+    """真正的 `migration.item` 種類（模組 `migration`，平台功能）；precheck／commit 是替身，
+    Task 4 會登記真的實作。模組閘只對業務模組（preflight R-1），平台功能的上傳不會 403。"""
     monkeypatch.setattr(commands, "_COMMANDS", dict(commands._COMMANDS))
     monkeypatch.setattr(commands, "_PRODUCTION_ACTIONS", set(commands._PRODUCTION_ACTIONS))
     monkeypatch.setattr(fileimport, "_KINDS", dict(fileimport._KINDS))
-    from src.modules.migration import fields
-
-    k = migration_kinds.build(
-        fields.KINDS["migration.item"], precheck=lambda *_: [], commit=lambda *_: ""
-    )
-    k = dataclasses.replace(
-        k,
-        kind=STAND_IN,
-        module="inventory",
-        permission="inventory:write",
-        read_permission="inventory:read",
-    )
-    fileimport.register_kind(k)
-    yield k
+    yield migration_kinds.register(ITEM_KIND, precheck=lambda *_: [], commit=lambda *_: "")
 
 
-def test_template_roundtrip_autodetects(owner: ErpUser, stand_in: ImportKind):  # noqa: F811
+def test_template_roundtrip_autodetects(owner: ErpUser, item_kind: ImportKind):  # noqa: F811
     owner.ready()
     _res, wb = _template(owner, "migration.item")
     data = wb["資料"]
@@ -193,7 +181,8 @@ def test_template_roundtrip_autodetects(owner: ErpUser, stand_in: ImportKind):  
         "content_base64": base64.b64encode(buf.getvalue()).decode(),
         "params": {},
     }
-    res = owner.post(f"/api/v1/imports/{STAND_IN}/upload", body)
+    assert item_kind.module == "migration"
+    res = owner.post(f"/api/v1/imports/{ITEM_KIND}/upload", body)
     assert res.status_code == 200, res.text
     batch = owner.ok(owner.get(f"/api/v1/imports/batches/{res.json()['result']}"))
     assert batch["status"] == "checked"

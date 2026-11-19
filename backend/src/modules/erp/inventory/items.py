@@ -26,7 +26,7 @@ from src.modules.erp.common.visibility import without_cost
 from src.modules.erp.inventory import bundles
 from src.modules.erp.inventory.codes import normalize_barcode, normalize_code
 from src.modules.erp.inventory.entity import BundleLineRow, ItemRow
-from src.platform import audit
+from src.platform import audit, limits_counted
 from src.platform.context import CommandContext
 
 # 商品種類與白話名稱（輸出的 `item_type_label`、`GET /erp/options` 都取自這裡）
@@ -105,6 +105,7 @@ AUDIT_FIELDS = (
 
 audit.register_table(ItemRow.__tablename__, AUDIT_FIELDS)
 audit.register_target("item", "商品")
+limits_counted.register_table(ItemRow, "商品")
 
 
 def item_missing() -> Problem:

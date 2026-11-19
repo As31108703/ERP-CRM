@@ -29,10 +29,21 @@ COMMANDS: tuple[Command, ...] = (
     Command("company.invite", "company:manage_members", "create"),
     Command("company.member_update", "company:manage_members", "update"),
     # 移除成員是成員資格的狀態轉換（status → removed），紀錄保留
-    Command("company.member_remove", "company:manage_members", "transition", label="移除成員"),
+    # 移除成員與作廢邀請只會減少存取權，公司唯讀時照樣可以做（離職同仁不能繼續讀取資料）
+    Command(
+        "company.member_remove",
+        "company:manage_members",
+        "transition",
+        label="移除成員",
+        allowed_when_read_only=True,
+    ),
     # 作廢邀請：記下 revoked_at，紀錄保留
     Command(
-        "company.invitation_revoke", "company:manage_members", "transition", label="作廢成員邀請"
+        "company.invitation_revoke",
+        "company:manage_members",
+        "transition",
+        label="作廢成員邀請",
+        allowed_when_read_only=True,
     ),
 )
 

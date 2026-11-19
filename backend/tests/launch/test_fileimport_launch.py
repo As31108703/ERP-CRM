@@ -781,3 +781,99 @@ def test_read_gate_fails_closed(owner: ErpUser, bg_kind: None):  # noqa: F811
         assert ws is not None and "migration" not in ws.modules
     info = owner.ok(owner.get("/api/v1/imports/test_platform/info"))
     assert info["kind"] == "test_platform"
+
+
+# --- 與限制介面（Task 1）的整合 --------------------------------------------------------
+
+
+def test_platform_kind_writes_pass_module_gate(
+    owner: ErpUser,  # noqa: F811
+    bg_kind: None,
+    erp_app: TestClient,  # noqa: F811
+    prod_engine: Engine,
+):
+    """平台功能（`migration`）的匯入：寫入路由（上傳、確認）與背景寫入都不經過模組閘
+    （preflight R-1，與讀取路由的 `read_gate` 一致），也不受方案模組限制。"""
+    platform = dataclasses.replace(
+        TEST_KIND, kind="test_mig", module="migration", template_id_prefix="test_mig@"
+    )
+    kinds.register_kind(platform)
+    owner.ready()
+    res = owner.post(
+        "/api/v1/imports/test_mig/upload", _body(_csv([["商品編號", "數量"], ["M1", "2"]]), "m.csv")
+    )
+    assert res.status_code == 200, res.text
+    batch_id = res.json()["result"]
+    owner.ok(owner.post(f"{BATCHES}/{batch_id}/recheck"))
+    owner.ok(owner.post(f"{BATCHES}/{batch_id}/confirm"))
+    assert _run_jobs(erp_app) == 1
+    assert _batch(owner, batch_id)["status"] == "committed"
+    assert _items(prod_engine) == 1
+
+
+def test_background_commit_deferred_while_read_only(
+    owner: ErpUser,  # noqa: F811
+    bg_kind: None,
+    erp_app: TestClient,  # noqa: F811
+    prod_engine: Engine,
+):
+    """背景寫入（系統命令 `import.*.commit`）不在唯讀放行清單：唯讀期間工作延後 1 小時、
+    不計次數、批次維持寫入中；恢復可寫之後照常寫入。重新檢查在唯讀時放行。"""
+    from tests.launch.helpers import clear_limits, set_limits
+
+    commit = commands.get(kinds.action(KIND, "commit"))
+    assert commit.allow_system and not commit.allowed_when_read_only
+    assert commands.get(kinds.action(KIND, "recheck")).allowed_when_read_only
+
+    company = owner.ready()
+    batch_id = _upload(owner, _csv([["商品編號", "數量"], ["A1", "1"], ["A2", "2"]]))
+    owner.ok(owner.post(f"{BATCHES}/{batch_id}/confirm"))
+
+    set_limits(company, write_allowed=False, read_only_reason="past_due")
+    assert _run_jobs(erp_app) == 1
+    with prod_engine.connect() as conn:
+        job = conn.execute(
+            text("SELECT id, status, attempts, last_error FROM bg_job WHERE kind = :k"),
+            {"k": service.COMMIT_JOB},
+        ).one()
+    assert (job.status, job.attempts, job.last_error) == ("queued", 0, None)
+    assert _batch(owner, batch_id)["status"] == "committing"
+    assert _items(prod_engine) == 0
+
+    clear_limits(company)
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE bg_job SET run_after = now() - interval '1 s' WHERE id = :id"),
+            {"id": job.id},
+        )
+    assert _run_jobs(erp_app) == 1
+    assert _batch(owner, batch_id)["status"] == "committed"
+    assert _items(prod_engine) == 2
+
+
+def test_upload_replay_while_read_only(
+    owner: ErpUser,  # noqa: F811
+    bg_kind: None,
+):
+    """上傳（鎖外先做準備工作的命令）的重送：唯讀或降級之後以同一個 Idempotency-Key 重送，
+    拿到原本的結果（重送不寫入，preflight R-3）；新的上傳照樣被擋（修正第 1 輪 I-1）。"""
+    from tests.launch.helpers import set_limits
+
+    company = owner.ready()
+    body = _body(_csv([["商品編號", "數量"], ["A1", "1"]]), "items.csv")
+    first = owner.post(UPLOAD, body, key="upload-replay-0001")
+    assert first.status_code == 200, first.text
+
+    set_limits(company, write_allowed=False, read_only_reason="trial_expired")
+    again = owner.post(UPLOAD, body, key="upload-replay-0001")
+    assert again.status_code == 200, again.text
+    assert again.json()["replayed"] is True
+    assert again.json()["result"] == first.json()["result"]
+    assert error(owner.post(UPLOAD, body, key="upload-replay-0002")) == (403, "read_only")
+
+    # 降級（方案不含這個模組）之後的重送也一樣
+    set_limits(company, modules=["sales", "crm"])
+    again = owner.post(UPLOAD, body, key="upload-replay-0001")
+    assert again.status_code == 200, again.text
+    assert again.json()["replayed"] is True
+    assert error(owner.post(UPLOAD, body, key="upload-replay-0003")) == (403, "plan_module")

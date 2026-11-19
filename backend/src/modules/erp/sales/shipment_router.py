@@ -35,9 +35,30 @@ commands.register_production(
     Command(f"{RETURN}.update", WRITE, "update", label="修改銷貨退回單"),
     Command(f"{RETURN}.post", WRITE, "transition", label="過帳銷貨退回單"),
     Command(f"{RETURN}.void", WRITE, "transition", label="作廢銷貨退回單"),
-    Command("sales.invoice_issued", WRITE, "update", allow_system=True, label="回填發票號碼"),
-    Command("sales.invoice_voided", WRITE, "update", allow_system=True, label="回填發票作廢"),
-    Command("sales.invoice_adjusted", WRITE, "update", allow_system=True, label="回填折讓結果"),
+    Command(
+        "sales.invoice_issued",
+        WRITE,
+        "update",
+        allow_system=True,
+        allowed_when_read_only=True,
+        label="回填發票號碼",
+    ),
+    Command(
+        "sales.invoice_voided",
+        WRITE,
+        "update",
+        allow_system=True,
+        allowed_when_read_only=True,
+        label="回填發票作廢",
+    ),
+    Command(
+        "sales.invoice_adjusted",
+        WRITE,
+        "update",
+        allow_system=True,
+        allowed_when_read_only=True,
+        label="回填折讓結果",
+    ),
 )
 
 router = APIRouter(prefix="/api/v1/sales")

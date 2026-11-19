@@ -25,7 +25,7 @@ from src.modules.erp.common.sequence import next_code
 from src.modules.erp.inventory import doc_lines as dl
 from src.modules.erp.inventory.codes import normalize_code
 from src.modules.erp.retail.entity import MemberRow, StoreSaleLineRow, StoreSaleRow
-from src.platform import audit
+from src.platform import audit, limits_counted
 from src.platform.context import CommandContext
 
 TARGET = "member"
@@ -48,6 +48,7 @@ audit.register_table(
     personal=PERSONAL_FIELDS,
 )
 audit.register_target(TARGET, "會員")
+limits_counted.register_table(MemberRow, "會員")
 
 
 def member_missing() -> Problem:

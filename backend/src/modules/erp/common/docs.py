@@ -21,7 +21,7 @@ from sqlmodel import Field, Session, SQLModel
 from src.core import clock
 from src.core.problem import Problem, ensure
 from src.modules.erp.common.sequence import next_doc_no
-from src.platform import audit
+from src.platform import audit, limits_counted
 from src.platform.context import CommandContext
 from src.platform.records import scoped_get
 
@@ -130,6 +130,8 @@ def register_doc_table(
         posting=posting,
     )
     audit.register_target(action_prefix, label)
+    # 方案的筆數上限以單據表為集合（子專案 6，計畫裁定 8）
+    limits_counted.register_table(model, label)
 
 
 def doc_tables() -> list[DocTable]:

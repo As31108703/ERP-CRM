@@ -39,7 +39,15 @@ ACTION = "posting.post_event"
 
 commands.register_production(
     MODULE,
-    Command(ACTION, "accounting:write", "transition", label="自動入帳", allow_system=True),
+    # 唯讀前已過帳單據的自動入帳不能因唯讀而停（子專案 6，`limits.READ_ONLY_REQUIRED`）
+    Command(
+        ACTION,
+        "accounting:write",
+        "transition",
+        label="自動入帳",
+        allow_system=True,
+        allowed_when_read_only=True,
+    ),
 )
 
 

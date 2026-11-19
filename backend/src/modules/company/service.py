@@ -41,7 +41,7 @@ from src.modules.company.entity import (
     MembershipRow,
 )
 from src.modules.guide.entity import GUIDED, GuideStateRow
-from src.platform import audit, permissions
+from src.platform import audit, limits, permissions
 from src.platform.context import CommandContext, WorkspaceRow
 
 NAME_MAX = 100
@@ -492,6 +492,14 @@ def update_member(ctx: CommandContext, body: dict[str, Any], account_id: str) ->
     current = _member_roles(ctx.db, company.id, target)
     if permissions.OWNER in current and permissions.OWNER not in roles:
         _ensure_other_owner(ctx.db, company.id)
+    # 只有記帳士角色的成員改為佔名額的角色時，計入方案的成員數上限（子專案 6）
+    limits.check_seats(
+        ctx.db,
+        ctx.settings,
+        company.id,
+        ctx.now,
+        adding=int(limits.takes_seat(roles) and not limits.takes_seat(current)),
+    )
     _replace_roles(ctx.db, company.id, target, roles)
     audit.note(
         ctx,
@@ -608,6 +616,10 @@ def invite(ctx: CommandContext, body: dict[str, Any]) -> str:
         raise Problem(429, "rate_limit", "這一小時寄出的邀請較多，請稍候再試")
     if _member_by_email(ctx.db, company.id, key):
         raise Problem(409, "member_exists", "這個 email 已經是公司成員")
+    # 方案的成員數上限（子專案 6）：記帳士不佔名額
+    limits.check_seats(
+        ctx.db, ctx.settings, company.id, ctx.now, adding=int(limits.takes_seat(roles))
+    )
     row, token = issue_invitation(
         ctx.db,
         company,
@@ -693,6 +705,7 @@ def _can_manage_members(
 
 def _join(
     db: Session,
+    settings: Settings,
     company: WorkspaceRow,
     invitation: InvitationRow,
     account_id: uuid.UUID,
@@ -702,7 +715,8 @@ def _join(
     (加入前的角色（原本不是有效成員時為 None）, 加入後的角色)。
 
     已是有效成員時角色取聯集，不會因此移除任何角色（最後一位 owner 的規則不受影響）；
-    先前被移除的成員恢復為 active。"""
+    先前被移除的成員恢復為 active。加入後才佔名額時檢查方案的成員數上限（403 plan_seats，
+    邀請不會被用掉）。"""
     membership = db.get(MembershipRow, (company.id, account_id))
     prior: list[str] | None = None
     if membership is not None and membership.status == ACTIVE:
@@ -710,6 +724,14 @@ def _join(
         roles = sorted(set(prior) | set(invitation.roles))
     else:
         roles = sorted(set(invitation.roles))
+    limits.check_seats(
+        db,
+        settings,
+        company.id,
+        now,
+        adding=int(limits.takes_seat(roles) and not limits.takes_seat(prior or [])),
+    )
+    if prior is None:
         if membership is None:
             db.add(
                 MembershipRow(
@@ -762,7 +784,7 @@ def accept(ctx: auth_service.AuthContext, body: dict[str, Any]) -> dict[str, Any
         raise Problem(
             403, "invitation_email_mismatch", "這份邀請寄給另一個 email，請以受邀的 email 登入"
         )
-    prior, roles = _join(ctx.db, company, invitation, account.id, ctx.now)
+    prior, roles = _join(ctx.db, ctx.settings, company, invitation, account.id, ctx.now)
     _record_join(ctx, "company.accept", company, invitation, account.id, prior, roles)
     # 接受邀請的權杖證明擁有信箱（鎖的順序：公司列 → 邀請 → 帳號）
     if account.email_verified_at is None:
@@ -809,7 +831,7 @@ def signup(ctx: auth_service.AuthContext, body: dict[str, Any]) -> dict[str, Any
         tokens.revoke(ctx.db, "verify_email", account.id, ctx.now)
         ctx.db.add(account)
         ctx.db.flush()
-    prior, roles = _join(ctx.db, company, invitation, account.id, ctx.now)
+    prior, roles = _join(ctx.db, ctx.settings, company, invitation, account.id, ctx.now)
     _record_join(ctx, "company.signup", company, invitation, account.id, prior, roles)
     session = auth_service.start_session(ctx, account)
     _set_active_company(ctx.db, session, company.id)
