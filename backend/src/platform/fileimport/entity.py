@@ -43,13 +43,14 @@ class ImpBatchRow(SQLModel, table=True):
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
     company_id: uuid.UUID
     kind: str
-    # needs_mapping → checked → committed
+    # needs_mapping → checked → committed；背景種類 checked → committing → committed | failed
+    # （failed 重新檢查後回到 checked）
     status: str
     file_name: str
     file_sha256: str
     # 原檔（問題清單下載用）；確認匯入後清除
     file_data: bytes | None = Field(default=None, sa_column=Column(LargeBinary, nullable=True))
-    # utf-8 / cp950 / xlsx
+    # utf-8 / cp950 / xlsx / xls
     encoding: str
     header_row: int
     headers: list[str] = _json()
@@ -65,6 +66,12 @@ class ImpBatchRow(SQLModel, table=True):
     commit_result: str | None = None
     # 確認後種類的結構化結果（`CommitResult.data`）；沒有時為 null
     result: dict[str, Any] | None = Field(default=None, sa_column=Column(JSONB, nullable=True))
+    # 背景寫入失敗的原因 `{code, message, row_no, params}`；沒有時為 null
+    commit_error: dict[str, Any] | None = Field(
+        default=None, sa_column=Column(JSONB, nullable=True)
+    )
+    # 範本隱藏頁 `_fields` A2 的範本種類；不是範本時為 null
+    template_id: str | None = None
 
 
 class ImpRowRow(SQLModel, table=True):
@@ -82,3 +89,5 @@ class ImpRowRow(SQLModel, table=True):
     code: str | None = None
     params: dict[str, Any] = _json()
     skipped: bool = False
+    # 確認後這一列寫出的資料 id（`kinds.set_created_ref`）；沒有時為 null
+    created_ref: uuid.UUID | None = None
