@@ -58,7 +58,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal
 
 from src.core.problem import Problem
-from src.platform import audit, commands
+from src.platform import audit, commands, registry
 from src.platform.commands import Command
 from src.platform.context import CommandContext
 from src.platform.fileimport import reader
@@ -195,6 +195,13 @@ class RowCommitError(Exception):
         self.problem = problem
 
 
+# 使用匯入框架、但不是公司啟用的業務模組的平台功能（裁定 R-2：沒有 ModuleSpec，不會出現在
+# `workspace.modules`）。讀取路由的模組閘只對這裡的模組略過；其餘一律要在公司啟用的模組裡，
+# 未知或拼錯的模組名稱因此一律 403（不會默默放行）。專案沒有「平台功能」的登錄
+# （`commands._platform_features()` 是由命令宣告反推的，拼錯的名稱也會被算進去），所以在這裡
+# 宣告一次；登記種類時檢查模組必須是 `registry.PRODUCTION_MODULES` 或這裡的其中一個。
+PLATFORM_MODULES: frozenset[str] = frozenset({"migration"})
+
 _KINDS: dict[str, ImportKind] = {}
 
 
@@ -224,6 +231,8 @@ def _commit_commands(k: ImportKind) -> tuple[Command, ...]:
 def register_kind(k: ImportKind) -> None:
     """登記匯入種類與它的命令（`kind_verbs`，背景種類另加 `commit`）。同名重複登記時取代
     原本的設定。"""
+    if k.module not in registry.PRODUCTION_MODULES and k.module not in PLATFORM_MODULES:
+        raise ValueError(f"匯入種類 {k.kind} 的模組 {k.module} 不是正式模式的模組或平台功能")
     keys = [f.key for f in k.fields]
     if len(set(keys)) != len(keys):
         raise ValueError(f"匯入種類 {k.kind} 的欄位鍵重複")
@@ -247,6 +256,13 @@ def register_kind(k: ImportKind) -> None:
         *_commit_commands(k),
     )
     _KINDS[k.kind] = k
+
+
+def read_gate(k: ImportKind, enabled: list[str]) -> None:
+    """讀取路由的模組閘：平台功能（`PLATFORM_MODULES`）略過；其餘模組沒有在公司啟用的模組裡
+    一律 403 module_disabled（未知的模組名稱也是）。"""
+    if k.module not in PLATFORM_MODULES and k.module not in enabled:
+        raise Problem(403, "module_disabled", "模組未啟用")
 
 
 def get_kind(kind: str) -> ImportKind | None:

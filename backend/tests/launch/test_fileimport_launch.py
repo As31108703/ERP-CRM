@@ -25,7 +25,7 @@ from src.config.settings import Settings
 from src.core import clock
 from src.core.problem import Problem
 from src.platform import commands, jobs
-from src.platform.context import CommandContext
+from src.platform.context import CommandContext, WorkspaceRow
 from src.platform.fileimport import kinds, reader, service
 from src.platform.fileimport.entity import ImpBatchRow, ImpRowRow
 from src.platform.fileimport.kinds import (
@@ -644,3 +644,140 @@ def test_sync_kinds_unchanged(owner: ErpUser, bg_kind: None, prod_engine: Engine
     assert res.json()["result"] == batch_id
     assert _batch(owner, batch_id)["status"] == "committed"
     assert _items(prod_engine) == 1
+
+
+# --- 修正第 1 輪：中斷的背景寫入、已確認的批次不過期、讀取的模組閘 -------------------------
+
+
+def _kill_commit_job(engine: Engine) -> None:
+    """模擬工作程序在最後一次執行中當掉：執行中、租期已過、次數用完。"""
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE bg_job SET status = 'running', attempts = max_attempts, "
+                "locked_by = 'gone', locked_until = now() - interval '1 minute' "
+                "WHERE kind = :k AND status = 'queued'"
+            ),
+            {"k": service.COMMIT_JOB},
+        )
+
+
+def _job_ctx(app: TestClient) -> jobs.JobContext:
+    now = clock.utcnow()
+    return jobs.JobContext(
+        engine=app.app.state.engine,  # type: ignore[attr-defined]
+        settings=app.app.state.settings,  # type: ignore[attr-defined]
+        job=jobs.JobRow(id=0, kind=service.SWEEP_JOB, payload={}, run_after=now, created_at=now),
+        now=now,
+    )
+
+
+def test_dead_commit_job_recoverable(
+    owner: ErpUser,  # noqa: F811
+    bg_kind: None,
+    erp_app: TestClient,  # noqa: F811
+    prod_engine: Engine,
+):
+    owner.ready()
+    data = _csv([["商品編號", "數量"], ["A1", "1"]])
+
+    # recheck：沒有工作會再執行的 committing 批次視同 failed
+    first = _upload(owner, data)
+    owner.ok(owner.post(f"{BATCHES}/{first}/confirm"))
+    _kill_commit_job(prod_engine)
+    # 租期過了、次數用完：取工作時標成 dead，handler 沒有執行
+    assert _run_jobs(erp_app) == 0
+    with prod_engine.connect() as conn:
+        status = conn.execute(
+            text("SELECT status FROM bg_job WHERE kind = :k"), {"k": service.COMMIT_JOB}
+        ).scalar_one()
+    assert status == "dead"
+    assert _batch(owner, first)["status"] == "committing"
+    owner.ok(owner.post(f"{BATCHES}/{first}/recheck"))
+    assert _batch(owner, first)["status"] == "checked"
+    owner.ok(owner.post(f"{BATCHES}/{first}/confirm"))
+    assert _run_jobs(erp_app) == 1
+    assert _batch(owner, first)["status"] == "committed"
+    assert _items(prod_engine) == 1
+
+    # 週期清理：標成 failed，之後照樣可以重新檢查再確認
+    second = _upload(owner, data, "second.csv")
+    owner.ok(owner.post(f"{BATCHES}/{second}/confirm"))
+    # 工作還在排隊（還會執行）時不動
+    assert service.sweep_stalled(_job_ctx(erp_app)) == 0
+    assert error(owner.post(f"{BATCHES}/{second}/recheck")) == (409, "import_committing")
+    _kill_commit_job(prod_engine)
+    assert _run_jobs(erp_app) == 0
+    # 剛確認的批次（一個租期內）先不清
+    assert service.sweep_stalled(_job_ctx(erp_app)) == 0
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE imp_batch SET updated_at = now() - interval '1 hour' WHERE id = :b"),
+            {"b": second},
+        )
+    assert service.sweep_stalled(_job_ctx(erp_app)) == 1
+    batch = _batch(owner, second)
+    assert batch["status"] == "failed"
+    assert batch["commit_error"]["code"] == "import_commit_aborted"
+    owner.ok(owner.post(f"{BATCHES}/{second}/recheck"))
+    owner.ok(owner.post(f"{BATCHES}/{second}/confirm"))
+    assert _run_jobs(erp_app) == 1
+    assert _batch(owner, second)["status"] == "committed"
+    assert _items(prod_engine) == 2
+    assert service.SWEEP_JOB in jobs.scheduled_kinds()
+
+
+def test_committing_batch_not_expired_or_purged(
+    owner: ErpUser,  # noqa: F811
+    bg_kind: None,
+    erp_app: TestClient,  # noqa: F811
+    prod_engine: Engine,
+):
+    owner.ready()
+    data = _csv([["商品編號", "數量"], ["A1", "1"]])
+    pending = _upload(owner, data)
+    confirmed = _upload(owner, data, "confirmed.csv")
+    owner.ok(owner.post(f"{BATCHES}/{confirmed}/confirm"))
+    later = clock.utcnow() + timedelta(days=8)
+    with Session(prod_engine) as db:
+        batch = db.get(ImpBatchRow, uuid.UUID(confirmed))
+        assert batch is not None and batch.status == "committing"
+        assert not service._expired(batch, later)
+        unconfirmed = db.get(ImpBatchRow, uuid.UUID(pending))
+        assert unconfirmed is not None and service._expired(unconfirmed, later)
+        assert service.purge_expired(db, later) == 1
+        db.commit()
+    with prod_engine.connect() as conn:
+        left = conn.execute(text("SELECT id::text FROM imp_batch")).scalars().all()
+        rows = conn.execute(
+            text("SELECT count(*) FROM imp_row WHERE batch_id = :b"), {"b": confirmed}
+        ).scalar_one()
+    assert left == [confirmed] and rows == 1
+    # 工作晚了照樣寫入
+    assert _run_jobs(erp_app) == 1
+    assert _batch(owner, confirmed)["status"] == "committed"
+
+
+def test_read_gate_fails_closed(owner: ErpUser, bg_kind: None):  # noqa: F811
+    with pytest.raises(ValueError, match="不是正式模式的模組或平台功能"):
+        kinds.register_kind(dataclasses.replace(TEST_KIND, kind="test_typo", module="inventroy"))
+
+    # 未知的模組（繞過登記檢查）、沒有啟用的業務模組：403；平台功能略過
+    unknown = dataclasses.replace(TEST_KIND, module="inventroy")
+    no_modules: list[str] = []
+    for k, enabled in ((unknown, no_modules), (TEST_KIND, ["sales"])):
+        with pytest.raises(Problem) as exc:
+            kinds.read_gate(k, enabled)
+        assert (exc.value.status, exc.value.code) == (403, "module_disabled")
+    kinds.read_gate(TEST_KIND, ["inventory"])
+    platform = dataclasses.replace(TEST_KIND, kind="test_platform", module="migration")
+    kinds.read_gate(platform, [])
+
+    # 平台功能的種類：公司啟用的模組裡沒有它，讀取路由照樣可用
+    kinds.register_kind(platform)
+    company = owner.ready()
+    with Session(owner.engine) as db:
+        ws = db.get(WorkspaceRow, uuid.UUID(company))
+        assert ws is not None and "migration" not in ws.modules
+    info = owner.ok(owner.get("/api/v1/imports/test_platform/info"))
+    assert info["kind"] == "test_platform"

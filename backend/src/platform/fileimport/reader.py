@@ -292,7 +292,8 @@ def _xls_row(sheet: Any, index: int, datemode: int) -> tuple[list[str], tuple[in
 def _xls_rows(data: bytes, max_rows: int | None) -> Table:
     import xlrd
 
-    book = xlrd.open_workbook(file_contents=data, on_demand=True)
+    # xlrd 預設把警告寫到 stdout（可能含工作表名稱）；丟掉，不記錄任何檔案內容
+    book = xlrd.open_workbook(file_contents=data, on_demand=True, logfile=io.StringIO())
     try:
         names = book.sheet_names()
         data_index, template_index = _pick_sheets(names)

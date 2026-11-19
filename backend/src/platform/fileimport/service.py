@@ -35,6 +35,14 @@
   任何 Problem 或 `RowCommitError` 都整批回滾，另開交易標為 `failed` 並記下
   `commit_error = {code, message, row_no, params}`，工作記為完成（不重試）；429 `rate_limit`
   照工作的重試規則。`failed` 的批次重新檢查後回到 `checked`，可以再確認。原檔在寫入成功時才清除。
+- 背景寫入整段在 `pipeline.run_system` 的單一交易內，期間一直持有公司列鎖：同一家公司的其他
+  寫入命令都要等它寫完（專案沒有設定 lock_timeout／statement_timeout 的慣例，這裡也不設）。
+  種類的 `commit` 要讓每一列的工作量小（批次查詢、整批寫入），不要每列各做多次查詢。
+- 工作程序在最後一次執行中當掉（租期逾時且次數用完，工作被標成 `dead`，handler 沒機會標 failed）
+  時，批次會停在 `committing`：`committing` 而這個批次已經沒有還會執行的工作（`_LIVE_JOB`）時，
+  `recheck` 視同 `failed` 照常重新檢查；週期工作 `fileimport.commit_sweep`（每 10 分鐘）也把
+  這種批次標成 `failed`（`import_commit_aborted`），並放掉舊工作的 dedup_key。
+- `committing` 的批次已經確認，不隨 7 天過期，也不被 `purge_expired` 刪除（`failed` 照舊會過期）。
 """
 
 import base64
@@ -50,10 +58,12 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+from loguru import logger
 from sqlalchemy import delete, insert, update
+from sqlalchemy import text as sql_text
 from sqlmodel import Session, col, select
 
-from src.core import xlsx_text
+from src.core import clock, xlsx_text
 from src.core.problem import Problem, ensure
 from src.modules.auth.entity import AccountRow
 from src.platform import audit, jobs, permissions
@@ -100,6 +110,13 @@ TOTAL_ROW = "total_row_skipped"
 # 背景寫入的工作種類與次數上限（只有 429 rate_limit 與非預期的錯誤會重試）
 COMMIT_JOB = "fileimport.commit"
 COMMIT_ATTEMPTS = 3
+# 停在 committing、又沒有工作會再執行的批次：週期清理（與 channels.import_sweep 相同的做法）
+SWEEP_JOB = "fileimport.commit_sweep"
+SWEEP_EVERY = timedelta(minutes=10)
+# 確認後至少等一個租期才清理（確認與排入工作在同一個交易，這只是保險）
+SWEEP_AFTER = jobs.LEASE
+ABORTED = "import_commit_aborted"
+ABORTED_MESSAGE = "背景寫入中斷了（工作程序沒有完成這批資料），請重新檢查後再確認一次"
 
 
 def _payload_invalid(message: str = "參數不符") -> Problem:
@@ -436,7 +453,8 @@ def _summary(levels: Iterable[tuple[str | None, bool]]) -> dict[str, int]:
 
 
 def _expired(batch: ImpBatchRow, now: datetime) -> bool:
-    return batch.status != COMMITTED and batch.created_at + RETENTION <= now
+    """未確認、上傳超過 7 天。已確認（committed、committing）的批次不過期。"""
+    return batch.status not in (COMMITTED, COMMITTING) and batch.created_at + RETENTION <= now
 
 
 def owned_batch(ctx: CommandContext, k: ImportKind, batch_id: uuid.UUID) -> ImpBatchRow:
@@ -465,12 +483,12 @@ def _template_mismatch(k: ImportKind, template_id: str | None) -> None:
     if k.template_id_prefix is not None and template_id.startswith(k.template_id_prefix):
         return
     owner = template_owner(template_id)
-    text = (
+    sentence = (
         f"這是「{owner.label}」的範本，請到對應的步驟上傳"
         if owner is not None
         else "這不是這一步的範本"
     )
-    raise Problem(422, "template_kind_mismatch", text)
+    raise Problem(422, "template_kind_mismatch", sentence)
 
 
 def clean_file_name(value: Any) -> str:
@@ -701,7 +719,11 @@ def _rerun(
 
 
 def recheck(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> str:
-    """依目前的資料重跑預檢並存下結果（背景寫入失敗的批次因此回到 `checked`）。"""
+    """依目前的資料重跑預檢並存下結果（背景寫入失敗的批次因此回到 `checked`）。
+    `committing` 而已經沒有工作會再執行的批次（工作程序中斷）視同 `failed`。"""
+    if batch.status == COMMITTING and _abandoned(ctx.db, batch.id, ctx.now):
+        _release_dedup(ctx.db, batch.id)
+        batch.status = FAILED
     _require_open(batch)
     stored = _stored_rows(ctx.db, batch.id)
     _run(ctx, k, batch, _stored_data(stored), stored)
@@ -883,7 +905,71 @@ def run_commit_job(job: jobs.JobContext) -> None:
         raise
 
 
+# 這個批次還有會執行的背景寫入工作：排隊中、等重試，或執行中而租期未過（租期過了但次數還沒用完
+# 的會被再取走）。租期過了而次數用完的，下一次取工作時就會標成 dead，這裡先視同不會再執行
+_LIVE_JOB = (
+    "EXISTS (SELECT 1 FROM bg_job j WHERE j.kind = :kind "
+    "AND j.payload ->> 'batch_id' = b.id::text "
+    "AND (j.status IN ('queued', 'failed') OR (j.status = 'running' "
+    "AND (j.locked_until >= :now OR j.attempts < j.max_attempts))))"
+)
+_ABANDONED = sql_text(f"SELECT 1 FROM imp_batch b WHERE b.id = :batch AND NOT {_LIVE_JOB}")
+_STALLED = sql_text(
+    "SELECT b.id FROM imp_batch b "
+    f"WHERE b.status = 'committing' AND b.updated_at < :before AND NOT {_LIVE_JOB} "
+    "ORDER BY b.updated_at LIMIT 100"
+)
+_LOCK_STALLED = sql_text(
+    "SELECT b.id FROM imp_batch b "
+    f"WHERE b.id = :batch AND b.status = 'committing' AND NOT {_LIVE_JOB} FOR UPDATE"
+)
+_RELEASE = sql_text("UPDATE bg_job SET dedup_key = NULL WHERE kind = :kind AND dedup_key = :key")
+
+
+def _abandoned(db: Session, batch_id: uuid.UUID, now: datetime) -> bool:
+    found = db.execute(_ABANDONED, {"batch": batch_id, "kind": COMMIT_JOB, "now": now}).first()
+    return found is not None
+
+
+def _release_dedup(db: Session, batch_id: uuid.UUID) -> None:
+    """放掉這個批次舊工作的 dedup_key，重新確認時才排得進新的工作。"""
+    db.execute(_RELEASE, {"kind": COMMIT_JOB, "key": f"commit:{batch_id}"})
+
+
+def sweep_stalled(job: jobs.JobContext) -> int:
+    """把停在 committing、已經沒有工作會再執行的批次標成 failed，回傳處理的批次數。"""
+    now = clock.utcnow()
+    params = {"kind": COMMIT_JOB, "now": now}
+    with Session(job.engine) as db:
+        stalled = list(db.execute(_STALLED, {**params, "before": now - SWEEP_AFTER}).scalars())
+    swept = 0
+    for batch_id in stalled:
+        with Session(job.engine) as db:
+            # 鎖住批次後再確認一次：沒有工作會再動這個批次
+            if db.execute(_LOCK_STALLED, {**params, "batch": batch_id}).first() is None:
+                db.rollback()
+                continue
+            error = {"code": ABORTED, "message": ABORTED_MESSAGE, "row_no": None, "params": {}}
+            db.execute(
+                update(ImpBatchRow)
+                .where(col(ImpBatchRow.id) == batch_id)
+                .values(status=FAILED, commit_error=error, updated_at=now)
+            )
+            _release_dedup(db, batch_id)
+            db.commit()
+        # 只記批次 id
+        logger.warning("fileimport commit {} stalled; marked failed", batch_id)
+        swept += 1
+    return swept
+
+
+def _run_sweep(job: jobs.JobContext) -> None:
+    sweep_stalled(job)
+
+
 jobs.register_kind(COMMIT_JOB, run_commit_job, max_attempts=COMMIT_ATTEMPTS)
+jobs.register_kind(SWEEP_JOB, _run_sweep, max_attempts=3)
+jobs.schedule(SWEEP_JOB, every=SWEEP_EVERY)
 
 
 # --- 讀取 ------------------------------------------------------------------------------
@@ -1086,7 +1172,7 @@ def purge_expired(db: Session, now: datetime) -> int:
     db.execute(delete(ImpRowRow).where(col(ImpRowRow.batch_id).in_(committed)))
     result = db.execute(
         delete(ImpBatchRow).where(
-            col(ImpBatchRow.status) != COMMITTED,
+            col(ImpBatchRow.status).not_in((COMMITTED, COMMITTING)),
             col(ImpBatchRow.created_at) < now - RETENTION,
         )
     )

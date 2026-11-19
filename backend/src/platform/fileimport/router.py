@@ -24,12 +24,11 @@ from fastapi import APIRouter, Depends, Request, Response
 from sqlmodel import Session, select
 
 from src.config.settings import Settings
-from src.core.problem import Problem
-from src.platform import commands, permissions, registry
+from src.platform import commands, permissions
 from src.platform.context import CommandContext
 from src.platform.fileimport import reader, service
 from src.platform.fileimport.entity import ImpBatchRow
-from src.platform.fileimport.kinds import ImportKind, action, get_kind, info_out
+from src.platform.fileimport.kinds import ImportKind, action, get_kind, info_out, read_gate
 from src.platform.pipeline import (
     CommandPipeline,
     MutationResponse,
@@ -92,15 +91,8 @@ def _read_ctx(
     commands.require_available(settings, action(k.kind, "upload"), k.module)
     workspace = ctx.require_workspace()
     permissions.check(ctx, k.read_permission)
-    _module_gate(k, workspace.modules)
+    read_gate(k, workspace.modules)
     return k, service.owned_batch(ctx, k, key)
-
-
-def _module_gate(k: ImportKind, enabled: list[str]) -> None:
-    """讀取路由的模組閘：只檢查有 ModuleSpec 的業務模組（與命令管線相同，裁定 R-1）；
-    平台功能（例如搬遷）不會出現在公司啟用的模組裡。"""
-    if registry.get_spec(k.module, registry.PRODUCTION) is not None and k.module not in enabled:
-        raise Problem(403, "module_disabled", "模組未啟用")
 
 
 @router.post("/{kind}/upload")
@@ -275,5 +267,5 @@ def kind_info(
     commands.require_available(settings, action(k.kind, "upload"), k.module)
     workspace = ctx.require_workspace()
     permissions.check(ctx, k.read_permission)
-    _module_gate(k, workspace.modules)
+    read_gate(k, workspace.modules)
     return info_out(k)
