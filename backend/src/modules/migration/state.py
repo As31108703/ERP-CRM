@@ -18,6 +18,7 @@ from sqlalchemy import Column, DateTime, String
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlmodel import Field, Session, SQLModel
 
+from src.core.problem import Problem
 from src.modules.company import hooks
 from src.platform import audit
 from src.platform.context import CommandContext, WorkspaceRow
@@ -75,6 +76,15 @@ def mark_in_progress(ctx: CommandContext) -> None:
         row.opening_status = IN_PROGRESS
         row.row_version += 1
         ctx.db.add(row)
+
+
+def opening_completed_problem() -> Problem:
+    """已完成開帳時，改動期初資料（上傳、寫入、作廢、略過步驟）的 409。"""
+    return Problem(
+        409,
+        "opening_completed",
+        "已經完成開帳，期初資料已鎖定。要修改請先『重新開帳』",
+    )
 
 
 def opening_completed(db: Session, company_id: uuid.UUID) -> bool:
