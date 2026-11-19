@@ -111,6 +111,7 @@ def test_manufacturing_setup_steps(owner: ErpUser):
         "customer-order",
         "work-order",
         "einvoice-setup",
+        "channel-connect",
     ]
     assert guide["available_flows"][1]["title"] == "完成一張工單"
     # 停用之後沒有使用中的 BOM：回到未完成
@@ -188,4 +189,5 @@ def test_retail_unchanged(owner: ErpUser):
         "retail-store",
         "customer-order",
         "einvoice-setup",
+        "channel-connect",
     ]

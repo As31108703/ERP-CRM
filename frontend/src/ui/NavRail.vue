@@ -129,6 +129,8 @@ const fullGroups = computed<NavGroup[]>(() => {
         { key: "administration", label: "行政工作台", to: "/administration", icon: "administration", testid: "office-nav" },
         { key: "reports", label: "模擬報表", to: "/reports", icon: "reports" },
         { key: "settings", label: "設定與資料", to: "/settings", icon: "settings" },
+        // SP5：模擬模式多一個開發者頁（沙盒金鑰、webhook 與投遞紀錄）
+        { key: "sandbox-developer", label: "開發者", to: "/sandbox/developer", icon: "developer" },
       ],
     },
   ];

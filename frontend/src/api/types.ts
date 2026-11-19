@@ -148,6 +148,11 @@ export interface MutationResult extends Partial<WorkspaceView> {
   result: string | null;
   replayed?: boolean;
   receipt?: { version: number };
+  /**
+   * 只回一次的值（SP5 R-11：例如新建 API 金鑰的 `key`、webhook 密鑰的 `secret`）：只在第一次執行時出現，
+   * 重送（`replayed: true`）時沒有。前端只放在元件的區域狀態，不寫入任何儲存。
+   */
+  reveal?: Record<string, string>;
 }
 
 /** 流程教學（Task 17 端點）。 */
@@ -457,10 +462,12 @@ export interface FirmClientsPaging {
 export interface AuditEntry {
   at: string;
   actor: { id: string; display_name: string } | null;
-  /** `system` 為背景工作（`actor` 為 null）；舊版後端沒有這個欄位。 */
-  actor_kind?: "account" | "system";
+  /** `system` 為背景工作、`api_key` 為外部系統以 API 金鑰呼叫（兩者 `actor` 都是 null）；舊版後端沒有這個欄位。 */
+  actor_kind?: "account" | "system" | "api_key";
   /** 系統身分代表的帳號（例如上傳檔案的人）。 */
   on_behalf_of?: { id: string; display_name: string } | null;
+  /** API 金鑰身分的金鑰（金鑰名稱是句子的主詞）。 */
+  api_key?: { id: string; name: string } | null;
   firm: { id: string; name: string | null } | null;
   event: string;
   event_kind: string | null;
@@ -2134,4 +2141,432 @@ export interface EinvSummary {
   held_count: number;
   current_period: string;
   current_period_label: string;
+}
+
+/** 開發者頁的選項（`GET /api/v1/developer/options`，SP5 R-25）：名稱與預設勾選都來自後端。 */
+export interface DevScopeOption {
+  value: string;
+  label: string;
+  default: boolean;
+}
+export interface DevOptions {
+  scopes: DevScopeOption[];
+  webhook_events: { value: string; label: string }[];
+  /** 建立金鑰時可以綁定的自家官網通路帳號（SP5 Task 5；沙盒是空清單）。 */
+  channel_accounts: { id: string; display_name: string }[];
+  /** 輪換密鑰前的說明（後端依重疊期產生）。 */
+  rotation_note: string;
+}
+
+/** 官網連線摘要（`GET /api/v1/developer/summary`，SP5 Task 5）。 */
+export interface DevSummary {
+  orders_24h: number;
+  failures_24h: number;
+  last_order_at: string | null;
+  endpoints_active: number;
+  worker_ok: boolean;
+}
+
+/** API 金鑰清單的一列（`GET /api/v1/developer/keys`）：只有前綴與末四碼，沒有原文。 */
+export interface DevApiKey {
+  id: string;
+  name: string;
+  /** `erp_live_<public_id>`（沙盒是 `erp_test_<public_id>`）。 */
+  prefix: string;
+  last4: string;
+  scopes: string[];
+  ip_allowlist: string[];
+  return_url_hosts: string[];
+  channel_account_id: string | null;
+  expires_at: string | null;
+  last_used_at: string | null;
+  revoked_at: string | null;
+}
+
+/** webhook 端點（`GET /api/v1/developer/webhooks`）；`disabled_reason` 是後端寫好的白話（例如「連續 3 天送不到」）。 */
+export interface DevWebhook {
+  id: string;
+  url: string;
+  events: string[];
+  status: string;
+  status_label: string;
+  disabled_reason: string | null;
+  consecutive_failure_since: string | null;
+  /** 輪換後舊密鑰到這個時間為止仍有效；沒有重疊期時為 null。 */
+  previous_expires_at: string | null;
+  created_at?: string;
+  /** 這個端點目前可以按的動作（後端依狀態計算）。 */
+  actions: { test: boolean; rotate_secret: boolean; disable: boolean; enable: boolean };
+}
+
+/** 一筆 webhook 投遞（`GET /api/v1/developer/deliveries`）；`last_response_excerpt` 已遮蔽、最多 512 字元。 */
+export interface DevDelivery {
+  id: string | number;
+  event_id: string;
+  event_type: string;
+  attempt: number;
+  status: string;
+  status_label: string;
+  last_status_code: number | null;
+  last_error: string | null;
+  last_response_excerpt: string | null;
+  next_attempt_at: string | null;
+  delivered_at: string | null;
+  created_at: string;
+  /** 能不能手動重送（後端與重送命令同一個規則：送不到、或等待超過 1 小時還沒送出）。 */
+  can_redeliver: boolean;
+}
+
+export interface DevDeliveryPage {
+  items: DevDelivery[];
+  next_cursor: string | null;
+}
+
+/** 開放 API 的錯誤代碼（`GET /api/open/v1/errors`，SP5 R-25／Task 8）。 */
+export interface OpenErrorCode {
+  code: string;
+  status: number;
+  title: string;
+  fix: string;
+}
+
+// ---- SP5 通路（Task 3、6、7、9 的契約；名稱一律是後端的 `*_label`） ----
+
+/** 報表種類（`file_kinds[]`）：`label` 是後端的報表名稱。 */
+export interface ChnFileKind {
+  kind: string;
+  label: string;
+}
+
+/** 通路頁的一個通路帳號（`GET /api/v1/channels/accounts`）。 */
+export interface ChnAccount {
+  channel_account_id: string;
+  kind: string;
+  /** 子專案 2 的通路種類名稱（R-9）。 */
+  kind_label: string;
+  /** 句子裡的平台名稱（例如「蝦皮」）。 */
+  platform_name: string;
+  display_name: string;
+  external_shop_id: string | null;
+  /** `file`（上傳報表）或 `api`（API 自動抓單）。 */
+  connection: string;
+  /** 連線方式的白話名稱（後端，Task 11）。 */
+  connection_label: string;
+  /** `active`、`paused` 或 `disconnected`。 */
+  status: string;
+  /** 連線狀態的白話（後端，Task 17）：中斷時說明要怎麼恢復，有訂單寫不進去時一併說明。 */
+  status_label: string;
+  /** 卡片要特別提醒的狀態句（暫停、中斷、有訂單寫不進去）；一切正常時 null。 */
+  status_notice: string | null;
+  /** 抓單或推播寫不進去的訂單（後端，Task 17）；沒有時 null。 */
+  ingest_failures?: { count: number; last_external_order_id: string | null; last_code: string | null } | null;
+  capabilities: string[];
+  file_kinds: ChnFileKind[];
+  /** 平台 API 憑證只回有沒有設定與末四碼；這個平台不需要憑證時為 null。 */
+  credential: { configured: boolean; last4: string | null } | null;
+  /** 要設定的平台 API 憑證欄位；這個平台不需要憑證時為 null。 */
+  credential_fields: { key: string; label: string }[] | null;
+  /** 目前角色在這個帳號可以按的動作（後端依權限與連線狀態計算）。 */
+  actions: { pause: boolean; resume: boolean; set_credentials: boolean };
+  last_synced_at: string | null;
+  last_import_at: string | null;
+  attention_count: number;
+  /** 連線附表的版本（還沒有附表時是 0），`PATCH …/connection` 的 `If-Match-Record`。 */
+  row_version: number;
+}
+
+/** 平台（`GET /api/v1/channels/platforms`，R-25）。 */
+export interface ChnPlatform {
+  kind: string;
+  kind_label: string;
+  platform_name: string;
+  capabilities: string[];
+  /** 這個平台可以選的連線方式（依轉接器能力，名稱是後端的，Task 11）。 */
+  connections: { value: string; label: string }[];
+  /** 建立通路帳號時賣場編號是否必填（子專案 2 的規則，Task 11）。 */
+  shop_id_required: boolean;
+  file_kinds: ChnFileKind[];
+  credential_fields: { key: string; label: string }[] | null;
+}
+
+/** 部署環境（`GET /api/v1/channels/environment`）。 */
+export interface ChnEnvironment {
+  egress_ip: string | null;
+  callback_base_url: string | null;
+  push_reachable: boolean;
+  /** 任一個替身旗標是 true（只反映設定；正式上線不應設定替身變數）。 */
+  stubs?: boolean;
+  /** 綠界物流連的是替身（設了 `INTEGRATIONS__ECPAY_LOGISTICS_BASE_URL_OVERRIDE`）。 */
+  logistics_stub?: boolean;
+  /** webhook 可以送到官網替身（設了 `INTEGRATIONS__WEBHOOK_STUB_HOST`）。 */
+  webhook_stub?: boolean;
+}
+
+/** 待處理的三段說明（後端 `channels.attention.explain`）。 */
+export interface ChnAttentionText {
+  problem: string;
+  reason: string;
+  fix: string;
+}
+
+/** 平台訂單清單的一列（`GET /api/v1/channels/orders`）。 */
+export interface ChnOrder {
+  id: string;
+  channel_account_id: string;
+  account_label: string | null;
+  external_order_id: string;
+  status: string;
+  status_label: string;
+  placed_at: string | null;
+  /** 整數元。 */
+  order_total: number | null;
+  attention: string | null;
+  attention_text: ChnAttentionText | null;
+  sales_order: { id: string; doc_no: string | null } | null;
+  updated_at: string;
+  /** 訂單的版本（`If-Match-Record`，Task 11）。 */
+  row_version: number;
+  /** 這項待處理可以按的動作（`rematch`／`resolve`，名稱是後端的；沒有待處理時是空的）。 */
+  attention_actions: { code: string; label: string }[];
+  /** 待處理旁邊要顯示的輔助工具（`item_search`：用品名找本系統商品）。 */
+  attention_helpers: string[];
+}
+
+export interface ChnOrderPage {
+  items: ChnOrder[];
+  next_cursor: string | null;
+}
+
+/** 統一訂單（已依權限遮蔽個資；只列畫面用到的欄位）。 */
+export interface ChnUnified {
+  buyer?: { name?: string | null; phone?: string | null; email?: string | null; account_name?: string | null };
+  recipient?: { name?: string | null; phone?: string | null; address?: string | null; cvs?: { brand?: string; store_id?: string; store_name?: string | null } | null };
+  lines?: { external_line_id: string; seller_sku?: string | null; name: string; quantity: string | number; unit_price_cents: number; line_discount?: number }[];
+  amounts?: { items_total?: number; seller_discount?: number; platform_discount?: number; shipping_fee_buyer?: number; order_total?: number };
+  note?: string | null;
+}
+
+/** 訂單時間軸的一筆：`at` 是 ISO 時間，出貨與發票只有日期（`YYYY-MM-DD`）。 */
+export interface ChnTimelineEntry {
+  at: string;
+  kind: string;
+  text: string;
+}
+
+/** 平台訂單詳情（`GET /api/v1/channels/orders/{id}`）。 */
+export interface ChnOrderDetail extends ChnOrder {
+  status_raw: string | null;
+  attention_params: Record<string, unknown>;
+  /** 被目前的待處理蓋住、之後還會再提醒的發票資訊問題（後端的三段說明）；沒有時 null。 */
+  covered_hint: ChnAttentionText | null;
+  unified: ChnUnified;
+  timeline: ChnTimelineEntry[];
+}
+
+/** 上傳平台報表的回應（`POST /api/v1/channels/imports`）。 */
+export interface ChnUploadResult extends MutationResult {
+  batch_id?: string;
+  import_kind?: string;
+  label?: string;
+  channel_account_id?: string;
+}
+
+/** 預檢摘要（`GET /api/v1/channels/imports/{batch_id}/summary`）。 */
+export interface ChnImportSummary {
+  batch_id: string;
+  import_kind: string;
+  status: string;
+  label: string;
+  channel_account: { id: string; display_name: string };
+  headline: string;
+  sentence: string;
+  orders: { total: number; new: number; existing: number; status_update: number; older_skipped: number; attention: number; skipped: number };
+  unparsable_rows: number;
+  /** `level`：`warning` 會匯入但進待處理；`error` 這張訂單不能匯入，要修正檔案或略過（Task 11）。 */
+  attention_items: { row_no: number; external_order_id: string | null; level: string; code: string; text: ChnAttentionText }[];
+  previous_upload: { at: string; by_name: string | null } | null;
+  progress: { status: string; total: number; done: number; failed: number } | null;
+}
+
+// ---- SP5 物流（Task 11、15 的契約；名稱一律是後端的 `*_label`，狀態句是後端的 `label`） ----
+
+/** 物流帳號（`GET /api/v1/logistics/accounts`）。憑證只回有沒有設定與末四碼。 */
+export interface LogAccount {
+  id: string;
+  provider: string;
+  provider_label: string;
+  display_name: string;
+  merchant_ref: string | null;
+  environment: string;
+  environment_label: string;
+  connection: string;
+  connection_label: string;
+  status: string;
+  status_label: string;
+  services: { value: string; label: string }[];
+  b2c_verified: boolean;
+  capabilities: string[];
+  credential: { configured: boolean; last4: string | null } | null;
+  /** 要設定的 API 憑證（`hint` 是去哪裡找）；沒有 API 的物流服務是空的。 */
+  credential_fields: { name: string; label: string; hint: string | null }[];
+  /** 目前角色在這個帳號可以按的動作（後端依權限與帳號狀態計算）。 */
+  actions: { pause: boolean; resume: boolean; set_credentials: boolean };
+  updated_at: string;
+  row_version: number;
+  /** 貨態通知送得到這台主機（Task 15）。 */
+  push_reachable: boolean;
+  /** 改由排程查詢貨態時的說明句（後端依查詢間隔產生）；其他情況 null。 */
+  poll_note: string | null;
+}
+
+/**
+ * 物流業者（`GET /api/v1/logistics/carriers`）。`tracking_url` 是官方貨態查詢頁（沒有時 null）；
+ * `attachable`：可以手動帶回單號（刷單號）；`tracking_file`：可以用託運單號檔案帶回。
+ */
+export interface LogCarrier {
+  carrier: string;
+  label: string;
+  tracking_url: string | null;
+  attachable: boolean;
+  tracking_file: boolean;
+}
+
+/** 可以設定的物流服務（`GET /api/v1/logistics/providers`）：選項、名稱與憑證欄位都來自後端轉接器。 */
+export interface LogProvider {
+  provider: string;
+  label: string;
+  capabilities: string[];
+  /** `needs_sender_cell`：以 API 建單時要填寄件人手機；`needs_b2c_verification`：要確認完成 B2C 測標。 */
+  services: { value: string; label: string; needs_sender_cell: boolean; needs_b2c_verification: boolean }[];
+  /** 環境選項（名稱與說明是後端的）。 */
+  environments: { value: string; label: string; hint: string | null }[];
+  connections: { value: string; label: string }[];
+  /** 要設定的 API 憑證（`hint` 是去哪裡找）；沒有 API 的物流服務是空的。 */
+  credential_fields: { name: string; label: string; hint: string | null }[];
+  /** 可以建立物流帳號（平台物流、自行輸入單號是 false）。 */
+  account_creatable: boolean;
+}
+
+/** 超商門市（品牌是物流業者代碼，名稱以 `carriers` 的 `label` 顯示）。 */
+export interface LogCvsStore {
+  brand: string | null;
+  store_id: string | null;
+  store_name: string | null;
+}
+
+/** 待出貨的平台訂單（`GET /api/v1/logistics/to-ship?group=`）。收件人姓名已依權限遮蔽。 */
+export interface LogToShip {
+  channel_order_id: string;
+  external_order_id: string;
+  account_label: string | null;
+  group: string;
+  recipient_name: string | null;
+  cvs_store: LogCvsStore | null;
+  cod_amount: number | null;
+  sales_order: { id: string; doc_no: string | null };
+}
+
+/** 託運單（`GET /api/v1/logistics/consignments`）。`label` 是後端的一句話（`consignment_label`）。 */
+export interface LogConsignment {
+  id: string;
+  channel_order_id: string | null;
+  external_order_id: string | null;
+  sales_order: { id: string; doc_no: string | null } | null;
+  shipment_id: string | null;
+  provider: string;
+  provider_label: string;
+  carrier: string;
+  carrier_label: string;
+  service: string;
+  service_label: string;
+  tracking_number: string | null;
+  cvs_payment_no: string | null;
+  cvs_store: LogCvsStore | null;
+  cod_amount: number | null;
+  status: string;
+  status_label: string;
+  label: string;
+  tracking_url: string | null;
+  created_at: string;
+  closed_at: string | null;
+  /** 建立或處理時的白話錯誤（已遮蔽）；沒有時 null。 */
+  last_error: string | null;
+  label_printed_at: string | null;
+  can_void: boolean;
+  void_hint: string | null;
+  /** 還在建立中（綠界建單還沒有結果）。 */
+  creating: boolean;
+  /** 可以列印標籤。 */
+  can_print: boolean;
+  row_version: number;
+}
+
+export interface LogConsignmentPage {
+  items: LogConsignment[];
+  next_cursor: string | null;
+}
+
+/** 建立超商寄件單的回應（Task 15 `consignment.create_batch`）。 */
+export interface LogBatchResult extends MutationResult {
+  consignment_ids: string[];
+}
+
+// ---- SP5 撥款報表上傳（Task 14 的契約） ----
+
+/** 上傳撥款報表的回應（`POST /api/v1/settlement-inbox/imports`）。 */
+export interface SettlementUploadResult extends MutationResult {
+  batch_id?: string;
+  import_kind?: string;
+  label?: string;
+  channel_account_id?: string;
+}
+
+/** 一份撥款資料的預檢（`statements[]`）。 */
+export interface SettlementStatement {
+  statement_key: string;
+  key_from_file: boolean;
+  key_note: string | null;
+  kind: string;
+  kind_label: string;
+  payout_date: string | null;
+  period_from: string;
+  period_to: string;
+  lines: number;
+  net_amount: number;
+  mismatched_lines: number[];
+  /** 確認前是子專案 3 的預檢狀態；它拒絕這份資料（看 `problem`）或已確認時是 null。 */
+  status: string | null;
+  status_label: string | null;
+  problem: { code: string; message: string } | null;
+  warnings: { code: string; label: string }[];
+}
+
+/** 確認後的結果（`results[]`）。 */
+export interface SettlementResult {
+  statement_key: string;
+  kind: string;
+  kind_label: string;
+  status: string;
+  status_label: string;
+  statement_id: string | null;
+  mismatched_lines: number[];
+}
+
+/** 撥款報表的預檢摘要（`GET /api/v1/settlement-inbox/imports/{batch_id}/summary`）。 */
+export interface SettlementSummary {
+  batch_id: string;
+  import_kind: string;
+  status: string;
+  label: string;
+  channel_account: { id: string; display_name: string };
+  headline: string;
+  details_purged: boolean;
+  /** 明細已清除時的說明句（後端）；沒有清除時 null。 */
+  details_purged_note: string | null;
+  statements: SettlementStatement[];
+  other_fee_columns: string[];
+  notices: string[];
+  unparsable_rows: number;
+  previous_upload: { at: string; by_name: string | null } | null;
+  results: SettlementResult[];
 }

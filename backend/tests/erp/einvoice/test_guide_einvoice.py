@@ -39,6 +39,7 @@ def test_einvoice_flow_progress(einv_owner: EinvUser):
         "retail-store",
         "customer-order",
         "einvoice-setup",
+        "channel-connect",
     ]
     assert guide["available_flows"][2] == {
         "id": "einvoice-setup",

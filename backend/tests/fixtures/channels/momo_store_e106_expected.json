@@ -1,0 +1,171 @@
+[
+  {
+    "schema_version": 1,
+    "source": {
+      "channel_account_id": "00000000-0000-0000-0000-000000000001",
+      "external_order_id": "20261101000001",
+      "external_shop_id": "shop-001",
+      "origin": "file"
+    },
+    "status": "awaiting_shipment",
+    "status_raw": "未出貨",
+    "placed_at": "2026-11-01T10:15:00+08:00",
+    "paid_at": null,
+    "payment_note": null,
+    "buyer": {
+      "account_name": null,
+      "name": null,
+      "phone": null,
+      "email": null
+    },
+    "recipient": {
+      "cvs": null,
+      "name": "測試收件人1",
+      "phone": "0900000101",
+      "address": "臺北市中正區測試路 1 號"
+    },
+    "fulfillment": {
+      "tracking_number": null,
+      "cod_amount": null,
+      "kind": "seller_home",
+      "carrier": null
+    },
+    "amounts": {
+      "items_total": 400,
+      "seller_discount": 0,
+      "platform_discount": 0,
+      "shipping_fee_buyer": 60,
+      "order_total": 460
+    },
+    "lines": [
+      {
+        "external_line_id": "20261101000001-1",
+        "seller_sku": "A001",
+        "external_item_ref": "TP0001",
+        "name": "帆布包 藍",
+        "quantity": "1",
+        "unit_price_cents": 10000,
+        "line_discount": 0
+      },
+      {
+        "external_line_id": "20261101000001-2",
+        "seller_sku": "A002",
+        "external_item_ref": "TP0002",
+        "name": "筆記本",
+        "quantity": "2",
+        "unit_price_cents": 15000,
+        "line_discount": 0
+      }
+    ],
+    "invoice_hint": null,
+    "note": null
+  },
+  {
+    "schema_version": 1,
+    "source": {
+      "channel_account_id": "00000000-0000-0000-0000-000000000001",
+      "external_order_id": "20261101000002",
+      "external_shop_id": "shop-001",
+      "origin": "file"
+    },
+    "status": "awaiting_shipment",
+    "status_raw": "已付款",
+    "placed_at": "2026-11-01T11:00:00+08:00",
+    "paid_at": null,
+    "payment_note": null,
+    "buyer": {
+      "account_name": null,
+      "name": null,
+      "phone": null,
+      "email": null
+    },
+    "recipient": {
+      "cvs": {
+        "brand": "cvs_711",
+        "store_id": "",
+        "store_name": "測試門市一"
+      },
+      "name": "測試收件人2",
+      "phone": "0900000102",
+      "address": null
+    },
+    "fulfillment": {
+      "tracking_number": null,
+      "cod_amount": null,
+      "kind": "seller_cvs",
+      "carrier": "cvs_711"
+    },
+    "amounts": {
+      "items_total": 100,
+      "seller_discount": 0,
+      "platform_discount": 0,
+      "shipping_fee_buyer": 0,
+      "order_total": 100
+    },
+    "lines": [
+      {
+        "external_line_id": "20261101000002-1",
+        "seller_sku": "A003",
+        "external_item_ref": "TP0003",
+        "name": "原子筆 黑",
+        "quantity": "2",
+        "unit_price_cents": 5000,
+        "line_discount": 0
+      }
+    ],
+    "invoice_hint": null,
+    "note": null
+  },
+  {
+    "schema_version": 1,
+    "source": {
+      "channel_account_id": "00000000-0000-0000-0000-000000000001",
+      "external_order_id": "20261101000003",
+      "external_shop_id": "shop-001",
+      "origin": "file"
+    },
+    "status": "shipped",
+    "status_raw": "已出貨",
+    "placed_at": "2026-11-02T09:00:00+08:00",
+    "paid_at": null,
+    "payment_note": null,
+    "buyer": {
+      "account_name": null,
+      "name": null,
+      "phone": null,
+      "email": null
+    },
+    "recipient": {
+      "cvs": null,
+      "name": "測試收件人3",
+      "phone": "0900000103",
+      "address": "新北市板橋區測試路 3 號"
+    },
+    "fulfillment": {
+      "tracking_number": "T000000003",
+      "cod_amount": null,
+      "kind": "seller_home",
+      "carrier": null
+    },
+    "amounts": {
+      "items_total": 199,
+      "seller_discount": 0,
+      "platform_discount": 0,
+      "shipping_fee_buyer": 0,
+      "order_total": 199
+    },
+    "lines": [
+      {
+        "external_line_id": "20261101000003-1",
+        "seller_sku": "A001",
+        "external_item_ref": "TP0001",
+        "name": "帆布包 藍",
+        "quantity": "1",
+        "unit_price_cents": 19900,
+        "line_discount": 0
+      }
+    ],
+    "invoice_hint": null,
+    "note": null
+  }
+]

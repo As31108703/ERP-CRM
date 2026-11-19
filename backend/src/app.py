@@ -3,12 +3,19 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, FastAPI, Request
+from loguru import logger
 from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session
 
 from src import bootstrap
-from src.config.settings import Settings, check_production_settings, check_simulation_env
+from src.config.settings import (
+    Settings,
+    check_integrations,
+    check_production_settings,
+    check_simulation_env,
+    integration_warnings,
+)
 from src.core import clock, logs
 from src.core.db import make_engine
 from src.middleware.errors import register_error_handlers
@@ -25,11 +32,15 @@ from src.modules.company.router import router as company_router
 # 匯入時登記 crm 紀錄在稽核紀錄中的個資欄位
 from src.modules.crm import personal as _crm_audit_fields  # noqa: F401
 from src.modules.crm.router import router as crm_router
+from src.modules.developer.open_api.app import PREFIX as OPEN_API_PREFIX
+from src.modules.developer.open_api.app import create_open_api
+from src.modules.developer.router import router as developer_router
 from src.modules.erp.routers import ROUTERS as ERP_ROUTERS
 from src.modules.firm.router import router as firm_router
 from src.modules.guide.router import router as guide_router
 from src.modules.inventory.router import router as inventory_router
 from src.modules.learning.router import router as learning_router
+from src.modules.logistics.map_sessions import map_router as cvs_map_router
 from src.modules.manufacturing.router import router as manufacturing_router
 from src.modules.projects.router import router as projects_router
 from src.modules.reports.router import router as reports_router
@@ -41,6 +52,7 @@ from src.modules.workspace.retention import start_scheduler
 from src.modules.workspace.router import router as workspace_router
 from src.platform import commands, jobs
 from src.platform.instance import check_instance
+from src.platform.integrations import inbound
 
 APP_NAME = "erpcrm"
 APP_VERSION = "0.1.0"
@@ -97,6 +109,8 @@ ROUTERS: list[APIRouter] = [
     backup_router,
     learning_router,
     guide_router,
+    # 開發者頁（子專案 5）：正式模式是 developer 模組，模擬模式是沙盒的平台功能（裁定 R-17）
+    developer_router,
 ]
 
 
@@ -108,6 +122,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
     # Settings 的 validator 已檢查過，但 model_copy(update=...) 會略過 validator，這裡再檢查一次
     check_production_settings(settings.app, settings.mail)
+    # 雲端版不能讓 webhook 送到內部網路（APP__WEBHOOK_ALLOW_PRIVATE）
+    check_integrations(settings.app, settings.integrations)
+    for warning in integration_warnings(settings):
+        logger.warning(warning)
     # 模擬模式不能帶電子發票／綠界相關的環境變數（訊息只列變數名稱）
     check_simulation_env(settings.app.mode, os.environ, loaded=settings.model_fields_set)
     # 自動建立工作區的預設值不合法時直接啟動失敗，不要等到每個新 session 才出錯
@@ -161,4 +179,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.include_router(audit_router)
         # 記帳事務所只在雲端版提供；自架版的路由一律 404 not_available_in_production
         app.include_router(firm_router)
+        # 進站通知（物流貨態、平台推播）：外部服務呼叫，不經 Origin／CSRF，只在正式模式提供
+        app.include_router(inbound.router)
+        # 綠界電子地圖的選店網址（一次性權杖，不需要登入；`/api/hooks/cvs-map/…`）
+        app.include_router(cvs_map_router)
+    # 開放 API（子專案 5，API 金鑰身分）：自己的子應用，兩種模式都掛（模擬模式是沙盒）；
+    # 子應用有自己的 state 與錯誤處理器（裁定 R-22），安全標頭 middleware 照樣套用
+    app.mount(OPEN_API_PREFIX, create_open_api(settings, engine))
     return app

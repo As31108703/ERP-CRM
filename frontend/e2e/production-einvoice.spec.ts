@@ -258,7 +258,11 @@ test("einvoice › shopee collect and remit monthly draft", async () => {
   await page.getByTestId("einv-action-issue-draft").click();
   await page.getByTestId("einv-dialog-name").fill("新加坡商蝦皮娛樂電商有限公司台灣分公司");
   await page.getByTestId("einv-dialog-address").fill("臺北市信義區");
+  // 等確認開立的請求回來再重新整理：送出中就重新整理會中斷請求，畫面記下「上次操作的結果尚未確認」，
+  // 之後同一頁的操作（第 9 步的單張登錄）都會被擋下
+  const issued = page.waitForResponse((r) => r.request().method() === "POST" && r.url().includes("/issue-draft"));
   await page.getByTestId("einv-dialog-submit").click();
+  expect((await issued).ok()).toBeTruthy();
   await expect(async () => {
     await page.reload();
     await expect(page.getByTestId("einv-status")).toHaveText("已開立", { timeout: 3_000 });

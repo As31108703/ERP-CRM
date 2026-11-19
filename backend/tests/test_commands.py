@@ -6,6 +6,7 @@ from datetime import timedelta
 import pytest
 from fastapi.routing import APIRoute
 from sqlalchemy import Engine, create_engine, text
+from starlette.requests import Request
 from starlette.routing import Match
 
 from src.app import ROUTERS as SIMULATION_ROUTERS
@@ -115,6 +116,8 @@ def test_require_available_in_production(prod_settings: Settings):
     )
     commands.require_available(prod_settings, "guide.skip", None)
     commands.require_available(prod_settings, "deal.create", "crm", path="/api/v1/crm/deals")
+    # 開放 API（子專案 5）不是模組的集合路由：只開放部分集合的模組照樣可用
+    commands.require_available(prod_settings, "customer.create", "crm", path="/api/open/v1/orders")
     blocked = [
         ("wallet.fund", "wallets", None),
         ("order.create", "sales", None),
@@ -131,6 +134,23 @@ def test_require_available_in_production(prod_settings: Settings):
         with pytest.raises(Problem) as exc:
             commands.require_available(prod_settings, action, module, path=path)
         assert (exc.value.status, exc.value.code) == (404, NOT_AVAILABLE), action
+
+
+def test_route_path_includes_mount_point():
+    """掛載的子應用（開放 API）的路由樣板補上掛載點；最上層的應用照舊。"""
+
+    class _Route:
+        path = "/orders/{external_order_id}"
+
+    def path_of(scope: dict) -> str | None:
+        return commands.route_path(Request({"type": "http", "route": _Route(), **scope}))
+
+    assert path_of({}) == "/orders/{external_order_id}"
+    mounted = {"root_path": "/api/open/v1", "app_root_path": ""}
+    assert path_of(mounted) == "/api/open/v1/orders/{external_order_id}"
+    behind_proxy = {"root_path": "/erp/api/open/v1", "app_root_path": "/erp"}
+    assert path_of(behind_proxy) == "/api/open/v1/orders/{external_order_id}"
+    assert commands.route_path(Request({"type": "http"})) is None
 
 
 def test_module_specs_production_flags():
@@ -358,7 +378,19 @@ def test_production_templates_limited(make_prod_client):
     assert [t["id"] for t in body["items"]] == ["retail", "manufacturing"]
     modules = {t["id"]: t["modules"] for t in body["items"]}
     assert modules == {
-        "retail": ["inventory", "purchasing", "sales", "retail", "crm", "accounting", "einvoice"],
+        "retail": [
+            "inventory",
+            "purchasing",
+            "sales",
+            "retail",
+            "crm",
+            "accounting",
+            "einvoice",
+            "channels",
+            "logistics",
+            "developer",
+            "settlement_inbox",
+        ],
         "manufacturing": [
             "inventory",
             "purchasing",
@@ -367,6 +399,10 @@ def test_production_templates_limited(make_prod_client):
             "crm",
             "accounting",
             "einvoice",
+            "channels",
+            "logistics",
+            "developer",
+            "settlement_inbox",
         ],
     }
 
@@ -387,6 +423,10 @@ def test_resolve_modules_production():
         "crm",
         "accounting",
         "einvoice",
+        "channels",
+        "logistics",
+        "developer",
+        "settlement_inbox",
     ]
     assert resolve_modules("manufacturing", ["crm"], production=True) == ["crm"]
     with pytest.raises(Problem) as exc:
@@ -476,3 +516,23 @@ def test_production_scheduler_never_purges_workspaces():
     finally:
         scheduler.shutdown(wait=False)
         engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("kind", "allow_system"),
+    [("update", True), ("system", False), ("create", False)],
+)
+def test_module_exempt_only_on_system_commands(kind: str, allow_system: bool):
+    """略過模組閘（保存期限的義務，子專案 5 Task 17）只能宣告在 `allow_system` 的 `system` 命令；
+    其他命令宣告時直接拒絕，不會登記（審查 m-9）。"""
+    from src.platform import commands
+    from src.platform.commands import Command
+
+    action = f"test_exempt.{kind}.{allow_system}"
+    with pytest.raises(ValueError, match="不能略過模組閘"):
+        commands.register_production(
+            "test_exempt",
+            Command(action, "x:write", kind, allow_system=allow_system, module_exempt=True),  # type: ignore[arg-type]
+        )
+    with pytest.raises(KeyError):
+        commands.get(action)

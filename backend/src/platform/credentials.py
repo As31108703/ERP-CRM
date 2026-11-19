@@ -89,6 +89,12 @@ def _kind(kind: str) -> CredentialKind:
     return spec
 
 
+def fields_of(kind: str) -> list[dict[str, str]]:
+    """種類的欄位與白話名稱 `[{key, label}]`（畫面的輸入欄位；不含任何值）。"""
+    spec = _kind(kind)
+    return [{"key": name, "label": spec.labels[name]} for name in spec.fields]
+
+
 def _check_ref(ref: str) -> None:
     """識別：1–64 字、不含控制字元（Unicode 類別 C*）。訊息不帶任何值。"""
     if (
@@ -219,3 +225,18 @@ def status(
     if row is None:
         return CredentialStatus(configured=False, last4=None, updated_at=None)
     return CredentialStatus(configured=True, last4=row.last4, updated_at=row.updated_at)
+
+
+def statuses(db: Session, company_id: uuid.UUID | str) -> dict[tuple[str, str], CredentialStatus]:
+    """公司所有憑證的狀態 `{(種類, 識別): 狀態}`（一次查詢；畫面列出多個帳號時用）。"""
+    rows = db.exec(
+        select(IntegrationCredentialRow).where(
+            IntegrationCredentialRow.company_id == uuid.UUID(str(company_id))
+        )
+    )
+    return {
+        (row.kind, row.ref): CredentialStatus(
+            configured=True, last4=row.last4, updated_at=row.updated_at
+        )
+        for row in rows
+    }

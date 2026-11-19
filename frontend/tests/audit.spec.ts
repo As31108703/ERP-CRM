@@ -205,6 +205,9 @@ describe("audit page", () => {
     const sys = { actor: null, actor_kind: "system", event: "store_sale.import", event_kind: "transition", event_label: "匯入門市銷售", target_kind: "store_sale", target_label: "門市銷售單" };
     expect(auditSentence(entry({ ...sys, on_behalf_of: { id: "a9", display_name: "王小明" } }), ctx)).toBe("系統（依王小明上傳的檔案）匯入門市銷售");
     expect(auditSentence(entry({ ...sys, on_behalf_of: null }), ctx)).toBe("系統匯入門市銷售");
+    // API 金鑰身分：主詞是金鑰名稱
+    const byKey = { ...sys, actor_kind: "api_key", event: "channel_order.accept", event_label: "接收官網訂單" };
+    expect(auditSentence(entry({ ...byKey, api_key: { id: "k1", name: "官網" } }), ctx)).toBe("API 金鑰『官網』接收官網訂單");
     // 帳號本人的紀錄不受影響，即使帶了 on_behalf_of 以外的欄位
     expect(auditSentence(entry({ actor_kind: "account", on_behalf_of: null }), ctx)).toBe("王小明修改了客戶");
   });

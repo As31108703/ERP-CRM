@@ -29,6 +29,15 @@ KIND_LABELS: dict[str, str] = {
 KINDS = tuple(KIND_LABELS)
 NAME_MAX = 100
 SHOP_ID_MAX = 100
+# 不需要店鋪編號的通路種類（自家官網）；其他平台通路一定要填
+SHOP_ID_OPTIONAL = frozenset({"website"})
+
+
+def shop_id_required(kind: str) -> bool:
+    """這種通路建立帳號時是否必須填店鋪編號（通路頁的平台清單也讀這個規則）。"""
+    return kind not in SHOP_ID_OPTIONAL
+
+
 ALLOWED_CREATE = frozenset({"kind", "display_name", "external_shop_id", "default_warehouse_id"})
 ALLOWED_UPDATE = frozenset({"display_name", "external_shop_id", "default_warehouse_id"})
 
@@ -106,7 +115,7 @@ def create_channel(ctx: CommandContext, body: dict[str, Any], *_: Any) -> str:
     )
     shop_id = _shop_id(body.get("external_shop_id"))
     ensure(
-        kind == "website" or shop_id is not None,
+        not shop_id_required(kind) or shop_id is not None,
         422,
         "external_shop_id_required",
         "請填這個通路的店鋪編號",
@@ -140,7 +149,7 @@ def update_channel(
     if "external_shop_id" in body:
         shop_id = _shop_id(body["external_shop_id"])
         ensure(
-            row.kind == "website" or shop_id is not None,
+            not shop_id_required(row.kind) or shop_id is not None,
             422,
             "external_shop_id_required",
             "請填這個通路的店鋪編號",

@@ -750,6 +750,50 @@ describe("production guide", () => {
     expect(wrapper.find("[data-testid=guide-return]").exists()).toBe(false);
   });
 
+  /** 選了「連接第一個銷售通路」（子專案 5）：通路帳號已建立，目前在「收進第一張平台訂單」。 */
+  function channelGuide(): Guide {
+    return {
+      ...retailGuide(),
+      flow: "channel-connect",
+      available_flows: [
+        ...retailGuide().available_flows,
+        { id: "channel-connect", title: "連接第一個銷售通路", modules: ["channels"] },
+      ],
+      steps: [
+        step("workspace", "setup", null, null, true),
+        step("item", "setup", "inventory", "erp-items", true),
+        step("account", "flow", "sales", "erp-channel-connect", true),
+        step("first-order", "flow", "channels", "erp-channels", false),
+      ],
+      current: "first-order",
+      setup_total: 2,
+      setup_done: 2,
+      flow_total: 2,
+      flow_done: 1,
+      cost_close_hint: false,
+    };
+  }
+
+  it("channel flow links to channels page", async () => {
+    const { wrapper } = await mountProduction(ProductionHomePage, "/overview");
+    useWorkspaceStore().companyView!.modules = ["inventory", "purchasing", "sales", "retail", "crm", "channels"];
+    useGuideStore().guide = channelGuide();
+    await flush();
+    const link = (id: string) => wrapper.get(`[data-testid=guide-step-${id}] [data-testid=guide-step-link]`).attributes("href");
+    // 新增通路帳號連到連線精靈，第一張訂單連到通路頁（拖放報表的地方）
+    expect(link("account")).toBe("/erp/channels/connect");
+    expect(link("first-order")).toBe("/erp/channels");
+    expect(wrapper.get("[data-testid=guide-step-first-order]").attributes("aria-current")).toBe("step");
+    expect(wrapper.get("[data-testid=production-guide]").text()).toContain("新手引導：連接第一個銷售通路");
+  });
+
+  it("channel guide bar on the channels page is the current step", async () => {
+    const { wrapper } = await mountProduction(GuideBar, "/erp/channels");
+    useGuideStore().guide = channelGuide();
+    await flush();
+    expect(wrapper.get("[data-testid=guide-bar]").text()).toContain("第 2 步／共 2 步：步驟標題-first-order");
+  });
+
   /** 啟用會計的零售公司：進銷存設定已完成，目前在會計的「新增第一個銀行帳戶」。 */
   function accountingGuide(): Guide {
     return {

@@ -100,6 +100,7 @@ def test_retail_setup_and_flows(owner: ErpUser):
         "retail-store",
         "customer-order",
         "einvoice-setup",
+        "channel-connect",
     ]
     assert guide["available_flows"][0]["title"] == "完成一次進貨與門市銷售"
 
@@ -247,6 +248,7 @@ def test_simulation_flows_unchanged():
         "customer-order",
         "work-order",
         "einvoice-setup",
+        "channel-connect",
     ]
     retail = flows.PRODUCTION_FLOWS["retail-store"]
     assert retail.modules == ("inventory", "purchasing", "retail")

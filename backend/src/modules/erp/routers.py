@@ -6,6 +6,8 @@
 
 from fastapi import APIRouter
 
+from src.modules.channels.imports.router import router as channels_imports_router
+from src.modules.channels.router import router as channels_router
 from src.modules.einvoice.router import router as einvoice_router
 from src.modules.einvoice.settings_router import router as einvoice_settings_router
 from src.modules.erp import date_guard as _date_guard  # noqa: F401
@@ -48,6 +50,8 @@ from src.modules.erp.retail.router import router as retail_router
 from src.modules.erp.sales.channel_router import router as channel_router
 from src.modules.erp.sales.router import router as sales_router
 from src.modules.erp.sales.shipment_router import router as shipment_router
+from src.modules.logistics.router import router as logistics_router
+from src.modules.settlement_inbox.router import router as settlement_inbox_router
 from src.platform.fileimport.router import router as fileimport_router
 
 ROUTERS: list[APIRouter] = [
@@ -118,4 +122,14 @@ ROUTERS: list[APIRouter] = [
     einvoice_router,
     # 電子發票（子專案 4）：設定精靈（賣方資料、金鑰、連線測試、試開、啟用與暫停）與累積待送
     einvoice_settings_router,
+    # 通路（子專案 5）：通路帳號的連線方式、暫停與恢復、平台憑證、平台能力與連線環境
+    channels_router,
+    # 通路（子專案 5）：平台報表上傳（自動辨識平台與賣場）與預檢摘要；確認沿用檔案匯入框架
+    channels_imports_router,
+    # 物流（子專案 5）：物流帳號、待出貨、託運單（帶回單號、刷單號、作廢）與物流業者；
+    # 託運單號檔案沿用檔案匯入框架（匯入種類 logistics_tracking）
+    logistics_router,
+    # 撥款報表進件（子專案 5）：平台撥款報表上傳（自動辨識平台與賣場）與預檢摘要；確認沿用檔案
+    # 匯入框架，寫入子專案 3 的撥款資料
+    settlement_inbox_router,
 ]

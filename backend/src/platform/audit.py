@@ -76,6 +76,8 @@ class AuditLogRow(SQLModel, table=True):
     # 身分種類（account／system…）與系統身分代表的帳號（子專案 2 §5.18 第 3 項）
     actor_kind: str = "account"
     on_behalf_of_account_id: uuid.UUID | None = None
+    # API 金鑰身分（actor_kind="api_key"）的金鑰（子專案 5）
+    api_key_id: uuid.UUID | None = None
 
 
 # --- 欄位差異 --------------------------------------------------------------------------
@@ -286,7 +288,7 @@ def record(
       （例如記帳士以委任身分切換進客戶公司）；
     - IP 與 User-Agent：`ctx.request`（驗證路由），或 `track` 記下的請求（命令）；
     - 身分種類：`ctx.actor_kind`（沒有這個屬性時為 account）；系統身分另記
-      `ctx.on_behalf_of_account_id`（觸發工作的人）。"""
+      `ctx.on_behalf_of_account_id`（觸發工作的人），API 金鑰身分另記 `ctx.api_key_id`。"""
     if company_id is _UNSET:
         workspace = getattr(ctx, "workspace", None)
         company_id = workspace.id if workspace is not None else None
@@ -313,6 +315,7 @@ def record(
             at=ctx.now,
             actor_kind=getattr(ctx, "actor_kind", "account"),
             on_behalf_of_account_id=getattr(ctx, "on_behalf_of_account_id", None),
+            api_key_id=getattr(ctx, "api_key_id", None),
         )
     )
 

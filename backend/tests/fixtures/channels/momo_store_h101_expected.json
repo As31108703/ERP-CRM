@@ -1,0 +1,129 @@
+[
+  {
+    "kind": "monthly_settlement",
+    "statement_key": "M202610001",
+    "period_from": "2026-10-01",
+    "period_to": "2026-10-31",
+    "payout_date": "2026-11-10",
+    "net_amount": 6867,
+    "invoice_split": [
+      {
+        "label": "代收金額",
+        "amount": 7070,
+        "issue_via": "system"
+      },
+      {
+        "label": "mo 點／mo 幣折抵",
+        "amount": 450,
+        "issue_via": "platform_value_center"
+      },
+      {
+        "label": "抵用券",
+        "amount": 250,
+        "issue_via": "system"
+      }
+    ],
+    "lines": [
+      {
+        "line_seq": 2,
+        "line_kind": "order",
+        "gross": 1200,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 120,
+            "tax_included": true
+          }
+        ],
+        "net": 1080,
+        "channel_order_no": "20261003001",
+        "detail": {}
+      },
+      {
+        "line_seq": 3,
+        "line_kind": "order",
+        "gross": 960,
+        "fees": [
+          {
+            "fee_kind": "shipping_fee",
+            "amount": 80,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "commission",
+            "amount": 88,
+            "tax_included": true
+          }
+        ],
+        "net": 792,
+        "channel_order_no": "20261005002",
+        "detail": {}
+      },
+      {
+        "line_seq": 4,
+        "line_kind": "order",
+        "gross": 2500,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 250,
+            "tax_included": true
+          }
+        ],
+        "net": 2250,
+        "channel_order_no": "20261011003",
+        "detail": {}
+      },
+      {
+        "line_seq": 5,
+        "line_kind": "order",
+        "gross": 510,
+        "fees": [
+          {
+            "fee_kind": "shipping_fee",
+            "amount": 60,
+            "tax_included": true
+          },
+          {
+            "fee_kind": "commission",
+            "amount": 45,
+            "tax_included": true
+          }
+        ],
+        "net": 405,
+        "channel_order_no": "20261018004",
+        "detail": {}
+      },
+      {
+        "line_seq": 6,
+        "line_kind": "order",
+        "gross": 3200,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": 320,
+            "tax_included": true
+          }
+        ],
+        "net": 2880,
+        "channel_order_no": "20261025005",
+        "detail": {}
+      },
+      {
+        "line_seq": 7,
+        "line_kind": "refund",
+        "gross": -600,
+        "fees": [
+          {
+            "fee_kind": "commission",
+            "amount": -60,
+            "tax_included": true
+          }
+        ],
+        "net": -540,
+        "channel_order_no": "20261003001",
+        "detail": {}
+      }
+    ]
+  }
+]

@@ -1,0 +1,292 @@
+[
+  {
+    "schema_version": 1,
+    "source": {
+      "channel_account_id": "00000000-0000-0000-0000-000000000001",
+      "external_order_id": "2411010001AAAA",
+      "external_shop_id": "shop-001",
+      "origin": "file"
+    },
+    "status": "awaiting_shipment",
+    "status_raw": "待出貨",
+    "placed_at": "2026-11-01T10:15:00+08:00",
+    "paid_at": "2026-11-01T10:16:00+08:00",
+    "payment_note": null,
+    "buyer": {
+      "account_name": "buyer_a",
+      "name": null,
+      "phone": null,
+      "email": null
+    },
+    "recipient": {
+      "name": "測試買家甲",
+      "phone": "0900000001",
+      "address": null,
+      "cvs": {
+        "brand": "cvs_711",
+        "store_id": "",
+        "store_name": "測試門市一"
+      }
+    },
+    "fulfillment": {
+      "kind": "platform_logistics",
+      "carrier": "cvs_711",
+      "tracking_number": null,
+      "cod_amount": null
+    },
+    "amounts": {
+      "items_total": 400,
+      "seller_discount": 10,
+      "platform_discount": 20,
+      "shipping_fee_buyer": 60,
+      "order_total": 430
+    },
+    "lines": [
+      {
+        "external_line_id": "2411010001AAAA-1",
+        "seller_sku": "A001",
+        "external_item_ref": null,
+        "name": "帆布包 藍",
+        "quantity": "1",
+        "unit_price_cents": 10000,
+        "line_discount": 0
+      },
+      {
+        "external_line_id": "2411010001AAAA-2",
+        "seller_sku": "A002",
+        "external_item_ref": null,
+        "name": "筆記本",
+        "quantity": "2",
+        "unit_price_cents": 15000,
+        "line_discount": 0
+      }
+    ],
+    "invoice_hint": null,
+    "note": "請小心包裝"
+  },
+  {
+    "schema_version": 1,
+    "source": {
+      "channel_account_id": "00000000-0000-0000-0000-000000000001",
+      "external_order_id": "2411010002BBBB",
+      "external_shop_id": "shop-001",
+      "origin": "file"
+    },
+    "status": "awaiting_shipment",
+    "status_raw": "待出貨",
+    "placed_at": "2026-11-01T11:00:00+08:00",
+    "paid_at": "2026-11-01T11:05:00+08:00",
+    "payment_note": null,
+    "buyer": {
+      "account_name": "buyer_b",
+      "name": null,
+      "phone": null,
+      "email": null
+    },
+    "recipient": {
+      "name": "測試買家乙",
+      "phone": "0900000002",
+      "address": "臺北市中正區測試路 1 號",
+      "cvs": null
+    },
+    "fulfillment": {
+      "kind": "platform_logistics",
+      "carrier": "platform",
+      "tracking_number": null,
+      "cod_amount": null
+    },
+    "amounts": {
+      "items_total": 199,
+      "seller_discount": 0,
+      "platform_discount": 0,
+      "shipping_fee_buyer": 0,
+      "order_total": 199
+    },
+    "lines": [
+      {
+        "external_line_id": "2411010002BBBB-1",
+        "seller_sku": "A001",
+        "external_item_ref": null,
+        "name": "帆布包 藍",
+        "quantity": "1",
+        "unit_price_cents": 19900,
+        "line_discount": 0
+      }
+    ],
+    "invoice_hint": null,
+    "note": null
+  },
+  {
+    "schema_version": 1,
+    "source": {
+      "channel_account_id": "00000000-0000-0000-0000-000000000001",
+      "external_order_id": "2411010003CCCC",
+      "external_shop_id": "shop-001",
+      "origin": "file"
+    },
+    "status": "awaiting_shipment",
+    "status_raw": "待出貨",
+    "placed_at": "2026-11-02T09:00:00+08:00",
+    "paid_at": "2026-11-02T09:01:00+08:00",
+    "payment_note": null,
+    "buyer": {
+      "account_name": "buyer_c",
+      "name": null,
+      "phone": null,
+      "email": null
+    },
+    "recipient": {
+      "name": "測試買家丙",
+      "phone": "0900000003",
+      "address": null,
+      "cvs": {
+        "brand": "cvs_family",
+        "store_id": "",
+        "store_name": "測試門市二"
+      }
+    },
+    "fulfillment": {
+      "kind": "platform_logistics",
+      "carrier": "cvs_family",
+      "tracking_number": null,
+      "cod_amount": null
+    },
+    "amounts": {
+      "items_total": 200,
+      "seller_discount": 0,
+      "platform_discount": 0,
+      "shipping_fee_buyer": 60,
+      "order_total": 260
+    },
+    "lines": [
+      {
+        "external_line_id": "2411010003CCCC-1",
+        "seller_sku": "A002",
+        "external_item_ref": null,
+        "name": "筆記本",
+        "quantity": "1",
+        "unit_price_cents": 15000,
+        "line_discount": 0
+      },
+      {
+        "external_line_id": "2411010003CCCC-2",
+        "seller_sku": "A003",
+        "external_item_ref": null,
+        "name": "原子筆 黑",
+        "quantity": "1",
+        "unit_price_cents": 5000,
+        "line_discount": 0
+      }
+    ],
+    "invoice_hint": null,
+    "note": null
+  },
+  {
+    "schema_version": 1,
+    "source": {
+      "channel_account_id": "00000000-0000-0000-0000-000000000001",
+      "external_order_id": "2411010004DDDD",
+      "external_shop_id": "shop-001",
+      "origin": "file"
+    },
+    "status": "awaiting_shipment",
+    "status_raw": "待出貨",
+    "placed_at": "2026-11-02T12:00:00+08:00",
+    "paid_at": "2026-11-02T12:00:00+08:00",
+    "payment_note": null,
+    "buyer": {
+      "account_name": "buyer_d",
+      "name": null,
+      "phone": null,
+      "email": null
+    },
+    "recipient": {
+      "name": "測試買家丁",
+      "phone": "0900000004",
+      "address": "新北市板橋區測試路 2 號",
+      "cvs": null
+    },
+    "fulfillment": {
+      "kind": "platform_logistics",
+      "carrier": "platform",
+      "tracking_number": null,
+      "cod_amount": null
+    },
+    "amounts": {
+      "items_total": 100,
+      "seller_discount": 0,
+      "platform_discount": 0,
+      "shipping_fee_buyer": 0,
+      "order_total": 100
+    },
+    "lines": [
+      {
+        "external_line_id": "2411010004DDDD-1",
+        "seller_sku": null,
+        "external_item_ref": null,
+        "name": "貼紙",
+        "quantity": "1",
+        "unit_price_cents": 10000,
+        "line_discount": 0
+      }
+    ],
+    "invoice_hint": null,
+    "note": null
+  },
+  {
+    "schema_version": 1,
+    "source": {
+      "channel_account_id": "00000000-0000-0000-0000-000000000001",
+      "external_order_id": "2411010005EEEE",
+      "external_shop_id": "shop-001",
+      "origin": "file"
+    },
+    "status": "awaiting_shipment",
+    "status_raw": "待出貨",
+    "placed_at": "2026-11-03T08:30:00+08:00",
+    "paid_at": null,
+    "payment_note": null,
+    "buyer": {
+      "account_name": "buyer_e",
+      "name": null,
+      "phone": null,
+      "email": null
+    },
+    "recipient": {
+      "name": "測試買家戊",
+      "phone": "0900000005",
+      "address": null,
+      "cvs": {
+        "brand": "cvs_hilife",
+        "store_id": "",
+        "store_name": "測試門市三"
+      }
+    },
+    "fulfillment": {
+      "kind": "platform_logistics",
+      "carrier": "cvs_hilife",
+      "tracking_number": null,
+      "cod_amount": null
+    },
+    "amounts": {
+      "items_total": 150,
+      "seller_discount": 0,
+      "platform_discount": 0,
+      "shipping_fee_buyer": 0,
+      "order_total": 150
+    },
+    "lines": [
+      {
+        "external_line_id": "2411010005EEEE-1",
+        "seller_sku": "A003",
+        "external_item_ref": null,
+        "name": "原子筆 紅",
+        "quantity": "3",
+        "unit_price_cents": 5000,
+        "line_discount": 0
+      }
+    ],
+    "invoice_hint": null,
+    "note": null
+  }
+]
