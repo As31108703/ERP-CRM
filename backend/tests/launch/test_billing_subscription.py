@@ -287,6 +287,56 @@ def test_taipei_calendar_days(boss: LaunchUser, cloud: TestClient, prod_engine: 
     assert (row.status, row.read_only_reason) == ("read_only", "trial_expired")
 
 
+def test_missed_reminder_catches_up(
+    boss: LaunchUser, cloud: TestClient, prod_engine: Engine, outbox: list[dict[str, str]]
+) -> None:
+    """排程漏跑提醒的那一天（例如工作程序當機）：之後的排程補寄一次，主旨是實際剩下的天數。"""
+    company = boss.ready()
+    ends = datetime(2027, 5, 1, 15, 0, tzinfo=TAIPEI)
+    _set(prod_engine, company, trial_ends_at=ends)
+    outbox.clear()
+
+    def at_two(days_left: int) -> datetime:
+        return datetime(2027, 5, 1, 2, 0, tzinfo=TAIPEI) - timedelta(days=days_left)
+
+    # 剩 7 天那天沒有排程，剩 5 天才跑
+    _tick(cloud, prod_engine, at_two(5))
+    assert [m["subject"] for m in outbox] == ["【星軌 ERP】試用還有 5 天到期"]
+    _tick(cloud, prod_engine, at_two(5) + timedelta(hours=3))
+    _tick(cloud, prod_engine, at_two(4))
+    assert len(outbox) == 1
+    # 剩 1 天的提醒照常寄出
+    _tick(cloud, prod_engine, at_two(1))
+    assert [m["subject"] for m in outbox][1:] == ["【星軌 ERP】試用還有 1 天到期"]
+
+    # 逾期與刪除前的提醒同樣補寄
+    end = datetime(2027, 8, 1, 2, 0, tzinfo=TAIPEI)
+    _set(
+        prod_engine,
+        company,
+        status="past_due",
+        read_only_reason=None,
+        grace_ends_at=end,
+    )
+    outbox.clear()
+    _tick(cloud, prod_engine, end - timedelta(days=3))
+    _tick(cloud, prod_engine, end - timedelta(days=2))
+    assert [m["subject"] for m in outbox] == ["【星軌 ERP】帳單逾期，3 天後轉為唯讀"]
+    _set(
+        prod_engine,
+        company,
+        status="cancelled",
+        read_only_reason="cancelled",
+        current_period_end=end,
+        purge_after=end + timedelta(days=90),
+    )
+    outbox.clear()
+    _tick(cloud, prod_engine, end + timedelta(days=88))
+    _tick(cloud, prod_engine, end + timedelta(days=89))
+    purge = [m["subject"] for m in outbox if "刪除" in m["subject"]]
+    assert purge == ["【星軌 ERP】公司資料將在 2 天後刪除"]
+
+
 def test_add_cycle_taipei_and_anchor() -> None:
     start = datetime(2026, 3, 1, 7, 0, tzinfo=TAIPEI).astimezone(UTC)  # UTC 2/28 23:00
     end = subscription.add_cycle(start, "monthly")

@@ -1,7 +1,9 @@
 """訂閱的提醒信（細部設計 §5.5.2）：收件人是公司所有有效的 owner，以 `billing_reminder_log`
 去重（同一家公司、同一種提醒、同一個期間只寄一次）。
 
-提醒的日子一律以台北的日曆日計算（`subscription.days_until`），每日排程在台北 02:00 執行：
+提醒的日子一律以台北的日曆日計算（`subscription.days_until`），每日排程在台北 02:00 執行。
+排程漏跑某一天時，之後的排程補寄（主旨寫實際剩下的天數）；去重鍵是種類加期限日期，所以
+每封最多寄一次：
 
 - 試用到期前 7 天與 1 天（`trial_7d`、`trial_1d`）；
 - 帳單開立時（Task 9 以 `send` 寄出，種類 `bill_issued`）；
@@ -98,13 +100,14 @@ def due(row: SubscriptionRow, company: str, now: datetime) -> list[Reminder]:
     if row.status == TRIALING and row.trial_ends_at is not None:
         left = days_until(row.trial_ends_at, now)
         ends = _day(row.trial_ends_at)
-        for days, kind in ((1, TRIAL_1D), (7, TRIAL_7D)):
-            if left == days:
+        # 排程漏跑時補寄（去重鍵不變，最多寄一次）；同時符合時只寄較緊急的一封
+        for low, high, kind in ((1, 1, TRIAL_1D), (2, 7, TRIAL_7D)):
+            if low <= left <= high:
                 out.append(
                     Reminder(
                         kind,
                         _key(row.trial_ends_at),
-                        f"試用還有 {days} 天到期",
+                        f"試用還有 {left} 天到期",
                         _body(
                             company,
                             f"的試用期到 {ends} 結束，當天起資料都會保留，但只能查詢與匯出。"
@@ -114,12 +117,13 @@ def due(row: SubscriptionRow, company: str, now: datetime) -> list[Reminder]:
                 )
                 break
     if row.status == PAST_DUE and row.grace_ends_at is not None:
-        if days_until(row.grace_ends_at, now) == 7:
+        grace_left = days_until(row.grace_ends_at, now)
+        if 0 < grace_left <= 7:
             out.append(
                 Reminder(
                     GRACE_7D,
                     _key(row.grace_ends_at),
-                    "帳單逾期，7 天後轉為唯讀",
+                    f"帳單逾期，{grace_left} 天後轉為唯讀",
                     _body(
                         company,
                         f"的訂閱帳單尚未付款，{_day(row.grace_ends_at)} 起只能查詢與匯出。"
@@ -164,12 +168,12 @@ def _read_only(row: SubscriptionRow, company: str, now: datetime) -> list[Remind
         return out
     stopped = purge - timedelta(days=CANCELLED_READ_ONLY_DAYS)
     left = days_until(purge, now)
-    if left == 7:
+    if 0 < left <= 7:
         out.append(
             Reminder(
                 PURGE_7D,
                 _key(purge),
-                "公司資料將在 7 天後刪除",
+                f"公司資料將在 {left} 天後刪除",
                 _body(
                     company,
                     f"的資料將在 {_day(purge)} 刪除，刪除後無法復原。請先下載完整資料匯出包；"
