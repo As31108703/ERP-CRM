@@ -17,8 +17,10 @@ from sqlalchemy import Engine, text
 
 from src.core import clock
 from src.modules.migration import kinds as migration_kinds
+from src.modules.migration import templates
 from src.platform import commands
 from src.platform.fileimport import kinds as fileimport
+from src.platform.fileimport import reader
 from src.platform.fileimport.kinds import ImportKind
 
 # fixture：雲端版正式模式的 app 與 owner
@@ -96,6 +98,46 @@ def test_template_sheets_and_dropdowns(owner: ErpUser):  # noqa: F811
     assert by_field["商品編號"][2] == "必填"
     samples = list(wb["範例"].iter_rows(values_only=True))
     assert samples[0][0] == "商品編號＊" and len(samples) == 4
+
+
+def test_text_columns_keep_leading_zeros(owner: ErpUser):  # noqa: F811
+    """文字欄的欄格式是 `@`：Excel 把 04595257、0912345678、00017 存成文字，讀回來前面的 0 還在。"""
+    owner.ready()
+    _res, wb = _template(owner, "migration.customer")
+    data = wb["資料"]
+    columns = {
+        key: _column(data, label)
+        for key, label in (("code", "客戶編號＊"), ("tax_id", "統一編號"), ("phone", "電話"))
+    }
+    for letter in columns.values():
+        assert data.column_dimensions[letter].number_format == "@"
+    # 數字欄不是文字格式
+    assert data.column_dimensions[_column(data, "月結天數")].number_format != "@"
+    values = {"code": "00017", "tax_id": "04595257", "phone": "0912345678"}
+    for key, letter in columns.items():
+        # Excel 在文字格式的欄裡輸入時存成文字儲存格
+        cell = data[f"{letter}2"]
+        cell.number_format = data.column_dimensions[letter].number_format
+        cell.value = values[key]
+    data[f"{_column(data, '客戶名稱＊')}2"] = "好客商行"
+    buf = io.BytesIO()
+    wb.save(buf)
+    table = reader.read_table(buf.getvalue(), "客戶範本.xlsx")
+    row = table.rows[1]
+    keys = table.field_keys or []
+    assert {k: row[keys.index(k)] for k in values} == values
+    assert table.template_id == "migration.customer@1"
+
+
+def test_dropdowns_warn_with_backend_text(owner: ErpUser):  # noqa: F811
+    owner.ready()
+    _res, wb = _template(owner, "migration.item")
+    dvs = wb["資料"].data_validations.dataValidation
+    assert dvs
+    for dv in dvs:
+        assert dv.showErrorMessage is True and dv.errorStyle == "warning"
+        assert dv.error == templates.VALIDATION_ERROR
+        assert dv.errorTitle == templates.VALIDATION_TITLE
 
 
 def test_unknown_template_kind(owner: ErpUser):  # noqa: F811

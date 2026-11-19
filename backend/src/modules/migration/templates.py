@@ -2,8 +2,10 @@
 
 工作表依序：
 1. 「資料」：第 1 列是欄位的顯示名稱，必填欄位加「＊」並以底色 `FFF2CC` 標示，第 2 列起空白；
-   列舉欄位設 Excel 資料驗證下拉（選項是 `enum_labels`）。期初庫存的「倉庫代號」下拉是公司
-   目前未封存的倉庫代號（清單放在 `_fields` 第 4 列起，代號含逗號也不會被拆開）。
+   文字欄的欄格式是文字（`@`），統編、手機、編號前面的 0 不會被 Excel 去掉；
+   列舉欄位設 Excel 資料驗證下拉（選項是 `enum_labels`；不在選項裡時只提醒、不擋）。
+   期初庫存的「倉庫代號」下拉是公司目前未封存的倉庫代號
+   （清單放在 `_fields` 第 4 列起，代號含逗號也不會被拆開）。
 2. 「說明」：每個欄位一列：欄位、說明、是否必填、格式、例子、允許值。
 3. 「範例」：三列範例資料（放在另一頁，不會被當成資料匯入）。
 4. `_fields`（隱藏）：第 1 列是各欄的欄位鍵，A2 是範本種類（`fields.template_id`），框架以它
@@ -37,6 +39,11 @@ HELP_HEADER = ("欄位", "說明", "是否必填", "格式", "例子", "允許�
 LIST_FIRST_ROW = 4
 # 期初庫存的倉庫代號下拉
 WAREHOUSE_FIELD = ("migration.opening_stock", "warehouse_code")
+# 下拉選單的提醒（使用者仍可繼續輸入）
+VALIDATION_TITLE = "不在選項裡"
+VALIDATION_ERROR = "這個值不在下拉選單裡。建議從清單選一個；其他寫法上傳後會請您設定對應的選項"
+# 文字欄的儲存格格式：Excel 不會把 04595257、0912345678、00017 當成數字而去掉前面的 0
+TEXT_FORMAT = "@"
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
@@ -54,9 +61,16 @@ def warehouse_codes(db: Session, company_id: uuid.UUID) -> list[str]:
 
 
 def _list_validation(formula: str, data_range: str) -> DataValidation:
-    dv = DataValidation(type="list", formula1=formula, allow_blank=True)
-    dv.error = "請從下拉選單選一個"
-    dv.errorTitle = "不在選項裡"
+    # 只提醒、不擋：框架也接受內部值，其他值由預檢列為問題
+    dv = DataValidation(
+        type="list",
+        formula1=formula,
+        allow_blank=True,
+        showErrorMessage=True,
+        errorStyle="warning",
+    )
+    dv.error = VALIDATION_ERROR
+    dv.errorTitle = VALIDATION_TITLE
     dv.add(data_range)
     return dv
 
@@ -72,6 +86,8 @@ def _data_sheet(wb: Workbook, kdef: fields.KindDef, lists: dict[str, list[str]])
             cell.fill = fill
         letter = get_column_letter(index)
         ws.column_dimensions[letter].width = max(12, len(f.label) * 2 + 4)
+        if f.field.type == "text":
+            ws.column_dimensions[letter].number_format = TEXT_FORMAT
         data_range = f"{letter}2:{letter}{last_row}"
         if f.field.type == "enum":
             ws.add_data_validation(_list_validation(f'"{",".join(f.shown())}"', data_range))

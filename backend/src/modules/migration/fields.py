@@ -217,7 +217,7 @@ WAREHOUSE = KindDef(
     allow_partial=True,
     fields=(
         _text("code", "倉庫代號", "公司內不重複的代號", "W2", required=True),
-        _text("name", "倉庫名稱", "", "中山店", required=True),
+        _text("name", "倉庫名稱", "顯示在單據與報表上的倉庫名稱", "中山店", required=True),
         _enum("kind", "倉庫類型", "不填為一般倉庫", "門市", WAREHOUSE_KIND_LABELS),
     ),
     samples=(
@@ -237,7 +237,9 @@ ITEM = KindDef(
     allow_partial=True,
     fields=(
         _text("code", "商品編號", "公司內不重複的編號", "A-1001", required=True),
-        _text("name", "品名", "", "有機紅茶 500ml", required=True),
+        _text(
+            "name", "品名", "顯示在單據、發票與報表上的商品名稱", "有機紅茶 500ml", required=True
+        ),
         _text("spec", "規格", "", "24 入／箱"),
         _text("barcode", "條碼", "有填時一個條碼只能對應一項商品", "4710000000000"),
         _text("category", "分類", "", "飲料"),
@@ -334,7 +336,7 @@ CUSTOMER = KindDef(
     allow_partial=True,
     fields=(
         _text("code", "客戶編號", "舊系統的客戶編號，公司內不重複", "C-OLD-17", required=True),
-        _text("name", "客戶名稱", "", "好客商行", required=True),
+        _text("name", "客戶名稱", "顯示在單據與報表上的客戶名稱", "好客商行", required=True),
         _TAX_ID,
         _INVOICE_TITLE,
         _PHONE,
@@ -370,7 +372,7 @@ SUPPLIER = KindDef(
     allow_partial=True,
     fields=(
         _text("code", "供應商編號", "舊系統的供應商編號，公司內不重複", "S-OLD-3", required=True),
-        _text("name", "供應商名稱", "", "茶葉行", required=True),
+        _text("name", "供應商名稱", "顯示在單據與報表上的供應商名稱", "茶葉行", required=True),
         _TAX_ID,
         _INVOICE_TITLE,
         _PHONE,
@@ -413,7 +415,7 @@ MEMBER = KindDef(
     allow_partial=True,
     fields=(
         _text("member_no", "會員編號", "不填時以手機比對；兩個都沒有視為新會員", "M0001"),
-        _text("name", "姓名", "", "陳美玲", required=True),
+        _text("name", "姓名", "會員的姓名（不用來比對會員）", "陳美玲", required=True),
         _text("phone", "手機", "只留數字比對，有填時不能重複", "0912-345-678"),
         _EMAIL,
         _date("birthday", "生日", "", "1990/05/20"),
@@ -549,7 +551,9 @@ ACCOUNT = KindDef(
     requires_module="accounting",
     fields=(
         _text("code", "科目代碼", "新的子科目代碼，不能與既有科目重複", "1191-01", required=True),
-        _text("name", "科目名稱", "", "應收帳款－關係人", required=True),
+        _text(
+            "name", "科目名稱", "顯示在傳票與報表上的科目名稱", "應收帳款－關係人", required=True
+        ),
         _text(
             "parent_code",
             "上層科目代碼",

@@ -110,8 +110,7 @@ def test_every_kind_has_one_name_per_key(monkeypatch: pytest.MonkeyPatch):
                 assert len(f.field.enum_labels) == len(f.field.enum_values), f.key
                 assert len(set(f.field.enum_labels)) == len(f.field.enum_labels), f.key
             if f.required:
-                assert f.help or f.example, (kdef.kind, f.key)
-                assert f.example, (kdef.kind, f.key)
+                assert f.help and f.example, (kdef.kind, f.key)
         assert len(kdef.samples) == 3, kdef.kind
         for sample in kdef.samples:
             assert set(sample) <= set(keys), kdef.kind
