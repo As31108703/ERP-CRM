@@ -35,15 +35,15 @@ ROLE_LABELS: dict[str, str] = {
 # `_TABLE` 一致：改了權限表就一起改這裡（權限名稱是程式代碼，沒辦法直接組成白話句子）
 ROLE_HINTS: dict[str, str] = {
     OWNER: "什麼都能做，包括管理成員、電子發票設定、通路與物流設定、API 金鑰、"
-    "重開已結帳的月份與年度",
+    "重開已結帳的月份與年度、從舊系統搬資料",
     ACCOUNTANT: "記帳、收付款與對帳、月結與年結、營業稅申報與成本結算，"
     "開立、作廢與折讓電子發票、登錄外部發票，也管客戶、銷貨、進貨與記帳事務所委任，"
-    "查看通路與物流",
+    "查看通路與物流，從舊系統搬資料",
     SALES: "管理客戶與聯絡人、開銷貨單與零售、手動開立發票，上傳平台報表、出貨與單號，"
     "看得到客戶欠款",
-    WAREHOUSE: "進貨、管理庫存與生產工單，上傳平台報表、出貨與單號，看得到電子發票",
+    WAREHOUSE: "進貨、管理庫存與生產工單，上傳平台報表、出貨與單號，看得到電子發票，匯入期初庫存",
     BOOKKEEPER: "記帳、確認傳票、收付款與對帳、月結與年結（含重開）、營業稅申報與成本結算，"
-    "登錄外部發票，查看通路與物流",
+    "登錄外部發票，查看通路與物流，匯入期初應收應付與科目餘額",
 }
 
 
@@ -118,6 +118,12 @@ _TABLE: dict[str, set[str]] = {
     "logistics:write": _granted(OWNER, SALES, WAREHOUSE),
     "logistics:manage": _granted(OWNER),
     "developer:manage": _granted(OWNER),
+    # 子專案 6 §5.3.10：資料搬遷（記帳士可以做科目期初餘額，但完成開帳要公司自己的人按）
+    "migration:read": _granted(OWNER, ACCOUNTANT, WAREHOUSE, BOOKKEEPER),
+    "migration:master": _granted(OWNER, ACCOUNTANT),
+    "migration:inventory": _granted(OWNER, ACCOUNTANT, WAREHOUSE),
+    "migration:finance": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
+    "migration:complete": _granted(OWNER, ACCOUNTANT),
 }
 
 ROLE_PERMISSIONS: dict[str, frozenset[str]] = {

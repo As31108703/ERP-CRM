@@ -20,7 +20,13 @@ from src.modules.erp.inventory.entity import WarehouseRow
 from src.platform import audit, limits_counted
 from src.platform.context import CommandContext
 
-KINDS = ("warehouse", "store", "subcontractor")
+# 倉庫種類與白話名稱（`GET /erp/options` 的 `warehouse_kinds`、搬遷範本的下拉選單都取自這裡）
+KIND_LABELS: dict[str, str] = {
+    "warehouse": "一般倉庫",
+    "store": "門市",
+    "subcontractor": "委外加工廠",
+}
+KINDS = tuple(KIND_LABELS)
 CODE_MAX = 40
 NAME_MAX = 100
 ALLOWED_CREATE = frozenset({"code", "name", "kind", "nettable"})

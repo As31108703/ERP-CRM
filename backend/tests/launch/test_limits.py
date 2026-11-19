@@ -652,3 +652,32 @@ def test_platform_job_skips_read_only_company(
         k=erp_jobs.RECURRING_KIND,
     )
     assert statuses == ["done", "done"]
+
+
+def test_migration_commands_follow_plan_checks(owner: LaunchUser) -> None:
+    """搬遷（平台功能 `migration`，沒有 ModuleSpec）的寫入：唯讀時一律 403 read_only（略過、
+    取消略過、開帳日都會寫入，不在放行清單）；不受方案模組限制；讀取照常（Task 3 合併）。"""
+    owner.ready()
+    status = "/api/v1/migration/status"
+    for action in ("migration.skip_step", "migration.unskip_step", "migration.set_opening_date"):
+        assert not commands.get(action).allowed_when_read_only, action
+        assert not limits.required_read_only(action), action
+        assert not limits.is_business_module(commands.module_of(action))
+
+    # 方案不含任何業務模組：搬遷照樣可以操作（平台功能不受方案模組限制）
+    owner.set_limits(modules=[])
+    res = owner.post("/api/v1/migration/skip", {"kind": "migration.warehouse"})
+    assert res.status_code == 200, res.text
+
+    owner.set_limits(write_allowed=False, read_only_reason="license_expired")
+    for path in ("/api/v1/migration/skip", "/api/v1/migration/unskip"):
+        res = owner.post(path, {"kind": "migration.warehouse"})
+        assert error(res) == (403, "read_only")
+        assert res.json()["error"]["detail"] == {"reason": "license_expired"}
+    res = owner.post("/api/v1/migration/opening-date", {"opening_date": "2026-01-01"})
+    assert error(res) == (403, "read_only")
+    assert owner.get(status).status_code == 200
+
+    owner.clear_limits()
+    res = owner.post("/api/v1/migration/unskip", {"kind": "migration.warehouse"})
+    assert res.status_code == 200, res.text

@@ -33,7 +33,9 @@ TEXT_MAX = 200
 BANK_ACCOUNTS_MAX = 20
 ACCOUNT_DIGITS = (6, 16)
 PREFIX = {"customers": "C", "suppliers": "S"}
-PAYMENT_TERMS = ("cash", "monthly")
+# 收付款條件與白話名稱（`GET /erp/options` 的 `payment_terms`、搬遷範本的下拉選單都取自這裡）
+PAYMENT_TERMS_LABELS: dict[str, str] = {"cash": "現結", "monthly": "月結"}
+PAYMENT_TERMS = tuple(PAYMENT_TERMS_LABELS)
 
 PROFILE_FIELDS = frozenset(
     {
