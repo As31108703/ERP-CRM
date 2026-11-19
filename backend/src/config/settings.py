@@ -1,4 +1,5 @@
 import ipaddress
+import uuid
 from collections.abc import Iterable, Mapping
 from typing import Literal, Self
 from urllib.parse import urlsplit
@@ -12,6 +13,17 @@ SECRET_KEY_MIN_LENGTH = 32
 # 所有設定模型都不把輸入值放進驗證錯誤：pydantic 預設會附上 input_value，
 # 會把金鑰、SMTP 密碼等整包輸入印進日誌
 _HIDE_INPUT = ConfigDict(hide_input_in_errors=True)
+
+
+class BillingConfig(BaseModel):
+    """雲端版的訂閱與帳單（子專案 6 §5.5）。`operator_company_id` 是以自己名義開立訂閱費的營運公司；
+    沒有設定時訂閱功能不啟用（新公司不進入試用、沒有方案限制，preflight R-6）。"""
+
+    model_config = _HIDE_INPUT
+
+    operator_company_id: uuid.UUID | None = None
+    # 帳單上的繳費方式說明（例如我們的銀行帳戶），原樣印在帳單與帳單信
+    bank_instructions: str = ""
 
 
 class AppConfig(BaseModel):
@@ -47,6 +59,8 @@ class AppConfig(BaseModel):
     # true：webhook 可以送到私有網路、本機等內部位址（只限自架版，例如公司內網的官網）；
     # 雲端版開啟會拒絕啟動（見 check_integrations）
     webhook_allow_private: bool = False
+    # 雲端版的訂閱與帳單（`APP__BILLING__OPERATOR_COMPANY_ID`、`APP__BILLING__BANK_INSTRUCTIONS`）
+    billing: BillingConfig = BillingConfig()
 
     @field_validator("public_url")
     @classmethod

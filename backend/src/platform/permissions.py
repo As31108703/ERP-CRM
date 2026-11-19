@@ -35,7 +35,7 @@ ROLE_LABELS: dict[str, str] = {
 # `_TABLE` 一致：改了權限表就一起改這裡（權限名稱是程式代碼，沒辦法直接組成白話句子）
 ROLE_HINTS: dict[str, str] = {
     OWNER: "什麼都能做，包括管理成員、電子發票設定、通路與物流設定、API 金鑰、"
-    "重開已結帳的月份與年度、從舊系統搬資料",
+    "重開已結帳的月份與年度、從舊系統搬資料、方案與帳單、完整資料匯出、支援授權",
     ACCOUNTANT: "記帳、收付款與對帳、月結與年結、營業稅申報與成本結算，"
     "開立、作廢與折讓電子發票、登錄外部發票，也管客戶、銷貨、進貨與記帳事務所委任，"
     "查看通路與物流，從舊系統搬資料",
@@ -124,6 +124,10 @@ _TABLE: dict[str, set[str]] = {
     "migration:inventory": _granted(OWNER, ACCOUNTANT, WAREHOUSE),
     "migration:finance": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
     "migration:complete": _granted(OWNER, ACCOUNTANT),
+    # 子專案 6 §5.5、§5.5.6、§5.6：方案與帳單、完整資料匯出、支援授權（只有老闆）
+    "billing:manage": _granted(OWNER),
+    "company:export": _granted(OWNER),
+    "support:grant": _granted(OWNER),
 }
 
 ROLE_PERMISSIONS: dict[str, frozenset[str]] = {

@@ -589,7 +589,8 @@ def test_offboarding_and_export_allowed_while_read_only(
 def test_unmatched_patterns_listed_not_fatal(prod_settings: Settings) -> None:
     unmatched = limits.unmatched_patterns(commands.all_commands())
     # 之後的子專案才登記的命令：只列出，不擋啟動
-    assert "billing.choose_plan" in unmatched
+    assert "license.upload" in unmatched
+    assert "billing.choose_plan" not in unmatched  # Task 8 已登記
     assert "posting.post_event" not in unmatched
     commands.validate_all(prod_settings)
 

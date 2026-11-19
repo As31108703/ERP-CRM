@@ -6,10 +6,13 @@
 """
 
 import dataclasses
+import re
 import uuid
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
+from sqlalchemy import Engine, text
 from sqlmodel import Session
 
 from src.config.settings import Settings
@@ -47,6 +50,21 @@ def clear_limits(company_id: str | uuid.UUID | None = None) -> None:
     _OVERRIDES.pop(key, None)
 
 
+BILLING_MIGRATION = (
+    Path(__file__).resolve().parents[2] / "migrations" / "20261104000504_billing.sql"
+)
+_SEED_RE = re.compile(r"-- seed:begin\n(.*?)-- seed:end", re.DOTALL)
+
+
+def seed_plans(engine: Engine) -> None:
+    """重新寫入 migration 的種子方案（preflight R-23：每個測試後清空所有資料表）。直接執行
+    migration 裡 `seed:begin`／`seed:end` 之間的 SQL，種子只有一份來源。"""
+    match = _SEED_RE.search(BILLING_MIGRATION.read_text(encoding="utf-8"))
+    assert match is not None
+    with engine.begin() as conn:
+        conn.execute(text(match.group(1)))
+
+
 class LaunchUser(ErpUser):
     """正式模式的使用者，加上方案與授權限制的測試操作。"""
 
@@ -59,3 +77,7 @@ class LaunchUser(ErpUser):
     def clear_limits(self, company_id: str | uuid.UUID | None = None) -> None:
         """移除測試來源的限制（預設全部），之後沿用地基設定。"""
         clear_limits(company_id)
+
+    def seed_plans(self) -> None:
+        """重新寫入種子方案（見 `seed_plans`）。"""
+        seed_plans(self.engine)

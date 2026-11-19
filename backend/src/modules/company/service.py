@@ -201,6 +201,8 @@ def create_company(
         ).first()
         if exists is not None:
             raise Problem(409, "single_company", "自架版只能有一家公司")
+    # 其他模組登記的建立前檢查（例如雲端版每個帳號同時試用中的公司上限），在寫入公司列之前
+    hooks.run_prechecks(db, settings, account_id)
     company_id = uuid.uuid4()
     inserted = db.execute(
         pg_insert(WorkspaceRow.__table__)
@@ -241,7 +243,7 @@ def create_company(
     company = db.get(WorkspaceRow, company_id)
     assert company is not None
     # 其他模組登記的建立公司掛鉤（例如正式版進銷存的開帳日），在同一個交易內
-    hooks.run(db, company, now)
+    hooks.run(db, company, now, settings=settings)
     db.flush()
     return company
 
