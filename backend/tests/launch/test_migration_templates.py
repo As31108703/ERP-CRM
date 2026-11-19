@@ -3,24 +3,19 @@
 import base64
 import io
 import re
-from collections.abc import Iterator
 from datetime import date
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
-import pytest
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 from sqlalchemy import Engine, text
 
 from src.core import clock
-from src.modules.migration import kinds as migration_kinds
 from src.modules.migration import templates
-from src.platform import commands
 from src.platform.fileimport import kinds as fileimport
 from src.platform.fileimport import reader
-from src.platform.fileimport.kinds import ImportKind
 
 # fixture：雲端版正式模式的 app 與 owner
 from tests.erp.conftest import erp_app, owner  # noqa: F401
@@ -32,7 +27,6 @@ OPENING_DATE = "/api/v1/migration/opening-date"
 SKIP = "/api/v1/migration/skip"
 UNSKIP = "/api/v1/migration/unskip"
 MIGRATION_SQL = Path(__file__).resolve().parents[2] / "migrations" / "20261104000503_migration.sql"
-# Task 4 之前代替 `migration.item` 的測試種類：同一份欄位定義與範本種類，模組用已啟用的 inventory
 ITEM_KIND = "migration.item"
 
 
@@ -155,17 +149,10 @@ def test_opening_stock_dropdown_lists_warehouses(owner: ErpUser):  # noqa: F811
     assert wb["_fields"]["A2"].value == "migration.opening_stock@1"
 
 
-@pytest.fixture
-def item_kind(monkeypatch: pytest.MonkeyPatch) -> Iterator[ImportKind]:
-    """真正的 `migration.item` 種類（模組 `migration`，平台功能）；precheck／commit 是替身，
-    Task 4 會登記真的實作。模組閘只對業務模組（preflight R-1），平台功能的上傳不會 403。"""
-    monkeypatch.setattr(commands, "_COMMANDS", dict(commands._COMMANDS))
-    monkeypatch.setattr(commands, "_PRODUCTION_ACTIONS", set(commands._PRODUCTION_ACTIONS))
-    monkeypatch.setattr(fileimport, "_KINDS", dict(fileimport._KINDS))
-    yield migration_kinds.register(ITEM_KIND, precheck=lambda *_: [], commit=lambda *_: "")
-
-
-def test_template_roundtrip_autodetects(owner: ErpUser, item_kind: ImportKind):  # noqa: F811
+def test_template_roundtrip_autodetects(owner: ErpUser):  # noqa: F811
+    """真正的 `migration.item`（模組 `migration`，平台功能；Task 4 的預檢）：範本直接辨識欄位。"""
+    item_kind = fileimport.get_kind(ITEM_KIND)
+    assert item_kind is not None
     owner.ready()
     _res, wb = _template(owner, "migration.item")
     data = wb["資料"]

@@ -259,6 +259,11 @@ def _check(
             if item.id not in snapshots:
                 snapshots[item.id] = bundles.snapshot(ctx.db, company.id, item.id)
             snapshot = snapshots[item.id]
+            if not snapshot:
+                # 搬遷先建立、還沒匯入組成的組合商品
+                params = {"field": "item_key", "key": key, "value": key}
+                results.append(RowResult(row_no, "error", "bundle_empty", params))
+                continue
         txn_no = _text(v.get("txn_no"))
         member = str(v["member"]).strip() if v.get("member") else None
         line = store_sales.SaleLine(
@@ -444,6 +449,7 @@ STORE_SALE_KIND = ImportKind(
         "qty_invalid": "數量「{value}」不正確：不能是 0、最多 4 位小數，不能有小數的商品要填整數",
         "amount_invalid": "含稅金額「{value}」不正確：銷售的金額不能是負數，退貨（數量為負）的金額"
         "要是負數或 0",
+        "bundle_empty": "組合商品「{key}」還沒有設定組成，請先到商品頁設定組成的單品",
         "lot_unavailable": "「{item}」要管批號，但還沒有任何批號；請先進貨或期初開帳建立批號",
         "before_opening": "{message}",
         "period_closed": "{message}",

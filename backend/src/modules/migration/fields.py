@@ -413,6 +413,8 @@ MEMBER = KindDef(
     permission="migration:master",
     existing="policy",
     allow_partial=True,
+    # 會員是門市模組的資料：沒有啟用門市時步驟鎖住（預檢另以 `module_off` 擋下）
+    requires_module="retail",
     fields=(
         _text("member_no", "會員編號", "不填時以手機比對；兩個都沒有視為新會員", "M0001"),
         _text("name", "姓名", "會員的姓名（不用來比對會員）", "陳美玲", required=True),

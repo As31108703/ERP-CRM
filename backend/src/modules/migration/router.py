@@ -8,8 +8,8 @@
     的 `If-Match-Record` 用它；
   - `steps` 依精靈順序 `[{key, label, order, status, batches: [{id, status, rows, committed_at}],
     skipped}]`，`status` 是 `todo`｜`done`（有寫入完成的批次）｜`skipped`（使用者略過）｜
-    `locked`（會計步驟在會計模組未啟用時：「會計模組完成後開放」）。`batches` 是這一步還沒過期的
-    匯入批次（`rows` 是沒有略過的列數）。
+    `locked`（這一步要的模組沒有啟用：會計步驟要會計模組、會員要門市模組）。
+    `batches` 是這一步還沒過期的匯入批次（`rows` 是沒有略過的列數）。
 - `GET /api/v1/migration/templates/{kind}.xlsx`（`migration:read`）：範本下載，檔名
   「{種類名稱}範本.xlsx」；不是搬遷種類 404 `migration_kind_missing`。
 - `POST /api/v1/migration/opening-date {opening_date}`（`migration.set_opening_date`，
@@ -35,6 +35,7 @@ from src.core.problem import Problem, ensure
 from src.modules.erp.common import docs, settings
 from src.modules.erp.common.settings_router import parse_opening_date
 from src.modules.migration import fields, state, templates
+from src.modules.migration import master as _master  # noqa: F401  （登記主檔的搬遷種類）
 from src.platform import commands, permissions
 from src.platform.commands import Command
 from src.platform.context import CommandContext
