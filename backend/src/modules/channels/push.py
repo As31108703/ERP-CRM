@@ -10,7 +10,10 @@
   中的訂單編號呼叫 `fetch_order` 取得完整資料（之前 `ratelimit.take`），再以
   `run_system(action="channels.ingest_order", key=f"push:{inbound_event_id}")` 進件，最後更新
   `channel_connection.last_push_at`（抓單排程據此略過剛推播過的帳號）。
-- 轉接器拋 `RateLimited` → `backoff_until = now + retry_after` 並拋出，由背景工作依退避重試。
+- 轉接器拋 `RateLimited` → `backoff_until = now + retry_after` 並拋出，由背景工作依退避重試；
+  拋 `AuthFailed` → 與抓單相同，以系統命令中斷連線（`disconnected`），這則推播不再重試。
+- 進件遇到這張訂單本身的 4xx → 與抓單相同記在帳號上（`polling.record_order_failure`），不再重試；
+  429／5xx 照常拋出重試。
 
 第一版沒有任何平台登記推播（蝦皮 API 延後、mo店+ 待規格書），只有測試的假轉接器使用。
 """
@@ -24,7 +27,12 @@ from src.config.settings import Settings
 from src.core import clock
 from src.core.problem import Problem
 from src.modules.channels import polling
-from src.modules.channels.adapters.base import InboundRequest, find_adapter, has_capability
+from src.modules.channels.adapters.base import (
+    AuthFailed,
+    InboundRequest,
+    find_adapter,
+    has_capability,
+)
 from src.modules.channels.connections import load_account
 from src.modules.channels.ratelimit import RateLimited
 from src.platform import jobs
@@ -92,19 +100,33 @@ def process(job: jobs.JobContext, event: InboundEventRow) -> None:
     except RateLimited as exc:
         polling.set_backoff(job.engine, company_id, account_id, clock.utcnow() + exc.retry_after)
         raise
+    except AuthFailed:
+        # 平台拒絕憑證：與抓單相同，中斷連線（重試也沒有用；這則推播視為處理完畢）
+        polling.disconnect(job, company_id, account_id)
+        return
     if (
         order.source.channel_account_id != str(account_id)
         or order.source.external_order_id != external_order_id
     ):
         raise RuntimeError("平台回傳的訂單與推播不符")
-    polling.ingest_order(
-        job,
-        company_id,
-        order,
-        source="inbound",
-        key=f"push:{event.id}",
-        extra={"inbound_event_id": event.id},
-    )
+    try:
+        polling.ingest_order(
+            job,
+            company_id,
+            order,
+            source="inbound",
+            key=f"push:{event.id}",
+            extra={"inbound_event_id": event.id},
+        )
+    except Problem as exc:
+        if not polling.permanent(exc):
+            raise
+        # 這張訂單本身的問題：與抓單相同，記在帳號上讓人看得到（重試也一樣，不再重試）
+        polling.record_order_failure(
+            job.engine, company_id, account_id, external_order_id, exc.code
+        )
+        return
+    polling.clear_order_failure(job.engine, company_id, account_id, external_order_id)
     polling.set_last_push(job.engine, company_id, account_id, clock.utcnow())
 
 

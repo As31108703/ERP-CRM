@@ -298,13 +298,17 @@ def test_take_token_bucket(chn_owner: ChnUser):
 # --- 修正輪 1 ---------------------------------------------------------------------------------
 
 
-def _failing_ingest(monkeypatch: pytest.MonkeyPatch, problem: Problem, times: int = 1) -> list[str]:
-    """前 `times` 次進件拋 `problem`，之後照常進件；回傳被拋錯的訂單編號。"""
+def _failing_ingest(
+    monkeypatch: pytest.MonkeyPatch, problem: Problem, times: int = 1, only: str | None = None
+) -> list[str]:
+    """前 `times` 次進件（`only` 有值時只算那張訂單）拋 `problem`，之後照常進件；回傳被拋錯的
+    訂單編號。"""
     real = polling.ingest_order
     failed: list[str] = []
 
     def fake(job: Any, company_id: Any, order: UnifiedOrder, **kw: Any) -> Any:
-        if len(failed) < times:
+        target = only is None or order.source.external_order_id == only
+        if target and len(failed) < times:
             failed.append(order.source.external_order_id)
             raise problem
         return real(job, company_id, order, **kw)
@@ -341,21 +345,74 @@ def test_transient_ingest_error_keeps_window(
     assert _connection(shop)["last_synced_at"] is not None
 
 
-def test_order_problem_holds_window_back(
+def test_permanent_order_failure_is_visible_and_window_advances(
     shop: ChnUser, fake_api: FakeApiAdapter, monkeypatch: pytest.MonkeyPatch
 ):
-    """這張訂單本身的問題（其他 4xx）：其他訂單照樣進件，`last_synced_at` 不超過這張訂單的時間，
-    下一次的時間窗照樣涵蓋它。"""
-    bad = _api_order(shop, "API-5001")
-    good = _api_order(shop, "API-5002")
-    fake_api.listed = [bad, good]
-    _failing_ingest(monkeypatch, Problem(422, "fields_invalid", "欄位不正確"))
+    """這張訂單本身的問題（422，重抓也一樣）：不卡住其他訂單與時間窗，失敗記在帳號上、通路頁
+    看得到（平台訂單編號與錯誤碼，不帶內容）；之後這張訂單成功寫入時清除（審查 I-3）。"""
+    old = clock.utcnow() - timedelta(days=2)
+    bad = shop.unified(
+        source={"origin": "api", "external_order_id": "API-5001", "observed_at": old}
+    )
+    later = _api_order(shop, "API-5002")
+    fake_api.listed = [bad, later]
+    failed = _failing_ingest(
+        monkeypatch, Problem(422, "fields_invalid", "欄位不正確"), times=2, only="API-5001"
+    )
+    before = clock.utcnow()
     _poll(shop)
+    assert failed == ["API-5001"]
     assert _count(shop, "channel_order") == 1
-    assert _connection(shop)["last_synced_at"] == bad.source.observed_at
+    conn = _connection(shop)
+    assert conn["last_synced_at"] >= before > old
+    assert (conn["ingest_failures"], conn["last_failed_order"], conn["last_failed_code"]) == (
+        1,
+        "API-5001",
+        "fields_invalid",
+    )
+    account = shop.last_channel_account_id
+    assert account is not None
+    view = shop.channel_account_view(account)
+    assert view["status"] == "active"
+    assert view["ingest_failures"] == {
+        "count": 1,
+        "last_external_order_id": "API-5001",
+        "last_code": "fields_invalid",
+    }
+    assert "API-5001" in view["status_label"] and "無法寫入" in view["status_label"]
+
+    # 下一次的時間窗照常前進；同一張又失敗一次，計數累加
     _poll(shop)
-    assert fake_api.calls[1][1] == bad.source.observed_at - polling.OVERLAP
+    assert fake_api.calls[1][1] == conn["last_synced_at"] - polling.OVERLAP
+    assert failed == ["API-5001", "API-5001"]
+    assert _connection(shop)["ingest_failures"] == 2
+
+    # 平台修正後再出現（這次寫得進去）：清除
+    _poll(shop)
     assert _count(shop, "channel_order") == 2
+    assert _connection(shop)["ingest_failures"] == 0
+    assert shop.channel_account_view(account)["ingest_failures"] is None
+
+
+def test_push_auth_failure_disconnects(
+    shop: ChnUser, fake_api: FakeApiAdapter, erp_app: TestClient
+):
+    """推播重新取訂單時平台拒絕憑證：與抓單相同中斷連線，這則推播不再重試（審查 m-10）。"""
+    body = {
+        "push_id": "p-7",
+        "channel_account_id": shop.last_channel_account_id,
+        "external_order_id": "API-7001",
+    }
+    hook = f"/api/hooks/{push.source_name('shopee')}/{shop.company_id}"
+    res = TestClient(erp_app.app).post(
+        hook, content=json.dumps(body), headers={"x-fake-signature": "good"}
+    )
+    assert res.status_code == 200
+    fake_api.error = AuthFailed()
+    assert jobs.run_once(shop.engine, shop.app_settings, kind=inbound.PROCESS_KIND) == 1
+    [event] = shop.rows("SELECT processed_at, error FROM inbound_event")
+    assert event["processed_at"] is not None and event["error"] is None
+    assert _connection(shop)["status"] == "disconnected"
 
 
 def test_auth_failure_disconnects_until_resumed(shop: ChnUser, fake_api: FakeApiAdapter):

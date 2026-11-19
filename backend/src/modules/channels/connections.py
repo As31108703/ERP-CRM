@@ -8,7 +8,7 @@
   - `channel_connection.update {connection}`：改成 `api` 而轉接器沒有 `api_orders` 時 422
     `channel_capability_missing`（「{平台}目前只能用上傳報表的方式連線」）；
   - `channel_connection.pause`／`.resume`：`active` → `paused`；`paused` 或 `disconnected`
-    （平台拒絕憑證）→ `active`；
+    （平台拒絕憑證）→ `active`（同時清除抓單時記下的寫入失敗）；
   - `channel_connection.disconnect`（系統命令，抓單排程在平台拒絕憑證時使用，Task 17）：
     `active` → `disconnected`，加 `row_version`、記稽核；
   - `channel_connection.set_credentials {values}`：存進憑證保管庫（`ref` 是通路帳號 id，
@@ -41,6 +41,7 @@ from src.modules.channels.entity import (
     CONNECTIONS,
     DEFAULT_CONNECTION,
     DEFAULT_STATUS,
+    INGEST_FAILURE_LABEL,
     ChannelConnectionRow,
     ChannelOrderRow,
 )
@@ -197,6 +198,11 @@ def _transition(ctx: CommandContext, rid: str | None, body: dict[str, Any], *, t
         )
         raise Problem(409, "connection_status", message, detail={"status": row.status})
     row.status = to
+    if to == ACTIVE:
+        # 恢復同步：先前記下的寫入失敗由使用者確認過了，重新計算
+        row.ingest_failures = 0
+        row.last_failed_order = None
+        row.last_failed_code = None
     _touch(ctx, row)
     audit.note(ctx, target_kind=AUDIT_TARGET, target_id=str(account.id))
     return str(account.id)
@@ -245,12 +251,36 @@ def set_credentials(ctx: CommandContext, rid: str | None, body: dict[str, Any]) 
 # --- 讀取 ---------------------------------------------------------------------------------
 
 
+def ingest_failures_of(row: ChannelConnectionRow | None) -> dict[str, Any] | None:
+    """抓單或推播寫不進去的訂單 `{count, last_external_order_id, last_code}`；沒有時 None。"""
+    if row is None or not row.ingest_failures:
+        return None
+    return {
+        "count": row.ingest_failures,
+        "last_external_order_id": row.last_failed_order,
+        "last_code": row.last_failed_code,
+    }
+
+
+def status_label(row: ChannelConnectionRow | None) -> str:
+    """連線狀態的一句話；有訂單寫不進去時一併說明（不帶訂單內容，只有平台訂單編號）。"""
+    status = row.status if row is not None else DEFAULT_STATUS
+    label = CONNECTION_STATUS_LABELS[status]
+    failures = ingest_failures_of(row)
+    if failures is None or status == DISCONNECTED:
+        return label
+    return INGEST_FAILURE_LABEL.format(
+        status=label, count=failures["count"], order=failures["last_external_order_id"]
+    )
+
+
 def connection_of(row: ChannelConnectionRow | None) -> dict[str, Any]:
     """連線附表的欄位；沒有資料列時是預設值。"""
     return {
         "connection": row.connection if row is not None else DEFAULT_CONNECTION,
         "status": row.status if row is not None else DEFAULT_STATUS,
-        "status_label": CONNECTION_STATUS_LABELS[row.status if row is not None else DEFAULT_STATUS],
+        "status_label": status_label(row),
+        "ingest_failures": ingest_failures_of(row),
         "authorized_until": _iso(row.authorized_until) if row is not None else None,
         "last_synced_at": _iso(row.last_synced_at) if row is not None else None,
         "last_import_at": _iso(row.last_import_at) if row is not None else None,
@@ -346,6 +376,7 @@ def list_accounts(ctx: CommandContext) -> dict[str, Any]:
                 "connection_label": connection_label(conn["connection"]),
                 "status": conn["status"],
                 "status_label": conn["status_label"],
+                "ingest_failures": conn["ingest_failures"],
                 "capabilities": _capabilities(adapter),
                 "file_kinds": _file_kinds(adapter),
                 "credential": _credential(known, account, adapter),

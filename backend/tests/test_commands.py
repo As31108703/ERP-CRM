@@ -516,3 +516,23 @@ def test_production_scheduler_never_purges_workspaces():
     finally:
         scheduler.shutdown(wait=False)
         engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("kind", "allow_system"),
+    [("update", True), ("system", False), ("create", False)],
+)
+def test_module_exempt_only_on_system_commands(kind: str, allow_system: bool):
+    """略過模組閘（保存期限的義務，子專案 5 Task 17）只能宣告在 `allow_system` 的 `system` 命令；
+    其他命令宣告時直接拒絕，不會登記（審查 m-9）。"""
+    from src.platform import commands
+    from src.platform.commands import Command
+
+    action = f"test_exempt.{kind}.{allow_system}"
+    with pytest.raises(ValueError, match="不能略過模組閘"):
+        commands.register_production(
+            "test_exempt",
+            Command(action, "x:write", kind, allow_system=allow_system, module_exempt=True),  # type: ignore[arg-type]
+        )
+    with pytest.raises(KeyError):
+        commands.get(action)

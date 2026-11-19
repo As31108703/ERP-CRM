@@ -15,19 +15,22 @@
   不前進，下一次從同一個時間點重抓）；
 - 進件一張訂單遇到暫時的錯誤（429 `rate_limit`：死結或鎖逾時，例如推播同時進件同一張；5xx）→
   同樣結束這個帳號、`last_synced_at` 不前進，下一次重抓（與 `commit_job._transient` 相同）；
-- 進件一張訂單遇到其他 4xx（這張訂單本身的問題）→ 記下帳號 id 與錯誤碼、繼續其他訂單；這次的
-  `last_synced_at` 不超過這張訂單的時間（`observed_at`），下一次的時間窗照樣涵蓋它；
+- 進件一張訂單遇到其他 4xx（這張訂單本身的問題，例如平台送來的內容不合規，重抓也一樣）→
+  `record_order_failure`：連線附表的 `ingest_failures + 1`，記下最近一張的平台訂單編號與錯誤碼
+  （不記內容），通路頁的帳號以 `status_label` 與 `ingest_failures` 顯示；繼續其他訂單，時間窗照常
+  前進（不會因為一張壞訂單卡住整個帳號）。之後這張訂單成功寫入（平台修正後、推播或重抓）時
+  清除；使用者恢復同步時也清除；
 - 帳號層級的 403／404／409（帳號封存、公司不存在）→ 結束這個帳號；
 - 轉接器拋 `AuthFailed`（平台拒絕憑證，例如授權被撤銷）→ 以系統命令
   `channel_connection.disconnect` 把連線狀態改成 `disconnected`（通路頁看得到「已中斷」，
   稽核記一筆），之後不再抓單，直到使用者恢復同步；
 - 其他平台錯誤（連不上、平台回錯誤）→ `poll_failures + 1`，`backoff_until = now +
   failure_backoff(次數)`（10 分鐘起倍增，最多 6 小時）；
-- 全部頁數抓完 → `last_synced_at` 設成這次開始抓的時間（或上面說的較早時間），
-  `poll_failures` 歸零。
+- 全部頁數抓完 → `last_synced_at` 設成這次開始抓的時間，`poll_failures` 歸零。
 
-連線附表的這三個時間（`last_synced_at`、`last_push_at`、`backoff_until`）與 `poll_failures`
-是作業紀錄，由工作直接以短交易更新（與 `last_import_at` 相同，不加 `row_version`，計畫裁定 7）；
+連線附表的這三個時間（`last_synced_at`、`last_push_at`、`backoff_until`）、`poll_failures` 與
+寫入失敗的記錄（`ingest_failures`、`last_failed_order`、`last_failed_code`）是作業紀錄，
+由工作直接以短交易更新（與 `last_import_at` 相同，不加 `row_version`，計畫裁定 7）；
 訂單一律經命令管線。
 呼叫平台一律在交易外。日誌只記帳號 id 與錯誤種類，不記回應內容。
 """
@@ -139,6 +142,44 @@ def _synced(engine: Any, company_id: uuid.UUID, account_id: uuid.UUID, at: datet
         db.commit()
 
 
+def record_order_failure(
+    engine: Any, company_id: uuid.UUID, account_id: uuid.UUID, external_order_id: str, code: str
+) -> None:
+    """一張訂單因為自己的問題（4xx）寫不進去：計數加一，記下平台訂單編號與錯誤碼（不記內容）。"""
+    with Session(engine) as db:
+        db.execute(
+            text(
+                "UPDATE channel_connection SET ingest_failures = ingest_failures + 1, "
+                "last_failed_order = :e, last_failed_code = :c "
+                "WHERE workspace_id = :w AND channel_account_id = :a"
+            ),
+            {"e": external_order_id[:100], "c": code[:64], "w": company_id, "a": account_id},
+        )
+        db.commit()
+    logger.warning("channels: account {} order not ingested ({})", account_id, code)
+
+
+def clear_order_failure(
+    engine: Any, company_id: uuid.UUID, account_id: uuid.UUID, external_order_id: str
+) -> None:
+    """記下的那張失敗訂單後來成功寫入：清除失敗記錄。"""
+    with Session(engine) as db:
+        db.execute(
+            text(
+                "UPDATE channel_connection SET ingest_failures = 0, last_failed_order = NULL, "
+                "last_failed_code = NULL WHERE workspace_id = :w AND channel_account_id = :a "
+                "AND last_failed_order = :e"
+            ),
+            {"e": external_order_id, "w": company_id, "a": account_id},
+        )
+        db.commit()
+
+
+def permanent(exc: Problem) -> bool:
+    """這張訂單本身的問題（重試也一樣）：4xx，但不是 429 與帳號層級的 403／404／409。"""
+    return 400 <= exc.status < 500 and exc.status != 429 and exc.status not in _ACCOUNT_STOP
+
+
 def _failed(engine: Any, company_id: uuid.UUID, account_id: uuid.UUID, now: datetime) -> int:
     """平台錯誤：連續失敗次數加一並依次數退避，回傳新的次數。"""
     with Session(engine) as db:
@@ -160,7 +201,7 @@ def _failed(engine: Any, company_id: uuid.UUID, account_id: uuid.UUID, now: date
     return int(failures)
 
 
-def _disconnect(job: jobs.JobContext, company_id: uuid.UUID, account_id: uuid.UUID) -> None:
+def disconnect(job: jobs.JobContext, company_id: uuid.UUID, account_id: uuid.UUID) -> None:
     """平台拒絕憑證：以系統命令把連線狀態改成 `disconnected`（稽核記一筆）。"""
     job.run_system(
         company_id=company_id,
@@ -244,8 +285,6 @@ def poll_account(
     since = (last_synced_at or started - FIRST_WINDOW) - OVERLAP
     cursor: str | None = None
     count = 0
-    # 有訂單因為自己的問題沒寫入時，`last_synced_at` 不超過它的時間（下次的時間窗涵蓋它）
-    synced_at = started
     try:
         for _ in range(MAX_PAGES):
             if job.lease_lost:
@@ -267,15 +306,20 @@ def poll_account(
                 except Problem as exc:
                     if exc.status in _ACCOUNT_STOP:
                         raise
-                    if exc.status == 429 or exc.status >= 500:
+                    if not permanent(exc):
                         raise _Transient(exc.code) from None
-                    # 這張訂單本身的問題：不擋其他訂單；last_synced_at 不超過它的時間，
-                    # 下一次的時間窗照樣涵蓋它
-                    logger.warning(
-                        "channels poll: account {} order skipped ({})", account_id, exc.code
+                    # 這張訂單本身的問題：記在帳號上讓人看得到，不擋其他訂單，時間窗照常前進
+                    record_order_failure(
+                        job.engine,
+                        company_id,
+                        account_id,
+                        order.source.external_order_id,
+                        exc.code,
                     )
-                    synced_at = min(synced_at, order.source.observed_at)
                     continue
+                clear_order_failure(
+                    job.engine, company_id, account_id, order.source.external_order_id
+                )
                 count += 1
             job.extend_lease()
             cursor = page.next_cursor
@@ -291,7 +335,7 @@ def poll_account(
         # 死結、鎖逾時或伺服器錯誤：這次停在這裡，下一次從同一個時間點重抓
         logger.info("channels poll: account {} stopped ({})", account_id, exc.code)
         return count
-    _synced(job.engine, company_id, account_id, synced_at)
+    _synced(job.engine, company_id, account_id, started)
     return count
 
 
@@ -327,7 +371,7 @@ def run(job: jobs.JobContext) -> None:
         except AuthFailed:
             logger.warning("channels poll: account {} credentials rejected", row.id)
             try:
-                _disconnect(job, row.company_id, row.id)
+                disconnect(job, row.company_id, row.id)
             except Problem as exc:
                 logger.info("channels poll: account {} not disconnected ({})", row.id, exc.code)
         except Exception as exc:

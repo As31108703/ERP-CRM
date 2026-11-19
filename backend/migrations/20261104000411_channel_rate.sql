@@ -11,8 +11,14 @@
 --   其他欄位與 unified 的其他內容（金額、明細、狀態、來源、發票資訊的其他鍵）照樣不能改，
 --   也照樣不能刪除。
 -- - channel_connection.poll_failures：抓單連續失敗的次數（平台錯誤時退避加長；成功時歸零）。
+-- - channel_connection.ingest_failures／last_failed_order／last_failed_code：抓單或推播時因為訂單
+--   本身的問題（4xx）寫不進去的張數、最近一張的平台訂單編號與錯誤碼（不記內容）；通路頁顯示，
+--   那張訂單之後成功寫入或使用者恢復同步時清除。
 ALTER TABLE channel_connection
-    ADD COLUMN poll_failures INT NOT NULL DEFAULT 0 CHECK (poll_failures >= 0);
+    ADD COLUMN poll_failures INT NOT NULL DEFAULT 0 CHECK (poll_failures >= 0),
+    ADD COLUMN ingest_failures INT NOT NULL DEFAULT 0 CHECK (ingest_failures >= 0),
+    ADD COLUMN last_failed_order TEXT CHECK (char_length(last_failed_order) <= 100),
+    ADD COLUMN last_failed_code TEXT CHECK (char_length(last_failed_code) <= 64);
 
 CREATE TABLE channel_rate_bucket (
     channel_account_id UUID PRIMARY KEY,
@@ -120,5 +126,8 @@ END;
 $$;
 DROP FUNCTION IF EXISTS channel_masked_party(JSONB, JSONB);
 DROP TABLE IF EXISTS channel_rate_bucket;
-ALTER TABLE channel_connection DROP COLUMN IF EXISTS poll_failures;
+ALTER TABLE channel_connection DROP COLUMN IF EXISTS poll_failures,
+    DROP COLUMN IF EXISTS ingest_failures,
+    DROP COLUMN IF EXISTS last_failed_order,
+    DROP COLUMN IF EXISTS last_failed_code;
 -- +goose StatementEnd

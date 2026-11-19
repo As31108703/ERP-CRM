@@ -55,6 +55,11 @@ def test_mask_person_rules():
         "phone": "*******789",
         "cvs": store,
     }
+    # 遮蔽過的再遮蔽一次結果不變（審查 m-8）
+    once = mask_person({"name": "王小明", "phone": "0912345678", "email": "a@example.com"})
+    assert mask_person(once) == once
+    short = mask_person({"phone": "12"})
+    assert mask_person(short) == short == {"phone": "**"}
     assert mask_person({"name": None, "phone": "12", "account_name": "buyer01"}) == {
         "name": None,
         "phone": "**",

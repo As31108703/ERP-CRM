@@ -9,9 +9,12 @@
 """
 
 import copy
+import re
 from typing import Any
 
 MASK = "•••"
+# `mask_person` 遮蔽後的電話（與資料庫 channel_masked_party 的規則相同）
+_MASKED_PHONE = re.compile(r"\*+(?:[0-9]{3})?", re.ASCII)
 
 
 def mask_name(value: object) -> str | None:
@@ -59,13 +62,17 @@ def masked_unified(unified: dict[str, Any]) -> dict[str, Any]:
 
 def mask_person(person: dict[str, Any]) -> dict[str, Any]:
     """存檔用的遮蔽（不能還原）：`{"name": "王○○", "phone": "*******678", "email": None,
-    "address": None}`。原有的鍵都保留（值清空），超商門市 `cvs` 照原樣。"""
+    "address": None}`。原有的鍵都保留（值清空），超商門市 `cvs` 照原樣。遮蔽過的再遮蔽一次
+    結果不變。"""
     out: dict[str, Any] = {key: None for key in person}
     name = person.get("name")
     if isinstance(name, str) and name.strip():
         out["name"] = name.strip()[0] + "○○"
     phone = person.get("phone")
-    if isinstance(phone, str):
+    if isinstance(phone, str) and _MASKED_PHONE.fullmatch(phone):
+        # 已經遮蔽過（例如重新遮蔽舊的修訂）：原樣保留，不再少掉末三碼
+        out["phone"] = phone
+    elif isinstance(phone, str):
         digits = [c for c in phone if c.isdigit()]
         if len(digits) > 3:
             out["phone"] = "*" * (len(digits) - 3) + "".join(digits[-3:])

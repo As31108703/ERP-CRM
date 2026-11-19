@@ -102,6 +102,9 @@ class ChannelAdapter(Protocol):
         self, rows: Iterable[Row], account: ChannelAccountRow
     ) -> Iterator[ParsedSettlement]: ...
 
+    # API 抓單（`api_orders`）：`since` 之後**在平台上有更新**的訂單，依 `cursor` 分頁。回傳的
+    # 統一訂單 `source.origin` 是 `api`，`source.observed_at` 必須是平台上這張訂單的更新時間
+    # （不是抓取的時間）：進件以它判斷新舊（較舊的資料不覆蓋較新的），時間窗也以它為準。
     def fetch_orders(
         self, account: ChannelAccountRow, since: datetime, cursor: str | None
     ) -> Page[UnifiedOrder]: ...
