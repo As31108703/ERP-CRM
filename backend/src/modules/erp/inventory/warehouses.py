@@ -17,7 +17,7 @@ from src.modules.erp.common import master
 from src.modules.erp.common.sequence import next_code
 from src.modules.erp.inventory.codes import normalize_code
 from src.modules.erp.inventory.entity import WarehouseRow
-from src.platform import audit
+from src.platform import audit, limits_counted
 from src.platform.context import CommandContext
 
 KINDS = ("warehouse", "store", "subcontractor")
@@ -30,6 +30,7 @@ audit.register_table(
     WarehouseRow.__tablename__, ("code", "name", "kind", "nettable", "archived_at")
 )
 audit.register_target("warehouse", "倉庫")
+limits_counted.register_table(WarehouseRow, "倉庫")
 
 
 def warehouse_missing() -> Problem:

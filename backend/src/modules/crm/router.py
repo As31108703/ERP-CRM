@@ -5,13 +5,15 @@ from collections.abc import Callable
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
+from sqlalchemy import func
+from sqlmodel import Session, select
 
 from src.core.problem import Problem
 from src.modules.catalog.seed import SEED_CRM, register_seeder
 from src.modules.crm import invariants, service, snapshot
 from src.modules.crm import records as crm_records
 from src.modules.crm.entity import CrmRecordRow
-from src.platform import audit, commands, records, registry
+from src.platform import audit, commands, limits_counted, records, registry
 from src.platform.commands import Command
 from src.platform.context import CommandContext
 from src.platform.pipeline import (
@@ -35,6 +37,8 @@ COLLECTIONS: dict[str, str] = {
 # 正式模式開放的集合（與 SPEC.production_collections 相同），有封存與還原；
 # 商機自子專案 2 起開放（§5.8）
 PRODUCTION_COLLECTIONS = ("customers", "contacts", "deals")
+# 正式集合的白話名稱（方案筆數上限的訊息用，見 `limits_counted`）
+COLLECTION_LABELS = {"customers": "客戶", "contacts": "聯絡人", "deals": "商機"}
 
 # 集合 → 讀取 API 每一筆額外的欄位（例如銷售模組在商機加上 suggest_deal_lost），由其他模組
 # 以 `register_record_extra` 登記，crm 不知道它們的存在
@@ -83,6 +87,7 @@ SPEC = registry.ModuleSpec(
     # 正式模式開放客戶、聯絡人與商機（含跟進）；案件與模擬報價是模擬幣流程，正式模式不提供
     production_ready=True,
     production_collections=PRODUCTION_COLLECTIONS,
+    label="客戶",
 )
 registry.register(SPEC)
 commands.register(
@@ -106,6 +111,24 @@ commands.register(
     Command("deal.restore", "crm:write", "transition", label="還原商機"),
 )
 audit.register_target("deal", "商機")
+
+
+def _record_counter(collection: str) -> Callable[[Session, uuid.UUID], int]:
+    def count(db: Session, company_id: uuid.UUID) -> int:
+        stmt = select(func.count()).where(
+            CrmRecordRow.workspace_id == company_id, CrmRecordRow.collection == collection
+        )
+        return int(db.exec(stmt).one())
+
+    return count
+
+
+for _collection in PRODUCTION_COLLECTIONS:
+    limits_counted.register_counted(
+        limits_counted.collection_key(CrmRecordRow.__tablename__, _collection),
+        COLLECTION_LABELS[_collection],
+        _record_counter(_collection),
+    )
 register_seeder(MODULE, service.seed_crm, order=SEED_CRM)
 
 router = APIRouter(prefix="/api/v1/crm")

@@ -18,7 +18,8 @@ TRUNCATE）。寫入只有一個入口 `emit`，必須在正式模式的命令�
 讀取方（consumer）以 `register_consumer(name, handler, ...)` 登記，同時宣告每 5 秒的週期工作
 `events.consume:{name}`。`consume` 逐公司、逐事件在自己的交易內呼叫 handler 並推進游標
 `evt_consumer_cursor`；handler 失敗時只回滾該事件的變更，寫一筆 `evt_consumer_failure`
-（錯誤先遮蔽密鑰再截斷到 512 字）並照樣推進游標，不卡住後面的事件。游標列以
+（錯誤先遮蔽密鑰再截斷到 512 字）並照樣推進游標，不卡住後面的事件。handler 拋 `Paused`
+（`events.run_system` 遇到公司唯讀）時該公司停在這個事件、不推進游標、不記失敗。游標列以
 `FOR UPDATE SKIP LOCKED` 鎖住，多個工作程序同時處理同一個讀取方也不會重複處理。
 """
 
@@ -165,6 +166,14 @@ def last_seq(db: Session, company_id: uuid.UUID) -> int:
 # --- 讀取方 ----------------------------------------------------------------------------
 
 
+class Paused(BaseException):  # noqa: N818  （不是錯誤：讀取方暫停）
+    """讀取方對這家公司暫停（例如公司唯讀）：`consume` 回滾這個事件的變更、不推進游標、不寫
+    `evt_consumer_failure`，換下一家公司；恢復之後從同一個事件接續。
+
+    繼承 `BaseException`（preflight R-4）：handler 裡 `except Exception` 記錄失敗的程式（例如
+    入帳的 `record_failure`）不會把它吞掉。"""
+
+
 @dataclass(frozen=True)
 class Consumer:
     name: str
@@ -216,21 +225,28 @@ def run_system(
 ) -> Any:
     """讀取方以系統身分執行命令（`pipeline.run_system`），公司固定是 `event.company_id`。
     子專案 3 到 6 的讀取方一律用這個函式，不直接呼叫 `pipeline.run_system`。
-    `settings` 用 handler 收到的設定（`register_consumer(..., with_settings=True)`）。"""
+    `settings` 用 handler 收到的設定（`register_consumer(..., with_settings=True)`）。
+    公司唯讀而命令沒有宣告 `allowed_when_read_only`（403 read_only）時拋 `Paused`。"""
     if settings is None:
         raise RuntimeError("以系統身分寫入需要設定：請以 with_settings=True 登記讀取方")
     from src.platform import pipeline
 
-    return pipeline.run_system(
-        engine,
-        settings,
-        company_id=event.company_id,
-        action=action,
-        handler=handler,
-        payload=payload,
-        key=key,
-        on_behalf_of_account_id=on_behalf_of_account_id,
-    )
+    try:
+        return pipeline.run_system(
+            engine,
+            settings,
+            company_id=event.company_id,
+            action=action,
+            handler=handler,
+            payload=payload,
+            key=key,
+            on_behalf_of_account_id=on_behalf_of_account_id,
+        )
+    except Exception as exc:
+        # 公司唯讀：停在這個事件，恢復可寫之後接續（計畫裁定 9）
+        if jobs.is_read_only(exc):
+            raise Paused() from None
+        raise
 
 
 def unregister_consumer(name: str) -> None:
@@ -327,8 +343,12 @@ def consume(
         companies = list(conn.execute(_PENDING_COMPANIES, {"n": name}).scalars())
     done = 0
     for company_id in companies:
-        while done < batch and _step(engine, consumer, company_id, settings):
-            done += 1
+        try:
+            while done < batch and _step(engine, consumer, company_id, settings):
+                done += 1
+        except Paused:
+            # 這家公司暫停（`_step` 已回滾、游標不動、不記失敗），換下一家
+            continue
         if done >= batch:
             break
     return done

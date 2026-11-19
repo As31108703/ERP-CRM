@@ -50,7 +50,7 @@ from src.modules.wallets.router import router as wallets_router
 from src.modules.workbench.router import router as workbench_router
 from src.modules.workspace.retention import start_scheduler
 from src.modules.workspace.router import router as workspace_router
-from src.platform import commands, jobs
+from src.platform import commands, jobs, limits
 from src.platform.instance import check_instance
 from src.platform.integrations import inbound
 
@@ -132,6 +132,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     check_auto_setup_defaults(settings.app)
     # 命令表（各 router 匯入時宣告）：缺少權限、正式模式有刪除命令時拒絕啟動
     commands.validate_all(settings)
+    # 依方案的掛鉤（API 金鑰數上限）以這次的設定登記（子專案 6）
+    limits.install(settings)
     # 引擎採延遲連線，建立 app 時不會連資料庫
     engine = make_engine(settings)
 

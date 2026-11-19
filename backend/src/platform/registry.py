@@ -79,6 +79,9 @@ class ModuleSpec:
     production_ready: bool = False
     # 正式模式開放的集合（路徑 `/api/v1/<模組>/<集合>`）；空的表示整個模組都開放
     production_collections: tuple[str, ...] = ()
+    # 模組的白話名稱（例如「製造」），給方案檢查的訊息（「製造模組包含在進階方案」）；
+    # 由模組自己宣告，不另外維護對照表
+    label: str = ""
 
 
 # 快照、一致性檢查與還原的固定執行順序，與模組匯入或登錄的先後無關：

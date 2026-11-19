@@ -14,6 +14,8 @@
   結束。續約執行緒每一輪也呼叫 `run_once(on_tick=...)`，工作程序以它在長工作期間持續寫心跳。租期過了
   仍是 `running` 的工作視為工作程序已中止：次數還沒用完的可以再被取走，用完的標為 `dead`
   （`last_error = "租期逾時"`），讓當掉工作程序的工作不會無限重試。
+- `JobContext.run_system` 遇到公司唯讀（403 read_only）時拋 `Deferred`：工作改回 `queued`、
+  1 小時後再試，不計執行次數（子專案 6，計畫裁定 9）。
 - 失敗依 `backoff` 重試（1、2、4…分鐘，上限 30 分鐘），第 `max_attempts` 次失敗標為 `dead`；
   `last_error` 先遮蔽密鑰再截斷到 512 字。
 - 模擬模式只執行宣告 `simulation=True` 的種類，也只排程這些種類。
@@ -55,6 +57,29 @@ LEASE_EXPIRED = "租期逾時"
 TICK_MAX = timedelta(seconds=30)
 # handler 結束後等續約執行緒停止的上限（秒）
 KEEPER_JOIN_TIMEOUT = 5.0
+
+
+# 公司唯讀（`limits`，403 read_only）時延後再試的間隔（計畫裁定 9）
+READ_ONLY_DEFER = timedelta(hours=1)
+
+
+class Deferred(BaseException):  # noqa: N818  （不是錯誤：工作稍後再試）
+    """工作暫時不能執行（例如公司唯讀）：`run_once` 把工作改回 `queued`、`run_after` 延後
+    `delay`，不計執行次數、不寫 `last_error`。
+
+    繼承 `BaseException`（preflight R-4）：handler 裡 `except Exception` 的重試或記錄失敗的
+    程式不會把它吞掉。"""
+
+    def __init__(self, delay: timedelta) -> None:
+        super().__init__(delay)
+        self.delay = delay
+
+
+def is_read_only(exc: BaseException) -> bool:
+    """命令因公司唯讀被擋（403 read_only）。"""
+    from src.core.problem import Problem
+
+    return isinstance(exc, Problem) and exc.status == 403 and exc.code == "read_only"
 
 
 class LeaseState:
@@ -124,21 +149,30 @@ class JobContext:
     ) -> Any:
         """以系統身分執行命令（`pipeline.run_system`），限定在這筆工作所屬的公司：
         `job.company_id` 有值而 `company_id` 不同時拋 RuntimeError。平台層工作
-        （`company_id` 為空，例如排程）可以指定任何公司。"""
+        （`company_id` 為空，例如排程）可以指定任何公司。
+
+        公司唯讀而命令沒有宣告 `allowed_when_read_only`（403 read_only）時拋 `Deferred`：
+        工作改回 `queued`、1 小時後再試，不計執行次數。"""
         if self.job.company_id is not None and company_id != self.job.company_id:
             raise RuntimeError("背景工作只能寫入它所屬的公司")
         from src.platform import pipeline
 
-        return pipeline.run_system(
-            self.engine,
-            self.settings,
-            company_id=company_id,
-            action=action,
-            handler=handler,
-            payload=payload,
-            key=key,
-            on_behalf_of_account_id=on_behalf_of_account_id,
-        )
+        try:
+            return pipeline.run_system(
+                self.engine,
+                self.settings,
+                company_id=company_id,
+                action=action,
+                handler=handler,
+                payload=payload,
+                key=key,
+                on_behalf_of_account_id=on_behalf_of_account_id,
+            )
+        except Exception as exc:
+            # 公司唯讀：工作延後 1 小時再試，不計失敗次數（計畫裁定 9）
+            if is_read_only(exc):
+                raise Deferred(READ_ONLY_DEFER) from None
+            raise
 
 
 JobHandler = Callable[[JobContext], None]
@@ -384,6 +418,25 @@ class _LeaseKeeper:
         self._thread.join(timeout=KEEPER_JOIN_TIMEOUT)
 
 
+def _defer(engine: Engine, job: JobRow, delay: timedelta, now: datetime) -> None:
+    """改回 `queued`、`run_after = now + delay`，退回這次取走時加的執行次數（preflight R-4）。"""
+    with Session(engine) as db:
+        db.execute(
+            text(
+                "UPDATE bg_job SET status = 'queued', run_after = :run_after, "
+                "attempts = attempts - 1, locked_by = NULL, locked_until = NULL "
+                "WHERE id = :id AND locked_by = :worker AND attempts = :attempts"
+            ),
+            {
+                "run_after": now + delay,
+                "id": job.id,
+                "worker": job.locked_by,
+                "attempts": job.attempts,
+            },
+        )
+        db.commit()
+
+
 def _finish(engine: Engine, job: JobRow, error: str | None, now: datetime) -> None:
     with Session(engine) as db:
         if error is None:
@@ -433,6 +486,10 @@ def run_once(
                     engine=engine, settings=settings, job=job, now=clock.utcnow(), lease=state
                 )
             )
+    except Deferred as deferred:
+        logger.info("背景工作 {}（{}）延後執行", job.id, job.kind)
+        _defer(engine, job, deferred.delay, clock.utcnow())
+        return 1
     except Exception as exc:
         error = redact.error_text(exc, settings)
         # 只記工作 id 與種類；錯誤內容已寫進 last_error（遮蔽過）

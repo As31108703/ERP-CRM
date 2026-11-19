@@ -24,5 +24,5 @@ def _restore(_db: Session, _workspace_id: str, _data: dict[str, Any]) -> None:
 
 
 registry.register_production(
-    ModuleSpec(MODULE, _snapshot, _restore, invariants=(), production_ready=True)
+    ModuleSpec(MODULE, _snapshot, _restore, invariants=(), production_ready=True, label="撥款報表")
 )

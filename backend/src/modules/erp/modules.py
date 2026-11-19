@@ -26,6 +26,15 @@ from src.platform import registry
 from src.platform.registry import ModuleSpec
 
 NAMES = ("inventory", "purchasing", "sales", "retail", "manufacturing", "accounting")
+# 各模組的白話名稱（`ModuleSpec.label`，方案檢查的訊息用）
+LABELS = {
+    "inventory": "庫存",
+    "purchasing": "採購",
+    "sales": "銷售",
+    "retail": "零售",
+    "manufacturing": "製造",
+    "accounting": "會計",
+}
 
 
 def _snapshot(_db: Session, _workspace_id: str) -> dict[str, Any]:
@@ -38,5 +47,7 @@ def _restore(_db: Session, _workspace_id: str, _data: dict[str, Any]) -> None:
 
 for _name in NAMES:
     registry.register_production(
-        ModuleSpec(_name, _snapshot, _restore, invariants=(), production_ready=True)
+        ModuleSpec(
+            _name, _snapshot, _restore, invariants=(), production_ready=True, label=LABELS[_name]
+        )
     )

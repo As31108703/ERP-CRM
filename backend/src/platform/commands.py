@@ -1,7 +1,8 @@
 """宣告式命令表：每個模組在載入時宣告自己的命令（action、權限、類型、是否只在模擬模式提供）。
 
 - 啟動時 `validate_all` 檢查：每個命令都要宣告權限；正式模式不能有 `delete` 類型的命令
-  （只在模擬模式提供的除外）。不通過就拒絕啟動。
+  （只在模擬模式提供的除外），符合 `limits.READ_ONLY_REQUIRED` 的命令必須
+  `allowed_when_read_only=True`。不通過就拒絕啟動。
 - 正式模式下，命令管線在 Origin、CSRF 與身分檢查之前呼叫 `require_available`：
   模擬專用的命令、未標記 `production_ready` 的模組、未開放的集合一律回 404
   `not_available_in_production`，不透露功能是否存在或需要什麼權限。
@@ -59,7 +60,7 @@ class Command:
     # 背景工作能否以系統身分執行（`pipeline.run_system`）；未宣告的命令系統一律 403
     allow_system: bool = False
     # 公司唯讀（例如訂閱到期）時仍可執行的命令（例如作廢已開出的發票、匯出資料）；
-    # 這裡只宣告，唯讀檢查由子專案 6 實作
+    # 唯讀檢查見 `limits.check_command`，必須放行的命令見 `limits.READ_ONLY_REQUIRED`
     allowed_when_read_only: bool = False
     # 保存期限的義務（例如個資遮蔽）：模組關閉時也要執行，`pipeline.run_system` 不檢查模組閘
     # （其餘步驟照舊：公司列鎖、收據、history、一致性檢查、稽核）。只能用在 `allow_system` 的
@@ -142,6 +143,11 @@ def validate_all(settings: Settings) -> None:
             errors.append(f"{module} 的命令 {cmd.action} 是刪除類型，正式模式不提供刪除")
         if cmd.action in _PRODUCTION_ACTIONS and not cmd.label:
             errors.append(f"{module} 的命令 {cmd.action} 是正式版命令，沒有宣告 label")
+    if production:
+        # 唯讀時必須放行的命令（子專案 6，`limits.READ_ONLY_REQUIRED`）
+        from src.platform import limits
+
+        errors.extend(limits.validate_read_only(all_commands()))
     if errors:
         raise ValueError("命令表檢查失敗：" + "；".join(errors))
 

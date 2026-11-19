@@ -183,7 +183,14 @@ def register_kind(k: ImportKind) -> None:
     commands.register_production(
         k.module,
         *(
-            Command(action(k.kind, verb), k.permission, kind, label=f"{prefix}：{k.label}")  # type: ignore[arg-type]
+            Command(
+                action(k.kind, verb),
+                k.permission,
+                kind,  # type: ignore[arg-type]
+                label=f"{prefix}：{k.label}",
+                # 重新檢查不寫業務資料，唯讀時放行（子專案 6，`limits.READ_ONLY_REQUIRED`）
+                allowed_when_read_only=verb == "recheck",
+            )
             for verb, (kind, prefix) in VERBS.items()
         ),
     )

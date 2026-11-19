@@ -29,7 +29,7 @@ from src.config.settings import (
 )
 from src.core import clock, logs
 from src.core.db import make_engine
-from src.platform import events, jobs, redact
+from src.platform import events, jobs, limits, redact
 from src.platform.instance import check_instance
 
 POLL_SECONDS = 5.0
@@ -132,6 +132,8 @@ def main() -> None:
     check_integrations(settings.app, settings.integrations)
     for warning in integration_warnings(settings):
         logger.warning(warning)
+    # 與 create_app 相同：依方案的掛鉤以這次的設定登記
+    limits.install(settings)
     engine = make_engine(settings)
     stop = threading.Event()
 
