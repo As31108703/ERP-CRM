@@ -1,0 +1,468 @@
+"""訂閱（`billing_subscription`，細部設計 §5.5.2）：試用、方案限制來源、選擇方案與狀態轉換規則。
+
+**啟用條件（preflight R-6）**：只有雲端正式模式、而且設定了 `APP__BILLING__OPERATOR_COMPANY_ID`
+時才啟用（`billing_active`）。沒有啟用時新公司不建立訂閱列、`limits_for` 回 None，地基與
+子專案 2–5 的行為不變。營運公司自己永遠回 None（不會進入試用或唯讀）。
+
+- 試用：建立公司的掛鉤 `"billing.trial"`（只在啟用時執行）寫入 `trialing`、`plan_code="trial"`、
+  `trial_ends_at = 建立時間 + 30 天`，`created_by` 是建立公司的帳號（建立當下唯一的成員，R-7）。
+- 建立前檢查 `check_trial_quota`：同一個帳號建立、仍在試用中的公司已有 3 家時 409 trial_limit。
+- `limits_for`：方案限制來源（`limits.register_source("cloud", …)`）。管線每個正式模式的讀取與
+  寫入都會呼叫（同一個請求內由 `limits.resolve` 快取），所以只做一次查詢（訂閱 JOIN 方案）。
+- `choose_plan`：試用、唯讀、停用中選方案時立即排入開帳單（Task 9 的平台工作
+  `billing.issue_bill`，R-21）；付費中或逾期時寫 `pending_*`，下一期生效。
+- `step`：每日排程（`tick.py`）的狀態轉換規則（細部設計 §5.5.2 的圖），一次轉換一步。
+- `register_paid_check`：「下一期的帳單已付」的查詢（Task 9 依 `billing_bill` 登記）；沒有登記時
+  一律視為未付。
+"""
+
+import calendar
+import uuid
+from collections.abc import Callable
+from datetime import date, datetime, timedelta
+from typing import Any
+
+from sqlalchemy import text
+from sqlmodel import Session
+
+from src.config.settings import Settings
+from src.core import clock
+from src.core.problem import Problem, ensure
+from src.modules.billing import plans
+from src.modules.billing.entity import (
+    ACTIVE,
+    CANCELLED,
+    CLOSED,
+    CYCLES,
+    MONTHLY,
+    PAST_DUE,
+    READ_ONLY,
+    READ_ONLY_STATUSES,
+    SUSPENDED,
+    TRIALING,
+    YEARLY,
+    SubscriptionRow,
+)
+from src.modules.company import hooks
+from src.platform import commands, jobs, limits
+from src.platform.commands import Command
+from src.platform.context import CommandContext, WorkspaceRow
+
+TRIAL_DAYS = 30
+GRACE_DAYS = 14
+CANCELLED_READ_ONLY_DAYS = 90
+MAX_TRIALS_PER_ACCOUNT = 3
+
+HOOK_NAME = "billing.trial"
+PRECHECK_NAME = "billing.trial_quota"
+MODULE = "billing"
+MANAGE = "billing:manage"
+CHOOSE_PLAN = "billing.choose_plan"
+CANCEL = "billing.cancel"
+RESUME = "billing.resume"
+STATUS_CHANGE = "billing.status_change"
+# Task 9 的開帳單工作（平台工作，`company_id` 為空；R-21）
+ISSUE_BILL = "billing.issue_bill"
+EXTRA_SEATS_MAX = 1000
+
+TRIAL_LIMIT_MESSAGE = "每個帳號同時最多 3 家試用中的公司。請先為其中一家選擇方案，或停止不用的試用"
+
+commands.register_production(
+    MODULE,
+    Command(
+        CHOOSE_PLAN,
+        MANAGE,
+        "update",
+        label="選擇方案",
+        cloud_only=True,
+        allowed_when_read_only=True,
+    ),
+    # 停止與恢復訂閱的實作在 Task 10；唯讀時也要能停止或恢復（`limits.READ_ONLY_REQUIRED`）
+    Command(
+        CANCEL, MANAGE, "update", label="停止訂閱", cloud_only=True, allowed_when_read_only=True
+    ),
+    Command(
+        RESUME, MANAGE, "update", label="恢復訂閱", cloud_only=True, allowed_when_read_only=True
+    ),
+    # 每日排程的狀態轉換，以系統身分在該公司留一筆稽核紀錄
+    Command(
+        STATUS_CHANGE,
+        MANAGE,
+        "system",
+        label="方案狀態變更",
+        cloud_only=True,
+        allow_system=True,
+        allowed_when_read_only=True,
+    ),
+)
+
+
+# --- 啟用條件 --------------------------------------------------------------------------
+
+
+def billing_active(settings: Settings) -> bool:
+    """雲端正式模式而且設定了營運公司（preflight R-6）。"""
+    return (
+        settings.app.mode == "production"
+        and settings.app.deployment == "cloud"
+        and settings.app.billing.operator_company_id is not None
+    )
+
+
+def is_operator(settings: Settings, company_id: uuid.UUID) -> bool:
+    return settings.app.billing.operator_company_id == company_id
+
+
+# --- 試用 ------------------------------------------------------------------------------
+
+_CREATOR = text(
+    "SELECT account_id FROM membership WHERE company_id = :c ORDER BY joined_at LIMIT 1"
+)
+
+
+def _start_trial(db: Session, company: WorkspaceRow, now: datetime) -> None:
+    """建立公司的掛鉤：開始 30 天試用。建立者是建立當下唯一的成員（R-7）。"""
+    creator = db.execute(_CREATOR, {"c": company.id}).scalar()
+    db.add(
+        SubscriptionRow(
+            company_id=company.id,
+            plan_code=plans.TRIAL,
+            cycle=MONTHLY,
+            status=TRIALING,
+            created_by=creator,
+            trial_ends_at=now + timedelta(days=TRIAL_DAYS),
+            updated_at=now,
+        )
+    )
+
+
+# 同一個帳號並行建立公司時依序檢查（交易鎖，與自架版單一公司的鎖不同號）
+_TRIAL_QUOTA_LOCK = 7312
+_TRIALS_OF = text(
+    "SELECT count(*) FROM billing_subscription WHERE created_by = :a AND status = 'trialing'"
+)
+
+
+def check_trial_quota(db: Session, account_id: uuid.UUID) -> None:
+    """帳號建立、仍在試用中的公司已有 3 家時 409 trial_limit。"""
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(:k, hashtext(:a))"),
+        {"k": _TRIAL_QUOTA_LOCK, "a": str(account_id)},
+    )
+    count = int(db.execute(_TRIALS_OF, {"a": account_id}).scalar_one())
+    if count >= MAX_TRIALS_PER_ACCOUNT:
+        raise Problem(409, "trial_limit", TRIAL_LIMIT_MESSAGE)
+
+
+def _trial_precheck(db: Session, settings: Settings, account_id: uuid.UUID) -> None:
+    if billing_active(settings):
+        check_trial_quota(db, account_id)
+
+
+hooks.register(HOOK_NAME, _start_trial, applies=billing_active)
+hooks.register_precheck(PRECHECK_NAME, _trial_precheck)
+
+
+# --- 限制來源 --------------------------------------------------------------------------
+
+_LIMITS = text(
+    "SELECT s.status, s.read_only_reason, s.extra_seats, p.seats, p.record_limit, "
+    "p.rate_limit_per_minute, p.modules, p.api_keys "
+    "FROM billing_subscription s JOIN billing_plan p ON p.code = s.plan_code "
+    "WHERE s.company_id = :c"
+)
+# 不能寫入的狀態 → 唯讀原因（`read_only` 取欄位值）
+_STATUS_REASON = {CANCELLED: "cancelled", SUSPENDED: "suspended", CLOSED: "cancelled"}
+
+
+def read_only_reason(status: str, stored: str | None) -> str | None:
+    if status not in READ_ONLY_STATUSES:
+        return None
+    if status == READ_ONLY:
+        return stored
+    return _STATUS_REASON[status]
+
+
+def limits_for(
+    db: Session, settings: Settings, company_id: uuid.UUID, _now: datetime
+) -> limits.Limits | None:
+    """公司目前的方案限制；沒有啟用、營運公司或沒有訂閱列時 None（沿用地基設定）。"""
+    if not billing_active(settings) or is_operator(settings, company_id):
+        return None
+    row = db.execute(_LIMITS, {"c": company_id}).first()
+    if row is None:
+        return None
+    return limits.Limits(
+        write_allowed=row.status not in READ_ONLY_STATUSES,
+        read_only_reason=read_only_reason(row.status, row.read_only_reason),
+        seats=row.seats + row.extra_seats if row.seats is not None else None,
+        record_limit=row.record_limit,
+        rate_limit_per_minute=row.rate_limit_per_minute,
+        modules=frozenset(row.modules),
+        api_keys=row.api_keys,
+    )
+
+
+def taipei_date(value: datetime) -> date:
+    return value.astimezone(clock.TAIPEI).date()
+
+
+def days_until(deadline: datetime, now: datetime) -> int:
+    """距離期限還有幾天，以台北的日曆日計算（期限當天是 0、前一天是 1）。每日排程在台北 02:00
+    執行，期限、提醒信與畫面的剩餘天數都以日期比較，不受建立公司的時刻影響。"""
+    return (taipei_date(deadline) - taipei_date(now)).days
+
+
+def reached(deadline: datetime | None, now: datetime) -> bool:
+    """已到期限的台北日期（期限當天的排程就轉換）。"""
+    return deadline is not None and days_until(deadline, now) <= 0
+
+
+def _days_until(deadline: datetime | None, now: datetime) -> int | None:
+    if deadline is None:
+        return None
+    return max(0, days_until(deadline, now))
+
+
+def describe(
+    db: Session, settings: Settings, company_id: uuid.UUID, now: datetime, found: limits.Limits
+) -> limits.Description | None:
+    """`GET /api/v1/limits` 的訊息、剩餘天數與方案名稱（`limits.register_describer`）。"""
+    if not billing_active(settings) or is_operator(settings, company_id):
+        return None
+    row = db.get(SubscriptionRow, company_id)
+    if row is None:
+        return None
+    plan = plans.get(db, row.plan_code)
+    plan_name = plan.name if plan is not None else None
+    if not found.write_allowed:
+        deadline = row.purge_after if row.status in (READ_ONLY, CANCELLED) else None
+        message = limits.read_only_message(found.read_only_reason)
+        return limits.Description(message, _days_until(deadline, now), plan_name)
+    if row.status == TRIALING:
+        days = _days_until(row.trial_ends_at, now)
+        message = f"試用期還有 {days} 天。到期後只能查詢與匯出，請老闆到『方案與帳單』選擇方案"
+        return limits.Description(message, days, plan_name)
+    if row.status == PAST_DUE:
+        days = _days_until(row.grace_ends_at, now)
+        message = f"帳單已逾期，{days} 天後只能查詢與匯出。請老闆到『方案與帳單』查看帳單"
+        return limits.Description(message, days, plan_name)
+    if row.cancel_requested_at is not None:
+        days = _days_until(row.current_period_end, now)
+        message = (
+            f"已申請停止訂閱，{days} 天後只能查詢與匯出。要繼續使用請老闆到『方案與帳單』恢復訂閱"
+        )
+        return limits.Description(message, days, plan_name)
+    return limits.Description(None, None, plan_name)
+
+
+# --- 選擇方案 --------------------------------------------------------------------------
+
+
+# 訂閱未啟用時建立的公司，補上與 migration 回填相同的訂閱（計畫裁定 12；不會事後變成試用）
+BACKFILL_PLAN = "standard"
+_BACKFILL = text(
+    "INSERT INTO billing_subscription (company_id, plan_code, cycle, status, "
+    "current_period_start, current_period_end, updated_at) "
+    "SELECT w.id, :plan, 'yearly', 'active', :now, :end, :now FROM workspace w "
+    "WHERE w.tax_id IS NOT NULL AND w.archived_at IS NULL AND NOT EXISTS "
+    "(SELECT 1 FROM billing_subscription s WHERE s.company_id = w.id) "
+    "ON CONFLICT (company_id) DO NOTHING RETURNING company_id"
+)
+
+
+def backfill_missing(db: Session, now: datetime) -> list[uuid.UUID]:
+    """為沒有訂閱列的公司（未封存）補上標準方案、年繳、付費中的訂閱，回傳補上的公司。"""
+    rows = db.execute(_BACKFILL, {"plan": BACKFILL_PLAN, "now": now, "end": add_cycle(now, YEARLY)})
+    return sorted(rows.scalars())
+
+
+def lock(db: Session, company_id: uuid.UUID) -> SubscriptionRow | None:
+    return db.get(SubscriptionRow, company_id, with_for_update=True, populate_existing=True)
+
+
+def no_subscription() -> Problem:
+    return Problem(409, "subscription_status", "這家公司沒有訂閱資料，請聯絡客服")
+
+
+def _parse_choice(plan_code: object, cycle: object, extra_seats: object) -> tuple[str, str, int]:
+    ensure(isinstance(plan_code, str), 422, "payload_invalid", "請選擇方案")
+    ensure(cycle in CYCLES, 422, "payload_invalid", "請選擇月繳或年繳")
+    ensure(
+        isinstance(extra_seats, int)
+        and not isinstance(extra_seats, bool)
+        and 0 <= extra_seats <= EXTRA_SEATS_MAX,
+        422,
+        "payload_invalid",
+        f"加購人數需為 0 到 {EXTRA_SEATS_MAX} 的整數",
+    )
+    return plan_code, cycle, extra_seats  # type: ignore[return-value]
+
+
+def choose_plan(ctx: CommandContext, plan_code: object, cycle: object, extra_seats: object) -> str:
+    """命令 `billing.choose_plan`（唯讀時也可以執行）。"""
+    code, chosen_cycle, seats = _parse_choice(plan_code, cycle, extra_seats)
+    company_id = ctx.require_workspace().id
+    row = lock(ctx.db, company_id)
+    if row is None:
+        raise no_subscription()
+    plan = plans.get(ctx.db, code)
+    if plan is None or not plan.active or plan.code == plans.TRIAL:
+        raise Problem(422, "payload_invalid", "沒有這個方案，請重新選擇")
+    if row.status in (SUSPENDED, CLOSED):
+        raise Problem(409, "subscription_status", "這家公司目前暫停使用，不能變更方案。請聯絡客服")
+    if plan.seats is not None:
+        used = limits.seats_used(ctx.db, company_id)
+        allowed = plan.seats + seats
+        if used > allowed:
+            raise Problem(
+                409,
+                "plan_seats_below_usage",
+                f"目前有 {used} 位成員（記帳士不佔名額），{plan.name}加上加購最多 {allowed} 人。"
+                "請先移除成員，或增加加購人數",
+                detail={"used": used, "seats": allowed},
+            )
+    row.pending_plan_code = plan.code
+    row.pending_cycle = chosen_cycle
+    row.pending_extra_seats = seats
+    row.row_version += 1
+    row.updated_at = ctx.now
+    ctx.db.add(row)
+    ctx.db.flush()
+    if row.status in (TRIALING, READ_ONLY, CANCELLED):
+        # 立即開帳單（Task 9）：平台工作，不屬於任何公司（R-21）
+        jobs.insert_job(
+            ctx.db,
+            ISSUE_BILL,
+            {"company_id": str(company_id), "reason": "choose_plan"},
+            company_id=None,
+            dedup_key=f"{ISSUE_BILL}:{company_id}:{row.row_version}",
+            now=ctx.now,
+        )
+    return str(company_id)
+
+
+# --- 狀態轉換 --------------------------------------------------------------------------
+
+PaidCheck = Callable[[Session, uuid.UUID, datetime], bool]
+_PAID_CHECK: list[PaidCheck] = []
+
+
+def register_paid_check(fn: PaidCheck) -> None:
+    """登記「從 `period_start` 開始的那一期帳單已付」的查詢（Task 9）；再次登記時取代。"""
+    _PAID_CHECK[:] = [fn]
+
+
+def unregister_paid_check() -> None:
+    _PAID_CHECK.clear()
+
+
+def next_period_paid(db: Session, company_id: uuid.UUID, period_start: datetime) -> bool:
+    return bool(_PAID_CHECK) and _PAID_CHECK[0](db, company_id, period_start)
+
+
+def add_cycle(start: datetime, cycle: str, anchor_day: int | None = None) -> datetime:
+    """加一期（月繳加一個月、年繳加一年），以台北的日曆計算、保留台北的時刻。`anchor_day` 是
+    計費的日子（例如 31）：對不到的月份取該月最後一天，下一期再回到 `anchor_day`
+    （01-31 → 02-28 → 03-31）；沒有給時用 `start` 在台北的日子。"""
+    local = start.astimezone(clock.TAIPEI)
+    months = 12 if cycle == YEARLY else 1
+    total = local.month - 1 + months
+    year, month = local.year + total // 12, total % 12 + 1
+    day = min(anchor_day or local.day, calendar.monthrange(year, month)[1])
+    return local.replace(year=year, month=month, day=day).astimezone(start.tzinfo)
+
+
+def anchor_day(start: datetime | None, end: datetime) -> int:
+    """本期的計費日：本期開始與結束在台北的日子取大者（被月底截短的一端較小，例如
+    01-31 → 02-28 的計費日是 31）。"""
+    days = [taipei_date(end).day]
+    if start is not None:
+        days.append(taipei_date(start).day)
+    return max(days)
+
+
+RENEWED = "renewed"
+
+
+def step(db: Session, row: SubscriptionRow, now: datetime) -> tuple[str, str] | None:
+    """依 `now` 做一步狀態轉換（直接改 `row`），回傳 `(原狀態, 新狀態)`；換期時新狀態是
+    `"renewed"`。沒有可做的轉換時 None。刪除（`billing.purge`）不在這裡，由排程依 `purge_after`
+    排入。"""
+    before = row.status
+    if row.status == TRIALING and reached(row.trial_ends_at, now):
+        assert row.trial_ends_at is not None
+        row.status = READ_ONLY
+        row.read_only_reason = "trial_expired"
+        row.purge_after = row.trial_ends_at + timedelta(days=CANCELLED_READ_ONLY_DAYS)
+        return before, row.status
+    end = row.current_period_end
+    if row.status == ACTIVE and end is not None and reached(end, now):
+        if row.cancel_requested_at is not None:
+            row.status = CANCELLED
+            row.read_only_reason = "cancelled"
+            row.read_only_until = end + timedelta(days=CANCELLED_READ_ONLY_DAYS)
+            row.purge_after = row.read_only_until
+            return before, row.status
+        if next_period_paid(db, row.company_id, end):
+            cycle = row.pending_cycle or row.cycle
+            row.plan_code = row.pending_plan_code or row.plan_code
+            row.cycle = cycle
+            if row.pending_extra_seats is not None:
+                row.extra_seats = row.pending_extra_seats
+            row.pending_plan_code = row.pending_cycle = None
+            row.pending_extra_seats = None
+            anchor = anchor_day(row.current_period_start, end)
+            row.current_period_start = end
+            row.current_period_end = add_cycle(end, cycle, anchor)
+            return before, RENEWED
+        row.status = PAST_DUE
+        row.grace_ends_at = end + timedelta(days=GRACE_DAYS)
+        return before, row.status
+    if row.status == PAST_DUE and reached(row.grace_ends_at, now):
+        row.status = READ_ONLY
+        row.read_only_reason = "past_due"
+        return before, row.status
+    return None
+
+
+# 一次排程最多連續轉換幾步（例如排程停了幾天：付費中 → 逾期 → 唯讀）
+MAX_STEPS = 6
+
+
+def advance(db: Session, row: SubscriptionRow, now: datetime) -> list[tuple[str, str]]:
+    """連續做到沒有可做的轉換為止，回傳每一步。"""
+    done: list[tuple[str, str]] = []
+    for _ in range(MAX_STEPS):
+        moved = step(db, row, now)
+        if moved is None:
+            break
+        done.append(moved)
+    if done:
+        row.row_version += 1
+        row.updated_at = now
+    return done
+
+
+def subscription_out(row: SubscriptionRow) -> dict[str, Any]:
+    def ts(value: datetime | None) -> str | None:
+        return clock.iso(value) if value is not None else None
+
+    return {
+        "plan_code": row.plan_code,
+        "cycle": row.cycle,
+        "extra_seats": row.extra_seats,
+        "status": row.status,
+        "read_only_reason": read_only_reason(row.status, row.read_only_reason),
+        "trial_ends_at": ts(row.trial_ends_at),
+        "current_period_start": ts(row.current_period_start),
+        "current_period_end": ts(row.current_period_end),
+        "grace_ends_at": ts(row.grace_ends_at),
+        "cancel_requested_at": ts(row.cancel_requested_at),
+        "read_only_until": ts(row.read_only_until),
+        "purge_after": ts(row.purge_after),
+        "pending_plan_code": row.pending_plan_code,
+        "pending_cycle": row.pending_cycle,
+        "pending_extra_seats": row.pending_extra_seats,
+        "row_version": row.row_version,
+    }

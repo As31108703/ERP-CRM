@@ -96,8 +96,21 @@ RATE_WINDOW = timedelta(seconds=60)
 Source = Callable[[Session, Settings, uuid.UUID, datetime], Limits | None]
 PlanLookup = Callable[[Session, str], str | None]
 
+
+@dataclass(frozen=True)
+class Description:
+    """`GET /api/v1/limits` 給畫面的說明（由部署的來源登記，preflight R-42）。"""
+
+    message: str | None  # 橫幅文字；None 時畫面不顯示
+    days_left: int | None  # 距離下一個期限（試用到期、轉唯讀、刪除）的天數
+    plan_name: str | None
+
+
+Describer = Callable[[Session, Settings, uuid.UUID, datetime, Limits], Description | None]
+
 _SOURCES: dict[str, Source] = {}
 _PLAN_LOOKUP: list[PlanLookup] = []
+_DESCRIBERS: dict[str, Describer] = {}
 
 
 def register_source(deployment: Deployment, fn: Source) -> None:
@@ -116,6 +129,27 @@ def register_plan_lookup(fn: PlanLookup) -> None:
 
 def unregister_plan_lookup() -> None:
     _PLAN_LOOKUP.clear()
+
+
+def register_describer(deployment: Deployment, fn: Describer) -> None:
+    """登記部署的說明（訊息、剩餘天數、方案名稱）：雲端版是 `billing`，自架版是授權（Task 15）。"""
+    _DESCRIBERS[deployment] = fn
+
+
+def unregister_describer(deployment: Deployment) -> None:
+    _DESCRIBERS.pop(deployment, None)
+
+
+def describe(
+    db: Session, settings: Settings, company_id: uuid.UUID, now: datetime, found: Limits
+) -> Description:
+    """公司目前限制的說明；沒有登記或回傳 None 時只依 `found` 給唯讀訊息。"""
+    fn = _DESCRIBERS.get(settings.app.deployment)
+    described = fn(db, settings, company_id, now, found) if fn is not None else None
+    if described is not None:
+        return described
+    message = None if found.write_allowed else read_only_message(found.read_only_reason)
+    return Description(message=message, days_left=None, plan_name=None)
 
 
 def defaults(settings: Settings) -> Limits:
@@ -179,14 +213,18 @@ def sourced(ctx: CommandContext) -> bool:
 # --- 命令檢查 --------------------------------------------------------------------------
 
 
+def _reason_key(reason: str | None) -> ReadOnlyReason:
+    return reason if reason in READ_ONLY_MESSAGES else "suspended"  # type: ignore[return-value]
+
+
+def read_only_message(reason: str | None) -> str:
+    """唯讀原因的白話訊息（不認得的原因用「暫停使用」）。"""
+    return READ_ONLY_MESSAGES[_reason_key(reason)]
+
+
 def read_only_problem(reason: str | None) -> Problem:
-    key = reason if reason in READ_ONLY_MESSAGES else "suspended"
-    return Problem(
-        403,
-        "read_only",
-        READ_ONLY_MESSAGES[key],  # type: ignore[index]
-        detail={"reason": key},
-    )
+    key = _reason_key(reason)
+    return Problem(403, "read_only", READ_ONLY_MESSAGES[key], detail={"reason": key})
 
 
 def _plan_module_message(db: Session, module: str) -> str:

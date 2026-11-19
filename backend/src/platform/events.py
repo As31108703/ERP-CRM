@@ -19,7 +19,8 @@ TRUNCATE）。寫入只有一個入口 `emit`，必須在正式模式的命令�
 `events.consume:{name}`。`consume` 逐公司、逐事件在自己的交易內呼叫 handler 並推進游標
 `evt_consumer_cursor`；handler 失敗時只回滾該事件的變更，寫一筆 `evt_consumer_failure`
 （錯誤先遮蔽密鑰再截斷到 512 字）並照樣推進游標，不卡住後面的事件。handler 拋 `Paused`
-（`events.run_system` 遇到公司唯讀）時該公司停在這個事件、不推進游標、不記失敗。游標列以
+（`events.run_system` 遇到公司唯讀或方案不含命令的模組）時該公司停在這個事件、不推進游標、
+不記失敗。游標列以
 `FOR UPDATE SKIP LOCKED` 鎖住，多個工作程序同時處理同一個讀取方也不會重複處理。
 """
 
@@ -226,7 +227,8 @@ def run_system(
     """讀取方以系統身分執行命令（`pipeline.run_system`），公司固定是 `event.company_id`。
     子專案 3 到 6 的讀取方一律用這個函式，不直接呼叫 `pipeline.run_system`。
     `settings` 用 handler 收到的設定（`register_consumer(..., with_settings=True)`）。
-    公司唯讀而命令沒有宣告 `allowed_when_read_only`（403 read_only）時拋 `Paused`。"""
+    公司唯讀而命令沒有宣告 `allowed_when_read_only`（403 read_only），或方案不含命令的模組
+    （403 plan_module）時拋 `Paused`。"""
     if settings is None:
         raise RuntimeError("以系統身分寫入需要設定：請以 with_settings=True 登記讀取方")
     from src.platform import pipeline
@@ -243,8 +245,9 @@ def run_system(
             on_behalf_of_account_id=on_behalf_of_account_id,
         )
     except Exception as exc:
-        # 公司唯讀：停在這個事件，恢復可寫之後接續（計畫裁定 9）
-        if jobs.is_read_only(exc):
+        # 公司唯讀，或降級後方案不含命令的模組（例如自動入帳 `posting.post_event`）：停在這個
+        # 事件，恢復可寫或升級之後接續，不跳過事件（計畫裁定 9、子專案 6 Task 8）
+        if jobs.is_plan_blocked(exc):
             raise Paused() from None
         raise
 

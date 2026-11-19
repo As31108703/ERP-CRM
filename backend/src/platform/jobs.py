@@ -14,8 +14,9 @@
   結束。續約執行緒每一輪也呼叫 `run_once(on_tick=...)`，工作程序以它在長工作期間持續寫心跳。租期過了
   仍是 `running` 的工作視為工作程序已中止：次數還沒用完的可以再被取走，用完的標為 `dead`
   （`last_error = "租期逾時"`），讓當掉工作程序的工作不會無限重試。
-- `JobContext.run_system` 遇到公司唯讀（403 read_only）時拋 `Deferred`：工作改回 `queued`、
-  1 小時後再試，不計執行次數（子專案 6，計畫裁定 9）。
+- `JobContext.run_system` 遇到公司唯讀（403 read_only）或降級後方案不含命令的模組
+  （403 plan_module）時拋 `Deferred`：工作改回 `queued`、1 小時後再試，不計執行次數
+  （子專案 6，計畫裁定 9）。
 - 失敗依 `backoff` 重試（1、2、4…分鐘，上限 30 分鐘），第 `max_attempts` 次失敗標為 `dead`；
   `last_error` 先遮蔽密鑰再截斷到 512 字。
 - 模擬模式只執行宣告 `simulation=True` 的種類，也只排程這些種類。
@@ -80,6 +81,17 @@ def is_read_only(exc: BaseException) -> bool:
     from src.core.problem import Problem
 
     return isinstance(exc, Problem) and exc.status == 403 and exc.code == "read_only"
+
+
+def is_plan_blocked(exc: BaseException) -> bool:
+    """命令因公司的方案狀態暫時不能執行：唯讀（403 read_only），或降級後方案不含命令的模組
+    （403 plan_module）。兩者都在公司付費或升級後恢復，背景工作與事件讀取方因此暫停而不是失敗
+    （子專案 6 Task 8：降級後寫入已移除模組的背景工作不能變成 dead，事件也不能被跳過）。"""
+    from src.core.problem import Problem
+
+    return (
+        isinstance(exc, Problem) and exc.status == 403 and exc.code in ("read_only", "plan_module")
+    )
 
 
 class LeaseState:
@@ -151,9 +163,9 @@ class JobContext:
         `job.company_id` 有值而 `company_id` 不同時拋 RuntimeError。平台層工作
         （`company_id` 為空，例如排程）可以指定任何公司。
 
-        公司唯讀而命令沒有宣告 `allowed_when_read_only`（403 read_only）時：公司的工作拋
-        `Deferred`（改回 `queued`、1 小時後再試，不計執行次數）；平台層工作照樣拋出 403，
-        由工作自己的逐公司錯誤處理略過那家公司。"""
+        公司唯讀而命令沒有宣告 `allowed_when_read_only`（403 read_only），或方案不含命令的模組
+        （403 plan_module）時：公司的工作拋 `Deferred`（改回 `queued`、1 小時後再試，不計執行
+        次數）；平台層工作照樣拋出 403，由工作自己的逐公司錯誤處理略過那家公司。"""
         if self.job.company_id is not None and company_id != self.job.company_id:
             raise RuntimeError("背景工作只能寫入它所屬的公司")
         from src.platform import pipeline
@@ -170,11 +182,12 @@ class JobContext:
                 on_behalf_of_account_id=on_behalf_of_account_id,
             )
         except Exception as exc:
-            # 公司唯讀：公司的工作延後 1 小時再試，不計失敗次數（計畫裁定 9）。平台層工作
+            # 公司唯讀或降級後方案不含命令的模組：公司的工作延後 1 小時再試，不計失敗次數
+            # （計畫裁定 9；降級的工作不會用完次數變成 dead，升級後接續）。平台層工作
             # （`company_id` 為空，例如每日定期傳票、通路輪詢）逐公司處理，照樣拋出原本的 403，
             # 讓它們的逐公司錯誤處理略過這家公司、繼續處理其他公司（延後整個工作會擋住後面的
             # 公司，每個排程時間也會再堆一筆延後的工作）
-            if is_read_only(exc) and self.job.company_id is not None:
+            if is_plan_blocked(exc) and self.job.company_id is not None:
                 raise Deferred(READ_ONLY_DEFER) from None
             raise
 
