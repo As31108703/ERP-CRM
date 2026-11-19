@@ -42,6 +42,7 @@ from src.modules.inventory.router import router as inventory_router
 from src.modules.learning.router import router as learning_router
 from src.modules.logistics.map_sessions import map_router as cvs_map_router
 from src.modules.manufacturing.router import router as manufacturing_router
+from src.modules.migration.router import router as migration_router
 from src.modules.projects.router import router as projects_router
 from src.modules.reports.router import router as reports_router
 from src.modules.sales.router import router as sales_router
@@ -183,6 +184,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.include_router(inbound.router)
         # 綠界電子地圖的選店網址（一次性權杖，不需要登入；`/api/hooks/cvs-map/…`）
         app.include_router(cvs_map_router)
+        # 從舊系統搬資料（子專案 6 §5.3）：平台功能，只在正式模式提供
+        app.include_router(migration_router)
     # 開放 API（子專案 5，API 金鑰身分）：自己的子應用，兩種模式都掛（模擬模式是沙盒）；
     # 子應用有自己的 state 與錯誤處理器（裁定 R-22），安全標頭 middleware 照樣套用
     app.mount(OPEN_API_PREFIX, create_open_api(settings, engine))
