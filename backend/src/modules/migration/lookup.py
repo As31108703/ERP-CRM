@@ -17,7 +17,9 @@
 - `members_by_key(db, company_id, member_nos, phones)`：會員編號（`normalize_code`）與手機
   （只留數字）。
 - `pending_item_codes(db, company_id, now)`：本公司還沒確認（`checked`／`needs_mapping`／
-  `committing`，未過期）的商品搬遷批次裡的商品編號（`normalize_code`）。
+  `committing`，未過期）的商品搬遷批次裡會寫入的列（沒有略過、不是 error）的商品編號
+  （`normalize_code`）。
+- `lot_expiries(db, company_id, item_ids)`：既有批號（商品 id, `lot_no_key`）→ 有效期限。
 - `posted_opening_keys(db, company_id, item_ids)`：已過帳的庫存期初開帳單明細的
   （倉庫 id, 商品 id, `normalize_code(批號)` 或 None）。
 - `opening_item_keys(db, company_id, side, party_ids)`：期初未沖項目的
@@ -27,7 +29,7 @@
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 
 from sqlalchemy import select
 from sqlmodel import Session
@@ -39,7 +41,7 @@ from src.modules.erp.accounting.voucher.entity import OpenItemRow
 from src.modules.erp.common import docs
 from src.modules.erp.inventory.codes import normalize_barcode, normalize_code
 from src.modules.erp.inventory.entity import ItemRow, WarehouseRow
-from src.modules.erp.inventory.ledger_entity import OpeningLineRow, OpeningRow
+from src.modules.erp.inventory.ledger_entity import LotRow, OpeningLineRow, OpeningRow
 from src.modules.erp.parties import api as parties_api
 from src.modules.erp.parties.entity import BankAccountRow, ProfileRow
 from src.modules.erp.parties.service import contact_keys
@@ -236,6 +238,9 @@ def pending_item_codes(db: Session, company_id: uuid.UUID, now: datetime) -> set
         select(ImpRowRow.values["code"].astext)
         .join(ImpBatchRow, ImpBatchRow.id == ImpRowRow.batch_id)  # type: ignore[arg-type]
         .where(
+            # 只算會寫入的列：略過的與 error 的列不會匯入（`level` 為 null 是還沒預檢的列）
+            ImpRowRow.skipped.is_(False),  # type: ignore[attr-defined]
+            ImpRowRow.level.is_distinct_from("error"),  # type: ignore[union-attr]
             ImpBatchRow.company_id == company_id,
             ImpBatchRow.kind == ITEM_KIND,
             ImpBatchRow.status.in_(PENDING_ITEM_STATUSES),  # type: ignore[attr-defined]
@@ -293,3 +298,16 @@ def opening_item_keys(
         for party_id, doc_no in db.execute(stmt)
         if party_id is not None and doc_no
     }
+
+
+def lot_expiries(
+    db: Session, company_id: uuid.UUID, item_ids: Iterable[uuid.UUID]
+) -> dict[tuple[uuid.UUID, str], date | None]:
+    ids = set(item_ids)
+    if not ids:
+        return {}
+    stmt = select(LotRow.item_id, LotRow.lot_no_key, LotRow.expiry_date).where(
+        LotRow.workspace_id == company_id,
+        LotRow.item_id.in_(ids),  # type: ignore[attr-defined]
+    )
+    return {(item_id, key): expiry for item_id, key, expiry in db.execute(stmt)}

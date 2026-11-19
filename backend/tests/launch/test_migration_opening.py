@@ -17,12 +17,14 @@ from sqlmodel import Session
 
 from src.config.settings import Settings
 from src.modules.erp.inventory import api as inventory_api
+from src.modules.erp.inventory import doc_lines
 from src.platform.fileimport import service
 from tests.erp.accounting.helpers import OPENING_ITEMS, AccUser
 from tests.erp.conftest import erp_app  # noqa: F401
 from tests.erp.helpers import ErpUser
 from tests.job_helpers import run_due_once
-from tests.prod_helpers import error
+from tests.launch.helpers import clear_limits, set_limits
+from tests.prod_helpers import TAX_IDS, error
 
 OPENING_DAY = "2027-01-01"
 STOCK = "migration.opening_stock"
@@ -87,6 +89,11 @@ def _docs(engine: Engine, batch_id: str) -> list[Any]:
     )
 
 
+def _stock_step(user: ErpUser) -> dict[str, Any]:
+    steps = user.ok(user.get("/api/v1/migration/status"))["steps"]
+    return next(st for st in steps if st["key"] == STOCK)
+
+
 @pytest.fixture
 def acc(erp_app: TestClient, prod_engine: Engine) -> AccUser:  # noqa: F811
     """建立好情境（見模組說明）的 owner。"""
@@ -127,7 +134,11 @@ def test_opening_stock_per_warehouse_docs(acc: AccUser, erp_app: TestClient, pro
         ["W2", "A-1001", "L2", "", "10", "31.255"],
     ]
     batch_id = _upload(acc, STOCK, rows)
-    assert _rows(acc, batch_id) == {}
+    by_row = _rows(acc, batch_id)
+    assert {n: (r["level"], r["code"]) for n, r in by_row.items()} == {
+        5: ("warning", "cost_rounded")
+    }
+    assert by_row[5]["message"] == "『單位成本』31.255 元超過 2 位小數，會四捨五入成 31.26 元"
     batch = _commit(acc, erp_app, batch_id)
     assert batch["status"] == "committed", batch["commit_error"]
     assert batch["result"] == {"created": 4, "docs": 2, "skipped": 0}
@@ -276,11 +287,25 @@ def test_void_and_reimport_before_completion(
     assert _commit(acc, erp_app, batch_id)["status"] == "committed"
     assert len(_docs(prod_engine, batch_id)) == 2
 
+    assert _stock_step(acc)["status"] == "done"
     res = acc.post(VOID, {"batch_id": batch_id})
     assert res.status_code == 200, res.text
     assert [d.status for d in _docs(prod_engine, batch_id)] == ["voided", "voided"]
     with Session(prod_engine) as db:
         assert inventory_api.opening_value(db, uuid.UUID(acc.company_id)) == {}
+    # 批次記下作廢：批次輸出、精靈步驟（全部作廢 → todo）與一筆批次稽核紀錄
+    result = acc.import_batch(batch_id)["result"]
+    assert result["voided_docs"] == 2 and result["voided_at"]
+    step = _stock_step(acc)
+    assert step["status"] == "todo"
+    assert [(b["id"], b["voided"]) for b in step["batches"]] == [(batch_id, True)]
+    notes = _query(
+        prod_engine,
+        "SELECT changes FROM audit_log WHERE target_kind = 'imp_batch' "
+        "AND target_id = :b AND changes ? 'voided_docs'",
+        b=batch_id,
+    )
+    assert [n.changes["voided_docs"]["to"] for n in notes] == [2]
     assert error(acc.post(VOID, {"batch_id": batch_id})) == (409, "opening_voided")
     assert error(acc.post(VOID, {"batch_id": str(uuid.uuid4())})) == (404, "import_batch_missing")
 
@@ -288,6 +313,9 @@ def test_void_and_reimport_before_completion(
     assert _rows(acc, again) == {}
     assert _commit(acc, erp_app, again)["status"] == "committed"
     assert [d.status for d in _docs(prod_engine, again)] == ["posted", "posted"]
+    step = _stock_step(acc)
+    assert step["status"] == "done"
+    assert [b["voided"] for b in step["batches"]] == [True, False]
 
     # 完成開帳後：不能作廢，也不能再上傳期初資料
     with prod_engine.begin() as conn:
@@ -502,3 +530,137 @@ def test_total_row_unskipped_fails_commit(acc: AccUser, erp_app: TestClient):  #
     batch = _commit(acc, erp_app, batch_id)
     assert batch["status"] == "failed"
     assert (batch["commit_error"]["code"], batch["commit_error"]["row_no"]) == ("total_row", 3)
+
+
+# --- 修正第 1 輪 ------------------------------------------------------------------------
+
+
+def test_lot_expiry_conflicts(acc: AccUser, erp_app: TestClient, prod_engine: Engine):  # noqa: F811
+    first = _upload(acc, STOCK, [STOCK_HEADER, ["WH01", "A-1001", "L1", "2027/06/30", "5", "30"]])
+    assert _commit(acc, erp_app, first)["status"] == "committed"
+    assert acc.post(VOID, {"batch_id": first}).status_code == 200
+
+    # 作廢後重匯：批號還在，檔案填了不同的有效期限 → error（不會默默沿用舊日期）
+    rows = [
+        STOCK_HEADER,
+        ["WH01", "A-1001", "L1", "2027/09/30", "5", "30"],
+        ["WH01", "A-1001", "L5", "2027/03/31", "1", "30"],
+        ["W2", "A-1001", "l5", "2027/04/30", "1", "30"],
+        ["W2", "A-1001", "L1", "", "1", "30"],
+    ]
+    by_row = _rows(acc, _upload(acc, STOCK, rows))
+    assert {n: r["code"] for n, r in by_row.items()} == {
+        2: "lot_expiry_conflict",
+        3: "lot_expiry_conflict",
+        4: "lot_expiry_conflict",
+    }
+    assert by_row[2]["message"] == (
+        "商品 A-1001 批號 L1 的『有效期限』是 2027/09/30，和系統裡已有的批號的 2027/06/30 不同。"
+        "同一個批號只能有一個有效期限，批號建立後不能改有效期限。"
+        "請把這一列的有效期限改成 2027/06/30 或清空，或改用其他批號"
+    )
+    assert by_row[4]["message"] == (
+        "商品 A-1001 批號 l5 的『有效期限』是 2027/04/30，和第 3 列的 2027/03/31 不同。"
+        "同一個批號只能有一個有效期限，請把兩列改成一致"
+    )
+    # 空白沿用既有批號的有效期限（第 5 列沒有問題），一致的日期可以匯入
+    fixed = [
+        STOCK_HEADER,
+        ["WH01", "A-1001", "L1", "2027/06/30", "5", "30"],
+        ["WH01", "A-1001", "L5", "2027/03/31", "1", "30"],
+        ["W2", "A-1001", "l5", "2027/03/31", "1", "30"],
+    ]
+    batch_id = _upload(acc, STOCK, fixed)
+    assert _rows(acc, batch_id) == {}
+    assert _commit(acc, erp_app, batch_id)["status"] == "committed"
+    lots = _query(
+        prod_engine,
+        "SELECT lot_no, expiry_date FROM inv_lot WHERE workspace_id = :c ORDER BY lot_no",
+        c=acc.company_id,
+    )
+    assert [(r.lot_no, r.expiry_date.isoformat()) for r in lots] == [
+        ("L1", "2027-06-30"),
+        ("L5", "2027-03-31"),
+    ]
+
+
+def test_opening_stock_splits_large_warehouse(
+    acc: AccUser,
+    erp_app: TestClient,  # noqa: F811
+    prod_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(doc_lines, "LINES_MAX", 2)
+    rows = [
+        STOCK_HEADER,
+        ["WH01", "A-1001", "L1", "", "1", "30"],
+        ["WH01", "A-1001", "L2", "", "1", "30"],
+        ["WH01", "B-2001", "", "", "1", "10"],
+    ]
+    batch_id = _upload(acc, STOCK, rows)
+    batch = _commit(acc, erp_app, batch_id)
+    assert batch["status"] == "committed", batch["commit_error"]
+    assert batch["result"]["docs"] == 2
+    docs = _docs(prod_engine, batch_id)
+    assert [d.status for d in docs] == ["posted", "posted"]
+    refs = _query(
+        prod_engine,
+        "SELECT row_no, created_ref FROM imp_row WHERE batch_id = :b ORDER BY row_no",
+        b=batch_id,
+    )
+    first, second = (str(d.id) for d in docs)
+    assert [str(r.created_ref) for r in refs] == [first, first, second]
+    assert acc.post(VOID, {"batch_id": batch_id}).status_code == 200
+    assert [d.status for d in _docs(prod_engine, batch_id)] == ["voided", "voided"]
+
+
+def test_void_command_paths(acc: AccUser, erp_app: TestClient, prod_engine: Engine):  # noqa: F811
+    rows = [STOCK_HEADER, ["WH01", "B-2001", "", "", "1", "10"]]
+    batch_id = _upload(acc, STOCK, rows)
+    # 還沒確認的批次
+    assert error(acc.post(VOID, {"batch_id": batch_id})) == (409, "import_not_committed")
+    assert _commit(acc, erp_app, batch_id)["status"] == "committed"
+    # 不是期初庫存的批次
+    receivable = _upload(
+        acc, RECEIVABLE, [OPEN_HEADER, ["C-OLD-17", "A", "2026/12/01", "", "1", "1", ""]]
+    )
+    assert error(acc.post(VOID, {"batch_id": receivable})) == (404, "import_batch_missing")
+    assert error(acc.post(VOID, {"batch_id": "x"})) == (404, "import_batch_missing")
+    assert error(acc.post(VOID, {"batch": batch_id})) == (422, "payload_invalid")
+    # 別家公司的批次
+    other = AccUser(erp_app.app, prod_engine, "other@example.com")
+    other.ready(tax_id=TAX_IDS[1])
+    assert error(other.post(VOID, {"batch_id": batch_id})) == (404, "import_batch_missing")
+    # 記帳士沒有 migration:inventory
+    keeper = AccUser(erp_app.app, prod_engine, "keeper@example.com")
+    _engage_bookkeeper(prod_engine, acc.company_id, keeper)
+    assert error(keeper.post(VOID, {"batch_id": batch_id})) == (403, "permission_denied")
+    # 公司唯讀
+    set_limits(acc.company_id, write_allowed=False, read_only_reason="trial_expired")
+    assert error(acc.post(VOID, {"batch_id": batch_id})) == (403, "read_only")
+    clear_limits(acc.company_id)
+    assert [d.status for d in _docs(prod_engine, batch_id)] == ["posted"]
+    assert acc.post(VOID, {"batch_id": batch_id}).status_code == 200
+
+
+def test_pending_items_count_only_rows_to_write(acc: AccUser):
+    rows = [
+        ITEM_HEADER,
+        ["C-3001", "新品", "", "個", ""],
+        ["C-3002", "", "", "個", ""],  # 品名空白：error，不會匯入
+        ["C-3003", "略過的", "", "個", ""],
+    ]
+    pending = _upload(acc, "migration.item", rows)
+    acc.ok(acc.import_verb(pending, "skip", {"rows": [4], "skip": True}))
+    stock = [
+        STOCK_HEADER,
+        ["WH01", "C-3001", "", "", "1", "10"],
+        ["WH01", "C-3002", "", "", "1", "10"],
+        ["WH01", "C-3003", "", "", "1", "10"],
+    ]
+    by_row = _rows(acc, _upload(acc, STOCK, stock))
+    assert {n: r["code"] for n, r in by_row.items()} == {
+        2: "item_not_committed",
+        3: "item_missing",
+        4: "item_missing",
+    }

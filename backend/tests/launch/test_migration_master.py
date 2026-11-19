@@ -340,6 +340,9 @@ def test_bundle_lines_rules(owner: ErpUser, erp_app: TestClient):  # noqa: F811
         "單品 Z-1 的稅別是『零稅率』，和組合商品 SET-1 的『應稅』不同。"
         "組合商品的組成必須是同一種稅別"
     )
+    assert _rows(_batch(owner, batch_id))[7]["message"] == (
+        "商品 B-2001 的數量不能有小數，『每組數量』是『1.5』"
+    )
 
     good = [header, ["SET-1", "A-1001", "6"], ["set-1", "B-2001", "1"]]
     batch_id = _upload(owner, "migration.bundle_line", good)

@@ -182,6 +182,9 @@ def test_kind_settings():
     item = k["migration.item"]
     assert item.field("sale_price").money == "minor"
     assert item.field("sale_price").format_text() == "金額，元，最多 2 位小數"
+    # 期初庫存的單位成本不擋小數位數，寫入時四捨五入到分（說明頁照實寫）
+    unit_cost = k["migration.opening_stock"].field("unit_cost")
+    assert unit_cost.format_text() == "金額，元；超過 2 位小數會四捨五入到分"
     assert k["migration.receivable"].field("open_amount").format_text() == "金額，整數元"
 
 

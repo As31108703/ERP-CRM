@@ -32,6 +32,7 @@
 """
 
 import uuid
+from datetime import date
 from decimal import Decimal
 from typing import Any
 
@@ -50,7 +51,16 @@ from src.modules.erp.inventory import doc_lines as dl
 from src.modules.erp.inventory.codes import normalize_code
 from src.modules.erp.inventory.ledger_entity import OpeningRow
 from src.modules.migration import fields, kinds, lookup, rules, state
-from src.modules.migration.messages import OPENING_EXISTS_STOCK, warehouses_text
+from src.modules.migration.messages import (
+    LOT_EXPIRY_ROW,
+    LOT_EXPIRY_ROW_HINT,
+    LOT_EXPIRY_SYSTEM,
+    LOT_EXPIRY_SYSTEM_HINT,
+    NO_EXPIRY,
+    OPENING_EXISTS_STOCK,
+    warehouses_text,
+)
+from src.platform import audit
 from src.platform.context import CommandContext
 from src.platform.fileimport import kinds as fileimport
 from src.platform.fileimport import service as fileimport_service
@@ -68,9 +78,11 @@ KIND = KDEF.kind
 SOURCE_KIND = "migration_batch"
 VOID_REASON = "搬遷重匯"
 VOID_ACTION = "migration.void_opening_batch"
+# 批次結果（`imp_batch.result`）裡的作廢時間
+VOIDED_AT = "voided_at"
 
 
-def _slash(day: Any) -> str:
+def _slash(day: date) -> str:
     return day.strftime("%Y/%m/%d")
 
 
@@ -117,6 +129,32 @@ def _item_problem(
     return True
 
 
+def _lot_conflicts(
+    checks: rules.Checks,
+    new_lots: dict[tuple[uuid.UUID, str], list[tuple[int, date | None]]],
+    lot_text: dict[int, tuple[str, str]],
+) -> None:
+    """同一個新批號在檔案裡有不同的有效期限（含空白）：過帳時只有最先建立批號的那一列算數，
+    其他列的日期會被丟掉，所以每一列都標 error，指出另一個日期的第一列。"""
+    for entries in new_lots.values():
+        if len({expiry for _, expiry in entries}) < 2:
+            continue
+        for row_no, expiry in entries:
+            other_row, other = next((n, e) for n, e in entries if e != expiry)
+            item_code, lot = lot_text[row_no]
+            checks.error(
+                row_no,
+                "lot_expiry_conflict",
+                field="expiry_date",
+                item_code=item_code,
+                lot_no=lot,
+                value=_slash(expiry) if expiry else NO_EXPIRY,
+                source=LOT_EXPIRY_ROW.format(other_row=other_row),
+                kept=_slash(other) if other else NO_EXPIRY,
+                hint=LOT_EXPIRY_ROW_HINT,
+            )
+
+
 def _precheck(
     ctx: CommandContext, _batch: ImpBatchRow, rows: list[NormalizedRow]
 ) -> list[RowResult]:
@@ -130,6 +168,12 @@ def _precheck(
     by_code = lookup.items_by_code(ctx.db, company_id, (r.values["item_code"] for r in rows))
     missing = any(normalize_code(r.values["item_code"]) not in by_code for r in rows)
     pending = lookup.pending_item_codes(ctx.db, company_id, ctx.now) if missing else set()
+    lot_expiry = lookup.lot_expiries(
+        ctx.db, company_id, {ref.id for ref in by_code.values() if ref.lot_tracked}
+    )
+    # 檔案裡新批號的列：（商品 id, 批號鍵）→ [(列號, 有效期限)]
+    new_lots: dict[tuple[uuid.UUID, str], list[tuple[int, date | None]]] = {}
+    lot_text: dict[int, tuple[str, str]] = {}
     # 列號 →（倉庫 id, 商品 id, 批號鍵）與顯示用的（倉庫代號, 商品編號, 批號）
     keys: dict[int, lookup.OpeningKey] = {}
     shown: dict[int, tuple[str, str, str | None]] = {}
@@ -168,11 +212,32 @@ def _precheck(
         lot_key: str | None = None
         if ref.lot_tracked:
             rules.too_long(checks, r, KDEF, {"lot_no": lots.LOT_NO_MAX})
+            expiry = v.get("expiry_date")
             if not lot:
                 checks.error(r.row_no, "lot_required", field="lot_no", item_code=code)
             else:
                 lot_key = normalize_code(lot)
-            expiry = v.get("expiry_date")
+                lot_text[r.row_no] = (code, lot)
+                if (ref.id, lot_key) in lot_expiry:
+                    # 既有批號：過帳時沿用它的有效期限（`resolve_lot`），檔案的不同日期會被丟掉
+                    kept = lot_expiry[(ref.id, lot_key)]
+                    if expiry is not None and expiry != kept:
+                        checks.error(
+                            r.row_no,
+                            "lot_expiry_conflict",
+                            field="expiry_date",
+                            item_code=code,
+                            lot_no=lot,
+                            value=_slash(expiry),
+                            source=LOT_EXPIRY_SYSTEM,
+                            kept=_slash(kept) if kept else NO_EXPIRY,
+                            hint=LOT_EXPIRY_SYSTEM_HINT.format(
+                                kept=_slash(kept) if kept else NO_EXPIRY
+                            ),
+                        )
+                    expiry = kept if expiry is None else expiry
+                else:
+                    new_lots.setdefault((ref.id, lot_key), []).append((r.row_no, expiry))
             if expiry is not None and expiry < day:
                 checks.warning(
                     r.row_no,
@@ -204,9 +269,18 @@ def _precheck(
             )
         elif _cost_minor(cost) == 0:
             checks.warning(r.row_no, "unit_cost_zero", field="unit_cost")
+        elif _cost_minor(cost) != cost * 100:
+            checks.warning(
+                r.row_no,
+                "cost_rounded",
+                field="unit_cost",
+                value=rules.num(cost),
+                rounded=rules.num(Decimal(_cost_minor(cost)) / 100),
+            )
         if house_id is not None and not (ref.lot_tracked and lot_key is None):
             keys[r.row_no] = (house_id, ref.id, lot_key)
             shown[r.row_no] = (house_label, ref.code, lot if ref.lot_tracked else None)
+    _lot_conflicts(checks, new_lots, lot_text)
     keyed = [r for r in rows if r.row_no in keys]
     dup = rules.dups(keyed, lambda r: keys[r.row_no])
     existing = lookup.posted_opening_keys(ctx.db, company_id, {k[1] for k in keys.values()})
@@ -336,7 +410,26 @@ def void_batch(ctx: CommandContext, body: dict[str, Any]) -> str:
         raise Problem(409, "opening_voided", "這批期初庫存已經作廢了，可以重新匯入")
     for doc_id, version in targets:
         opening.void_opening(ctx, doc_id, version, reason=VOID_REASON)
+    # 批次記下已作廢（批次輸出的 `result`、精靈步驟的狀態與批次清單都看它），一筆批次稽核紀錄
+    batch.result = {
+        **(batch.result or {}),
+        VOIDED_AT: ctx.now.isoformat(),
+        "voided_docs": len(targets),
+    }
+    batch.updated_at = ctx.now
+    ctx.db.add(batch)
+    audit.note(
+        ctx,
+        target_kind=fileimport.TARGET_KIND,
+        target_id=str(batch.id),
+        changes={"kind": {"to": KIND}, "voided_docs": {"to": len(targets)}},
+    )
     return str(batch.id)
+
+
+def voided(batch: ImpBatchRow) -> bool:
+    """批次建立的期初資料是否已經作廢（`void_batch` 記在批次結果）。"""
+    return bool((batch.result or {}).get(VOIDED_AT))
 
 
 kinds.register(KIND, precheck=_precheck, commit=_commit, params=upload_params)

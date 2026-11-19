@@ -13,6 +13,7 @@
 - `total_row(kind)`：合計列的判斷（權威鍵欄位空白、但有數字欄有值）。
 """
 
+import dataclasses
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Literal
@@ -25,6 +26,9 @@ from src.platform.fileimport.kinds import FieldDef, FieldType, NormalizedRow
 
 # 是／否欄位（批號管理、可輸入小數）：內部值 true／false（Excel 的布林儲存格也是 TRUE／FALSE）
 YES_NO: dict[str, str] = {"true": "是", "false": "否"}
+
+# 期初庫存的單位成本：不擋小數位數，寫入時 `round_half_up(元 × 100)` 分（任務 5 簡報）
+UNIT_COST_FORMAT = "金額，元；超過 2 位小數會四捨五入到分"
 
 # 單批列數上限（細部設計 §5.3.5；單檔 20 MiB 沿用框架）
 MAX_ROWS = 50000
@@ -44,6 +48,8 @@ class MigrationField:
     example: str
     allowed: str = ""
     money: Money | None = None
+    # 說明頁「格式」欄的特別寫法（例如期初庫存的單位成本會四捨五入到分）；空字串用一般寫法
+    format: str = ""
 
     @property
     def key(self) -> str:
@@ -68,6 +74,8 @@ class MigrationField:
 
     def format_text(self) -> str:
         """說明頁的「格式」欄。"""
+        if self.format:
+            return self.format
         if self.money == "minor":
             return "金額，元，最多 2 位小數"
         if self.money == "dollar":
@@ -452,7 +460,17 @@ OPENING_STOCK = KindDef(
         _text("lot_no", "批號", "批號管理的商品必填；沒有批號可以填「期初」", "期初"),
         _date("expiry_date", "有效期限", "", "2027/06/30"),
         _number("qty", "數量", "開帳日前一天結束時的在庫數量", "120", required=True),
-        _money("unit_cost", "單位成本", "每個庫存單位的成本", "12.5", "minor", required=True),
+        dataclasses.replace(
+            _money(
+                "unit_cost",
+                "單位成本",
+                "每個庫存單位的成本；超過 2 位小數時四捨五入到分（預檢會提醒）",
+                "12.5",
+                "minor",
+                required=True,
+            ),
+            format=UNIT_COST_FORMAT,
+        ),
     ),
     samples=(
         {

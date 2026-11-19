@@ -132,6 +132,11 @@ MESSAGES: dict[str, str] = {
     "bundle_in_opening": "商品 {value} 是組合商品。組合商品沒有自己的庫存，請改填組成的單品",
     "service_in_opening": "商品 {value} 是勞務，勞務沒有庫存，請刪掉這一列",
     "lot_not_tracked": "商品 {item_code} 沒有批號管理，『批號』{value} 不會匯入",
+    "cost_rounded": "『單位成本』{value} 元超過 2 位小數，會四捨五入成 {rounded} 元",
+    "lot_expiry_conflict": (
+        "商品 {item_code} 批號 {lot_no} 的『有效期限』是 {value}，和{source}的 {kept} 不同。"
+        "同一個批號只能有一個有效期限{hint}"
+    ),
     "unit_cost_zero": "『單位成本』是 0，這批庫存會以 0 元入帳；如果不是贈品，請填成本",
     "expiry_past": "『有效期限』{value} 早於開帳日 {opening_date}，這批貨在開帳時已經過期",
     "opening_exists": "{target} 已經有期初資料。{hint}",
@@ -150,6 +155,15 @@ MESSAGES: dict[str, str] = {
 # `opening_exists` 的後半句：期初庫存（作廢期初開帳單後重新匯入）與期初應收應付（SP3 的期初餘額頁）
 OPENING_EXISTS_STOCK = "期初單據要改請作廢重匯"
 OPENING_EXISTS_ITEM = "要改請到『期初餘額』修改或移除這筆期初未沖項目"
+
+# `lot_expiry_conflict` 的來源與後半句：系統裡已有的批號（建立後不能改有效期限）或檔案裡另一列
+LOT_EXPIRY_SYSTEM = "系統裡已有的批號"
+LOT_EXPIRY_SYSTEM_HINT = (
+    "，批號建立後不能改有效期限。請把這一列的有效期限改成 {kept} 或清空，或改用其他批號"
+)
+LOT_EXPIRY_ROW = "第 {other_row} 列"
+LOT_EXPIRY_ROW_HINT = "，請把兩列改成一致"
+NO_EXPIRY = "（空白）"
 
 # `phone_taken` 的後半句：已存在（以手機比對到同一位會員）或錯誤（會員編號不同）
 PHONE_TAKEN_EXISTING = "，視為同一位會員，會依匯入選項「略過」或「用檔案內容更新」"
