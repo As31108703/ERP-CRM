@@ -17,10 +17,9 @@
 """
 
 import calendar
-import math
 import uuid
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import text
@@ -204,10 +203,25 @@ def limits_for(
     )
 
 
+def taipei_date(value: datetime) -> date:
+    return value.astimezone(clock.TAIPEI).date()
+
+
+def days_until(deadline: datetime, now: datetime) -> int:
+    """距離期限還有幾天，以台北的日曆日計算（期限當天是 0、前一天是 1）。每日排程在台北 02:00
+    執行，期限、提醒信與畫面的剩餘天數都以日期比較，不受建立公司的時刻影響。"""
+    return (taipei_date(deadline) - taipei_date(now)).days
+
+
+def reached(deadline: datetime | None, now: datetime) -> bool:
+    """已到期限的台北日期（期限當天的排程就轉換）。"""
+    return deadline is not None and days_until(deadline, now) <= 0
+
+
 def _days_until(deadline: datetime | None, now: datetime) -> int | None:
     if deadline is None:
         return None
-    return max(0, math.ceil((deadline - now) / timedelta(days=1)))
+    return max(0, days_until(deadline, now))
 
 
 def describe(
@@ -245,6 +259,24 @@ def describe(
 # --- 選擇方案 --------------------------------------------------------------------------
 
 
+# 訂閱未啟用時建立的公司，補上與 migration 回填相同的訂閱（計畫裁定 12；不會事後變成試用）
+BACKFILL_PLAN = "standard"
+_BACKFILL = text(
+    "INSERT INTO billing_subscription (company_id, plan_code, cycle, status, "
+    "current_period_start, current_period_end, updated_at) "
+    "SELECT w.id, :plan, 'yearly', 'active', :now, :end, :now FROM workspace w "
+    "WHERE w.tax_id IS NOT NULL AND w.archived_at IS NULL AND NOT EXISTS "
+    "(SELECT 1 FROM billing_subscription s WHERE s.company_id = w.id) "
+    "ON CONFLICT (company_id) DO NOTHING RETURNING company_id"
+)
+
+
+def backfill_missing(db: Session, now: datetime) -> list[uuid.UUID]:
+    """為沒有訂閱列的公司（未封存）補上標準方案、年繳、付費中的訂閱，回傳補上的公司。"""
+    rows = db.execute(_BACKFILL, {"plan": BACKFILL_PLAN, "now": now, "end": add_cycle(now, YEARLY)})
+    return sorted(rows.scalars())
+
+
 def lock(db: Session, company_id: uuid.UUID) -> SubscriptionRow | None:
     return db.get(SubscriptionRow, company_id, with_for_update=True, populate_existing=True)
 
@@ -279,6 +311,17 @@ def choose_plan(ctx: CommandContext, plan_code: object, cycle: object, extra_sea
         raise Problem(422, "payload_invalid", "沒有這個方案，請重新選擇")
     if row.status in (SUSPENDED, CLOSED):
         raise Problem(409, "subscription_status", "這家公司目前暫停使用，不能變更方案。請聯絡客服")
+    if plan.seats is not None:
+        used = limits.seats_used(ctx.db, company_id)
+        allowed = plan.seats + seats
+        if used > allowed:
+            raise Problem(
+                409,
+                "plan_seats_below_usage",
+                f"目前有 {used} 位成員（記帳士不佔名額），{plan.name}加上加購最多 {allowed} 人。"
+                "請先移除成員，或增加加購人數",
+                detail={"used": used, "seats": allowed},
+            )
     row.pending_plan_code = plan.code
     row.pending_cycle = chosen_cycle
     row.pending_extra_seats = seats
@@ -318,13 +361,25 @@ def next_period_paid(db: Session, company_id: uuid.UUID, period_start: datetime)
     return bool(_PAID_CHECK) and _PAID_CHECK[0](db, company_id, period_start)
 
 
-def add_cycle(start: datetime, cycle: str) -> datetime:
-    """加一期（月繳加一個月、年繳加一年；月底對不到的日子取該月最後一天）。"""
+def add_cycle(start: datetime, cycle: str, anchor_day: int | None = None) -> datetime:
+    """加一期（月繳加一個月、年繳加一年），以台北的日曆計算、保留台北的時刻。`anchor_day` 是
+    計費的日子（例如 31）：對不到的月份取該月最後一天，下一期再回到 `anchor_day`
+    （01-31 → 02-28 → 03-31）；沒有給時用 `start` 在台北的日子。"""
+    local = start.astimezone(clock.TAIPEI)
     months = 12 if cycle == YEARLY else 1
-    total = start.month - 1 + months
-    year, month = start.year + total // 12, total % 12 + 1
-    day = min(start.day, calendar.monthrange(year, month)[1])
-    return start.replace(year=year, month=month, day=day)
+    total = local.month - 1 + months
+    year, month = local.year + total // 12, total % 12 + 1
+    day = min(anchor_day or local.day, calendar.monthrange(year, month)[1])
+    return local.replace(year=year, month=month, day=day).astimezone(start.tzinfo)
+
+
+def anchor_day(start: datetime | None, end: datetime) -> int:
+    """本期的計費日：本期開始與結束在台北的日子取大者（被月底截短的一端較小，例如
+    01-31 → 02-28 的計費日是 31）。"""
+    days = [taipei_date(end).day]
+    if start is not None:
+        days.append(taipei_date(start).day)
+    return max(days)
 
 
 RENEWED = "renewed"
@@ -335,13 +390,14 @@ def step(db: Session, row: SubscriptionRow, now: datetime) -> tuple[str, str] | 
     `"renewed"`。沒有可做的轉換時 None。刪除（`billing.purge`）不在這裡，由排程依 `purge_after`
     排入。"""
     before = row.status
-    if row.status == TRIALING and row.trial_ends_at is not None and now >= row.trial_ends_at:
+    if row.status == TRIALING and reached(row.trial_ends_at, now):
+        assert row.trial_ends_at is not None
         row.status = READ_ONLY
         row.read_only_reason = "trial_expired"
         row.purge_after = row.trial_ends_at + timedelta(days=CANCELLED_READ_ONLY_DAYS)
         return before, row.status
     end = row.current_period_end
-    if row.status == ACTIVE and end is not None and now >= end:
+    if row.status == ACTIVE and end is not None and reached(end, now):
         if row.cancel_requested_at is not None:
             row.status = CANCELLED
             row.read_only_reason = "cancelled"
@@ -356,13 +412,14 @@ def step(db: Session, row: SubscriptionRow, now: datetime) -> tuple[str, str] | 
                 row.extra_seats = row.pending_extra_seats
             row.pending_plan_code = row.pending_cycle = None
             row.pending_extra_seats = None
+            anchor = anchor_day(row.current_period_start, end)
             row.current_period_start = end
-            row.current_period_end = add_cycle(end, cycle)
+            row.current_period_end = add_cycle(end, cycle, anchor)
             return before, RENEWED
         row.status = PAST_DUE
         row.grace_ends_at = end + timedelta(days=GRACE_DAYS)
         return before, row.status
-    if row.status == PAST_DUE and row.grace_ends_at is not None and now >= row.grace_ends_at:
+    if row.status == PAST_DUE and reached(row.grace_ends_at, now):
         row.status = READ_ONLY
         row.read_only_reason = "past_due"
         return before, row.status
@@ -383,7 +440,7 @@ def advance(db: Session, row: SubscriptionRow, now: datetime) -> list[tuple[str,
         done.append(moved)
     if done:
         row.row_version += 1
-        row.updated_at = clock.utcnow()
+        row.updated_at = now
     return done
 
 

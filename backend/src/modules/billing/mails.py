@@ -1,6 +1,8 @@
 """訂閱的提醒信（細部設計 §5.5.2）：收件人是公司所有有效的 owner，以 `billing_reminder_log`
 去重（同一家公司、同一種提醒、同一個期間只寄一次）。
 
+提醒的日子一律以台北的日曆日計算（`subscription.days_until`），每日排程在台北 02:00 執行：
+
 - 試用到期前 7 天與 1 天（`trial_7d`、`trial_1d`）；
 - 帳單開立時（Task 9 以 `send` 寄出，種類 `bill_issued`）；
 - 帳單逾期、轉為唯讀前 7 天（`grace_7d`；細部設計的「到期前 7 天」：寬限期結束就轉唯讀）；
@@ -22,7 +24,8 @@ from src.config.settings import Settings
 from src.core import clock
 from src.modules.auth import service as auth_service
 from src.modules.billing.entity import CANCELLED, PAST_DUE, READ_ONLY, TRIALING, SubscriptionRow
-from src.modules.billing.subscription import CANCELLED_READ_ONLY_DAYS
+from src.modules.billing.subscription import CANCELLED_READ_ONLY_DAYS, days_until
+from src.platform import permissions
 
 SUBJECT_PREFIX = "【星軌 ERP】"
 TRIAL_7D = "trial_7d"
@@ -44,20 +47,10 @@ class Reminder:
     body: str
 
 
-_OWNER_EMAILS = text(
-    "SELECT a.email FROM membership m "
-    "JOIN membership_role r ON r.company_id = m.company_id AND r.account_id = m.account_id "
-    "JOIN account a ON a.id = m.account_id "
-    "WHERE m.company_id = :c AND m.status = 'active' AND r.role = 'owner' ORDER BY a.email"
-)
 _LOG = text(
     "INSERT INTO billing_reminder_log (company_id, kind, period_key, sent_at) "
     "VALUES (:c, :k, :p, :at) ON CONFLICT DO NOTHING RETURNING kind"
 )
-
-
-def owner_emails(db: Session, company_id: uuid.UUID) -> list[str]:
-    return list(db.execute(_OWNER_EMAILS, {"c": company_id}).scalars())
 
 
 def send(
@@ -79,7 +72,7 @@ def send(
         if logged is None:
             db.rollback()
             return False
-        recipients = owner_emails(db, company_id)
+        recipients = permissions.owner_emails(db, company_id)
         db.commit()
     for email in recipients:
         auth_service.deliver(settings, email, f"{SUBJECT_PREFIX}{subject}", body)
@@ -102,12 +95,11 @@ def _body(company: str, text_: str) -> str:
 def due(row: SubscriptionRow, company: str, now: datetime) -> list[Reminder]:
     """依訂閱目前的狀態，`now` 這一刻該寄的提醒（是否寄過由 `send` 的去重決定）。"""
     out: list[Reminder] = []
-    day = timedelta(days=1)
     if row.status == TRIALING and row.trial_ends_at is not None:
-        left = row.trial_ends_at - now
+        left = days_until(row.trial_ends_at, now)
         ends = _day(row.trial_ends_at)
         for days, kind in ((1, TRIAL_1D), (7, TRIAL_7D)):
-            if timedelta(0) < left <= days * day:
+            if left == days:
                 out.append(
                     Reminder(
                         kind,
@@ -115,14 +107,14 @@ def due(row: SubscriptionRow, company: str, now: datetime) -> list[Reminder]:
                         f"試用還有 {days} 天到期",
                         _body(
                             company,
-                            f"的試用期將在 {ends} 結束。到期後資料都會保留，但只能查詢與匯出。"
+                            f"的試用期到 {ends} 結束，當天起資料都會保留，但只能查詢與匯出。"
                             f"要繼續使用，{NEXT_STEP}選擇方案。",
                         ),
                     )
                 )
                 break
     if row.status == PAST_DUE and row.grace_ends_at is not None:
-        if timedelta(0) < row.grace_ends_at - now <= 7 * day:
+        if days_until(row.grace_ends_at, now) == 7:
             out.append(
                 Reminder(
                     GRACE_7D,
@@ -171,8 +163,8 @@ def _read_only(row: SubscriptionRow, company: str, now: datetime) -> list[Remind
     if purge is None:
         return out
     stopped = purge - timedelta(days=CANCELLED_READ_ONLY_DAYS)
-    left = purge - now
-    if timedelta(0) < left <= timedelta(days=7):
+    left = days_until(purge, now)
+    if left == 7:
         out.append(
             Reminder(
                 PURGE_7D,
@@ -185,8 +177,8 @@ def _read_only(row: SubscriptionRow, company: str, now: datetime) -> list[Remind
                 ),
             )
         )
-    elif left > timedelta(0):
-        periods = (now - stopped) // timedelta(days=30)
+    elif left > 0:
+        periods = -days_until(stopped, now) // 30
         if periods >= 1:
             out.append(
                 Reminder(

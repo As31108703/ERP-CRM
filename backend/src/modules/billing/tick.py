@@ -1,6 +1,11 @@
 """每日的訂閱排程 `billing.tick`（台北 02:00，平台工作；細部設計 §5.5.2，preflight R-21）。
 
-對每一家有訂閱的公司（營運公司、暫停與已刪除的除外）：
+先為沒有訂閱列的公司（訂閱尚未啟用時建立的公司）補上訂閱，條件與 migration 的回填相同
+（標準方案、年繳、付費中、本期一年），平台稽核 `billing.subscription_backfilled`；不會事後
+變成試用。
+
+對每一家有訂閱的公司（營運公司、暫停與已刪除的除外）；期限一律以台北的日曆日比較
+（期限當天的排程就轉換）：
 
 1. 狀態轉換（`subscription.advance`）：以系統身分執行命令 `billing.status_change`（公司列鎖內
    重新計算，與使用者的選擇方案依序執行），每一步寫一筆平台稽核 `billing.status_changed`
@@ -43,6 +48,7 @@ TICK_AT = time(2, 0)
 PURGE = "billing.purge"
 STATUS_CHANGED = "billing.status_changed"
 PERIOD_RENEWED = "billing.period_renewed"
+BACKFILLED = "billing.subscription_backfilled"
 # 還沒有實作的工作（Task 9、10）稍後再試的間隔
 PENDING_DEFER = timedelta(hours=6)
 
@@ -121,9 +127,7 @@ def _transition(job: jobs.JobContext, company_id: uuid.UUID, now: datetime) -> N
 
 
 def _purge_due(db: Session, row: SubscriptionRow, now: datetime) -> None:
-    if row.status not in (READ_ONLY, CANCELLED) or row.purge_after is None:
-        return
-    if now < row.purge_after:
+    if row.status not in (READ_ONLY, CANCELLED) or not subscription.reached(row.purge_after, now):
         return
     jobs.insert_job(
         db,
@@ -168,6 +172,16 @@ def run(job: jobs.JobContext, now: datetime) -> int:
     if not subscription.billing_active(settings):
         return 0
     with Session(job.engine) as db:
+        added = subscription.backfill_missing(db, now)
+        for company_id in added:
+            platform_audit.record(
+                db,
+                action=BACKFILLED,
+                company_id=company_id,
+                detail={"plan_code": subscription.BACKFILL_PLAN, "cycle": "yearly"},
+                at=now,
+            )
+        db.commit()
         companies = _candidates(db, settings.app.billing.operator_company_id)
     changed = 0
     for company_id in companies:

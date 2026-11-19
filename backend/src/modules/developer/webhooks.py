@@ -20,13 +20,13 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from sqlalchemy import text
-from sqlmodel import Session, col, select
+from sqlmodel import col, select
 
 from src.config.settings import Settings
 from src.core.problem import Problem, ensure
 from src.modules.developer import common, outbound
 from src.modules.developer.entity import WebhookEndpointRow
-from src.platform import audit, secretbox
+from src.platform import audit, permissions, secretbox
 from src.platform.context import CommandContext
 from src.platform.integrations import ssrf
 
@@ -317,22 +317,6 @@ def send_test(ctx: CommandContext, rid: object, body: dict[str, Any]) -> str:
 # --- 自動停用（裁定 R-19） -------------------------------------------------------------
 
 
-def _owner_emails(db: Session, company_id: uuid.UUID) -> list[str]:
-    return list(
-        db.execute(
-            text(
-                "SELECT a.email FROM membership m "
-                "JOIN membership_role r ON r.company_id = m.company_id "
-                "AND r.account_id = m.account_id "
-                "JOIN account a ON a.id = m.account_id "
-                "WHERE m.company_id = :c AND m.status = 'active' AND r.role = 'owner' "
-                "ORDER BY a.email"
-            ),
-            {"c": company_id},
-        ).scalars()
-    )
-
-
 def _host(url: str) -> str:
     try:
         return urlsplit(url).hostname or url
@@ -391,7 +375,7 @@ def auto_disable(ctx: CommandContext, payload: dict[str, Any]) -> str | None:
     mark_auto_disabled(row)
     ctx.db.flush()
     content = _auto_mail(ctx, row)
-    for email in _owner_emails(ctx.db, workspace_id):
+    for email in permissions.owner_emails(ctx.db, workspace_id):
         ctx.mails.append((email, AUTO_SUBJECT, content))
     return str(row.id)
 

@@ -25,6 +25,7 @@ from src.modules.administration.router import router as administration_router
 from src.modules.auth.router import router as auth_router
 from src.modules.backup.launch_kit import check_auto_setup_defaults
 from src.modules.backup.router import router as backup_router
+from src.modules.billing import subscription as billing_subscription
 from src.modules.billing.router import router as billing_router
 from src.modules.catalog.router import router as catalog_router
 from src.modules.company.audit_router import router as audit_router
@@ -192,8 +193,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.include_router(migration_router)
         # 公司目前的限制（唯讀橫幅、用量提醒）：兩種部署都有（子專案 6，preflight R-42）
         app.include_router(limits_router)
-        # 方案與帳單（子專案 6 §5.5）：只在雲端版；自架版的 `/api/v1/billing` 一律 404
-        if settings.app.deployment == "cloud":
+        # 方案與帳單（子專案 6 §5.5）：只在雲端版且設定了營運公司（preflight R-6）；
+        # 其他情況的 `/api/v1/billing` 一律 404
+        if billing_subscription.billing_active(settings):
             app.include_router(billing_router)
     # 開放 API（子專案 5，API 金鑰身分）：自己的子應用，兩種模式都掛（模擬模式是沙盒）；
     # 子應用有自己的 state 與錯誤處理器（裁定 R-22），安全標頭 middleware 照樣套用

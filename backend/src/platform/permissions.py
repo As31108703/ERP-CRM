@@ -188,6 +188,21 @@ def check(ctx: CommandContext, permission: str) -> None:
         raise Problem(403, "permission_denied", "您的角色沒有這項操作的權限")
 
 
+_OWNER_EMAILS = text(
+    "SELECT a.email FROM membership m "
+    "JOIN membership_role r ON r.company_id = m.company_id AND r.account_id = m.account_id "
+    "JOIN account a ON a.id = m.account_id "
+    "WHERE m.company_id = :c AND m.status = 'active' AND r.role = :owner "
+    "AND a.disabled_at IS NULL ORDER BY a.email"
+)
+
+
+def owner_emails(db: Session, company_id: uuid.UUID) -> list[str]:
+    """公司所有有效 owner 的 email（成員資格有效、帳號未停用），依 email 排序；
+    給系統寄給老闆的通知（webhook 自動停用、訂閱提醒信）。"""
+    return list(db.execute(_OWNER_EMAILS, {"c": company_id, "owner": OWNER}).scalars())
+
+
 def company_missing() -> Problem:
     """不是公司成員、也不是有效的記帳士：與公司不存在相同，不透露公司是否存在。"""
     return Problem(404, "company_missing", "找不到這家公司，或您沒有存取權")

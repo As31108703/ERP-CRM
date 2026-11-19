@@ -5,6 +5,7 @@
 HTTP 請求照常使用目前時間。
 """
 
+import threading
 import uuid
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, time, timedelta
@@ -18,7 +19,9 @@ from sqlmodel import Session
 
 from src.config.settings import Settings
 from src.core import clock
+from src.core.problem import Problem
 from src.modules.billing import limits_source, plans, subscription, tick
+from src.modules.company import service as company_service
 from src.platform import commands, events, jobs, limits, registry
 from src.platform.commands import Command
 from src.platform.context import CommandContext
@@ -156,6 +159,32 @@ def test_billing_inactive_without_operator(owner: LaunchUser, prod_engine: Engin
     company = owner.ready()
     assert _sub(prod_engine, company) is None
     assert owner.ok(owner.get(LIMITS))["seats"]["limit"] is None
+    # 方案與帳單的路由也不掛上
+    assert owner.get(BILLING).status_code == 404
+    assert owner.get("/api/v1/billing/choose-plan").status_code in (404, 405)
+
+
+def test_tick_backfills_companies_created_while_inactive(
+    owner: LaunchUser, cloud: TestClient, prod_engine: Engine
+) -> None:
+    """訂閱未啟用時建立的公司：啟用後第一次排程補上與 migration 回填相同的訂閱，不會變成試用。"""
+    company = owner.ready()
+    assert _sub(prod_engine, company) is None
+    now = datetime(2027, 5, 10, 18, 0, tzinfo=UTC)  # 台北 5/11 02:00
+    _tick(cloud, prod_engine, now)
+    row = _sub(prod_engine, company)
+    assert (row.plan_code, row.cycle, row.status) == ("standard", "yearly", "active")
+    assert row.trial_ends_at is None and row.created_by is None
+    assert row.current_period_start == now
+    assert row.current_period_end == datetime(2028, 5, 10, 18, 0, tzinfo=UTC)
+    audit = "SELECT detail FROM platform_audit_log WHERE action = 'billing.subscription_backfilled'"
+    assert _scalar(prod_engine, audit) == {"plan_code": "standard", "cycle": "yearly"}
+    # 已有訂閱列時不再補
+    _tick(cloud, prod_engine, now + timedelta(days=1))
+    count = (
+        "SELECT count(*) FROM platform_audit_log WHERE action = 'billing.subscription_backfilled'"
+    )
+    assert _scalar(prod_engine, count) == 1
 
 
 def test_operator_company_never_limited(boss: LaunchUser, cloud: TestClient) -> None:
@@ -227,6 +256,72 @@ def test_seed_plans_match_registry(prod_engine: Engine) -> None:
 
 # --- 狀態轉換 --------------------------------------------------------------------------
 
+TAIPEI = clock.TAIPEI
+
+
+def test_taipei_calendar_days(boss: LaunchUser, cloud: TestClient, prod_engine: Engine) -> None:
+    """下午 3 點（台北）建立的公司：提醒信與到期都依台北日期，配合每天 02:00 的排程。"""
+    company = boss.ready()
+    created = datetime(2027, 4, 1, 15, 0, tzinfo=TAIPEI)
+    ends = created + timedelta(days=30)  # 5/1 15:00
+    _set(prod_engine, company, trial_ends_at=ends)
+
+    def at_two(day: int) -> datetime:
+        return datetime(2027, 4, 1, 2, 0, tzinfo=TAIPEI) + timedelta(days=day)
+
+    def kinds() -> list[str]:
+        with prod_engine.connect() as conn:
+            return sorted(conn.execute(text("SELECT kind FROM billing_reminder_log")).scalars())
+
+    _tick(cloud, prod_engine, at_two(22))
+    assert kinds() == []
+    _tick(cloud, prod_engine, at_two(23))  # 4/24：還有 7 天
+    assert kinds() == ["trial_7d"]
+    _tick(cloud, prod_engine, at_two(28))
+    assert kinds() == ["trial_7d"]
+    _tick(cloud, prod_engine, at_two(29))  # 4/30：前一天
+    assert kinds() == ["trial_1d", "trial_7d"]
+    assert _sub(prod_engine, company).status == "trialing"
+    assert _tick(cloud, prod_engine, at_two(30)) == 1  # 5/1 02:00：到期日當天的排程
+    row = _sub(prod_engine, company)
+    assert (row.status, row.read_only_reason) == ("read_only", "trial_expired")
+
+
+def test_add_cycle_taipei_and_anchor() -> None:
+    start = datetime(2026, 3, 1, 7, 0, tzinfo=TAIPEI).astimezone(UTC)  # UTC 2/28 23:00
+    end = subscription.add_cycle(start, "monthly")
+    assert end.astimezone(TAIPEI) == datetime(2026, 4, 1, 7, 0, tzinfo=TAIPEI)
+    assert end.tzinfo == UTC
+    jan31 = datetime(2027, 1, 31, 9, 0, tzinfo=TAIPEI).astimezone(UTC)
+    feb = subscription.add_cycle(jan31, "monthly")
+    assert feb.astimezone(TAIPEI) == datetime(2027, 2, 28, 9, 0, tzinfo=TAIPEI)
+    mar = subscription.add_cycle(feb, "monthly", subscription.anchor_day(jan31, feb))
+    assert mar.astimezone(TAIPEI) == datetime(2027, 3, 31, 9, 0, tzinfo=TAIPEI)
+    apr = subscription.add_cycle(mar, "monthly", subscription.anchor_day(feb, mar))
+    assert apr.astimezone(TAIPEI) == datetime(2027, 4, 30, 9, 0, tzinfo=TAIPEI)
+    yearly = subscription.add_cycle(start, "yearly")
+    assert yearly.astimezone(TAIPEI) == datetime(2027, 3, 1, 7, 0, tzinfo=TAIPEI)
+
+
+def test_renewal_keeps_anchor_day(boss: LaunchUser, cloud: TestClient, prod_engine: Engine) -> None:
+    company = boss.ready()
+    jan31 = datetime(2027, 1, 31, 9, 0, tzinfo=TAIPEI).astimezone(UTC)
+    feb28 = datetime(2027, 2, 28, 9, 0, tzinfo=TAIPEI).astimezone(UTC)
+    _set(
+        prod_engine,
+        company,
+        status="active",
+        plan_code="standard",
+        cycle="monthly",
+        current_period_start=jan31,
+        current_period_end=feb28,
+    )
+    subscription.register_paid_check(lambda _db, _c, _start: True)
+    assert _tick(cloud, prod_engine, feb28) == 1
+    row = _sub(prod_engine, company)
+    assert row.current_period_start == feb28
+    assert row.current_period_end.astimezone(TAIPEI) == datetime(2027, 3, 31, 9, 0, tzinfo=TAIPEI)
+
 
 def test_trial_expiry_to_read_only_and_back(
     boss: LaunchUser, cloud: TestClient, prod_engine: Engine
@@ -270,7 +365,7 @@ def test_past_due_grace_then_read_only(
         current_period_end=end,
     )
     # 本期帳單未付（沒有登記付款查詢）→ 期滿轉逾期，仍可寫入
-    assert _tick(cloud, prod_engine, end - timedelta(hours=1)) == 0
+    assert _tick(cloud, prod_engine, end - timedelta(days=1)) == 0
     assert _tick(cloud, prod_engine, end + timedelta(hours=1)) == 1
     row = _sub(prod_engine, company)
     assert row.status == "past_due" and row.grace_ends_at == end + timedelta(days=14)
@@ -382,7 +477,11 @@ def test_tick_idempotent_and_audited(
     assert any(e["event_label"] == "方案狀態變更" for e in entries)
 
     # 平台稽核只能新增
-    for sql in ("UPDATE platform_audit_log SET action = 'x'", "DELETE FROM platform_audit_log"):
+    for sql in (
+        "UPDATE platform_audit_log SET action = 'x'",
+        "DELETE FROM platform_audit_log",
+        "TRUNCATE platform_audit_log",
+    ):
         with pytest.raises(DBAPIError), prod_engine.begin() as conn:
             conn.execute(text(sql))
     assert _scalar(prod_engine, "SELECT count(*) FROM platform_audit_log") == 1
@@ -413,6 +512,13 @@ def test_reminders_once(
     add_member(prod_engine, partner, company, "owner")
     clerk = LaunchUser(cloud.app, prod_engine, "clerk@example.com")
     add_member(prod_engine, clerk, company, "accountant")
+    # 已停用帳號的 owner 不收信
+    gone = LaunchUser(cloud.app, prod_engine, "gone@example.com")
+    add_member(prod_engine, gone, company, "owner")
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE account SET disabled_at = now() WHERE id = :a"), {"a": gone.account_id}
+        )
     outbox.clear()
     ends = _trial_end(prod_engine, company)
 
@@ -427,7 +533,6 @@ def test_reminders_once(
     assert len(outbox) == 2
     _tick(cloud, prod_engine, ends - timedelta(days=1))  # 第 29 天
     assert sent("【星軌 ERP】試用還有 1 天到期") == owners
-    _tick(cloud, prod_engine, ends - timedelta(hours=2))
     assert len(outbox) == 4
     _tick(cloud, prod_engine, ends + timedelta(hours=1))
     assert sent("【星軌 ERP】公司已轉為唯讀") == owners
@@ -436,9 +541,9 @@ def test_reminders_once(
     # 停用後每 30 天、刪除前 7 天
     _tick(cloud, prod_engine, ends + timedelta(days=30, hours=1))
     assert sent("【星軌 ERP】公司資料保留中，請記得下載完整資料") == owners
-    _tick(cloud, prod_engine, ends + timedelta(days=83, hours=1))
+    _tick(cloud, prod_engine, ends + timedelta(days=83))
     assert sent("【星軌 ERP】公司資料將在 7 天後刪除") == owners
-    assert "clerk@example.com" not in {m["to"] for m in outbox}
+    assert {m["to"] for m in outbox} == set(owners)
     assert _scalar(prod_engine, "SELECT count(*) FROM billing_reminder_log") == 5
 
 
@@ -473,6 +578,17 @@ def test_choose_plan_from_trial_enqueues_bill(
     )
     count = "SELECT count(*) FROM bg_job WHERE kind = 'billing.issue_bill'"
     assert _scalar(prod_engine, count) == 1
+
+    # 成員數超過方案人數（加上加購）的方案不能選
+    for i in range(5):
+        member = LaunchUser(boss.client.app, prod_engine, f"m{i}@example.com")
+        add_member(prod_engine, member, company, "sales")
+    res = boss.post(CHOOSE, {"plan_code": "standard", "cycle": "monthly", "extra_seats": 0})
+    assert error(res) == (409, "plan_seats_below_usage")
+    assert res.json()["error"]["message"] == (
+        "目前有 6 位成員（記帳士不佔名額），標準方案加上加購最多 5 人。請先移除成員，或增加加購人數"
+    )
+    boss.ok(boss.post(CHOOSE, {"plan_code": "standard", "cycle": "monthly", "extra_seats": 1}))
 
     bad = boss.post(CHOOSE, {"plan_code": "trial", "cycle": "monthly", "extra_seats": 0})
     assert error(bad) == (422, "payload_invalid")
@@ -626,3 +742,77 @@ def test_downgrade_pauses_jobs_and_consumers(
     finally:
         events.unregister_consumer(CONSUMER)
         jobs.unregister_kind(JOB_KIND)
+
+
+@pytest.mark.usefixtures("_test_commands")
+def test_platform_job_gets_plan_module_403(
+    owner: LaunchUser, prod_engine: Engine, prod_settings: Settings
+) -> None:
+    """平台工作（`company_id` 為空）遇到 plan_module 照樣拿到 403，由自己的逐公司處理略過
+    （Task 1 C-1 的規則不變）；只有公司的工作延後。"""
+    company = uuid.UUID(owner.ready())
+    owner.set_limits(modules=set(registry.PRODUCTION_MODULES) - {"inventory"})
+    now = clock.utcnow()
+    job = jobs.JobContext(
+        engine=prod_engine,
+        settings=prod_settings,
+        job=jobs.JobRow(
+            id=0, kind=JOB_KIND, company_id=None, payload={}, run_after=now, created_at=now
+        ),
+        now=now,
+    )
+    with pytest.raises(Problem) as caught:
+        job.run_system(company_id=company, action=TOUCH, handler=_noop, payload={}, key="pj-1")
+    assert (caught.value.status, caught.value.code) == (403, "plan_module")
+
+
+def test_trial_quota_concurrent(boss: LaunchUser, cloud: TestClient, prod_engine: Engine) -> None:
+    """同一個帳號同時建立兩家公司（已有 2 家試用中）：只有一家成功。"""
+    boss.create_company(TAX_IDS[0])
+    boss.create_company(TAX_IDS[1])
+    settings = _settings(cloud)
+    account = uuid.UUID(str(boss.account_id))
+    first_done = threading.Event()
+    results: dict[str, str] = {}
+
+    def create(tax_id: str, name: str) -> None:
+        with Session(prod_engine) as db:
+            try:
+                company_service.create_company(
+                    db,
+                    settings,
+                    account,
+                    tax_id=tax_id,
+                    name=name,
+                    industry="retail",
+                    now=clock.utcnow(),
+                )
+                if name == "甲":
+                    # 先拿到鎖的一方等第二個交易開始等鎖後才提交
+                    first_done.wait(timeout=2)
+                db.commit()
+                results[name] = "ok"
+            except Problem as exc:
+                db.rollback()
+                results[name] = exc.code
+
+    with Session(prod_engine) as db:
+        first = threading.Thread(target=create, args=(TAX_IDS[2], "甲"))
+        first.start()
+        # 等第一個交易拿到帳號的鎖（pg_locks 看得到 advisory lock）
+        for _ in range(100):
+            held = db.execute(
+                text("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted")
+            ).scalar()
+            if held:
+                break
+            threading.Event().wait(0.05)
+        second = threading.Thread(target=create, args=(TAX_IDS[3], "乙"))
+        second.start()
+        threading.Event().wait(0.3)
+        first_done.set()
+        first.join(timeout=10)
+        second.join(timeout=10)
+    assert results == {"甲": "ok", "乙": "trial_limit"}
+    trials = "SELECT count(*) FROM billing_subscription WHERE status = 'trialing'"
+    assert _scalar(prod_engine, trials) == 3
