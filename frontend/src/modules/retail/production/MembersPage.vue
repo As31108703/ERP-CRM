@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { reactive, ref } from "vue";
-import { RouterLink } from "vue-router";
+import { onMounted, reactive, ref } from "vue";
+import { RouterLink, useRoute } from "vue-router";
 import { ApiError, get } from "../../../api/client";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import { usePermissions } from "../../company/production";
@@ -45,6 +45,19 @@ function close(): void {
   editing.value = null;
   creating.value = false;
 }
+
+/** 從個資請求的「更正（連到原紀錄）」進來（`?record={id}`）：讀那一位會員並打開修改表單。 */
+const route = useRoute();
+const linkError = ref("");
+onMounted(async () => {
+  const id = route.query.record;
+  if (typeof id !== "string" || !id || !can("retail:write")) return;
+  try {
+    open(await get<Member>(`${API}/${encodeURIComponent(id)}`));
+  } catch (err) {
+    linkError.value = erpErrorMessage(err);
+  }
+});
 
 function explain(): string {
   const err = store.lastError;
@@ -119,6 +132,7 @@ async function toggleHistory(m: Member): Promise<void> {
     <section class="ppage__section">
       <p v-if="loadError" class="ppage__error" role="alert">{{ loadError }}</p>
       <p v-if="listError" class="ppage__error" role="alert">{{ listError }}</p>
+      <p v-if="linkError" class="ppage__error" role="alert" data-testid="member-link-error">{{ linkError }}</p>
       <p v-if="!loading && !loadError && items.length === 0" class="ppage__empty">還沒有會員。</p>
       <ul class="ppage__list">
         <li v-for="r in items" :key="r.id" class="ppage__row" data-testid="member-row">

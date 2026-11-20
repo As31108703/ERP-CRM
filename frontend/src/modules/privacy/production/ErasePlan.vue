@@ -57,12 +57,12 @@ function confirm(): void {
     <p class="ppage__meta" data-testid="stop-use-explain">{{ explain }}</p>
     <div class="ppage__actions">
       <template v-if="!confirming">
-        <button ref="startBtn" type="button" class="btn btn--primary" :disabled="busy || disabled" :title="reason ?? undefined" data-testid="erase-start" @click="ask">停止利用並遮蔽</button>
+        <button ref="startBtn" type="button" class="btn btn--danger" :disabled="busy || disabled" :title="reason ?? undefined" data-testid="erase-start" @click="ask">停止利用並遮蔽</button>
         <button type="button" class="btn btn--ghost" :disabled="busy" @click="emit('cancel')">回上一步</button>
       </template>
       <template v-else>
         <p class="eplan__warn" role="alert">確定要停止利用嗎？客戶關係資料會立即遮蔽，無法復原。</p>
-        <button ref="confirmBtn" type="button" class="btn btn--primary" :disabled="busy || disabled" data-testid="erase-confirm" @click="confirm">{{ busy ? "處理中…" : "確定停止利用" }}</button>
+        <button ref="confirmBtn" type="button" class="btn btn--danger" :disabled="busy || disabled" data-testid="erase-confirm" @click="confirm">{{ busy ? "處理中…" : "確定停止利用" }}</button>
         <button type="button" class="btn btn--ghost" :disabled="busy" data-testid="erase-back" @click="back">先不要</button>
       </template>
     </div>

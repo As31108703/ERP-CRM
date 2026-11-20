@@ -30,6 +30,12 @@ watch(
   },
 );
 
+/** 同一個按鈕切換「顯示／隱藏」（焦點留在按鈕上，`aria-pressed` 表示目前是否顯示完整值）。 */
+function toggle(): void {
+  if (revealed.value !== null) revealed.value = null;
+  else void reveal();
+}
+
 async function reveal(): Promise<void> {
   if (loading.value || revealed.value !== null || guard.disabled.value) return;
   loading.value = true;
@@ -48,29 +54,24 @@ async function reveal(): Promise<void> {
   }
 }
 
-function hide(): void {
-  revealed.value = null;
-}
 </script>
 
 <template>
   <span class="mval" data-testid="masked-value">
-    <span class="mval__text" :data-testid="`masked-${field}`">{{ revealed ?? value ?? "" }}</span>
-    <template v-if="masked && value">
-      <button
-        v-if="revealed === null"
-        type="button"
-        class="mval__btn"
-        :disabled="loading || guard.disabled.value"
-        :title="guard.reason.value ?? undefined"
-        :aria-label="`顯示完整${label}`"
-        data-testid="masked-reveal"
-        @click="reveal"
-      >
-        {{ loading ? "讀取中…" : "顯示" }}
-      </button>
-      <button v-else type="button" class="mval__btn" :aria-label="`隱藏完整${label}`" data-testid="masked-hide" @click="hide">隱藏</button>
-    </template>
+    <span class="mval__text" aria-live="polite" :data-testid="`masked-${field}`">{{ revealed ?? value ?? "" }}</span>
+    <button
+      v-if="masked && value"
+      type="button"
+      class="mval__btn"
+      :disabled="loading || (revealed === null && guard.disabled.value)"
+      :title="guard.reason.value ?? undefined"
+      :aria-label="`顯示完整${label}`"
+      :aria-pressed="revealed !== null"
+      data-testid="masked-toggle"
+      @click="toggle"
+    >
+      {{ loading ? "讀取中…" : revealed === null ? "顯示" : "隱藏" }}
+    </button>
     <span v-if="error" class="mval__error" role="alert" data-testid="masked-error">{{ error }}</span>
   </span>
 </template>

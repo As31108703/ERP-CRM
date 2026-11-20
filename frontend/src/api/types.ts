@@ -2831,6 +2831,8 @@ export interface PrivacyOptions {
   due_days: number;
   explain: string;
   stop_use_explain: string;
+  /** 匯出給當事人之後的說明（含下載代碼的期限，後端給）。 */
+  export_note?: string;
 }
 
 /** `GET /api/v1/privacy/requests` 的一筆；`days_left` 結案後是 null，逾期為負數。 */

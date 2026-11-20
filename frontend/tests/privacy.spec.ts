@@ -4,6 +4,9 @@ import { json } from "./overviewHarness";
 import { customer, roleView } from "./prodHarness";
 import { base, docOut } from "./erpDocHarness";
 import "../src/modules/privacy/production/PrivacyRequestsPage.vue";
+import { createMemoryHistory } from "vue-router";
+import { createAppRouter } from "../src/router";
+import LINK_TEMPLATES from "./fixtures/privacy-links.json";
 
 beforeEach(() => {
   resetClient();
@@ -40,6 +43,7 @@ const OPTIONS = {
   due_days: 30,
   explain: EXPLAIN,
   stop_use_explain: STOP_USE,
+  export_note: "已開始下載當事人資料檔，請交給當事人。下載代碼 24 小時內有效（後端）",
 };
 
 function request(id: number, over: Record<string, unknown> = {}) {
@@ -62,8 +66,8 @@ function hit(table: string, id: string, label: string, recordClass: string, link
   return { source: table, label, target_table: table, target_id: id, display, record_class: recordClass, doc_date: recordClass === "crm" ? null : "2026-10-01", link };
 }
 
-const CUSTOMER_HIT = hit("crm_record", "c1", "客戶與聯絡人", "crm", "/m/crm");
-const MEMBER_HIT = hit("rtl_member", "m1", "會員", "crm", "/erp/retail/members");
+const CUSTOMER_HIT = hit("crm_record", "c1", "客戶與聯絡人", "crm", "/m/crm?record=c1");
+const MEMBER_HIT = hit("rtl_member", "m1", "會員", "crm", "/erp/retail/members?record=m1");
 const ORDERS = ["o1", "o2", "o3", "o4", "o5"].map((id) => hit("sal_order", id, "訂單", "voucher", `/erp/sales/orders/${id}`, `SO-${id}`));
 const LOOKUP = {
   hits: [CUSTOMER_HIT, MEMBER_HIT, ...ORDERS],
@@ -176,11 +180,13 @@ describe("privacy requests", () => {
     await waitFor(() => callsTo(fetchMock, `${API}/exports/dl-1`, "GET").length === 1);
     expect(bodyOf(callsTo(fetchMock, `${API}/export`)[0])).toEqual({ request_id: 7, key_kind: "phone", key_value: PHONE });
     notStored("dl-1");
+    // 下載代碼的期限照登後端的說明
+    expect(wrapper.get("[data-testid=privacy-done]").text()).toBe(OPTIONS.export_note);
 
     await wrapper.get("[data-testid=privacy-correct]").trigger("click");
     await settle();
     const links = wrapper.findAll("[data-testid=privacy-correct-link]").map((a) => a.attributes("href"));
-    expect(links).toContain("/m/crm");
+    expect(links).toContain("/m/crm?record=c1");
     expect(links).toContain("/erp/sales/orders/o1");
   });
 
@@ -218,6 +224,116 @@ describe("privacy requests", () => {
   });
 });
 
+describe("privacy request flow", () => {
+  it("switching requests clears the previous subject", async () => {
+    stub({}, [request(7), request(8, { kind_label: "刪除（後端）" })]);
+    const { wrapper } = await mountApp(PAGE);
+    await lookup(wrapper);
+    expect(wrapper.findAll("[data-testid=lookup-group]").length).toBeGreaterThan(0);
+    await wrapper.get("[data-testid=privacy-work-8]").trigger("click");
+    await settle();
+    expect(wrapper.get("[data-testid=privacy-work]").text()).toContain("刪除（後端）");
+    expect((wrapper.get("[data-testid=lookup-value]").element as HTMLInputElement).value).toBe("");
+    expect(wrapper.findAll("[data-testid=lookup-group]")).toHaveLength(0);
+    expect(wrapper.get("[data-testid=privacy-work]").text()).not.toContain("王小明");
+    expect(wrapper.find("[data-testid=privacy-export]").exists()).toBe(false);
+  });
+
+  it("failed re-lookup invalidates the stop-use plan", async () => {
+    let fail = false;
+    const fetchMock = stub({
+      [`POST ${API}/lookup`]: () => (fail ? json(429, { error: { code: "rate_limited", message: "查找太多次了（後端）" } }) : json(200, LOOKUP)),
+    });
+    const { wrapper } = await mountApp(PAGE);
+    await lookup(wrapper);
+    await wrapper.get("[data-testid=privacy-stop-use]").trigger("click");
+    await settle();
+    expect(wrapper.find("[data-testid=erase-plan]").exists()).toBe(true);
+    fail = true;
+    await wrapper.get("[data-testid=lookup-value]").setValue("0922111222");
+    await wrapper.get("[data-testid=lookup-submit]").trigger("click");
+    await settle();
+    expect(wrapper.get("[data-testid=lookup-error]").text()).toBe("查找太多次了（後端）");
+    expect(wrapper.find("[data-testid=erase-plan]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=privacy-stop-use]").exists()).toBe(false);
+    expect(callsTo(fetchMock, `${API}/erase`)).toHaveLength(0);
+  });
+
+  it("nothing found offers no export or stop-use", async () => {
+    stub({ [`POST ${API}/lookup`]: { hits: [], plan: { erase: [], restrict: [], summary: "沒有找到這個人的資料" } } });
+    const { wrapper } = await mountApp(PAGE);
+    await lookup(wrapper);
+    expect(wrapper.find("[data-testid=lookup-empty]").exists()).toBe(true);
+    expect(wrapper.find("[data-testid=privacy-nothing]").exists()).toBe(true);
+    expect(wrapper.find("[data-testid=privacy-export]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=privacy-stop-use]").exists()).toBe(false);
+  });
+
+  it("close request sends status and note and reloads", async () => {
+    let closed = false;
+    const fetchMock = stub({
+      [`${API}/requests`]: () =>
+        json(200, { explain: EXPLAIN, items: [closed ? request(7, { status: "rejected", status_label: "已拒絕（後端）", days_left: null, result_note: "無法確認本人" }) : request(7)] }),
+      [`POST ${API}/requests/7/close`]: () => {
+        closed = true;
+        return json(200, { result: "7", replayed: false, version: 3, csrf: "csrf-view", receipt: { version: 3 } });
+      },
+    });
+    const { wrapper } = await mountApp(PAGE);
+    await wrapper.get("[data-testid=privacy-close-open-7]").trigger("click");
+    await settle();
+    const statuses = wrapper.findAll("[data-testid=privacy-close-status] option").map((o) => o.text());
+    expect(statuses).toEqual(["已完成（後端）", "已拒絕（後端）"]);
+    await wrapper.get("[data-testid=privacy-close-status]").setValue("rejected");
+    await wrapper.get("[data-testid=privacy-close-7] textarea").setValue(" 無法確認本人 ");
+    await wrapper.get("[data-testid=privacy-close-submit]").trigger("click");
+    await settle();
+    expect(bodyOf(callsTo(fetchMock, `${API}/requests/7/close`)[0])).toEqual({ status: "rejected", result_note: "無法確認本人" });
+    const row = wrapper.get("[data-testid=privacy-request-7]");
+    expect(row.text()).toContain("已拒絕（後端）");
+    expect(row.text()).toContain("無法確認本人");
+    expect(row.find("[data-testid=privacy-work-7]").exists()).toBe(false);
+  });
+
+  it("correction link templates resolve to real pages", () => {
+    // 與後端 `sources.link_templates()` 相同的清單（後端測試比對這個檔案）
+    const router = createAppRouter(createMemoryHistory());
+    expect(LINK_TEMPLATES.length).toBeGreaterThan(0);
+    for (const template of LINK_TEMPLATES as string[]) {
+      const resolved = router.resolve(template.replace("{id}", "11111111-1111-4111-8111-111111111111"));
+      expect(resolved.matched.length, template).toBeGreaterThan(0);
+      expect(resolved.matched[0].path, template).not.toBe("/:rest(.*)*");
+    }
+  });
+
+  it("crm correction link opens the record", async () => {
+    stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": session(),
+      "/api/v1/workspace/view": ownerView(),
+      "/api/v1/crm/records?collection=customers&limit=50": { items: [], next_cursor: null },
+      "/api/v1/crm/records?collection=contacts&limit=50": { items: [], next_cursor: null },
+      "/api/v1/crm/records?collection=customers&limit=200": { items: [], next_cursor: null },
+      "/api/v1/crm/records/k1": customer("k1", { collection: "contacts", name: "林聯絡", phone: PHONE }),
+    });
+    const { wrapper } = await mountApp("/m/crm?record=k1");
+    expect(wrapper.get("[data-testid=crm-tab-contacts]").attributes("aria-pressed")).toBe("true");
+    expect((wrapper.get("[data-testid=crm-field-name]").element as HTMLInputElement).value).toBe("林聯絡");
+  });
+
+  it("member correction link opens the member", async () => {
+    stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": session(),
+      "/api/v1/workspace/view": ownerView(),
+      "/api/v1/retail/members?limit=50": { items: [], next_cursor: null },
+      "/api/v1/retail/members/m1": { id: "m1", member_no: "M001", name: "王會員", phone: PHONE, email: null, birthday: null, joined_on: null, notes: null, archived_at: null, row_version: 1 },
+    });
+    const { wrapper } = await mountApp("/erp/retail/members?record=m1");
+    expect(wrapper.text()).toContain("修改會員");
+  });
+});
+
 describe("masked values", () => {
   const FIRST = "/api/v1/crm/records?collection=customers&limit=50";
 
@@ -239,9 +355,12 @@ describe("masked values", () => {
     const rows = wrapper.findAll("[data-testid=crm-row]");
     expect(rows[0].get("[data-testid=masked-phone]").text()).toBe("0912***678");
     // 沒有遮罩的值沒有「顯示」按鈕
-    expect(rows[1].find("[data-testid=masked-reveal]").exists()).toBe(false);
-    const button = rows[0].get("[data-testid=masked-reveal]");
+    expect(rows[1].find("[data-testid=masked-toggle]").exists()).toBe(false);
+    const button = rows[0].get("[data-testid=masked-toggle]");
     expect(button.attributes("aria-label")).toBe("顯示完整電話");
+    expect(button.attributes("aria-pressed")).toBe("false");
+    expect(rows[0].get("[data-testid=masked-phone]").attributes("aria-live")).toBe("polite");
+    (button.element as HTMLButtonElement).focus();
     await button.trigger("click");
     await button.trigger("click");
     await settle();
@@ -249,12 +368,17 @@ describe("masked values", () => {
     expect(calls).toHaveLength(1);
     expect(bodyOf(calls[0])).toEqual({ target_kind: "customer", target_id: "c1", field: "phone" });
     expect(wrapper.findAll("[data-testid=crm-row]")[0].get("[data-testid=masked-phone]").text()).toBe(PHONE);
-    expect(wrapper.find("[data-testid=masked-reveal]").exists()).toBe(false);
+    // 同一個按鈕切換成「隱藏」，焦點留在按鈕上
+    const toggle = wrapper.findAll("[data-testid=crm-row]")[0].get("[data-testid=masked-toggle]");
+    expect(toggle.text()).toBe("隱藏");
+    expect(toggle.attributes("aria-pressed")).toBe("true");
+    expect(document.activeElement).toBe(toggle.element);
     // 完整值不寫進瀏覽器儲存，也不進網址
     notStored(PHONE);
     expect(router.currentRoute.value.fullPath).not.toContain(PHONE);
     // 隱藏後回到遮罩值
-    await wrapper.get("[data-testid=masked-hide]").trigger("click");
+    await toggle.trigger("click");
+    expect(callsTo(fetchMock, "/api/v1/privacy/reveal")).toHaveLength(1);
     expect(wrapper.findAll("[data-testid=crm-row]")[0].get("[data-testid=masked-phone]").text()).toBe("0912***678");
     // 換頁再回來：不沿用完整值
     await router.push("/overview");
@@ -269,7 +393,7 @@ describe("masked values", () => {
       "POST /api/v1/privacy/reveal": () => json(403, { error: { code: "pii_restricted", message: "這筆資料已依當事人請求限制顯示（後端）" } }),
     });
     const { wrapper } = await mountApp("/m/crm");
-    await wrapper.get("[data-testid=masked-reveal]").trigger("click");
+    await wrapper.get("[data-testid=masked-toggle]").trigger("click");
     await settle();
     expect(wrapper.get("[data-testid=masked-error]").text()).toBe("這筆資料已依當事人請求限制顯示（後端）");
     expect(wrapper.get("[data-testid=masked-phone]").text()).toBe("0912***678");
@@ -304,7 +428,7 @@ describe("order buyer", () => {
     const buyer = wrapper.get("[data-testid=order-buyer]");
     expect(buyer.text()).toContain("王小明");
     expect(buyer.get("[data-testid='masked-buyer.phone']").text()).toBe("0912***678");
-    const reveals = buyer.findAll("[data-testid=masked-reveal]");
+    const reveals = buyer.findAll("[data-testid=masked-toggle]");
     expect(reveals).toHaveLength(2);
     await reveals[1].trigger("click");
     await settle();

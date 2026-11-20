@@ -10,7 +10,8 @@ import { lookupSubject, type SubjectKey } from "./privacyApi";
  * 結果依來源分組顯示。查找鍵與結果只放在元件的區域狀態，換頁就清掉。
  */
 const props = defineProps<{ keyKinds: LabelOption[]; disabled?: boolean }>();
-const emit = defineEmits<{ found: [key: SubjectKey, result: PrivacyLookup] }>();
+/** `searching`：開始新的查找（頁面先作廢上一次的結果與停止利用的計畫）；`cleared`：查找失敗。 */
+const emit = defineEmits<{ found: [key: SubjectKey, result: PrivacyLookup]; searching: []; cleared: [] }>();
 
 const kind = ref(props.keyKinds[0]?.value ?? "");
 const value = ref("");
@@ -45,12 +46,15 @@ async function submit(): Promise<void> {
     return;
   }
   busy.value = true;
+  result.value = null;
+  emit("searching");
   try {
     result.value = await lookupSubject(key);
     emit("found", key, result.value);
   } catch (err) {
     result.value = null;
     error.value = erpErrorMessage(err);
+    emit("cleared");
   } finally {
     busy.value = false;
   }

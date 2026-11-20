@@ -214,6 +214,12 @@ def register_source(
     )
 
 
+def link_templates() -> list[str]:
+    """所有來源登記的「更正」頁面路徑樣板（前端測試以 `frontend/tests/fixtures/privacy-links.json`
+    確認每個都對得到真的頁面）。"""
+    return sorted({s.link for s in _SOURCES.values() if s.link})
+
+
 def sources() -> list[Source]:
     return sorted(_SOURCES.values(), key=lambda s: (s.order, s.name))
 

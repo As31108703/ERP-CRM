@@ -1,0 +1,8 @@
+[
+  "/erp/channels/orders/{id}",
+  "/erp/einvoice/invoices/{id}",
+  "/erp/retail/members?record={id}",
+  "/erp/sales/orders/{id}",
+  "/erp/sales/shipments/{id}",
+  "/m/crm?record={id}"
+]

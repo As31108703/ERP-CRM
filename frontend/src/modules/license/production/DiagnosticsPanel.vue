@@ -22,12 +22,20 @@ const done = ref("");
 const acknowledged = ref(false);
 const working = ref(false);
 
+const loading = ref(false);
+
+/** 讀取（或重新讀取）預覽；換了一份預覽就要重新勾選「我已看過內容」。 */
 async function load(): Promise<void> {
+  if (loading.value) return;
+  loading.value = true;
   loadError.value = "";
+  acknowledged.value = false;
   try {
     preview.value = await fetchDiagnosticsPreview();
   } catch (err) {
     loadError.value = erpErrorMessage(err);
+  } finally {
+    loading.value = false;
   }
 }
 onMounted(load);
@@ -60,10 +68,16 @@ async function generate(): Promise<void> {
 <template>
   <section class="ppage__section" data-testid="diagnostics-panel">
     <h2 class="ppage__section-title">診斷包</h2>
-    <p v-if="loadError" class="ppage__error" role="alert">{{ loadError }}</p>
+    <div v-if="loadError" class="ppage__actions">
+      <p class="ppage__error" role="alert" data-testid="diagnostics-load-error">{{ loadError }}</p>
+      <button type="button" class="btn btn--sm" :disabled="loading" data-testid="diagnostics-reload" @click="load">{{ loading ? "讀取中…" : "重新讀取" }}</button>
+    </div>
     <template v-if="preview">
       <p class="ppage__lead" data-testid="diagnostics-explain">{{ preview.explain }}</p>
-      <h3 class="diag__title">診斷包裡有這些檔案</h3>
+      <div class="diag__head">
+        <h3 class="diag__title">診斷包裡有這些檔案</h3>
+        <button type="button" class="btn btn--sm btn--ghost" :disabled="loading" data-testid="diagnostics-reload" @click="load">{{ loading ? "讀取中…" : "重新讀取" }}</button>
+      </div>
       <ul class="ppage__list" data-testid="diagnostics-files">
         <li v-for="f in preview.files" :key="f.name" class="ppage__row">
           <div class="ppage__main">
@@ -98,8 +112,16 @@ async function generate(): Promise<void> {
 
 <style scoped src="../../company/prod.css"></style>
 <style scoped>
-.diag__title {
+.diag__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
   margin: 12px 0 4px;
+}
+.diag__title {
+  margin: 0;
   font-size: 0.95rem;
 }
 </style>

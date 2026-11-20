@@ -154,6 +154,14 @@ function stopWork(): void {
   correcting.value = false;
 }
 
+/** 開始新的查找或查找失敗：上一次的結果與停止利用的計畫作廢，回到第 1 步。 */
+function onLookupReset(): void {
+  subject.value = null;
+  found.value = null;
+  correcting.value = false;
+  step.value = 0;
+}
+
 function onFound(key: SubjectKey, result: PrivacyLookup): void {
   subject.value = key;
   found.value = result;
@@ -179,7 +187,7 @@ async function exportSubject(): Promise<void> {
   }
   const failed = await downloadFile(PRIVACY_API.exportDownload(token), SUBJECT_EXPORT_FILENAME);
   if (failed) error.value = failed;
-  else done.value = "已開始下載當事人資料檔，請交給當事人。下載代碼 24 小時內有效。";
+  else done.value = options.value?.export_note ?? "已開始下載當事人資料檔，請交給當事人。";
   await showResult();
 }
 
@@ -279,7 +287,8 @@ async function erase(): Promise<void> {
       </ul>
     </section>
 
-    <section v-if="workingRequest && options" class="ppage__section" data-testid="privacy-work">
+    <!-- 以請求編號為 key：換處理另一筆請求時整區重建，上一位當事人的查找鍵與結果不會留在畫面上 -->
+    <section v-if="workingRequest && options" :key="workingRequest.id" class="ppage__section" data-testid="privacy-work">
       <div class="ppage__section-head">
         <h2 class="ppage__section-title">處理：{{ workingRequest.kind_label }}（收件 {{ workingRequest.received_on }}）</h2>
         <button type="button" class="btn btn--ghost btn--sm" :disabled="busy" data-testid="privacy-work-close" @click="stopWork">收起</button>
@@ -287,16 +296,19 @@ async function erase(): Promise<void> {
       <StepProgress label="處理步驟" :steps="STEPS" :current="step" />
 
       <h3 class="priv__step">1. 找到這個人</h3>
-      <SubjectLookup :key-kinds="options.key_kinds" :disabled="busy || guard.disabled.value" @found="onFound" />
+      <SubjectLookup :key-kinds="options.key_kinds" :disabled="busy || guard.disabled.value" @found="onFound" @searching="onLookupReset" @cleared="onLookupReset" />
 
       <template v-if="step >= 1 && found">
         <h3 class="priv__step">2. 選擇要做什麼</h3>
-        <p class="ppage__meta">匯出與停止利用時，查找內容要和建立請求時的當事人相同。</p>
-        <div class="ppage__actions">
-          <button type="button" class="btn" :disabled="busy || guard.disabled.value" data-testid="privacy-export" @click="exportSubject">匯出給當事人</button>
-          <button type="button" class="btn" :aria-expanded="correcting" :disabled="busy" data-testid="privacy-correct" @click="correcting = !correcting">更正（連到原紀錄）</button>
-          <button type="button" class="btn" :disabled="busy || guard.disabled.value" data-testid="privacy-stop-use" @click="step = 2">停止利用並遮蔽</button>
-        </div>
+        <p v-if="found.hits.length === 0" class="ppage__meta" data-testid="privacy-nothing">沒有找到這個人的資料，不需要匯出或停止利用。請確認查找內容，或以「結案」回覆當事人。</p>
+        <template v-else>
+          <p class="ppage__meta">匯出與停止利用時，查找內容要和建立請求時的當事人相同。</p>
+          <div class="ppage__actions">
+            <button type="button" class="btn" :disabled="busy || guard.disabled.value" data-testid="privacy-export" @click="exportSubject">匯出給當事人</button>
+            <button type="button" class="btn" :aria-expanded="correcting" :disabled="busy" data-testid="privacy-correct" @click="correcting = !correcting">更正（連到原紀錄）</button>
+            <button type="button" class="btn btn--danger" :disabled="busy || guard.disabled.value" data-testid="privacy-stop-use" @click="step = 2">停止利用並遮蔽</button>
+          </div>
+        </template>
         <ul v-if="correcting" class="ppage__list" data-testid="privacy-correct-list">
           <li v-for="h in found.hits" :key="`${h.target_table}:${h.target_id}`" class="ppage__row">
             <span class="ppage__name">{{ h.label }} {{ h.display }}</span>
@@ -307,7 +319,7 @@ async function erase(): Promise<void> {
         </ul>
       </template>
 
-      <template v-if="step >= 2 && found">
+      <template v-if="step >= 2 && found && found.hits.length > 0">
         <h3 class="priv__step">3. 系統告訴你哪些會刪、哪些依法保留到哪一天</h3>
         <ErasePlan :plan="found.plan" :explain="options.stop_use_explain" :busy="busy" :disabled="guard.disabled.value" :reason="guard.reason.value" @confirm="erase" @cancel="step = 1" />
       </template>

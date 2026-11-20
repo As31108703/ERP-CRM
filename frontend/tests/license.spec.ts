@@ -121,6 +121,53 @@ describe("license", () => {
     expect(band.get("[data-testid=license-band-link]").attributes("href")).toBe("/company/license");
   });
 
+  it("limits notice waits for the license and falls back when it fails", async () => {
+    const warn = "授權還有 20 天到期（有效至 2027-12-31），請老闆聯絡我們續約並上傳新的授權檔";
+    let release: (r: Response) => void = () => {};
+    const fetchMock = stub(() => new Promise<Response>((resolve) => (release = resolve)), {}, roleView("sales"), limits({ message: warn }));
+    const router = (await import("../src/router")).createAppRouter((await import("vue-router")).createMemoryHistory());
+    const { mount } = await import("@vue/test-utils");
+    const App = (await import("../src/App.vue")).default;
+    const wrapper = mount(App, { global: { plugins: [router] }, attachTo: document.body });
+    await router.push("/overview");
+    const { useLimitsStore } = await import("../src/stores/limits");
+    // /license 一直沒回應時 settle 不會安靜下來：自己等到 /limits 讀到、/license 已送出
+    for (let i = 0; i < 200 && !(useLimitsStore().data !== null && callsTo(fetchMock, "/api/v1/license", "GET").length === 1); i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    expect(useLimitsStore().data).not.toBeNull();
+    // /license 還沒回應：業務不會先看到剩餘天數
+    expect(wrapper.find("[data-testid=read-only-message]").exists()).toBe(false);
+    // /license 讀取失敗：照舊顯示 /limits 的提示
+    release(json(500, { error: { code: "internal", message: "伺服器錯誤" } }));
+    await waitFor(() => wrapper.find("[data-testid=read-only-message]").exists());
+    expect(wrapper.get("[data-testid=read-only-message]").text()).toBe(warn);
+    expect(wrapper.find("[data-testid=license-band]").exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("diagnostics preview retry resets the acknowledgement", async () => {
+    let fail = true;
+    stub(license(), {
+      "/api/v1/ops/diagnostics/preview": () =>
+        fail ? json(503, { error: { code: "unavailable", message: "暫時讀不到（後端）" } }) : json(200, { explain: EXPLAIN, files: [{ name: "version.json", summary: "版本（後端）" }] }),
+    });
+    const { wrapper } = await mountApp("/company/license");
+    expect(wrapper.get("[data-testid=diagnostics-load-error]").text()).toBe("暫時讀不到（後端）");
+    fail = false;
+    await wrapper.get("[data-testid=diagnostics-reload]").trigger("click");
+    await settle();
+    expect(wrapper.find("[data-testid=diagnostics-load-error]").exists()).toBe(false);
+    await wrapper.get("[data-testid=diagnostics-ack]").setValue(true);
+    expect(wrapper.get("[data-testid=diagnostics-generate]").attributes("disabled")).toBeUndefined();
+    // 重新讀取預覽：要重新勾選
+    await wrapper.get("[data-testid=diagnostics-reload]").trigger("click");
+    await settle();
+    expect((wrapper.get("[data-testid=diagnostics-ack]").element as HTMLInputElement).checked).toBe(false);
+    expect(wrapper.get("[data-testid=diagnostics-generate]").attributes("disabled")).toBeDefined();
+  });
+
   it("clock skew warning", async () => {
     stub(license({ clock_skew: true, message: SKEW }), { "/api/v1/ops/diagnostics/preview": { explain: EXPLAIN, files: [] } });
     const { wrapper } = await mountApp("/company/license");

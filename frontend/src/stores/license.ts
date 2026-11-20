@@ -16,6 +16,8 @@ const BAND_STATES = new Set(["warning", "grace"]);
 export const useLicenseStore = defineStore("license", () => {
   const data = ref<LicenseView | null>(null);
   const companyId = ref<string | null>(null);
+  /** 這家公司的授權狀態已經讀過一次（成功或失敗）；讀到之前唯讀色帶不先顯示授權提示。 */
+  const settled = ref(false);
   let generation = 0;
 
   /** 頂端提示：過期寬限期每個人都看到（紅色）；到期前只有老闆與會計看到（後端的 `remind`）。 */
@@ -35,14 +37,22 @@ export const useLicenseStore = defineStore("license", () => {
       return;
     }
     const gen = ++generation;
-    if (companyId.value !== company) data.value = null;
+    if (companyId.value !== company) {
+      data.value = null;
+      settled.value = false;
+    }
     try {
       const view = await get<LicenseView>(LICENSE_API);
       if (gen !== generation || getCompanyId() !== company) return;
       data.value = view && typeof view === "object" && typeof view.state === "string" ? view : null;
       companyId.value = company;
+      settled.value = true;
     } catch {
-      // 讀不到時保留上一份（同一家公司）
+      // 讀不到時保留上一份（同一家公司）；唯讀色帶改回照登 /limits 的提示
+      if (gen === generation && getCompanyId() === company) {
+        companyId.value = company;
+        settled.value = true;
+      }
     }
   }
 
@@ -50,7 +60,8 @@ export const useLicenseStore = defineStore("license", () => {
     generation++;
     data.value = null;
     companyId.value = null;
+    settled.value = false;
   }
 
-  return { data, band, ownsNotice, load, reset };
+  return { data, settled, band, ownsNotice, load, reset };
 });

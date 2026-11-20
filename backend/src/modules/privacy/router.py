@@ -149,6 +149,7 @@ def options(ctx: CommandContext = Manage) -> dict[str, Any]:
         "due_days": requests.DUE_DAYS,
         "explain": EXPLAIN,
         "stop_use_explain": STOP_USE_EXPLAIN,
+        "export_note": export.download_note(),
     }
 
 

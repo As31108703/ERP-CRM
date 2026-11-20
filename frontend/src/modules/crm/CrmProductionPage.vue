@@ -5,6 +5,7 @@ import type { AuditEntry, CrmRecord, Page } from "../../api/types";
 import { authErrorMessage } from "../../lib/authErrors";
 import { formatDateTime } from "../../lib/format";
 import { useWorkspaceStore } from "../../stores/workspace";
+import { useRoute } from "vue-router";
 import type { FormField } from "../../ui/FormDialog.vue";
 import { COMPANY_API, usePermissions } from "../company/production";
 import PageHead from "../shared/PageHead.vue";
@@ -21,6 +22,7 @@ import { CRM_COLLECTIONS, type CrmCollection } from "./fields";
  */
 const store = useWorkspaceStore();
 const { can } = usePermissions();
+const route = useRoute();
 
 const PAGE = 50;
 const API = "/api/v1/crm";
@@ -97,7 +99,28 @@ function customerName(id: string | null): string {
   return customerOptions.value.find((o) => o.value === id)?.label ?? "";
 }
 
-onMounted(() => void load());
+onMounted(() => {
+  void load();
+  void openLinked();
+});
+
+/**
+ * 從個資請求的「更正（連到原紀錄）」進來（`?record={id}`）：讀那一筆（`GET /crm/records/{id}`），
+ * 切到它的集合並打開修改表單；沒有修改權限時只切到該集合。網址只有紀錄 id，沒有個資。
+ */
+async function openLinked(): Promise<void> {
+  const id = route.query.record;
+  if (typeof id !== "string" || !id) return;
+  try {
+    const row = await get<CrmRecord>(`${API}/records/${encodeURIComponent(id)}`);
+    if (row.collection !== "customers" && row.collection !== "contacts") return;
+    collection.value = row.collection;
+    await nextTick();
+    if (writable.value) openForm(row);
+  } catch (err) {
+    loadError.value = authErrorMessage(err);
+  }
+}
 watch(collection, (c) => {
   closeForm();
   stale.value = "";

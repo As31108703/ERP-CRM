@@ -5,13 +5,14 @@ import io
 import json
 from collections.abc import Callable
 from datetime import date
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 from sqlalchemy import Engine
 
-from src.modules.privacy import mask, retention
+from src.modules.privacy import mask, retention, sources
 from tests.erp.einvoice.conftest import _einvoice_hooks, _simulated_provider  # noqa: F401
 from tests.erp.helpers import MEMBERS, SALES_ORDERS, SHIPMENTS
 from tests.launch.helpers import clear_limits, set_limits
@@ -178,8 +179,8 @@ def test_screen_flags_and_sentences(world: World) -> None:
         "期間只有老闆、會計、記帳士查帳時看得到，保存期滿自動清除"
     )
     links = {(h["target_table"], h["target_id"]): h["link"] for h in body["hits"]}
-    assert links[("crm_record", w.customer)] == "/m/crm"
-    assert links[("rtl_member", w.member)] == "/erp/retail/members"
+    assert links[("crm_record", w.customer)] == f"/m/crm?record={w.customer}"
+    assert links[("rtl_member", w.member)] == f"/erp/retail/members?record={w.member}"
     assert links[("sal_order", w.order)] == f"/erp/sales/orders/{w.order}"
     assert links[("einvoice", w.invoice_id)] == f"/erp/einvoice/invoices/{w.invoice_id}"
     assert links[("evt_invoice_request", str(w.request_id))] is None
@@ -194,6 +195,22 @@ def test_screen_flags_and_sentences(world: World) -> None:
         "record_id",
     ]
     assert "稽核紀錄中舊的客戶名稱不會改寫" in opts["stop_use_explain"]
+    assert "24 小時內有效" in opts["export_note"]
+    # 「更正」連到的那一筆：單筆讀取（遮罩規則同清單）
+    one = w.sales.ok(w.sales.get(f"/api/v1/crm/records/{w.customer}"))
+    assert (one["id"], one["collection"], one["phone"]) == (w.customer, "customers", "0912***678")
+    assert w.owner.ok(w.owner.get(f"/api/v1/crm/records/{w.customer}"))["phone"] == PHONE
+    assert error(w.owner.get("/api/v1/crm/records/not-a-uuid")) == (404, "record_missing")
+    member = w.sales.ok(w.sales.get(f"{MEMBERS}/{w.member}"))
+    assert (member["id"], member["phone"]) == (w.member, "0912***678")
+
+
+def test_link_templates_match_frontend_fixture() -> None:
+    """後端的「更正」連結樣板與前端測試的樣板清單相同（前端以 router.resolve 確認都是真的頁面）。"""
+    fixture = Path(__file__).resolve().parents[3] / "frontend/tests/fixtures/privacy-links.json"
+    if not fixture.exists():
+        pytest.skip("沒有前端原始碼（例如在映像檔內執行）")
+    assert sources.link_templates() == json.loads(fixture.read_text(encoding="utf-8"))
 
 
 def test_erase_crm_and_restrict_vouchers(world: World) -> None:
