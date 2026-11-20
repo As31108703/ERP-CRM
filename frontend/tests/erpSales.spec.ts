@@ -47,6 +47,24 @@ describe("erp sales pages", () => {
     expect(router.currentRoute.value.path).toBe("/erp/sales/orders/o1");
   });
 
+  it("payment terms on quote and order come from erp options", async () => {
+    // SP6 T7 m-7：付款方式的名稱照後端 `/erp/options` 的 `payment_terms`，前端不另存
+    stubApi(
+      base("owner", {
+        "/api/v1/erp/options": { payment_terms: [{ value: "cash", label: "現結（後端）" }, { value: "monthly", label: "月結（後端）" }] },
+        "/api/v1/sales/quotes/q1": docOut("sal_quote", "q1", { status: "draft", customer_id: "c1", lines: QL }),
+        "/api/v1/sales/sales-orders/o1": docOut("sal_order", "o1", { status: "draft", customer_id: "c1", lines: QL }),
+      }),
+    );
+    const labels = (w: { get: (s: string) => { findAll: (s: string) => { text: () => string; attributes: (n: string) => string | undefined }[] } }) =>
+      w.get("[data-testid=hdr-payment_terms]").findAll("option").filter((o) => o.attributes("value")).map((o) => o.text());
+    const { wrapper, router } = await mountApp("/erp/sales/quotes/q1");
+    expect(labels(wrapper)).toEqual(["現結（後端）", "月結（後端）"]);
+    await router.push("/erp/sales/orders/o1");
+    await settle();
+    expect(labels(wrapper)).toEqual(["現結（後端）", "月結（後端）"]);
+  });
+
   it("quote expired shows extend option", async () => {
     const fetchMock = stubApi(
       base("owner", {

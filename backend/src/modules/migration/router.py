@@ -3,13 +3,23 @@
 模組 `migration` 是平台功能（沒有 ModuleSpec，不需要啟用；裁定 R-2）。
 
 - `GET /api/v1/migration/status`（`migration:read`）→ `{opening_date, opening_date_locked,
-  opening_status, completed_at, accounting_enabled, steps, row_version, opening_version}`：
+  opening_date_reason, opening_status, completed_at, accounting_enabled, steps, row_version,
+  opening_version}`：
+  - `opening_date_reason`：目前的人不能改開帳日時的一句說明（已有過帳單據、已完成開帳、
+    角色沒有 `migration:complete`，依序取第一個）；可以改時 null；
   - `row_version` 是開帳日設定（`erp_company_setting`）的紀錄版本，`migration.set_opening_date`
     的 `If-Match-Record` 用它；`opening_version` 是開帳狀態（`mig_settings`）的版本，完成開帳與
     重新開帳的 `If-Match-Record` 用它；
-  - `steps` 依精靈順序 `[{key, label, order, status, batches: [{id, status, rows, committed_at,
-    voided}], skipped}]`，`status` 是 `todo`｜`done`（有寫入完成的批次）｜`skipped`（使用者略過）｜
-    `locked`（這一步要的模組沒有啟用：會計步驟要會計模組、會員要門市模組）。
+  - `steps` 依精靈順序 `[{key, label, order, status, status_label, batches: [{id, status,
+    status_label, rows, committed_at, voided}], skipped, requires_module, requires_module_label,
+    writable, reason}]`，`status` 是 `todo`｜`done`（有寫入完成的批次）｜
+    `skipped`（使用者略過）｜
+    `locked`（這一步要的模組沒有啟用：會計步驟要會計模組、會員要門市模組）；`status_label` 是
+    狀態的白話名稱（批次的取自框架的 `STATUS_LABELS`，作廢的批次是「已作廢」）；
+    `requires_module` 是這一步要啟用的模組、`requires_module_label` 是它的名稱（模組自己宣告的
+    `ModuleSpec.label`；沒有限制時都是 null）。`writable` 是目前的人的角色有沒有這一步的權限
+    （搬遷種類是 `KindDef.permission`；核對是過帳開帳傳票的 `migration:finance`；完成開帳是
+    `migration:complete`），沒有時 `reason` 說明要找誰（依權限表推得的角色名稱）。
     `batches` 是這一步還沒過期的匯入批次（`rows` 是沒有略過的列數，`voided` 是批次建立的
     期初資料已經作廢重匯：批次記下作廢，或它建立的期初開帳單都已作廢）；確認的批次全部作廢時，
     這一步回到 `todo`。最後兩步 `reconcile`（核對：`reconciliation` 沒有 `blockers` 或已完成
@@ -42,7 +52,6 @@
 """
 
 import uuid
-from datetime import datetime
 from typing import Any
 from urllib.parse import quote
 
@@ -56,11 +65,12 @@ from src.modules.erp.common.settings_router import parse_opening_date
 from src.modules.migration import completion, fields, opening_stock, state, templates
 from src.modules.migration import master as _master  # noqa: F401  （登記主檔的搬遷種類）
 from src.modules.migration import open_items as _open_items  # noqa: F401  （期初應收應付）
-from src.platform import commands, permissions
+from src.platform import commands, permissions, registry
 from src.platform.commands import Command
 from src.platform.context import CommandContext
 from src.platform.fileimport.entity import ImpBatchRow, ImpRowRow
 from src.platform.fileimport.service import COMMITTED
+from src.platform.fileimport.service import STATUS_LABELS as BATCH_STATUS_LABELS
 from src.platform.pipeline import (
     CommandPipeline,
     MutationResponse,
@@ -72,13 +82,15 @@ from src.platform.records import RECORD_VERSION_HEADER, parse_record_version
 
 MODULE = "migration"
 READ = "migration:read"
+COMPLETE_PERMISSION = "migration:complete"
+FINANCE_PERMISSION = "migration:finance"
 SET_OPENING_DATE = "migration.set_opening_date"
 SKIP_STEP = "migration.skip_step"
 UNSKIP_STEP = "migration.unskip_step"
 
 commands.register_production(
     MODULE,
-    Command(SET_OPENING_DATE, "migration:complete", "update", label="設定開帳日"),
+    Command(SET_OPENING_DATE, COMPLETE_PERMISSION, "update", label="設定開帳日"),
     Command(SKIP_STEP, READ, "update", label="略過搬遷步驟"),
     Command(UNSKIP_STEP, READ, "update", label="取消略過搬遷步驟"),
     Command(
@@ -88,10 +100,10 @@ commands.register_production(
         label="作廢搬遷的期初庫存",
     ),
     Command(
-        completion.POST_OPENING, "migration:finance", "transition", label="過帳開帳傳票（搬遷）"
+        completion.POST_OPENING, FINANCE_PERMISSION, "transition", label="過帳開帳傳票（搬遷）"
     ),
-    Command(completion.COMPLETE, "migration:complete", "transition", label="完成開帳"),
-    Command(completion.REOPEN, "migration:complete", "transition", label="重新開帳"),
+    Command(completion.COMPLETE, COMPLETE_PERMISSION, "transition", label="完成開帳"),
+    Command(completion.REOPEN, COMPLETE_PERMISSION, "transition", label="重新開帳"),
 )
 
 router = APIRouter(prefix="/api/v1/migration")
@@ -100,6 +112,14 @@ TODO = "todo"
 DONE = "done"
 SKIPPED = "skipped"
 LOCKED = "locked"
+# 步驟狀態的白話名稱（後端定義，精靈照登）
+STATUS_LABELS: dict[str, str] = {
+    TODO: "還沒做",
+    DONE: "完成",
+    SKIPPED: "已略過",
+    LOCKED: "還沒開放",
+}
+VOIDED_LABEL = "已作廢"
 # 精靈最後兩步的 key（不是搬遷種類）
 RECONCILE = "reconcile"
 COMPLETE = "complete"
@@ -133,26 +153,62 @@ def _step_status(
     return TODO
 
 
+def missing_permission_reason(roles: frozenset[str], permission: str) -> str | None:
+    """角色有這個權限時 None；沒有時說明要找誰（擁有這個權限的角色名稱，依權限表推得）。"""
+    if permissions.has(roles, permission):
+        return None
+    holders = [
+        permissions.role_label(role)
+        for role, granted in permissions.ROLE_PERMISSIONS.items()
+        if permission in granted
+    ]
+    return f"你的角色不能做這一步，請找{'或'.join(holders)}"
+
+
+def _access(roles: frozenset[str], permission: str) -> dict[str, Any]:
+    reason = missing_permission_reason(roles, permission)
+    return {"writable": reason is None, "reason": reason}
+
+
+def _module_label(module: str | None) -> str | None:
+    if module is None:
+        return None
+    spec = registry.get_spec(module, registry.PRODUCTION)
+    return spec.label if spec is not None and spec.label else module
+
+
 def _final_steps(
-    db: Session, company_id: uuid.UUID, now: datetime, opening_status: str
+    ctx: CommandContext, company_id: uuid.UUID, opening_status: str
 ) -> list[dict[str, Any]]:
     """精靈最後兩步：核對（`reconciliation` 沒有 `blockers`）與完成開帳（`opening_status`）。"""
     completed = opening_status == state.COMPLETED
-    ready = completed or not completion.reconciliation(db, company_id, now)["blockers"]
+    ready = completed or not completion.reconciliation(ctx.db, company_id, ctx.now)["blockers"]
     return [
         {
             "key": key,
             "label": label,
             "order": order,
             "status": DONE if done else TODO,
+            "status_label": STATUS_LABELS[DONE if done else TODO],
             "batches": [],
             "skipped": False,
+            "requires_module": None,
+            "requires_module_label": None,
+            **_access(ctx.roles, permission),
         }
-        for key, label, order, done in (
-            (RECONCILE, "核對", "9", ready),
-            (COMPLETE, "完成開帳", "10", completed),
+        for key, label, order, done, permission in (
+            (RECONCILE, "核對", "9", ready, FINANCE_PERMISSION),
+            (COMPLETE, "完成開帳", "10", completed, COMPLETE_PERMISSION),
         )
     ]
+
+
+def _opening_date_reason(ctx: CommandContext, locked: bool, opening_status: str) -> str | None:
+    if locked:
+        return settings.opening_date_locked().message
+    if opening_status == state.COMPLETED:
+        return state.opening_completed_problem().message
+    return missing_permission_reason(ctx.roles, COMPLETE_PERMISSION)
 
 
 def status_out(ctx: CommandContext) -> dict[str, Any]:
@@ -170,16 +226,23 @@ def status_out(ctx: CommandContext) -> dict[str, Any]:
     steps = []
     for kdef in fields.KINDS.values():
         batches = by_kind.get(kdef.kind, [])
+        status = _step_status(kdef, company.modules, batches, skipped, voided)
         steps.append(
             {
                 "key": kdef.kind,
                 "label": kdef.label,
                 "order": kdef.order,
-                "status": _step_status(kdef, company.modules, batches, skipped, voided),
+                "status": status,
+                "status_label": STATUS_LABELS[status],
                 "batches": [
                     {
                         "id": str(b.id),
                         "status": b.status,
+                        "status_label": (
+                            VOIDED_LABEL
+                            if b.id in voided
+                            else BATCH_STATUS_LABELS.get(b.status, b.status)
+                        ),
                         "rows": counts.get(b.id, 0),
                         "committed_at": b.committed_at.isoformat() if b.committed_at else None,
                         "voided": b.id in voided,
@@ -187,13 +250,18 @@ def status_out(ctx: CommandContext) -> dict[str, Any]:
                     for b in batches
                 ],
                 "skipped": kdef.kind in skipped,
+                "requires_module": kdef.requires_module,
+                "requires_module_label": _module_label(kdef.requires_module),
+                **_access(ctx.roles, kdef.permission),
             }
         )
     opening_status = mig.opening_status if mig is not None else state.NOT_STARTED
-    steps += _final_steps(db, company.id, ctx.now, opening_status)
+    steps += _final_steps(ctx, company.id, opening_status)
+    locked = docs.has_posted_docs(db, company.id)
     return {
         "opening_date": setting.opening_date.isoformat(),
-        "opening_date_locked": docs.has_posted_docs(db, company.id),
+        "opening_date_locked": locked,
+        "opening_date_reason": _opening_date_reason(ctx, locked, opening_status),
         "opening_status": opening_status,
         "completed_at": mig.completed_at.isoformat() if mig and mig.completed_at else None,
         "accounting_enabled": "accounting" in company.modules,

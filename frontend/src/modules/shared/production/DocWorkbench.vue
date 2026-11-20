@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from "vue";
+import { computed, onMounted, reactive, ref, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import { ApiError, get } from "../../../api/client";
 import type { DocOut, EditableLine, LineColumn } from "../../../api/types";
@@ -19,6 +19,7 @@ import { erpErrorMessage } from "./errors";
 import { blankLine as newLine, resolveTypedRows } from "./lines";
 import { dollarsToMinor, fmtQty, isQty, minorToDollars } from "./qty";
 import { useErpFlags } from "./useErpFlags";
+import { useErpOptions } from "./useErpOptions";
 import { type DocWarning, warningList, warningText } from "./warnings";
 import "./erp.css";
 
@@ -526,8 +527,12 @@ function partyLabel(f: HeaderField): string | null {
   const name = f.type === "supplier" ? doc.value?.supplier_name : f.type === "customer" ? doc.value?.customer_name : null;
   return typeof name === "string" && name ? name : null;
 }
+/** `optionsFrom` 的欄位：選項來自後端 `/erp/options`（有這種欄位才讀）。 */
+const erpOptions = useErpOptions({ immediate: false });
+if (props.cfg.headerFields.some((f) => f.optionsFrom)) onMounted(() => void erpOptions.reload());
 function selectOptions(f: HeaderField): { value: string; label: string }[] {
   if (f.type === "warehouse") return flags.warehouses.value.map((w) => ({ value: w.id, label: w.name }));
+  if (f.optionsFrom) return erpOptions.options.value[f.optionsFrom];
   return f.options ?? [];
 }
 function emptyLabel(f: HeaderField): string {

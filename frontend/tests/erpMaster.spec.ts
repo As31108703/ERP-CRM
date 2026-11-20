@@ -89,6 +89,31 @@ describe("erp master data pages", () => {
     expect(wrapper.get("[data-testid=supplier-error]").text()).toBe("後端訊息");
   });
 
+  it("warehouse kinds and payment terms come from erp options", async () => {
+    // 名稱照後端 `/erp/options`（SP6 T3 m3）；前端不另存「倉庫／委外廠」「現結」名稱表
+    stubApi(
+      base("owner", {
+        "/api/v1/erp/options": {
+          warehouse_kinds: [{ value: "warehouse", label: "一般倉庫（後端）" }, { value: "store", label: "門市（後端）" }, { value: "subcontractor", label: "委外加工廠（後端）" }],
+          payment_terms: [{ value: "cash", label: "現結（後端）" }, { value: "monthly", label: "月結（後端）" }],
+        },
+        "/api/v1/inventory/warehouses": { items: [{ id: "w2", code: "SUB1", name: "代工廠", kind: "subcontractor", nettable: false, row_version: 1, archived_at: null }] },
+        "/api/v1/purchasing/suppliers?limit=50": { items: [], next_cursor: null },
+        "POST /api/v1/inventory/warehouses": { result: "w9" },
+      }),
+    );
+    const { wrapper, router } = await mountApp("/erp/warehouses");
+    expect(wrapper.get("[data-testid=warehouse-row]").text()).toContain("委外加工廠（後端）");
+    await wrapper.get("[data-testid=warehouse-create]").trigger("click");
+    const kinds = wrapper.get("[data-testid=warehouse-field-kind]").findAll("option");
+    expect(kinds.map((o) => o.text())).toEqual(["一般倉庫（後端）", "門市（後端）", "委外加工廠（後端）"]);
+    await router.push("/erp/suppliers");
+    await settle();
+    await wrapper.get("[data-testid=supplier-create]").trigger("click");
+    const terms = wrapper.get("[data-testid=supplier-field-payment_terms]").findAll("option");
+    expect(terms.map((o) => [o.attributes("value"), o.text()])).toEqual([["cash", "現結（後端）"], ["monthly", "月結（後端）"]]);
+  });
+
   it("customer profile section and duplicate hint", async () => {
     const fetchMock = stubApi(
       base("owner", {

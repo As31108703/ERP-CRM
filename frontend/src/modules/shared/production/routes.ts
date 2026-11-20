@@ -3,7 +3,8 @@ export interface ErpRoute {
   name: string;
   title: string;
   permission: string;
-  module: string;
+  /** 這一頁要啟用的模組；平台功能（例如「從舊系統搬資料」，沒有 ModuleSpec）不給，只看權限。 */
+  module?: string;
   component: () => Promise<unknown>;
   /** 傳給頁面元件的 props（例如開發者頁的 `mode`）。 */
   props?: Record<string, unknown>;
@@ -127,6 +128,8 @@ export const ERP_ROUTES: ErpRoute[] = [
   { path: "/erp/developer", name: "erp-developer", title: "開發者", permission: "developer:manage", module: "developer", component: () => import("../../developer/DeveloperPage.vue"), props: { mode: "production" } },
   // 老闆看板：有 arap:read 就能看（業務也看得到應收、應付兩張；其他數字由後端依 accounting:read 決定給不給）
   { path: "/erp/money/dashboard", name: "erp-money-dashboard", title: "老闆看板", permission: "arap:read", module: "accounting", component: () => import("../../accounting/production/money/DashboardPage.vue") },
+  // 從舊系統搬資料（SP6 Task 7）：平台功能，每家正式模式公司都有，不看模組（裁定 R-2）
+  { path: "/erp/migration", name: "erp-migration", title: "從舊系統搬資料", permission: "migration:read", component: () => import("../../migration/production/MigrationWizardPage.vue") },
 ];
 
 export const ERP_NAV: ErpNavItem[] = [
@@ -271,7 +274,7 @@ export function routeOpen(name: string, view: { modules: string[]; permissions: 
   const route = ERP_ROUTES.find((r) => r.name === name);
   if (!route || !view) return false;
   const perms = new Set(view.permissions);
-  return view.modules.includes(route.module) && perms.has(route.permission) && (route.alsoRequires ?? []).every((p) => perms.has(p));
+  return (route.module === undefined || view.modules.includes(route.module)) && perms.has(route.permission) && (route.alsoRequires ?? []).every((p) => perms.has(p));
 }
 
 /**

@@ -18,7 +18,7 @@ const cfg: DocConfig = {
     { key: "customer_id", label: "客戶", type: "customer", required: true },
     DATE_FIELD,
     { key: "valid_until", label: "有效期限", type: "date" },
-    { key: "payment_terms", label: "付款方式", type: "select", options: [{ value: "cash", label: "現金／當場付清" }, { value: "monthly", label: "月結" }] },
+    { key: "payment_terms", label: "付款方式", type: "select", optionsFrom: "payment_terms" },
     { key: "price_includes_tax", label: "單價已含稅", type: "checkbox", sendIfChanged: true, hint: "不改的話，依對方的交易資料決定。" },
     { key: "order_discount", label: "整張折扣（元）", type: "number" },
     NOTES_FIELD,

@@ -2570,3 +2570,69 @@ export interface SettlementSummary {
   previous_upload: { at: string; by_name: string | null } | null;
   results: SettlementResult[];
 }
+
+/* ── 從舊系統搬資料（SP6 Task 7；後端 `modules/migration/router.py`） ─────────────── */
+
+/** 搬遷步驟的狀態：`locked` 是這一步要的模組沒有啟用。 */
+export type MigrationStepStatus = "todo" | "done" | "skipped" | "locked";
+
+/** 一個搬遷步驟還沒過期的匯入批次（`voided`：期初資料已作廢重匯）。 */
+export interface MigrationBatch {
+  id: string;
+  status: "needs_mapping" | "checked" | "committing" | "committed" | "failed" | string;
+  /** 狀態的白話名稱（後端；作廢的批次是「已作廢」）。 */
+  status_label?: string;
+  rows: number;
+  committed_at: string | null;
+  voided: boolean;
+}
+
+export interface MigrationStep {
+  /** 搬遷種類（例如 `migration.item`）；最後兩步是 `reconcile`、`complete`。 */
+  key: string;
+  label: string;
+  /** 精靈順序（"2"、"2a"…；同一個數字是同一步，字母是附屬的種類）。 */
+  order: string;
+  status: MigrationStepStatus;
+  /** 狀態的白話名稱（後端）。 */
+  status_label?: string;
+  batches: MigrationBatch[];
+  skipped: boolean;
+  /** 這一步要啟用的模組與它的名稱（沒有限制時 null）。 */
+  requires_module?: string | null;
+  requires_module_label?: string | null;
+  /** 目前的人能不能做這一步（角色權限）；不能時 `reason` 說明要找誰。 */
+  writable?: boolean;
+  reason?: string | null;
+}
+
+/** `GET /api/v1/migration/status` */
+export interface MigrationStatus {
+  opening_date: string;
+  opening_date_locked: boolean;
+  /** 目前的人不能改開帳日時的說明（已有過帳單據、已完成開帳或角色沒有權限）；可以改時 null。 */
+  opening_date_reason?: string | null;
+  opening_status: "not_started" | "in_progress" | "completed" | string;
+  completed_at: string | null;
+  accounting_enabled: boolean;
+  steps: MigrationStep[];
+  /** 開帳日設定的紀錄版本（設定開帳日的 If-Match-Record）。 */
+  row_version: number;
+  /** 開帳狀態的版本（完成與重新開帳的 If-Match-Record）。 */
+  opening_version: number;
+}
+
+/** `GET /api/v1/migration/reconciliation`：金額是整數元，只有 `value_total_minor` 是分。 */
+export interface MigrationReconciliation {
+  controls: { role: string; label: string; detail_total: number; ledger_amount: number; diff: number; ok: boolean }[];
+  debit_total: number;
+  credit_total: number;
+  balanced: boolean;
+  suspense_amount: number;
+  stock_summary: { warehouse_code: string; item_count: number; qty_total: string; value_total_minor: number }[];
+  ar_aging: { bucket: string; label: string; amount: number }[];
+  ap_aging: { bucket: string; label: string; amount: number }[];
+  trial_balance_ok: boolean;
+  blockers: string[];
+  warnings: string[];
+}

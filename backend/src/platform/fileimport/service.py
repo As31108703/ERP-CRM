@@ -106,6 +106,14 @@ CHECKED = "checked"
 COMMITTING = "committing"
 COMMITTED = "committed"
 FAILED = "failed"
+# 批次狀態的白話名稱（後端定義；畫面照登，例如搬遷精靈的批次清單）
+STATUS_LABELS: dict[str, str] = {
+    NEEDS_MAPPING: "還要設定欄位",
+    CHECKED: "已檢查，還沒確認",
+    COMMITTING: "匯入中",
+    COMMITTED: "已匯入",
+    FAILED: "寫入失敗，沒有寫入任何資料",
+}
 TOTAL_ROW = "total_row_skipped"
 # 背景寫入的工作種類與次數上限（只有 429 rate_limit 與非預期的錯誤會重試）
 COMMIT_JOB = "fileimport.commit"

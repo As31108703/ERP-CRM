@@ -18,7 +18,7 @@ const cfg: DocConfig = {
     DATE_FIELD,
     { key: "delivery_date", label: "預計交貨日", type: "date" },
     { key: "warehouse_id", label: "出貨倉庫", type: "warehouse", emptyLabel: "（依客戶或公司的預設倉庫）" },
-    { key: "payment_terms", label: "付款方式", type: "select", options: [{ value: "cash", label: "現金／當場付清" }, { value: "monthly", label: "月結" }] },
+    { key: "payment_terms", label: "付款方式", type: "select", optionsFrom: "payment_terms" },
     { key: "price_includes_tax", label: "單價已含稅", type: "checkbox", sendIfChanged: true, hint: "不改的話，依對方的交易資料決定。" },
     { key: "order_discount", label: "整張折扣（元）", type: "number" },
     NOTES_FIELD,
