@@ -15,7 +15,7 @@ target_label, target_id, changes, value_labels, ip, user_agent}`
 - `api_key`：API 金鑰身分的金鑰 `{id, name}`（句子主詞「API 金鑰『name』」），其他身分為 null；
 - `platform_operator`、`support_grant_id`：`actor_kind` 為 `platform_operator`（平台支援人員依
   支援授權查看，事件 `support.viewed`，子專案 6 Task 12）時的營運人員 `{id, display_name}` 與
-  授權 id，其他身分為 null。句子由前端組成，例如「平台支援人員 陳大文（依您的授權 #3）查看了
+  授權 id，其他身分為 null。句子由前端組成，例如「平台支援人員 陳大文（依你的授權 #3）查看了
   出貨單 SH-202701-0012」（單號在 `changes.doc_no`）；
 - `event_kind`：命令事件取自命令表的類型；驗證事件固定為 "auth"；
 - `event_label`：驗證事件為固定的中文說明；命令事件為命令宣告的 `label`（沒有宣告為 null）；

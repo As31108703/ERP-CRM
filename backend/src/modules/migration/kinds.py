@@ -26,6 +26,7 @@ from src.modules.migration.messages import MESSAGES
 from src.platform.context import CommandContext
 from src.platform.fileimport import kinds as fileimport
 from src.platform.fileimport.kinds import ImportKind, NormalizedRow
+from src.platform.fileimport.reader import Table
 
 MODULE = "migration"
 READ_PERMISSION = "migration:read"
@@ -94,7 +95,27 @@ def build(
         retain_rows=True,
         notices=notices,
         extensions=EXTENSIONS,
+        problem_template=_problem_template(kdef.kind),
     )
+
+
+def _problem_template(kind: str) -> Callable[[CommandContext, Table, int], bytes | None]:
+    """問題清單以這一版的空白範本為底（下拉選單、說明與範例頁照樣保留，T3 m4）：原檔是這一版的
+    範本、欄位順序沒有改、表頭在第 1 列時才用；否則照框架的一般寫法。"""
+    keys = [f.key for f in fields.KINDS[kind].fields]
+
+    def build(ctx: CommandContext, table: Table, header_no: int) -> bytes | None:
+        from src.modules.migration import templates
+
+        if (
+            header_no != 1
+            or table.template_id != fields.template_id(kind)
+            or table.field_keys != keys
+        ):
+            return None
+        return templates.build_template(ctx, kind)
+
+    return build
 
 
 def register(

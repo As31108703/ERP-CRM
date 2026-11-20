@@ -89,20 +89,26 @@ COMMENT ON COLUMN privacy_export.token_hash IS '[secret] 下載代碼的雜湊';
 COMMENT ON COLUMN privacy_export.file_data IS '[secret] 匯出給當事人的暫存檔（24 小時）';
 
 -- 下單時間一律是帶時區的 ISO 字串（`unified.placed_at`）；解析不了時只看建立時間。時區固定
--- UTC（沒有時區的字串視為 UTC，與 `records.parse_loose_instant` 相同），結果不受連線設定影響
+-- UTC（沒有時區的字串視為 UTC，與 `records.parse_loose_instant` 相同）、日期順序固定 ISO／YMD，
+-- 結果不受連線設定影響。只轉換以 `YYYY-MM-DD` 開頭的字串：`now`、`today` 這類特殊值與
+-- `01/02/2026` 這類看設定決定順序的寫法一律當成解析不了（IMMUTABLE 的索引值才不會變）
 CREATE FUNCTION erpcrm_channel_ordered_at(unified jsonb, created timestamptz)
 RETURNS timestamptz
 LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE
 SET timezone = 'UTC'
+SET datestyle = 'ISO, YMD'
 AS $$
 DECLARE
+    raw text := unified ->> 'placed_at';
     placed timestamptz;
 BEGIN
-    BEGIN
-        placed := (unified ->> 'placed_at')::timestamptz;
-    EXCEPTION WHEN others THEN
-        placed := NULL;
-    END;
+    IF raw ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}' THEN
+        BEGIN
+            placed := raw::timestamptz;
+        EXCEPTION WHEN others THEN
+            placed := NULL;
+        END;
+    END IF;
     RETURN LEAST(created, placed);
 END;
 $$;

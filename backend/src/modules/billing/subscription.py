@@ -745,7 +745,9 @@ def step(db: Session, row: SubscriptionRow, now: datetime) -> tuple[str, str] | 
             if moved is not None:
                 return before, RENEWED
         row.status = PAST_DUE
-        row.grace_ends_at = end + timedelta(days=GRACE_DAYS)
+        # 寬限期從本期結束與這次轉換較晚的那個算起：暫停跨過本期結束、解除後才轉逾期的公司，
+        # 照樣有完整的寬限期（T11 m-11）
+        row.grace_ends_at = max(end, now) + timedelta(days=GRACE_DAYS)
         return before, row.status
     if row.status == PAST_DUE and reached(row.grace_ends_at, now):
         row.status = READ_ONLY

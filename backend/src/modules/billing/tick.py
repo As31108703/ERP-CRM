@@ -90,6 +90,8 @@ def _would_change(db: Session, company_id: uuid.UUID, now: datetime) -> bool:
 def _status_change(now: datetime) -> Callable[[CommandContext, dict[str, Any]], str]:
     def handler(ctx: CommandContext, _payload: dict[str, Any]) -> str:
         company_id = ctx.require_workspace().id
+        # 鎖序「帳單 → 訂閱」，與付款相同（最終審查 m-1）
+        bills.lock_open(ctx.db, company_id)
         row = subscription.lock(ctx.db, company_id)
         if row is None:
             raise _Unchanged()

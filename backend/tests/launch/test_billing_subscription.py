@@ -443,7 +443,7 @@ def test_past_due_grace_then_read_only(
     assert _tick(cloud, prod_engine, end - timedelta(days=1)) == 0
     assert _tick(cloud, prod_engine, end + timedelta(hours=1)) == 1
     row = _sub(prod_engine, company)
-    assert row.status == "past_due" and row.grace_ends_at == end + timedelta(days=14)
+    assert row.status == "past_due" and row.grace_ends_at == end + timedelta(days=14, hours=1)
     boss.item("寬限期的商品")
     assert boss.ok(boss.get(LIMITS))["days_left"] is not None
 
@@ -454,6 +454,29 @@ def test_past_due_grace_then_read_only(
     res = boss.post(ITEMS, {"name": "逾期的商品"})
     assert error(res) == (403, "read_only")
     assert res.json()["error"]["message"] == PAST_DUE_MESSAGE
+
+
+def test_grace_starts_at_transition_when_period_ended_long_ago(
+    boss: LaunchUser, cloud: TestClient, prod_engine: Engine
+) -> None:
+    """T11 m-11：本期早就結束才轉逾期（例如暫停跨過本期結束、解除後的第一次排程），寬限期從
+    轉換的時刻算起，不是從本期結束，客戶照樣有完整的寬限期。"""
+    company = boss.ready()
+    end = datetime(2027, 1, 1, tzinfo=UTC)
+    _set(
+        prod_engine,
+        company,
+        status="active",
+        plan_code="standard",
+        current_period_start=end - timedelta(days=31),
+        current_period_end=end,
+    )
+    later = end + timedelta(days=30)
+    assert _tick(cloud, prod_engine, later) == 1
+    row = _sub(prod_engine, company)
+    assert row.status == "past_due" and row.grace_ends_at == later + timedelta(days=14)
+    assert _tick(cloud, prod_engine, later + timedelta(days=1)) == 0
+    assert _sub(prod_engine, company).status == "past_due"
 
 
 def test_paid_renewal_applies_pending_plan(

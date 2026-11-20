@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
-from sqlalchemy import Engine
+from sqlalchemy import Engine, text
 
 from src.modules.privacy import mask, retention, sources
 from tests.erp.einvoice.conftest import _einvoice_hooks, _simulated_provider  # noqa: F401
@@ -297,6 +297,49 @@ def test_erase_crm_and_restrict_vouchers(world: World) -> None:
     res = w.owner.post(f"{PRIVACY}/requests/{request_id}/close", {"status": "done"})
     assert res.status_code == 200, res.text
     assert error(w.owner.subject("erase", request_id)) == (409, "privacy_request_closed")
+
+
+def test_erase_clears_legal_acceptance_ip(world: World) -> None:
+    """T21 n-2：老闆代表公司同意條款的紀錄，來源 IP 是個資（`legal_acceptance.ip`）：以老闆的
+    Email 找得到，停止利用並遮蔽時清成 NULL（trigger 唯一放行的修改），其他欄位不變；帳號自己的
+    同意紀錄不屬於公司，不動。"""
+    w = world
+    account = w.owner.account_id
+    with w.owner.engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO legal_document (kind, version, effective_at, content_md, "
+                "published_at) VALUES ('dpa', 1, now(), 'x', now()), "
+                "('terms', 1, now(), 'x', now())"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO legal_acceptance (account_id, company_id, document_kind, version, "
+                "accepted_at, ip) VALUES (:a, :c, 'dpa', 1, now(), '203.0.113.5'), "
+                "(:a, NULL, 'terms', 1, now(), '203.0.113.6')"
+            ),
+            {"a": account, "c": w.company},
+        )
+    email = w.owner.email
+    hits = w.owner.ok(w.owner.lookup("email", email.upper()))["hits"]
+    [hit] = [h for h in hits if h["target_table"] == "legal_acceptance"]
+    assert hit["label"] == "條款同意紀錄" and hit["display"].startswith("個資委託處理條款 第 1 版")
+    request_id = w.owner.ok(w.owner.new_request(key_kind="email", key_value=email))["result"]
+    res = w.owner.subject("erase", request_id, "email", email)
+    assert res.status_code == 200, res.text
+    rows = w.owner.rows(
+        "SELECT company_id, document_kind, version, ip FROM legal_acceptance "
+        "WHERE account_id = :a ORDER BY id",
+        a=account,
+    )
+    assert [(r["document_kind"], r["version"], r["ip"]) for r in rows] == [
+        ("dpa", 1, None),
+        ("terms", 1, "203.0.113.6"),
+    ]
+    # 再做一次沒有可以清的
+    res = w.owner.subject("erase", request_id, "email", email)
+    assert res.status_code == 200, res.text
 
 
 def test_export_subject_only_that_person(world: World) -> None:

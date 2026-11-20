@@ -119,7 +119,7 @@ def _audit_firm_event(
 
 def _firm_missing() -> Problem:
     """不是事務所的有效成員：與事務所不存在相同，不透露事務所是否存在。"""
-    return Problem(404, "firm_missing", "找不到這家事務所，或您不是成員")
+    return Problem(404, "firm_missing", "找不到這家事務所，或你不是成員")
 
 
 def _engagement_missing() -> Problem:
@@ -131,7 +131,7 @@ def _engagement_state() -> Problem:
 
 
 def _denied() -> Problem:
-    return Problem(403, "permission_denied", "您的角色沒有這項操作的權限")
+    return Problem(403, "permission_denied", "你的角色沒有這項操作的權限")
 
 
 def _only_keys(body: dict[str, Any], allowed: set[str], required: frozenset[str] = frozenset()):
@@ -582,10 +582,10 @@ def _member_invite_mail(settings: Settings, firm: FirmRow, token: str) -> tuple[
     link = f"{auth_service.public_origin(settings)}{INVITE_PATH}#token={token}"
     days = INVITE_TTL // timedelta(days=1)
     return (
-        "邀請您加入記帳事務所",
-        f"{auth_service.MAIL_GREETING}\n\n您受邀加入「{firm.name}」成為事務所同仁。"
+        "邀請你加入記帳事務所",
+        f"{auth_service.MAIL_GREETING}\n\n你受邀加入「{firm.name}」成為事務所同仁。"
         f"請以收到這封信的 email 登入（還沒有帳號請先註冊），並在 {days} 天內開啟以下連結"
-        f"接受邀請：\n{link}\n\n如果您不認識這家事務所，請忽略這封信。\n",
+        f"接受邀請：\n{link}\n\n如果你不認識這家事務所，請忽略這封信。\n",
     )
 
 
@@ -832,20 +832,20 @@ def remove_member(
 
 def _join_platform_mail(settings: Settings, inviter: str, wanted: str) -> tuple[str, str]:
     return (
-        "邀請您使用線上記帳服務",
-        f"{auth_service.MAIL_GREETING}\n\n「{inviter}」邀請您以{wanted}的身分和他們合作。"
+        "邀請你使用線上記帳服務",
+        f"{auth_service.MAIL_GREETING}\n\n「{inviter}」邀請你以{wanted}的身分和他們合作。"
         f"請註冊帳號並建立{wanted}後，通知對方重新寄送委任邀請：{_site(settings)}\n"
-        "如果您不認識對方，請忽略這封信。\n",
+        "如果你不認識對方，請忽略這封信。\n",
     )
 
 
 def _engagement_mail(settings: Settings, inviter: str, targets: list[str]) -> tuple[str, str]:
     names = "、".join(f"「{t}」" for t in targets)
     return (
-        "您有新的委任邀請",
+        "你有新的委任邀請",
         f"{auth_service.MAIL_GREETING}\n\n「{inviter}」向{names}發出記帳委任邀請。"
         f"請登入後在委任頁面接受或拒絕：{_site(settings)}\n"
-        "如果您不認識對方，請忽略這封信。\n",
+        "如果你不認識對方，請忽略這封信。\n",
     )
 
 

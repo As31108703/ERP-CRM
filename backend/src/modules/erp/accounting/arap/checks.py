@@ -20,6 +20,7 @@ from typing import Any
 
 from sqlalchemy import select
 
+from src.core import clock
 from src.core.problem import Problem
 from src.modules.erp.accounting.arap import common
 from src.modules.erp.accounting.arap.entity import CheckRow, PaymentRow, ReceiptRow
@@ -87,7 +88,7 @@ def _when(ctx: CommandContext, row: CheckRow, value: object) -> date:
     when = common.date_value(value, "日期")
     issued = _issued_on(ctx, row)
     if when < issued:
-        raise common.invalid(f"日期不能早於收（開）票的日期 {messages.slash_date(issued)}")
+        raise common.invalid(f"日期不能早於收（開）票的日期 {clock.slash_date(issued)}")
     return when
 
 

@@ -1,6 +1,6 @@
 """核心工具與錯誤格式。"""
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Annotated
 
 import pytest
@@ -230,6 +230,14 @@ def test_taipei_monday():
     for bad in ["2026-11-03", "2026-02-30", "2026-11-2", "2026-11-02T00:00:00Z", None]:
         p = _problem(taipei_monday, bad)
         assert (p.status, p.code) == (422, "office_week_invalid"), bad
+
+
+def test_slash_date_one_format():
+    """全後端同一種日期寫法：月與日補 0；時刻取臺北日期與時間（最終審查 m-5）。"""
+    assert clock.slash_date(date(2026, 1, 5)) == "2026/01/05"
+    late = datetime(2026, 1, 4, 16, 30, tzinfo=UTC)  # 臺北 1/5 00:30
+    assert clock.slash_date(late) == "2026/01/05"
+    assert clock.slash_datetime_taipei(late) == "2026/01/05 00:30"
 
 
 def test_iso_outputs_utc_milliseconds():

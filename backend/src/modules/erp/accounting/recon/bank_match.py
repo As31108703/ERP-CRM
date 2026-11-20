@@ -35,6 +35,7 @@ from typing import Literal
 from sqlalchemy import delete, select
 from sqlmodel import Session
 
+from src.core import clock
 from src.core.text import digits_only
 from src.modules.erp.accounting.arap.entity import PaymentRow, ReceiptRow
 from src.modules.erp.accounting.expense.expenses import ExpenseRow
@@ -43,7 +44,7 @@ from src.modules.erp.accounting.recon.entity import UNMATCHED, BankLineRow, Bank
 from src.modules.erp.accounting.voucher import display
 from src.modules.erp.accounting.voucher import open_items as core
 from src.modules.erp.accounting.voucher.entity import OpenItemRow
-from src.modules.erp.accounting.voucher.messages import PARTY_KIND_LABELS, slash_date, yuan
+from src.modules.erp.accounting.voucher.messages import PARTY_KIND_LABELS, yuan
 from src.platform.context import CommandContext
 
 Kind = Literal["receipt", "payment", "clear_payment", "platform_payout"]
@@ -118,7 +119,7 @@ def candidate_items(db: Session, company_id: uuid.UUID, line: BankLineRow) -> li
 
 
 def item_no(item: OpenItemRow) -> str:
-    return item.doc_no or item.invoice_no or slash_date(item.doc_date)
+    return item.doc_no or item.invoice_no or clock.slash_date(item.doc_date)
 
 
 def _party(db: Session, company_id: uuid.UUID, item: OpenItemRow) -> str:
@@ -292,7 +293,7 @@ def rule_recorded_docs(db: Session, company_id: uuid.UUID, line: BankLineRow) ->
                 statement_id=None,
                 reason=(
                     f"{noun} {doc_no} 已經登錄：同一個帳戶、金額 {yuan(abs(line.amount))} 元相同，"
-                    f"日期 {slash_date(doc_date)} 和交易日相差 {CLEAR_DAYS} 天內"  # type: ignore[arg-type]
+                    f"日期 {clock.slash_date(doc_date)} 和交易日相差 {CLEAR_DAYS} 天內"  # type: ignore[arg-type]
                 ),
                 label=f"對上{noun} {doc_no}",
                 doc_kind=kind,

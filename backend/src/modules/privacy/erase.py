@@ -16,6 +16,7 @@ from typing import Any
 
 from sqlalchemy import text
 
+from src.core import clock
 from src.modules.privacy import requests, retention, sources
 from src.modules.privacy.entity import PiiRetentionRow
 from src.platform import audit
@@ -34,9 +35,6 @@ _RETAINED = text(
 )
 
 
-ymd = retention.ymd
-
-
 def result_sentence(erased: int, retained: int, until: date | None) -> str:
     if erased == 0 and retained == 0:
         return "沒有找到這個人的資料"
@@ -44,7 +42,7 @@ def result_sentence(erased: int, retained: int, until: date | None) -> str:
     if retained == 0 or until is None:
         return f"{head}；沒有需要依法保留的帳務單據"
     return (
-        f"{head}；{retained} 張帳務單據依法保留至 {ymd(until)}，"
+        f"{head}；{retained} 張帳務單據依法保留至 {clock.slash_date(until)}，"
         "期間只有老闆、會計、記帳士查帳時看得到"
     )
 

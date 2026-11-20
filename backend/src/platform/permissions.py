@@ -205,7 +205,7 @@ def has(roles: frozenset[str], permission: str) -> bool:
 def check(ctx: CommandContext, permission: str) -> None:
     """目前的有效角色沒有這個權限時 403 permission_denied。"""
     if not has(ctx.roles, permission):
-        raise Problem(403, "permission_denied", "您的角色沒有這項操作的權限")
+        raise Problem(403, "permission_denied", "你的角色沒有這項操作的權限")
 
 
 _OWNER_EMAILS = text(
@@ -225,7 +225,7 @@ def owner_emails(db: Session, company_id: uuid.UUID) -> list[str]:
 
 def company_missing() -> Problem:
     """不是公司成員、也不是有效的記帳士：與公司不存在相同，不透露公司是否存在。"""
-    return Problem(404, "company_missing", "找不到這家公司，或您沒有存取權")
+    return Problem(404, "company_missing", "找不到這家公司，或你沒有存取權")
 
 
 _MEMBER_ROLES = text(

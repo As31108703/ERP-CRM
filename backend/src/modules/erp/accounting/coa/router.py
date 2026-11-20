@@ -157,7 +157,7 @@ def list_bank_accounts(
 ) -> dict[str, Any]:
     _read(ctx)
     if not any(permissions.has(ctx.roles, p) for p in BANK_READERS):
-        raise Problem(403, "permission_denied", "您的角色沒有這項操作的權限")
+        raise Problem(403, "permission_denied", "你的角色沒有這項操作的權限")
     if permissions.has(ctx.roles, "accounting:read"):
         return bank_accounts.list_banks(ctx, include_archived=include_archived)
     # 只是帳戶選單：不給帳號、科目與開戶日（沒有 accounting:read 的人不需要，也不該看到）

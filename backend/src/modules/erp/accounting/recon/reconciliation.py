@@ -30,6 +30,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlmodel import Session
 
+from src.core import clock
 from src.core.problem import Problem
 from src.modules.erp.accounting.closing import month
 from src.modules.erp.accounting.closing.checks import Reason
@@ -45,7 +46,7 @@ from src.modules.erp.accounting.recon.entity import (
 )
 from src.modules.erp.accounting.voucher import messages
 from src.modules.erp.accounting.voucher.entity import VoucherLineRow, VoucherRow
-from src.modules.erp.accounting.voucher.messages import slash_date, yuan
+from src.modules.erp.accounting.voucher.messages import yuan
 from src.modules.erp.common import docs
 
 STEP = "bank"
@@ -331,7 +332,7 @@ def reconciliation_out(
             "record_missing",
             f"{label}以前還沒有匯入這個帳戶的對帳單，沒辦法做調節表；請先匯入對帳單",
         )
-    day = slash_date(r.end)
+    day = clock.slash_date(r.end)
     rows: list[dict[str, Any]] = [
         {"key": "book", "label": f"帳上餘額（{day}）", "amount": r.book_balance, "kind": "line"},
         *_section("unrecorded", "銀行有、帳上還沒記的明細", r.unrecorded_lines),
@@ -425,10 +426,10 @@ def _step(db: Session, company_id: uuid.UUID, period: str) -> month.StepView | N
     for bank in banks:
         covered = _covered(db, company_id, bank.id)
         if covered is None or covered < end:
-            when = f"（目前到 {slash_date(covered)}）" if covered is not None else ""
+            when = f"（目前到 {clock.slash_date(covered)}）" if covered is not None else ""
             reminders.append(
                 Reason(
-                    f"「{bank.display_name}」還沒匯入涵蓋到 {slash_date(end)} 的對帳單{when}",
+                    f"「{bank.display_name}」還沒匯入涵蓋到 {clock.slash_date(end)} 的對帳單{when}",
                     BANK_PATH,
                     required=False,
                     fix="去匯入對帳單",

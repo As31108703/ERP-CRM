@@ -43,9 +43,20 @@ def _data_line(line: str) -> bool:
     return bare.upper().startswith(_DATA_LINE_PREFIXES)
 
 
+# 引號裡的值（`invalid input syntax for type integer: "王小明"`）；`ERROR:` 行一律遮蔽
+_QUOTED = re.compile(r'"[^"]*"|\'[^\']*\'')
+_MASKED = '"…"'
+
+
+def _mask_error_line(line: str) -> str:
+    """`ERROR:` 行的引號內容換成 `"…"`：COPY 的型別錯誤會帶出一個欄位值。"""
+    return _QUOTED.sub(_MASKED, line) if "ERROR:" in line.upper() else line
+
+
 def safe_message(exc: "ToolError", settings: Settings) -> str:
-    """給紀錄與畫面的工具錯誤：去掉可能帶資料內容的行，再經 `scrub_pii` 與密鑰遮蔽。"""
-    lines = [line for line in exc.detail.splitlines() if not _data_line(line)]
+    """給紀錄與畫面的工具錯誤：去掉可能帶資料內容的行、遮蔽 `ERROR:` 行引號裡的值，再經
+    `scrub_pii` 與密鑰遮蔽。"""
+    lines = [_mask_error_line(line) for line in exc.detail.splitlines() if not _data_line(line)]
     text_value = f"{exc.tool} 執行失敗：" + " / ".join(
         line.strip() for line in lines if line.strip()
     )

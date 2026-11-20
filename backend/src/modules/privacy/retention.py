@@ -50,14 +50,9 @@ def retained_until(when: date) -> date:
     return when - timedelta(days=1)
 
 
-def ymd(day: date) -> str:
-    """畫面上的日期（`2036/12/31`）。"""
-    return f"{day.year}/{day.month}/{day.day}"
-
-
 def retained_label(when: date) -> str:
     """清除日 → 畫面上的「依法保留至 2036/12/31」（preflight R-31）。"""
-    return f"依法保留至 {ymd(retained_until(when))}"
+    return f"依法保留至 {clock.slash_date(retained_until(when))}"
 
 
 def erased_value(name: str, value: Any) -> Any:

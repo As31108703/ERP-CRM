@@ -34,12 +34,12 @@ from typing import Any
 
 from sqlalchemy import select
 
+from src.core import clock
 from src.core.problem import Problem
 from src.core.text import digits_only
 from src.modules.erp.accounting.coa.entity import AccBankAccountRow
 from src.modules.erp.accounting.recon import bank_match, bank_resolve
 from src.modules.erp.accounting.recon.entity import BankLineRow, BankStatementRow
-from src.modules.erp.accounting.voucher.messages import slash_date
 from src.platform.context import CommandContext
 from src.platform.fileimport.entity import ImpBatchRow, ImpRowRow
 from src.platform.fileimport.kinds import (
@@ -410,8 +410,8 @@ def _commit(ctx: CommandContext, batch: ImpBatchRow, rows: list[ImpRowRow]) -> C
         raise Problem(
             409,
             "statement_duplicate",
-            f"這份對帳單已經匯入過了（{slash_date(found.period_from)}～"
-            f"{slash_date(found.period_to)}），不用再匯入",
+            f"這份對帳單已經匯入過了（{clock.slash_date(found.period_from)}～"
+            f"{clock.slash_date(found.period_to)}），不用再匯入",
         )
     items = [(r.row_no, typed_values(STATEMENT_KIND, r.values)) for r in rows]
     plan = _plan(ctx, batch, items)

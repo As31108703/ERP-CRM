@@ -267,6 +267,24 @@ def lock(db: Session, bill_id: uuid.UUID) -> BillRow | None:
     return db.get(BillRow, bill_id, with_for_update=True, populate_existing=True)
 
 
+def lock_open(db: Session, company_id: uuid.UUID) -> list[BillRow]:
+    """依 `period_start` 鎖住公司未付的帳單並回傳。鎖序一律「帳單 → 訂閱」（與 `pay` 相同）：
+    停止、恢復訂閱與每日排程的狀態轉換在鎖訂閱之前先呼叫，免得與沖帳互相等待而死結。
+    正在付款的帳單會等付款提交，提交後已付，不在回傳之中。"""
+    stmt = select(BillRow).where(BillRow.company_id == company_id, BillRow.status == OPEN)
+    return _locked_rows(db, stmt)
+
+
+def lock_all(db: Session, company_id: uuid.UUID) -> list[BillRow]:
+    """依 `period_start` 鎖住公司的全部帳單並回傳（統一編號釋出判斷有沒有已付帳單之前）。"""
+    return _locked_rows(db, select(BillRow).where(BillRow.company_id == company_id))
+
+
+def _locked_rows(db: Session, stmt: Any) -> list[BillRow]:
+    stmt = stmt.order_by(col(BillRow.period_start), col(BillRow.id)).with_for_update()
+    return list(db.exec(stmt.execution_options(populate_existing=True)).all())
+
+
 def missing() -> Problem:
     return Problem(404, "bill_missing", "找不到這張帳單")
 
@@ -346,10 +364,6 @@ def refresh_invoice_no(db: Session, row: BillRow) -> None:
 # --- 輸出 ------------------------------------------------------------------------------
 
 
-def _day(value: date) -> str:
-    return value.strftime("%Y/%m/%d")
-
-
 def last_day(row: BillRow) -> date:
     """期間的最後一天（`period_end` 不含）。"""
     return row.period_end - timedelta(days=1)
@@ -399,10 +413,10 @@ def mail_text(bill: BillRow, plan_name: str, company: str, settings: Settings) -
     )
     text_ = (
         f"的訂閱費帳單已開立。\n\n"
-        f"期間：{_day(bill.period_start)} 至 {_day(last_day(bill))}\n"
+        f"期間：{clock.slash_date(bill.period_start)} 至 {clock.slash_date(last_day(bill))}\n"
         f"{items}\n"
         f"未稅 {bill.amount_net:,} 元，營業稅 {bill.tax:,} 元，合計 {bill.total:,} 元\n"
-        f"繳費期限：{_day(bill.due_date)}\n"
+        f"繳費期限：{clock.slash_date(bill.due_date)}\n"
         f"繳費方式：{pay}\n\n"
         f"電子發票開立後可以在『方案與帳單』下載。{mails.NEXT_STEP}查看帳單"
     )
@@ -572,7 +586,7 @@ def withdraw_open(
         stmt = stmt.where(BillRow.period_start >= since)
     if before is not None:
         stmt = stmt.where(BillRow.period_start < before)
-    rows = list(db.exec(stmt.order_by(col(BillRow.period_start)).with_for_update()).all())
+    rows = _locked_rows(db, stmt)
     for row in rows:
         withdraw(db, row, reason=reason, now=now)
     return [r.id for r in rows]

@@ -2,7 +2,9 @@
 
 - `GET /api/v1/billing`（`billing:manage`，只有 owner）
   → `{subscription, plan, plans, usage, seats}`：
-  - `subscription`：目前的訂閱（`subscription_out`）；沒有訂閱資料（訂閱未啟用）時 null；
+  - `subscription`：目前的訂閱（`subscription_out`），另帶 `can_cancel`、`can_resume` 與
+    `until: {label, value} | null`（`cancel.flags`：可以停止、恢復訂閱與畫面上的到期日，前端照用）；
+    沒有訂閱資料（訂閱未啟用）時 null；
   - `plan`：目前的方案；`plans`：可以選擇的方案（有效、不含試用，依 `sort`）；
   - `usage`：各集合的筆數與上限 `[{collection, label, count, limit}]`；`seats`：`{used, limit}`；
   - `cycles`：可以選的繳費週期 `[{value, label}]`；`cancel_explain`：停止訂閱前的說明（Task 13 的
@@ -80,7 +82,9 @@ def read_billing(
     row = ctx.db.get(SubscriptionRow, company_id)
     plan = plans.get(ctx.db, row.plan_code) if row is not None else None
     return {
-        "subscription": subscription.subscription_out(row) if row is not None else None,
+        "subscription": (
+            {**subscription.subscription_out(row), **cancel.flags(row)} if row is not None else None
+        ),
         "plan": plans.plan_out(plan) if plan is not None else None,
         "plans": [plans.plan_out(p) for p in plans.choosable(ctx.db)],
         "usage": usage_out(ctx, found.record_limit),

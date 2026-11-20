@@ -26,6 +26,7 @@ from typing import Any
 
 from sqlalchemy import select
 
+from src.core import clock
 from src.core.problem import Problem
 from src.modules.erp.accounting.arap import cashdoc, payments, receipts
 from src.modules.erp.accounting.arap import common as arap_common
@@ -43,7 +44,7 @@ from src.modules.erp.accounting.recon.entity import (
 from src.modules.erp.accounting.voucher import corrections, messages, open_items, periods
 from src.modules.erp.accounting.voucher import service as voucher_service
 from src.modules.erp.accounting.voucher.entity import OpenItemRow, VoucherRow
-from src.modules.erp.accounting.voucher.messages import slash_date, yuan
+from src.modules.erp.accounting.voucher.messages import yuan
 from src.modules.erp.accounting.voucher.service import LineIn, VoucherIn
 from src.modules.erp.common import docs
 from src.platform.context import CommandContext
@@ -311,7 +312,7 @@ def _confirm_settle(ctx: CommandContext, line: BankLineRow, s: BankSuggestionRow
         ],
         "bank_account_id": str(line.bank_account_id),
         "bank_line_id": str(line.id),
-        "notes": f"銀行對帳：{slash_date(line.txn_date)} {line.summary or ''}".strip()[:200],
+        "notes": f"銀行對帳：{clock.slash_date(line.txn_date)} {line.summary or ''}".strip()[:200],
     }
     doc_id = cashdoc.create(ctx, spec, body)
     doc = docs.load(ctx, spec.model, doc_id)
@@ -420,7 +421,7 @@ def _direction(line: BankLineRow, action: str) -> None:
 
 
 def _memo(line: BankLineRow) -> str:
-    return f"銀行明細 {slash_date(line.txn_date)} {line.summary or ''}".strip()[
+    return f"銀行明細 {clock.slash_date(line.txn_date)} {line.summary or ''}".strip()[
         : voucher_service.MEMO_MAX
     ]
 
@@ -449,7 +450,7 @@ def _quick(ctx: CommandContext, line: BankLineRow, action: str) -> None:
     voucher = _post(
         ctx,
         line,
-        f"{label}：{bank.display_name} {slash_date(line.txn_date)} {yuan(amount)} 元",
+        f"{label}：{bank.display_name} {clock.slash_date(line.txn_date)} {yuan(amount)} 元",
         entries,
     )
     links.mark_matched(
@@ -477,7 +478,7 @@ def _transfer(ctx: CommandContext, line: BankLineRow, body: dict[str, Any]) -> N
         ctx,
         line,
         f"轉帳：{source.display_name} 轉到 {target.display_name} "
-        f"{slash_date(line.txn_date)} {yuan(amount)} 元",
+        f"{clock.slash_date(line.txn_date)} {yuan(amount)} 元",
         [
             LineIn(account_id=target.account_id, debit=amount, memo=memo),
             LineIn(account_id=source.account_id, credit=amount, memo=memo),

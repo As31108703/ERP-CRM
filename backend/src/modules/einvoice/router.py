@@ -692,7 +692,7 @@ def verify(
     要驗載具，T11 M-5）都可以呼叫。"""
     _company(ctx)
     if not (permissions.has(ctx.roles, ISSUE) or permissions.has(ctx.roles, VOID)):
-        raise Problem(403, "permission_denied", "您的角色沒有這項操作的權限")
+        raise Problem(403, "permission_denied", "你的角色沒有這項操作的權限")
     if ctx.auth_session is not None:
         check_csrf(request, ctx.auth_session.csrf)
     body = parse_body(raw)

@@ -209,6 +209,8 @@ def test_status_and_opening_date(erp_app: TestClient, prod_engine: Engine, owner
         "skipped": False,
         "requires_module": None,
         "requires_module_label": None,
+        "locked_reason": None,
+        "locked_link": None,
         "writable": True,
         "reason": None,
     }
@@ -365,6 +367,42 @@ def test_status_and_info_tell_the_wizard(owner: ErpUser):  # noqa: F811
     assert info["params_editable"] is True
     info = owner.ok(owner.get("/api/v1/imports/migration.opening_stock/info"))
     assert info["params_editable"] is False
+
+
+def test_locked_step_reason_and_enable_link(
+    erp_app: TestClient,  # noqa: F811
+    prod_engine: Engine,
+    owner: ErpUser,  # noqa: F811
+):
+    """final wave A16：模組還沒啟用而鎖住的步驟，後端給說明與「前往啟用模組」連結（到公司資料的
+    模組區塊）；只有可以啟用的人有連結，其他人說明只有老闆可以啟用。"""
+    company = owner.ready()
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE workspace SET modules = array_remove(array_remove(modules, 'accounting'), "
+                "'retail') WHERE id = :c"
+            ),
+            {"c": company},
+        )
+    steps = {s["key"]: s for s in owner.ok(owner.get(STATUS))["steps"]}
+    balance = steps["migration.account_balance"]
+    assert balance["status"] == "locked"
+    assert balance["locked_reason"] == "啟用「會計」模組後開放"
+    assert balance["locked_link"] == {"label": "前往啟用模組", "to": "/company"}
+    assert steps["migration.member"]["locked_reason"] == "啟用「零售」模組後開放"
+    for key in ("migration.item", "reconcile", "complete"):
+        assert (steps[key]["locked_reason"], steps[key]["locked_link"]) == (None, None)
+    # 連結指到的區塊真的列出這個模組，而且可以啟用
+    catalog = {m["key"]: m for m in owner.ok(owner.get("/api/v1/company/modules"))["items"]}
+    assert catalog["accounting"]["can_enable"] is True
+
+    keeper = ErpUser(erp_app.app, prod_engine, "keeper2@example.com")
+    add_member(prod_engine, keeper, company, "accountant")
+    steps = {s["key"]: s for s in keeper.ok(keeper.get(STATUS))["steps"]}
+    balance = steps["migration.account_balance"]
+    assert balance["locked_reason"] == "啟用「會計」模組後開放；只有老闆可以啟用模組"
+    assert balance["locked_link"] is None
 
 
 def _step_access(user: ErpUser) -> dict[str, tuple[bool, str | None]]:

@@ -20,6 +20,9 @@ next}]}`。
 - `confirm`：確定啟用旁邊的提醒（啟用後不能關閉），可以啟用時才有；
 - `next`：已啟用、還沒完成的下一步 `{label, to, explanation}`（例如期初餘額）。
 
+`locked(ctx, module)` → `(說明, {label, to} | None)`：別的功能因為模組還沒啟用而鎖住時，給畫面
+照登的說明與「前往啟用模組」連結（例如搬遷精靈的 `locked_reason`、`locked_link`）。
+
 `enable(ctx, body {module})`（`company.module_enable`，`company:manage`，transition「啟用模組」）：
 不認得或不是正式版開放的模組 422 `module_invalid`；已啟用 409 `module_enabled`；相依的模組沒有
 啟用 409 `module_dependency`；方案不含 403 `plan_module`。`company.modules` 加入模組（依
@@ -40,6 +43,9 @@ MSG_INVALID = "沒有這個模組，或這個模組還不能在正式版使用"
 MSG_ENABLED = "這個模組已經啟用了"
 STATUS_LABELS = {True: "已啟用", False: "還沒啟用"}
 MSG_CONFIRM = "啟用後不能關閉，確定要啟用嗎？"
+# 「公司資料」頁（模組區塊在這一頁）與連結的文字
+SECTION_PATH = "/company"
+LINK_LABEL = "前往啟用模組"
 
 audit.register_target("company_module", "模組")
 
@@ -79,6 +85,25 @@ def _blocker(ctx: CommandContext, module: str, enabled: list[str]) -> Problem | 
             detail={"missing": missing},
         )
     return _plan_problem(ctx, module)
+
+
+def locked(ctx: CommandContext, module: str) -> tuple[str, dict[str, str] | None]:
+    """別的功能因為 `module` 還沒啟用而鎖住時的說明與連結（例如搬遷精靈鎖住的步驟）：
+    `(說明, {label, to} | None)`。說明是「啟用『X』模組後開放」，不能直接啟用時接著寫原因
+    （相依、方案、權限，與 `catalog` 的 `reason` 同一個來源）；目前的人可以到「公司資料」的
+    模組區塊啟用時（或先啟用相依的模組）才給連結。"""
+    head = f"啟用「{_label(module)}」模組後開放"
+    if module not in registry.production_ready_modules():
+        return f"{head}（{MSG_INVALID}）", None
+    link = {"label": LINK_LABEL, "to": SECTION_PATH}
+    may_manage = permissions.has(ctx.roles, MANAGE)
+    blocker = _blocker(ctx, module, list(ctx.require_workspace().modules))
+    if blocker is not None:
+        usable = may_manage and blocker.code == "module_dependency"
+        return f"{head}：{blocker.message}", link if usable else None
+    if not may_manage:
+        return f"{head}；{MSG_PERMISSION}", None
+    return head, link
 
 
 def catalog(ctx: CommandContext) -> dict[str, Any]:
