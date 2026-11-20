@@ -81,6 +81,11 @@ def list_claims(db: Session, status: str | None) -> dict[str, Any]:
                     "name": r.company_name,
                     "created_at": clock.iso(r.company_created_at),
                     "subscription_status": r.subscription_status,
+                    "subscription_status_label": (
+                        subscription.STATUS_LABELS.get(r.subscription_status, r.subscription_status)
+                        if r.subscription_status is not None
+                        else None
+                    ),
                     "paid": bool(r.paid),
                 }
                 if r.company_id is not None

@@ -54,6 +54,10 @@ export const CAP = {
   operatorsManage: "operators.manage",
   healthRead: "health.read",
   supportView: "support.view",
+  // 子專案 6 Task 21／23：條款發布、個資事故、統一編號申請（管理員）
+  legalManage: "legal.manage",
+  incidentsManage: "incidents.manage",
+  taxIdClaimsManage: "tax_id_claims.manage",
 } as const;
 
 // ── 回應型別 ──
@@ -491,4 +495,138 @@ export function money(dollars: number | null | undefined): string {
 export function dayText(value: string | null | undefined): string {
   const m = typeof value === "string" ? /^(\d{4})-(\d{2})-(\d{2})/.exec(value) : null;
   return m ? `${m[1]}/${Number(m[2])}/${Number(m[3])}` : "—";
+}
+
+// ── 子專案 6 Task 23：個資事故、條款發布、統一編號申請 ──
+
+export const LAUNCH_API = {
+  incidents: `${PLATFORM_BASE}/incidents`,
+  incident: (id: number | string) => `${PLATFORM_BASE}/incidents/${encodeURIComponent(String(id))}`,
+  incidentAction: (id: number | string, action: "events" | "companies" | "notice-drafts" | "export") =>
+    `${PLATFORM_BASE}/incidents/${encodeURIComponent(String(id))}/${action}`,
+  legal: `${PLATFORM_BASE}/legal`,
+  legalVersion: (kind: string, version: number) => `${PLATFORM_BASE}/legal/${encodeURIComponent(kind)}/${version}`,
+  taxIdClaims: `${PLATFORM_BASE}/tax-id-claims`,
+  taxIdClaimAction: (id: number, action: "release" | "reject") => `${PLATFORM_BASE}/tax-id-claims/${id}/${action}`,
+} as const;
+
+export interface IncidentBase {
+  id: number;
+  detected_at: string;
+  aware_at: string;
+  deadline_at: string;
+  /** 距離 72 小時截止還剩幾小時（無條件進位；逾時為負數；已結案為 null）。 */
+  hours_left: number | null;
+  discovery: string;
+  data_categories: string[];
+  estimated_records: number | null;
+  measures: string;
+  status: string;
+  status_label: string;
+  created_at: string;
+}
+
+export interface IncidentRow extends IncidentBase {
+  /** 受影響公司的家數。 */
+  companies: number;
+}
+
+export interface IncidentsView {
+  items: IncidentRow[];
+  status_options: Option[];
+}
+
+export interface IncidentDetail extends IncidentBase {
+  companies: { id: string; name: string; tax_id: string }[];
+  events: { at: string; note: string; by: string | null }[];
+  status_options: Option[];
+}
+
+export interface NoticeDraft {
+  company_id: string;
+  company_name: string;
+  to: string[];
+  subject: string;
+  body: string;
+}
+
+export interface LegalDocRow {
+  kind: string;
+  label: string;
+  version: number;
+  effective_at: string;
+  material_change: boolean;
+  summary: string | null;
+  published_at: string;
+  current: boolean;
+  acceptances: number;
+}
+
+export interface LegalDocsView {
+  documents: LegalDocRow[];
+  kinds: Option[];
+}
+
+export interface LegalDocFull {
+  kind: string;
+  label: string;
+  version: number;
+  effective_at: string;
+  content_md: string;
+  material_change: boolean;
+  summary: string | null;
+  published_at: string;
+}
+
+export interface TaxIdClaimRow {
+  id: number;
+  tax_id: string;
+  note: string;
+  status: string;
+  status_label: string;
+  created_at: string;
+  decided_at: string | null;
+  claimant_email: string;
+  holder: {
+    company_id: string;
+    name: string;
+    created_at: string;
+    subscription_status: string | null;
+    subscription_status_label: string | null;
+    paid: boolean;
+  } | null;
+}
+
+export interface TaxIdClaimsView {
+  items: TaxIdClaimRow[];
+  status_options: Option[];
+}
+
+/**
+ * 72 小時通報期限的倒數文字（`hours_left` 由後端算好）：還剩 N 小時、已超過 N 小時；已結案（null）時 null。
+ */
+export function hoursLeftText(hours: number | null): { text: string; overdue: boolean } | null {
+  if (hours === null) return null;
+  if (hours < 0) return { text: `已超過期限 ${-hours} 小時`, overdue: true };
+  return { text: `還剩 ${hours} 小時`, overdue: hours === 0 };
+}
+
+/** `<input type="datetime-local">` 的值（瀏覽器的當地時間）→ 含時區的 ISO 字串；空值或格式不對時 null。 */
+export function localInputToIso(value: string): string | null {
+  if (!value) return null;
+  const at = new Date(value);
+  return Number.isNaN(at.getTime()) ? null : at.toISOString();
+}
+
+/** 把 JSON 存成檔案下載（事故紀錄匯出）。 */
+export function downloadJson(data: unknown, filename: string): void {
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
 }

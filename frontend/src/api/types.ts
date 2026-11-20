@@ -2796,3 +2796,58 @@ export interface SupportSessionStarted {
   company_name: string;
   expires_at: string;
 }
+
+// ── SP6 Task 23：條款與同意、我的邀請、統一編號申請 ──
+
+/** 條款文件的摘要（`GET /api/v1/legal` 與待同意清單共用）；`label` 是後端的白話名稱。 */
+export interface LegalDocBrief {
+  kind: string;
+  label: string;
+  version: number;
+  effective_at: string;
+}
+
+/** `GET /api/v1/legal` 的一筆：`scope` 說明在哪裡同意（`account`：註冊；`company`：建立公司）。 */
+export interface LegalDocSummary extends LegalDocBrief {
+  scope: "account" | "company";
+}
+
+/** `GET /api/v1/legal/{kind}`：目前生效的版本，內容是 Markdown。 */
+export interface LegalDocument extends LegalDocBrief {
+  content_md: string;
+}
+
+/** `pending_legal` 的一筆：重大變更的差異摘要；個資委託處理條款另帶代表同意的公司。 */
+export interface PendingLegal extends LegalDocBrief {
+  summary: string | null;
+  company_id?: string;
+  company_name?: string;
+}
+
+/** 雲端正式模式的登入與 `/auth/me` 另帶待同意的條款（自架版沒有這個欄位）。 */
+export interface SessionPayload {
+  pending_legal?: PendingLegal[];
+}
+
+/** 寫入的回應：邀請信因收件人這一小時的額度延後寄出時為 true（重送時沒有）。 */
+export interface MutationResult {
+  mail_deferred?: boolean;
+}
+
+/** `GET /api/v1/auth/invitations` 的一筆：寄給目前帳號、尚未接受的邀請。 */
+export interface InboxInvitation {
+  kind: string;
+  id: string;
+  inviter_name: string | null;
+  company_or_firm_name: string;
+  roles: string[];
+  role_labels: string[];
+  expires_at: string;
+}
+
+/** `POST /api/v1/company/tax-id-claims` 的回應（202）：`message` 照登。 */
+export interface TaxIdClaimReceived {
+  id: number;
+  status: string;
+  message: string;
+}

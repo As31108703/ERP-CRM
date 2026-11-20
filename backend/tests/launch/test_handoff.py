@@ -106,6 +106,12 @@ def test_tax_id_claim_and_release(
     [listed] = _ok(admin.get("/tax-id-claims", status="open"))["items"]
     assert (listed["id"], listed["claimant_email"], listed["note"]) == (claim, b.email, note)
     assert listed["holder"]["company_id"] == company_a and listed["holder"]["paid"] is False
+    # T23：訂閱狀態的白話名稱由後端給（畫面照登）
+    holder = listed["holder"]
+    assert (
+        holder["subscription_status_label"]
+        == subscription.STATUS_LABELS[holder["subscription_status"]]
+    )
 
     # 效果不可逆：要再輸入一次統一編號確認
     res = admin.post(f"/tax-id-claims/{claim}/release", {})

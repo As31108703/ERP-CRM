@@ -783,3 +783,260 @@ describe("platform entry is separate", () => {
     expect(offenders).toEqual([]);
   });
 });
+
+describe("platform launch tools (T23)", () => {
+  const T23_CAPS = [...ALL_CAPS, "incidents.manage", "legal.manage", "tax_id_claims.manage"];
+  const admin = () => ({ ...me("admin"), capabilities: T23_CAPS });
+
+  function incident(id: number, hoursLeft: number | null, status = "open", label = "處理中（後端）") {
+    return {
+      id,
+      detected_at: "2026-11-20T01:00:00Z",
+      aware_at: "2026-11-20T02:00:00Z",
+      deadline_at: "2026-11-23T02:00:00Z",
+      hours_left: hoursLeft,
+      discovery: `監控發現異常大量匯出 ${id}`,
+      data_categories: ["姓名", "email"],
+      estimated_records: 120,
+      measures: "",
+      status,
+      status_label: label,
+      created_at: "2026-11-20T03:00:00Z",
+    };
+  }
+  const STATUS_OPTIONS = [
+    { value: "open", label: "處理中（後端）" },
+    { value: "notified", label: "已通知（後端）" },
+    { value: "closed", label: "已結案（後端）" },
+  ];
+
+  it("new nav entries follow capabilities", async () => {
+    stubApi({ [`${P}/me`]: admin(), [`${P}/companies`]: COMPANIES });
+    const { wrapper } = await mountPlatform("/companies");
+    for (const name of ["incidents", "legal", "tax-id-claims"]) expect(wrapper.find(`[data-testid=platform-nav-${name}]`).exists()).toBe(true);
+    for (const w of mounted.splice(0)) w.unmount();
+    setOperator(null);
+    stubApi({ [`${P}/me`]: me("billing"), [`${P}/companies`]: COMPANIES });
+    const second = await mountPlatform("/incidents");
+    // 沒有能力：導覽不顯示，直接前往也回到首頁
+    expect(second.wrapper.find("[data-testid=platform-nav-incidents]").exists()).toBe(false);
+    expect(second.router.currentRoute.value.name).toBe("companies");
+  });
+
+  it("incident countdown hours left", async () => {
+    const fetchMock = stubApi({
+      [`${P}/me`]: admin(),
+      [`${P}/incidents`]: {
+        items: [
+          { ...incident(1, 62), companies: 2 },
+          { ...incident(2, -3), companies: 0 },
+          { ...incident(3, null, "closed", "已結案（後端）"), companies: 1 },
+        ],
+        status_options: STATUS_OPTIONS,
+      },
+      [`${P}/incidents/1`]: {
+        ...incident(1, 62),
+        companies: [{ id: CO, name: "甲商行", tax_id: "04595257" }],
+        events: [
+          { at: "2026-11-20T03:00:00Z", note: "建立事故紀錄", by: "陳大文" },
+          { at: "2026-11-20T04:00:00Z", note: "加入受影響公司 1 家", by: null },
+        ],
+        status_options: STATUS_OPTIONS,
+      },
+      [`${P}/incidents/1/notice-drafts`]: {
+        incident_id: 1,
+        drafts: [{ company_id: CO, company_name: "甲商行", to: ["owner@example.com"], subject: "【星軌 ERP】個資事故通知", body: "你好：\n草稿內容（後端）" }],
+      },
+      [`PATCH ${P}/incidents/1`]: { result: { incident_id: 1 }, replayed: false },
+    });
+    const { wrapper, router } = await mountPlatform("/incidents");
+    // 72 小時倒數照後端的 hours_left；逾時標紅；已結案不顯示倒數；狀態名稱照登
+    expect(wrapper.get("[data-testid=incident-hours-1]").text()).toBe("還剩 62 小時");
+    const over = wrapper.get("[data-testid=incident-hours-2]");
+    expect(over.text()).toBe("已超過期限 3 小時");
+    expect(over.classes()).toContain("pf-countdown--over");
+    expect(wrapper.find("[data-testid=incident-hours-3]").exists()).toBe(false);
+    expect(wrapper.get("[data-testid=incident-row-3]").text()).toContain("已結案（後端）");
+
+    await wrapper.get("[data-testid=incident-link-1]").trigger("click");
+    await settle();
+    expect(router.currentRoute.value.name).toBe("incident");
+    expect(wrapper.get("[data-testid=incident-countdown]").text()).toContain("還剩 62 小時");
+    expect(wrapper.findAll("[data-testid=incident-event]").map((e) => e.text())).toEqual([
+      expect.stringContaining("建立事故紀錄"),
+      expect.stringContaining("加入受影響公司 1 家"),
+    ]);
+    expect(wrapper.get("[data-testid=incident-companies]").text()).toContain("甲商行");
+
+    // 草稿照登後端（由人確認後自行寄出）
+    click(wrapper, "[data-testid=incident-drafts]");
+    await settle();
+    expect((wrapper.get("[data-testid=incident-draft-body]").element as HTMLTextAreaElement).value).toBe("你好：\n草稿內容（後端）");
+
+    // 狀態選項照登後端；只送改了的欄位，帶 csrf 與 Idempotency-Key
+    expect(wrapper.findAll("[data-testid=incident-edit-status] option").map((o) => o.text())).toEqual(STATUS_OPTIONS.map((o) => o.label));
+    await wrapper.get("[data-testid=incident-edit-status]").setValue("notified");
+    await wrapper.get("[data-testid=incident-edit]").trigger("submit");
+    await settle();
+    const [patch] = callsTo(fetchMock, `${P}/incidents/1`, "PATCH");
+    expect(bodyOf(patch)).toEqual({ status: "notified" });
+    expect(header(patch, "X-CSRF-Token")).toBe("csrf-platform");
+    expect(header(patch, "Idempotency-Key")).toBeTruthy();
+  });
+
+  it("incident create sends times with time zone", async () => {
+    const fetchMock = stubApi({
+      [`${P}/me`]: admin(),
+      [`${P}/incidents`]: { items: [], status_options: STATUS_OPTIONS },
+      [`POST ${P}/incidents`]: { result: { incident_id: 9 }, replayed: false },
+      [`${P}/incidents/9`]: { ...incident(9, 70), companies: [], events: [], status_options: STATUS_OPTIONS },
+    });
+    const { wrapper, router } = await mountPlatform("/incidents");
+    click(wrapper, "[data-testid=incidents-new]");
+    await settle();
+    await typeInto("[data-testid=incident-detected]", "2026-11-20T09:00");
+    await typeInto("[data-testid=incident-aware]", "2026-11-20T10:00");
+    await typeInto("[data-testid=incident-discovery]", "客服回報收到可疑信件");
+    await typeInto("[data-testid=incident-categories]", "姓名、email");
+    await typeInto("[data-testid=incident-records]", "30");
+    inBody<HTMLButtonElement>("[data-testid=incident-submit]").click();
+    await settle();
+    const body = bodyOf(callsTo(fetchMock, `${P}/incidents`)[0]);
+    expect(body.aware_at).toBe(new Date("2026-11-20T10:00").toISOString());
+    expect(body).toMatchObject({ discovery: "客服回報收到可疑信件", data_categories: ["姓名", "email"], estimated_records: 30 });
+    expect(router.currentRoute.value.fullPath).toBe("/incidents/9");
+  });
+
+  it("legal publish is immutable after publish", async () => {
+    let published = false;
+    let publishCalls = 0;
+    const docs = () => ({
+      documents: published
+        ? [{ kind: "terms", label: "服務條款（後端）", version: 2, effective_at: "2026-11-21T00:00:00Z", material_change: true, summary: "新增保存期限（後端）", published_at: "2026-11-21T00:00:00Z", current: true, acceptances: 0 }]
+        : [],
+      kinds: [
+        { value: "terms", label: "服務條款（後端）" },
+        { value: "privacy", label: "隱私權政策（後端）" },
+      ],
+    });
+    const fetchMock = stubApi({
+      [`${P}/me`]: admin(),
+      [`${P}/legal`]: () => json(200, docs()),
+      [`POST ${P}/legal`]: () => {
+        publishCalls += 1;
+        if (publishCalls === 1) return json(422, { error: { code: "summary_required", message: "重大變更要附差異摘要（後端）" } });
+        if (publishCalls === 2) return json(401, { error: { code: "platform_reauth_required", message: "這項操作需要再次輸入兩步驟驗證碼（後端）" } });
+        published = true;
+        return json(200, { result: { kind: "terms", version: 2 }, replayed: false });
+      },
+      [`POST ${P}/auth/reauth`]: { reauth_until: "2026-11-21T00:05:00Z" },
+      [`${P}/legal/terms/2`]: {
+        kind: "terms",
+        label: "服務條款（後端）",
+        version: 2,
+        effective_at: "2026-11-21T00:00:00Z",
+        content_md: "# 第一條\n\n**新內容** <b>不是標籤</b>",
+        material_change: true,
+        summary: "新增保存期限（後端）",
+        published_at: "2026-11-21T00:00:00Z",
+      },
+    });
+    const { wrapper } = await mountPlatform("/legal");
+    expect(wrapper.find("[data-testid=legal-empty]").exists()).toBe(true);
+    await wrapper.get("[data-testid=legal-content]").setValue("# 第一條\n\n**新內容** <b>不是標籤</b>");
+    // Markdown 預覽：只以文字呈現，HTML 不會變成元素
+    click(wrapper, "[data-testid=legal-preview-toggle]");
+    await settle();
+    const preview = wrapper.get("[data-testid=legal-preview]");
+    expect(preview.get("h2").text()).toBe("第一條");
+    expect(preview.find("b").exists()).toBe(false);
+    expect(preview.text()).toContain("<b>不是標籤</b>");
+
+    await wrapper.get("[data-testid=legal-material]").setValue(true);
+    await wrapper.get("[data-testid=legal-form]").trigger("submit");
+    await settle();
+    expect(wrapper.get("[data-testid=legal-form-error]").text()).toBe("重大變更要附差異摘要（後端）");
+
+    await wrapper.get("[data-testid=legal-summary]").setValue("新增保存期限（後端）");
+    await wrapper.get("[data-testid=legal-form]").trigger("submit");
+    await settle();
+    // 發布需要重新驗證：通過後以同一把 key 重送
+    await typeInto("[data-testid=reauth-code]", "654321");
+    inBody<HTMLButtonElement>("[data-testid=reauth-submit]").click();
+    await settle();
+    await waitFor(() => wrapper.find("[data-testid=legal-done]").exists());
+    const posts = callsTo(fetchMock, `${P}/legal`);
+    expect(posts).toHaveLength(3);
+    expect(bodyOf(posts[2])).toEqual({ kind: "terms", content_md: "# 第一條\n\n**新內容** <b>不是標籤</b>", material_change: true, summary: "新增保存期限（後端）" });
+    expect(header(posts[2], "Idempotency-Key")).toBe(header(posts[1], "Idempotency-Key"));
+    expect(wrapper.get("[data-testid=legal-done]").text()).toContain("服務條款（後端）第 2 版");
+
+    // 發布後：表單清空，剛發布的版本以唯讀顯示（沒有可編輯的欄位，也沒有修改的操作）
+    expect((wrapper.get("[data-testid=legal-content]").element as HTMLTextAreaElement).value).toBe("");
+    const view = wrapper.get("[data-testid=legal-view]");
+    expect(view.get("[data-testid=legal-view-readonly]").text()).toContain("唯讀");
+    expect(view.find("textarea").exists()).toBe(false);
+    expect(view.find("input").exists()).toBe(false);
+    expect(view.findAll("button").map((b) => b.text())).toEqual(["關閉"]);
+    expect(view.get("h2").text()).toContain("服務條款（後端）第 2 版");
+    expect(view.text()).toContain("新增保存期限（後端）");
+    expect(view.find("b").exists()).toBe(false);
+    expect(wrapper.get("[data-testid=legal-row-terms-2]").text()).toContain("目前版本");
+    expect(fetchMock.mock.calls.some((c) => ((c[1] as RequestInit | undefined)?.method ?? "GET") === "PATCH")).toBe(false);
+  });
+
+  it("tax id release needs reauth and the tax id again", async () => {
+    let released = false;
+    const claim = {
+      id: 5,
+      tax_id: "04595257",
+      note: "登記負責人：王小明",
+      status: "open",
+      status_label: "處理中（後端）",
+      created_at: "2026-11-20T00:00:00Z",
+      decided_at: null,
+      claimant_email: "real@example.com",
+      holder: { company_id: CO, name: "甲商行", created_at: "2026-11-01T00:00:00Z", subscription_status: "trialing", subscription_status_label: "試用中（後端）", paid: false },
+    };
+    let releaseCalls = 0;
+    const fetchMock = stubApi({
+      [`${P}/me`]: admin(),
+      [`${P}/tax-id-claims?status=open`]: () => json(200, { items: released ? [] : [claim], status_options: [{ value: "open", label: "處理中（後端）" }] }),
+      [`POST ${P}/tax-id-claims/5/release`]: () => {
+        releaseCalls += 1;
+        if (releaseCalls === 1) return json(401, { error: { code: "platform_reauth_required", message: "這項操作需要再次輸入兩步驟驗證碼（後端）" } });
+        released = true;
+        return json(200, { result: { claim_id: 5 }, replayed: false });
+      },
+      [`POST ${P}/auth/reauth`]: { reauth_until: "2026-11-21T00:05:00Z" },
+    });
+    const { wrapper } = await mountPlatform("/tax-id-claims");
+    const row = wrapper.get("[data-testid=claim-row-5]");
+    expect(row.text()).toContain("試用中（後端）");
+    expect(row.text()).toContain("real@example.com");
+    // 預設只看處理中的申請（狀態放在查詢字串）
+    expect(callsTo(fetchMock, `${P}/tax-id-claims?status=open`, "GET")).toHaveLength(1);
+
+    click(wrapper, "[data-testid=claim-release-5]");
+    await settle();
+    expect(inBody("[data-testid=claim-release-warning]").textContent).toContain("90 天後刪除");
+    // 統一編號不符：不送出
+    await typeInto("[data-testid=claim-confirm-tax]", "04595258");
+    inBody<HTMLButtonElement>("[data-testid=claim-action-submit]").click();
+    await settle();
+    expect(callsTo(fetchMock, `${P}/tax-id-claims/5/release`)).toHaveLength(0);
+
+    await typeInto("[data-testid=claim-confirm-tax]", "04595257");
+    inBody<HTMLButtonElement>("[data-testid=claim-action-submit]").click();
+    await settle();
+    await typeInto("[data-testid=reauth-code]", "123456");
+    inBody<HTMLButtonElement>("[data-testid=reauth-submit]").click();
+    await settle();
+    await waitFor(() => wrapper.find("[data-testid=claims-done]").exists());
+    const calls = callsTo(fetchMock, `${P}/tax-id-claims/5/release`);
+    expect(calls).toHaveLength(2);
+    expect(bodyOf(calls[1])).toEqual({ confirm_tax_id: "04595257" });
+    expect(header(calls[1], "Idempotency-Key")).toBe(header(calls[0], "Idempotency-Key"));
+    expect(wrapper.get("[data-testid=claims-done]").text()).toContain("04595257");
+  });
+});

@@ -289,6 +289,21 @@ def test_company_dpa_acceptance(
     assert owner.ok(res) == {"pending_legal": []}
 
 
+def test_summary_says_where_each_document_is_accepted(
+    app_client: TestClient, prod_engine: Engine, fake_clock: FakeClock
+) -> None:
+    """T23：註冊頁與建立公司頁依 `scope` 顯示勾選框（前端不另記哪些文件屬於哪個畫面）。"""
+    admin = _admin(app_client, prod_engine, fake_clock)
+    for kind in ("terms", "privacy", "dpa"):
+        _publish(admin, kind)
+    documents = TestClient(app_client.app).get(LEGAL).json()["documents"]
+    assert {d["kind"]: (d["scope"], d["label"], d["version"]) for d in documents} == {
+        "terms": ("account", "服務條款", 1),
+        "privacy": ("account", "隱私權政策", 1),
+        "dpa": ("company", "個資委託處理條款", 1),
+    }
+
+
 def test_self_hosted_has_no_legal_routes(
     make_prod_client: Any, prod_engine: Engine, outbox: list
 ) -> None:

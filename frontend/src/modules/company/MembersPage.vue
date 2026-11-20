@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import { get } from "../../api/client";
-import type { CompanyInvitation, CompanyMember, RoleOption } from "../../api/types";
+import type { CompanyInvitation, CompanyMember, MutationResult, RoleOption } from "../../api/types";
 import { authErrorMessage } from "../../lib/authErrors";
 import { formatDateTime } from "../../lib/format";
 import { useAuthStore } from "../../stores/auth";
@@ -50,8 +50,11 @@ async function load(): Promise<void> {
 }
 onMounted(load);
 
-/** 寫入：失敗時在頁面上說明原因，成功後重新讀取名單。 */
-async function write(method: "POST" | "PATCH" | "DELETE", path: string, body: unknown, done: string): Promise<boolean> {
+/** 邀請信因對方信箱這一小時的額度延後寄出（回應的 `mail_deferred`）時的說明。 */
+const INVITE_MAIL_DEFERRED = "邀請已建立，但對方信箱這一小時收到太多邀請信，信件會稍後寄出；對方登入後也可以在『我的邀請』直接接受";
+
+/** 寫入：失敗時在頁面上說明原因，成功後重新讀取名單。`done` 可以依回應決定說明。 */
+async function write(method: "POST" | "PATCH" | "DELETE", path: string, body: unknown, done: string | ((res: MutationResult) => string)): Promise<boolean> {
   error.value = "";
   notice.value = "";
   const res = await store.run(method, path, body, { localError: true });
@@ -59,7 +62,7 @@ async function write(method: "POST" | "PATCH" | "DELETE", path: string, body: un
     error.value = store.lastError ? authErrorMessage(store.lastError) : store.error;
     return false;
   }
-  notice.value = done;
+  notice.value = typeof done === "function" ? done(res) : done;
   await load();
   return true;
 }
@@ -74,7 +77,9 @@ async function invite(): Promise<void> {
     error.value = "請至少選一個角色。";
     return;
   }
-  const ok = await write("POST", COMPANY_API.invite, { email, roles: [...inviteRoles.value] }, `邀請信已寄到 ${email}，對方點信中的連結就能加入。`);
+  const ok = await write("POST", COMPANY_API.invite, { email, roles: [...inviteRoles.value] }, (res) =>
+    res.mail_deferred ? `${INVITE_MAIL_DEFERRED}。` : `邀請信已寄到 ${email}，對方點信中的連結就能加入。`,
+  );
   if (ok) {
     inviteEmail.value = "";
     inviteRoles.value = [];

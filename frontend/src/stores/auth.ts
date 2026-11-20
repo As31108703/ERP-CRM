@@ -20,6 +20,7 @@ import type {
   Deployment,
   FirmSummary,
   HealthResponse,
+  PendingLegal,
   SessionPayload,
   SupportSessionInfo,
   SupportSessionStarted,
@@ -65,6 +66,11 @@ export const AUTH_API = {
   supportStart: "/api/v1/support/session/start",
   supportSession: "/api/v1/support/session",
   supportEnd: "/api/v1/support/session/end",
+  // SP6 Task 23：條款、我的邀請
+  legal: "/api/v1/legal",
+  legalAccept: "/api/v1/legal/accept",
+  invitations: "/api/v1/auth/invitations",
+  invitationAccept: (kind: string, id: string) => `/api/v1/auth/invitations/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/accept`,
 } as const;
 
 export interface LoginInput {
@@ -103,6 +109,10 @@ export const useAuthStore = defineStore("auth", () => {
   const support = ref<SupportSessionInfo | null>(null);
   /** 支援檢視因授權到期、撤銷或閒置而結束（支援頁顯示說明）。 */
   const supportEnded = ref(false);
+  /** 待同意的條款（雲端正式模式的 `pending_legal`）；沒有時是空陣列。 */
+  const pendingLegal = ref<PendingLegal[]>([]);
+  /** 使用者按了「先去匯出資料」：這個分頁先不顯示同意畫面（重新整理或重新登入後再顯示）。 */
+  const legalDeferred = ref(false);
 
   const isProduction = computed(() => mode.value === "production");
   const isAuthenticated = computed(() => account.value !== null);
@@ -114,6 +124,8 @@ export const useAuthStore = defineStore("auth", () => {
   /** 雲端版才有記帳事務所。 */
   const isCloud = computed(() => isProduction.value && deployment.value === "cloud");
   /** 目前公司不是自己的公司：以記帳士身分進入事務所的客戶公司。 */
+  /** 有待同意的條款而且還沒按「先去匯出資料」：主畫面先顯示同意畫面（LegalAcceptGate）。 */
+  const legalBlocking = computed(() => isProduction.value && !isSupport.value && pendingLegal.value.length > 0 && !legalDeferred.value);
   const inClientCompany = computed(() => !isSupport.value && activeCompanyId.value !== null && activeCompany.value === null);
 
   // api client 的模式、帳號與公司是模組層級的狀態；store 建立時與預設值同步
@@ -270,6 +282,7 @@ export const useAuthStore = defineStore("auth", () => {
     setSessionId(typeof payload.session_id === "string" ? payload.session_id : null);
     companies.value = Array.isArray(payload.companies) ? payload.companies : [];
     firms.value = Array.isArray(payload.firms) ? payload.firms : [];
+    pendingLegal.value = Array.isArray(payload.pending_legal) ? payload.pending_legal : [];
     checked.value = true;
     sessionExpired.value = false;
     setCsrf(payload.csrf);
@@ -293,6 +306,8 @@ export const useAuthStore = defineStore("auth", () => {
     setSessionId(null);
     companies.value = [];
     firms.value = [];
+    pendingLegal.value = [];
+    legalDeferred.value = false;
     setActiveCompany(null);
     setCsrf("");
     resetData();
@@ -410,6 +425,47 @@ export const useAuthStore = defineStore("auth", () => {
   }
 
   /**
+   * 同意一份待同意的條款（命令 `legal.accept`，帳號層級；唯讀期間照樣可以同意）。
+   * 回應是更新後的 `pending_legal`；版本已經換新（409）時由呼叫端顯示訊息並重新讀取。
+   */
+  async function acceptLegal(item: PendingLegal): Promise<void> {
+    const body: Record<string, unknown> = { kind: item.kind, version: item.version };
+    if (item.company_id) body.company_id = item.company_id;
+    const res = await accountPost<{ pending_legal: PendingLegal[] }>(AUTH_API.legalAccept, body);
+    pendingLegal.value = Array.isArray(res?.pending_legal) ? res.pending_legal : [];
+    if (pendingLegal.value.length === 0) legalDeferred.value = false;
+  }
+
+  /** 「先去匯出資料」：這個分頁先不擋，可以查詢與匯出；之後可以從提示列回到同意畫面。 */
+  function deferLegal(defer = true): void {
+    legalDeferred.value = defer;
+  }
+
+  /**
+   * 接受「我的邀請」裡的一筆（`POST /auth/invitations/{kind}/{id}/accept`）。公司的邀請：以這家公司為
+   * 目前公司（新的 csrf），再重新讀取公司清單；事務所的邀請：重新讀取後回傳事務所 id。
+   */
+  async function acceptInboxInvitation(kind: string, id: string): Promise<{ companyId: string | null; firmId: string | null }> {
+    const res = await accountPost<Partial<CsrfRotated> & { company?: CompanySummary; roles?: string[]; firm?: { id: string } }>(
+      AUTH_API.invitationAccept(kind, id),
+    );
+    if (res.company) {
+      const joined = res.company;
+      if (!companies.value.some((c) => c.id === joined.id)) {
+        companies.value = [...companies.value, { id: joined.id, name: joined.name, tax_id: joined.tax_id ?? null, roles: res.roles ?? [] }];
+      }
+      if (res.csrf) applyRotation({ csrf: res.csrf, company: { id: joined.id } });
+    }
+    try {
+      const payload = await get<SessionPayload>(AUTH_API.me);
+      applySession({ ...payload, active_company_id: res.company?.id ?? payload.active_company_id });
+    } catch {
+      // 清單稍後（下次 me）再更新；邀請已接受
+    }
+    return { companyId: res.company?.id ?? null, firmId: res.firm?.id ?? null };
+  }
+
+  /**
    * 收到 401 `auth_required`：清除帳號，登入頁顯示「登入已失效」。
    * 健康檢查讀不到而暫時當成模擬模式時，這個回應代表後端其實是正式模式。
    */
@@ -442,6 +498,12 @@ export const useAuthStore = defineStore("auth", () => {
     sessionExpired,
     support,
     supportEnded,
+    pendingLegal,
+    legalDeferred,
+    legalBlocking,
+    acceptLegal,
+    deferLegal,
+    acceptInboxInvitation,
     isSupport,
     isProduction,
     isAuthenticated,

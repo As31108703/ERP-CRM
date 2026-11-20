@@ -167,6 +167,10 @@ def _out(row: Any, now: datetime) -> dict[str, Any]:
     }
 
 
+def _status_options() -> list[dict[str, str]]:
+    return [{"value": s, "label": STATUS_LABELS[s]} for s in STATUSES]
+
+
 def list_incidents(db: Session, now: datetime) -> dict[str, Any]:
     rows = db.execute(
         text(_SELECT + " ORDER BY created_at DESC, id DESC LIMIT :limit"), {"limit": LIST_LIMIT}
@@ -180,7 +184,7 @@ def list_incidents(db: Session, now: datetime) -> dict[str, Any]:
     items = [{**_out(r, now), "companies": counts.get(r.id, 0)} for r in rows]
     return {
         "items": items,
-        "status_options": [{"value": s, "label": STATUS_LABELS[s]} for s in STATUSES],
+        "status_options": _status_options(),
     }
 
 
@@ -210,7 +214,8 @@ def get_incident(db: Session, raw_id: str, now: datetime) -> dict[str, Any]:
         "events": [
             {"at": clock.iso(e.at), "note": e.note, "by": e.by_name}
             for e in db.execute(_EVENTS, {"i": row.id})
-        ],
+        ],  # 狀態的選項（畫面照登，不另記狀態名稱）
+        "status_options": _status_options(),
     }
 
 
@@ -402,4 +407,5 @@ def notify_accounts(
 def export(db: Session, raw_id: str, now: datetime) -> dict[str, Any]:
     """`GET /incidents/{id}/export`：填主管機關表單用的事故紀錄（沒有任何公司的業務資料）。"""
     detail = get_incident(db, raw_id, now)
+    detail.pop("status_options")
     return {"incident": detail, "exported_at": clock.iso(now)}

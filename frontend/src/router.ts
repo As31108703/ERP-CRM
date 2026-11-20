@@ -94,6 +94,8 @@ const CLOUD_ONLY = new Set<string>([
   "company-billing",
   "company-support",
   SUPPORT_ROUTE,
+  // SP6 Task 23：條款與同意只在雲端版（自架版的條款隨授權檔）
+  "legal",
 ]);
 
 /** 模擬模式專用的頁面：正式模式前往時回到首頁。 */
@@ -136,6 +138,9 @@ const authRoutes: { path: string; name: string; title: string; auth: AuthAccess;
   { path: "/firm/:firmId/engagements", name: AUTH_ROUTES.firmEngagements, title: "委任與邀請", auth: "account", component: () => import("./modules/firm/FirmEngagementsPage.vue") },
   { path: "/accept-firm-invite", name: AUTH_ROUTES.acceptFirmInvite, title: "加入事務所", auth: "public", component: () => import("./modules/firm/AcceptFirmInvitePage.vue") },
   { path: "/support", name: SUPPORT_ROUTE, title: "平台支援人員檢視", auth: "support", component: () => import("./modules/support/production/SupportEntryPage.vue") },
+  // SP6 Task 23：條款公開頁（`/#/legal/terms`，preflight R-29）、我的邀請
+  { path: "/legal/:kind", name: "legal", title: "條款", auth: "public", component: () => import("./modules/legal/LegalPage.vue") },
+  { path: "/account/invitations", name: "account-invitations", title: "我的邀請", auth: "account", component: () => import("./modules/auth/InvitationsInboxPage.vue") },
 ];
 
 /** 正式模式公司範圍內的頁面：`permission` 是進入這一頁需要的權限（view 的 permissions）。 */

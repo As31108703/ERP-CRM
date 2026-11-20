@@ -90,10 +90,20 @@ def public(db: Session, kind: str, now: datetime) -> dict[str, Any]:
     return {**_brief(doc), "content_md": doc.content_md}
 
 
+SCOPE_ACCOUNT = "account"
+SCOPE_COMPANY = "company"
+
+
+def _scope(kind: str) -> str:
+    return SCOPE_COMPANY if kind in COMPANY_KINDS else SCOPE_ACCOUNT
+
+
 def summary(db: Session, now: datetime) -> dict[str, Any]:
-    """`GET /api/v1/legal`：每種文件目前生效的版本（沒有的不列），給註冊與建立公司的畫面。"""
+    """`GET /api/v1/legal`：每種文件目前生效的版本（沒有的不列），給註冊與建立公司的畫面。
+    `scope` 說明在哪裡同意（`account`：註冊時帳號同意；`company`：建立公司時老闆代表公司同意），
+    畫面依此顯示勾選框，不另外記哪些文件屬於哪個畫面。"""
     docs = [doc for kind in KINDS if (doc := current(db, kind, now)) is not None]
-    return {"documents": [_brief(d) for d in docs]}
+    return {"documents": [{**_brief(d), "scope": _scope(d.kind)} for d in docs]}
 
 
 # --- 註冊與建立公司 ---------------------------------------------------------------------
