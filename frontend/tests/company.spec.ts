@@ -190,7 +190,7 @@ describe("enable modules", () => {
     status_label: enabled ? "已啟用（後端）" : "還沒啟用（後端）",
     can_enable: !enabled,
     reason: null,
-    notice: enabled ? null : "會計從開帳日 2026/10/1 開始記帳（後端說明）",
+    notice: enabled ? null : "會計從開帳日 2026/10/01 開始記帳（後端說明）",
     confirm: enabled ? null : "啟用後不能關閉（後端）",
     next: enabled ? { label: "填寫期初餘額（後端）", to: "/erp/accounting/opening", explanation: "填好才完整（後端）" } : null,
   });
@@ -234,7 +234,7 @@ describe("enable modules", () => {
     // 先看到啟用前的說明，再確定
     expect(wrapper.find("[data-testid=module-notice-accounting]").exists()).toBe(false);
     await wrapper.get("[data-testid=module-enable-accounting]").trigger("click");
-    expect(wrapper.get("[data-testid=module-notice-accounting]").text()).toBe("會計從開帳日 2026/10/1 開始記帳（後端說明）");
+    expect(wrapper.get("[data-testid=module-notice-accounting]").text()).toBe("會計從開帳日 2026/10/01 開始記帳（後端說明）");
     // 確定啟用旁邊重申不能關閉（後端文字）
     expect(wrapper.get("[data-testid=module-confirm-text-accounting]").text()).toBe("啟用後不能關閉（後端）");
     await wrapper.get("[data-testid=module-confirm-accounting]").trigger("click");
