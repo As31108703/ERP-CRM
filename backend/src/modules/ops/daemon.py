@@ -7,11 +7,17 @@
 `docker-compose.production.yaml` 的 `--profile ops` 服務 `backup`、`restore-drill` 各跑一個。
 一次執行失敗只記錯誤日誌（例外類型與遮蔽後的訊息），程序繼續等下一次；演練失敗另外寫進
 `ops_drill_log`，`/api/ready` 的 `restore_drill` 在 48 小時內沒有成功時為 warn。
+
+收到 SIGTERM（`docker compose stop`、重新部署）時以 `SystemExit` 結束（`install_sigterm`）：
+進行中的備份或演練照樣走 `finally` 清掉暫存檔與演練資料庫，不會等到 SIGKILL 才停。
+正式模式的備份沒有設定加密金鑰時，啟動時記一筆 warning。
 """
 
+import signal
 import threading
 from collections.abc import Callable
 from datetime import UTC, datetime, time, timedelta
+from types import FrameType
 from typing import Literal
 
 from loguru import logger
@@ -31,6 +37,20 @@ def next_run(now: datetime, at: time) -> datetime:
     if candidate <= local:
         candidate = (candidate + timedelta(days=1)).replace(hour=at.hour, minute=at.minute)
     return candidate.astimezone(UTC)
+
+
+SIGTERM_EXIT = 128 + signal.SIGTERM
+
+
+def _on_sigterm(_signum: int, _frame: FrameType | None) -> None:
+    raise SystemExit(SIGTERM_EXIT)
+
+
+def install_sigterm() -> None:
+    """SIGTERM 時拋 `SystemExit`，讓 `finally` 清理（只能在主執行緒呼叫）。
+
+    容器裡 python 是 PID 1，沒有處理器時會忽略 SIGTERM，最後被 SIGKILL，什麼都不會清理。"""
+    signal.signal(signal.SIGTERM, _on_sigterm)
 
 
 def run_job(settings: Settings, job: Job, now: datetime) -> bool:
@@ -58,6 +78,9 @@ def run(
     at = SCHEDULE[job]
     runs = 0
     logger.info("{} 排程啟動：每天 {:%H:%M}（台北時間）", job, at)
+    if job == "backup" and settings.app.mode == "production":
+        if settings.app.backup.encryption_key is None:
+            logger.warning(backup.UNENCRYPTED_WARNING)
     while not stop.is_set() and (max_runs is None or runs < max_runs):
         target = next_run(now(), at)
         # 分段等待：主機時鐘被調整時最多晚一分鐘察覺

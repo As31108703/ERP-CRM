@@ -41,6 +41,7 @@ def settings_secrets(settings: Settings | None) -> list[str]:
     for optional in (settings.app.metrics_token, settings.app.backup.encryption_key):
         if optional is not None:
             values.append(optional.get_secret_value())
+    values.extend(key.get_secret_value() for key in settings.app.backup.previous_keys)
     return [v for v in values if len(v) >= _MIN_SECRET]
 
 

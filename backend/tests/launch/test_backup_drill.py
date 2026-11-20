@@ -1,12 +1,13 @@
 """每日備份、加密與保留、還原演練、`verify --database`、常駐排程（子專案 6 Task 18）。
 
-備份的是正式模式測試資料庫（`TEST_PROD_DATABASE_URL`）；還原演練用
-`<TEST_DATABASE_URL 的名稱>_drill`（`erpcrm_test_sp6_t18_drill`），測試結束 DROP 這個資料庫，
+備份的是正式模式測試資料庫（`TEST_PROD_DATABASE_URL`）；還原演練用由它衍生的
+`<名稱>_restore_drill`（`erpcrm_test_sp6_t18_prod_restore_drill`），測試結束 DROP 這個資料庫，
 不碰其他資料庫。
 """
 
 import json
 import os
+import signal
 import subprocess
 import threading
 from collections.abc import Callable, Iterator
@@ -30,23 +31,24 @@ from src.core import clock
 from src.core.clock import TAIPEI
 from src.modules.ops import backup, crypto, daemon, drill, pgtools, ready, verify
 from src.modules.platform_admin import health
-from tests.conftest import TEST_DATABASE_URL
+from tests.conftest import TEST_PROD_DATABASE_URL
 from tests.erp.helpers import ErpUser
+from tests.prod_helpers import CLOUD_MAIL, SITE
 
 KEY = "backup-key-for-tests-0123456789abcdef"
 
 
 def _drill_name() -> str:
-    return urlsplit(TEST_DATABASE_URL).path.lstrip("/") + "_drill"
+    return urlsplit(TEST_PROD_DATABASE_URL).path.lstrip("/") + "_restore_drill"
 
 
 def _admin_url() -> str:
-    return urlunsplit(urlsplit(TEST_DATABASE_URL)._replace(path="/postgres"))
+    return urlunsplit(urlsplit(TEST_PROD_DATABASE_URL)._replace(path="/postgres"))
 
 
 def _drop_drill_db() -> None:
     name = _drill_name()
-    assert name.endswith("_drill")
+    assert name.endswith("_restore_drill")
     with psycopg.connect(_admin_url(), autocommit=True) as conn:
         conn.execute(
             sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name))
@@ -94,9 +96,6 @@ def ops(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[Ops]:
     """正式模式測試資料庫（已有一家公司與一位客戶）、暫存的備份目錄；結束時刪掉演練資料庫。"""
-    if not _drill_name().startswith(drill.TEST_PREFIX):
-        # 不是子專案 6 的測試資料庫名稱（例如預設的 erpcrm_test）：守門只放行這個測試的名稱
-        monkeypatch.setattr(drill, "TEST_PREFIX", _drill_name().removesuffix("_drill"))
     monkeypatch.setattr(ready, "CACHE_SECONDS", 0.0)
     root = tmp_path / "backups"
     settings = prod_settings.model_copy(
@@ -112,6 +111,7 @@ def ops(
     owner.create_customer("好客商行")
     _drop_drill_db()
     try:
+        assert drill.drill_database(settings) == _drill_name()
         yield Ops(settings, prod_engine, root, client, owner)
     finally:
         _drop_drill_db()
@@ -155,7 +155,12 @@ def test_backup_encrypt_and_retention(
     assert latest.name == f"erpcrm-{_stamp(now)}.dump.enc"
 
     # 只留加密檔與旁檔；40 天前的那份被清除；沒有任何明文備份
-    assert _names(daily) == {latest.name, f"erpcrm-{_stamp(now)}.counts.json", "notes.txt"}
+    assert _names(daily) == {
+        latest.name,
+        f"erpcrm-{_stamp(now)}.counts.json",
+        "notes.txt",
+        backup.BACKUP_LOCK,
+    }
     assert list(ops.root.rglob("*.dump")) == []
     assert list(ops.root.rglob("*.part")) == []
     # 每月 1 號的備份另外複製到 monthly/，只保留最新 2 份
@@ -173,13 +178,20 @@ def test_backup_encrypt_and_retention(
     counts = json.loads((daily / f"erpcrm-{_stamp(now)}.counts.json").read_text())
     assert counts["tables"]["workspace"] == 1 and counts["tables"]["crm_record"] == 1
 
-    # 解密後 pg_restore 讀得出來；金鑰不符時失敗，不留下檔案
+    # 解密後 pg_restore 讀得出來；金鑰不符時失敗（訊息只列指紋，不含金鑰），不留下檔案
     plain = tmp_path / "plain.dump"
     crypto.decrypt_file(latest, plain, KEY)
     assert pgtools.restore_list_ok(plain)
-    with pytest.raises(crypto.BackupCryptoError):
-        crypto.decrypt_file(latest, tmp_path / "wrong.dump", KEY[::-1])
+    other = KEY[::-1]
+    with pytest.raises(crypto.BackupCryptoError) as caught:
+        crypto.decrypt_file(latest, tmp_path / "wrong.dump", other)
+    message = str(caught.value)
+    assert crypto.fingerprint(KEY) in message and crypto.fingerprint(other) in message
+    assert KEY not in message and other not in message
     assert not (tmp_path / "wrong.dump").exists()
+    # 換過金鑰：舊的放在後面也找得到
+    crypto.decrypt_file(latest, tmp_path / "rotated.dump", [other, KEY])
+    assert pgtools.restore_list_ok(tmp_path / "rotated.dump")
 
     # 密碼只走環境變數，不在命令列
     dumps = [(argv, env) for argv, env in calls if argv[0] == "pg_dump"]
@@ -206,7 +218,7 @@ def test_crypto_format_detects_tampering(tmp_path: Path) -> None:
     crypto.decrypt_file(enc, out, SecretStr(KEY))
     assert out.read_bytes() == src.read_bytes()
     block = crypto.NONCE_BYTES + 4 + crypto.CHUNK + crypto.TAG_BYTES
-    first = len(crypto.MAGIC)
+    first = len(crypto.MAGIC) + crypto.FINGERPRINT_BYTES
     second = first + block
     third = second + block
     tampered = {
@@ -242,6 +254,12 @@ def test_backup_settings_never_echo_values() -> None:
     with pytest.raises(ValidationError):
         BackupConfig(retention_days=0)
     assert KEY not in repr(BackupConfig(encryption_key=SecretStr(KEY)))
+    # 舊的金鑰：空白略過；太短拒絕，訊息不含值
+    config = BackupConfig(previous_keys=[SecretStr(KEY), SecretStr(" ")])  # type: ignore[list-item]
+    assert [k.get_secret_value() for k in config.previous_keys] == [KEY]
+    with pytest.raises(ValidationError) as caught:
+        BackupConfig(previous_keys=[short])  # type: ignore[list-item]
+    assert short not in str(caught.value) and "APP__BACKUP__PREVIOUS_KEYS" in str(caught.value)
 
 
 def test_drill_restores_and_logs(ops: Ops) -> None:
@@ -255,11 +273,11 @@ def test_drill_restores_and_logs(ops: Ops) -> None:
     assert (row["status"], row["count_diff"], row["backup_file"]) == ("ok", {}, str(made))
     assert row["checks"] == result.checks and row["finished_at"] >= row["started_at"]
     assert "還原演練成功" in row["message"]
-    # 解密的暫存檔已刪除；演練資料庫留著，內容與主資料庫相同
+    # 解密的暫存檔已刪除；演練資料庫在結束時刪掉（不留明文副本）
     assert sorted(p.name for p in (ops.root / "daily").iterdir()) == sorted(
-        [made.name, f"erpcrm-{_stamp(now)}.counts.json"]
+        [made.name, f"erpcrm-{_stamp(now)}.counts.json", backup.BACKUP_LOCK, drill.DRILL_LOCK]
     )
-    assert _drill_db_exists()
+    assert not _drill_db_exists() and not result.kept
 
     # /api/ready 的 restore_drill 為 ok；平台健康回傳最近一次演練（後端給的白話標籤）
     checks = ops.ready_checks()
@@ -267,17 +285,28 @@ def test_drill_restores_and_logs(ops: Ops) -> None:
     assert 0 <= checks["restore_drill"]["value"] < 600
     with Session(ops.engine) as db:
         out = health.health(db, clock.utcnow())["restore_drill"]
-    assert out is not None
-    assert (out["status"], out["status_label"], out["warning"]) == ("ok", "成功", None)
+    assert (out["status"], out["status_label"], out["warnings"]) == ("ok", "成功", [])
     items = {i["label"]: i["value"] for i in out["items"]}
-    assert list(items) == ["演練時間", "最近一次成功", "備份檔", "一致性檢查", "列數比對"]
+    assert list(items) == [
+        "演練時間",
+        "最近一次成功",
+        "備份檔",
+        "備份加密",
+        "一致性檢查",
+        "列數比對",
+    ]
+    assert items["備份加密"] == "已加密"
     assert items["備份檔"] == made.name and str(ops.root) not in json.dumps(out)
     assert items["一致性檢查"] == f"{len(verify.CODES)} 項全部通過"
     assert items["列數比對"] == "全部相符"
 
-    # 再演練一次：演練資料庫先刪除重建
-    again = drill.run_drill(ops.settings, clock.utcnow(), database=_drill_name())
-    assert again.status == "ok" and len(ops.drills()) == 2
+    # 再演練一次（預設的名稱就是衍生的名稱）；--keep 時留著演練資料庫
+    again = drill.run_drill(ops.settings, clock.utcnow(), keep=True)
+    assert again.status == "ok" and again.kept and len(ops.drills()) == 2
+    assert again.database == _drill_name() and _drill_db_exists()
+    # 不加 keep 的下一次演練先刪除重建，結束時刪掉
+    third = drill.run_drill(ops.settings, clock.utcnow())
+    assert third.status == "ok" and not _drill_db_exists()
 
 
 def test_drill_refuses_other_databases(ops: Ops, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -293,18 +322,20 @@ def test_drill_refuses_other_databases(ops: Ops, monkeypatch: pytest.MonkeyPatch
         drill.TEST_PREFIX + "t18",
         drill.TEST_PREFIX + 'x"; DROP DATABASE erpcrm; --_drill',
         "Erpcrm_restore_drill",
+        # 別的環境（主資料庫 erpcrm）的演練資料庫
+        "erpcrm_restore_drill",
     )
     for name in refused:
         with pytest.raises(ValueError):
             drill.run_drill(ops.settings, clock.utcnow(), database=name)
-    # 演練資料庫的名稱剛好是正在使用的資料庫時也拒絕
-    same = ops.settings.model_copy(
-        update={
-            "database": ops.settings.database.model_copy(update={"name": "erpcrm_restore_drill"})
-        }
-    )
+    # 演練資料庫的名稱剛好是正在使用的資料庫時也拒絕（即使符合測試名稱的規則）
+    live_like = drill.TEST_PREFIX + "x_drill"
+    same = drill.drill_settings(ops.settings, live_like)
     with pytest.raises(ValueError):
-        drill.run_drill(same, clock.utcnow())
+        drill.run_drill(same, clock.utcnow(), database=live_like)
+    # 主資料庫名稱衍生出來不合規則（大寫）時也拒絕
+    with pytest.raises(ValueError):
+        drill.run_drill(drill.drill_settings(ops.settings, "ERPCRM"), clock.utcnow())
     assert engines == []
 
     # DROP 本身也有守門：名稱不符時不執行任何語句
@@ -346,7 +377,7 @@ def test_drill_detects_corruption(ops: Ops) -> None:
     with Session(ops.engine) as db:
         out = health.health(db, clock.utcnow())["restore_drill"]
     assert (out["status"], out["status_label"]) == ("failed", "失敗")
-    assert out["warning"] == health.DRILL_STALE_WARNING
+    assert out["warnings"] == [health.DRILL_STALE_WARNING]
     assert {i["label"]: i["value"] for i in out["items"]}["列數比對"] == (
         "1 張表與備份當下不同：workspace"
     )
@@ -380,7 +411,12 @@ def test_drill_detects_corruption(ops: Ops) -> None:
 
 
 def _cli(settings: Settings, capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str]:
-    code = cli.main(list(argv), settings=settings)
+    # 備份與演練命令會裝 SIGTERM 處理器：測試後還原，不影響 pytest 本身
+    saved = signal.getsignal(signal.SIGTERM)
+    try:
+        code = cli.main(list(argv), settings=settings)
+    finally:
+        signal.signal(signal.SIGTERM, saved)
     out = capsys.readouterr()
     return code, out.out + out.err
 
@@ -401,10 +437,9 @@ def test_verify_cli_exit_codes(
         code, out = _cli(ops.settings, capsys, "verify")
     assert code == 1 and f"{verify.VOUCHER}：不通過（2）" in out
 
-    # 演練資料庫還不存在：說明要先演練，不印連線錯誤
-    monkeypatch.setattr(drill, "DRILL_DATABASE", _drill_name())
+    # 演練資料庫還不存在：說明要先以 --keep 演練，不印連線錯誤
     code, out = _cli(ops.settings, capsys, "verify", "--database", "restore_drill")
-    assert code == 1 and "backup drill" in out
+    assert code == 1 and "backup drill --keep" in out
     assert "connection" not in out.casefold() and ops.settings.database.host not in out
 
     # 備份、演練、檢查演練資料庫
@@ -413,7 +448,10 @@ def test_verify_cli_exit_codes(
     assert "已備份" in out and out.strip().endswith(".dump.enc")
     code, out = _cli(ops.settings, capsys, "backup", "drill")
     assert code == 0, out
-    assert "還原演練成功" in out
+    assert "還原演練成功" in out and not _drill_db_exists()
+    code, out = _cli(ops.settings, capsys, "backup", "drill", "--keep")
+    assert code == 0, out
+    assert "明文" in out and _drill_name() in out and _drill_db_exists()
     code, out = _cli(ops.settings, capsys, "verify", "--database", "restore_drill")
     assert code == 0, out
     assert _drill_name() in out and f"{verify.PENDING}：通過（0）" in out
@@ -474,3 +512,126 @@ def test_daemon_schedule(ops: Ops, monkeypatch: pytest.MonkeyPatch) -> None:
     assert first >= datetime(2026, 11, 20, 2, 30, tzinfo=TAIPEI)
     assert second >= datetime(2026, 11, 21, 2, 30, tzinfo=TAIPEI)
     assert daemon.run_job(ops.settings, "backup", before) is False
+
+
+def test_crash_leftovers_and_in_progress_backups(
+    ops: Ops, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """被強制結束留下的暫存檔由下一次清掉；寫入中的備份（`.part`、旁檔還沒改名）不會被演練拿到。"""
+    now = clock.utcnow()
+    done = backup.run_backup(ops.settings, now - timedelta(hours=1))
+    daily = ops.root / "daily"
+    newer = _stamp(now)
+    # 較新的一份還在寫：備份與旁檔都是 .part，或備份好了但旁檔還沒改名
+    (daily / f"erpcrm-{newer}.dump.part").write_bytes(b"partial")
+    (daily / f"erpcrm-{newer}.counts.json.part").write_text("{}")
+    (daily / f"erpcrm-{newer}.dump.enc").write_bytes(b"orphan without sidecar")
+    assert backup.latest_backup(daily) == (
+        done,
+        daily / f"erpcrm-{_stamp(now - timedelta(hours=1))}.counts.json",
+    )
+    # 演練被強制結束留下的明文暫存檔；不是這裡命名規則的檔案不碰
+    (daily / ".drill-abc123.dump").write_bytes(b"plaintext")
+    (daily / ".drill-def456.dump.part").write_bytes(b"plaintext")
+    (daily / "keep.part").write_text("not ours")
+
+    result = drill.run_drill(ops.settings, now)
+    assert result.status == "ok", result.message
+    assert result.backup_file == str(done)
+    names = _names(daily)
+    assert ".drill-abc123.dump" not in names and ".drill-def456.dump.part" not in names
+    # 演練不清備份的 .part（可能是正在跑的備份）；下一次備份才清
+    assert f"erpcrm-{newer}.dump.part" in names
+    backup.run_backup(ops.settings, now + timedelta(minutes=1))
+    names = _names(daily)
+    assert not {f"erpcrm-{newer}.dump.part", f"erpcrm-{newer}.counts.json.part"} & names
+    assert "keep.part" in names
+
+    # 備份做到一半被 SIGTERM（SystemExit）：明文與旁檔的暫存檔都刪掉
+    def killed(settings: Settings, path: Path, *, snapshot: str | None = None) -> None:
+        path.write_bytes(b"half a dump")
+        raise SystemExit(143)
+
+    monkeypatch.setattr(pgtools, "dump", killed)
+    before = _names(daily)
+    with pytest.raises(SystemExit):
+        backup.run_backup(ops.settings, now + timedelta(minutes=2))
+    assert _names(daily) == before
+
+    # 同一個目錄同時只有一個備份
+    with backup.dir_lock(daily, backup.BACKUP_LOCK, "busy"):
+        with pytest.raises(backup.BackupError, match="另一個備份"):
+            backup.run_backup(ops.settings, now + timedelta(minutes=3))
+
+
+def test_sigterm_raises_system_exit() -> None:
+    saved = signal.getsignal(signal.SIGTERM)
+    try:
+        daemon.install_sigterm()
+        with pytest.raises(SystemExit) as caught:
+            os.kill(os.getpid(), signal.SIGTERM)
+            # 訊號在下一個位元組碼執行時處理
+            for _ in range(1000):
+                pass
+        assert caught.value.code == 128 + signal.SIGTERM
+    finally:
+        signal.signal(signal.SIGTERM, saved)
+
+
+def test_tool_errors_drop_data_lines() -> None:
+    error = pgtools.ToolError(
+        "pg_restore",
+        'pg_restore: error: could not execute query: ERROR:  duplicate key "x_pkey"\n'
+        "DETAIL:  Key (email)=(canary.user@example.com) already exists.\n"
+        "pg_restore: detail: Failing row contains (王小明, 臺北市測試路 1 號).\n"
+        "CONTEXT:  COPY customer, line 3: 王小明\n"
+        "Command was: COPY public.customer (id, name) FROM stdin;",
+    )
+    message = pgtools.safe_message(error, Settings())
+    assert message.startswith("pg_restore 執行失敗：") and "x_pkey" in message
+    for leaked in ("canary.user", "王小明", "臺北市", "Failing row", "COPY"):
+        assert leaked not in message, leaked
+
+
+def test_ready_and_health_warn_on_unencrypted_backups(
+    ops: Ops, make_prod_client: Callable[..., TestClient]
+) -> None:
+    # 從來沒有演練：平台健康也有提醒（不再是 None）
+    with Session(ops.engine) as db:
+        out = health.health(db, clock.utcnow())["restore_drill"]
+    assert (out["status"], out["status_label"], out["items"]) == ("none", "沒有演練紀錄", [])
+    assert out["warnings"] == [health.DRILL_STALE_WARNING]
+
+    plain = ops.with_backup(encryption_key=None)
+    backup.run_backup(plain, clock.utcnow())
+    assert drill.run_drill(plain, clock.utcnow()).status == "ok"
+    with Session(ops.engine) as db:
+        out = health.health(db, clock.utcnow())["restore_drill"]
+    assert out["warnings"] == [health.UNENCRYPTED_WARNING]
+    assert {i["label"]: i["value"] for i in out["items"]}["備份加密"] == "沒有加密"
+
+    # 雲端版的 /api/ready：備份沒有加密為 warn；自架版沒有這一項
+    cloud = make_prod_client(deployment="cloud", mail=CLOUD_MAIL, public_url=SITE)
+    checks = {c["code"]: c for c in cloud.get("/api/ready").json()["checks"]}
+    assert checks["backup_encrypted"] == {"code": "backup_encrypted", "status": "warn", "value": 0}
+    assert checks["restore_drill"]["status"] == "ok"
+    assert "backup_encrypted" not in ops.ready_checks()
+
+    backup.run_backup(ops.settings, clock.utcnow() + timedelta(seconds=1))
+    assert drill.run_drill(ops.settings, clock.utcnow()).status == "ok"
+    checks = {c["code"]: c for c in cloud.get("/api/ready").json()["checks"]}
+    assert checks["backup_encrypted"]["status"] == "ok" and checks["backup_encrypted"]["value"] == 1
+
+
+def test_diagnostics_token_masked_in_access_logs() -> None:
+    from src.core import logs
+    from tests.launch.test_support import NGINX, _nginx_map
+
+    token = "AbC" * 14
+    request_uri = _nginx_map(NGINX.read_text(encoding="utf-8"), "log_request_uri")
+    assert request_uri(f"/api/v1/ops/diagnostics/{token}") == "/api/v1/ops/diagnostics/***"
+    assert request_uri(f"/api/v1/ops/diagnostics/{token}?x=1") == "/api/v1/ops/diagnostics/***?x=1"
+    assert request_uri("/api/v1/ops/diagnostics/preview") == "/api/v1/ops/diagnostics/preview"
+    assert request_uri("/api/v1/ops/diagnostics/previewX") == "/api/v1/ops/diagnostics/***"
+    assert logs.access_path(f"/api/v1/ops/diagnostics/{token}") == "/api/v1/ops/diagnostics/***"
+    assert logs.access_path("/api/v1/ops/diagnostics/preview") == "/api/v1/ops/diagnostics/preview"

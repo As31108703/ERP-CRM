@@ -58,7 +58,7 @@ const errorRate = computed(() => {
             <template v-else>
               <span class="pf-kv" :class="drill.status === 'ok' ? 'pf-ok' : 'pf-bad'" data-testid="health-drill-status">{{ drill.status_label }}</span>
               <span v-if="drill.message" class="pf-kv" data-testid="health-drill-message">{{ drill.message }}</span>
-              <span v-if="drill.warning" class="pf-kv pf-bad" role="alert" data-testid="health-drill-warning">{{ drill.warning }}</span>
+              <span v-for="w in drill.warnings" :key="w" class="pf-kv pf-bad" role="alert" data-testid="health-drill-warning">{{ w }}</span>
               <span v-for="item in drill.items" :key="item.label" class="pf-kv" data-testid="health-drill-item">{{ item.label }}：{{ item.value }}</span>
             </template>
           </dd>

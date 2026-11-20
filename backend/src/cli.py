@@ -17,12 +17,13 @@
   `upgrade --mark-restored`：用備份還原後，把失敗的升級紀錄標記為已還原；
 - `verify [--database restore_drill]`：資料驗證（庫存餘額、傳票借貸、稽核與只能新增的 trigger、
   未套用的 migration），只印代碼與計數；有任何一項不通過時結束碼 1。`--database restore_drill`
-  改為檢查還原演練的資料庫（`drill.DRILL_DATABASE`）；
+  改為檢查還原演練的資料庫（`backup drill --keep` 留下的）；
 - `backup run`：做一份每日備份（`src/modules/ops/backup.py`，有設定 `APP__BACKUP__ENCRYPTION_KEY`
   時加密），並清除過期的備份；
 - `backup decrypt SRC --out DST`：把加密的備份解密成 `pg_restore` 可以讀的檔案（不連資料庫）；
-- `backup drill`：還原演練：把最新的每日備份還原到演練資料庫並檢查，結果寫進 `ops_drill_log`；
-  失敗時結束碼 1；
+- `backup drill [--keep]`：還原演練：把最新的每日備份還原到演練資料庫（主資料庫名稱 +
+  `_restore_drill`）並檢查，結果寫進 `ops_drill_log`，結束時刪掉演練資料庫（`--keep` 時留著給
+  `verify --database restore_drill`）；失敗時結束碼 1；
 - `ops daemon --only backup|drill`：常駐，每天 02:30 備份或 04:00 還原演練（台北時間）；
 - `diagnose --out PATH`：產生去識別化的診斷包（zip，`src/modules/ops/diagnose.py`），印出每個
   檔案的摘要；不含資料內容、密碼或金鑰；
@@ -273,7 +274,7 @@ VERIFY_DATABASES = ("restore_drill",)
 def _verify(args: argparse.Namespace, settings: Settings) -> int:
     target = settings
     if args.database == "restore_drill":
-        name = ops_drill.check_database(ops_drill.DRILL_DATABASE, settings)
+        name = ops_drill.check_database(ops_drill.drill_database(settings), settings)
         target = ops_drill.drill_settings(settings, name)
         print(f"檢查還原演練的資料庫（{name}）")
     try:
@@ -286,7 +287,8 @@ def _verify(args: argparse.Namespace, settings: Settings) -> int:
         # 只說明原因，不印連線錯誤（含主機與資料庫名稱）
         raise CliError(
             "drill_missing",
-            "還原演練的資料庫不存在或連不上，請先執行 python -m src.cli backup drill",
+            "還原演練的資料庫不存在或連不上（演練結束時會刪除），"
+            "請先執行 python -m src.cli backup drill --keep",
         ) from None
     for result in results:
         print(f"{result.code}：{'通過' if result.ok else '不通過'}（{result.count}）")
@@ -305,25 +307,26 @@ def _checked_engine(settings: Settings) -> None:
 
 def _backup_run(args: argparse.Namespace, settings: Settings) -> int:
     _checked_engine(settings)
+    ops_daemon.install_sigterm()
     try:
         path = ops_backup.run_backup(settings, clock.utcnow())
     except (ops_backup.BackupError, ops_crypto.BackupCryptoError) as exc:
         raise CliError("backup_failed", str(exc)) from None
     except pgtools.ToolError as exc:
-        raise CliError("backup_failed", f"{exc.tool} 執行失敗：{exc.detail}") from None
+        raise CliError("backup_failed", pgtools.safe_message(exc, settings)) from None
     print(f"已備份：{path}")
     return 0
 
 
 def _backup_decrypt(args: argparse.Namespace, settings: Settings) -> int:
-    key = settings.app.backup.encryption_key
-    if key is None:
+    keys = ops_crypto.configured_keys(settings.app.backup)
+    if not keys:
         raise CliError("backup_key_missing", "沒有設定 APP__BACKUP__ENCRYPTION_KEY，無法解密")
     source, target = os.path.abspath(args.src), os.path.abspath(args.out)
     if os.path.lexists(target):
         raise CliError("output_exists", "輸出檔已存在，請指定新的檔名")
     try:
-        ops_crypto.decrypt_file(Path(source), Path(target), key)
+        ops_crypto.decrypt_file(Path(source), Path(target), keys)
     except ops_crypto.BackupCryptoError as exc:
         raise CliError("backup_decrypt_failed", str(exc)) from None
     except OSError as exc:
@@ -335,8 +338,14 @@ def _backup_decrypt(args: argparse.Namespace, settings: Settings) -> int:
 
 def _backup_drill(args: argparse.Namespace, settings: Settings) -> int:
     _checked_engine(settings)
-    result = ops_drill.run_drill(settings, clock.utcnow(), database=ops_drill.DRILL_DATABASE)
+    ops_daemon.install_sigterm()
+    result = ops_drill.run_drill(settings, clock.utcnow(), keep=args.keep)
     print(result.message)
+    if result.kept:
+        print(
+            f"演練資料庫 {result.database} 留著供 verify --database restore_drill 檢查；"
+            "裡面是明文的完整資料，檢查完請再執行一次 backup drill（不加 --keep）刪除"
+        )
     for check in result.checks:
         print(f"{check['code']}：{'通過' if check['ok'] else '不通過'}（{check['count']}）")
     for table, (expected, actual) in result.count_diff.items():
@@ -347,6 +356,7 @@ def _backup_drill(args: argparse.Namespace, settings: Settings) -> int:
 def _ops_daemon(args: argparse.Namespace, settings: Settings) -> int:
     logs.configure(settings, process="ops")
     _checked_engine(settings)
+    ops_daemon.install_sigterm()
     ops_daemon.run(settings, args.only)
     return 0
 
@@ -460,6 +470,11 @@ def _parser() -> argparse.ArgumentParser:
     decrypt.add_argument("--out", required=True, help="解密後的檔案（不能已存在）")
     decrypt.set_defaults(run=_backup_decrypt)
     drill_parser = backup_sub.add_parser("drill", help="還原演練：還原最新的每日備份並檢查")
+    drill_parser.add_argument(
+        "--keep",
+        action="store_true",
+        help="演練結束後留著演練資料庫，供 verify --database restore_drill 檢查（預設刪除）",
+    )
     drill_parser.set_defaults(run=_backup_drill)
 
     ops_parser = sub.add_parser("ops", help="維運常駐程序")

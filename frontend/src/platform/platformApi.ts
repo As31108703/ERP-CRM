@@ -209,11 +209,12 @@ export interface OperatorsView {
 
 /** 最近一次還原演練（Task 18）：文字都由後端提供，畫面照登。 */
 export interface RestoreDrillView {
-  status: "ok" | "failed";
+  /** none：從來沒有演練過（沒有項目，但有提醒）。 */
+  status: "ok" | "failed" | "none";
   status_label: string;
   message: string;
-  /** 48 小時內沒有成功演練時的提醒；沒有時 null。 */
-  warning: string | null;
+  /** 提醒（48 小時內沒有成功的演練、備份沒有加密）；沒有時是空陣列。 */
+  warnings: string[];
   finished_at: string | null;
   last_ok_at: string | null;
   items: { label: string; value: string }[];

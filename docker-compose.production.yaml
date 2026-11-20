@@ -9,7 +9,7 @@
 # - prod-db-init：只在 erpcrm_prod 不存在時建立，絕不刪除任何資料庫
 # - backup、restore-drill（`--profile ops` 才啟動）：每天 02:30 備份 erpcrm_prod 到
 #   ./data/backups（PROD_BACKUP_ENCRYPTION_KEY 有值時加密），04:00 把最新備份還原到
-#   erpcrm_restore_drill 並檢查（只會刪除重建這個演練用的資料庫）：
+#   erpcrm_prod_restore_drill 並檢查，檢查完就刪掉（只會建立與刪除這個演練用的資料庫）：
 #
 #   docker compose --profile ops -f docker-compose.yaml -f docker-compose.production.yaml up -d
 #
@@ -171,6 +171,9 @@ services:
   # （由 backend-prod 負責），等 backend-prod 健康檢查通過才啟動
   backup:
     profiles: ["ops"]
+    # 收到停止訊號時清掉暫存檔與演練資料庫再結束（程式處理 SIGTERM；init 轉送訊號並回收子行程）
+    init: true
+    stop_grace_period: 2m
     restart: always
     build:
       context: ./backend
@@ -192,10 +195,14 @@ services:
       backend-prod:
         condition: service_healthy
 
-  # 每日還原演練：把最新的每日備份還原到 erpcrm_restore_drill（同一個 postgres），跑一致性檢查並
-  # 比對每張表的列數，結果寫進 erpcrm_prod 的 ops_drill_log（/api/ready 的 restore_drill）
+  # 每日還原演練：把最新的每日備份還原到 erpcrm_prod_restore_drill（同一個 postgres），跑一致性
+  # 檢查並比對每張表的列數，結果寫進 erpcrm_prod 的 ops_drill_log（/api/ready 的 restore_drill），
+  # 最後刪掉演練資料庫（不留明文的資料副本）
   restore-drill:
     profiles: ["ops"]
+    # 收到停止訊號時清掉暫存檔與演練資料庫再結束（程式處理 SIGTERM；init 轉送訊號並回收子行程）
+    init: true
+    stop_grace_period: 2m
     restart: always
     build:
       context: ./backend

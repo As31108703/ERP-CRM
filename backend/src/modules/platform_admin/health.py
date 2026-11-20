@@ -4,11 +4,11 @@
   （秒；沒有的為 0）；
 - `consumers`：每個事件讀取方落後的最大事件數（各公司「最後事件序號 − 游標」的最大值），與最近
   24 小時的處理失敗數（`failures_24h`，preflight R-45）；
-- `restore_drill`：最近一次還原演練（Task 18，`ops_drill_log`）；從來沒有演練過時 None。畫面照登
-  後端的文字，不另外維護對照表：
-  `{status: "ok"|"failed", status_label, message, warning, finished_at, last_ok_at,
-  items: [{label, value}]}`。`warning` 是 48 小時內沒有成功演練時的提醒（否則 None）；`items` 是
-  演練時間、最近一次成功、備份檔名、一致性檢查與列數比對的白話摘要（只有代碼、計數與表名）；
+- `restore_drill`：最近一次還原演練（Task 18，`ops_drill_log`）。畫面照登後端的文字，不另外維護
+  對照表：`{status: "ok"|"failed"|"none", status_label, message, warnings, finished_at, last_ok_at,
+  items: [{label, value}]}`。從來沒有演練過時 `status` 是 `none`（沒有項目，但有提醒）。
+  `warnings` 是提醒：48 小時內沒有成功的演練、最近一次演練用的備份沒有加密；`items` 是演練時間、
+  最近一次成功、備份檔名、備份加密、一致性檢查與列數比對的白話摘要（只有代碼、計數與表名）；
 - `error_rate_5m`：這個 API 程序最近 5 分鐘 5xx 回應的比例（`metrics.error_rate_5m`，程序內計數）；
   這段時間沒有任何請求時為 None。
 
@@ -25,7 +25,11 @@ from src.core import clock
 from src.platform import metrics
 
 FAILURE_WINDOW = timedelta(hours=24)
-DRILL_STATUS_LABELS = {"ok": "成功", "failed": "失敗"}
+DRILL_STATUS_LABELS = {"ok": "成功", "failed": "失敗", "none": "沒有演練紀錄"}
+UNENCRYPTED_WARNING = (
+    "最近一次還原演練用的每日備份沒有加密，備份檔是明文的公司資料；"
+    "請設定 PROD_BACKUP_ENCRYPTION_KEY（APP__BACKUP__ENCRYPTION_KEY）"
+)
 DRILL_STALE_WARNING = (
     f"超過 {int(metrics.DRILL_STALE.total_seconds() // 3600)} 小時沒有成功的還原演練，"
     "請確認備份與還原演練服務（--profile ops）有在執行"
@@ -62,27 +66,47 @@ def _counts_text(checks: list[dict[str, Any]], diff: dict[str, Any]) -> str:
     return "全部相符" if checks else "沒有執行"
 
 
-def drill_out(db: Session, now: datetime) -> dict[str, Any] | None:
+def _encryption_text(encrypted: bool | None) -> str:
+    if encrypted is None:
+        return "還沒有演練過備份"
+    return "已加密" if encrypted else "沒有加密"
+
+
+def drill_out(db: Session, now: datetime) -> dict[str, Any]:
     stats = metrics.drill_stats(db)
     last = stats["last"]
-    if last is None:
-        return None
     last_ok = stats["last_ok_at"]
+    encrypted = stats["backup_encrypted"]
+    warnings: list[str] = []
+    if last_ok is None or last_ok < now - metrics.DRILL_STALE:
+        warnings.append(DRILL_STALE_WARNING)
+    if encrypted is False:
+        warnings.append(UNENCRYPTED_WARNING)
+    if last is None:
+        return {
+            "status": "none",
+            "status_label": DRILL_STATUS_LABELS["none"],
+            "message": "",
+            "warnings": warnings,
+            "finished_at": None,
+            "last_ok_at": None,
+            "items": [],
+        }
     checks = list(last["checks"] or [])
     diff = dict(last["count_diff"] or {})
     backup_file = PurePath(last["backup_file"]).name if last["backup_file"] else "沒有"
-    stale = last_ok is None or last_ok < now - metrics.DRILL_STALE
     return {
         "status": last["status"],
         "status_label": DRILL_STATUS_LABELS.get(last["status"], last["status"]),
         "message": last["message"] or "",
-        "warning": DRILL_STALE_WARNING if stale else None,
+        "warnings": warnings,
         "finished_at": clock.iso(last["finished_at"]) if last["finished_at"] else None,
         "last_ok_at": clock.iso(last_ok) if last_ok is not None else None,
         "items": [
             {"label": "演練時間", "value": _taipei(last["finished_at"])},
             {"label": "最近一次成功", "value": _taipei(last_ok)},
             {"label": "備份檔", "value": backup_file},
+            {"label": "備份加密", "value": _encryption_text(encrypted)},
             {"label": "一致性檢查", "value": _checks_text(checks)},
             {"label": "列數比對", "value": _counts_text(checks, diff)},
         ],

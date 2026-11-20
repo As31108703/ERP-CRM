@@ -74,6 +74,16 @@ class PlatformConfig(BaseModel):
         return out
 
 
+def _backup_key(value: SecretStr, variable: str) -> SecretStr:
+    """備份加密金鑰：去掉前後空白、檢查長度；錯誤訊息只有變數名稱，不印出內容。"""
+    key = value.get_secret_value().strip()
+    if len(key) < BACKUP_KEY_MIN_LENGTH:
+        raise ValueError(
+            f"{variable} 每一把金鑰至少要 {BACKUP_KEY_MIN_LENGTH} 個字元（建議隨機產生）"
+        )
+    return SecretStr(key)
+
+
 class BackupConfig(BaseModel):
     """資料庫備份（子專案 6 §5.4.3、Task 18、preflight R-36），環境變數 `APP__BACKUP__*`：
 
@@ -82,7 +92,9 @@ class BackupConfig(BaseModel):
     - `encryption_key`：有值時每日備份以 AES-256-GCM 加密（`.dump.enc`），不留明文。金鑰請另外
       保存：遺失就無法還原。空字串視同沒有設定；
     - `retention_days`：每日備份保留天數（預設 35）；
-    - `monthly_keep`：每月 1 號的備份另外保留幾份（預設 12）。
+    - `monthly_keep`：每月 1 號的備份另外保留幾份（預設 12）；
+    - `previous_keys`：換過加密金鑰時，舊的金鑰（`APP__BACKUP__PREVIOUS_KEYS`，JSON 陣列）。
+      解密與還原演練會依備份檔頭的金鑰指紋找出對應的金鑰；舊備份都過了保留期限才移除。
     驗證錯誤不帶入輸入值。"""
 
     model_config = _HIDE_INPUT
@@ -91,6 +103,7 @@ class BackupConfig(BaseModel):
     encryption_key: SecretStr | None = None
     retention_days: int = 35
     monthly_keep: int = 12
+    previous_keys: list[SecretStr] = []
 
     @field_validator("encryption_key")
     @classmethod
@@ -98,12 +111,16 @@ class BackupConfig(BaseModel):
         # 只看是否為空與長度，不印出內容
         if value is None or not value.get_secret_value().strip():
             return None
-        key = value.get_secret_value().strip()
-        if len(key) < BACKUP_KEY_MIN_LENGTH:
-            raise ValueError(
-                f"APP__BACKUP__ENCRYPTION_KEY 至少要 {BACKUP_KEY_MIN_LENGTH} 個字元（建議隨機產生）"
-            )
-        return SecretStr(key)
+        return _backup_key(value, "APP__BACKUP__ENCRYPTION_KEY")
+
+    @field_validator("previous_keys")
+    @classmethod
+    def _check_previous_keys(cls, value: list[SecretStr]) -> list[SecretStr]:
+        return [
+            _backup_key(key, "APP__BACKUP__PREVIOUS_KEYS")
+            for key in value
+            if key.get_secret_value().strip()
+        ]
 
     @field_validator("retention_days", "monthly_keep")
     @classmethod

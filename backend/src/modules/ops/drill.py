@@ -1,20 +1,28 @@
-"""每日還原演練（子專案 6 Task 18）：`python -m src.cli backup drill`、`ops daemon --only drill`。
+"""每日還原演練（子專案 6 Task 18）：`python -m src.cli backup drill [--keep]`、
+`ops daemon --only drill`。
 
-`run_drill(settings, now, *, database=DRILL_DATABASE)`：
-1. 演練資料庫只能是 `DRILL_DATABASE`，或測試用、以 `erpcrm_test_sp6_` 開頭並以 `_drill` 結尾的名稱，
-   而且不能是設定裡正在使用的資料庫（`DATABASE__NAME`）；否則 `ValueError`，什麼都不做。
-   真正 DROP 之前再檢查一次（`_drop`）；
-2. 取最新一份每日備份與旁檔（加密的先解密到備份目錄裡的暫存檔，權限 0600，結束一定刪除）；
-3. `DROP DATABASE IF EXISTS <演練資料庫> WITH (FORCE)`、`CREATE DATABASE`、`pg_restore`；
-4. 在演練資料庫跑 `verify.run_checks` 與 `table_counts`，與旁檔比對（每張表都必須相等）；
-5. 結果寫進**主資料庫**的 `ops_drill_log`（`ok`：檢查全部通過且列數全部相符；其餘 `failed`）。
+`run_drill(settings, now, *, database=None, keep=False)`：
+1. 演練資料庫預設是「主資料庫名稱 + `_restore_drill`」（`drill_database`，例如
+   `erpcrm_prod_restore_drill`）：同一台資料庫伺服器上的不同環境（模擬與正式、k8s 的各條 lane）
+   各自有自己的演練資料庫，不會互相覆蓋。名稱只能是這個衍生的名稱，或測試用、以
+   `erpcrm_test_sp6_` 開頭並以 `_drill` 結尾的名稱，而且不能是正在使用的資料庫；否則
+   `ValueError`，什麼都不做。DROP 與 CREATE 之前都再檢查一次（`_drop`、`_recreate`）；
+2. 鎖：在維護用資料庫（`postgres`）以演練資料庫名稱取 advisory lock（整台伺服器有效，同一個
+   演練資料庫同時只有一個演練），並取備份目錄裡的 `.drill.lock` 檔案鎖；拿不到時記一筆失敗；
+3. 清掉上一次被強制結束留下的解密暫存檔（`daily/.drill-*.dump`、`.part`）；
+4. 取最新一份完成的每日備份與旁檔（寫入中的 `.part` 不算；加密的先解密到備份目錄裡的暫存檔，
+   權限 0600，結束一定刪除）。解密依檔頭的金鑰指紋，從目前與舊的金鑰
+   （`APP__BACKUP__PREVIOUS_KEYS`）找出對應的一把；
+5. `DROP DATABASE IF EXISTS <演練資料庫> WITH (FORCE)`、`CREATE DATABASE`、`pg_restore`；
+6. 在演練資料庫跑 `verify.run_checks` 與 `table_counts`，與旁檔比對（每張表都必須相等）；
+7. 不論成功或失敗，最後都刪掉演練資料庫（`finally`，同樣經過守門）：還原出來的是明文的完整資料，
+   不留在伺服器上。`keep=True`（`backup drill --keep`）才留著給
+   `python -m src.cli verify --database restore_drill` 檢查，檢查完請再演練一次（不加 `--keep`）
+   刪掉；
+8. 結果寫進**主資料庫**的 `ops_drill_log`（`ok`：檢查全部通過且列數全部相符；其餘 `failed`）。
 
-演練資料庫留到下一次演練（`python -m src.cli verify --database restore_drill` 可以再檢查）；
-每次演練都先刪掉重建，所以裡面一定是最新備份的內容。同時只會有一個演練在跑（主資料庫的
-advisory lock）。
-
-紀錄與輸出只有代碼、計數、表名與檔名，不含資料內容；外部工具的錯誤訊息先經 `scrub_pii` 與
-密鑰遮蔽。
+紀錄與輸出只有代碼、計數、表名與檔名，不含資料內容；外部工具的錯誤訊息去掉 `DETAIL` 等可能帶
+資料的行，再經 `scrub_pii` 與密鑰遮蔽（`pgtools.safe_message`）。
 """
 
 import json
@@ -34,16 +42,21 @@ from sqlmodel import Session
 from src.config.settings import Settings
 from src.core.db import make_engine
 from src.modules.ops import backup, crypto, pgtools, verify
-from src.platform import redact
 
-DRILL_DATABASE = "erpcrm_restore_drill"
+DRILL_SUFFIX = "_restore_drill"
+# 預設的主資料庫（`DATABASE__NAME=erpcrm`）對應的演練資料庫
+DRILL_DATABASE = "erpcrm" + DRILL_SUFFIX
 TEST_PREFIX = "erpcrm_test_sp6_"
 TEST_SUFFIX = "_drill"
+MAINTENANCE_DATABASE = "postgres"
+DRILL_LOCK = ".drill.lock"
 OK = "ok"
 FAILED = "failed"
-# 主資料庫的 advisory lock：同時只有一個演練
-_LOCK_KEY = 0x45525044_52494C4C  # "ERPDRILL"
 _NAME_RE = re.compile(r"[a-z0-9_]{1,63}")
+# 解密的暫存檔（被強制結束時留下的由下一次演練清掉）
+_TEMP_RE = re.compile(r"^\.drill-[A-Za-z0-9_]+\.dump(\.part)?$")
+_LOCK = text("SELECT pg_try_advisory_lock(hashtextextended(:k, 0))")
+_UNLOCK = text("SELECT pg_advisory_unlock(hashtextextended(:k, 0))")
 
 _INSERT = text(
     "INSERT INTO ops_drill_log (started_at, finished_at, backup_file, status, checks, "
@@ -58,9 +71,11 @@ class DrillResult:
     message: str
     started_at: datetime
     finished_at: datetime
+    database: str = ""
     backup_file: str | None = None
     checks: list[dict[str, Any]] = field(default_factory=list)
     count_diff: dict[str, list[int | None]] = field(default_factory=dict)
+    kept: bool = False
     id: int | None = None
 
     @property
@@ -68,13 +83,24 @@ class DrillResult:
         return self.status == OK
 
 
+def drill_database(settings: Settings) -> str:
+    """這個環境的演練資料庫名稱：主資料庫名稱 + `_restore_drill`。"""
+    return settings.database.name + DRILL_SUFFIX
+
+
+DATABASE_RULE = "「主資料庫名稱_restore_drill」資料庫（只能有小寫英文、數字與底線，最長 63 字元）"
+
+
 def check_database(name: str, settings: Settings) -> str:
-    """演練資料庫名稱的守門：不符時拋 ValueError（訊息不含輸入值以外的任何設定）。"""
+    """演練資料庫名稱的守門：不符時拋 ValueError（訊息只有規則，不含輸入值）。"""
+    rule = f"還原演練只能使用 {DATABASE_RULE}"
     if not isinstance(name, str) or not _NAME_RE.fullmatch(name):
-        raise ValueError(f"還原演練只能使用 {DRILL_DATABASE} 資料庫")
-    if name != DRILL_DATABASE and not (name.startswith(TEST_PREFIX) and name.endswith(TEST_SUFFIX)):
-        raise ValueError(f"還原演練只能使用 {DRILL_DATABASE} 資料庫")
-    if name == settings.database.name:
+        raise ValueError(rule)
+    if name != drill_database(settings) and not (
+        name.startswith(TEST_PREFIX) and name.endswith(TEST_SUFFIX)
+    ):
+        raise ValueError(rule)
+    if name in (settings.database.name, MAINTENANCE_DATABASE):
         raise ValueError("還原演練不能使用正在使用的資料庫")
     return name
 
@@ -85,11 +111,10 @@ def _drop(conn: Connection, name: str, settings: Settings) -> None:
     conn.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
 
 
-def _recreate(engine: Engine, name: str, settings: Settings) -> None:
-    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
-        _drop(conn, name, settings)
-        check_database(name, settings)
-        conn.execute(text(f'CREATE DATABASE "{name}"'))
+def _recreate(conn: Connection, name: str, settings: Settings) -> None:
+    _drop(conn, name, settings)
+    check_database(name, settings)
+    conn.execute(text(f'CREATE DATABASE "{name}"'))
 
 
 def drill_settings(settings: Settings, name: str) -> Settings:
@@ -98,8 +123,9 @@ def drill_settings(settings: Settings, name: str) -> Settings:
     )
 
 
-def _safe(text_value: str, settings: Settings) -> str:
-    return redact.scrub_pii(redact.redact(text_value, redact.settings_secrets(settings)))
+def sweep_temps(directory: Path) -> list[str]:
+    """刪掉上一次被強制結束留下的解密暫存檔（只有 `.drill-*.dump` 與它的 `.part`）。"""
+    return backup.sweep(directory, _TEMP_RE)
 
 
 def _expected_counts(path: Path) -> dict[str, int]:
@@ -134,9 +160,8 @@ def _summary(checks: list[verify.CheckResult], diff: dict[str, Any], tables: int
 
 
 def _restore_and_check(
-    engine: Engine, settings: Settings, name: str, dump: Path, counts: Path, result: DrillResult
+    admin: Connection, settings: Settings, name: str, dump: Path, counts: Path, result: DrillResult
 ) -> None:
-    config = settings.app.backup
     try:
         expected = _expected_counts(counts)
     except (OSError, ValueError):
@@ -146,22 +171,23 @@ def _restore_and_check(
     try:
         source = dump
         if dump.name.endswith(backup.ENCRYPTED):
-            if config.encryption_key is None:
+            keys = crypto.configured_keys(settings.app.backup)
+            if not keys:
                 result.message = "還原演練失敗：備份已加密，但沒有設定 APP__BACKUP__ENCRYPTION_KEY"
                 return
             fd, raw = tempfile.mkstemp(prefix=".drill-", suffix=".dump", dir=dump.parent)
             os.close(fd)
             temp = Path(raw)
             try:
-                crypto.decrypt_file(dump, temp, config.encryption_key)
+                crypto.decrypt_file(dump, temp, keys)
             except crypto.BackupCryptoError as exc:
                 result.message = f"還原演練失敗：{exc}"
                 return
             source = temp
-        _recreate(engine, name, settings)
+        _recreate(admin, name, settings)
         pgtools.restore(drill_settings(settings, name), source, name)
     except pgtools.ToolError as exc:
-        result.message = _safe(f"還原演練失敗：{exc.tool} 執行失敗：{exc.detail}", settings)
+        result.message = "還原演練失敗：" + pgtools.safe_message(exc, settings)
         return
     finally:
         if temp is not None:
@@ -181,6 +207,24 @@ def _restore_and_check(
     result.message = _summary(checks, diff, len(actual))
 
 
+def _drill_locked(admin: Connection, settings: Settings, name: str, result: DrillResult) -> None:
+    daily = Path(settings.app.backup.dir) / backup.DAILY
+    if not daily.is_dir():
+        result.message = "還原演練失敗：找不到每日備份（請先執行 backup run）"
+        return
+    with backup.dir_lock(daily, DRILL_LOCK, "還原演練失敗：另一個還原演練正在進行"):
+        stale = sweep_temps(daily)
+        if stale:
+            logger.warning("清除上一次沒有完成的還原演練暫存檔 {} 個", len(stale))
+        found = backup.latest_backup(daily)
+        if found is None:
+            result.message = "還原演練失敗：找不到每日備份（請先執行 backup run）"
+            return
+        dump, counts = found
+        result.backup_file = str(dump)
+        _restore_and_check(admin, settings, name, dump, counts, result)
+
+
 def _record(engine: Engine, result: DrillResult) -> None:
     with engine.begin() as conn:
         result.id = conn.execute(
@@ -197,34 +241,55 @@ def _record(engine: Engine, result: DrillResult) -> None:
         ).scalar_one()
 
 
-def run_drill(settings: Settings, now: datetime, *, database: str = DRILL_DATABASE) -> DrillResult:
-    """還原最新的每日備份到演練資料庫並檢查；結果寫進主資料庫的 `ops_drill_log`。"""
-    name = check_database(database, settings)
-    started = time.monotonic()
-    result = DrillResult(status=FAILED, message="", started_at=now, finished_at=now)
-    engine = make_engine(settings)
+def _cleanup(admin: Connection, name: str, settings: Settings, result: DrillResult) -> None:
     try:
-        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as lock:
-            if not lock.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": _LOCK_KEY}).scalar():
+        _drop(admin, name, settings)
+    except Exception as exc:
+        # 刪不掉時演練算失敗：伺服器上還留著明文的完整資料，要有人處理
+        result.status = FAILED
+        result.message = (
+            f"{result.message}；演練資料庫刪除失敗（{type(exc).__name__}），請手動刪除 {name}"
+        )
+
+
+def run_drill(
+    settings: Settings, now: datetime, *, database: str | None = None, keep: bool = False
+) -> DrillResult:
+    """還原最新的每日備份到演練資料庫並檢查（結束時刪掉演練資料庫，`keep` 時留著）；結果寫進
+    主資料庫的 `ops_drill_log`。"""
+    name = check_database(database or drill_database(settings), settings)
+    started = time.monotonic()
+    result = DrillResult(status=FAILED, message="", started_at=now, finished_at=now, database=name)
+    admin_engine = make_engine(drill_settings(settings, MAINTENANCE_DATABASE))
+    engine = make_engine(settings)
+    lock_key = f"erpcrm restore drill:{name}"
+    try:
+        with admin_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as admin:
+            if not admin.execute(_LOCK, {"k": lock_key}).scalar():
                 result.message = "還原演練失敗：另一個還原演練正在進行"
             else:
                 try:
-                    found = backup.latest_backup(Path(settings.app.backup.dir) / backup.DAILY)
-                    if found is None:
-                        result.message = "還原演練失敗：找不到每日備份（請先執行 backup run）"
-                    else:
-                        dump, counts = found
-                        result.backup_file = str(dump)
-                        _restore_and_check(engine, settings, name, dump, counts, result)
+                    _drill_locked(admin, settings, name, result)
+                except backup.BackupError as exc:
+                    result.status = FAILED
+                    result.message = str(exc)
                 except Exception as exc:
                     # 只記例外類型：連線錯誤的訊息含主機與資料庫名稱
                     result.status = FAILED
                     result.message = f"還原演練失敗（{type(exc).__name__}）"
                 finally:
-                    lock.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": _LOCK_KEY})
+                    try:
+                        if keep:
+                            result.kept = True
+                        else:
+                            # 還原出來的是明文的完整資料：不論成功或失敗都刪掉（經過守門）
+                            _cleanup(admin, name, settings, result)
+                    finally:
+                        admin.execute(_UNLOCK, {"k": lock_key})
         result.finished_at = now + timedelta(seconds=time.monotonic() - started)
         _record(engine, result)
     finally:
         engine.dispose()
+        admin_engine.dispose()
     logger.info("還原演練：{}（{}）", result.status, result.message)
     return result

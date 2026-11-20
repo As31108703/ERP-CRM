@@ -51,8 +51,12 @@ _handler_ids: list[int] = []
 # 這個程序的種類（`configure(process=…)`），寫進每一行與錯誤檔名
 _process = "api"
 
-# 網址中的權杖（前綴之後到 `/`、`?` 為止）：進站通知的路由碼、沙盒選店連結的權杖
-_HOOK_TOKEN = re.compile(r"^(/api/hooks/[^/?]+/|/api/open/v1/sandbox/cvs-map/)[^/?]+")
+# 網址中的權杖（前綴之後到 `/`、`?` 為止）：進站通知的路由碼、沙盒選店連結的權杖、
+# 診斷包的下載代碼（`preview` 不是代碼，照記）
+_HOOK_TOKEN = re.compile(
+    r"^(/api/hooks/[^/?]+/|/api/open/v1/sandbox/cvs-map/"
+    r"|/api/v1/ops/diagnostics/(?!preview(?:[/?]|$)))[^/?]+"
+)
 _ACCESS_LOGGER = "uvicorn.access"
 # uvicorn 以 dictConfig 自己裝 handler 的 logger：改成轉進 loguru
 _UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", _ACCESS_LOGGER)

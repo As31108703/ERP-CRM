@@ -16,6 +16,8 @@
   超過 15 分鐘為 `warn`；
 - `consumer_lag`：事件讀取方落後的事件數（取最大值），超過 1,000 為 `warn`；
 - `consumer_failures`：最近 24 小時事件讀取方的處理失敗數，大於 0 為 `warn`（preflight R-45）；
+- `backup_encrypted`（Task 18，只有雲端版）：最近一次還原演練用的每日備份有加密為 1、沒有為 0
+  （`warn`：正式環境的備份是明文），還沒有演練過時 null；
 - `restore_drill`（Task 18）：最近一次成功的還原演練完成至今的秒數（從來沒有成功過為 null）；
   48 小時內沒有成功的演練為 `warn`。
 
@@ -115,13 +117,24 @@ def _consumers(db: Session, _settings: Settings, now: datetime) -> list[Check]:
     ]
 
 
-def _restore_drill(db: Session, _settings: Settings, now: datetime) -> list[Check]:
-    last_ok = metrics.drill_stats(db)["last_ok_at"]
+def _restore_drill(db: Session, settings: Settings, now: datetime) -> list[Check]:
+    stats = metrics.drill_stats(db)
+    out: list[Check] = []
+    if settings.app.deployment == "cloud":
+        encrypted = stats["backup_encrypted"]
+        out.append(
+            Check(
+                "backup_encrypted",
+                "warn" if encrypted is False else "ok",
+                None if encrypted is None else int(encrypted),
+            )
+        )
+    last_ok = stats["last_ok_at"]
     if last_ok is None:
-        return [Check("restore_drill", "warn", None)]
+        return [*out, Check("restore_drill", "warn", None)]
     age = max(0, int((now - last_ok).total_seconds()))
     status: Status = "ok" if last_ok >= now - metrics.DRILL_STALE else "warn"
-    return [Check("restore_drill", status, age)]
+    return [*out, Check("restore_drill", status, age)]
 
 
 DbCheck = Callable[[Session, Settings, datetime], list[Check]]
@@ -136,7 +149,12 @@ def _db_checks(settings: Settings) -> list[tuple[tuple[str, ...], DbCheck]]:
         (("worker",), _worker),
         (("jobs_oldest_age",), _jobs_oldest_age),
         (("consumer_lag", "consumer_failures"), _consumers),
-        (("restore_drill",), _restore_drill),
+        (
+            ("backup_encrypted", "restore_drill")
+            if settings.app.deployment == "cloud"
+            else ("restore_drill",),
+            _restore_drill,
+        ),
     ]
     return out
 

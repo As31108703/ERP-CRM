@@ -703,7 +703,7 @@ describe("platform health", () => {
     status: "failed",
     status_label: "失敗（後端）",
     message: "還原演練失敗：1 張表的列數與備份當下不同：workspace",
-    warning: "超過 48 小時沒有成功的還原演練（後端）",
+    warnings: ["超過 48 小時沒有成功的還原演練（後端）", "備份沒有加密（後端）"],
     finished_at: "2026-11-20T20:00:00.000Z",
     last_ok_at: null,
     items: [
@@ -718,7 +718,7 @@ describe("platform health", () => {
     const drill = wrapper.get("[data-testid=health-drill]");
     expect(drill.get("[data-testid=health-drill-status]").text()).toBe("失敗（後端）");
     expect(drill.get("[data-testid=health-drill-message]").text()).toBe(DRILL.message);
-    expect(drill.get("[data-testid=health-drill-warning]").text()).toBe("超過 48 小時沒有成功的還原演練（後端）");
+    expect(drill.findAll("[data-testid=health-drill-warning]").map((w) => w.text())).toEqual(["超過 48 小時沒有成功的還原演練（後端）", "備份沒有加密（後端）"]);
     expect(drill.findAll("[data-testid=health-drill-item]").map((i) => i.text())).toEqual([
       "演練時間（後端）：2026/11/21 04:00",
       "列數比對（後端）：1 張表與備份當下不同：workspace",
@@ -728,13 +728,17 @@ describe("platform health", () => {
     expect(drill.text()).not.toContain("status");
   });
 
-  it("restore drill without results and without a warning", async () => {
-    stubApi({ [`${P}/me`]: me("operator"), [`${P}/health`]: HEALTH });
+  it("restore drill never run still shows the backend warning", async () => {
+    const none = { status: "none", status_label: "沒有演練紀錄（後端）", message: "", warnings: ["超過 48 小時沒有成功的還原演練（後端）"], finished_at: null, last_ok_at: null, items: [] };
+    stubApi({ [`${P}/me`]: me("operator"), [`${P}/health`]: { ...HEALTH, restore_drill: none } });
     const { wrapper } = await mountPlatform("/health");
-    expect(wrapper.get("[data-testid=health-drill]").text()).toBe("還沒有演練結果。");
+    const first = wrapper.get("[data-testid=health-drill]");
+    expect(first.get("[data-testid=health-drill-status]").text()).toBe("沒有演練紀錄（後端）");
+    expect(first.get("[data-testid=health-drill-warning]").text()).toBe("超過 48 小時沒有成功的還原演練（後端）");
+    expect(first.find("[data-testid=health-drill-item]").exists()).toBe(false);
     stubApi({
       [`${P}/me`]: me("operator"),
-      [`${P}/health`]: { ...HEALTH, restore_drill: { ...DRILL, status: "ok", status_label: "成功（後端）", warning: null, items: [] } },
+      [`${P}/health`]: { ...HEALTH, restore_drill: { ...DRILL, status: "ok", status_label: "成功（後端）", warnings: [], items: [] } },
     });
     const second = await mountPlatform("/health");
     const drill = second.wrapper.get("[data-testid=health-drill]");

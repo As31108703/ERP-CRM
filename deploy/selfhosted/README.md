@@ -128,8 +128,8 @@ docker compose -f docker-compose.selfhosted.yaml run --rm backend-self python -m
 |---|---|
 | `verify` | 只做資料驗證，印出每一項的代碼與計數 |
 | `backup run` | 做一份每日備份到 `./data/selfhosted/backups/daily/`（設定 `APP__BACKUP__ENCRYPTION_KEY` 時加密），並清除超過 35 天的備份；每月 1 號的備份另外保留 12 份。請用主機的排程（例如 cron）每天執行 |
-| `backup drill` | 還原演練：把最新的每日備份還原到 `erpcrm_restore_drill` 資料庫並檢查，結果寫進還原演練紀錄（`/api/ready` 的 `restore_drill`） |
-| `backup decrypt 檔案 --out 輸出檔` | 把加密的備份解密成 `pg_restore` 可以讀的檔案（用完請刪除） |
+| `backup drill [--keep]` | 還原演練：把最新的每日備份還原到「資料庫名稱_restore_drill」（例如 `erpcrm_self_restore_drill`）並檢查，結果寫進還原演練紀錄（`/api/ready` 的 `restore_drill`），結束時刪掉演練資料庫。加 `--keep` 會留著給 `verify --database restore_drill` 檢查；裡面是明文的完整資料，檢查完請再執行一次 `backup drill`（不加 `--keep`）刪除 |
+| `backup decrypt 檔案 --out 輸出檔` | 把加密的備份解密成 `pg_restore` 可以讀的檔案（用完請刪除）。換過加密金鑰時，把舊的金鑰放進 `APP__BACKUP__PREVIOUS_KEYS`（JSON 陣列），解密會依備份檔頭的金鑰指紋找出對應的一把；舊備份都過了保留期限再移除 |
 | `diagnose --out /backups/diag.zip` | 產生診斷包（版本、非機密設定、筆數、檢查結果與已遮蔽個資的錯誤日誌，不含資料內容與密碼）；升級沒有完成、系統無法啟動時也能執行 |
 | `reset-password EMAIL` | 沒有寄信設定時，印出一次性重設密碼連結 |
 | `invite-link EMAIL --role R` | 沒有寄信設定時，印出加入公司的邀請連結 |
