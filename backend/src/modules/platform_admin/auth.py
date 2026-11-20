@@ -432,6 +432,8 @@ def logout(request: Request, response: Response) -> dict[str, str]:
         ctx = require_operator(request, db=db, now=now, touch_session=False)
         check_csrf(request, ctx)
         db.execute(delete(PlatformSessionRow).where(col(PlatformSessionRow.id) == ctx.session.id))
+        # 從這個工作階段進入的支援工作階段一併結束（子專案 6 Task 12）
+        db.execute(_DROP_SUPPORT_OF_SESSION, {"id": ctx.session.id})
         platform_audit.record(db, action=LOGOUT, operator_id=ctx.operator_id, at=now)
         db.commit()
     _set_cookie(settings, request, response, "", 0)
@@ -444,8 +446,15 @@ def me(request: Request) -> dict[str, Any]:
     return operator_out(ctx)
 
 
+# 支援工作階段（`support_session`，子專案 6 Task 12）跟著營運人員的工作階段結束
+_DROP_SUPPORT_OF_SESSION = text("DELETE FROM support_session WHERE platform_session_id = :id")
+_DROP_SUPPORT_OF_OPERATOR = text("DELETE FROM support_session WHERE operator_id = :op")
+
+
 def drop_sessions(db: Session, operator_id: uuid.UUID) -> None:
+    """作廢營運人員所有的工作階段，連同支援工作階段（停用時）。"""
     db.execute(delete(PlatformSessionRow).where(col(PlatformSessionRow.operator_id) == operator_id))
+    db.execute(_DROP_SUPPORT_OF_OPERATOR, {"op": operator_id})
 
 
 # --- 接受邀請 --------------------------------------------------------------------------

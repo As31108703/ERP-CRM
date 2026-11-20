@@ -20,6 +20,8 @@ ACCOUNTANT = "accountant"
 SALES = "sales"
 WAREHOUSE = "warehouse"
 BOOKKEEPER = "bookkeeper"
+# 平台支援人員的虛擬角色（見 `_VIRTUAL_PERMISSIONS`）
+PLATFORM_SUPPORT = "platform_support"
 
 _ALL = (OWNER, ACCOUNTANT, SALES, WAREHOUSE, BOOKKEEPER)
 
@@ -30,6 +32,7 @@ ROLE_LABELS: dict[str, str] = {
     SALES: "業務",
     WAREHOUSE: "倉管",
     BOOKKEEPER: "記帳士",
+    PLATFORM_SUPPORT: "平台支援人員",
 }
 # 每個角色能做什麼（邀請與調整角色時給的一句話；後端定義，前端照登）。內容要跟下面的
 # `_TABLE` 一致：改了權限表就一起改這裡（權限名稱是程式代碼，沒辦法直接組成白話句子）
@@ -137,6 +140,18 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
     role: frozenset(p for p, roles in _TABLE.items() if role in roles) for role in _ALL
 }
 
+# 平台支援人員的虛擬角色（子專案 6 Task 12，preflight R-27）：只在支援授權有效期間以唯讀身分查看，
+# 不是公司的角色，不能指派（不在 `assignable_roles`，`effective_roles` 也不會給）。權限由權限表
+# 機械推得：每個以 `:read` 結尾的權限，但不含 `audit:read`（稽核紀錄只給公司自己的人），加上
+# `company:read`；沒有任何寫入、管理或匯出的權限
+SUPPORT_EXCLUDED = frozenset({"audit:read"})
+_VIRTUAL_PERMISSIONS: dict[str, frozenset[str]] = {
+    PLATFORM_SUPPORT: frozenset(
+        p for p in _TABLE if p.endswith(":read") and p not in SUPPORT_EXCLUDED
+    )
+    | {"company:read"},
+}
+
 
 # 選單分組 → 預設展開這個分組的角色（產品規則：記帳士與會計每天都在「會計」分組裡工作，
 # 其他角色預設收合）。前端依 `nav_open_groups` 決定預設展開，不另外對照角色
@@ -177,7 +192,7 @@ def permissions_of(roles: frozenset[str]) -> frozenset[str]:
     """角色的權限聯集；未知角色沒有任何權限。"""
     out: set[str] = set()
     for role in roles:
-        out |= ROLE_PERMISSIONS.get(role, frozenset())
+        out |= ROLE_PERMISSIONS.get(role, _VIRTUAL_PERMISSIONS.get(role, frozenset()))
     return frozenset(out)
 
 
