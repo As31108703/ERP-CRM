@@ -6,8 +6,9 @@
   統一編號確認（不符 422 `confirmation_required`）。持有的公司曾有 `paid` 帳單（或是營運公司）時
   409 `tax_id_release_blocked`；否則該公司 `tax_id_released_at = now`（申請人可以用這個統一編號
   建立公司）、訂閱轉 `suspended`（`tax_id_released`，`purge_after` 為 90 天後，仍可登入、查詢與
-  匯出），申請轉 `released`，提交後寄信通知該公司的 owner 與申請人；
-- `POST /tax-id-claims/{id}/reject {note?}`：申請轉 `rejected`，通知申請人。
+  匯出），未付的帳單一併系統作廢（`bills.withdraw_open`，營運公司的出貨單與發票由背景工作沖回），
+  申請轉 `released`，提交後寄信通知該公司的 owner 與申請人；
+- `POST /tax-id-claims/{id}/reject {}`（不收任何參數）：申請轉 `rejected`，通知申請人。
 
 申請不存在 404 `tax_id_claim_missing`；不是處理中 409 `tax_id_claim_closed`。平台稽核只記 id 與
 狀態（由路由的 `_write` 寫入），不記 email 或說明。
@@ -23,8 +24,7 @@ from sqlmodel import Session
 from src.config.settings import Settings
 from src.core import clock
 from src.core.problem import Problem, ensure
-from src.modules.auth import service as auth_service
-from src.modules.billing import subscription
+from src.modules.billing import bills, subscription
 from src.platform import permissions
 
 OPEN = "open"
@@ -33,6 +33,9 @@ REJECTED = "rejected"
 STATUSES = (OPEN, RELEASED, REJECTED)
 STATUS_LABELS = {OPEN: "處理中", RELEASED: "已釋出", REJECTED: "已駁回"}
 BLOCKED_MESSAGE = "這家公司已付費，不能直接釋出，請依事故流程處理"
+VOID_REASON = "統一編號已釋出"
+# 這個模組自己的信一律用「你」（共用的 `auth.service.MAIL_GREETING` 留給全面改用語時一起改）
+GREETING = "你好："
 LIST_LIMIT = 200
 
 _LIST = """
@@ -131,7 +134,7 @@ def _holder_mail(name: str, tax_id: str, purge_after: datetime | None) -> tuple[
     )
     return (
         "公司的統一編號已釋出，公司已暫停使用",
-        f"{auth_service.MAIL_GREETING}\n\n"
+        f"{GREETING}\n\n"
         f"「{name}」（統一編號 {tax_id}）的統一編號，經我們核對公司登記資料後，已釋出給登記的"
         f"公司使用。這家公司已暫停使用，目前只能登入查詢與匯出資料；{until}"
         "請盡快下載完整資料匯出包並妥善保存。\n\n如有疑問，請直接回覆這封信與我們聯絡。\n",
@@ -142,12 +145,12 @@ def _claimant_mail(tax_id: str, released: bool) -> tuple[str, str]:
     if released:
         return (
             "統一編號申請結果：已釋出",
-            f"{auth_service.MAIL_GREETING}\n\n你申請的統一編號 {tax_id} 已經釋出，"
+            f"{GREETING}\n\n你申請的統一編號 {tax_id} 已經釋出，"
             "現在可以登入並用這個統一編號建立公司。\n",
         )
     return (
         "統一編號申請結果",
-        f"{auth_service.MAIL_GREETING}\n\n你申請的統一編號 {tax_id} 經我們核對後，目前無法釋出。"
+        f"{GREETING}\n\n你申請的統一編號 {tax_id} 經我們核對後，目前無法釋出。"
         "如有疑問，請直接回覆這封信與我們聯絡。\n",
     )
 
@@ -192,6 +195,12 @@ def release(
             text("UPDATE workspace SET tax_id_released_at = :now WHERE id = :c"),
             {"now": now, "c": holder.id},
         )
+        # 未付的帳單一併系統作廢（與退訂相同的路徑：作廢帳單並排入營運公司沖回出貨單，已開的
+        # 發票依一般流程作廢或折讓），免得之後收到一家即將刪除的公司的款項。鎖的順序與收款相同：
+        # 帳單 → 訂閱
+        voided = bills.withdraw_open(db, holder.id, reason=VOID_REASON, now=now)
+        if voided:
+            detail["voided_bills"] = [str(b) for b in voided]
         row = subscription.lock(db, holder.id)
         purge_after = None
         if row is not None:
@@ -215,7 +224,8 @@ def reject(
     now: datetime,
     mails: list[tuple[str, str, str]],
 ) -> dict[str, Any]:
-    ensure(set(body) <= set(), 422, "payload_invalid", "參數不符")
+    """駁回申請（不收任何參數），通知申請人；回傳平台稽核的 detail。"""
+    ensure(not body, 422, "payload_invalid", "參數不符")
     claim = _lock(db, raw_id)
     _decide(db, claim.id, REJECTED, operator_id, now)
     mails.append((claim.claimant_email, *_claimant_mail(claim.tax_id, released=False)))

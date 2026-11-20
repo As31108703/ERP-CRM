@@ -2,6 +2,7 @@
 """條款版本與同意紀錄（子專案 6 Task 21，細部設計 §5.6.7）：註冊與建立公司時的同意、發布後不能
 修改、重大變更後的重新同意（不鎖資料），以及自架版沒有這些路由與檢查。"""
 
+import re
 import uuid
 from datetime import timedelta
 from typing import Any
@@ -43,6 +44,12 @@ def _publish(admin: Operator, kind: str, **extra: Any) -> int:
 def _register(client: TestClient, email: str, **extra: Any) -> Any:
     body = {"email": email, "password": PASSWORD, "display_name": "王小明", **extra}
     return client.post("/api/v1/auth/register", json=body, headers=ORIGIN)
+
+
+def _token(mail: dict[str, Any]) -> str:
+    match = re.search(r"#token=([0-9a-f]{64})", mail["body"])
+    assert match is not None
+    return match.group(1)
 
 
 def _acceptances(engine: Engine, email: str) -> list[dict[str, Any]]:
@@ -88,12 +95,38 @@ def test_register_requires_current_versions_only_when_published(
 
     res = _register(client, "second@example.com", accept={"terms": 1, "privacy": 1})
     assert res.status_code == 202, res.text
+    first_token = _token(outbox[-1])
+    # 修正回合 1 m-3：驗證 email 之前不寫同意紀錄；別人對這個未驗證的帳號重新註冊也不會留下
+    # 記在這個帳號名下的紀錄
+    assert _acceptances(prod_engine, "second@example.com") == []
+    other = TestClient(app_client.app)
+    res = _register(other, "second@example.com", accept={"terms": 1, "privacy": 1})
+    assert res.status_code == 202, res.text
+    assert _acceptances(prod_engine, "second@example.com") == []
+    # 信箱的主人用自己那封信的連結驗證：寫入那次註冊的同意紀錄（只有一組）
+    res = client.post("/api/v1/auth/verify", json={"token": first_token}, headers=ORIGIN)
+    assert res.status_code == 200, res.text
     rows = _acceptances(prod_engine, "second@example.com")
     assert [(r["document_kind"], r["version"], r["company_id"]) for r in rows] == [
         ("privacy", 1, None),
         ("terms", 1, None),
     ]
     assert all(r["ip"] for r in rows)
+
+    # 修正回合 1 m-4：同意紀錄不能改或刪，只能把 IP 清成 NULL（個資刪除時匿名化）
+    for sql in (
+        "UPDATE legal_acceptance SET version = 2",
+        "UPDATE legal_acceptance SET ip = '1.2.3.4'",
+        "UPDATE legal_acceptance SET ip = NULL, accepted_at = now() - interval '1 day'",
+        "DELETE FROM legal_acceptance",
+        "TRUNCATE legal_acceptance",
+    ):
+        with pytest.raises(DBAPIError, match="同意紀錄不能修改或刪除"):
+            with prod_engine.begin() as conn:
+                conn.execute(text(sql))
+    with prod_engine.begin() as conn:
+        conn.execute(text("UPDATE legal_acceptance SET ip = NULL"))
+    assert [r["ip"] for r in _acceptances(prod_engine, "second@example.com")] == [None, None]
 
 
 def test_published_document_immutable(
@@ -149,6 +182,18 @@ def test_material_change_reaccept_without_lockout(
     owner = LaunchUser(app_client.app, prod_engine, "owner@example.com")
     owner.ready()
     owner.create_customer("客戶甲")
+    # 修正回合 1 m-1：從沒同意過的帳號（例如條款發布前就註冊）即使不是重大變更也要求同意
+    pending = owner.ok(owner.get(ME))["pending_legal"]
+    assert [(p["kind"], p["version"], p["summary"]) for p in pending] == [
+        ("terms", 1, None),
+        ("privacy", 1, None),
+    ]
+    for kind in ("terms", "privacy"):
+        res = owner.post(f"{LEGAL}/accept", {"kind": kind, "version": 1}, company=None)
+        assert res.status_code == 200, res.text
+    assert owner.ok(owner.get(ME))["pending_legal"] == []
+    # 之後不是重大變更的新版本不要求重新同意
+    _publish(admin, "privacy")
     assert owner.ok(owner.get(ME))["pending_legal"] == []
 
     # 重大變更的 v2 生效後：me 帶待同意的文件與差異摘要
@@ -178,17 +223,17 @@ def test_material_change_reaccept_without_lockout(
     assert owner.ok(owner.get(ME))["pending_legal"] == []
     # 重複同意不重複記
     owner.post(f"{LEGAL}/accept", {"kind": "terms", "version": 2}, company=None)
-    assert len(_acceptances(prod_engine, owner.email)) == 1
+    assert len(_acceptances(prod_engine, owner.email)) == 3
 
     # 隱私權政策的重大變更生效後才要求同意
     fake_clock.advance(hours=2)
     [pending] = owner.ok(owner.get(ME))["pending_legal"]
-    assert (pending["kind"], pending["version"]) == ("privacy", 2)
+    assert (pending["kind"], pending["version"]) == ("privacy", 3)
     # 公司唯讀時照樣可以同意
     assert owner.company_id is not None
     _set_sub(prod_engine, owner.company_id, status="read_only", read_only_reason="trial_expired")
     assert error(owner.post(CUSTOMERS, {"name": "唯讀"})) == (403, "read_only")
-    res = owner.post(f"{LEGAL}/accept", {"kind": "privacy", "version": 2}, company=None)
+    res = owner.post(f"{LEGAL}/accept", {"kind": "privacy", "version": 3}, company=None)
     assert owner.ok(res) == {"pending_legal": []}
 
 

@@ -4,12 +4,15 @@
   （計畫裁定 25）。
 - **註冊**：有生效的服務條款與隱私權政策時，`POST /api/v1/auth/register` 必須帶
   `accept: {terms: 版本, privacy: 版本}`，缺少或不是目前版本 409 `legal_acceptance_required`
-  （`detail.documents` 列出要同意的文件與版本）；通過後替帳號寫同意紀錄。
+  （`detail.documents` 列出要同意的文件與版本）。同意的版本、時間與 IP 跟著驗證信的連結存，
+  **驗證 email 時**才替帳號寫同意紀錄（證明是信箱的主人；別人對未驗證的帳號重新註冊不會留下
+  記在那個帳號名下的同意紀錄）。
 - **建立公司**：有生效的個資委託處理條款時，`POST /api/v1/company` 必須帶 `accept_dpa: 版本`，
   老闆代表公司同意（`legal_acceptance.company_id`，同時記下代表同意的帳號）。
-- **重新同意**：重大變更（`material_change`）的版本生效後，同意過的版本比它舊（或從沒同意過）的
-  帳號在 `GET /api/v1/auth/me` 的 `pending_legal` 看到 `{kind, label, version, summary}`；老闆
-  另外看到自己公司待同意的個資委託處理條款（多 `company_id`、`company_name`）。以命令
+- **重新同意**：從沒同意過某種文件（例如條款發布前就註冊、公司建立在個資委託處理條款發布前），
+  或重大變更（`material_change`）的版本生效後同意過的版本比它舊的帳號，在
+  `GET /api/v1/auth/me` 的 `pending_legal` 看到 `{kind, label, version, summary}`；老闆另外看到
+  自己公司待同意的個資委託處理條款（多 `company_id`、`company_name`）。以命令
   `legal.accept {kind, version, company_id?}`（帳號層級的路由，不經公司的命令管線）同意。
   **沒有同意的人照樣可以登入、查詢與匯出**：不鎖資料，只由畫面先顯示差異摘要。
 - **發布**（平台管理後台，`platform_admin.legal_admin`）：版本依種類自動加 1，發布後不能修改
@@ -158,6 +161,33 @@ def record(
     db.flush()
 
 
+def pack(docs: list[LegalDocumentRow], now: datetime, ip: str | None) -> dict[str, Any] | None:
+    """註冊時同意的版本、時間與 IP，跟著驗證信的連結存（`auth_token.legal_accept`）；沒有要同意的
+    文件時 None。"""
+    if not docs:
+        return None
+    return {"documents": [[d.kind, d.version] for d in docs], "at": clock.iso(now), "ip": ip}
+
+
+def record_packed(db: Session, packed: object, account_id: uuid.UUID) -> None:
+    """驗證 email 時替帳號寫註冊那次的同意紀錄（時間與 IP 是註冊時的）。"""
+    if not isinstance(packed, dict):
+        return
+    at = clock.parse_instant(packed["at"])
+    for kind, version in packed["documents"]:
+        db.add(
+            LegalAcceptanceRow(
+                account_id=account_id,
+                company_id=None,
+                document_kind=kind,
+                version=version,
+                accepted_at=at,
+                ip=packed.get("ip"),
+            )
+        )
+    db.flush()
+
+
 # --- 重新同意 ---------------------------------------------------------------------------
 
 # 每種文件已生效的最新重大變更版本
@@ -183,38 +213,51 @@ _OWNED_COMPANIES = text(
 )
 
 
+def _need(change: Any, mine: int | None) -> bool:
+    """要不要（重新）同意：從沒同意過這種文件（不論目前版本是不是重大變更，例如條款發布前就
+    註冊的帳號、發布前就建立的公司），或同意過的版本比最新的重大變更舊。"""
+    return mine is None or (change is not None and mine < change.version)
+
+
+def _summary(change: Any, mine: int | None, doc: LegalDocumentRow) -> str | None:
+    # 有比同意過的版本新的重大變更時顯示那次的差異摘要；從沒同意過時顯示目前版本的摘要（可能沒有）
+    if change is not None and (mine is None or mine < change.version):
+        return change.summary
+    return doc.summary
+
+
 def pending(db: Session, account_id: uuid.UUID, now: datetime) -> list[dict[str, Any]]:
-    """待重新同意的文件：已生效的重大變更版本比帳號（或老闆的公司）同意過的版本新。
-    `version` 是目前生效的版本（要同意的版本），`summary` 是最新那次重大變更的差異摘要。"""
-    material = {r.kind: r for r in db.execute(_LATEST_MATERIAL, {"now": now})}
-    if not material:
+    """待同意的文件：有目前生效的版本，而且帳號（或老闆的公司）從沒同意過這種文件，或同意過的
+    版本比已生效的最新重大變更舊（修正回合 1 m-1）。`version` 是目前生效的版本（要同意的版本），
+    `summary` 是最新那次重大變更的差異摘要（從沒同意過而且沒有重大變更時是目前版本的摘要或
+    null）。"""
+    docs = {kind: doc for kind in KINDS if (doc := current(db, kind, now)) is not None}
+    if not docs:
         return []
+    material = {r.kind: r for r in db.execute(_LATEST_MATERIAL, {"now": now})}
     accepted = {
         r.document_kind: r.version for r in db.execute(_ACCOUNT_ACCEPTED, {"account": account_id})
     }
     out: list[dict[str, Any]] = []
     for kind in ACCOUNT_KINDS:
-        change = material.get(kind)
+        doc = docs.get(kind)
         mine = accepted.get(kind)
-        if change is None or (mine is not None and mine >= change.version):
+        if doc is None or not _need(material.get(kind), mine):
             continue
-        doc = current(db, kind, now)
-        assert doc is not None
-        out.append({**_brief(doc), "summary": change.summary})
-    change = material.get(DPA)
-    if change is not None:
-        doc = current(db, DPA, now)
-        assert doc is not None
+        out.append({**_brief(doc), "summary": _summary(material.get(kind), mine, doc)})
+    doc = docs.get(DPA)
+    if doc is not None:
+        change = material.get(DPA)
         rows = db.execute(
             _OWNED_COMPANIES, {"account": account_id, "dpa": DPA, "owner": permissions.OWNER}
         )
         for row in rows:
-            if row.version is not None and row.version >= change.version:
+            if not _need(change, row.version):
                 continue
             out.append(
                 {
                     **_brief(doc),
-                    "summary": change.summary,
+                    "summary": _summary(change, row.version, doc),
                     "company_id": str(row.id),
                     "company_name": row.company_name,
                 }

@@ -62,8 +62,8 @@
 
 ## 5. 偵測來源
 
-- **異常大量匯出**（細部設計稱 `data.exported`）：公司稽核的完整資料匯出包申請
-  （`company_export.request`）與下載（`company_export.downloaded`）短時間內大量出現。
+- **異常大量匯出**：公司稽核的資料匯出 `data.exported`（Task 20 的個資匯出），以及完整資料匯出包
+  申請（`company_export.request`）與下載（`company_export.downloaded`）短時間內大量出現。
 - **平台後台異常登入**：平台稽核的 `platform.login_failed`、`platform.forbidden`，或不在白名單的
   來源嘗試（`APP__PLATFORM__ALLOWED_CIDRS`）。
 - **支援授權外的存取嘗試**：`support_grant_missing`（平台支援人員以過期、已撤銷或別家公司的授權讀取）

@@ -508,7 +508,8 @@ def register(ctx: AuthContext, body: dict[str, Any]) -> dict[str, str]:
 
     有生效的服務條款與隱私權政策時必須帶 `accept: {terms: 版本, privacy: 版本}`（子專案 6
     §5.6.7），缺少或不是目前版本 409 legal_acceptance_required（這個檢查與 email 是否存在無關）；
-    建立或更新的未驗證帳號寫同意紀錄。"""
+    同意的版本跟著驗證信的連結存，驗證 email 時才寫同意紀錄（別人對未驗證的帳號重新註冊不會
+    留下記在那個帳號名下的紀錄）。"""
     from src.modules.legal import service as legal_service
 
     email, key = parse_email(body.get("email"))
@@ -535,7 +536,6 @@ def register(ctx: AuthContext, body: dict[str, Any]) -> dict[str, str]:
         existing is not None and existing.email_verified_at is None and existing.disabled_at is None
     ):
         target = account_id if account_id is not None else existing.id  # type: ignore[union-attr]
-        legal_service.record(ctx.db, documents, ctx.now, ctx.ip, account_id=target)
         token = tokens.issue(
             ctx.db,
             "verify_email",
@@ -543,6 +543,7 @@ def register(ctx: AuthContext, body: dict[str, Any]) -> dict[str, str]:
             account_id=target,
             password_hash=password_hash,
             display_name=name,
+            legal_accept=legal_service.pack(documents, ctx.now, ctx.ip),
         )
         _queue_mail(ctx, email, key, *_verify_mail(ctx, token))
     elif existing is not None and existing.disabled_at is None:
@@ -562,6 +563,11 @@ def verify(ctx: AuthContext, body: dict[str, Any]) -> dict[str, str]:
             account.password_hash = row.password_hash
         if row.display_name is not None:
             account.display_name = row.display_name
+        # 這個連結那次註冊同意的條款（證明是信箱的主人之後才記在帳號名下）
+        if row.legal_accept is not None:
+            from src.modules.legal import service as legal_service
+
+            legal_service.record_packed(ctx.db, row.legal_accept, account.id)
     # 驗證完成後，其他尚未使用的驗證連結一律作廢，不能再改寫密碼
     tokens.revoke(ctx.db, "verify_email", account.id, ctx.now)
     ctx.db.add(account)

@@ -1279,11 +1279,6 @@ REPLAYED_HEADER = "Idempotent-Replayed"
 _API_KEY_IDEMPOTENCY_RE = _SYSTEM_KEY_RE
 
 
-def _client_ip(request: Request) -> str:
-    # 與稽核、登入節流相同：不讀 X-Forwarded-For（代理後面由 uvicorn 的 proxy headers 處理）
-    return request.client.host if request.client is not None else ""
-
-
 def _api_key_identity(request: Request, settings: Settings) -> ApiKeyRow:
     """驗證金鑰並計入金鑰速率，在獨立的短交易提交（之後的步驟失敗也計入速率；超過上限的
     請求不計數）。驗證失敗不記日誌。
@@ -1292,7 +1287,7 @@ def _api_key_identity(request: Request, settings: Settings) -> ApiKeyRow:
     （`login_attempt` 範圍 `api_key_ip`，與沒有工作階段的驗證路由同一個速率）；這一分鐘的失敗數
     已達上限時，在解析金鑰之前就回 429 `rate_limit`。不論金鑰存不存在，失敗的回應與計數都相同，
     計數只依 IP（鍵是 sha256），由 `throttle.purge` 清除。"""
-    ip = _client_ip(request)
+    ip = auth_throttle.client_ip(request)
     with retry_on_lock_conflict(), Session(request.app.state.engine, expire_on_commit=False) as db:
         try:
             now = clock.utcnow()

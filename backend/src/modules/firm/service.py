@@ -946,10 +946,10 @@ def _send_or_defer(
     bypass_global: bool = False,
 ) -> bool:
     """委任邀請的信：額度用完時排入延後寄送；回傳回應的 `mail_deferred`。不需要寄信時（對方已有
-    pending 或 active 的委任）只讀取額度（不計數）決定 `mail_deferred`，回應不因對方是否存在
-    或有沒有委任而不同。"""
+    pending 或 active 的委任）照樣計入收件人的額度（只是不寄），額度的消耗與回應的順序因此不因
+    對方是否存在、是不是老闆或事務所負責人而不同（修正回合 1 I-1）。"""
     if mail is None:
-        return throttle.invite_mail_exhausted(db, scope_id, key, now, bypass_global=bypass_global)
+        return not throttle.allow_invite_mail(db, scope_id, key, now, bypass_global=bypass_global)
     if _queue(mails, db, scope_id, email, key, now, mail, bypass_global=bypass_global):
         return False
     job_id = _engagement_job_id(invite_id, _sent_at(db, invite_id))

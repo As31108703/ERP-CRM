@@ -52,6 +52,30 @@ def _company_body(tax_id: str, name: str = "乙公司") -> dict[str, str]:
     return {"tax_id": tax_id, "name": name, "industry": "retail"}
 
 
+def _insert_bill(engine: Engine, company_id: str, status: str) -> uuid.UUID:
+    bill_id = uuid.uuid4()
+    today = date.today()
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO billing_bill (id, company_id, period_start, period_end, plan_code, "
+                "cycle, lines, amount_net, tax, total, status, due_date, paid_at, "
+                "operator_company_id, issued_at, updated_at) VALUES (:id, :c, :s, :e, "
+                "'standard', 'monthly', '[]', 1000, 50, 1050, :status, :s, "
+                "CASE WHEN :status = 'paid' THEN now() END, :op, now(), now())"
+            ),
+            {
+                "id": bill_id,
+                "c": company_id,
+                "s": today,
+                "e": today + timedelta(days=30),
+                "status": status,
+                "op": uuid.uuid4(),
+            },
+        )
+    return bill_id
+
+
 # --- 統一編號申請 ------------------------------------------------------------------------
 
 
@@ -61,6 +85,8 @@ def test_tax_id_claim_and_release(
     a = LaunchUser(app_client.app, prod_engine, "squatter@example.com")
     company_a = a.ready(tax_id=TAKEN)
     a.create_customer("甲的客戶")
+    # 選過方案、帳單沒付（修正回合 1 m-2：釋出時一併系統作廢）
+    open_bill = _insert_bill(prod_engine, company_a, "open")
     b = LaunchUser(app_client.app, prod_engine, "real-owner@example.com")
     assert error(b.post(COMPANY, _company_body(TAKEN), company=None)) == (409, "tax_id_taken")
 
@@ -99,6 +125,11 @@ def test_tax_id_claim_and_release(
     [released] = _audit(prod_engine, "tax_id_claims.release")
     assert released["company_id"] == uuid.UUID(company_a)
     assert released["detail"]["suspended"] is True and "note" not in released["detail"]
+    assert released["detail"]["voided_bills"] == [str(open_bill)]
+    [bill] = _rows(
+        prod_engine, "SELECT status, voided_reason FROM billing_bill WHERE id = :i", i=open_bill
+    )
+    assert (bill["status"], bill["voided_reason"]) == ("void", "統一編號已釋出")
 
     # 原公司：仍可登入、查詢與匯出，寫入 403 read_only；不是平台停權，不能解除
     a.login()
@@ -125,24 +156,7 @@ def test_release_blocked_for_paid_company(
 ) -> None:
     a = LaunchUser(app_client.app, prod_engine, "paid@example.com")
     company_a = a.ready(tax_id=TAKEN)
-    today = date.today()
-    with prod_engine.begin() as conn:
-        conn.execute(
-            text(
-                "INSERT INTO billing_bill (id, company_id, period_start, period_end, plan_code, "
-                "cycle, lines, amount_net, tax, total, status, due_date, paid_at, "
-                "operator_company_id, issued_at, updated_at) VALUES (:id, :c, :s, :e, "
-                "'standard', 'monthly', '[]', 1000, 50, 1050, 'paid', :s, now(), :op, now(), "
-                "now())"
-            ),
-            {
-                "id": uuid.uuid4(),
-                "c": company_a,
-                "s": today,
-                "e": today + timedelta(days=30),
-                "op": uuid.uuid4(),
-            },
-        )
+    _insert_bill(prod_engine, company_a, "paid")
     b = LaunchUser(app_client.app, prod_engine, "claimant@example.com")
     claim = _claim(b, TAKEN)
     admin = _admin(app_client, prod_engine, fake_clock)
@@ -276,7 +290,7 @@ def test_invite_quota_exhaustion_deferred_and_inbox(
     assert job["payload"] == {"kind": "company", "id": invitation}
     assert job["run_after"] == invite_mail.next_hour(fake_clock.now)
     assert invitee.email not in str(job["payload"])
-    # 額度還沒恢復時執行：一般失敗重試（錯誤訊息不含個資）
+    # 額度還沒恢復時執行：改到下一個整點再試（不算失敗、不計執行次數、沒有錯誤訊息）
     with prod_engine.begin() as conn:
         conn.execute(
             text("UPDATE bg_job SET run_after = :now WHERE dedup_key = :k"),
@@ -285,8 +299,8 @@ def test_invite_quota_exhaustion_deferred_and_inbox(
     settings = app_client.app.state.settings  # type: ignore[attr-defined]
     assert run_due_once(prod_engine, settings, invite_mail.KIND) == 1
     [job] = [j for j in _jobs(prod_engine) if j["dedup_key"] == f"invite-mail:{invitation}"]
-    assert (job["status"], job["attempts"]) == ("failed", 1)
-    assert "額度" in job["last_error"] and invitee.email not in job["last_error"]
+    assert (job["status"], job["attempts"], job["last_error"]) == ("queued", 0, None)
+    assert job["run_after"] == invite_mail.next_hour(fake_clock.now)
     assert len(outbox) == sent_before
 
     # 受邀人登入後在收件匣看到 C 公司的邀請並接受
@@ -346,6 +360,71 @@ def test_invite_quota_exhaustion_deferred_and_inbox(
     assert statuses == {"done"}
 
 
+def test_engagement_invite_responses_same_for_existing_owner(
+    app_client: TestClient, prod_engine: Engine, outbox: list
+) -> None:
+    """修正回合 1 I-1：同一個事務所（公司）對已是公司老闆（事務所負責人）的 email 與不存在的
+    email 各邀請 6 次（超過每小時 5 封的收件人額度），兩邊回應的順序完全相同：不需要寄信時照樣
+    計入額度。"""
+    firm_boss = LaunchUser(app_client.app, prod_engine, "boss@firm.example.com")
+    firm_id = firm_boss.ok(_create_firm(firm_boss, "事務所"))["firm"]["id"]
+    owner = LaunchUser(app_client.app, prod_engine, "owner@example.com")
+    owner.ready(tax_id=TAX_IDS[0])
+    times = throttle.INVITE_MAIL_LIMIT + 1
+
+    def firm_side(email: str) -> list[tuple[int, Any]]:
+        out = []
+        for _ in range(times):
+            res = firm_boss.post(
+                f"{FIRM}/{firm_id}/engagements/invite", {"email": email}, company=None
+            )
+            out.append((res.status_code, res.json()))
+        return out
+
+    existing = firm_side(owner.email)
+    assert existing == firm_side("nobody@example.com")
+    assert existing[-1] == (202, {"status": "sent", "mail_deferred": True})
+
+    def company_side(email: str) -> list[tuple[int, Any]]:
+        out = []
+        for _ in range(times):
+            res = owner.post("/api/v1/company/engagements/invite", {"email": email})
+            out.append((res.status_code, res.json()))
+        return out
+
+    existing = company_side(firm_boss.email)
+    assert existing == company_side("nobody-firm@example.com")
+    assert existing[-1] == (202, {"status": "sent", "mail_deferred": True})
+
+
+def test_deferred_invite_gives_up_after_a_day(
+    app_client: TestClient, prod_engine: Engine, fake_clock: FakeClock, outbox: list
+) -> None:
+    """修正回合 1 m-7：額度一直沒恢復時每小時整點再試；排入超過 24 小時就放棄這封信，工作正常結束
+    （不算失敗）。"""
+    c = LaunchUser(app_client.app, prod_engine, "c-owner@example.com")
+    c.ready(tax_id=TAX_IDS[2])
+    email = "late@example.com"
+    _exhaust_global(prod_engine, email)
+    res = c.post(f"{COMPANY}/members/invite", {"email": email, "roles": ["sales"]})
+    assert c.ok(res)["mail_deferred"] is True
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE bg_job SET run_after = :now, created_at = :old WHERE kind = :k"),
+            {
+                "now": fake_clock.now - timedelta(seconds=5),
+                "old": fake_clock.now - invite_mail.GIVE_UP,
+                "k": invite_mail.KIND,
+            },
+        )
+    sent_before = len(outbox)
+    settings = app_client.app.state.settings  # type: ignore[attr-defined]
+    assert run_due_once(prod_engine, settings, invite_mail.KIND) == 1
+    [job] = _jobs(prod_engine)
+    assert (job["status"], job["last_error"]) == ("done", None)
+    assert len(outbox) == sent_before
+
+
 def test_invalid_api_key_throttled_per_ip(
     app_client: TestClient, prod_engine: Engine, fake_clock: FakeClock
 ) -> None:
@@ -381,3 +460,13 @@ def test_subscription_release_tax_id_unit() -> None:
     )
     assert subscription.release_tax_id(row, now) == ("trialing", "suspended")
     assert row.suspended_from_status is None and row.purge_after == now + timedelta(days=90)
+
+
+def test_api_key_ip_bucket() -> None:
+    """修正回合 1 m-6：R-48 的節流以 IPv6 /64 為單位；IPv4 對映的 IPv6 當成 IPv4。"""
+    assert throttle.ip_bucket("2001:db8:1:2:aaaa::1") == throttle.ip_bucket("2001:db8:1:2::ffff")
+    assert throttle.ip_bucket("2001:db8:1:2::1") == "2001:db8:1:2::/64"
+    assert throttle.ip_bucket("2001:db8:1:3::1") != throttle.ip_bucket("2001:db8:1:2::1")
+    assert throttle.ip_bucket("::ffff:203.0.113.9") == "203.0.113.9"
+    assert throttle.ip_bucket("203.0.113.9") == "203.0.113.9"
+    assert throttle.ip_bucket(throttle.UNKNOWN_IP) == throttle.UNKNOWN_IP

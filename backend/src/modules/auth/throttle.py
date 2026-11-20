@@ -22,6 +22,7 @@
 """
 
 import hashlib
+import ipaddress
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -51,10 +52,28 @@ def key(scope: str, value: str) -> str:
     return hashlib.sha256(f"{scope}:{value}".encode()).hexdigest()
 
 
+UNKNOWN_IP = "unknown"
+
+
 def client_ip(request: Request) -> str:
-    """連線來源 IP。不讀 X-Forwarded-For（任何人都能偽造）；部署在反向代理後面時，
-    由 uvicorn 的 `--proxy-headers --forwarded-allow-ips` 只信任代理送來的值。"""
-    return request.client.host if request.client is not None else "unknown"
+    """連線來源 IP（全系統共用這一個：節流、同意紀錄、開放 API 的白名單與 R-48 節流）。不讀
+    X-Forwarded-For（任何人都能偽造）；部署在反向代理後面時，由 uvicorn 的 `--proxy-headers
+    --forwarded-allow-ips` 只信任代理送來的值。沒有連線來源時是 `unknown`（同一個節流桶）。"""
+    return request.client.host if request.client is not None else UNKNOWN_IP
+
+
+def ip_bucket(ip: str) -> str:
+    """節流用的 IP 桶：IPv6 以 /64 為單位（一個用戶端通常拿到整段 /64，可以任意換位址），IPv4
+    對映的 IPv6 位址當成 IPv4；其他（IPv4、無法解析的值）原樣。"""
+    try:
+        address = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            return str(address.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{address}/64", strict=False))
+    return str(address)
 
 
 _COUNT_IN_WINDOW = text(
@@ -160,29 +179,6 @@ def _peek_exceeds(
     return row.window_start + window - now if row.window_count >= limit else None
 
 
-def invite_mail_exhausted(
-    db: Session,
-    sender_scope: uuid.UUID,
-    email_key: str,
-    now: datetime,
-    *,
-    bypass_global: bool = False,
-) -> bool:
-    """只讀取、不計數：這個收件 email 目前是否已用完邀請信的額度（`allow_invite_mail` 的條件）。
-    委任邀請不需要寄信時，以它決定回應的 `mail_deferred`，回應不因對方是否存在而不同。"""
-    pair = _pair_value(sender_scope, email_key)
-    if _peek_exceeds(db, "invite_mail", pair, now, MAIL_WINDOW, INVITE_MAIL_LIMIT) is not None:
-        return True
-    if bypass_global:
-        return False
-    return (
-        _peek_exceeds(
-            db, "invite_mail_email", email_key, now, MAIL_WINDOW, INVITE_MAIL_GLOBAL_LIMIT
-        )
-        is not None
-    )
-
-
 # 統一編號申請（子專案 6 計畫裁定 17）：每個帳號每天 3 次
 TAX_ID_CLAIM_LIMIT = 3
 TAX_ID_CLAIM_WINDOW = timedelta(days=1)
@@ -207,15 +203,16 @@ def hit_tax_id_claim(db: Session, account_id: uuid.UUID, now: datetime) -> None:
 
 
 def check_api_key_ip(db: Session, ip: str, now: datetime) -> None:
-    """只讀取：這個 IP 這一分鐘的金鑰驗證失敗已達上限時 429 rate_limit。"""
-    wait = _peek_exceeds(db, "api_key_ip", ip, now, WINDOW, AUTH_IP_LIMIT)
+    """只讀取：這個 IP（IPv6 以 /64 計，見 `ip_bucket`）這一分鐘的金鑰驗證失敗已達上限時
+    429 rate_limit。"""
+    wait = _peek_exceeds(db, "api_key_ip", ip_bucket(ip), now, WINDOW, AUTH_IP_LIMIT)
     if wait is not None:
         raise Problem(429, "rate_limit", "驗證失敗的次數過多，請稍候再試", _ms(wait))
 
 
 def hit_api_key_ip(db: Session, ip: str, now: datetime) -> None:
     """記一次金鑰驗證失敗（呼叫端提交）。鍵是 IP 的 sha256，計數列由 `purge` 清除。"""
-    _count(db, "api_key_ip", ip, now, WINDOW)
+    _count(db, "api_key_ip", ip_bucket(ip), now, WINDOW)
 
 
 _ACCOUNT_HIT = text(

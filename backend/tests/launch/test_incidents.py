@@ -73,6 +73,9 @@ def test_deadline_and_drafts(
         assert draft["subject"] == SUBJECT
         for part in ("異常大量匯出", "姓名、email", "約 120 筆", "已停用相關金鑰", "通知當事人"):
             assert part in draft["body"], part
+        # 修正回合 1 m-5：時間以臺北時間顯示
+        aware = (now - timedelta(hours=10)).astimezone(clock.TAIPEI).strftime("%Y/%m/%d %H:%M")
+        assert f"知悉時間：{aware}（臺北時間）" in draft["body"]
 
     _ok(admin.post(f"/incidents/{incident}/events", {"note": "已通報主管機關"}))
     exported = _ok(admin.get(f"/incidents/{incident}/export"))

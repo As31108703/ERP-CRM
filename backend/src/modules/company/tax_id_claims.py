@@ -21,7 +21,7 @@ from src.platform import platform_audit
 CLAIM = "company.tax_id_claim"
 CREATED = "tax_id_claim.created"
 NOTE_MAX = 500
-RECEIVED_MESSAGE = "已收到申請。我們會以 email 聯絡您核對公司登記資料"
+RECEIVED_MESSAGE = "已收到申請。我們會以 email 聯絡你核對公司登記資料"
 
 _HELD = text("SELECT 1 FROM workspace WHERE tax_id = :t AND tax_id_released_at IS NULL LIMIT 1")
 _INSERT = text(

@@ -309,6 +309,11 @@ def add_companies(
     return {"incident_id": row.id, "added": int(added)}
 
 
+def _taipei(value: datetime) -> str:
+    # 通知信給臺灣的收件人看：一律以臺北時間顯示（不是 UTC 的 ISO 字串）
+    return value.astimezone(clock.TAIPEI).strftime("%Y/%m/%d %H:%M") + "（臺北時間）"
+
+
 def _facts(row: Any) -> str:
     categories = "、".join(row.data_categories) if row.data_categories else "（尚待確認）"
     records = (
@@ -316,7 +321,7 @@ def _facts(row: Any) -> str:
     )
     measures = row.measures or "（處理中，後續會再通知）"
     return (
-        f"一、事故事實\n發現時間：{clock.iso(row.detected_at)}\n知悉時間：{clock.iso(row.aware_at)}\n"
+        f"一、事故事實\n發現時間：{_taipei(row.detected_at)}\n知悉時間：{_taipei(row.aware_at)}\n"
         f"經過：{row.discovery}\n\n二、涉及的資料類別：{categories}\n估計筆數：{records}\n\n"
         f"三、已採取的因應措施\n{measures}\n"
     )
@@ -333,7 +338,7 @@ def notice_drafts(db: Session, raw_id: str) -> dict[str, Any]:
             f"我們發生一起可能涉及「{company.company_name}」（統一編號 {company.tax_id}）"
             "委託我們處理之個人資料的事故，說明如下。\n\n"
             f"{_facts(row)}\n"
-            "四、建議\n貴公司是這些個人資料的蒐集者（委託機關）。請評估是否需要通知當事人，"
+            "四、建議\n你們公司是這些個人資料的蒐集者（委託機關）。請評估是否需要通知當事人，"
             "以及是否需要通報主管機關；需要我們提供更多資料時，請直接回覆這封信。\n"
         )
         drafts.append(

@@ -55,6 +55,37 @@ CREATE INDEX legal_acceptance_account_idx
 CREATE INDEX legal_acceptance_company_idx
     ON legal_acceptance (company_id, document_kind, version DESC) WHERE company_id IS NOT NULL;
 
+-- 同意紀錄是契約證據，寫入後不能改或刪（與 legal_document 相同的 trigger）。唯一的例外是把來源
+-- IP 清成 NULL（個資刪除時匿名化，其他欄位不變）。
+CREATE FUNCTION legal_acceptance_immutable() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' AND NEW.ip IS NULL
+        AND (NEW.id, NEW.account_id, NEW.company_id, NEW.document_kind, NEW.version,
+             NEW.accepted_at)
+            IS NOT DISTINCT FROM
+            (OLD.id, OLD.account_id, OLD.company_id, OLD.document_kind, OLD.version,
+             OLD.accepted_at)
+    THEN
+        RETURN NEW;
+    END IF;
+    RAISE EXCEPTION '同意紀錄不能修改或刪除'
+        USING ERRCODE = 'insufficient_privilege';
+END;
+$$;
+
+CREATE TRIGGER legal_acceptance_immutable
+    BEFORE UPDATE OR DELETE ON legal_acceptance
+    FOR EACH ROW EXECUTE FUNCTION legal_acceptance_immutable();
+CREATE TRIGGER legal_acceptance_no_truncate
+    BEFORE TRUNCATE ON legal_acceptance
+    FOR EACH STATEMENT EXECUTE FUNCTION legal_acceptance_immutable();
+
+-- 註冊時同意的條款版本跟著驗證信的連結存（`{"documents": [[種類, 版本], …], "at": 時間,
+-- "ip": IP}`），驗證 email 時才寫同意紀錄：證明是信箱的主人，別人對未驗證的帳號重新註冊不會
+-- 留下記在那個帳號名下的紀錄。
+ALTER TABLE auth_token ADD COLUMN legal_accept JSONB NULL;
+
 -- incident：個資事故紀錄（細部設計 §5.6.6）。72 小時的截止時間由知悉時間算出（不存）。
 -- 事故紀錄是我們自己的紀錄，公司停用期滿刪除時保留受影響公司的關聯（incident_company）。
 CREATE TABLE incident (
@@ -116,14 +147,15 @@ CREATE UNIQUE INDEX tax_id_claim_open_idx
     ON tax_id_claim (claimant_account_id, tax_id) WHERE status = 'open';
 CREATE INDEX tax_id_claim_created_idx ON tax_id_claim (created_at DESC, id DESC);
 
--- 節流的新範圍：
+-- 節流的新範圍（Task 20 的 513 已加入 privacy_lookup，這裡保留）：
 -- - tax_id_claim：每個帳號每天的統一編號申請次數；
 -- - api_key_ip：開放 API 每個 IP 驗證失敗（401）的次數（preflight R-48）
 ALTER TABLE login_attempt DROP CONSTRAINT login_attempt_scope_check;
 ALTER TABLE login_attempt ADD CONSTRAINT login_attempt_scope_check CHECK (
     scope IN (
         'login_pair', 'login_ip', 'login_email', 'auth_ip', 'mail_email',
-        'invite_sender', 'invite_mail', 'invite_mail_email', 'tax_id_claim', 'api_key_ip'
+        'invite_sender', 'invite_mail', 'invite_mail_email', 'privacy_lookup',
+        'tax_id_claim', 'api_key_ip'
     )
 );
 -- +goose StatementEnd
@@ -135,9 +167,10 @@ ALTER TABLE login_attempt DROP CONSTRAINT login_attempt_scope_check;
 ALTER TABLE login_attempt ADD CONSTRAINT login_attempt_scope_check CHECK (
     scope IN (
         'login_pair', 'login_ip', 'login_email', 'auth_ip', 'mail_email',
-        'invite_sender', 'invite_mail', 'invite_mail_email'
+        'invite_sender', 'invite_mail', 'invite_mail_email', 'privacy_lookup'
     )
 );
+ALTER TABLE auth_token DROP COLUMN IF EXISTS legal_accept;
 DROP TABLE IF EXISTS tax_id_claim;
 DROP TRIGGER IF EXISTS incident_event_immutable ON incident_event;
 DROP FUNCTION IF EXISTS incident_event_immutable();
@@ -145,6 +178,7 @@ DROP TABLE IF EXISTS incident_event;
 DROP TABLE IF EXISTS incident_company;
 DROP TABLE IF EXISTS incident;
 DROP TABLE IF EXISTS legal_acceptance;
+DROP FUNCTION IF EXISTS legal_acceptance_immutable();
 DROP TRIGGER IF EXISTS legal_document_no_truncate ON legal_document;
 DROP TRIGGER IF EXISTS legal_document_immutable ON legal_document;
 DROP FUNCTION IF EXISTS legal_document_immutable();
