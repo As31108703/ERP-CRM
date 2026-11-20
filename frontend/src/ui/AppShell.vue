@@ -15,6 +15,8 @@ import SupportBand from "./SupportBand.vue";
 import LicenseBand from "./LicenseBand.vue";
 import LicenseFooter from "./LicenseFooter.vue";
 import { useLicenseStore } from "../stores/license";
+// SP6 Task 23：重新同意條款（有待同意的條款時先顯示，主內容暫不顯示）
+import LegalAcceptGate from "../modules/legal/LegalAcceptGate.vue";
 
 /**
  * 外殼版面：頂部指令列、左側艦橋導覽軌（760px 以下成為底部列）、主區。
@@ -92,7 +94,8 @@ watchEffect(() => {
       </template>
       <GuideBar v-if="store.hasWorkspace || auth.isProduction" />
       <div class="shell__notices"><slot name="notices" /></div>
-      <slot />
+      <LegalAcceptGate v-if="auth.isProduction" />
+      <slot v-if="!auth.legalBlocking" />
       <LicenseFooter v-if="selfHosted" />
     </main>
   </div>

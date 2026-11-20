@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
-import { useRouter } from "vue-router";
+import { RouterLink, useRouter } from "vue-router";
 import { toString as qrSvg } from "qrcode";
 import { accountPost, ApiError, setCsrf, setSessionId } from "../../api/client";
 import { authErrorMessage, PASSWORD_MIN, passwordLongEnough, waitSeconds } from "../../lib/authErrors";
@@ -206,6 +206,9 @@ async function signOut(all: boolean): Promise<void> {
 <template>
   <section class="account-page" data-testid="page-account">
     <PageHead code="ACCOUNT" title="帳號設定" lead="管理你的登入方式與安全設定。這些設定跟著帳號走，與公司無關。" />
+    <p class="field__hint">
+      <RouterLink to="/account/invitations" data-testid="account-invitations-link">我的邀請</RouterLink>：查看並接受寄給你的公司或事務所邀請。
+    </p>
 
     <div v-if="account" class="account-page__grid">
       <section class="auth-section" aria-labelledby="acc-profile">

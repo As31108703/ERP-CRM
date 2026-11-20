@@ -150,13 +150,28 @@ def hours_left(aware_at: datetime, now: datetime) -> int:
     return math.ceil((aware_at + DEADLINE - now) / timedelta(hours=1))
 
 
+def deadline_text(aware_at: datetime, now: datetime) -> tuple[str, bool]:
+    """72 小時期限的白話說明與是否已逾期：還剩 N 小時（無條件進位）；過了期限是「已逾期 N 小時」
+    （逾期的整小時數，未滿 1 小時是「已逾期不到 1 小時」）。"""
+    left = aware_at + DEADLINE - now
+    if left > timedelta(0):
+        return f"還剩 {hours_left(aware_at, now)} 小時", False
+    over = int((-left) // timedelta(hours=1))
+    return ("已逾期不到 1 小時" if over == 0 else f"已逾期 {over} 小時"), True
+
+
 def _out(row: Any, now: datetime) -> dict[str, Any]:
+    closed = row.status == CLOSED
+    text, overdue = deadline_text(row.aware_at, now)
     return {
         "id": row.id,
         "detected_at": clock.iso(row.detected_at),
         "aware_at": clock.iso(row.aware_at),
         "deadline_at": clock.iso(row.aware_at + DEADLINE),
-        "hours_left": hours_left(row.aware_at, now) if row.status != CLOSED else None,
+        "hours_left": hours_left(row.aware_at, now) if not closed else None,
+        # 畫面照登的倒數文字與是否逾期（已結案不計算）
+        "deadline_text": text if not closed else None,
+        "overdue": overdue and not closed,
         "discovery": row.discovery,
         "data_categories": list(row.data_categories),
         "estimated_records": row.estimated_records,
@@ -165,6 +180,10 @@ def _out(row: Any, now: datetime) -> dict[str, Any]:
         "status_label": STATUS_LABELS[row.status],
         "created_at": clock.iso(row.created_at),
     }
+
+
+def _status_options() -> list[dict[str, str]]:
+    return [{"value": s, "label": STATUS_LABELS[s]} for s in STATUSES]
 
 
 def list_incidents(db: Session, now: datetime) -> dict[str, Any]:
@@ -180,7 +199,7 @@ def list_incidents(db: Session, now: datetime) -> dict[str, Any]:
     items = [{**_out(r, now), "companies": counts.get(r.id, 0)} for r in rows]
     return {
         "items": items,
-        "status_options": [{"value": s, "label": STATUS_LABELS[s]} for s in STATUSES],
+        "status_options": _status_options(),
     }
 
 
@@ -210,7 +229,8 @@ def get_incident(db: Session, raw_id: str, now: datetime) -> dict[str, Any]:
         "events": [
             {"at": clock.iso(e.at), "note": e.note, "by": e.by_name}
             for e in db.execute(_EVENTS, {"i": row.id})
-        ],
+        ],  # 狀態的選項（畫面照登，不另記狀態名稱）
+        "status_options": _status_options(),
     }
 
 
@@ -402,4 +422,5 @@ def notify_accounts(
 def export(db: Session, raw_id: str, now: datetime) -> dict[str, Any]:
     """`GET /incidents/{id}/export`：填主管機關表單用的事故紀錄（沒有任何公司的業務資料）。"""
     detail = get_incident(db, raw_id, now)
+    detail.pop("status_options")
     return {"incident": detail, "exported_at": clock.iso(now)}

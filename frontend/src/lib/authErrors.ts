@@ -52,8 +52,6 @@ export function authErrorMessage(err: unknown, context: "login" | "reauth" | "ge
     // ── 公司與成員 ──
     case "tax_id_invalid":
       return "統一編號不正確：請輸入公司登記的 8 位數字統一編號，再確認一次有沒有打錯。";
-    case "tax_id_taken":
-      return "這個統一編號已經有人建立過公司了。如果是你的公司，請公司負責人寄邀請給你。";
     case "single_company":
       return "這套系統只能建立一家公司，已經有公司了。請向公司負責人索取邀請。";
     case "name_invalid":
