@@ -13,7 +13,8 @@
   加值中心開出，例如 `duplicate_number`：原樣改回 `queued`，下一次先查詢，修正回合 1 I-1）。
   其他 409 `invoice_status`。
   `send_generation + 1` 後排入（舊世代還在退避的工作在開始段直接結束）；`needs_query` 不動，
-  上一次可能已經開出時仍會先查詢。
+  上一次可能已經開出時仍會先查詢。上一次的錯誤（`last_error_code/message`）清掉，所以排入後到
+  工作執行前不能再按（也不在需要處理清單）。
 - `fix_rejected(ctx, inv, body)`（`einvoice.fix_rejected`「修正被退回的發票」）：只限 `rejected`，
   否則 409 `invoice_status`；`needs_query`（可能已開出）時不能改欄位（409 `invoice_not_fixable`），
   空的 body 等同重新送出；通路彙總發票不能拿掉統編（422 `draft_buyer_required`）；交付方式依發票
@@ -91,6 +92,7 @@ NOT_FIXABLE = frozenset({"negative_lines", "mixed_zero_rated"})
 ZERO_REASONS = tuple(f"7{n}" for n in range(1, 10))
 CLEARANCE_MARKS = ("1", "2")
 MSG_NOT_LIVE = "電子發票還沒啟用，請先完成『電子發票設定』"
+RETRY_ACTION = "einvoice.retry"
 MSG_RETRY = "只有等待重新送出、而且送出失敗過的發票可以重新送出"
 MSG_FIX = "只有被退回的發票可以修正"
 MSG_NOT_FIXABLE = "這張發票的問題在來源單據的金額，請回到來源單據修改"
@@ -326,6 +328,9 @@ def retry(ctx: CommandContext, inv: EinvoiceRow) -> None:
     if not may_retry(inv):
         raise invoice_status(MSG_RETRY)
     before = inv.status
+    # 清掉上一次的錯誤：需要處理清單與『重試』按鈕在新的工作執行前不再出現（再失敗時重新記下）
+    inv.last_error_code = None
+    inv.last_error_message = None
     if inv.status == "rejected":
         _requeue(ctx, inv)
     else:

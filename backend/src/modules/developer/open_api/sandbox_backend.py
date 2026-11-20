@@ -34,7 +34,7 @@ from sqlmodel import Field, SQLModel, col, select
 
 from src.core import clock
 from src.core.problem import Problem, ensure
-from src.modules.channels.unified import STATUS_LABELS
+from src.modules.channels.unified import status_label as order_status_label
 from src.modules.channels.views import AWAITING, BACKORDER_LABEL
 from src.modules.developer import outbound
 from src.modules.developer.open_api import events_api, orders
@@ -115,7 +115,7 @@ def status_label(row: SandboxOrderRow) -> str:
     status = public_status(row.status)
     if status == AWAITING and row.backorder:
         return BACKORDER_LABEL
-    return STATUS_LABELS.get(status, status)
+    return order_status_label(status, row.body)
 
 
 def _taipei_day(at: datetime | None) -> str | None:

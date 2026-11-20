@@ -58,12 +58,14 @@ _RANK: dict[str, int] = {
     "returned": 6,
 }
 
+# 宅配送達：買方不必取貨，用「已送達」（超商是「已取貨」，SP6 使用者決定）
+HOME_DELIVERED_LABEL = "已送達"
 STATUS_LABELS: dict[str, str] = {
     "requested": "建立中",
     "created": "已建立寄件單",
     "in_transit": "運送中",
     "arrived_store": "已到店",
-    "delivered": "已送達",
+    "delivered": "已取貨",  # 超商取貨；宅配見 HOME_DELIVERED_LABEL（labels.status_label）
     "returning": "退回中",
     "returned": "已退回",
     "failed": "建立失敗",

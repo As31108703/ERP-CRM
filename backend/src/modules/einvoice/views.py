@@ -23,6 +23,9 @@
   - `voids[]` 帶 `source`（`return` 銷貨退回自動觸發、`manual` 使用者作廢或註銷）、
     `source_label` 與退回單號 `source_doc_no`；有統編的發票被退回自動作廢時 `warnings` 加
     `{code: "b2b_contact_buyer", label}`（手動作廢不加，Task 13）。
+  - 折讓的 `void_warning`：系統依銷貨退回自動開立的折讓（紀錄帶調整請求 `request_id`）作廢前要
+    看到的提醒（作廢折讓不會調整庫存與銷貨，SP6 使用者決定，`allowances.void_warning`）；
+    使用者自己開的折讓是 None。作廢這種折讓要帶 `acknowledge_warning: true`。
   - 折讓的 `actions`：`void`（作廢折讓）、`resolve_issue`（送出沒有確定結果，等人確認是否已
     開立）、`resolve_void`（作廢沒有確定結果，等人確認是否已作廢）、`retry_void`（作廢工作已
     停止重試，`allowances.retry_void`）。
@@ -408,7 +411,7 @@ def actions(ctx: CommandContext, inv: EinvoiceRow, refreshable: bool) -> dict[st
             and remaining > 0,
             "remaining": remaining,
         },
-        "retry": routes.may_run(ctx, "einvoice.retry") and manual.may_retry(inv),
+        "retry": routes.may_run(ctx, manual.RETRY_ACTION) and manual.may_retry(inv),
         "retry_void": routes.may_run(ctx, voiding.RETRY_ACTION) and _void_stalled(ctx, inv),
         "fix": routes.may_run(ctx, "einvoice.fix_rejected") and manual.may_fix(inv),
         # 草稿建立時就有的問題（例如負數明細）確認一定 422；撥款資料已更新的要先更新草稿
@@ -458,6 +461,7 @@ def _allowance_out(ctx: CommandContext, row: EinvoiceAllowanceRow) -> dict[str, 
         "status_label": api.STATUS_LABELS.get(row.status, row.status),
         "last_error": _error(row.last_error_code, row.last_error_message),
         "row_version": row.row_version,
+        "void_warning": allowances.void_warning(ctx.db, row),
         "actions": {
             "void": may(ctx, "einvoice.allowance.void")
             and row.status in ISSUED_STATUSES
@@ -475,10 +479,7 @@ def _void_source(db: Session, row: EinvoiceVoidRow) -> tuple[str, str | None]:
     回（來源, 退回單號）。"""
     if row.request_id is None:
         return VOID_SOURCE_MANUAL, None
-    from src.modules.erp.invoice_requests import InvoiceRequestRow
-
-    request = db.get(InvoiceRequestRow, row.request_id)
-    return VOID_SOURCE_RETURN, request.source_doc_no if request is not None else None
+    return VOID_SOURCE_RETURN, allowances.request_doc_no(db, row.request_id)
 
 
 def _void_out(db: Session, row: EinvoiceVoidRow) -> dict[str, Any]:

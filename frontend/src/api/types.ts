@@ -1895,6 +1895,8 @@ export interface EinvAllowance {
   status_label: string;
   last_error: EinvError | null;
   row_version: number;
+  /** 系統依銷貨退回自動開立的折讓：作廢前要看到的提醒（作廢不會調整庫存與銷貨）；手動開的為 null。 */
+  void_warning?: string | null;
   /** `retry_void`：折讓作廢的工作已停止重試（`POST …/allowances/{id}/retry-void`）。 */
   actions: { void: boolean; resolve_issue: boolean; resolve_void: boolean; retry_void?: boolean };
 }

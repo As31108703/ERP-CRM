@@ -48,6 +48,7 @@ from src.core.problem import Problem
 from src.modules.channels import views as channel_views
 from src.modules.channels.entity import ChannelOrderRow
 from src.modules.channels.privacy import mask_name
+from src.modules.channels.unified import is_pickup
 from src.modules.erp.common import master
 from src.modules.erp.sales import api as sales_api
 from src.modules.erp.sales import shipments as sales_shipments
@@ -62,7 +63,6 @@ from src.modules.logistics.entity import (
     MODULE,
     SOURCES,
     STATUS_CHANGED,
-    STATUS_LABELS,
     STATUSES,
     TERMINAL,
     TRACKING_ATTACHED,
@@ -509,7 +509,7 @@ def attach_tracking(ctx: CommandContext, body: dict[str, Any], *, source: str = 
         shipment_id=shipment_id,
         provider=carrier if carrier in FILE_PROVIDERS else "manual",
         carrier=carrier,
-        service="cvs_c2c" if carrier.startswith("cvs_") else "home",
+        service="cvs_c2c" if is_pickup(unified, carrier) else "home",
         tracking_number=tracking,
         cvs_store=cvs_store(unified),
         cod_amount=_cod(unified),
@@ -626,7 +626,7 @@ def void(ctx: CommandContext, rid: str | None, body: dict[str, Any], header: str
         raise Problem(
             409,
             "consignment_status",
-            f"這張託運單目前是『{STATUS_LABELS.get(row.status, row.status)}』，不能作廢",
+            f"這張託運單目前是『{labels.status_label(row.status, row.service)}』，不能作廢",
             detail={"status": row.status},
         )
     _void_row(ctx, row, "manual")
@@ -836,7 +836,7 @@ def consignment_out(
         "cvs_store": row.cvs_store,
         "cod_amount": row.cod_amount,
         "status": row.status,
-        "status_label": STATUS_LABELS.get(row.status, row.status),
+        "status_label": labels.status_label(row.status, row.service),
         "label": labels.consignment_label(row),
         "tracking_url": labels.TRACKING_URLS.get(row.carrier),
         "created_at": clock.iso(row.created_at),
@@ -967,7 +967,7 @@ def _timeline(ctx: CommandContext, channel_order: ChannelOrderRow) -> list[dict[
         ).scalars()
         for ev in rows:
             state = (
-                STATUS_LABELS.get(ev.status, ev.status) if ev.status else ev.provider_status_code
+                labels.status_label(ev.status, c.service) if ev.status else ev.provider_status_code
             )
             out.append(
                 {"at": clock.iso(ev.occurred_at), "kind": "consignment", "text": f"{ref}：{state}"}

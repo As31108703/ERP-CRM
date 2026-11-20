@@ -19,9 +19,11 @@
 - `POST …/invoices/{id}/allowances {reason, lines: [{description, qty, unit_price_minor,
   tax_type}]}`（`einvoice.allowance.create`，`source_kind = "manual"`）：超過剩餘可折讓額 422
   `allowance_exceeds`。
-- `POST /api/v1/einvoice/allowances/{id}/void {reason}`（`einvoice.allowance.void`）：折讓不是
-  已開立 409 `allowance_void_not_allowed`；折讓所屬的營業稅期已申報 409 `vat_period_filed`
-  （`adjust.allowance_void_problem`，SP4 最終審查 I-2）。
+- `POST /api/v1/einvoice/allowances/{id}/void {reason, acknowledge_warning?}`
+  （`einvoice.allowance.void`）：折讓不是已開立 409 `allowance_void_not_allowed`；折讓所屬的
+  營業稅期已申報 409 `vat_period_filed`（`adjust.allowance_void_problem`，SP4 最終審查 I-2）；
+  系統自動開立的折讓（`allowances.void_warning` 有值）沒帶 `acknowledge_warning: true` 時 409
+  `allowance_void_warning`，訊息與 `detail.warning` 是提醒原文（SP6 使用者決定）。
 
 手動開立、重新送出、修正與彙總發票草稿（Task 7；規則見 `manual`、`drafts`）：
 - `POST /api/v1/einvoice/invoices {buyer_tax_id?, buyer_name?, buyer_email?, buyer_address?,
@@ -166,7 +168,7 @@ commands.register_production(
     ),
     # Task 7
     Command("einvoice.issue_manual", ISSUE, "create", label="手動開立發票"),
-    Command("einvoice.retry", ISSUE, "transition", label="重新送出發票"),
+    Command(manual.RETRY_ACTION, ISSUE, "transition", label="重新送出發票"),
     Command("einvoice.fix_rejected", ISSUE, "update", label="修正被退回的發票"),
     Command("einvoice.draft.issue", ISSUE, "transition", label="確認開立彙總發票"),
     Command(
@@ -385,8 +387,11 @@ def create_allowance(
 
 
 def void_allowance(ctx: CommandContext, body: dict[str, Any], rid: str, version: int | None) -> str:
-    _only(body, {"reason"})
+    _only(body, {"reason", "acknowledge_warning"})
     reason = _reason(body)
+    ack = body.get("acknowledge_warning", False)
+    if not isinstance(ack, bool):
+        raise _invalid("acknowledge_warning 必須是 true 或 false")
     company_id = _company(ctx)
     allowance_id = _uuid(rid, "折讓單")
     row = ctx.db.get(EinvoiceAllowanceRow, allowance_id)
@@ -401,6 +406,10 @@ def void_allowance(ctx: CommandContext, body: dict[str, Any], rid: str, version:
     problem = adjust.allowance_void_problem(ctx.db, locked)
     if problem is not None:
         raise problem
+    warning = allowances.void_warning(ctx.db, locked)
+    if warning is not None and not ack:
+        # 自動開立的折讓：使用者要先看過「庫存與銷貨不會自動調整」才能作廢（SP6 使用者決定）
+        raise Problem(409, "allowance_void_warning", warning, detail={"warning": warning})
     allowances.request_void(ctx, locked, reason)
     return str(locked.id)
 
@@ -603,7 +612,7 @@ def retry_allowance_void(
     return str(row.id)
 
 
-_add("/invoices/{rid}/retry", "einvoice.retry", retry_invoice)
+_add("/invoices/{rid}/retry", manual.RETRY_ACTION, retry_invoice)
 _add("/invoices/{rid}/retry-void", voiding.RETRY_ACTION, retry_void)
 _add("/allowances/{rid}/retry-void", allowances.RETRY_VOID_ACTION, retry_allowance_void)
 _add("/invoices/{rid}", "einvoice.fix_rejected", fix_rejected, method="PATCH")
