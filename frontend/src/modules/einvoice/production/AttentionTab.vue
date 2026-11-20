@@ -46,7 +46,7 @@ async function rebuild(item: EinvAttentionItem, k: string): Promise<void> {
 }
 
 /** 重試送出或重新送出作廢：先讀發票明細拿版本號（清單沒有），再送出。 */
-async function retryVoid(item: EinvAttentionItem, k: string, which: "invoice" | "allowance" | "issue"): Promise<void> {
+async function resend(item: EinvAttentionItem, k: string, which: "issue" | "invoice_void" | "allowance_void"): Promise<void> {
   if (store.busy || !item.invoice_id) return;
   notice.value = "";
   failures.value = {};
@@ -57,7 +57,7 @@ async function retryVoid(item: EinvAttentionItem, k: string, which: "invoice" | 
     if (which === "issue") {
       path = EINV_API.invoiceVerb(d.id, "retry");
       version = d.row_version;
-    } else if (which === "invoice") {
+    } else if (which === "invoice_void") {
       path = EINV_API.invoiceRetryVoid(d.id);
       version = d.row_version;
     } else {
@@ -128,13 +128,13 @@ defineExpose({ reload: load });
             <button type="button" class="btn btn--sm btn--primary" :disabled="store.busy" data-testid="einv-attention-rebuild" @click="rebuild(item, key(item, i))">重建彙總發票草稿</button>
           </p>
           <p v-if="item.actions?.retry_issue && item.invoice_id" class="ppage__actions">
-            <button type="button" class="btn btn--sm btn--primary" :disabled="store.busy" data-testid="einv-attention-retry-issue" @click="retryVoid(item, key(item, i), 'issue')">重試</button>
+            <button type="button" class="btn btn--sm btn--primary" :disabled="store.busy" data-testid="einv-attention-retry-issue" @click="resend(item, key(item, i), 'issue')">重試</button>
           </p>
           <p v-if="item.actions?.retry_void && item.invoice_id" class="ppage__actions">
-            <button type="button" class="btn btn--sm btn--primary" :disabled="store.busy" data-testid="einv-attention-retry-void" @click="retryVoid(item, key(item, i), 'invoice')">重新送出作廢</button>
+            <button type="button" class="btn btn--sm btn--primary" :disabled="store.busy" data-testid="einv-attention-retry-void" @click="resend(item, key(item, i), 'invoice_void')">重新送出作廢</button>
           </p>
           <p v-if="item.actions?.retry_allowance_void && item.invoice_id && item.allowance_id" class="ppage__actions">
-            <button type="button" class="btn btn--sm btn--primary" :disabled="store.busy" data-testid="einv-attention-retry-allowance-void" @click="retryVoid(item, key(item, i), 'allowance')">重新送出折讓單作廢</button>
+            <button type="button" class="btn btn--sm btn--primary" :disabled="store.busy" data-testid="einv-attention-retry-allowance-void" @click="resend(item, key(item, i), 'allowance_void')">重新送出折讓單作廢</button>
           </p>
           <p v-if="failures[key(item, i)]" class="ppage__error" role="alert" data-testid="einv-attention-error-item">{{ failures[key(item, i)] }}</p>
         </div>

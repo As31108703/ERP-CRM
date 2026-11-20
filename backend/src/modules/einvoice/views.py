@@ -398,7 +398,7 @@ def actions(ctx: CommandContext, inv: EinvoiceRow, refreshable: bool) -> dict[st
             and remaining > 0,
             "remaining": remaining,
         },
-        "retry": routes.may_run(ctx, "einvoice.retry") and manual.may_retry(inv),
+        "retry": routes.may_run(ctx, manual.RETRY_ACTION) and manual.may_retry(inv),
         "retry_void": routes.may_run(ctx, voiding.RETRY_ACTION) and _void_stalled(ctx, inv),
         "fix": routes.may_run(ctx, "einvoice.fix_rejected") and manual.may_fix(inv),
         # 草稿建立時就有的問題（例如負數明細）確認一定 422；撥款資料已更新的要先更新草稿

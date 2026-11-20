@@ -48,6 +48,7 @@ from src.core.problem import Problem
 from src.modules.channels import views as channel_views
 from src.modules.channels.entity import ChannelOrderRow
 from src.modules.channels.privacy import mask_name
+from src.modules.channels.unified import is_pickup
 from src.modules.erp.common import master
 from src.modules.erp.sales import api as sales_api
 from src.modules.erp.sales import shipments as sales_shipments
@@ -508,7 +509,7 @@ def attach_tracking(ctx: CommandContext, body: dict[str, Any], *, source: str = 
         shipment_id=shipment_id,
         provider=carrier if carrier in FILE_PROVIDERS else "manual",
         carrier=carrier,
-        service="cvs_c2c" if carrier.startswith("cvs_") else "home",
+        service="cvs_c2c" if is_pickup(unified, carrier) else "home",
         tracking_number=tracking,
         cvs_store=cvs_store(unified),
         cod_amount=_cod(unified),

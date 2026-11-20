@@ -86,15 +86,17 @@ HOME_DELIVERED_LABEL = "已送達"
 PICKUP_KINDS = frozenset({"seller_cvs", "buyer_pickup"})
 
 
-def is_pickup(unified: dict[str, Any] | None) -> bool:
-    """這張訂單是不是買方取貨（超商或自取）：依訂單自己的出貨方式、物流業者與收件門市判斷。"""
+def is_pickup(unified: dict[str, Any] | None, carrier: str | None = None) -> bool:
+    """這張訂單是不是買方取貨（超商或自取）：依訂單自己的出貨方式、物流業者與收件門市判斷；
+    `carrier` 是託運單實際的物流業者（有給時一併判斷）。訂單狀態的用詞與託運單的服務種類
+    （`logistics` 建立託運單時）共用這一條規則，同一條時間軸不會一邊「已取貨」一邊「已送達」。"""
     data = unified if isinstance(unified, dict) else {}
     fulfillment = data.get("fulfillment") or {}
     recipient = data.get("recipient") or {}
-    carrier = fulfillment.get("carrier") or ""
+    carriers = (fulfillment.get("carrier") or "", carrier or "")
     return (
         fulfillment.get("kind") in PICKUP_KINDS
-        or carrier.startswith("cvs_")
+        or any(c.startswith("cvs_") for c in carriers)
         or bool(recipient.get("cvs"))
     )
 

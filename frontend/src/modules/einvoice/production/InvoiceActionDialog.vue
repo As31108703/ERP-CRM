@@ -17,7 +17,7 @@ import ConsumerOptions from "./ConsumerOptions.vue";
  * 明細由後端依剩餘可折讓額組成（SP4 Task 13），標題與完成訊息也改成「開立全額折讓單」。
  * 折讓金額只收整數元（後端以元為單位）。
  * 作廢系統自動開立的折讓單（銷貨退回產生）時，後端在折讓單帶 `void_warning`（作廢不會調整庫存與銷貨）：
- * 照登這句提醒，多一個「我了解」的勾選，沒勾不能送出；勾選後送 `acknowledge_warning: true`（後端也要求，
+ * 照登這句提醒（下一步也寫在後端這一句裡，前端不另寫），多一個「我了解上面的提醒」的勾選，沒勾不能送出；勾選後送 `acknowledge_warning: true`（後端也要求，
  * 沒帶時 409 `allowance_void_warning`，訊息照登）。
  * 送出失敗是 409／412（發票剛被改過）時通知頁面重新讀取（`stale`），對話框與錯誤訊息留著，再送一次就用新的版本號。
  */
@@ -257,7 +257,7 @@ async function submit(): Promise<void> {
       </label>
       <label v-if="voidWarning" class="ppage__check einv-dialog__contact">
         <input v-model="acknowledged" type="checkbox" data-testid="einv-dialog-void-ack" />
-        我了解，庫存與銷貨要另外處理
+        我了解上面的提醒
       </label>
       <p v-if="error" class="ppage__error" role="alert" data-testid="einv-dialog-error">{{ error }}</p>
     </form>

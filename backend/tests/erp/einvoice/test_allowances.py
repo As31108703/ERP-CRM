@@ -328,8 +328,9 @@ def test_auto_allowance_void_warning(einv_owner: EinvUser):
     auto, manual = detail["allowances"]
     assert auto["source_kind"] == "sales_return" and auto["actions"]["void"] is True
     assert auto["void_warning"] == (
-        f"這張折讓單是系統依銷貨退回 {doc_no} 自動開立的。作廢折讓單只會作廢電子發票上的折讓，"
-        "庫存與銷貨不會自動調整（退回單仍然有效）；需要調整時請另外處理退回單"
+        f"這張折讓單是系統依銷貨退回 {doc_no} 自動開立的。作廢折讓單只會作廢電子發票上的折讓："
+        "庫存與銷貨不會自動調整，退回單也維持原狀（不能再作廢）。"
+        "如需調整庫存，請另開庫存調整單；如需重新認列銷貨，請另開訂單並出貨"
     )
     assert manual["source_kind"] == "manual" and manual["void_warning"] is None
 

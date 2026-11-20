@@ -102,6 +102,9 @@ def test_codes_and_countdown(einv_owner: EinvUser, monkeypatch: pytest.MonkeyPat
     key = f"retry-{uuid.uuid4().hex}"
     res = o.post(path, {}, record_version=fresh["row_version"], key=key)
     assert res.status_code == 200, res.text
+    # 排入後、工作執行前：錯誤已清掉，清單不再列出、明細也不能再按重試（M-2）
+    assert "send_failed" not in codes_of(attention(o), inv["id"])
+    assert o.ok(o.get(f"{EINV}/invoices/{inv['id']}"))["actions"]["retry"] is False
     # 同一把冪等鍵重送：回放結果，不再排入
     again = o.post(path, {}, record_version=fresh["row_version"], key=key)
     assert again.status_code == 200, again.text
@@ -114,6 +117,44 @@ def test_codes_and_countdown(einv_owner: EinvUser, monkeypatch: pytest.MonkeyPat
     assert len(o.rows("SELECT id FROM einvoice WHERE id = :i", i=inv["id"])) == 1
     data = attention(o)
     assert codes_of(data, inv["id"]) == [] and data["count"] == 0
+
+
+def test_send_failed_next_step_matches_action(
+    einv_owner: EinvUser, monkeypatch: pytest.MonkeyPatch
+):
+    """只有真的能按『重試』時下一步才這樣寫（M-1）：送出結果不確定、正在查詢的不帶動作並說明會先
+    查詢；暫停中的不列（恢復後才會送出，列在暫停送出那一項）。"""
+    o = einv_owner
+    o.login()
+    o.ready_einvoice()
+
+    def down(self: SimulatedProvider, req: IssueRequest) -> IssueResult:
+        raise ProviderError("retryable", "SIM_DOWN", "加值中心暫時無法連線")
+
+    monkeypatch.setattr(SimulatedProvider, "issue", down)
+    _shipment, rid = o.sell()
+    o.run_jobs()
+    inv = o.invoice_of(rid)
+    [item] = [i for i in attention(o)["items"] if i["code"] == "send_failed"]
+    assert item["actions"] == {"retry_issue": True}
+    with o.engine.begin() as conn:
+        conn.execute(
+            text("UPDATE einvoice SET status = 'issuing', needs_query = true WHERE id = :i"),
+            {"i": inv["id"]},
+        )
+    [item] = [i for i in attention(o)["items"] if i["code"] == "send_failed"]
+    assert item["actions"] == {}
+    assert "按『重試』" not in item["next_step"]
+    assert item["next_step"].startswith("上一次送出沒有確定結果，系統會先向加值中心查詢")
+    with o.engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE einvoice SET status = 'queued', needs_query = false, "
+                "held_reason = 'suspended' WHERE id = :i"
+            ),
+            {"i": inv["id"]},
+        )
+    assert "send_failed" not in codes_of(attention(o), inv["id"])
 
 
 def test_send_failed_retry_permission(

@@ -168,7 +168,7 @@ commands.register_production(
     ),
     # Task 7
     Command("einvoice.issue_manual", ISSUE, "create", label="手動開立發票"),
-    Command("einvoice.retry", ISSUE, "transition", label="重新送出發票"),
+    Command(manual.RETRY_ACTION, ISSUE, "transition", label="重新送出發票"),
     Command("einvoice.fix_rejected", ISSUE, "update", label="修正被退回的發票"),
     Command("einvoice.draft.issue", ISSUE, "transition", label="確認開立彙總發票"),
     Command(
@@ -612,7 +612,7 @@ def retry_allowance_void(
     return str(row.id)
 
 
-_add("/invoices/{rid}/retry", "einvoice.retry", retry_invoice)
+_add("/invoices/{rid}/retry", manual.RETRY_ACTION, retry_invoice)
 _add("/invoices/{rid}/retry-void", voiding.RETRY_ACTION, retry_void)
 _add("/allowances/{rid}/retry-void", allowances.RETRY_VOID_ACTION, retry_allowance_void)
 _add("/invoices/{rid}", "einvoice.fix_rejected", fix_rejected, method="PATCH")

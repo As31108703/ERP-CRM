@@ -61,3 +61,15 @@ def test_consignment_cvs_is_picked_up():
 def test_channel_order_delivered_label(data: Any, expected: str):
     assert unified.status_label("delivered", data) == expected
     assert unified.status_label("shipped", data) == "已出貨"
+
+
+def test_pickup_rule_shared_with_consignment_service():
+    """建立託運單時的服務種類與訂單用詞共用 `unified.is_pickup`（M-3）：品牌對不上（carrier 為
+    None）的超商訂單，託運單也是取貨，同一條時間軸不會一邊「已取貨」一邊「已送達」。"""
+    cvs_no_brand = {"fulfillment": {"kind": "seller_cvs", "carrier": None}}
+    assert unified.is_pickup(cvs_no_brand, "other")
+    assert unified.status_label("delivered", cvs_no_brand) == "已取貨"
+    home = {"fulfillment": {"kind": "seller_home", "carrier": "tcat"}}
+    assert not unified.is_pickup(home, "tcat")
+    # 託運單實際走超商物流時，即使訂單沒寫也算取貨
+    assert unified.is_pickup(home, "cvs_711")

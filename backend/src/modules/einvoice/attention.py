@@ -11,9 +11,11 @@
 - `duplicate_number`：加值中心回傳的號碼已用在另一張發票。
 - `send_failed`：還沒開出、送出失敗過（`last_error_code` 有值）：**第一次失敗就列**（SP6 使用者
   決定，原本要失敗 4 次以上）。第一次「送出加值中心失敗：{錯誤}」，之後「已經送出 {n} 次仍然
-  失敗：{錯誤}」；下一步「系統會自動重試，你也可以按『重試』立刻重新送出」。可以重新送出時
-  （`manual.may_retry`）帶動作 `retry_issue`（`einvoice.retry`，新的世代重新排入；上一次可能
-  已開出時先查詢，不會重複開立）。
+  失敗：{錯誤}」。可以重新送出時（`manual.may_retry`）下一步「系統會自動重試，你也可以按『重試』
+  立刻重新送出」並帶動作 `retry_issue`（`einvoice.retry`，新的世代重新排入；上一次可能已開出時
+  先查詢，不會重複開立）；送出結果不確定、正在查詢的（`issuing` + `needs_query`）說明會先查詢、
+  不帶動作。暫停中（`held_reason`）的不列（列在 `held_not_live`，恢復後才會送出）。按了重試之後
+  錯誤會清掉（`manual.retry`），工作執行前不再列出；再失敗時重新出現。
 - `deadline_near`：距離存證期限不到 24 小時、還沒存證；`store_overdue`：過了存證期限仍未存證（
   已開出的：「加值中心還沒把這張發票上傳到財政部，已超過存證期限。請聯絡綠界客服確認」）。
   發票與折讓都看；暫停中（`held_reason`）的發票還沒開立，不看期限（開出時重算）；已確認存證
@@ -121,6 +123,9 @@ NEXT_DUPLICATE = "請向加值中心確認這張發票的號碼，確認後按�
 SEND_FAILED_FIRST = "送出加值中心失敗：{message}"
 SEND_FAILED_TITLE = "已經送出 {n} 次仍然失敗：{message}"
 SEND_FAILED_NEXT = "系統會自動重試，你也可以按『重試』立刻重新送出"
+SEND_FAILED_NEXT_QUERY = (
+    "上一次送出沒有確定結果，系統會先向加值中心查詢這張發票有沒有開出，再決定是否重送"
+)
 NEAR_TITLE_UNISSUED = "這張發票還沒開出，距離存證期限不到 24 小時"
 NEAR_NEXT_UNISSUED = "加值中心恢復後系統會自動送出，也可以按『重試』；有錯誤的請先修正"
 NEAR_TITLE_ISSUED = "這張發票距離存證期限不到 24 小時，加值中心還沒確認上傳到財政部"
@@ -300,6 +305,7 @@ def _invoice_anomalies(db: Session, company_id: uuid.UUID, now: datetime) -> lis
                         e.status.in_(_UNISSUED),  # type: ignore[attr-defined]
                         e.number.is_(None),  # type: ignore[union-attr]
                         e.last_error_code.is_not(None),  # type: ignore[union-attr]
+                        e.held_reason.is_(None),  # type: ignore[union-attr]
                     ),
                     and_(
                         e.held_reason.is_(None),  # type: ignore[union-attr]
@@ -325,13 +331,20 @@ def _invoice_anomalies(db: Session, company_id: uuid.UUID, now: datetime) -> lis
                 deadline = inv.store_deadline_at
                 out.append(AttentionItem("rejected", *base, message, NEXT_REJECTED, deadline))
         unissued = inv.number is None
-        if inv.status in _UNISSUED and unissued and inv.last_error_code is not None:
+        if (
+            inv.status in _UNISSUED
+            and unissued
+            and inv.last_error_code is not None
+            and inv.held_reason is None
+        ):
             template = SEND_FAILED_TITLE if inv.attempts > 1 else SEND_FAILED_FIRST
             title = template.format(n=inv.attempts, message=message or "加值中心沒有回應")
-            actions = ("retry_issue",) if manual.may_retry(inv) else ()
-            out.append(
-                AttentionItem("send_failed", *base, title, SEND_FAILED_NEXT, None, actions=actions)
-            )
+            # 只有真的能按『重試』時才這樣寫；正在查詢上一次結果的說明會先查詢
+            if manual.may_retry(inv):
+                step, actions = SEND_FAILED_NEXT, ("retry_issue",)
+            else:
+                step, actions = SEND_FAILED_NEXT_QUERY, ()
+            out.append(AttentionItem("send_failed", *base, title, step, None, actions=actions))
         if str(inv.id) in stuck:
             out.append(AttentionItem("needs_manual_check", *base, MANUAL_TITLE, MANUAL_NEXT, None))
         if inv.held_reason is None and inv.stored_at is None:
