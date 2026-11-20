@@ -9,8 +9,10 @@ import uuid
 from datetime import date
 
 from sqlalchemy import text
+from sqlmodel import Session
 
 from src.core import clock
+from src.modules.erp.accounting.closing import checks
 from src.modules.erp.accounting.posting import consumer as posting_consumer
 from tests.erp.accounting.helpers import consume_all, emit_test_event, posting_logs
 from tests.erp.einvoice.helpers import EINV, EinvUser
@@ -366,8 +368,15 @@ def test_reversal_after_opening_of_pre_opening_original(einv_owner: EinvUser):
     [issued] = posting_logs(o.engine, first)
     [voided] = posting_logs(o.engine, second)
     assert issued["status"] == voided["status"] == "skipped"
+    assert (issued["code"], voided["code"]) == ("before_opening", "original_before_opening")
     assert "調整傳票" in voided["message"]
     assert o.posting_pending() == []
+    # 月結第 1 步：不擋結帳的提醒（後端文字）
+    period = clock.utcnow().astimezone(clock.TAIPEI).strftime("%Y%m")
+    with Session(o.engine) as db:
+        found = checks.documents(db, o.company_id, period)
+    [reminder] = [r for r in found.required if "開帳日之前" in r.text]
+    assert reminder.required is False and "調整傳票" in reminder.text
 
 
 def test_allowance_waits_for_its_invoice_voucher(einv_owner: EinvUser):
@@ -487,3 +496,68 @@ def test_manual_notes_empty_without_accounting(einv_owner: EinvUser):
             {"c": company},
         )
     assert o.ok(o.get(f"{EINV}/manual-notes"))["notes"] == []
+
+
+def test_opening_moved_later_then_earlier_posts_again(einv_owner: EinvUser):
+    """開帳日先改晚（發票記為開帳日之前、不需要入帳），再改早：這些發票改回入帳失敗
+    （`opening_moved`），可以重新入帳；作廢要等原發票先入帳，補傳票的工作依序處理。"""
+    o = einv_owner
+    o.ready_einvoice()
+    _customer(o)
+    o.set_opening("2027-01-01")
+    first = _issue(o)
+    second = _issue(o)
+    res = o.void_invoice(second, {"reason": "開錯", "buyer_contacted": True})
+    assert res.status_code == 200, res.text
+    o.run_jobs()
+    _post(o)
+    assert {log["status"] for log in posting_logs(o.engine)} == {"skipped"}
+    assert {log["code"] for log in posting_logs(o.engine)} == {"before_opening"}
+
+    o.set_opening("2026-11-01")
+    logs = posting_logs(o.engine)
+    assert {(log["status"], log["code"]) for log in logs} == {("failed", "opening_moved")}
+    assert len(o.posting_pending()) == 3
+    # 作廢先重新入帳：原發票還沒入帳，409，作廢仍在待處理
+    void_event = _log(o, "invoice.voided")["event_id"]
+    res = o.post("/api/v1/accounting/posting/retry", {"event_id": void_event})
+    assert res.status_code == 409
+    assert res.json()["error"]["code"] == "original_not_posted"
+    assert _log(o, "invoice.voided")["status"] == "failed"
+    # 第一張發票重新入帳
+    res = o.post(
+        "/api/v1/accounting/posting/retry", {"event_id": _log(o, "invoice.issued", 0)["event_id"]}
+    )
+    assert res.status_code == 200, res.text
+    assert _log(o, "invoice.issued", 0)["status"] == "posted"
+    # 其他的由補傳票的工作依事件順序處理：第二張發票入帳後作廢沖回
+    assert run_due_once(o.engine, o.app_settings, kind=posting_consumer.BACKFILL) == 1
+    _post(o)
+    second_log = _log(o, "invoice.issued", 1)
+    void_log = _log(o, "invoice.voided")
+    assert (second_log["status"], void_log["status"]) == ("posted", "posted")
+    reversal = o.voucher(str(void_log["voucher_id"]))
+    assert reversal["reverses"]["id"] == str(second_log["voucher_id"])
+    assert o.posting_pending() == []
+    assert first != second
+
+
+def test_opening_moved_later_voids_manual_completion_draft(einv_owner: EinvUser):
+    """入帳失敗、已經手動完成成草稿的事件，開帳日改到它之後：草稿一併作廢，不擋月結。"""
+    o = einv_owner
+    o.ready_einvoice()
+    _issue(o)
+    _post(o)
+    log = _log(o, "invoice.issued")
+    res = o.post("/api/v1/accounting/posting/complete-manually", {"event_id": log["event_id"]})
+    assert res.status_code == 200, res.text
+    draft_id = res.json()["result"]
+    assert o.voucher(draft_id)["status"] == "draft"
+    o.set_opening("2027-01-01")
+    assert _log(o, "invoice.issued")["status"] == "skipped"
+    assert o.voucher(draft_id)["status"] == "voided"
+    [row] = o.rows(
+        "SELECT count(*) AS n FROM acc_voucher WHERE company_id = :c AND status = 'draft'",
+        c=o.company_id,
+    )
+    assert row["n"] == 0

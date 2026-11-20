@@ -23,11 +23,14 @@ payload**、`on_behalf_of_account_id=None` 重試一次，以純系統身分入�
 再讀一次公司所有的事件，經過同一個 `engine.post_event` 補上傳票（每筆記在單據當天；已入帳或
 不需要入帳的事件直接略過，同一把收據 key，重複處理不會重複入帳）。退回游標不在啟用命令的
 交易裡做：讀取方處理事件時先鎖游標、再進命令管線鎖公司列，啟用命令已持有公司列鎖，在命令裡
-等游標鎖會互相等待。工作還沒執行完（`queued|running|failed`）時，讀取方對這家公司暫停
-（`events.Paused`，不推進游標），所以啟用之後的新事件不會比它們的原單據先入帳。
+等游標鎖會互相等待。最近一筆工作還沒完成（`queued|running|failed|dead`）時，讀取方對這家公司
+暫停（`events.Paused`，不推進游標），所以啟用之後的新事件不會比它們的原單據先入帳。工作放棄
+（`dead`）時入帳待處理與月結第 1 步顯示問題，命令 `posting.backfill_retry`（「重新補傳票」）
+再排一次。開帳日改早、因開帳日而不需要入帳的事件要重新處理時也排入同一個工作。
 """
 
 import uuid
+from datetime import datetime
 from typing import Any
 
 from loguru import logger
@@ -61,8 +64,21 @@ commands.register_production(
 )
 
 
-def key_of(event_id: int) -> str:
-    return f"posting:{event_id}"
+def key_of(event_id: int, generation: int | None = None) -> str:
+    """系統身分的收據 key。開帳日改早、要重新處理的事件（`opening_moved`）帶入帳紀錄的
+    `row_version`，否則上一次（記為不需要入帳）的收據會讓命令不再執行。"""
+    return f"posting:{event_id}" if generation is None else f"posting:{event_id}:{generation}"
+
+
+_REOPENED = text(
+    "SELECT row_version FROM acc_posting_log"
+    " WHERE event_id = :e AND status = 'failed' AND code = :code"
+)
+
+
+def _generation(db: Session, event: BusinessEventRow) -> int | None:
+    value = db.execute(_REOPENED, {"e": event.id, "code": engine.CODE_OPENING_MOVED}).scalar()
+    return int(value) if isinstance(value, int) else None
 
 
 def post_event_command(ctx: CommandContext, payload: dict[str, Any]) -> str | None:
@@ -81,14 +97,58 @@ def _accounting_enabled(db: Session, company_id: uuid.UUID) -> bool:
     return isinstance(modules, list) and MODULE in modules
 
 
-_BACKFILL_PENDING = text(
-    "SELECT 1 FROM bg_job WHERE kind = :k AND company_id = :c"
-    " AND status IN ('queued', 'running', 'failed') LIMIT 1"
+_BACKFILL_STATUS = text(
+    "SELECT status FROM bg_job WHERE kind = :k AND company_id = :c ORDER BY id DESC LIMIT 1"
 )
+DEAD = "dead"
+BACKFILL_DEAD_MESSAGE = (
+    "補上傳票的背景工作沒有完成，系統暫停這家公司的自動入帳。請按「重新補傳票」；"
+    "一直失敗請聯絡系統管理員"
+)
+BACKFILL_DEAD_SHORT = "補上傳票的背景工作沒有完成，自動入帳暫停中"
+
+
+def backfill_status(db: Session, company_id: uuid.UUID) -> str | None:
+    """這家公司最近一筆補傳票工作的狀態；沒有（或已完成、完成紀錄已清掉）時 None。"""
+    value = db.execute(_BACKFILL_STATUS, {"k": BACKFILL, "c": company_id}).scalar()
+    return value if isinstance(value, str) and value != "done" else None
 
 
 def _backfill_pending(db: Session, company_id: uuid.UUID) -> bool:
-    return db.execute(_BACKFILL_PENDING, {"k": BACKFILL, "c": company_id}).first() is not None
+    # 最近一筆補傳票的工作還沒完成（含已放棄的 `dead`：不悄悄跳過補傳票，改由入帳待處理與月結
+    # 顯示問題、按「重新補傳票」再排一次）
+    return backfill_status(db, company_id) is not None
+
+
+def enqueue_backfill(db: Session, company_id: uuid.UUID, now: datetime) -> None:
+    """排入補傳票的工作（在呼叫端的交易內）。"""
+    jobs.insert_job(
+        db,
+        BACKFILL,
+        {},
+        company_id=company_id,
+        dedup_key=f"{BACKFILL}:{now.isoformat()}",
+        now=now,
+    )
+
+
+RETRY_BACKFILL = "posting.backfill_retry"
+commands.register_production(
+    MODULE,
+    Command(RETRY_BACKFILL, "accounting:write", "transition", label="重新補傳票"),
+)
+
+
+def retry_backfill(ctx: CommandContext, _payload: dict[str, Any]) -> str:
+    """命令 `posting.backfill_retry`：最近一筆補傳票的工作已放棄（`dead`）時再排一次；
+    其他情況 409 `backfill_not_failed`。"""
+    company_id = ctx.require_workspace().id
+    if backfill_status(ctx.db, company_id) != DEAD:
+        raise Problem(
+            409, "backfill_not_failed", "補上傳票的工作沒有失敗，不需要重新執行；請重新整理"
+        )
+    enqueue_backfill(ctx.db, company_id, ctx.now)
+    return str(company_id)
 
 
 def handle(db: Session, event: BusinessEventRow, settings: Settings) -> None:
@@ -99,6 +159,7 @@ def handle(db: Session, event: BusinessEventRow, settings: Settings) -> None:
     # 先於作廢、折讓入帳）；不記失敗、下一輪再試
     if _backfill_pending(db, event.company_id):
         raise events.Paused()
+    key = key_of(event.id, _generation(db, event))
     actor = event.actor_account_id
     payload = {
         "event_id": event.id,
@@ -113,7 +174,7 @@ def handle(db: Session, event: BusinessEventRow, settings: Settings) -> None:
             action=ACTION,
             handler=post_event_command,
             payload=payload,
-            key=key_of(event.id),
+            key=key,
             on_behalf_of_account_id=on_behalf,
         )
 

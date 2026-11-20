@@ -18,8 +18,9 @@
 - 自動入帳的事件讀取方 `accounting.posting`（`posting.consumer.handle`，`with_settings=True`）：
   子專案 2 的業務事件 → 自動傳票（週期工作 `events.consume:accounting.posting`）。
 - 模組 `accounting` 的 ModuleSpec 在 `erp.modules` 登錄（與其他正式版模組相同）。
-- 開帳日變更的掛鉤（`erp.common.settings.register_opening_changed`）：開帳日之前入帳失敗的事件
-  改為不需要入帳（`posting.engine.skip_before_opening`）。
+- 開帳日變更的掛鉤（`erp.common.settings.register_opening_changed`）：改晚時開帳日之前入帳失敗
+  的事件改為不需要入帳（`posting.engine.skip_before_opening`）；改早時因開帳日而不需要入帳、現在在
+  開帳日之後的事件改回入帳失敗（`reopen_after_opening`）並排入補傳票的工作。
 - 建立公司之後才啟用會計（`company.hooks.register_enable`，SP6 使用者決定 (c)）：
   - **規則**：會計從公司唯一的開帳日（`erp_company_setting.opening_date`，同時是庫存、成本與搬遷
     精靈的開帳日）開始記帳。開帳日以來的業務事件全部經同一個入帳讀取方補上傳票（記在單據當天，
@@ -54,7 +55,7 @@ from src.modules.erp.common.settings import opening_date, register_opening_chang
 from src.modules.erp.costing import hooks as costing_hooks
 from src.modules.erp.inventory import opening as inventory_opening
 from src.modules.migration import state as migration_state
-from src.platform import events, jobs
+from src.platform import events
 from src.platform.context import CommandContext, WorkspaceRow
 
 MODULE = "accounting"
@@ -78,14 +79,7 @@ MIGRATION_PATH = "/erp/migration"
 def _on_enabled(db: Session, company: WorkspaceRow, now: datetime) -> None:
     if db.get(settings.AccSettingRow, company.id) is None:
         _on_company_created(db, company, now)
-    jobs.insert_job(
-        db,
-        posting_consumer.BACKFILL,
-        {},
-        company_id=company.id,
-        dedup_key=f"{posting_consumer.BACKFILL}:{now.isoformat()}",
-        now=now,
-    )
+    posting_consumer.enqueue_backfill(db, company.id, now)
 
 
 def _enable_notice(db: Session, company_id: uuid.UUID) -> str:
@@ -144,8 +138,19 @@ costing_hooks.set_locked_contact(api.reopen_contact)
 costing_hooks.set_conversion_costs(api.conversion_costs)
 # 開帳傳票已過帳或選了「沒有期初餘額」時，庫存期初開帳單不能過帳或作廢（庫存不 import 會計）
 inventory_opening.register_value_guard(opening_service.guard_inventory_opening)
+
+
 # 開帳日改晚：開帳日之前入帳失敗的事件改為不需要入帳（由期初餘額涵蓋，不擋月結）
-register_opening_changed(lambda ctx, day: posting_engine.skip_before_opening(ctx, day))
+def _on_opening_changed(ctx: CommandContext, day: date) -> None:
+    """開帳日改了：改晚時開帳日之前入帳失敗的事件改為不需要入帳；改早時因開帳日而不需要入帳、
+    現在在開帳日之後的事件改回入帳失敗，並排入補傳票的工作依事件順序重新處理。"""
+    posting_engine.skip_before_opening(ctx, day)
+    reopened = posting_engine.reopen_after_opening(ctx, day)
+    if reopened and MODULE in ctx.require_workspace().modules:
+        posting_consumer.enqueue_backfill(ctx.db, ctx.require_workspace().id, ctx.now)
+
+
+register_opening_changed(_on_opening_changed)
 events.register_consumer(posting_consumer.NAME, posting_consumer.handle, with_settings=True)
 
 if not coa_service.ledger_registered():

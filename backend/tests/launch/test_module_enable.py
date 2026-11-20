@@ -234,3 +234,61 @@ def test_enable_rules_permission_and_plan(boss: AccUser, erp_app: TestClient, pr
     assert (item["can_enable"], item["reason"]) == (False, "只有老闆可以啟用模組")
     assert error(_enable(clerk, "accounting")) == (403, "permission_denied")
     assert "accounting" not in boss.view()["modules"]
+
+
+def test_dead_backfill_is_visible_and_can_be_retried(boss: AccUser, erp_app: TestClient):
+    """補傳票的工作放棄（dead）：讀取方繼續暫停，入帳待處理與月結顯示問題，按「重新補傳票」再排一次。"""
+    from sqlmodel import Session
+
+    from src.modules.erp.accounting.closing import checks
+
+    settings = erp_app.app.state.settings
+    boss.set_opening("2026-10-01")
+    customer = boss.create_customer("好客商行")
+    order = str(uuid.uuid4())
+    event_id = emit_test_event(
+        boss.engine,
+        settings,
+        boss.company_id,
+        "sales.deposit_invoiced",
+        {
+            "order_id": order,
+            "customer_id": customer,
+            "request_id": 1,
+            "invoice_no": "AB12345678",
+            "invoice_date": "2026-10-15",
+            "net": 1000,
+            "tax": 50,
+            "total": 1050,
+        },
+        doc=("sal_order", order, "SO-202610-0001"),
+        occurred_on=date(2026, 10, 15),
+    )
+    consume_all(boss.engine, settings)
+    assert _enable(boss, "accounting").status_code == 200
+    with boss.engine.begin() as conn:
+        conn.execute(
+            text("UPDATE bg_job SET status = 'dead', attempts = max_attempts WHERE kind = :k"),
+            {"k": posting_consumer.BACKFILL},
+        )
+    consume_all(boss.engine, settings)
+    assert posting_logs(boss.engine) == []
+    pending = boss.ok(boss.get("/api/v1/accounting/posting/pending"))
+    [notice] = pending["notices"]
+    assert notice["code"] == "backfill_dead"
+    assert notice["actions"] == [{"verb": "backfill_retry", "label": "重新補傳票"}]
+    with Session(boss.engine) as db:
+        found = checks.documents(db, boss.company_id, "202610")
+    assert any(r.required and "補上傳票" in r.text for r in found.required)
+
+    res = boss.post("/api/v1/accounting/posting/backfill-retry", {})
+    assert res.status_code == 200, res.text
+    assert error(boss.post("/api/v1/accounting/posting/backfill-retry", {})) == (
+        409,
+        "backfill_not_failed",
+    )
+    assert run_due_once(boss.engine, settings, kind=posting_consumer.BACKFILL) == 1
+    consume_all(boss.engine, settings)
+    [log] = posting_logs(boss.engine, event_id)
+    assert log["status"] == "posted"
+    assert boss.ok(boss.get("/api/v1/accounting/posting/pending"))["notices"] == []

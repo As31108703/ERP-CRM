@@ -161,9 +161,11 @@ class NotPosted(Exception):  # noqa: N818  （不是錯誤：這筆事件不需�
     """規則判斷這筆事件不需要傳票（例如不是手動開立的發票）：engine 記為 `skipped`，
     `message` 是入帳紀錄的白話說明。"""
 
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, code: str | None = None) -> None:
         super().__init__(message)
         self.message = message
+        # 入帳紀錄的代碼（例如 `invoice_skipped`：原發票沒有傳票，開帳日改早時要重新處理）
+        self.code = code
 
 
 # --- 共用 -------------------------------------------------------------------------------------
@@ -662,7 +664,7 @@ def _require_invoice_posted(inp: RuleInput, number: str | None) -> None:
     if status == "posted":
         return
     if status in ("skipped", "handled", None):
-        raise NotPosted(ALLOWANCE_INVOICE_SKIPPED)
+        raise NotPosted(ALLOWANCE_INVOICE_SKIPPED, "invoice_skipped")
     no = f" {number}" if number else ""
     raise Problem(
         409,
