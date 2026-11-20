@@ -210,7 +210,7 @@ curl http://localhost:8080/api/health
 
 連接埠：前端 8080 對所有網路介面開放；後端 API 8000 與 PostgreSQL 5436 只綁 `127.0.0.1`，供本機除錯與測試使用，區網其他機器連不到，對外一律經由前端的 nginx。前端埠被占用時，在 `.env` 設定 `FRONTEND_PORT=18080` 之類的值後重新 `docker compose up -d`，再改開 `http://localhost:18080`；其他連接埠請修改 `docker-compose.yaml` 的 `ports`。
 
-要在前面再加一層 HTTPS 反向代理時，請讓它設定 `X-Forwarded-Proto` 與 `X-Forwarded-Host`。前端 nginx 會原樣轉給後端（標頭不存在時才用自己的 scheme 與 Host），後端據此比對寫入請求的 Origin，並在 https 下替 cookie 加上 `Secure`。前端頁面另帶 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY` 與 `Content-Security-Policy: frame-ancestors 'none'`。
+要在前面再加一層 HTTPS 反向代理時，請讓它設定 `X-Forwarded-For`、`X-Forwarded-Proto` 與 `X-Forwarded-Host`，並把它連進前端容器的 IP 或網段設在前端容器的環境變數 `TRUSTED_PROXIES`（逗號分隔；compose 變數 `PROD_TRUSTED_PROXIES`、`SELF_TRUSTED_PROXIES`）。前端 nginx 只採用這些位址送來的標頭：用戶端 IP 取 `X-Forwarded-For` 由右往左第一個不在清單內的位址（登入節流、稽核與平台後台的 IP 白名單都用它），`X-Forwarded-Proto`／`X-Forwarded-Host` 轉給後端比對寫入請求的 Origin，並在 https 下替 cookie 加上 `Secure`。預設空白＝不信任任何一層：標頭一律不採用，用戶端就是連線來源，網址用 nginx 自己的 scheme 與 Host；不接受 `*` 或 `0.0.0.0/0`（`frontend/trusted-proxies.sh`）。**已經在 HTTPS 反向代理後面執行的部署，升級到這一版時要設定 `TRUSTED_PROXIES`，否則寫入請求的 Origin 比對與 `Secure` cookie 會以 http 判斷。**前端頁面另帶 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY` 與 `Content-Security-Policy: frame-ancestors 'none'`。
 
 ## 環境變數
 
@@ -315,12 +315,13 @@ PostgreSQL 只在 `./data/postgres` 第一次建立時設定密碼，之後一�
 
 綠界（電子發票與物流）、momo、PChome 的特店編號、帳號與金鑰都不是環境變數，由老闆在設定精靈輸入，存在資料庫的憑證保管庫（以 `APP__SECRET_KEY` 加密，畫面只顯示末四碼）。`EINVOICE__*` 只設在正式模式的服務（例如 compose 覆寫檔的 `environment`），不要寫進模擬模式也會讀到的根目錄 `.env`。
 
-`docker-compose.production.yaml` 另外讀取兩個 compose 變數（寫在根目錄 `.env`）：
+`docker-compose.production.yaml` 另外讀取這些 compose 變數（寫在根目錄 `.env`）：
 
 | 變數 | 預設值 | 說明 |
 | --- | --- | --- |
 | `PROD_SECRET_KEY` | 無，必填 | 交給 backend-prod 的 `APP__SECRET_KEY`。沒有設定時 compose 會直接報錯 |
 | `FRONTEND_PROD_PORT` | `18081` | 正式模式前端的主機連接埠；`APP__PUBLIC_URL` 也跟著用這個埠 |
+| `PROD_TRUSTED_PROXIES` | 空白 | 前面還有一層反向代理時，列出它連進 frontend-prod 的 IP 或網段（逗號分隔），用戶端 IP 與 https／網址才會正確；不能用 `*`（見上方「HTTPS 反向代理」） |
 
 ### 本機啟動（雲端版＋Mailpit）
 

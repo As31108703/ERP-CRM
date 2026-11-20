@@ -158,6 +158,11 @@ services:
     restart: always
     build:
       context: ./frontend
+    environment:
+      # 前面還有一層反向代理（TLS 終端、負載平衡器）時，列出它連進來的 IP 或網段（逗號分隔），
+      # 用戶端 IP（登入節流、稽核、平台後台的 IP 白名單）與 https／網址才會正確；
+      # 預設空白＝不信任任何一層，不能用 *（frontend/trusted-proxies.sh）
+      TRUSTED_PROXIES: ${PROD_TRUSTED_PROXIES:-}
     depends_on:
       - backend-prod
     networks:

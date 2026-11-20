@@ -11,7 +11,15 @@
   有效的平台管理員時執行，之後由管理員在平台後台邀請）。密碼同樣從標準輸入讀取；印出兩步驟驗證的
   設定網址（只印這一次，不寫進日誌）；
 - `jobs run-once [--kind K]`：執行一筆到期的背景工作（自架版與除錯用，子專案 2 §5.18），
-  印出執行數；兩種模式都可以用，模擬模式只執行宣告 `simulation=True` 的種類。
+  印出執行數；兩種模式都可以用，模擬模式只執行宣告 `simulation=True` 的種類；
+- `upgrade [--yes]`：先備份、確認備份可讀，再套用資料庫更新並驗證（子專案 6 §5.4.3，
+  `src/modules/ops/upgrade.py`）。結束碼：成功 0、失敗 1、前置檢查拒絕 2；
+  `upgrade --mark-restored`：用備份還原後，把失敗的升級紀錄標記為已還原；
+- `verify`：資料驗證（庫存餘額、傳票借貸、稽核與只能新增的 trigger、未套用的 migration），
+  只印代碼與計數；有任何一項不通過時結束碼 1；
+- `license reset-clock`：自架版。伺服器時鐘曾被調到未來又改回來、系統因此以未來的時間判斷授權
+  而唯讀時，把看過的最晚時間重設為現在（寫平台稽核）。只有主機上的維運人員能執行，沒有對應的
+  網頁或 API。
 
 連結的網址開頭是 `APP__PUBLIC_URL`；沒有設定時只印出路徑。
 連結只印到標準輸出給執行的人，不寫進日誌。
@@ -34,6 +42,9 @@ from src.core.problem import Problem
 from src.modules.auth import passwords, service, tokens
 from src.modules.auth.entity import AccountRow
 from src.modules.company import service as company_service
+from src.modules.license import state as license_state
+from src.modules.ops import upgrade as ops_upgrade
+from src.modules.ops import verify as ops_verify
 from src.modules.platform_admin import operators as platform_operators
 from src.platform import audit, jobs
 from src.platform.context import WorkspaceRow
@@ -218,6 +229,37 @@ def _jobs_run_once(args: argparse.Namespace, settings: Settings) -> None:
     print(f"執行了 {count} 筆背景工作")
 
 
+def _upgrade(args: argparse.Namespace, settings: Settings) -> int:
+    if args.mark_restored:
+        return ops_upgrade.mark_restored(settings)
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print("請加上 --yes 確認升級（會先備份資料庫，再套用資料庫更新）", file=sys.stderr)
+            return ops_upgrade.EXIT_REFUSED
+        answer = input("升級前會先備份資料庫，再套用資料庫更新。確定要升級嗎？（y/N）")
+        if answer.strip().casefold() not in ("y", "yes"):
+            print("已取消升級")
+            return ops_upgrade.EXIT_REFUSED
+    return ops_upgrade.run(settings)
+
+
+def _verify(args: argparse.Namespace, settings: Settings) -> int:
+    with session_for(settings) as db:
+        results = ops_verify.run_checks(db)
+    for result in results:
+        print(f"{result.code}：{'通過' if result.ok else '不通過'}（{result.count}）")
+    return 0 if all(r.ok for r in results) else 1
+
+
+def _license_reset_clock(args: argparse.Namespace, settings: Settings) -> None:
+    if settings.app.deployment != "self_hosted":
+        raise CliError("not_available", "license reset-clock 只用於自架版")
+    with session_for(settings) as db:
+        license_state.reset_clock(db)
+        db.commit()
+    print("已把授權看過的最晚時間重設為現在。")
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m src.cli", description="星軌 ERP-CRM 正式模式工具"
@@ -260,6 +302,25 @@ def _parser() -> argparse.ArgumentParser:
     run_once = jobs_sub.add_parser("run-once", help="執行一筆到期的背景工作")
     run_once.add_argument("--kind", default=None, help="只執行這個種類")
     run_once.set_defaults(run=_jobs_run_once, any_mode=True)
+
+    upgrade = sub.add_parser("upgrade", help="先備份再套用資料庫更新並驗證")
+    upgrade.add_argument("--yes", action="store_true", help="不詢問，直接升級")
+    upgrade.add_argument(
+        "--mark-restored",
+        action="store_true",
+        help="已用備份還原：把失敗的升級紀錄標記為已還原",
+    )
+    upgrade.set_defaults(run=_upgrade)
+
+    verify = sub.add_parser("verify", help="資料驗證（只印代碼與計數）")
+    verify.set_defaults(run=_verify)
+
+    license_parser = sub.add_parser("license", help="自架版授權")
+    license_sub = license_parser.add_subparsers(dest="license_command", required=True)
+    reset_clock = license_sub.add_parser(
+        "reset-clock", help="時鐘曾被調到未來又改回來時，把看過的最晚時間重設為現在"
+    )
+    reset_clock.set_defaults(run=_license_reset_clock)
     return parser
 
 
@@ -271,11 +332,12 @@ def main(argv: list[str] | None = None, *, settings: Settings | None = None) -> 
         settings = settings or Settings()
         if settings.app.mode != "production" and not getattr(args, "any_mode", False):
             raise CliError("not_available", "命令列工具只用於正式模式（APP__MODE=production）")
-        args.run(args, settings)
+        result = args.run(args, settings)
     except (CliError, Problem) as exc:
         print(f"錯誤（{exc.code}）：{exc.message}", file=sys.stderr)
         return 1
-    return 0
+    # 大部分子命令成功時不回傳；upgrade、verify 回傳自己的結束碼
+    return result if isinstance(result, int) else 0
 
 
 if __name__ == "__main__":

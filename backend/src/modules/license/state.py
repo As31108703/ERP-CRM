@@ -24,10 +24,11 @@
 筆數、模組與 API 金鑰數取授權內容，`expired` 另外唯讀。
 """
 
+import os
+import stat
 import uuid
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
-from pathlib import Path
 from typing import Any, Literal
 
 from loguru import logger
@@ -39,7 +40,13 @@ from src.core import clock
 from src.core.clock import TAIPEI
 from src.core.problem import Problem
 from src.modules.license.keys import load_keys
-from src.modules.license.payload import LicenseError, LicensePayload, parse, verify
+from src.modules.license.payload import (
+    MAX_TEXT_LENGTH,
+    LicenseError,
+    LicensePayload,
+    parse,
+    verify,
+)
 from src.platform import audit, jobs, limits, platform_audit
 from src.platform.context import CommandContext
 
@@ -160,13 +167,37 @@ def _taipei_date(value: datetime) -> date:
 
 
 def _file_text(settings: Settings) -> str | None:
-    """`APP__LICENSE_FILE` 的內容；沒有設定或讀不到時 None（讀不到等同沒有這份授權）。"""
+    """`APP__LICENSE_FILE` 的內容；沒有設定、讀不到或不是一般檔案（目錄、具名管道、裝置）時
+    None（等同沒有這份授權）。
+
+    每個請求都會讀，所以最多讀 `MAX_TEXT_LENGTH + 1` 位元組：超過的一定不是合格的授權，截斷後
+    的內容驗證不會通過（狀態是 `invalid`），不會把整個大檔讀進記憶體。以 `O_NONBLOCK` 開啟，
+    指到具名管道時不會卡住請求；開啟後以 `fstat` 判斷檔案種類。"""
     path = settings.app.license_file
     if not path:
         return None
     try:
-        return Path(path).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        raw = b""
+        while len(raw) <= MAX_TEXT_LENGTH:
+            chunk = os.read(fd, MAX_TEXT_LENGTH + 1 - len(raw))
+            if not chunk:
+                break
+            raw += chunk
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_TEXT_LENGTH:
+        return raw.decode("utf-8", errors="replace")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
         return None
 
 

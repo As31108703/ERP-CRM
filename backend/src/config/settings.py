@@ -72,6 +72,15 @@ class PlatformConfig(BaseModel):
         return out
 
 
+class BackupConfig(BaseModel):
+    """資料庫備份（子專案 6 §5.4.3、preflight R-36）。`dir`（`APP__BACKUP__DIR`）是備份檔的目錄：
+    自架版升級前的備份寫在這裡（容器內掛 volume）。Task 18 再加上加密與保留天數。"""
+
+    model_config = _HIDE_INPUT
+
+    dir: str = "/backups"
+
+
 class AppConfig(BaseModel):
     model_config = _HIDE_INPUT
 
@@ -113,6 +122,8 @@ class AppConfig(BaseModel):
     # 平台管理後台的網域與 IP 白名單
     # （`APP__PLATFORM__ALLOWED_HOSTS`、`APP__PLATFORM__ALLOWED_CIDRS`）
     platform: PlatformConfig = PlatformConfig()
+    # 備份目錄（`APP__BACKUP__DIR`，預設 /backups）
+    backup: BackupConfig = BackupConfig()
 
     @field_validator("public_url")
     @classmethod
