@@ -516,3 +516,18 @@ export async function retryPending<T>(): Promise<T | null> {
   }
   return send<T>(op);
 }
+
+/**
+ * 內容含個資的寫入與讀取（SP6 Task 22：個資請求的查找鍵、停止利用、顯示完整個資）：帶 csrf、冪等鍵與
+ * 公司，與 `mutate` 相同，但**不存成 pending**（sessionStorage 不留下查找鍵或當事人資料），也不動到
+ * 其他操作的 pending。結果不明時請使用者再按一次（查找是讀取；匯出會另產生一份；停止利用重做也一樣）。
+ */
+export function mutateTransient<T>(method: MutateMethod, path: string, body: unknown): Promise<T> {
+  const op: PendingOperation = { key: newKey(), method, path, body, version: session.version };
+  if (mode === "production") {
+    if (companyId) op.companyId = companyId;
+    if (accountId) op.accountId = accountId;
+    if (sessionId) op.sessionId = sessionId;
+  }
+  return sendWithCsrfRefresh<T>(op);
+}

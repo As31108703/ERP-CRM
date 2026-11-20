@@ -9,6 +9,9 @@ import type { FormField } from "../../ui/FormDialog.vue";
 import { COMPANY_API, usePermissions } from "../company/production";
 import PageHead from "../shared/PageHead.vue";
 import CustomerProfileSection from "./CustomerProfileSection.vue";
+import MaskedValue from "../../ui/MaskedValue.vue";
+import ListExportButton from "../shared/production/ListExportButton.vue";
+import { isMasked } from "../privacy/production/privacyApi";
 import { CRM_COLLECTIONS, type CrmCollection } from "./fields";
 
 /**
@@ -41,6 +44,8 @@ const values = reactive<Record<string, string>>({});
 const formEl = ref<HTMLElement | null>(null);
 
 const spec = computed(() => CRM_COLLECTIONS[collection.value]);
+/** 「顯示」完整電話的目標種類（後端 `pii.reveal` 登記的客戶與聯絡人）。 */
+const revealKind = computed(() => (collection.value === "customers" ? "customer" : "contact"));
 const writable = computed(() => can("crm:write"));
 const formOpen = computed(() => creating.value || editing.value !== null);
 const formFields = computed<FormField[]>(() =>
@@ -260,6 +265,7 @@ async function refresh(): Promise<void> {
         <input v-model="showArchived" type="checkbox" data-testid="crm-show-archived" />
         顯示已封存
       </label>
+      <ListExportButton v-if="collection === 'customers'" url="/api/v1/crm/customers/export" filename="客戶.csv" />
     </div>
 
     <div v-if="stale" class="ppage__error crm__stale" role="alert" data-testid="crm-stale">
@@ -305,7 +311,9 @@ async function refresh(): Promise<void> {
             </span>
             <span class="ppage__meta">
               <template v-if="collection === 'contacts' && customerName(r.customer_id)">{{ customerName(r.customer_id) }} · </template>
-              {{ [r.phone, r.email].filter(Boolean).join(" · ") || "尚未填寫聯絡方式" }}
+              <MaskedValue v-if="r.phone" :value="r.phone" :target-kind="revealKind" :target-id="r.id" field="phone" :masked="isMasked(r, 'phone')" label="電話" />
+              <template v-if="r.phone && r.email"> · </template>{{ r.email ?? "" }}
+              <template v-if="!r.phone && !r.email">尚未填寫聯絡方式</template>
             </span>
             <span v-if="r.notes" class="ppage__meta">{{ r.notes }}</span>
             <span class="ppage__meta">最後更新 {{ formatDateTime(r.updated_at) }}</span>

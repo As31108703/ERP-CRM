@@ -3,6 +3,7 @@ import { computed } from "vue";
 import { RouterLink, useRoute } from "vue-router";
 import type { LimitsWarning } from "../api/types";
 import { useAuthStore } from "../stores/auth";
+import { useLicenseStore } from "../stores/license";
 import { useLimitsStore } from "../stores/limits";
 import { useWorkspaceStore } from "../stores/workspace";
 
@@ -21,7 +22,9 @@ const route = useRoute();
 
 const data = computed(() => (auth.isProduction && !auth.isSupport ? limits.data : null));
 const readOnly = computed(() => data.value?.write_allowed === false);
-const message = computed(() => (readOnly.value ? limits.readOnlyMessage : (data.value?.message ?? null)));
+// 自架版的授權到期提示由授權色帶負責（只給該看的人，寬限期用紅色），這裡不重複顯示
+const license = useLicenseStore();
+const message = computed(() => (readOnly.value ? limits.readOnlyMessage : license.ownsNotice ? null : (data.value?.message ?? null)));
 const daysLeft = computed(() => {
   const d = data.value;
   return d && readOnly.value && d.read_only_reason === "cancelled" && typeof d.days_left === "number" ? d.days_left : null;

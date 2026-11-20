@@ -1,8 +1,9 @@
 """「系統授權」的 HTTP（細部設計 §5.4.1），只在自架版正式模式掛上（雲端版 404）。
 
-- `GET /api/v1/license`（任何成員，`company:read`）→ `{state, licensee_name, licensee_tax_id, plan,
-  expires_at, updates_until, days_left, clock_skew, message, footer}`；沒有可用的授權時授權欄位與
-  `footer` 是 null。`footer` 是每個畫面頁尾的「授權給：…」。
+- `GET /api/v1/license`（任何成員，`company:read`）→ `{state, state_label, licensee_name,
+  licensee_tax_id, plan, expires_at, updates_until, days_left, clock_skew, message, footer,
+  remind}`；沒有可用的授權時授權欄位與 `footer` 是 null。`footer` 是每個畫面頁尾的
+  「授權給：…」。`remind`：目前的人是老闆或會計（到期前 30 天起看得到剩餘天數提示）。
 - `POST /api/v1/license/upload {text}`（命令 `license.upload`，`license:manage`，唯讀時也可以
   執行）：
   驗證失敗 422 `license_invalid`（`detail.code` 是 `format`｜`key_unknown`｜`signature`）；統一編號
@@ -15,7 +16,7 @@ from fastapi import APIRouter, Depends, Request
 
 from src.core.problem import ensure
 from src.modules.license import state
-from src.platform import commands
+from src.platform import commands, permissions
 from src.platform.commands import Command
 from src.platform.context import CommandContext
 from src.platform.pipeline import (
@@ -41,9 +42,15 @@ commands.register_production(
 router = APIRouter(prefix="/api/v1/license")
 
 
+# 到期前的剩餘天數提示（`warning`）給老闆與會計看（細部設計 §5.4.1）；過期（`grace`）每個人都看到
+REMIND_ROLES = frozenset({permissions.OWNER, permissions.ACCOUNTANT})
+
+
 @router.get("")
 def read_license(ctx: CommandContext = Depends(company_read(READ_PERMISSION))) -> dict[str, Any]:
-    return state.status_out(state.evaluate(ctx.db, ctx.settings, ctx.now))
+    out = state.status_out(state.evaluate(ctx.db, ctx.settings, ctx.now))
+    out["remind"] = bool(ctx.roles & REMIND_ROLES)
+    return out
 
 
 @router.post("/upload")

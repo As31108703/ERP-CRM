@@ -88,6 +88,8 @@ export interface DocConfig {
   lineDefaults?: Record<string, unknown>;
   /** 只能由其他單據轉出（退回單），清單頁不提供「新增」。 */
   noCreate?: boolean;
+  /** 清單頁的「匯出 CSV」（SP6 Task 20 的清單匯出，例如訂單）；沒有設定時不顯示。 */
+  listExport?: { url: string; filename: string };
   /** 新單據的建立內容（預設：表頭欄位加明細）。 */
   buildCreate?: (header: Record<string, unknown>, lines: Record<string, unknown>[]) => Record<string, unknown>;
   /** 後端 `create_actions` 的單據種類 → 建立方式（POST 目標與頁面）；按鈕文字取自後端。沒登記的種類顯示為停用按鈕。 */

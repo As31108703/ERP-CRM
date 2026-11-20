@@ -10,6 +10,7 @@ import PageHead from "../PageHead.vue";
 import DocList from "./DocList.vue";
 import DocPage from "./DocPage.vue";
 import ItemPicker from "./ItemPicker.vue";
+import ListExportButton from "./ListExportButton.vue";
 import LineEditor from "./LineEditor.vue";
 import PartyPicker from "./PartyPicker.vue";
 import VoidPanel from "./VoidPanel.vue";
@@ -595,6 +596,7 @@ defineExpose({ runVerb: doRun, patchDoc: doPatch, reload });
     <template v-if="!docId">
       <PageHead code="DOC" :title="cfg.title" :lead="lead ?? ''">
         <RouterLink v-if="canWrite && !cfg.noCreate" :to="`${cfg.path}/new`" class="btn btn--primary" data-testid="doc-create">新增{{ cfg.title }}</RouterLink>
+        <ListExportButton v-if="cfg.listExport" :url="cfg.listExport.url" :filename="cfg.listExport.filename" />
       </PageHead>
       <section class="ppage__section">
         <DocList :base="cfg.base" :kind="cfg.kind" />

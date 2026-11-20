@@ -62,6 +62,9 @@ const productionGroups = computed<NavGroup[]>(() => {
     if (auth.isCloud && perms.has("billing:manage") && (view.nav_features ?? []).includes("billing")) items.push({ key: "billing", label: "方案與帳單", to: "/company/billing", icon: "wallets", testid: "billing-nav" });
     if (!auth.isCloud && perms.has("company:export")) items.push({ key: "export", label: "完整資料匯出包", to: "/company/export", icon: "reports", testid: "export-nav" });
     if (auth.isCloud && perms.has("support:grant")) items.push({ key: "support", label: "支援授權", to: "/company/support", icon: "members", testid: "support-nav" });
+    // SP6 Task 22：系統授權（自架版、老闆）與個資請求（老闆與會計）
+    if (auth.deployment === "self_hosted" && perms.has("license:manage")) items.push({ key: "license", label: "系統授權", to: "/company/license", icon: "settings", testid: "license-nav" });
+    if (perms.has("privacy:manage")) items.push({ key: "privacy", label: "個資請求", to: "/company/privacy", icon: "audit", testid: "privacy-nav" });
     groups.push({ title: view.company.name || "公司", code: "CO", items });
   }
   if (auth.activeCompanyId && view) {

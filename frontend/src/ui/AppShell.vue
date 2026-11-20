@@ -11,6 +11,10 @@ import GuideBar from "./GuideBar.vue";
 import NavRail from "./NavRail.vue";
 import ReadOnlyBand from "./ReadOnlyBand.vue";
 import SupportBand from "./SupportBand.vue";
+// SP6 Task 22：自架版的授權提示與頁尾
+import LicenseBand from "./LicenseBand.vue";
+import LicenseFooter from "./LicenseFooter.vue";
+import { useLicenseStore } from "../stores/license";
 
 /**
  * 外殼版面：頂部指令列、左側艦橋導覽軌（760px 以下成為底部列）、主區。
@@ -36,6 +40,18 @@ watch(
     // 支援模式不讀：色帶由支援色帶取代，而且每次讀取都會在公司的操作紀錄留下一筆支援人員查看
     if (view && !auth.isSupport) void limits.load();
     else limits.reset();
+  },
+  { immediate: true },
+);
+
+// SP6 Task 22：自架版同時重讀授權狀態（頁尾的「授權給：…」與授權提示）；雲端版、支援模式不讀
+const license = useLicenseStore();
+const selfHosted = computed(() => auth.isProduction && auth.deployment === "self_hosted" && !auth.isSupport);
+watch(
+  () => [store.companyView, selfHosted.value] as const,
+  ([view, on]) => {
+    if (view && on) void license.load();
+    else license.reset();
   },
   { immediate: true },
 );
@@ -72,10 +88,12 @@ watchEffect(() => {
       <template v-if="auth.isProduction">
         <SupportBand />
         <ReadOnlyBand />
+        <LicenseBand v-if="selfHosted" />
       </template>
       <GuideBar v-if="store.hasWorkspace || auth.isProduction" />
       <div class="shell__notices"><slot name="notices" /></div>
       <slot />
+      <LicenseFooter v-if="selfHosted" />
     </main>
   </div>
 </template>

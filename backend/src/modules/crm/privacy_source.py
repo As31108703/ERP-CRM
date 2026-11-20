@@ -89,6 +89,7 @@ sources.register_source(
     table=TABLE,
     company_column="workspace_id",
     erase=erase,
+    link="/m/crm",
 )
 mask.register_reveal("customer", TABLE, "crm:read", company_column="workspace_id")
 mask.register_reveal("contact", TABLE, "crm:read", company_column="workspace_id")

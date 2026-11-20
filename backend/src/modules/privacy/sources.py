@@ -26,6 +26,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from typing import Any, Literal
+from urllib.parse import quote
 
 from sqlalchemy import text
 from sqlmodel import Session
@@ -83,8 +84,14 @@ class Hit:
     doc_date: date | None
 
     def out(self) -> dict[str, Any]:
+        """`link` 是畫面上「更正（連到原紀錄）」的頁面路徑（來源登記的 `link`，`{id}` 換成目標
+        id）；沒有可以修改的頁面時是 None。"""
         data = asdict(self)
         data["doc_date"] = self.doc_date.isoformat() if self.doc_date else None
+        src = _SOURCES.get(self.source)
+        template = src.link if src is not None else None
+        target = quote(self.target_id, safe="")
+        data["link"] = template.replace("{id}", target) if template else None
         return data
 
 
@@ -163,6 +170,7 @@ class Source:
     retain: RetainFn | None = None
     export: ExportFn | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+    link: str | None = None
 
 
 _SOURCES: dict[str, Source] = {}
@@ -181,11 +189,13 @@ def register_source(
     erase: EraseFn | None = None,
     retain: RetainFn | None = None,
     export: ExportFn | None = None,
+    link: str | None = None,
 ) -> None:
     """登記當事人資料的來源（由擁有資料表的模組在匯入時登記；同名時取代）。
 
     `crm` 類要有 `erase`；`voucher`／`book` 類以 `retain` 給出保存期滿要清除的欄位（沒有個資
-    欄位的單據，例如出貨單，可以不給：只限制顯示）。"""
+    欄位的單據，例如出貨單，可以不給：只限制顯示）。`link` 是修改這筆資料的畫面路徑
+    （`{id}` 換成目標 id，例如 `/erp/sales/orders/{id}`），給「更正」連到原紀錄。"""
     if record_class == "crm" and erase is None:
         raise ValueError(f"來源 {name} 是客戶關係資料，必須提供 erase")
     _SOURCES[name] = Source(
@@ -200,6 +210,7 @@ def register_source(
         erase,
         retain,
         export,
+        link=link,
     )
 
 

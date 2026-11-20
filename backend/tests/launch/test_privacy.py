@@ -155,6 +155,47 @@ def test_lookup_by_authoritative_keys_only(world: World) -> None:
     assert error(w.sales.lookup("phone", PHONE)) == (403, "permission_denied")
 
 
+def test_screen_flags_and_sentences(world: World) -> None:
+    """畫面照登的欄位（Task 22）：遮罩的欄位、停止利用前的確認句、保留期限與「更正」的連結。"""
+    w = world
+    records = w.sales.ok(w.sales.get("/api/v1/crm/records?collection=customers"))["items"]
+    mine = next(r for r in records if r["id"] == w.customer)
+    assert mine[mask.MASKED_KEY] == ["phone"]
+    owner_records = w.owner.ok(w.owner.get("/api/v1/crm/records?collection=customers"))["items"]
+    assert all(mask.MASKED_KEY not in r for r in owner_records)
+    assert w.sales.doc(SALES_ORDERS, w.order)[mask.MASKED_KEY] == ["buyer"]
+    assert mask.MASKED_KEY not in w.owner.doc(SALES_ORDERS, w.order)
+    assert w.sales.ok(w.sales.get(MEMBERS))["items"][0][mask.MASKED_KEY] == ["phone"]
+
+    body = w.owner.ok(w.owner.lookup("phone", PHONE))
+    plan = body["plan"]
+    year = date.today().year
+    until = f"依法保留至 {year + 10}/12/31"
+    assert {r["retained_label"] for r in plan["restrict"]} == {until}
+    erased, retained = len(plan["erase"]), len(plan["restrict"])
+    assert plan["summary"] == (
+        f"會立即遮蔽 {erased} 筆客戶關係資料；{retained} 張帳務單據{until}，"
+        "期間只有老闆、會計、記帳士查帳時看得到，保存期滿自動清除"
+    )
+    links = {(h["target_table"], h["target_id"]): h["link"] for h in body["hits"]}
+    assert links[("crm_record", w.customer)] == "/m/crm"
+    assert links[("rtl_member", w.member)] == "/erp/retail/members"
+    assert links[("sal_order", w.order)] == f"/erp/sales/orders/{w.order}"
+    assert links[("einvoice", w.invoice_id)] == f"/erp/einvoice/invoices/{w.invoice_id}"
+    assert links[("evt_invoice_request", str(w.request_id))] is None
+    nobody = w.owner.ok(w.owner.lookup("email", "nobody@example.com"))["plan"]
+    assert nobody["summary"] == "沒有找到這個人的資料"
+    opts = w.owner.ok(w.owner.get(f"{PRIVACY}/options"))
+    assert [k["value"] for k in opts["key_kinds"]] == [
+        "email",
+        "phone",
+        "tax_id",
+        "member_no",
+        "record_id",
+    ]
+    assert "稽核紀錄中舊的客戶名稱不會改寫" in opts["stop_use_explain"]
+
+
 def test_erase_crm_and_restrict_vouchers(world: World) -> None:
     w = world
     before_order = w.owner.rows("SELECT buyer, doc_no FROM sal_order WHERE id = :i", i=w.order)

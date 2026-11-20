@@ -101,4 +101,5 @@ sources.register_source(
     order=60,
     table=TABLE,
     retain=retain,
+    link="/erp/einvoice/invoices/{id}",
 )

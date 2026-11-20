@@ -96,6 +96,9 @@ const CLOUD_ONLY = new Set<string>([
   SUPPORT_ROUTE,
 ]);
 
+/** 只在自架版正式模式存在的頁面（SP6 Task 22：系統授權來自授權檔，雲端版沒有）。 */
+const SELF_HOSTED_ONLY = new Set<string>(["company-license"]);
+
 /** 模擬模式專用的頁面：正式模式前往時回到首頁。 */
 const SIMULATION_ONLY = new Set<string>(["build", "custom", "learning", "capabilities", "blueprint", "administration", "reports", "settings", "sandbox-developer"]);
 
@@ -148,6 +151,9 @@ const companyRoutes: { path: string; name: string; title: string; permission: st
   { path: "/company/billing", name: "company-billing", title: "方案與帳單", permission: "billing:manage", component: () => import("./modules/billing/production/BillingPage.vue") },
   { path: "/company/support", name: "company-support", title: "支援授權", permission: "support:grant", component: () => import("./modules/support/production/SupportGrantsPage.vue") },
   { path: "/company/export", name: "company-export", title: "完整資料匯出包", permission: "company:export", component: () => import("./modules/billing/production/ExportPage.vue") },
+  // SP6 Task 22：系統授權與診斷包（自架版、只有老闆）、個資請求（老闆與會計）
+  { path: "/company/license", name: "company-license", title: "系統授權", permission: "license:manage", component: () => import("./modules/license/production/LicensePage.vue") },
+  { path: "/company/privacy", name: "company-privacy", title: "個資請求", permission: "privacy:manage", component: () => import("./modules/privacy/production/PrivacyRequestsPage.vue") },
 ];
 
 export const routes: RouteRecordRaw[] = [
@@ -292,6 +298,7 @@ export function createAppRouter(history: RouterHistory = createWebHashHistory())
     const name = typeof to.name === "string" ? to.name : "";
     // 自架版沒有記帳事務所
     if (CLOUD_ONLY.has(name) && !auth.isCloud && auth.deployment !== null) return { path: "/" };
+    if (SELF_HOSTED_ONLY.has(name) && auth.deployment !== null && auth.deployment !== "self_hosted") return { path: "/" };
     if (access === "public" || access === "support") return true;
     // 登入狀態暫時無法確認（不是 401）：留在原路由，由 App 顯示說明與「重新讀取」
     if (auth.checkError) return true;
