@@ -74,7 +74,7 @@ def sees_suppliers(ctx: CommandContext) -> bool:
 def require_suppliers(ctx: CommandContext) -> None:
     """供應商那一邊的資料（讀與寫）另外要 `purchasing:read`（T11-I2）。"""
     if not sees_suppliers(ctx):
-        raise Problem(403, "permission_denied", "您的角色沒有這項操作的權限")
+        raise Problem(403, "permission_denied", "你的角色沒有這項操作的權限")
 
 
 def amount(value: object, label: str, *, positive: bool) -> int:

@@ -24,6 +24,7 @@ from sqlmodel import Session
 from src.config.settings import Settings
 from src.core import clock
 from src.core.problem import Problem, ensure
+from src.modules.auth import service as auth_service
 from src.modules.billing import bills, subscription
 from src.platform import permissions
 
@@ -34,8 +35,6 @@ STATUSES = (OPEN, RELEASED, REJECTED)
 STATUS_LABELS = {OPEN: "處理中", RELEASED: "已釋出", REJECTED: "已駁回"}
 BLOCKED_MESSAGE = "這家公司已付費，不能直接釋出，請依事故流程處理"
 VOID_REASON = "統一編號已釋出"
-# 這個模組自己的信一律用「你」（共用的 `auth.service.MAIL_GREETING` 留給全面改用語時一起改）
-GREETING = "你好："
 LIST_LIMIT = 200
 
 _LIST = """
@@ -143,7 +142,7 @@ def _holder_mail(name: str, tax_id: str, purge_after: datetime | None) -> tuple[
     )
     return (
         "公司的統一編號已釋出，公司已暫停使用",
-        f"{GREETING}\n\n"
+        f"{auth_service.MAIL_GREETING}\n\n"
         f"「{name}」（統一編號 {tax_id}）的統一編號，經我們核對公司登記資料後，已釋出給登記的"
         f"公司使用。這家公司已暫停使用，目前只能登入查詢與匯出資料；{until}"
         "請盡快下載完整資料匯出包並妥善保存。\n\n如有疑問，請直接回覆這封信與我們聯絡。\n",
@@ -154,12 +153,12 @@ def _claimant_mail(tax_id: str, released: bool) -> tuple[str, str]:
     if released:
         return (
             "統一編號申請結果：已釋出",
-            f"{GREETING}\n\n你申請的統一編號 {tax_id} 已經釋出，"
+            f"{auth_service.MAIL_GREETING}\n\n你申請的統一編號 {tax_id} 已經釋出，"
             "現在可以登入並用這個統一編號建立公司。\n",
         )
     return (
         "統一編號申請結果",
-        f"{GREETING}\n\n你申請的統一編號 {tax_id} 經我們核對後，目前無法釋出。"
+        f"{auth_service.MAIL_GREETING}\n\n你申請的統一編號 {tax_id} 經我們核對後，目前無法釋出。"
         "如有疑問，請直接回覆這封信與我們聯絡。\n",
     )
 

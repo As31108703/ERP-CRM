@@ -184,7 +184,7 @@ MESSAGES: dict[str, str] = {
         "『借方餘額』和『貸方餘額』都是空的，請填其中一邊；餘額是 0 的科目可以刪掉這一列"
     ),
     "control_mismatch": (
-        "{label}：您填 {user}，{detail_label}合計 {detail}，差 {diff}。"
+        "{label}：你填 {user}，{detail_label}合計 {detail}，差 {diff}。"
         "請檢查是否漏了某張{doc_label}"
     ),
 }

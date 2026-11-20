@@ -155,7 +155,7 @@ def _owner_missing(noun: str) -> Problem:
 
 
 def _denied() -> Problem:
-    return Problem(403, "permission_denied", "您的角色沒有這項操作的權限")
+    return Problem(403, "permission_denied", "你的角色沒有這項操作的權限")
 
 
 # --- 檔案 -------------------------------------------------------------------------------------

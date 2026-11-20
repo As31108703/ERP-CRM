@@ -41,7 +41,7 @@ LIST_FIRST_ROW = 4
 WAREHOUSE_FIELD = ("migration.opening_stock", "warehouse_code")
 # 下拉選單的提醒（使用者仍可繼續輸入）
 VALIDATION_TITLE = "不在選項裡"
-VALIDATION_ERROR = "這個值不在下拉選單裡。建議從清單選一個；其他寫法上傳後會請您設定對應的選項"
+VALIDATION_ERROR = "這個值不在下拉選單裡。建議從清單選一個；其他寫法上傳後會請你設定對應的選項"
 # 文字欄的儲存格格式：Excel 不會把 04595257、0912345678、00017 當成數字而去掉前面的 0
 TEXT_FORMAT = "@"
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"

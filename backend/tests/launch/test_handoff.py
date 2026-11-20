@@ -35,7 +35,7 @@ CLAIMS = "/api/v1/company/tax-id-claims"
 TAKEN = "12345675"
 FIRM = "/api/v1/firm"
 INBOX = "/api/v1/auth/invitations"
-INVITE_SUBJECT = "邀請您加入公司"
+INVITE_SUBJECT = "邀請你加入公司"
 
 
 def _admin(client: TestClient, engine: Engine, fake: FakeClock) -> Operator:
