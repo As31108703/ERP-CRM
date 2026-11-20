@@ -26,6 +26,8 @@ COMMANDS: tuple[Command, ...] = (
     Command("company.signup", "auth:write", "create"),
     Command("company.switch", "auth:write", "system"),
     Command("company.update", "company:manage", "update"),
+    # 建立公司之後啟用模組（SP6 使用者決定 (c)，`company.modules`）
+    Command("company.module_enable", "company:manage", "transition", label="啟用模組"),
     Command("company.invite", "company:manage_members", "create"),
     Command("company.member_update", "company:manage_members", "update"),
     # 移除成員是成員資格的狀態轉換（status → removed），紀錄保留

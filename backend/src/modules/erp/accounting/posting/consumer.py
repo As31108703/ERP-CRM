@@ -16,6 +16,14 @@ payload**、`on_behalf_of_account_id=None` 重試一次，以純系統身分入�
 
 命令 `posting.post_event`（`accounting:write`，transition，「自動入帳」，`allow_system=True`）；
 手動觸發：`python -m src.cli jobs run-once --kind events.consume:accounting.posting`。
+
+**建立公司之後才啟用會計（SP6 使用者決定 (c)，補上 SP3 裁定 T6-M5 的缺口）**：會計沒有啟用時
+這個讀取方照樣讀過公司的事件（不寫入帳紀錄、游標照常前進）。啟用會計的命令排入背景工作
+`accounting.posting_backfill`（`backfill`），在命令提交之後把這家公司的游標退回 0，讓讀取方從頭
+再讀一次公司所有的事件，經過同一個 `engine.post_event` 補上傳票（每筆記在單據當天；已入帳或
+不需要入帳的事件直接略過，同一把收據 key，重複處理不會重複入帳）。退回游標不在啟用命令的
+交易裡做：讀取方處理事件時先鎖游標、再進命令管線鎖公司列，啟用命令已持有公司列鎖，在命令裡
+等游標鎖會互相等待。
 """
 
 import uuid
@@ -28,7 +36,7 @@ from sqlmodel import Session
 from src.config.settings import Settings
 from src.core.problem import Problem
 from src.modules.erp.accounting.posting import engine
-from src.platform import commands, events
+from src.platform import commands, events, jobs
 from src.platform.commands import Command
 from src.platform.context import CommandContext
 from src.platform.events import BusinessEventRow
@@ -36,6 +44,7 @@ from src.platform.events import BusinessEventRow
 NAME = "accounting.posting"
 MODULE = "accounting"
 ACTION = "posting.post_event"
+BACKFILL = "accounting.posting_backfill"
 
 commands.register_production(
     MODULE,
@@ -111,3 +120,22 @@ def handle(db: Session, event: BusinessEventRow, settings: Settings) -> None:
             # 連失敗紀錄都寫不進去（例如資料庫斷線）時，保留原本的例外讓 evt_consumer_failure 記下
             logger.exception("無法記錄入帳失敗：event {}", event.id)
         raise
+
+
+_REWIND = text(
+    "UPDATE evt_consumer_cursor SET last_seq = 0, paused_until = NULL, updated_at = now()"
+    " WHERE consumer = :n AND company_id = :c"
+)
+
+
+def backfill(ctx: jobs.JobContext) -> None:
+    """背景工作 `accounting.posting_backfill`：把這家公司 `accounting.posting` 的游標退回 0
+    （還沒有游標時讀取方本來就從頭讀）。只改讀取方的游標，不寫業務資料。"""
+    company_id = ctx.job.company_id
+    if company_id is None:
+        return
+    with ctx.engine.begin() as conn:
+        conn.execute(_REWIND, {"n": NAME, "c": company_id})
+
+
+jobs.register_kind(BACKFILL, backfill)

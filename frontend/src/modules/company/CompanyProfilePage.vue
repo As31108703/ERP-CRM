@@ -8,6 +8,7 @@ import { useAuthStore } from "../../stores/auth";
 import { useWorkspaceStore } from "../../stores/workspace";
 import PageHead from "../shared/PageHead.vue";
 import ErpSettingsSection from "./ErpSettingsSection.vue";
+import ModulesSection from "./ModulesSection.vue";
 import { COMPANY_FIELDS, fieldOf } from "./fields";
 import { COMPANY_API, usePermissions } from "./production";
 
@@ -117,6 +118,7 @@ async function save(): Promise<void> {
         <button type="button" class="btn" data-testid="profile-edit" @click="startEdit">修改名稱或產業</button>
       </div>
     </section>
+    <ModulesSection v-if="company" />
     <ErpSettingsSection v-if="company && company.modules.some((m) => ['inventory', 'purchasing', 'sales', 'retail'].includes(m)) && can('company:read')" />
   </div>
 </template>
