@@ -1,0 +1,311 @@
+/*
+ * 平台管理後台（platform.html）的共用樣式。顏色一律取自 tokens.css；入口的辨識是頂端的紫青色帶與
+ * 標題「星軌平台管理」，與正式環境的紅黃斜紋、支援模式的色帶都不同。
+ * 手機寬度：表格改成一列一張卡片（欄名放在每格前面），整頁不出現水平捲動。
+ */
+
+.pf-app {
+  position: relative;
+  min-height: 100dvh;
+  display: grid;
+  grid-template-rows: auto auto auto 1fr;
+}
+
+.pf-band {
+  height: 6px;
+  background: repeating-linear-gradient(-45deg, #6d3cff 0 14px, #18c8c0 14px 28px);
+}
+
+.pf-skip {
+  position: absolute;
+  left: 8px;
+  top: -40px;
+  padding: 6px 10px;
+  background: var(--surface);
+  border: 1px solid var(--accent);
+  z-index: 10;
+}
+.pf-skip:focus {
+  top: 10px;
+}
+
+.pf-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding: 12px var(--pad) 8px;
+  border-bottom: 1px solid var(--line);
+}
+.pf-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-display);
+  font-weight: 700;
+  letter-spacing: 0.12em;
+}
+.pf-brand__logo {
+  width: 28px;
+  height: 28px;
+  fill: none;
+  stroke: #9b7bff;
+  stroke-width: 1.5;
+}
+.pf-brand__core {
+  fill: #18c8c0;
+  stroke: none;
+}
+.pf-who {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.pf-who__name {
+  color: var(--ink-dim);
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+
+.pf-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  padding: 6px var(--pad);
+  border-bottom: 1px solid var(--line);
+}
+.pf-nav__link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 0 12px;
+  color: var(--ink-dim);
+  text-decoration: none;
+  border-radius: var(--radius-sm);
+}
+.pf-nav__link:hover {
+  color: var(--ink);
+}
+.pf-nav__link.router-link-active {
+  color: var(--ink);
+  box-shadow: inset 0 -2px 0 #18c8c0;
+}
+
+.pf-main {
+  padding: calc(var(--pad) * 1.25) var(--pad) calc(var(--pad) * 3);
+  min-width: 0;
+  outline: none;
+}
+
+/* ── 頁面 ── */
+.pf-page {
+  display: grid;
+  gap: calc(var(--gap) * 1.25);
+  max-width: 1120px;
+  min-width: 0;
+}
+.pf-section {
+  display: grid;
+  gap: 12px;
+  padding: var(--pad);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  min-width: 0;
+}
+.pf-section__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.pf-section__title {
+  margin: 0;
+  font-size: 1.05rem;
+}
+.pf-lead {
+  margin: 0;
+  color: var(--ink-dim);
+  font-size: 0.9rem;
+}
+.pf-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.pf-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: flex-end;
+}
+.pf-filters .field {
+  flex: 1 1 200px;
+}
+.pf-form {
+  display: grid;
+  gap: 12px;
+}
+.pf-form input,
+.pf-form select,
+.pf-form textarea {
+  width: 100%;
+}
+.pf-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.pf-checks legend {
+  padding: 0;
+  margin-bottom: 4px;
+  font-size: 0.75rem;
+  letter-spacing: 0.08em;
+  color: var(--ink-dim);
+}
+.pf-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  font-size: 0.9rem;
+}
+.pf-check input {
+  min-height: auto;
+  width: 16px;
+  height: 16px;
+}
+.pf-error {
+  margin: 0;
+  padding: 8px 12px;
+  border-left: 3px solid var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+  overflow-wrap: anywhere;
+}
+.pf-ok {
+  margin: 0;
+  padding: 8px 12px;
+  border-left: 3px solid var(--ok);
+  background: color-mix(in srgb, var(--ok) 10%, transparent);
+  overflow-wrap: anywhere;
+}
+.pf-warn {
+  margin: 0;
+  padding: 8px 12px;
+  border-left: 3px solid var(--warn);
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  overflow-wrap: anywhere;
+}
+.pf-empty {
+  margin: 0;
+  padding: 12px 2px;
+  color: var(--ink-dim);
+}
+.pf-more {
+  justify-self: center;
+}
+.pf-dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 6px 16px;
+  margin: 0;
+}
+.pf-dl dt {
+  color: var(--ink-dim);
+  font-size: 0.85rem;
+}
+.pf-dl dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.badge--ok {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+.badge--muted {
+  color: var(--ink-faint);
+}
+
+/* ── 表格（手機改成卡片） ── */
+.pf-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+.pf-table th,
+.pf-table td {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.pf-table th {
+  font-weight: 500;
+  font-size: 0.78rem;
+  letter-spacing: 0.06em;
+  color: var(--ink-dim);
+  white-space: nowrap;
+}
+.pf-table .pf-num {
+  text-align: right;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.pf-table details summary {
+  cursor: pointer;
+}
+.pf-table ul {
+  margin: 4px 0 0;
+  padding-left: 1.1em;
+}
+
+@media (max-width: 760px) {
+  .pf-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+  .pf-table,
+  .pf-table tbody,
+  .pf-table tr {
+    display: block;
+  }
+  .pf-table tr {
+    padding: 8px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .pf-table td {
+    display: grid;
+    grid-template-columns: 7.5em minmax(0, 1fr);
+    gap: 8px;
+    padding: 3px 0;
+    border: 0;
+  }
+  .pf-table .pf-num {
+    text-align: left;
+  }
+  .pf-table td::before {
+    content: attr(data-label);
+    color: var(--ink-dim);
+    font-size: 0.8rem;
+  }
+  .pf-dl {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+  .pf-dl dd {
+    margin-bottom: 6px;
+  }
+}

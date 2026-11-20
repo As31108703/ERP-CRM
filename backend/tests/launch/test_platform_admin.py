@@ -321,8 +321,9 @@ def test_login_requires_totp_and_separate_accounts(
     for attribute in ("Path=/api/v1/platform", "HttpOnly", "SameSite=Strict", "Secure"):
         assert attribute in header
     token = re.search(r"erpcrm_platform=([0-9a-f]{64})", header).group(1)  # type: ignore[union-attr]
-    assert set(ok.json()) == {"email", "display_name", "role", "capabilities", "csrf"}
+    assert set(ok.json()) == {"email", "display_name", "role", "role_label", "capabilities", "csrf"}
     assert ok.json()["capabilities"] == sorted(CAPABILITIES)
+    assert ok.json()["role_label"] == "管理員"
 
     # 平台 cookie 呼叫一般路由一律 401（不論放在哪個 cookie 名稱）
     for cookie in (f"{auth.COOKIE}={token}", f"erpcrm_auth={token}"):
@@ -458,7 +459,9 @@ def test_company_list_has_no_business_data(
         "name",
         "tax_id",
         "plan_code",
+        "plan_name",
         "status",
+        "status_label",
         "read_only_reason",
         "members",
         "usage",
@@ -472,6 +475,13 @@ def test_company_list_has_no_business_data(
         "trialing",
     )
     assert mine["members"] == 1
+    # 畫面照登的名稱：方案、訂閱狀態、篩選選項與各集合
+    assert (mine["plan_name"], mine["status_label"]) == ("試用", "試用中")
+    assert {"value": "suspended", "label": "已暫停"} in body["status_options"]
+    assert len(body["status_options"]) == 7
+    labels = {c["name"]: c["label"] for c in body["collections"]}
+    assert set(labels) == set(mine["usage"])
+    assert labels["inv_item"]
     # 建立公司時預設的「運費」服務商品也算一筆
     assert mine["usage"]["inv_item"] == 2
     assert mine["last_activity_at"] is not None
@@ -502,7 +512,18 @@ def test_company_list_has_no_business_data(
     assert detail["bills"] == []
     for secret in secrets:
         assert secret not in res.text
-    assert set(detail) == {*mine, "subscription", "bills", "owners"}
+    assert set(detail) == {
+        *mine,
+        "subscription",
+        "bills",
+        "owners",
+        "collections",
+        "cycle_options",
+    }
+    assert detail["cycle_options"] == [
+        {"value": "monthly", "label": "月繳"},
+        {"value": "yearly", "label": "年繳"},
+    ]
     assert error(operator.get(f"/companies/{uuid.uuid4()}")) == (404, "company_missing")
     [got] = _audit(prod_engine, "companies.get")
     assert got["company_id"] == uuid.UUID(company)
@@ -647,7 +668,7 @@ def test_admin_plan_change_reactivates_flow(
 
     assert run_due_once(prod_engine, _settings(cloud), kind=subscription.ISSUE_BILL) == 1
     [bill] = _ok(admin.get(f"/companies/{company}"))["bills"]
-    assert (bill["status"], bill["total"]) == ("open", 12600)
+    assert (bill["status"], bill["total"], bill["status_label"]) == ("open", 12600, "待付款")
 
     key = uuid.uuid4().hex
     pay = {"payment_ref": "匯款末五碼 12345"}
@@ -672,6 +693,12 @@ def test_admin_plan_change_reactivates_flow(
     ]
     page = _ok(admin.get("/bills", company_id=company, limit="1"))
     assert [b["id"] for b in page["items"]] == [bill["id"]] and page["next_cursor"] is None
+    # 帳單頁照登：公司名稱、狀態的白話名稱與篩選選項
+    assert (page["items"][0]["company_name"], page["items"][0]["status_label"]) == (
+        _ok(admin.get(f"/companies/{company}"))["name"],
+        "已付款",
+    )
+    assert [o["label"] for o in page["status_options"]] == ["待付款", "已付款", "已作廢"]
     conflict = admin.post(f"/bills/{bill['id']}/mark-paid", {"payment_ref": "別的"}, key=key)
     assert error(conflict) == (409, "idempotency_conflict")
     # 已付的帳單再登記：409 bill_status，失敗也留一筆平台稽核
@@ -762,7 +789,11 @@ def test_operator_invite_accept_and_disable(
 
     stranger = TestClient(app_client.app, base_url=HTTPS)
     setup = _ok(stranger.post(f"{P}/auth/accept/setup", json={"token": token}, headers=ORIGIN))
-    assert (setup["email"], setup["role"]) == ("new.staff@example.com", "billing")
+    assert (setup["email"], setup["role"], setup["role_label"]) == (
+        "new.staff@example.com",
+        "billing",
+        "帳務",
+    )
     [secret] = parse_qs(urlsplit(setup["secret_uri"]).query)["secret"]
     staff = Operator(
         app_client, prod_engine, fake_clock, "new.staff@example.com", "billing", secret=secret
@@ -787,6 +818,8 @@ def test_operator_invite_accept_and_disable(
         "new.staff@example.com",
     ]
     assert listed["invites"] == []
+    assert [o["role_label"] for o in listed["operators"]] == ["管理員", "帳務"]
+    assert [r["value"] for r in listed["role_options"]] == ["operator", "billing", "admin"]
     assert error(admin.post("/operators", {"email": "new.staff@example.com", "role": "admin"})) == (
         409,
         "operator_exists",
@@ -817,8 +850,13 @@ def test_operator_invite_accept_and_disable(
 
 def test_plans_admin(app_client: TestClient, prod_engine: Engine, fake_clock: FakeClock) -> None:
     admin = Operator(app_client, prod_engine, fake_clock, "admin@example.com", "admin").ready()
-    codes = [p["code"] for p in _ok(admin.get("/plans"))]
+    listed = _ok(admin.get("/plans"))
+    codes = [p["code"] for p in listed["plans"]]
     assert {"trial", "standard", "advanced"} <= set(codes)
+    # 可以放進方案的模組與白話名稱（畫面照登）
+    modules = {m["code"]: m["label"] for m in listed["modules"]}
+    assert {"sales", "inventory"} <= set(modules)
+    assert all(modules.values())
 
     created = admin.post(
         "/plans",
@@ -839,7 +877,7 @@ def test_plans_admin(app_client: TestClient, prod_engine: Engine, fake_clock: Fa
     assert error(again) == (409, "plan_exists")
     res = admin.write("PATCH", "/plans/pro_plus", {"monthly_price": 3200, "active": False})
     _ok(res)
-    plan = next(p for p in _ok(admin.get("/plans")) if p["code"] == "pro_plus")
+    plan = next(p for p in _ok(admin.get("/plans"))["plans"] if p["code"] == "pro_plus")
     assert (plan["monthly_price"], plan["active"], plan["seats"]) == (3200, False, 20)
     [updated] = _audit(prod_engine, "plans.update")
     assert updated["detail"]["changes"] == {"monthly_price": [3000, 3200], "active": [True, False]}

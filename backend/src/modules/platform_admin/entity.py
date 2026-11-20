@@ -16,6 +16,8 @@ OPERATOR = "operator"
 BILLING = "billing"
 ADMIN = "admin"
 ROLES = (OPERATOR, BILLING, ADMIN)
+# 角色的白話名稱（平台後台照登，前端不另外維護對照表）
+ROLE_LABELS = {OPERATOR: "營運客服", BILLING: "帳務", ADMIN: "管理員"}
 
 # 能力 → 可以使用的角色（§5.5.7 權限表逐列）
 COMPANIES_READ = "companies.read"
@@ -44,6 +46,15 @@ CAPABILITIES: dict[str, frozenset[str]] = {
 
 def roles_for(capability: str) -> frozenset[str]:
     return CAPABILITIES[capability]
+
+
+def role_label(role: str) -> str:
+    return ROLE_LABELS.get(role, role)
+
+
+def role_options() -> list[dict[str, str]]:
+    """邀請營運人員時可以選的角色 `[{value, label}]`。"""
+    return [{"value": r, "label": ROLE_LABELS[r]} for r in ROLES]
 
 
 def capabilities_of(role: str) -> list[str]:

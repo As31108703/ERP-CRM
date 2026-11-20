@@ -46,6 +46,7 @@ from src.modules.platform_admin.entity import (
     OperatorRow,
     PlatformSessionRow,
     capabilities_of,
+    role_label,
 )
 from src.modules.platform_admin.guard import check_platform_origin
 from src.platform import platform_audit, secretbox
@@ -81,7 +82,7 @@ def auth_required(message: str = "請先登入平台管理後台") -> Problem:
 
 
 def forbidden() -> Problem:
-    return Problem(403, "platform_forbidden", "您的角色不能使用這項功能，請洽平台管理員")
+    return Problem(403, "platform_forbidden", "你的角色不能使用這項功能，請洽平台管理員")
 
 
 def reauth_required() -> Problem:
@@ -257,6 +258,7 @@ def operator_out(ctx: OperatorContext) -> dict[str, Any]:
         "email": ctx.operator.email,
         "display_name": ctx.operator.display_name,
         "role": ctx.operator.role,
+        "role_label": role_label(ctx.operator.role),
         "capabilities": capabilities_of(ctx.operator.role),
         "csrf": ctx.session.csrf,
     }
@@ -495,6 +497,7 @@ def accept_setup(request: Request, raw: bytes) -> dict[str, str]:
         out = {
             "email": invite.email,
             "role": invite.role,
+            "role_label": role_label(invite.role),
             "secret_uri": totp.provisioning_uri(
                 decrypt_totp(settings, invite.totp_secret_enc), invite.email
             ),

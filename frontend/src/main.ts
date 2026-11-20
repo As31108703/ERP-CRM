@@ -5,6 +5,7 @@ import { captureLinkToken } from "./lib/linkToken";
 import { captureSupportToken } from "./lib/supportMode";
 import { createAppRouter } from "./router";
 import { usePreferencesStore } from "./stores/preferences";
+import "./themes/fonts";
 import "./themes/tokens.css";
 import "./themes/base.css";
 

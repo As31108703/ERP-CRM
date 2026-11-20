@@ -25,7 +25,14 @@ from src.middleware.session import hash_token
 from src.modules.auth import passwords, throttle, totp
 from src.modules.auth import service as auth_service
 from src.modules.platform_admin import auth
-from src.modules.platform_admin.entity import ADMIN, ROLES, InviteRow, OperatorRow
+from src.modules.platform_admin.entity import (
+    ADMIN,
+    ROLES,
+    InviteRow,
+    OperatorRow,
+    role_label,
+    role_options,
+)
 from src.platform import platform_audit
 
 INVITE_TTL = timedelta(hours=72)
@@ -124,6 +131,7 @@ def operator_row_out(row: OperatorRow) -> dict[str, Any]:
         "email": row.email,
         "display_name": row.display_name,
         "role": row.role,
+        "role_label": role_label(row.role),
         "disabled_at": _ts(row.disabled_at),
         "created_at": clock.iso(row.created_at),
     }
@@ -134,6 +142,7 @@ def invite_out(row: InviteRow) -> dict[str, Any]:
         "id": str(row.id),
         "email": row.email,
         "role": row.role,
+        "role_label": role_label(row.role),
         "expires_at": clock.iso(row.expires_at),
         "accepted_at": _ts(row.accepted_at),
         "revoked_at": _ts(row.revoked_at),
@@ -142,7 +151,7 @@ def invite_out(row: InviteRow) -> dict[str, Any]:
 
 
 def list_all(db: Session, now: datetime) -> dict[str, Any]:
-    """營運人員與尚未接受、未過期的邀請。"""
+    """營運人員與尚未接受、未過期的邀請，以及邀請時可以選的角色。"""
     operators = db.exec(
         select(OperatorRow).order_by(col(OperatorRow.created_at), col(OperatorRow.email))
     ).all()
@@ -158,6 +167,7 @@ def list_all(db: Session, now: datetime) -> dict[str, Any]:
     return {
         "operators": [operator_row_out(r) for r in operators],
         "invites": [invite_out(r) for r in invites],
+        "role_options": role_options(),
     }
 
 
@@ -179,9 +189,9 @@ def _invite_mail(settings: Settings, token: str, role: str) -> tuple[str, str]:
     return (
         "【星軌 ERP】平台管理後台邀請",
         f"{auth_service.MAIL_GREETING}\n\n"
-        f"您受邀成為星軌 ERP 平台管理後台的營運人員（角色：{role}）。"
+        f"你受邀成為星軌 ERP 平台管理後台的營運人員（角色：{role_label(role)}）。"
         f"\n請在 72 小時內開啟以下連結，設定密碼與兩步驟驗證：\n{link}\n\n"
-        "如果您不認識這個邀請，請忽略這封信。\n",
+        "如果你不認識這個邀請，請忽略這封信。\n",
     )
 
 

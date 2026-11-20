@@ -433,8 +433,14 @@ def void_bill(
 
 
 @router.get("/plans")
-def list_plans(request: Request) -> list[dict[str, Any]]:
-    return _read(request, PLANS_MANAGE, "plans.list", lambda db, _ctx: (plans.list_plans(db), None))
+def list_plans(request: Request) -> dict[str, Any]:
+    """方案清單與可以放進方案的模組（`{plans, modules: [{code, label}]}`）。"""
+    return _read(
+        request,
+        PLANS_MANAGE,
+        "plans.list",
+        lambda db, _ctx: ({"plans": plans.list_plans(db), "modules": plans.module_options()}, None),
+    )
 
 
 @router.post("/plans")
