@@ -30,6 +30,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlmodel import Session
 
+from src.core import clock
 from src.core.problem import Problem
 from src.modules.billing import bills, subscription
 from src.modules.billing.entity import (
@@ -58,6 +59,38 @@ CANCEL_VOID_REASON = "停止訂閱：作廢尚未開始的期間的帳單"
 STALE_VOID_REASON = "恢復訂閱：帳單的期間已過，改開新的帳單"
 
 _OPEN_BILL = text("SELECT 1 FROM billing_bill WHERE company_id = :c AND status = 'open' LIMIT 1")
+
+
+def can_cancel(row: SubscriptionRow) -> bool:
+    """`cancel` 會接受的狀態：付費中、試用中（還沒申請過），或逾期、唯讀。"""
+    if row.status in DEFERRED_STATUSES:
+        return row.cancel_requested_at is None
+    return row.status in IMMEDIATE_STATUSES
+
+
+def can_resume(row: SubscriptionRow) -> bool:
+    """`resume` 會接受的狀態：已申請停止、尚未生效，或停用中。"""
+    if row.status in DEFERRED_STATUSES:
+        return row.cancel_requested_at is not None
+    return row.status == CANCELLED
+
+
+def until(row: SubscriptionRow) -> dict[str, str] | None:
+    """「方案與帳單」顯示的到期日 `{label, value}`（value 是 ISO 時刻）：試用中是試用結束、
+    停止訂閱或唯讀是資料保留到（刪除日）、其他是這一期結束；沒有日期時 None。"""
+    if row.status == TRIALING:
+        label, value = "試用到", row.trial_ends_at
+    elif row.status in (CANCELLED, READ_ONLY):
+        label, value = "資料保留到", row.purge_after
+    else:
+        label, value = "這一期到", row.current_period_end
+    return {"label": label, "value": clock.iso(value)} if value is not None else None
+
+
+def flags(row: SubscriptionRow) -> dict[str, Any]:
+    """`GET /billing` 的 `subscription` 另帶的欄位：可以停止、恢復訂閱與到期日（畫面照用，不自己
+    依狀態推導，final wave B5）。"""
+    return {"can_cancel": can_cancel(row), "can_resume": can_resume(row), "until": until(row)}
 
 
 def _locked(ctx: CommandContext) -> SubscriptionRow:

@@ -262,6 +262,48 @@ def test_cancel_withdrawn_and_trial_cancel(
     assert error(other.post(CANCEL, {"confirm_downloaded": True})) == (409, "subscription_status")
 
 
+def test_billing_flags_follow_cancel_and_resume_rules(
+    boss: LaunchUser, cloud: TestClient, prod_engine: Engine
+) -> None:
+    """final wave B5：`GET /billing` 的 `subscription` 帶可以停止、恢復訂閱與到期日（畫面照用，
+    不自己依狀態推導）；與停止、恢復命令實際接受的狀態一致。"""
+    company = boss.ready()
+
+    def flags() -> tuple[bool, bool, dict[str, str] | None]:
+        sub = boss.ok(boss.get("/api/v1/billing"))["subscription"]
+        return sub["can_cancel"], sub["can_resume"], sub["until"]
+
+    trial_end = _sub(prod_engine, company)["trial_ends_at"]
+    assert flags() == (True, False, {"label": "試用到", "value": clock.iso(trial_end)})
+    boss.ok(boss.post(CANCEL, {"confirm_downloaded": True}))
+    assert flags()[:2] == (False, True)
+    boss.ok(boss.post(RESUME, {}))
+
+    end = _taipei_midnight_today() + timedelta(days=20)
+    _set(prod_engine, company, status="active", plan_code="standard", current_period_end=end)
+    assert flags() == (True, False, {"label": "這一期到", "value": clock.iso(end)})
+    _set(prod_engine, company, status="past_due", grace_ends_at=end)
+    assert flags()[:2] == (True, False)
+    purge_at = end + timedelta(days=90)
+    _set(
+        prod_engine, company, status="read_only", read_only_reason="past_due", purge_after=purge_at
+    )
+    assert flags() == (True, False, {"label": "資料保留到", "value": clock.iso(purge_at)})
+    boss.ok(boss.post(CANCEL, {"confirm_downloaded": True}))
+    sub = _sub(prod_engine, company)
+    assert sub["status"] == "cancelled"
+    assert flags() == (
+        False,
+        True,
+        {"label": "資料保留到", "value": clock.iso(sub["purge_after"])},
+    )
+    # 暫停（平台停權）：兩個都不行，命令也一樣回 409
+    _set(prod_engine, company, status="suspended", read_only_reason=None)
+    assert flags()[:2] == (False, False)
+    assert error(boss.post(CANCEL, {"confirm_downloaded": True})) == (409, "subscription_status")
+    assert error(boss.post(RESUME, {})) == (409, "subscription_status")
+
+
 def _open_bill(engine: Engine, company: str, start: date) -> uuid.UUID:
     bill_id = uuid.uuid4()
     with engine.begin() as conn:
