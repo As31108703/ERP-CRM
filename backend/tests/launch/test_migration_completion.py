@@ -14,8 +14,10 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
 
-from src.modules.migration import completion
-from tests.erp.accounting.helpers import OPENING, AccUser
+from src.core.problem import Problem
+from src.modules.erp.accounting.opening import service as acc_opening_service
+from src.modules.migration import accounts, completion
+from tests.erp.accounting.helpers import ACCOUNTS, OPENING, AccUser
 from tests.erp.conftest import erp_app  # noqa: F401
 from tests.erp.helpers import OPENINGS
 from tests.launch.test_migration_opening import (
@@ -137,37 +139,32 @@ def scene(erp_app: TestClient, prod_engine: Engine) -> AccUser:  # noqa: F811
 def test_account_import_parent_order(scene: AccUser, erp_app: TestClient):  # noqa: F811
     rows = [
         ACCOUNT_HEADER,
-        ["1191-01-01", "應收帳款－關係人甲", "1191-01"],
-        ["1191-01", "應收帳款－關係人", "1191"],
+        ["6125-01-01", "文具用品－紙張", "6125-01"],
         ["６１２５－０１", "文具用品", "6125"],  # 全形代碼以 normalize_code 比對
+        ["6125-02", "影印", "6125"],
     ]
     batch_id = _upload(scene, ACCOUNT, rows)
     by_row = _rows(scene, batch_id)
-    # 1191、6125 第一次有子科目：身上的系統用途會移到新科目（子專案 3 的規則），先提醒
+    # 6125 第一次有子科目：身上的系統用途會移到新科目（子專案 3 的規則），只在第一個子科目提醒
     assert {n: (r["level"], r["code"]) for n, r in by_row.items()} == {
         3: ("warning", "parent_roles_move"),
-        4: ("warning", "parent_roles_move"),
     }
-    assert by_row[3]["message"] == (
-        "上層科目 1191 應收帳款 有了子科目後會變成不能直接記帳的彙總科目，"
-        "它的系統用途（應收帳款）會移到新的科目 1191-01"
-    )
-    _commit(scene, erp_app, batch_id)
-    child = scene.account("1191-01")
-    grandchild = scene.account("1191-01-01")
-    assert child["parent_id"] == scene.account("1191")["id"]
-    assert grandchild["parent_id"] == child["id"]
-    assert scene.account("6125-01")["name"] == "文具用品"
+    assert "會移到新的科目 ６１２５－０１" in by_row[3]["message"]
+    assert _commit(scene, erp_app, batch_id)["status"] == "committed"
+    child = scene.account("6125-01")
+    assert child["parent_id"] == scene.account("6125")["id"]
+    assert scene.account("6125-01-01")["parent_id"] == child["id"]
+    assert scene.account("6125-02")["parent_id"] == scene.account("6125")["id"]
 
     # 已存在、上層不存在、循環、重複
     rows = [
         ACCOUNT_HEADER,
-        ["1191-01", "重複", "1191"],
+        ["6125-01", "重複", "6125"],
         ["9999-01", "沒有上層", "9999"],
         ["X-1", "循環甲", "X-2"],
         ["X-2", "循環乙", "X-1"],
-        ["1191-02", "甲", "1191"],
-        ["1191-02", "乙", "1191"],
+        ["6125-03", "甲", "6125"],
+        ["6125-03", "乙", "6125"],
     ]
     by_row = _rows(scene, _upload(scene, ACCOUNT, rows))
     assert {n: r["code"] for n, r in by_row.items()} == {
@@ -179,8 +176,68 @@ def test_account_import_parent_order(scene: AccUser, erp_app: TestClient):  # no
         7: "duplicate_in_file",
     }
     assert by_row[2]["message"] == (
-        "『科目代碼』1191-01 已經在科目表裡（應收帳款－關係人），請換一個代碼，或刪掉這一列"
+        "『科目代碼』6125-01 已經在科目表裡（文具用品），請換一個代碼，或刪掉這一列"
     )
+
+
+def test_split_parent_with_opening_items_rejected(scene: AccUser):
+    """期初應收已經記在 1191 上：再分細項會讓這些項目留在不可記帳的科目（I-1）。"""
+    ar = scene.account("1191")
+    by_row = _rows(scene, _upload(scene, ACCOUNT, [ACCOUNT_HEADER, ["1191-01", "關係人", "1191"]]))
+    assert by_row[2]["code"] == "parent_has_open_items"
+    assert by_row[2]["message"] == (
+        "上層科目 1191 應收帳款 已經有期初未沖項目，不能再分細項，否則這些項目會留在不能記帳的"
+        "科目上。請先匯入新增科目、再匯入期初應收應付，或到『期初餘額』移除這些項目後再分"
+    )
+    # 子專案 3 的科目表也一樣擋下
+    res = scene.post(ACCOUNTS, {"parent_id": ar["id"], "name": "應收帳款－關係人"})
+    assert error(res) == (409, "account_has_open_items")
+    assert scene.account("1191")["postable"] is True
+
+    # 銀行帳戶專用的科目不能分細項（子專案 3 的 account_linked）
+    bank = scene.bank_account()
+    code = scene.bank_account_code(bank)
+    rows = [ACCOUNT_HEADER, [f"{code}-01", "分項", code]]
+    by_row = _rows(scene, _upload(scene, ACCOUNT, rows))
+    assert by_row[2]["code"] == "parent_linked"
+
+
+def test_accounts_before_open_items_normal_order(
+    erp_app: TestClient,  # noqa: F811
+    prod_engine: Engine,
+):
+    """正常順序：先新增科目（應收角色移到子科目），再匯入期初應收，核對與過帳都正常。"""
+    user = AccUser(erp_app.app, prod_engine, "owner@example.com")
+    user.ready()
+    user.set_opening("2027-01-01")
+    _commit_ok(user, erp_app, "migration.customer", [["客戶編號", "客戶名稱"], ["C-1", "好客"]])
+    _commit_ok(user, erp_app, ACCOUNT, [ACCOUNT_HEADER, ["1191-01", "應收帳款－一般", "1191"]])
+    assert _code(user, "ar") == "1191-01"
+    rows = [OPEN_HEADER, ["C-1", "AB1", "2026/12/01", "", "10000", "10000", ""]]
+    _commit_ok(user, erp_app, "migration.receivable", rows)
+    rows = [
+        BALANCE_HEADER,
+        [_code(user, "cash"), "5000", ""],
+        ["1191-01", "10000", ""],
+        [_code(user, "retained_earnings"), "", "15000"],
+    ]
+    _commit_ok(user, erp_app, BALANCE, rows)
+    recon = _recon(user)
+    ar = next(c for c in recon["controls"] if c["role"] == "ar")
+    assert (ar["detail_total"], ar["ledger_amount"], ar["ok"]) == (10000, 10000, True)
+    assert user.post(POST_OPENING, {}).status_code == 200
+    recon = _recon(user)
+    assert recon["balanced"] is True and recon["blockers"] == []
+    assert sum(a["amount"] for a in recon["ar_aging"]) == 10000
+
+
+def test_control_labels_from_role():
+    """應收、應付、存貨用固定說法；預付、預收等其他統制科目由角色名稱推得（m-1）。"""
+    assert accounts.control_labels("ar") == ("期初應收明細", "發票")
+    assert accounts.control_labels("ap") == ("期初應付明細", "發票")
+    assert accounts.control_labels("inventory_goods") == ("期初庫存明細", "期初開帳單")
+    assert accounts.control_labels("prepaid_purchase") == ("期初預付貨款明細", "單據")
+    assert accounts.control_labels("advance_receipts") == ("期初預收貨款明細", "單據")
 
 
 # --- 科目期初餘額 ---------------------------------------------------------------------------
@@ -231,6 +288,16 @@ def test_balance_row_rules(scene: AccUser):
     assert by_row[2]["message"] == "『借方餘額』和『貸方餘額』都有填，一個科目只能填其中一邊"
 
 
+def test_balance_lines_cap(scene: AccUser, monkeypatch: pytest.MonkeyPatch):
+    """超過子專案 3 的期初餘額上限（`LINES_MAX`）的列在預檢就擋下（m-4）。"""
+    monkeypatch.setattr(acc_opening_service, "LINES_MAX", 2)
+    rows = _balances(scene, retained=True)
+    by_row = _rows(scene, _upload(scene, BALANCE, rows))
+    assert {n: r["code"] for n, r in by_row.items()} == {
+        n: "too_many_accounts" for n in range(4, len(rows) + 1)
+    }
+
+
 def test_balance_and_post(scene: AccUser, erp_app: TestClient):  # noqa: F811
     _commit_ok(scene, erp_app, BALANCE, _balances(scene, retained=False))
     recon = _recon(scene)
@@ -263,17 +330,43 @@ def test_balance_and_post(scene: AccUser, erp_app: TestClient):  # noqa: F811
     assert recon["suspense_amount"] == 0
     assert recon["blockers"] == []
     assert [
-        (s["warehouse_code"], s["item_count"], s["value_total"]) for s in recon["stock_summary"]
+        (s["warehouse_code"], s["item_count"], s["value_total_minor"])
+        for s in recon["stock_summary"]
     ] == [("WH01", 1, 6_000_000), ("W2", 1, 6_000_000)]
     ar = {a["bucket"]: a["amount"] for a in recon["ar_aging"]}
-    # 開帳日前一天（2026-12-31）：AB001 未到期，AB002 逾期 16 天，AB003（沒有到期日）逾期 11 天
+    # 開帳日（2027-01-01）：AB001 未到期，AB002 逾期 17 天，AB003（沒有到期日）逾期 12 天
     assert (ar["current"], ar["d1_30"]) == (21000, 18900)
     ap = {a["bucket"]: a["amount"] for a in recon["ap_aging"]}
     assert ap["current"] == 15750
-    # 已過帳後再匯入科目餘額 → 寫入失敗（子專案 3 的 opening_posted）
-    batch = _commit(scene, erp_app, _upload(scene, BALANCE, _balances(scene, retained=True)))
+    # 已過帳後再上傳科目餘額 → 預檢每列 opening_posted（I-3）
+    by_row = _rows(scene, _upload(scene, BALANCE, _balances(scene, retained=True)))
+    assert {r["code"] for r in by_row.values()} == {"opening_posted"} and len(by_row) == 5
+
+
+def test_failed_batch_is_warning(
+    scene: AccUser,
+    erp_app: TestClient,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """寫入失敗的批次整批回滾、沒有寫入資料：只提醒，不擋完成開帳（裁定 I-3）。"""
+    _commit_ok(scene, erp_app, BALANCE, _balances(scene, retained=True))
+    batch_id = _upload(scene, BALANCE, _balances(scene, retained=True))
+
+    def broken(*_args: Any, **_kw: Any) -> None:
+        raise Problem(409, "test_failure", "測試用的寫入失敗")
+
+    monkeypatch.setattr(acc_opening_service, "save", broken)
+    batch = _commit(scene, erp_app, batch_id)
+    monkeypatch.undo()
     assert batch["status"] == "failed"
-    assert batch["commit_error"]["code"] == "opening_posted"
+    assert scene.post(POST_OPENING, {}).status_code == 200
+    recon = _recon(scene)
+    assert recon["blockers"] == []
+    assert (
+        "科目期初餘額批次 #2 寫入失敗，沒有寫入任何資料；需要這份資料的話請重新檢查後再確認"
+        in (recon["warnings"])
+    )
+    assert _complete(scene).status_code == 200
 
 
 # --- 完成開帳 -------------------------------------------------------------------------------

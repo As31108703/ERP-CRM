@@ -2,7 +2,8 @@
 
 - `reconciliation(db, company_id) -> dict`：
   `{controls: [{role, label, detail_total, ledger_amount, diff, ok}], debit_total, credit_total,
-  balanced, suspense_amount, stock_summary: [{warehouse_code, item_count, qty_total, value_total}],
+  balanced, suspense_amount,
+  stock_summary: [{warehouse_code, item_count, qty_total, value_total_minor}],
   ar_aging: [{bucket, label, amount}], ap_aging, trial_balance_ok, blockers, warnings}`。
   - 統制科目（子專案 3 的 `CONTROL_ROLES`）：`detail_total` 是明細帳（期初未沖項目合計、庫存
     期初開帳單依商品種類合計後四捨五入到元，`accounting.opening.status().control[].amount`）；
@@ -10,27 +11,31 @@
     數字（沒填時開帳傳票會用明細合計）。金額都是整數元。
   - `debit_total`／`credit_total`：子專案 3 的合計（已過帳時是開帳傳票，含期初待確認）；
     `suspense_amount` 是開帳傳票記到期初待確認的金額。
-  - `stock_summary`：各倉庫期初開帳異動的商品數、數量與金額（`value_total` 是分，庫存的金額
-    單位；作廢的反向異動一併相加）。
-  - `ar_aging`／`ap_aging`：開帳日前一天的應收／應付帳齡合計（子專案 3 的帳齡表）。
-  - `blockers`：完成開帳前要處理的事（寫入中或寫入失敗的搬遷批次、會計啟用時開帳傳票還沒過帳、
-    借貸不平衡、統制科目與明細不符）；`warnings`：開帳日不是 1 月 1 日、期初待確認、
-    開帳傳票已過帳後要改期初資料要先沖回。
+  - `stock_summary`：各倉庫期初開帳異動的商品數、數量與金額（`value_total_minor` 是分，庫存的
+    金額單位，也是回應裡唯一以分計的欄位；作廢的反向異動一併相加）。
+  - `ar_aging`／`ap_aging`：開帳日當天的應收／應付帳齡合計（子專案 3 的帳齡表；期初未沖項目的
+    單據日期可以是開帳日當天）。
+  - `blockers`：完成開帳前要處理的事（寫入中的搬遷批次、會計啟用時開帳傳票還沒過帳、借貸不平衡、
+    統制科目與明細不符）；`warnings`：寫入失敗的搬遷批次（整批回滾，沒有寫入資料；裁定 I-3）、
+    開帳日不是 1 月 1 日、期初待確認、開帳傳票已過帳後要改期初資料要先沖回。
   沒有啟用會計時，會計相關的欄位是空的或 0，只看搬遷批次。
 - 命令（模組 `migration`，router 掛上）：
   - `post_opening(ctx, body)`：`migration.post_opening {suspense?}` → `accounting.opening.post`；
   - `complete(ctx, version)`：`migration.complete`，`blockers` 不為空 409 `opening_not_ready`
     （`detail.reasons`）；
   - `reopen(ctx, body, version)`：`migration.reopen {reason}`，開帳月已結帳（總帳期間鎖定）或
-    已結算成本 409 `reopen_blocked`（`detail.links`）；不自動沖回開帳傳票（裁定 R-18）。
-  完成與重新開帳以 `mig_settings.row_version`（狀態的 `opening_version`）作 `If-Match-Record`。
+    已結算成本 409 `reopen_blocked`（`detail.links`：盤點、調整傳票；沖回開帳傳票不能解除這兩種
+    鎖定，所以不列）；不自動沖回開帳傳票（裁定 R-18）。
+  完成與重新開帳以 `mig_settings.row_version`（狀態的 `opening_version`）作 `If-Match-Record`，
+  並鎖住這一列（FOR UPDATE）；搬遷的寫入（`state.require_not_completed`）與前置條件（FOR SHARE）
+  鎖同一列，彼此依序執行。
 - 前置條件（藍圖 #66）：開帳日所在月份還沒完成開帳時，成本結算與月結都擋下，原因
   `NOT_COMPLETED`。月結那一條在子專案 3 自己的「期初餘額還沒完成」已經出現時不重複
   （裁定 R-20）；成本結算那一條不論會計狀態一律檢查。
 """
 
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
@@ -69,7 +74,6 @@ REASON_MAX = 200
 
 COUNT_PATH = "/erp/inventory/counts"
 ADJUST_VOUCHER_PATH = "/erp/accounting/vouchers/new"
-OPENING_PATH = "/erp/accounting/opening"
 
 
 # --- 搬遷批次 ---------------------------------------------------------------------------------
@@ -97,18 +101,23 @@ def live_batches(db: Session, company_id: uuid.UUID, now: datetime) -> dict[str,
     return out
 
 
-def _batch_blockers(by_kind: dict[str, list[ImpBatchRow]]) -> list[str]:
-    """寫入中的批次；寫入失敗、而且之後沒有同種類批次寫入完成的批次（`#n` 是精靈列出的順序）。"""
-    out: list[str] = []
+def _batch_problems(by_kind: dict[str, list[ImpBatchRow]]) -> tuple[list[str], list[str]]:
+    """（blockers, warnings）：寫入中的批次擋下完成開帳；寫入失敗、而且之後沒有同種類批次寫入
+    完成的批次只提醒（寫入失敗整批回滾，沒有寫進任何資料；`#n` 是精靈列出的順序）。"""
+    blockers: list[str] = []
+    warnings: list[str] = []
     committing = sum(1 for batches in by_kind.values() for b in batches if b.status == COMMITTING)
     if committing:
-        out.append(f"還有 {committing} 個搬遷批次正在寫入")
+        blockers.append(f"還有 {committing} 個搬遷批次正在寫入")
     for kind, batches in by_kind.items():
         for n, batch in enumerate(batches, start=1):
             later = batches[n:]
             if batch.status == FAILED and not any(b.status == COMMITTED for b in later):
-                out.append(f"{fields.KINDS[kind].label}批次 #{n} 寫入失敗，請重新檢查")
-    return out
+                warnings.append(
+                    f"{fields.KINDS[kind].label}批次 #{n} 寫入失敗，沒有寫入任何資料；"
+                    "需要這份資料的話請重新檢查後再確認"
+                )
+    return blockers, warnings
 
 
 # --- 核對 -------------------------------------------------------------------------------------
@@ -184,7 +193,7 @@ def stock_summary(db: Session, company_id: uuid.UUID) -> list[dict[str, Any]]:
             "warehouse_code": r.code,
             "item_count": int(r.items),
             "qty_total": format_qty(Decimal(r.qty)),
-            "value_total": int(r.value),
+            "value_total_minor": int(r.value),
         }
         for r in db.execute(_STOCK, {"c": company_id})
     ]
@@ -203,7 +212,7 @@ def _accounting_part(
         suspense_id = coa.role_map(db, company_id).get("opening_suspense")
         suspense = abs(nets.get(suspense_id, 0)) if suspense_id is not None else 0
     day = opening_date(db, company_id)
-    as_of = day - timedelta(days=1)
+    as_of = day
     part = {
         "controls": controls,
         "debit_total": debit,
@@ -247,11 +256,11 @@ def reconciliation(
         raise RuntimeError("公司不存在")
     mig = state.read(db, company_id)
     opening_status = mig.opening_status if mig is not None else state.NOT_STARTED
-    blockers = _batch_blockers(live_batches(db, company_id, now or clock.utcnow()))
-    warnings: list[str] = []
+    blockers, warnings = _batch_problems(live_batches(db, company_id, now or clock.utcnow()))
     if ACCOUNTING in company.modules:
-        part, more_blockers, warnings = _accounting_part(db, company_id, opening_status)
+        part, more_blockers, more_warnings = _accounting_part(db, company_id, opening_status)
         blockers += more_blockers
+        warnings += more_warnings
     else:
         part = {
             "controls": [],
@@ -346,8 +355,6 @@ def reopen_blocked(db: Session, company: WorkspaceRow) -> Problem | None:
         links.append({"label": "去盤點", "path": COUNT_PATH})
     if ACCOUNTING in company.modules:
         links.append({"label": "新增調整傳票", "path": ADJUST_VOUCHER_PATH})
-        if acc_opening.opening_voucher(db, company.id) is not None:
-            links.append({"label": "先沖回開帳傳票", "path": OPENING_PATH})
     return Problem(
         409,
         "reopen_blocked",
@@ -388,9 +395,11 @@ def reopen(ctx: CommandContext, body: dict[str, Any], version: int) -> str:
 
 
 def _opening_month_open(db: Session, company_id: uuid.UUID, yyyymm: str) -> bool:
-    return yyyymm == month_of(opening_date(db, company_id)) and not state.opening_completed(
-        db, company_id
-    )
+    """`yyyymm` 是開帳月而且還沒完成開帳。開帳狀態列加共享鎖：成本結算、月結與重新開帳
+    （FOR UPDATE）依序執行，不會出現「開帳月已結算、開帳狀態卻是進行中」。"""
+    if yyyymm != month_of(opening_date(db, company_id)):
+        return False
+    return not state.opening_completed(db, company_id, share_lock=True)
 
 
 def _cost_precondition(db: Session, company_id: uuid.UUID, yyyymm: str) -> list[str]:

@@ -158,6 +158,13 @@ MESSAGES: dict[str, str] = {
     ),
     "parent_archived": "上層科目 {value} {name} 已經封存，不能在底下新增科目",
     "parent_has_entries": "上層科目 {value} {name} 已經有傳票，不能再分細項；請改在同一層新增科目",
+    "parent_linked": (
+        "上層科目 {value} {name} 是銀行帳戶或通路帳號專用的科目，不能再分細項，否則收付款會記不進去"
+    ),
+    "parent_has_open_items": (
+        "上層科目 {value} {name} 已經有期初未沖項目，不能再分細項，否則這些項目會留在不能記帳的"
+        "科目上。請先匯入新增科目、再匯入期初應收應付，或到『期初餘額』移除這些項目後再分"
+    ),
     "parent_roles_move": (
         "上層科目 {value} {name} 有了子科目後會變成不能直接記帳的彙總科目，"
         "它的系統用途（{roles}）會移到新的科目 {child}"
@@ -168,6 +175,10 @@ MESSAGES: dict[str, str] = {
     ),
     "account_not_postable": "科目 {value} {name}{why}，請改填可以記帳的科目",
     "party_required": "{message}",
+    "too_many_accounts": "科目期初餘額最多 {max} 個科目，這一列超過了，請合併或刪掉不需要的科目",
+    "opening_posted": (
+        "開帳傳票已經過帳，不能再匯入科目期初餘額。要修改請先到『期初餘額』沖回開帳傳票"
+    ),
     "both_sides": "『借方餘額』和『貸方餘額』都有填，一個科目只能填其中一邊",
     "amount_missing": (
         "『借方餘額』和『貸方餘額』都是空的，請填其中一邊；餘額是 0 的科目可以刪掉這一列"
@@ -182,8 +193,12 @@ MESSAGES: dict[str, str] = {
 NOT_POSTABLE_ARCHIVED = "已經封存"
 NOT_POSTABLE_PARENT = "底下還有細項"
 
+# 應收、應付與存貨以外的統制角色（例如預付、預收）的單據名稱
+OTHER_DOC_LABEL = "單據"
+
 # `control_mismatch` 的明細名稱與單據名稱，依統制科目的明細來源分類（不是角色清單）：
-# 期初未沖項目依應收／應付（`accounting.opening.open_items_side`），存貨角色是庫存期初開帳單
+# 應收、應付（`accounting.opening.SIDE_ROLES`）與存貨角色（庫存期初開帳單）；其他記未沖項目的
+# 角色由角色名稱推得（`accounts.control_labels`）
 CONTROL_DETAIL_LABELS: dict[str, tuple[str, str]] = {
     "receivable": ("期初應收明細", "發票"),
     "payable": ("期初應付明細", "發票"),

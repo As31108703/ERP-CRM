@@ -341,8 +341,7 @@ def _commit(ctx: CommandContext, batch: ImpBatchRow, rows: list[ImpRowRow]) -> C
     k = fileimport.get_kind(KIND)
     assert k is not None
     company_id = ctx.require_workspace().id
-    if state.opening_completed(ctx.db, company_id):
-        raise state.opening_completed_problem()
+    state.require_not_completed(ctx)
     typed = [(r.row_no, fileimport.typed_values(k, r.values)) for r in rows]
     for row_no, v in typed:
         if kinds.is_total_row(KIND, v):

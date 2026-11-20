@@ -9,7 +9,9 @@
 新增科目：
 - 預檢：代碼已在科目表 → `account_exists`；檔案內代碼重複 → `duplicate_in_file`；上層科目
   不在科目表、也不是檔案裡其他列新增的科目（含互相引用的循環）→ `parent_missing`；上層科目
-  已封存 → `parent_archived`；上層科目可記帳而且已經有傳票 → `parent_has_entries`；上層科目
+  已封存 → `parent_archived`；上層科目是銀行帳戶或通路帳號專用的科目 → `parent_linked`；上層
+  科目可記帳而且已經有傳票 → `parent_has_entries`、已經有期初未沖項目 →
+  `parent_has_open_items`（子專案 3 `add_child` 的規則，否則項目會留在不可記帳的科目）；上層科目
   第一次有子科目、身上的系統用途會移到新科目 → warning `parent_roles_move`（子專案 3
   `add_child` 的規則）；代碼、名稱太長 → `text_too_long`。
 - 寫入：依上層科目排序（上層先寫，同一個檔案的子科目可以引用前面列新增的科目），逐列
@@ -22,7 +24,8 @@
   超出範圍 → `money_invalid`；檔案內代碼重複 → `duplicate_in_file`；統制科目
   （`accounting.opening.CONTROL_ROLES`，由子專案 3 推得，這裡不列角色）有填而且與明細合計
   （`accounting.opening.status().control[].amount`，存貨依商品種類合計後四捨五入到元）不同 →
-  `control_mismatch`。
+  `control_mismatch`；超過子專案 3 的上限（`LINES_MAX` 列）→ `too_many_accounts`；開帳傳票已經
+  過帳 → 每列 `opening_posted`（子專案 3 不接受修改，寫入一定失敗）。
 - 寫入：`accounting.opening.save(ctx, [OpeningLineIn(account_id, debit, credit), …])` 一次存成
   期初餘額草稿（統制科目的列照樣傳入，只供子專案 3 比對）；不在這裡過帳。寫入前重新比對統制
   科目（明細在預檢之後變了時整批失敗）。`created_ref` 是科目 id。
@@ -54,6 +57,7 @@ from src.modules.migration.messages import (
     MESSAGES,
     NOT_POSTABLE_ARCHIVED,
     NOT_POSTABLE_PARENT,
+    OTHER_DOC_LABEL,
 )
 from src.modules.migration.open_items import finance_params
 from src.platform.context import CommandContext
@@ -157,6 +161,8 @@ def _order_checks(
     by_no = {r.row_no: r for r in rows}
     _order_list, missing = _order(new_rows, set(chart))
     with_entries = coa.accounts_with_entries(db, company_id)
+    with_items = coa.accounts_with_open_items(db, company_id)
+    linked = coa.linked_account_ids(db, company_id)
     held = coa.roles_by_account(db, company_id)
     first_child: set[uuid.UUID] = set()
     for row_no, _code, parent_key in new_rows:
@@ -169,8 +175,12 @@ def _order_checks(
             continue
         elif parent.archived_at is not None:
             checks.error(row_no, "parent_archived", **params, name=parent.name)
+        elif parent.id in linked:
+            checks.error(row_no, "parent_linked", **params, name=parent.name)
         elif parent.postable and parent.id in with_entries:
             checks.error(row_no, "parent_has_entries", **params, name=parent.name)
+        elif parent.postable and parent.id in with_items:
+            checks.error(row_no, "parent_has_open_items", **params, name=parent.name)
         elif parent.postable and parent.id not in first_child:
             first_child.add(parent.id)
             moving = [r for r in held.get(parent.id, []) if not roles.ROLES[r].parent]
@@ -194,8 +204,7 @@ def _account_commit(ctx: CommandContext, batch: ImpBatchRow, rows: list[ImpRowRo
     k = fileimport.get_kind(ACCOUNT.kind)
     assert k is not None
     company_id = ctx.require_workspace().id
-    if state.opening_completed(ctx.db, company_id):
-        raise state.opening_completed_problem()
+    state.require_not_completed(ctx)
     typed = {r.row_no: fileimport.typed_values(k, r.values) for r in rows}
     chart = chart_by_code(ctx.db, company_id)
     codes = {key: a.code for key, a in chart.items()}
@@ -234,10 +243,15 @@ def _net(debit: int, credit: int, side: str) -> int:
 
 
 def control_labels(role: str) -> tuple[str, str]:
-    """統制角色的（明細名稱, 單據名稱）：存貨角色是庫存期初開帳單，其他是期初未沖項目。"""
+    """統制角色的（明細名稱, 單據名稱）：存貨角色是庫存期初開帳單；應收、應付本身
+    （`accounting.opening.SIDE_ROLES` 的角色）是期初應收／應付明細；其他記未沖項目的角色
+    （例如預付、預收）由角色名稱推得「期初{名稱}明細」、單據名稱是「單據」。"""
     if role in acc_opening.INVENTORY_ROLES:
         return CONTROL_DETAIL_LABELS["inventory"]
-    return CONTROL_DETAIL_LABELS[acc_opening.open_items_side(role)]
+    for side, side_role in acc_opening.SIDE_ROLES.items():
+        if role == side_role:
+            return CONTROL_DETAIL_LABELS[side]
+    return f"期初{roles.label(role)}明細", OTHER_DOC_LABEL
 
 
 def mismatch_params(control: dict[str, Any], user: int) -> dict[str, str]:
@@ -289,13 +303,21 @@ def _balance_precheck(
 ) -> list[RowResult]:
     checks = rules.Checks()
     company_id = ctx.require_workspace().id
+    if acc_opening.opening_voucher(ctx.db, company_id) is not None:
+        # 開帳傳票已過帳：子專案 3 不接受修改期初餘額，寫入一定失敗，預檢就擋下
+        for r in rows:
+            checks.error(r.row_no, "opening_posted", field="code")
+        return checks.out()
     chart = chart_by_code(ctx.db, company_id)
     controls = _controls(ctx.db, company_id)
     dup = rules.dups(rows, lambda r: normalize_code(r.values["code"]))
-    for r in rows:
+    for n, r in enumerate(rows, start=1):
         code = r.values["code"]
         params = {**rules.field_params(BALANCE, "code"), "value": code}
         account = chart.get(normalize_code(code))
+        if n > acc_opening.LINES_MAX:
+            checks.error(r.row_no, "too_many_accounts", field="code", max=acc_opening.LINES_MAX)
+            continue
         if r.row_no in dup:
             checks.error(r.row_no, "duplicate_in_file", **params, other_row=dup[r.row_no])
             continue
@@ -326,8 +348,7 @@ def _balance_commit(ctx: CommandContext, batch: ImpBatchRow, rows: list[ImpRowRo
     k = fileimport.get_kind(BALANCE.kind)
     assert k is not None
     company_id = ctx.require_workspace().id
-    if state.opening_completed(ctx.db, company_id):
-        raise state.opening_completed_problem()
+    state.require_not_completed(ctx)
     typed = [(r.row_no, fileimport.typed_values(k, r.values)) for r in rows]
     for row_no, v in typed:
         if kinds.is_total_row(BALANCE.kind, v):
