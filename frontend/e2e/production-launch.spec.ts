@@ -546,11 +546,18 @@ test("launch › privacy request", async ({ browser }, info) => {
     await expect(page.getByTestId("privacy-done")).toContainText("已遮蔽");
 
     // 客戶頁顯示遮蔽後的值；業務看訂單時看不到買方姓名
-    const shown = await apiGet<{ name: string; phone: string | null }>(owner.api, `/api/v1/crm/customers/${customer}`, company);
-    expect(shown.phone).toBe("［已依當事人請求刪除］");
+    const ERASED = "［已依當事人請求刪除］";
+    const record = JSON.stringify(await apiGet(owner.api, `/api/v1/crm/records/${customer}`, company));
+    expect(record).toContain(ERASED);
+    expect(record).not.toContain(phone);
+    await open(page, "/m/crm", "page-crm-production");
+    await page.getByTestId("crm-show-archived").check();
+    await expect(page.getByTestId("crm-row").filter({ hasText: ERASED }).first()).toBeVisible();
+    await expect(page.getByTestId("page-crm-production")).not.toContainText(phone);
     const sp = await salesCtx.newPage();
+    const orderDoc = await apiGet<{ doc_no: string }>(owner.api, `/api/v1/sales/sales-orders/${order}`, company);
     await sp.goto(`/#/erp/sales/orders/${order}`);
-    await expect(sp.getByText(/SO-|訂單/).first()).toBeVisible();
+    await expect(sp.getByText(orderDoc.doc_no).first()).toBeVisible();
     await expect(sp.locator("body")).not.toContainText(person);
   } finally {
     await accountantCtx.close();
@@ -579,8 +586,8 @@ test("launch › legal acceptance", async ({ browser }, info) => {
     await page.getByTestId("register-email").fill(uniqueEmail("launch-legal-new"));
     await page.getByTestId("register-name").fill("新帳號");
     await page.getByTestId("register-password").fill(PASSWORD);
-    const terms = page.getByRole("checkbox", { name: /服務條款/ });
-    const privacy = page.getByRole("checkbox", { name: /隱私權政策/ });
+    const terms = page.getByTestId("register-accept-terms");
+    const privacy = page.getByTestId("register-accept-privacy");
     await expect(terms).toBeVisible();
     await expect(privacy).toBeVisible();
     await page.getByTestId("register-submit").click();
@@ -599,11 +606,24 @@ test("launch › legal acceptance", async ({ browser }, info) => {
     });
     const ep = existing.page;
     await uiLogin(ep, existing.account);
-    await expect(ep.getByText("新增資料保存期間的說明")).toBeVisible();
-    await expect(ep.getByRole("button", { name: /同意/ })).toBeVisible();
-    await ep.getByRole("button", { name: /先去匯出/ }).click();
-    await open(ep, "/company/billing", "page-billing");
+    const gate = ep.getByTestId("legal-gate");
+    await expect(gate).toBeVisible();
+    await expect(gate.getByTestId("legal-gate-item-terms")).toContainText("新增資料保存期間的說明");
+    await expect(gate.getByTestId("legal-gate-accept-terms")).toBeVisible();
+    // 還不想同意：可以先去匯出資料（唯讀瀏覽）
+    await gate.getByTestId("legal-gate-export").click();
+    await expect(ep.getByTestId("legal-gate")).toHaveCount(0);
     await expect(ep.getByTestId("export-panel")).toBeVisible();
+    // 頂端仍提醒還沒同意，可以回去檢視並同意
+    await expect(ep.getByTestId("legal-gate-band")).toBeVisible();
+    await ep.getByTestId("legal-gate-resume").click();
+    // 服務條款 v2 一定要同意；這個帳號若在隱私權政策發布前註冊，畫面也會列出隱私權政策，一併同意
+    await ep.getByTestId("legal-gate-accept-terms").click();
+    await expect(ep.getByTestId("legal-gate-item-terms")).toHaveCount(0);
+    const privacyItem = ep.getByTestId("legal-gate-accept-privacy");
+    if (await privacyItem.isVisible()) await privacyItem.click();
+    await expect(ep.getByTestId("legal-gate")).toHaveCount(0);
+    await expect(ep.getByTestId("legal-gate-band")).toHaveCount(0);
     void company;
   } finally {
     await fresh.close();

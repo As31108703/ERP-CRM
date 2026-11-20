@@ -1038,6 +1038,27 @@ docker compose -f docker-compose.channels-e2e.yaml down
 docker compose exec db sh -c 'psql -U "$POSTGRES_USER" -d erpcrm_prod -c "DELETE FROM login_attempt"'
 ```
 
+子專案 6 的情境（`frontend/e2e/production-launch.spec.ts` 與自架版的 `frontend/e2e/selfhosted.spec.ts`）同樣只對專用的 e2e 環境執行。`scripts/e2e_launch.sh up` 會在主機上建立這套環境，不碰你平常使用的 docker compose（18080、18081、8025、5436 那一套）：
+
+- 在快速測試資料庫（`E2E_LAUNCH_PG`，預設 `postgresql://erpcrm:erpcrm@localhost:5437`，不接受 5436）建立兩個新的資料庫 `erpcrm_e2e_launch_<時間>` 與 `erpcrm_e2e_launch_self_<時間>` 並套用 migration（已存在就拒絕，腳本不刪除任何資料庫，用完請自行移除）；
+- 以獨立的 `docker-compose.launch-e2e.yaml`（compose project `erpcrm-launch-e2e`，只有 Mailpit，127.0.0.1:18325／18326，沒有 volume）收信；
+- 雲端版：先以測試輔助（`backend/tests/launch/e2e_tool.py`，只接受 `erpcrm_e2e_`／`erpcrm_test_` 開頭的資料庫）建立營運公司，再帶著它的 id 啟動後端（127.0.0.1:18383）與背景工作程序；前端以 `vite preview` 在 18382（`frontend/e2e/vite.preview.config.ts`）。一般使用者走 `http://localhost:18382`，平台管理後台走 `http://127.0.0.1:18382/platform/`（`APP__PLATFORM__ALLOWED_HOSTS` 只接受這個網域）；
+- 自架版：後端 127.0.0.1:18385、前端 `http://localhost:18384`，後端目錄放 `.dev-image` 標記檔並以 `LICENSE_TEST_PUBLIC_KEYS` 帶入這次產生的測試公鑰；老闆帳號由 `create-owner` 建立，授權檔以測試私鑰簽好；
+- 金鑰、日誌、程序編號與 `e2e.env` 都放在狀態目錄 `E2E_LAUNCH_DIR`（預設 `${TMPDIR:-/tmp}/erpcrm-launch-e2e`，權限 700）。
+
+```sh
+scripts/e2e_launch.sh up
+. "${E2E_LAUNCH_DIR:-/tmp/erpcrm-launch-e2e}/e2e.env"
+cd frontend
+npx playwright test --project=production production-launch
+npx playwright test --project=selfhosted
+cd .. && scripts/e2e_launch.sh down     # 停止本腳本啟動的程序與 Mailpit
+```
+
+搬遷情境：老闆從首頁的捷徑進入精靈 → 開帳日預設下個月 1 號並存檔 → 匯入倉庫 → 下載商品範本（檔名「商品範本.xlsx」，工作表「資料」「說明」「範例」與隱藏的 `_fields`）→ 上傳條碼重複的檔案，看到「第 3 列：條碼 4710000000000 和第 2 列重複…」並下載問題清單 → 上傳修正版 → 依序匯入客戶、供應商、期初庫存（兩個倉庫、一個批號商品）、期初應收、期初應付（範例檔在 `frontend/e2e/fixtures/migration/`）→ 委任記帳事務所，記帳士匯入科目期初餘額（依科目表的系統角色產生）並過帳開帳傳票，「完成開帳」對記帳士停用 → 老闆在核對頁看到應收、應付、商品存貨都相符 → 完成開帳，成本結算頁不再出現「還沒完成開帳」。另有 390px 寬的預檢畫面不左右捲動、試用到期轉唯讀（測試輔助把試用到期日改為昨天後以 `jobs run-once` 執行 `billing.tick`；平台管理員由命令列建立，驗證碼由測試計算）→ 平台後台改為標準方案年繳 → 營運公司開出出貨單與發票請求、收到帳單信 → 登記收款後恢復可寫、平台公司清單沒有客戶名稱與支援授權的唯讀檢視和操作紀錄、停止訂閱與匯出包（`README.pdf`、`data.json`）、個資請求（查找、匯出、停止利用並遮蔽）、條款同意（發布後註冊要勾選，重大變更後登入先看到同意畫面、可以先去匯出）。自架版：沒有授權時是試用，上傳授權後每頁頁尾顯示「授權給：…（統一編號 …），標準方案，有效至 …」；診斷包先預覽檔案清單，下載的 zip 裡沒有測試客戶的 email。
+
+條款情境會在這套環境發布服務條款與隱私權政策，之後的註冊都要帶同意的版本（共用的 `registerVerified` 會自動帶上）；自架版上傳授權後就不再是試用。要重跑時請 `down` 後再 `up` 一套新的環境。
+
 開發者備註：要在 git worktree 驗證某個分支、又不想重建正在使用的容器時，也可以在主機上直接啟動分支的程式：建立全新的資料庫並以 `./scripts/migrate.sh up` 套用 migration，用 `uv run uvicorn main:app` 與 `uv run python -m src.worker` 啟動後端與 worker（正式模式另設 `APP__*`、`MAIL__*`，寄到自己另開的 Mailpit），前端 `npm run build` 後用 `npx vite preview --config <只設定 preview.proxy 把 /api 轉到該後端的設定檔>`，再以 `E2E_BASE_URL`、`E2E_PROD_BASE_URL`、`E2E_MAILPIT_URL` 指過去。這時 uvicorn 要加 `--no-proxy-headers`：vite preview 會原樣轉送 `X-Forwarded-For`，而 uvicorn 預設信任來自 127.0.0.1 的這個標頭，偽造 IP 的測試就會失敗。電子發票情境另在主機上啟動綠界替身（見上方說明），後端與 worker 都設 `EINVOICE__ECPAY_BASE_URL_OVERRIDE`，並以 `E2E_ECPAY_STUB_URL` 指過去。通路與沙盒情境另在主機上啟動官網替身與綠界物流替身（見上方說明）。模擬模式的端對端測試照上面用 docker compose 即可；正式模式的端對端測試會寫入資料，請用這種專用環境，不要對 docker compose 的正式模式執行。
 
 ## 備份與還原

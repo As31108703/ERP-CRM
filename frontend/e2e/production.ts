@@ -266,8 +266,22 @@ export async function inviteAndSignup(
   const link = await mailLink(owner.request, account.email, "accept-invite", before);
   const token = new URL(link, owner.baseURL).hash.replace(/^#token=/, "");
   await staffApi.ok("POST", "/api/v1/company/invitations/signup", { token, password: account.password, display_name: name });
-  await staffApi.me();
+  await acceptPendingLegal(staffApi);
   return account;
+}
+
+/**
+ * 以邀請加入的帳號沒有在註冊時同意條款：已發布條款的環境裡，第一次登入會先看到同意畫面。
+ * 這裡代替使用者同意 `/auth/me` 列出的待同意文件（沒有發布條款時是空的，什麼都不做）。
+ */
+export async function acceptPendingLegal(api: ProdApi): Promise<void> {
+  await api.me();
+  const res = await api.get("/api/v1/auth/me");
+  expect(res.ok(), `GET /auth/me → ${res.status()}`).toBeTruthy();
+  const pending = ((await res.json()) as { pending_legal?: { kind: string; version: number; company_id?: string }[] }).pending_legal ?? [];
+  for (const doc of pending) {
+    await api.ok("POST", "/api/v1/legal/accept", { kind: doc.kind, version: doc.version, ...(doc.company_id ? { company_id: doc.company_id } : {}) });
+  }
 }
 
 /** 以介面登入。 */

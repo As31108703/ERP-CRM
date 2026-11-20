@@ -146,7 +146,7 @@ stop_bg() {
 
 wait_http() { # wait_http 網址 說明
   for _ in $(seq 1 120); do
-    if curl -fsS -o /dev/null "$1"; then return 0; fi
+    if curl -fs -o /dev/null "$1"; then return 0; fi
     sleep 1
   done
   die "$2 沒有回應（$1），請看 $DIR 的日誌"
