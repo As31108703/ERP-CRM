@@ -32,6 +32,9 @@ class AccountRow(SQLModel, table=True):
     backup_code_hashes: list[str] = Field(
         default_factory=list, sa_column=Column(ARRAY(Text), nullable=False)
     )
+    # 計算備用碼時金鑰的指紋（`secretbox.key_id`）；NULL 是 000511 之前產生的。金鑰輪換後
+    # 統計仍以舊金鑰驗證的帳號
+    backup_codes_key_id: str | None = None
     email_verified_at: datetime | None = Field(default=None, sa_column=_tz(nullable=True))
     disabled_at: datetime | None = Field(default=None, sa_column=_tz(nullable=True))
     rate_start: datetime = Field(default_factory=_now, sa_column=_tz())

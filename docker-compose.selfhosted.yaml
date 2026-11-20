@@ -34,6 +34,8 @@ x-self-env: &self-env
   APP__MODE: production
   APP__DEPLOYMENT: self_hosted
   APP__SECRET_KEY: ${SELF_SECRET_KEY:-}
+  # 金鑰輪換期間的舊金鑰（JSON 陣列），見 README「金鑰輪換」
+  APP__SECRET_KEYS_PREVIOUS: ${SELF_SECRET_KEYS_PREVIOUS:-[]}
   APP__PUBLIC_URL: ${SELF_PUBLIC_URL:-http://localhost:18082}
   APP__ALLOWED_ORIGINS: "[]"
   APP__LICENSE_FILE: /license/erpcrm.license

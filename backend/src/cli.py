@@ -19,7 +19,11 @@
   只印代碼與計數；有任何一項不通過時結束碼 1；
 - `license reset-clock`：自架版。伺服器時鐘曾被調到未來又改回來、系統因此以未來的時間判斷授權
   而唯讀時，把看過的最晚時間重設為現在（寫平台稽核）。只有主機上的維運人員能執行，沒有對應的
-  網頁或 API。
+  網頁或 API；
+- `rotate-secret [--dry-run]`：換上新的 `APP__SECRET_KEY`（舊的放進 `APP__SECRET_KEYS_PREVIOUS`）
+  後，把所有登記的加密欄位改用新金鑰重新加密（`src/modules/ops/rotate.py`，可以中斷、可以重複
+  執行）；只印欄位名稱與筆數，不印金鑰或明文。有解不開的資料時結束碼 1，仍有舊金鑰的密文時
+  結束碼 2。只在主機上執行，沒有對應的網頁或 API。
 
 連結的網址開頭是 `APP__PUBLIC_URL`；沒有設定時只印出路徑。
 連結只印到標準輸出給執行的人，不寫進日誌。
@@ -43,6 +47,7 @@ from src.modules.auth import passwords, service, tokens
 from src.modules.auth.entity import AccountRow
 from src.modules.company import service as company_service
 from src.modules.license import state as license_state
+from src.modules.ops import rotate as ops_rotate
 from src.modules.ops import upgrade as ops_upgrade
 from src.modules.ops import verify as ops_verify
 from src.modules.platform_admin import operators as platform_operators
@@ -251,6 +256,20 @@ def _verify(args: argparse.Namespace, settings: Settings) -> int:
     return 0 if all(r.ok for r in results) else 1
 
 
+def _rotate_secret(args: argparse.Namespace, settings: Settings) -> int:
+    engine = make_engine(settings)
+    try:
+        check_instance(engine, settings)
+        result = ops_rotate.run(engine, settings, dry_run=args.dry_run)
+    except ops_rotate.RotateError as exc:
+        raise CliError("rotate_mismatch", str(exc)) from None
+    finally:
+        engine.dispose()
+    for line in ops_rotate.report(result):
+        print(line)
+    return result.exit_code
+
+
 def _license_reset_clock(args: argparse.Namespace, settings: Settings) -> None:
     if settings.app.deployment != "self_hosted":
         raise CliError("not_available", "license reset-clock 只用於自架版")
@@ -315,6 +334,10 @@ def _parser() -> argparse.ArgumentParser:
     verify = sub.add_parser("verify", help="資料驗證（只印代碼與計數）")
     verify.set_defaults(run=_verify)
 
+    rotate = sub.add_parser("rotate-secret", help="所有加密欄位改用目前的 APP__SECRET_KEY 重新加密")
+    rotate.add_argument("--dry-run", action="store_true", help="只統計，不寫入資料庫")
+    rotate.set_defaults(run=_rotate_secret)
+
     license_parser = sub.add_parser("license", help="自架版授權")
     license_sub = license_parser.add_subparsers(dest="license_command", required=True)
     reset_clock = license_sub.add_parser(
@@ -336,7 +359,7 @@ def main(argv: list[str] | None = None, *, settings: Settings | None = None) -> 
     except (CliError, Problem) as exc:
         print(f"錯誤（{exc.code}）：{exc.message}", file=sys.stderr)
         return 1
-    # 大部分子命令成功時不回傳；upgrade、verify 回傳自己的結束碼
+    # 大部分子命令成功時不回傳；upgrade、verify、rotate-secret 回傳自己的結束碼
     return result if isinstance(result, int) else 0
 
 
