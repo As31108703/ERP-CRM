@@ -48,6 +48,7 @@ from src.modules.license.router import router as license_router
 from src.modules.logistics.map_sessions import map_router as cvs_map_router
 from src.modules.manufacturing.router import router as manufacturing_router
 from src.modules.migration.router import router as migration_router
+from src.modules.ops import upgrade as ops_upgrade
 from src.modules.platform_admin import guard as platform_guard
 from src.modules.platform_admin.router import router as platform_admin_router
 from src.modules.projects.router import router as projects_router
@@ -153,9 +154,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        # 資料庫的模式標記與 APP__MODE 不符時拒絕啟動
+        # 資料庫的模式標記與 APP__MODE 不符時拒絕啟動；
+        # 正式模式：上一次升級失敗（`app_upgrade_log` 最後一筆是 failed）時拒絕啟動
         try:
             check_instance(engine, settings)
+            ops_upgrade.check_startup(engine, settings)
         except Exception:
             engine.dispose()
             raise

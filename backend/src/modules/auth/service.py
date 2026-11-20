@@ -34,8 +34,8 @@ from src.core.problem import Problem
 from src.middleware.session import (
     auth_cookie_header,
     auth_token,
+    cookie_secure,
     hash_token,
-    request_scheme,
 )
 from src.modules.auth import mailer, passwords, throttle, tokens, totp
 from src.modules.auth.entity import AccountRow, AuthSessionRow, AuthTokenRow, KnownDeviceRow
@@ -229,7 +229,7 @@ def require_account(
 
 
 def _set_cookie(ctx: AuthContext, token: str, max_age: int) -> None:
-    secure = request_scheme(ctx.request.scope, ctx.request.headers) == "https"
+    secure = cookie_secure(ctx.settings, ctx.request.scope, ctx.request.headers)
     ctx.response.headers.append("set-cookie", auth_cookie_header(token, max_age, secure))
 
 
@@ -355,7 +355,7 @@ def _remember_device(ctx: AuthContext, account: AccountRow) -> None:
             expires_at=ctx.now + DEVICE_TTL,
         )
     )
-    secure = request_scheme(ctx.request.scope, ctx.request.headers) == "https"
+    secure = cookie_secure(ctx.settings, ctx.request.scope, ctx.request.headers)
     cookie = (
         f"{DEVICE_COOKIE}={token}; Path={DEVICE_COOKIE_PATH}; HttpOnly; SameSite=Strict; "
         f"Max-Age={int(DEVICE_TTL.total_seconds())}"

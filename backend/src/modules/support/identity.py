@@ -55,7 +55,7 @@ from src.core import clock
 from src.core.ids import token_hex
 from src.core.problem import Problem
 from src.middleware.errors import problem_response
-from src.middleware.session import hash_token, request_scheme
+from src.middleware.session import cookie_secure, hash_token
 from src.modules.platform_admin.auth import ABSOLUTE_TIMEOUT, OperatorContext
 from src.modules.platform_admin.entity import OperatorRow
 from src.modules.support.entity import SupportGrantRow, SupportSessionRow, parse_grant_id
@@ -454,10 +454,7 @@ def enter(
 
 
 def _secure(settings: Settings, request: Request) -> bool:
-    public = settings.app.public_url or ""
-    return public.startswith("https://") or request_scheme(request.scope, request.headers) == (
-        "https"
-    )
+    return cookie_secure(settings, request.scope, request.headers)
 
 
 def _set_cookie(settings: Settings, request: Request, response: Response, token: str, age: int):
