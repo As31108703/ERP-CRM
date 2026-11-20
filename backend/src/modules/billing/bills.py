@@ -267,6 +267,24 @@ def lock(db: Session, bill_id: uuid.UUID) -> BillRow | None:
     return db.get(BillRow, bill_id, with_for_update=True, populate_existing=True)
 
 
+def lock_open(db: Session, company_id: uuid.UUID) -> list[BillRow]:
+    """依 `period_start` 鎖住公司未付的帳單並回傳。鎖序一律「帳單 → 訂閱」（與 `pay` 相同）：
+    停止、恢復訂閱與每日排程的狀態轉換在鎖訂閱之前先呼叫，免得與沖帳互相等待而死結。
+    正在付款的帳單會等付款提交，提交後已付，不在回傳之中。"""
+    stmt = select(BillRow).where(BillRow.company_id == company_id, BillRow.status == OPEN)
+    return _locked_rows(db, stmt)
+
+
+def lock_all(db: Session, company_id: uuid.UUID) -> list[BillRow]:
+    """依 `period_start` 鎖住公司的全部帳單並回傳（統一編號釋出判斷有沒有已付帳單之前）。"""
+    return _locked_rows(db, select(BillRow).where(BillRow.company_id == company_id))
+
+
+def _locked_rows(db: Session, stmt: Any) -> list[BillRow]:
+    stmt = stmt.order_by(col(BillRow.period_start), col(BillRow.id)).with_for_update()
+    return list(db.exec(stmt.execution_options(populate_existing=True)).all())
+
+
 def missing() -> Problem:
     return Problem(404, "bill_missing", "找不到這張帳單")
 
@@ -572,7 +590,7 @@ def withdraw_open(
         stmt = stmt.where(BillRow.period_start >= since)
     if before is not None:
         stmt = stmt.where(BillRow.period_start < before)
-    rows = list(db.exec(stmt.order_by(col(BillRow.period_start)).with_for_update()).all())
+    rows = _locked_rows(db, stmt)
     for row in rows:
         withdraw(db, row, reason=reason, now=now)
     return [r.id for r in rows]

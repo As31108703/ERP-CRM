@@ -60,7 +60,10 @@ _OPEN_BILL = text("SELECT 1 FROM billing_bill WHERE company_id = :c AND status =
 
 
 def _locked(ctx: CommandContext) -> SubscriptionRow:
-    row = subscription.lock(ctx.db, ctx.require_workspace().id)
+    company_id = ctx.require_workspace().id
+    # 鎖序「帳單 → 訂閱」，與付款相同（最終審查 m-1）
+    bills.lock_open(ctx.db, company_id)
+    row = subscription.lock(ctx.db, company_id)
     if row is None:
         raise subscription.no_subscription()
     return row

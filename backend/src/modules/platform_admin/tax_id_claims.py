@@ -173,7 +173,7 @@ def release(
     mails: list[tuple[str, str, str]],
 ) -> tuple[dict[str, Any], uuid.UUID | None]:
     """釋出統一編號（見模組說明），回傳 (平台稽核的 detail, 受影響的公司)。鎖的順序：申請 →
-    公司列 → 訂閱列。"""
+    公司列 → 公司的全部帳單 → 訂閱列。"""
     ensure(set(body) <= {"confirm_tax_id"}, 422, "payload_invalid", "參數不符")
     claim = _lock(db, raw_id)
     if body.get("confirm_tax_id") != claim.tax_id:
@@ -193,19 +193,17 @@ def release(
     company_id: uuid.UUID | None = None
     if holder is not None:
         company_id = holder.id
-        paid = db.execute(
-            text("SELECT 1 FROM billing_bill WHERE company_id = :c AND status = 'paid' LIMIT 1"),
-            {"c": holder.id},
-        ).first()
-        if paid is not None or subscription.is_operator(settings, holder.id):
+        # 先鎖住這家公司的全部帳單再判斷有沒有已付：正在沖帳的帳單要等付款提交後才看得到
+        # 「已付」（最終審查 m-2）。鎖序與收款相同：帳單 → 訂閱
+        paid = any(b.status == bills.PAID for b in bills.lock_all(db, holder.id))
+        if paid or subscription.is_operator(settings, holder.id):
             raise Problem(409, "tax_id_release_blocked", BLOCKED_MESSAGE)
         db.execute(
             text("UPDATE workspace SET tax_id_released_at = :now WHERE id = :c"),
             {"now": now, "c": holder.id},
         )
         # 未付的帳單一併系統作廢（與退訂相同的路徑：作廢帳單並排入營運公司沖回出貨單，已開的
-        # 發票依一般流程作廢或折讓），免得之後收到一家即將刪除的公司的款項。鎖的順序與收款相同：
-        # 帳單 → 訂閱
+        # 發票依一般流程作廢或折讓），免得之後收到一家即將刪除的公司的款項
         voided = bills.withdraw_open(db, holder.id, reason=VOID_REASON, now=now)
         if voided:
             detail["voided_bills"] = [str(b) for b in voided]

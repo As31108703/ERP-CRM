@@ -10,11 +10,13 @@ import inspect
 import io
 import json
 import re
+import threading
+import time
 import uuid
 import zipfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +30,8 @@ from starlette.routing import Mount
 
 from src.config.settings import Settings
 from src.core import clock
-from src.modules.billing import bills, limits_source, purge, subscription, tick
+from src.core.problem import Problem
+from src.modules.billing import bills, cancel, limits_source, purge, subscription, tick
 from src.platform import commands, company_data, events, jobs, pipeline
 from src.platform.commands import Command
 from src.platform.context import CommandContext
@@ -37,7 +40,7 @@ from tests.erp.accounting.helpers import consume_all
 from tests.erp.developer.helpers import DEV
 from tests.erp.einvoice.conftest import _einvoice_hooks, _simulated_provider  # noqa: F401
 from tests.erp.einvoice.helpers import EinvUser
-from tests.erp.helpers import ITEMS, add_member
+from tests.erp.helpers import ITEMS, add_member, erp_ctx
 from tests.job_helpers import run_due_once
 from tests.launch.helpers import LaunchUser, seed_plans
 from tests.launch.test_platform_imports import closure
@@ -257,6 +260,95 @@ def test_cancel_withdrawn_and_trial_cancel(
     row = _sub(prod_engine, late)
     assert row["status"] == "cancelled" and row["purge_after"] is not None
     assert error(other.post(CANCEL, {"confirm_downloaded": True})) == (409, "subscription_status")
+
+
+def _open_bill(engine: Engine, company: str, start: date) -> uuid.UUID:
+    bill_id = uuid.uuid4()
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO billing_bill (id, company_id, period_start, period_end, plan_code, "
+                "cycle, lines, amount_net, tax, total, status, due_date, operator_company_id, "
+                "issued_at, updated_at) VALUES (:id, :c, :s, :e, 'standard', 'monthly', '[]', "
+                "1000, 50, 1050, 'open', :s, :op, now(), now())"
+            ),
+            {
+                "id": bill_id,
+                "c": company,
+                "s": start,
+                "e": start + timedelta(days=30),
+                "op": OPERATOR,
+            },
+        )
+    return bill_id
+
+
+def _wait_for_lock_waiter(engine: Engine) -> None:
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        with engine.connect() as conn:
+            if conn.execute(text("SELECT count(*) FROM pg_locks WHERE NOT granted")).scalar_one():
+                return
+        time.sleep(0.05)
+    raise AssertionError("另一個交易應該在等帳單的鎖")
+
+
+@pytest.mark.parametrize("action", ["cancel", "resume", "tick"])
+def test_bill_lock_before_subscription_like_pay(
+    action: str, boss: LaunchUser, cloud: TestClient, prod_engine: Engine
+) -> None:
+    """最終審查 m-1：停止、恢復訂閱與每日排程的狀態轉換和收款一樣先鎖帳單再鎖訂閱。收款先鎖住
+    帳單時，另一方等帳單的鎖、不先拿訂閱的鎖；收款接著鎖訂閱不會死結，帳單付款、訂閱恢復。"""
+    company = boss.ready()
+    now = clock.utcnow()
+    end = _taipei_midnight_today()
+    _set(
+        prod_engine,
+        company,
+        status={"cancel": "past_due", "resume": "cancelled", "tick": "active"}[action],
+        plan_code="standard",
+        cycle="monthly",
+        current_period_start=end - timedelta(days=31),
+        # 每日排程：本期昨天結束、未付 → 逾期
+        current_period_end=end - timedelta(days=1) if action == "tick" else end,
+        trial_ends_at=None,
+        purge_after=now + timedelta(days=60) if action == "resume" else None,
+    )
+    bill_id = _open_bill(prod_engine, company, subscription.taipei_date(now) - timedelta(days=1))
+    settings = _settings(cloud)
+    out: dict[str, Any] = {}
+
+    def other() -> None:
+        try:
+            if action == "tick":
+                out["result"] = _tick(cloud, prod_engine, now)
+                return
+            with erp_ctx(prod_engine, settings, company) as ctx:
+                if action == "resume":
+                    out["result"] = cancel.resume(ctx)
+                else:
+                    out["result"] = cancel.cancel(ctx, confirm_downloaded=True)
+        except Exception as exc:  # noqa: BLE001  （死結也要記下來給斷言）
+            out["result"] = exc
+
+    with Session(prod_engine) as pay_db:
+        bill = bills.lock(pay_db, bill_id)
+        assert bill is not None
+        thread = threading.Thread(target=other)
+        thread.start()
+        _wait_for_lock_waiter(prod_engine)
+        assert bills.pay(pay_db, bill, payment_ref=None, now=now, source="test")
+        pay_db.commit()
+    thread.join(60)
+    result = out["result"]
+    # 恢復訂閱：付款已恢復為付費中，沒有可以恢復的停止訂閱（不是死結）
+    if action == "resume":
+        assert isinstance(result, Problem) and result.code == "subscription_status", result
+    else:
+        assert not isinstance(result, Exception), result
+    [paid] = _rows(prod_engine, "SELECT status FROM billing_bill WHERE id = :i", i=bill_id)
+    assert paid["status"] == "paid"
+    assert _sub(prod_engine, company)["status"] == "active"
 
 
 # --- 完整資料匯出包 ---------------------------------------------------------------------
