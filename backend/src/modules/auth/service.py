@@ -805,6 +805,7 @@ def totp_enable(ctx: AuthContext, body: dict[str, Any]) -> dict[str, list[str]]:
     account.totp_enabled = True
     account.totp_last_step = step
     account.backup_code_hashes = [totp.hash_backup_code(ctx.settings, c) for c in codes]
+    account.backup_codes_key_version = ctx.settings.app.secret_key_version
     ctx.db.add(account)
     _drop_sessions(ctx.db, account.id, keep=session.id)
     _audit(ctx, "auth.totp_enabled", account)

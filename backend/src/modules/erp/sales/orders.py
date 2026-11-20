@@ -180,6 +180,14 @@ def parse_carrier_type(value: object) -> str | None:
     return str(value)
 
 
+# 金鑰輪換（`rotate-secret`）：訂單的載具號碼
+secretbox.register_column(
+    secretbox.EncryptedColumn(
+        table="sal_order", column="carrier_id_enc", purpose=secretbox.CARRIER_ID
+    )
+)
+
+
 def encrypt_carrier(ctx: CommandContext, value: object) -> str | None:
     plain = _text(value, "carrier_id", CARRIER_ID_MAX)
     if plain is None:

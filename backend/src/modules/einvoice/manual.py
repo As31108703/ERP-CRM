@@ -126,6 +126,23 @@ def _carrier_type(body: dict[str, Any]) -> str | None:
     return value
 
 
+# 金鑰輪換（`rotate-secret`）：發票的載具號碼，以及註銷重開的更正內容（`corrections`）裡的
+# 載具號碼；已送出的發票與作廢紀錄在 `erpcrm.rotate_secret` 下只放行這個值改變（migration 000511）
+secretbox.register_column(
+    secretbox.EncryptedColumn(
+        table="einvoice", column="carrier_id_enc", purpose=secretbox.CARRIER_ID
+    )
+)
+secretbox.register_column(
+    secretbox.EncryptedColumn(
+        table="einvoice_void",
+        column="corrections",
+        purpose=secretbox.CARRIER_ID,
+        json_key="carrier_id_enc",
+    )
+)
+
+
 def _carrier_enc(ctx: CommandContext, body: dict[str, Any]) -> str | None:
     plain = _text(body, "carrier_id", "載具號碼", CARRIER_ID_MAX)
     return secretbox.encrypt_text(ctx.settings, secretbox.CARRIER_ID, plain) if plain else None

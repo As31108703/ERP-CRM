@@ -95,6 +95,18 @@ def _bind(workspace_id: uuid.UUID, endpoint_id: uuid.UUID) -> str:
     return json.dumps([str(workspace_id), str(endpoint_id)], ensure_ascii=False)
 
 
+# 金鑰輪換（`rotate-secret`）：目前與前一把密鑰都以同一個綁定加密
+for _column in ("secret_enc", "previous_secret_enc"):
+    secretbox.register_column(
+        secretbox.EncryptedColumn(
+            table="webhook_endpoint",
+            column=_column,
+            purpose=WEBHOOK_PURPOSE,
+            bind=lambda row: _bind(row["workspace_id"], row["id"]),
+        )
+    )
+
+
 def _encrypt(ctx: CommandContext, endpoint_id: uuid.UUID, secret: str) -> str:
     workspace_id = ctx.require_workspace().id
     try:

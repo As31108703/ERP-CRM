@@ -88,8 +88,15 @@ class AppConfig(BaseModel):
     mode: Literal["simulation", "production"] = "simulation"
     # cloud：多租戶雲端版（有記帳事務所，必須能寄信）；self_hosted：單一公司自架
     deployment: Literal["cloud", "self_hosted"] = "cloud"
-    # 正式模式必填，用來加密 TOTP 金鑰與簽署權杖
+    # 正式模式必填，用來加密 TOTP 金鑰、載具號碼、外部服務金鑰與 webhook 密鑰
     secret_key: SecretStr | None = None
+    # 金鑰輪換（`python -m src.cli rotate-secret`）：換上新的 APP__SECRET_KEY 時，把舊的放進
+    # `APP__SECRET_KEYS_PREVIOUS`（JSON 陣列，新的在前），解密與備用碼驗證會依序試這些舊金鑰；
+    # 全部重新加密、使用者重新產生備用碼之後才移除
+    secret_keys_previous: list[SecretStr] = []
+    # 目前金鑰的版本（`APP__SECRET_KEY_VERSION`），每換一次金鑰加 1；記在
+    # `integration_credential.key_version` 與 `account.backup_codes_key_version`
+    secret_key_version: int = 1
     # 對外網址（例如 `https://erp.example.com`），信件與命令列連結的開頭。
     # 正式模式寄信（MAIL__BACKEND=smtp）時必填；不從請求的 Host 推得，避免連結被指到別的網站
     public_url: str | None = None
@@ -308,7 +315,9 @@ def check_simulation_env(
 
 
 def check_production_app(app: AppConfig) -> None:
-    """正式模式不接受的 app 設定。訊息只說明「缺少」或「長度不足」，不印出任何設定值。"""
+    """正式模式不接受的 app 設定（舊金鑰的規則兩種模式都檢查）。訊息只說明「缺少」或「長度不足」，
+    不印出任何設定值。"""
+    check_previous_keys(app)
     if app.mode != "production":
         return
     if app.public_demo:
@@ -319,6 +328,31 @@ def check_production_app(app: AppConfig) -> None:
         raise ValueError("正式模式缺少 APP__SECRET_KEY")
     if len(app.secret_key.get_secret_value()) < SECRET_KEY_MIN_LENGTH:
         raise ValueError(f"APP__SECRET_KEY 長度不足，至少需要 {SECRET_KEY_MIN_LENGTH} 字元")
+
+
+def check_previous_keys(app: AppConfig) -> None:
+    """舊金鑰的規則（兩種模式都檢查）。訊息只說明第幾把有什麼問題，不印出任何金鑰。"""
+    if app.secret_key_version < 1:
+        raise ValueError("APP__SECRET_KEY_VERSION 必須是正整數")
+    current = app.secret_key.get_secret_value() if app.secret_key is not None else ""
+    seen: set[str] = {current} if current else set()
+    for index, key in enumerate(app.secret_keys_previous, start=1):
+        value = key.get_secret_value()
+        if len(value) < SECRET_KEY_MIN_LENGTH:
+            raise ValueError(
+                f"APP__SECRET_KEYS_PREVIOUS 第 {index} 把長度不足，"
+                f"至少需要 {SECRET_KEY_MIN_LENGTH} 字元"
+            )
+        if value in seen:
+            raise ValueError(
+                f"APP__SECRET_KEYS_PREVIOUS 第 {index} 把與目前的金鑰或前面的舊金鑰相同"
+            )
+        seen.add(value)
+    if app.secret_keys_previous and app.secret_key_version < 2:
+        raise ValueError(
+            "設定了 APP__SECRET_KEYS_PREVIOUS 時，APP__SECRET_KEY_VERSION 必須大於 1"
+            "（每換一次金鑰加 1）"
+        )
 
 
 def check_integrations(app: AppConfig, integrations: IntegrationsConfig | None = None) -> None:

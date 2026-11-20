@@ -41,6 +41,16 @@ KINDS = ("sale", "deposit", "adjustment", "withdraw", "platform_periodic")
 SOURCE_KINDS = ("shipment", "sales_order", "sales_return", "channel_settlement")
 STATUSES = ("pending", "accepted", "done", "withdrawn")
 SCHEMA = 1
+# 金鑰輪換（`rotate-secret`）：發票請求內容的載具號碼密文；只能新增的表在
+# `erpcrm.rotate_secret` 下只放行這一個鍵改變（migration 000511）
+secretbox.register_column(
+    secretbox.EncryptedColumn(
+        table="evt_invoice_request",
+        column="content",
+        purpose=secretbox.CARRIER_ID,
+        json_key="carrier_id_enc",
+    )
+)
 # §5.12 InvoiceRequest 的內容鍵；`lines`、`deposit_applied` 是陣列，其他沒有給時為 null
 CONTENT_KEYS = (
     "channel_account_id",

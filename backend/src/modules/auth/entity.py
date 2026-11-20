@@ -32,6 +32,8 @@ class AccountRow(SQLModel, table=True):
     backup_code_hashes: list[str] = Field(
         default_factory=list, sa_column=Column(ARRAY(Text), nullable=False)
     )
+    # 備用碼以哪一版 APP__SECRET_KEY 計算（金鑰輪換後統計仍以舊金鑰驗證的帳號）
+    backup_codes_key_version: int = 1
     email_verified_at: datetime | None = Field(default=None, sa_column=_tz(nullable=True))
     disabled_at: datetime | None = Field(default=None, sa_column=_tz(nullable=True))
     rate_start: datetime = Field(default_factory=_now, sa_column=_tz())

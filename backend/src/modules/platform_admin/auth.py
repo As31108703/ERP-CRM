@@ -60,6 +60,11 @@ ABSOLUTE_TIMEOUT = timedelta(hours=8)
 REAUTH_WINDOW = timedelta(minutes=5)
 REAUTH_FAILURE_LIMIT = 5
 TOTP_PURPOSE = b"platform operator totp"
+# 金鑰輪換（`rotate-secret`）：營運人員與尚未接受的邀請的 TOTP 金鑰（接受或撤回後是空字串）
+for _table in ("platform_operator", "platform_invite"):
+    secretbox.register_column(
+        secretbox.EncryptedColumn(table=_table, column="totp_secret_enc", purpose=TOTP_PURPOSE)
+    )
 # 平台登入的節流鍵加前綴，與一般帳號同一個 email 的計數分開
 THROTTLE_PREFIX = "platform:"
 LOGIN_FAILED_MESSAGE = "帳號、密碼或驗證碼不正確"

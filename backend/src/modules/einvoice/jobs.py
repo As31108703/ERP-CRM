@@ -178,6 +178,17 @@ def _call(
         return _as_ambiguous(err) if err.code == DUPLICATE_RELATE_NUMBER else err
 
 
+def _superseded(jctx: JobContext, model: Any, row_id: uuid.UUID, generation: int) -> bool:
+    """這筆工作的世代已不是紀錄目前的世代（紀錄已重新排入或不存在）：先比對再取得加值中心，
+    舊世代的工作不會因為金鑰問題（例如輪換金鑰期間）一直退避重試到失敗（SP4 轉交事項，
+    preflight R-43）。"""
+    with Session(jctx.engine) as db:
+        row = db.get(model, row_id)
+        current = None if row is None else row.send_generation
+        db.rollback()
+    return current != generation
+
+
 def _provider(jctx: JobContext, company_id: uuid.UUID) -> EInvoiceProvider:
     """開始段之前先取得加值中心（讀完設定與金鑰就結束讀取交易，SP4 最終審查 M-2）：拿不到
     （沒有設定、金鑰不存在或解不開）時直接拋錯讓工作退避重試，紀錄維持原狀，不會被標成「可能
@@ -193,6 +204,8 @@ def issue_job(jctx: JobContext) -> None:
     generation = int(jctx.job.payload["generation"])
     attempt = jctx.job.attempts
     base = {"invoice_id": str(invoice_id), "generation": generation}
+    if _superseded(jctx, EinvoiceRow, invoice_id, generation):
+        return
     provider = _provider(jctx, company_id)
     step = jctx.run_system(
         company_id=company_id,
@@ -368,18 +381,23 @@ def _three_phase(
     jctx: JobContext,
     *,
     action: str,
+    record: tuple[Any, uuid.UUID],
     key: Any,
     begin: Any,
     read: Any,
     call: Any,
     finish: Any,
 ) -> None:
-    """開始段（系統命令）→ 交易外呼叫加值中心 → 結果段（系統命令）。`read(db)` 讀出送出需要的
+    """開始段（系統命令）→ 交易外呼叫加值中心 → 結果段（系統命令）。`record` 是（資料表, id），
+    世代已不是目前的就直接結束（`_superseded`）。`read(db)` 讀出送出需要的
     資料（回 None 表示不送），`call(provider, data, step)` 回結果或 `ProviderError`。"""
     payload = jctx.job.payload
     company_id = uuid.UUID(str(payload["company_id"]))
     generation = int(payload["generation"])
     attempt = jctx.job.attempts
+    model, row_id = record
+    if _superseded(jctx, model, row_id, generation):
+        return
     provider = _provider(jctx, company_id)
     step = jctx.run_system(
         company_id=company_id,
@@ -444,6 +462,7 @@ def void_job(jctx: JobContext) -> None:
     _three_phase(
         jctx,
         action=VOID_ACTIONS[kind],
+        record=(EinvoiceVoidRow, void_id),
         key=lambda gen, attempt, step: voiding.job_key(kind, void_id, gen, attempt, step),
         begin=lambda ctx, gen: voiding.begin(ctx, void_id, gen),
         read=read,
@@ -522,6 +541,7 @@ def allowance_job(jctx: JobContext) -> None:
     _three_phase(
         jctx,
         action=ACTION_ALLOWANCE,
+        record=(EinvoiceAllowanceRow, allowance_id),
         key=lambda gen, attempt, step: allowances.job_key(
             allowances.ALLOWANCE_KIND, allowance_id, gen, attempt, step
         ),
@@ -570,6 +590,7 @@ def void_allowance_job(jctx: JobContext) -> None:
     _three_phase(
         jctx,
         action=ACTION_VOID_ALLOWANCE,
+        record=(EinvoiceAllowanceRow, allowance_id),
         key=lambda gen, attempt, step: allowances.job_key(
             allowances.VOID_ALLOWANCE_KIND, allowance_id, gen, attempt, step
         ),

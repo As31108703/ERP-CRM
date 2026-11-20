@@ -5,6 +5,9 @@
 - 備用碼以另一把衍生金鑰做 HMAC-SHA256 後儲存，拿到資料庫但沒有 `APP__SECRET_KEY`
   的人無法離線猜出備用碼；
 - 用過的 TOTP 時間步記在 `account.totp_last_step`，同一組碼不能重複使用。
+- 金鑰輪換（子專案 6 Task 19）：解密與備用碼比對依序試目前與舊的金鑰
+  （`APP__SECRET_KEYS_PREVIOUS`）；產生備用碼時記下 `APP__SECRET_KEY_VERSION`
+  （`account.backup_codes_key_version`），`rotate-secret` 據此統計仍以舊金鑰驗證的帳號。
 """
 
 import hashlib
@@ -32,6 +35,10 @@ _SEPARATORS = re.compile(r"[\s-]+")
 
 _TOTP_PURPOSE = b"erpcrm totp secret"
 _BACKUP_PURPOSE = b"erpcrm backup code"
+
+secretbox.register_column(
+    secretbox.EncryptedColumn(table="account", column="totp_secret_enc", purpose=_TOTP_PURPOSE)
+)
 
 
 def new_secret() -> str:
@@ -86,19 +93,26 @@ def new_backup_codes() -> list[str]:
     return sorted(codes)
 
 
-def hash_backup_code(settings: Settings, code: str) -> str:
+def _digest(key: bytes, code: str) -> str:
     normalized = _SEPARATORS.sub("", code).casefold()
-    key = secretbox.derive_key(settings, _BACKUP_PURPOSE)
     return hmac.new(key, normalized.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
+def hash_backup_code(settings: Settings, code: str) -> str:
+    """以目前的金鑰計算（產生新的備用碼時用）。"""
+    return _digest(secretbox.derive_key(settings, _BACKUP_PURPOSE), code)
+
+
 def take_backup_code(settings: Settings, hashes_: list[str], code: str) -> list[str] | None:
-    """code 是尚未用過的備用碼時，回傳移除它之後的清單；否則 None。"""
-    digest = hash_backup_code(settings, code)
+    """code 是尚未用過的備用碼時，回傳移除它之後的清單；否則 None。目前與舊的金鑰都試
+    （輪換金鑰後，使用者重新產生備用碼之前，舊金鑰算出的備用碼照樣能用）。"""
+    digests = [_digest(key, code) for key in secretbox.derive_keys(settings, _BACKUP_PURPOSE)]
     found = None
+    # 每一組都比對完，不因提早命中而改變耗時
     for stored in hashes_:
-        if hmac.compare_digest(stored, digest):
-            found = stored
+        for digest in digests:
+            if hmac.compare_digest(stored, digest):
+                found = stored
     if found is None:
         return None
     return [h for h in hashes_ if h != found]

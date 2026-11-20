@@ -1,7 +1,8 @@
 """寫進資料庫或日誌的錯誤訊息：先遮蔽密鑰再截斷（子專案 2 §5.18 的 `last_error`、讀取方失敗紀錄）。
 
 遮蔽兩種來源，都是通用規則，不維護個別錯誤的清單：
-- 設定中的密鑰值（`APP__SECRET_KEY`、寄信與資料庫密碼），出現在訊息任何位置都換成 `***`；
+- 設定中的密鑰值（`APP__SECRET_KEY`、`APP__SECRET_KEYS_PREVIOUS`、寄信與資料庫密碼），出現在
+  訊息任何位置都換成 `***`；
 - 常見的寫法：`password=…`、`api_key: …`、`token=…` 這類「名稱含密鑰字眼的鍵＝值」、
   `Bearer …`／`Basic …`，以及連線字串 `scheme://user:密碼@host` 的密碼。
 """
@@ -31,6 +32,7 @@ def settings_secrets(settings: Settings | None) -> list[str]:
     values: list[str] = []
     if settings.app.secret_key is not None:
         values.append(settings.app.secret_key.get_secret_value())
+    values.extend(key.get_secret_value() for key in settings.app.secret_keys_previous)
     values.append(settings.mail.password.get_secret_value())
     values.append(settings.database.password)
     return [v for v in values if len(v) >= _MIN_SECRET]
