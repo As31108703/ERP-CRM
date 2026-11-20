@@ -10,16 +10,21 @@
 - `limits_for`：方案限制來源（`limits.register_source("cloud", …)`）。管線每個正式模式的讀取與
   寫入都會呼叫（同一個請求內由 `limits.resolve` 快取），所以只做一次查詢（訂閱 JOIN 方案）。
 - `choose_plan`：試用、唯讀、停用中選方案時立即排入開帳單（Task 9 的平台工作
-  `billing.issue_bill`，R-21）；付費中或逾期時寫 `pending_*`，下一期生效。
+  `billing.issue_bill`，R-21；`dedup_key = bill:{公司}:{本期開始日}`，同一天重複點選只排一筆，
+  工作執行時才讀 `pending_*`）；付費中或逾期時寫 `pending_*`，下一期生效。
+- 帳單的期間（Task 9）：`next_bill_start`、`bill_terms`；期間從台北午夜開始（`taipei_midnight`）。
+- `apply_paid`：帳單已付的效果（preflight R-22，沖帳與平台後台的人工登記共用）。
 - `step`：每日排程（`tick.py`）的狀態轉換規則（細部設計 §5.5.2 的圖），一次轉換一步。
-- `register_paid_check`：「下一期的帳單已付」的查詢（Task 9 依 `billing_bill` 登記）；沒有登記時
-  一律視為未付。
+- `register_paid_check`：「下一期已付帳單的條件」（`PaidTerms`，Task 9 依 `billing_bill` 登記）；
+  換期照帳單的方案、週期、人數與期間套用（`apply_paid`），沒有登記或沒有已付帳單時視為未付。
+- 有待付款的帳單時不能選方案（409 `bill_open`）。
 """
 
 import calendar
 import uuid
 from collections.abc import Callable
-from datetime import date, datetime, timedelta
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
 from sqlalchemy import text
@@ -299,6 +304,11 @@ def _parse_choice(plan_code: object, cycle: object, extra_seats: object) -> tupl
     return plan_code, cycle, extra_seats  # type: ignore[return-value]
 
 
+BILL_OPEN_MESSAGE = "已有待付款的帳單，請先付款，或請我們作廢這張帳單後再改方案"
+# 待付款（未付、未作廢）的帳單（`billing_bill` 屬於 Task 9 的 `bills`，這裡只讀，避免循環匯入）
+_OPEN_BILL = text("SELECT 1 FROM billing_bill WHERE company_id = :c AND status = 'open' LIMIT 1")
+
+
 def choose_plan(ctx: CommandContext, plan_code: object, cycle: object, extra_seats: object) -> str:
     """命令 `billing.choose_plan`（唯讀時也可以執行）。"""
     code, chosen_cycle, seats = _parse_choice(plan_code, cycle, extra_seats)
@@ -311,6 +321,9 @@ def choose_plan(ctx: CommandContext, plan_code: object, cycle: object, extra_sea
         raise Problem(422, "payload_invalid", "沒有這個方案，請重新選擇")
     if row.status in (SUSPENDED, CLOSED):
         raise Problem(409, "subscription_status", "這家公司目前暫停使用，不能變更方案。請聯絡客服")
+    if ctx.db.execute(_OPEN_BILL, {"c": company_id}).first() is not None:
+        # 一家公司同時只有一張待付款的帳單（不重複開出電子發票，Task 9 I-1）
+        raise Problem(409, "bill_open", BILL_OPEN_MESSAGE)
     if plan.seats is not None:
         used = limits.seats_used(ctx.db, company_id)
         allowed = plan.seats + seats
@@ -330,26 +343,160 @@ def choose_plan(ctx: CommandContext, plan_code: object, cycle: object, extra_sea
     ctx.db.add(row)
     ctx.db.flush()
     if row.status in (TRIALING, READ_ONLY, CANCELLED):
-        # 立即開帳單（Task 9）：平台工作，不屬於任何公司（R-21）
-        jobs.insert_job(
-            ctx.db,
-            ISSUE_BILL,
-            {"company_id": str(company_id), "reason": "choose_plan"},
-            company_id=None,
-            dedup_key=f"{ISSUE_BILL}:{company_id}:{row.row_version}",
-            now=ctx.now,
-        )
+        # 立即開帳單（Task 9）：平台工作，不屬於任何公司（R-21）。同一天重複選方案只排一筆
+        # （去重鍵是公司與本期開始日）；工作執行時才讀 `pending_*`，所以開出的是最後的選擇
+        enqueue_bill(ctx.db, company_id, taipei_date(ctx.now), ctx.now)
     return str(company_id)
+
+
+# --- 帳單（Task 9）的期間與排入 ------------------------------------------------------------
+
+
+def taipei_midnight(day: date) -> datetime:
+    """台北 `day` 的 00:00（UTC 時刻）。帳單的期間從台北的午夜開始，訂閱的 `current_period_*`
+    與以日期比較的狀態轉換（`reached`）因此一致，不會少算已付費的時間。"""
+    return datetime.combine(day, time(0), tzinfo=clock.TAIPEI).astimezone(UTC)
+
+
+def bill_dedup_key(company_id: uuid.UUID, period_start: date) -> str:
+    return f"bill:{company_id}:{period_start.isoformat()}"
+
+
+def enqueue_bill(
+    db: Session,
+    company_id: uuid.UUID,
+    period_start: date,
+    now: datetime,
+    *,
+    operator_id: uuid.UUID | None = None,
+    dedup: bool = True,
+) -> int | None:
+    """排入開帳單的平台工作 `billing.issue_bill`（R-21）；`dedup=False` 給營運人員手動開立
+    （前一筆同期的工作可能已失敗或完成，工作本身以「同期已有帳單」去重）。"""
+    return jobs.insert_job(
+        db,
+        ISSUE_BILL,
+        {
+            "company_id": str(company_id),
+            "operator_id": str(operator_id) if operator_id is not None else None,
+            "period_start": period_start.isoformat(),
+        },
+        company_id=None,
+        dedup_key=bill_dedup_key(company_id, period_start) if dedup else None,
+        now=now,
+    )
+
+
+IMMEDIATE_STATUSES = (TRIALING, READ_ONLY, CANCELLED)
+RENEWING_STATUSES = (ACTIVE, PAST_DUE)
+
+
+def next_bill_start(row: SubscriptionRow, now: datetime) -> date | None:
+    """下一張帳單的期間開始日：試用、唯讀、停用中是今天（立即開帳單）；付費中與逾期是本期
+    結束日（下一期）。暫停與已刪除的公司不開帳單（None）。"""
+    if row.status in IMMEDIATE_STATUSES:
+        return taipei_date(now)
+    if row.status in RENEWING_STATUSES:
+        end = row.current_period_end
+        return taipei_date(end) if end is not None else taipei_date(now)
+    return None
+
+
+def bill_matches(row: SubscriptionRow, period_start: date, now: datetime) -> bool:
+    """排入的工作仍然適用：付費中與逾期只開「本期結束日開始」的那一期；其他狀態（立即開帳單）
+    任何日期都可以。暫停與已刪除的公司不開。"""
+    if row.status in IMMEDIATE_STATUSES:
+        return True
+    if row.status in RENEWING_STATUSES:
+        return next_bill_start(row, now) == period_start
+    return False
+
+
+def bill_terms(row: SubscriptionRow, period_start: date) -> tuple[str, str, int, date]:
+    """這一期帳單的 `(方案, 週期, 加購人數, 期間結束日)`：有 `pending_*` 時用下一期的選擇。
+    結束日以 `add_cycle` 從台北午夜計算；接續本期時沿用本期的計費日（月底截短後回到原日子）。"""
+    plan_code = row.pending_plan_code or row.plan_code
+    cycle = row.pending_cycle or row.cycle
+    seats = row.pending_extra_seats if row.pending_extra_seats is not None else row.extra_seats
+    anchor = None
+    end = row.current_period_end
+    if row.status in RENEWING_STATUSES and end is not None and taipei_date(end) == period_start:
+        anchor = anchor_day(row.current_period_start, end)
+    period_end = taipei_date(add_cycle(taipei_midnight(period_start), cycle, anchor))
+    return plan_code, cycle, seats, period_end
+
+
+def apply_paid(
+    row: SubscriptionRow,
+    *,
+    period_start: date,
+    period_end: date,
+    plan_code: str,
+    cycle: str,
+    extra_seats: int,
+    now: datetime,
+    bump: bool = True,
+) -> tuple[str, str] | None:
+    """帳單已付的效果（preflight R-22；沖帳讀取方與平台後台的人工登記共用），直接改 `row`，
+    回傳 `(原狀態, 新狀態)`；接續的一期是 `(active, "renewed")`。沒有變化時 None：
+    - 暫停與已刪除的公司不恢復；
+    - 本期已經涵蓋這段期間（重複登記）；
+    - 付費中提早付了下一期：等本期結束時由每日排程換期（`register_paid_check` 查到已付）。
+
+    每日排程的換期也走這裡（`bump=False`，`advance` 統一加版本），套用的是已付帳單凍結的條件
+    （`PaidTerms`），不是 `pending_*`。
+
+    其餘情況：轉為付費中、方案依帳單、期間是帳單的期間（台北午夜起算），清掉唯讀、寬限、
+    停止訂閱與刪除的日期；`pending_*` 與帳單相同時清掉（之後又改的選擇留給下一期）。"""
+    if row.status in (SUSPENDED, CLOSED):
+        return None
+    start, end = taipei_midnight(period_start), taipei_midnight(period_end)
+    current_end = row.current_period_end
+    if row.status in RENEWING_STATUSES and current_end is not None and end <= current_end:
+        return None
+    if row.status == ACTIVE and not reached(start, now):
+        return None
+    before = row.status
+    row.status = ACTIVE
+    row.plan_code, row.cycle, row.extra_seats = plan_code, cycle, extra_seats
+    if (
+        row.pending_plan_code in (None, plan_code)
+        and row.pending_cycle in (None, cycle)
+        and row.pending_extra_seats in (None, extra_seats)
+    ):
+        row.pending_plan_code = row.pending_cycle = None
+        row.pending_extra_seats = None
+    row.current_period_start, row.current_period_end = start, end
+    row.read_only_reason = None
+    row.grace_ends_at = row.read_only_until = row.purge_after = None
+    row.cancel_requested_at = None
+    if bump:
+        row.row_version += 1
+        row.updated_at = now
+    return before, RENEWED if before == ACTIVE else ACTIVE
 
 
 # --- 狀態轉換 --------------------------------------------------------------------------
 
-PaidCheck = Callable[[Session, uuid.UUID, datetime], bool]
+
+@dataclass(frozen=True)
+class PaidTerms:
+    """已付帳單凍結的條件：換期時照這些條件套用（`pending_*` 只影響下一張帳單）。"""
+
+    period_start: date
+    period_end: date
+    plan_code: str
+    cycle: str
+    extra_seats: int
+
+
+PaidCheck = Callable[[Session, uuid.UUID, datetime], PaidTerms | None]
 _PAID_CHECK: list[PaidCheck] = []
 
 
 def register_paid_check(fn: PaidCheck) -> None:
-    """登記「從 `period_start` 開始的那一期帳單已付」的查詢（Task 9）；再次登記時取代。"""
+    """登記「從 `period_start` 開始的那一期已付帳單的條件」的查詢（Task 9 依 `billing_bill`）；
+    沒有已付帳單時回 None。再次登記時取代。"""
     _PAID_CHECK[:] = [fn]
 
 
@@ -357,8 +504,8 @@ def unregister_paid_check() -> None:
     _PAID_CHECK.clear()
 
 
-def next_period_paid(db: Session, company_id: uuid.UUID, period_start: datetime) -> bool:
-    return bool(_PAID_CHECK) and _PAID_CHECK[0](db, company_id, period_start)
+def paid_terms(db: Session, company_id: uuid.UUID, period_start: datetime) -> PaidTerms | None:
+    return _PAID_CHECK[0](db, company_id, period_start) if _PAID_CHECK else None
 
 
 def add_cycle(start: datetime, cycle: str, anchor_day: int | None = None) -> datetime:
@@ -404,18 +551,21 @@ def step(db: Session, row: SubscriptionRow, now: datetime) -> tuple[str, str] | 
             row.read_only_until = end + timedelta(days=CANCELLED_READ_ONLY_DAYS)
             row.purge_after = row.read_only_until
             return before, row.status
-        if next_period_paid(db, row.company_id, end):
-            cycle = row.pending_cycle or row.cycle
-            row.plan_code = row.pending_plan_code or row.plan_code
-            row.cycle = cycle
-            if row.pending_extra_seats is not None:
-                row.extra_seats = row.pending_extra_seats
-            row.pending_plan_code = row.pending_cycle = None
-            row.pending_extra_seats = None
-            anchor = anchor_day(row.current_period_start, end)
-            row.current_period_start = end
-            row.current_period_end = add_cycle(end, cycle, anchor)
-            return before, RENEWED
+        terms = paid_terms(db, row.company_id, end)
+        if terms is not None:
+            # 換期照已付帳單凍結的條件（R-22 同一條路徑）；之後才改的 `pending_*` 留給下一張帳單
+            moved = apply_paid(
+                row,
+                period_start=terms.period_start,
+                period_end=terms.period_end,
+                plan_code=terms.plan_code,
+                cycle=terms.cycle,
+                extra_seats=terms.extra_seats,
+                now=now,
+                bump=False,
+            )
+            if moved is not None:
+                return before, RENEWED
         row.status = PAST_DUE
         row.grace_ends_at = end + timedelta(days=GRACE_DAYS)
         return before, row.status
