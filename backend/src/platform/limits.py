@@ -247,6 +247,12 @@ def _plan_module_message(db: Session, settings: Settings, module: str) -> str:
     return f"{label}模組包含在{plan}"
 
 
+def plan_module_message(db: Session, settings: Settings, module: str) -> str:
+    """方案（或授權）不含模組時的白話訊息，與管線的 403 `plan_module` 相同（公司資料的「啟用
+    模組」也用它說明為什麼不能啟用）。"""
+    return _plan_module_message(db, settings, module)
+
+
 def is_business_module(module: str | None) -> bool:
     """方案可以開關的業務模組：正式模式的模組清單中、而且有 ModuleSpec。"""
     return (

@@ -9,7 +9,9 @@
   （`preconditions.run`）——都是必須；子專案 2 的業務單據草稿（`erp.api.draft_counts`）另外
   回傳，是要勾選「日後處理」的提醒（帶單據種類 `kind`，前端連到那種
   單據的清單頁）。事件依 `occurred_on` 算到本月月底為止（之前月份留下的
-  入帳失敗也要先處理：它們只能改記在第一個未結帳的月份）。
+  入帳失敗也要先處理：它們只能改記在第一個未結帳的月份）。補上傳票的背景工作放棄（`dead`）時
+  也是必須（自動入帳暫停中，去入帳待處理按「重新補傳票」）；本月作廢或折讓了開帳日之前的原單據
+  （`original_before_opening`，系統沒有自動沖回）是提醒，請以調整傳票處理期初金額。
 - `cost(db, company_id, yyyymm)`（第 2 步）：成本結算的月份狀態。
 - `review(db, company_id, yyyymm)`（第 6 步）：本月待記帳士確認的傳票張數。
 - `numbers(db, company_id, yyyymm)`（第 7 步）：試算平衡（必須）；其他是提醒：現金或銀行
@@ -38,7 +40,9 @@ from src.modules.erp.accounting.coa import service as coa
 from src.modules.erp.accounting.coa.templates import COST_CLASS_LABELS, LABOR, OVERHEAD
 from src.modules.erp.accounting.ledger import books, common, statements
 from src.modules.erp.accounting.opening import service as opening
+from src.modules.erp.accounting.posting import consumer as posting_consumer
 from src.modules.erp.accounting.posting import conversion
+from src.modules.erp.accounting.posting import engine as posting_engine
 from src.modules.erp.accounting.posting.consumer import NAME as POSTING_CONSUMER
 from src.modules.erp.accounting.posting.rules import INVENTORY_ROLES, ITEM_TYPE_ROLES
 from src.modules.erp.accounting.voucher import display, periods
@@ -115,6 +119,11 @@ _UNREAD = text(
     " AND e.seq > COALESCE((SELECT last_seq FROM evt_consumer_cursor"
     " WHERE consumer = :n AND company_id = :c), 0)"
 )
+_ORIGINAL_BEFORE_OPENING = text(
+    "SELECT count(*) FROM acc_posting_log l JOIN evt_business_event e ON e.id = l.event_id"
+    " WHERE l.company_id = :c AND l.status = 'skipped' AND l.code = :code"
+    " AND e.occurred_on >= :start AND e.occurred_on < :end"
+)
 _DRAFT_VOUCHERS = text(
     "SELECT count(*) FROM acc_voucher WHERE company_id = :c AND period = :p AND status = 'draft'"
 )
@@ -129,9 +138,35 @@ def documents(db: Session, company_id: uuid.UUID | str, yyyymm: str) -> Document
         required.append(
             Reason(f"還有 {failed} 筆入帳失敗", POSTING_PENDING_PATH, fix="去入帳待處理")
         )
+    if posting_consumer.backfill_status(db, cid) == posting_consumer.DEAD:
+        required.append(
+            Reason(posting_consumer.BACKFILL_DEAD_SHORT, POSTING_PENDING_PATH, fix="去入帳待處理")
+        )
     unread = int(db.execute(_UNREAD, {"c": cid, "end": end, "n": POSTING_CONSUMER}).scalar_one())
     if unread:
         required.append(Reason(f"還有 {unread} 筆單據正在等系統入帳，請稍後再看"))
+    start = docs.month_range(yyyymm)[0]
+    adjust = int(
+        db.execute(
+            _ORIGINAL_BEFORE_OPENING,
+            {
+                "c": cid,
+                "code": posting_engine.CODE_ORIGINAL_BEFORE_OPENING,
+                "start": start,
+                "end": end,
+            },
+        ).scalar_one()
+    )
+    if adjust:
+        required.append(
+            Reason(
+                f"本月有 {adjust} 筆作廢或折讓的原單據在開帳日之前，系統沒有自動沖回；"
+                "請以調整傳票處理受影響的期初金額（例如應收帳款）",
+                VOUCHERS_PATH,
+                required=False,
+                fix="新增調整傳票",
+            )
+        )
     drafts = int(db.execute(_DRAFT_VOUCHERS, {"c": cid, "p": yyyymm}).scalar_one())
     if drafts:
         required.append(

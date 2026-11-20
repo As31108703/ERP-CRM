@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { RouterLink, useRouter } from "vue-router";
-import { ApiError } from "../../../api/client";
+import { ApiError, get } from "../../../api/client";
 import type { MutationResult } from "../../../api/types";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import PageHead from "../../shared/PageHead.vue";
@@ -35,6 +35,15 @@ const consumer = ref(emptyConsumer());
 const remark = ref("");
 const error = ref("");
 const errorCode = ref("");
+/** 後端給的提醒（啟用會計時：會自動入帳、開帳日會鎖住），照原文顯示。 */
+const notes = ref<string[]>([]);
+onMounted(async () => {
+  try {
+    notes.value = (await get<{ notes: string[] }>(EINV_API.manualNotes)).notes;
+  } catch {
+    notes.value = [];
+  }
+});
 
 const taxTypes = computed(() => options.value.tax_types);
 /** 稅別預設選後端清單的第一個（後端依序列出，第一個是一般應稅）。 */
@@ -118,6 +127,10 @@ async function submit(): Promise<void> {
     <PageHead code="EIV" title="手動開立發票" lead="給沒有訂單的銷售，例如服務收入。有訂單或出貨單的，出貨時系統會自動開立。">
       <RouterLink to="/erp/einvoice/invoices" class="btn">回發票清單</RouterLink>
     </PageHead>
+
+    <div v-if="notes.length" class="ppage__section" role="note" data-testid="einv-manual-notes">
+      <p v-for="(n, i) in notes" :key="i" class="ppage__lead">{{ n }}</p>
+    </div>
 
     <form class="ppage__section einv-issue" novalidate data-testid="einv-issue-form" @submit.prevent="submit">
       <fieldset class="ppage__checks">

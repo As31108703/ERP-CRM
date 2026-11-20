@@ -10,6 +10,7 @@ export const VOUCHER_API = {
   pending: `${BASE}/posting/pending`,
   retry: `${BASE}/posting/retry`,
   completeManually: `${BASE}/posting/complete-manually`,
+  backfillRetry: `${BASE}/posting/backfill-retry`,
   opening: `${BASE}/opening`,
   openingPost: `${BASE}/opening/post`,
   openingSkip: `${BASE}/opening/skip`,
@@ -46,7 +47,14 @@ export function fetchVoucher(id: string): Promise<VoucherOut> {
   return get(VOUCHER_API.voucher(id));
 }
 
-export function fetchPending(): Promise<{ items: PostingPendingItem[] }> {
+/** 入帳待處理清單之外的問題（例如補上傳票的背景工作沒有完成），文字與動作都由後端給。 */
+export interface PostingPendingNotice {
+  code: string;
+  message: string;
+  actions: AccAction[];
+}
+
+export function fetchPending(): Promise<{ items: PostingPendingItem[]; notices?: PostingPendingNotice[] }> {
   return get(VOUCHER_API.pending);
 }
 

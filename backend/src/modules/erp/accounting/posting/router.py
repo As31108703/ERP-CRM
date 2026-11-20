@@ -12,6 +12,8 @@
   `open_draft`，連到草稿）；其他（含非預期錯誤 `posting_error`）→ `retry` 加上
   `complete_manually`／`open_draft` 當備案（反向事件與沒有規則的型別沒有手動完成）。
   寫入的動作依目前身分過濾（`routes.may_run`）。
+  另有 `notices: [{code, message, actions}]`：補上傳票的背景工作放棄（`backfill_dead`）時一筆，
+  動作 `backfill_retry`（「重新補傳票」）。
 - `GET …/posting/log?event_id=` → `{items: [{event_id, seq, event_type, event_type_label, status,
   status_label, voucher_id, code, message, detail, attempts, created_at, updated_at}]}`（沒有
   `event_id` 時是最近 200 筆）。
@@ -21,7 +23,9 @@
   `{result: 傳票 id | null}`；這次仍失敗時回應同一個錯誤碼，訊息與「入帳待處理」相同（命令
   回滾，清單仍是上一次自動處理的結果）；
 - `POST …/posting/complete-manually {event_id}`（`posting.complete_manually`）→
-  `{result: 草稿傳票 id}`。
+  `{result: 草稿傳票 id}`；
+- `POST …/posting/backfill-retry {}`（`posting.backfill_retry`「重新補傳票」）：補上傳票的工作
+  放棄時再排一次，否則 409 `backfill_not_failed`。
 """
 
 import re
@@ -33,6 +37,7 @@ from sqlalchemy import select
 
 from src.core import clock
 from src.core.problem import Problem
+from src.modules.erp.accounting.posting import consumer as posting_consumer
 from src.modules.erp.accounting.posting import engine, rules
 from src.modules.erp.accounting.posting.cost_rules import COST_CLASS_MISSING
 from src.modules.erp.accounting.posting.entity import FAILED, STATUS_LABELS, PostingLogRow
@@ -109,7 +114,14 @@ def _add(path: str, action: str, fn: Any) -> None:
     router.add_api_route(path, endpoint, methods=["POST"], name=action)
 
 
+def backfill_retry(ctx: CommandContext, body: dict[str, Any]) -> str:
+    if body:
+        raise Problem(422, "payload_invalid", "欄位不正確")
+    return posting_consumer.retry_backfill(ctx, body)
+
+
 _add("/retry", RETRY, retry)
+_add("/backfill-retry", posting_consumer.RETRY_BACKFILL, backfill_retry)
 _add("/complete-manually", COMPLETE, complete_manually)
 
 
@@ -238,7 +250,21 @@ def pending(ctx: CommandContext = Depends(company_read("accounting:read"))) -> d
         }
         for log, event in rows
     ]
-    return {"items": items}
+    notices: list[dict[str, Any]] = []
+    if posting_consumer.backfill_status(ctx.db, company_id) == posting_consumer.DEAD:
+        actions = (
+            [{"verb": "backfill_retry", "label": "重新補傳票"}]
+            if routes.may_run(ctx, posting_consumer.RETRY_BACKFILL)
+            else []
+        )
+        notices.append(
+            {
+                "code": "backfill_dead",
+                "message": posting_consumer.BACKFILL_DEAD_MESSAGE,
+                "actions": actions,
+            }
+        )
+    return {"items": items, "notices": notices}
 
 
 def _log_out(log: PostingLogRow, event: BusinessEventRow) -> dict[str, Any]:

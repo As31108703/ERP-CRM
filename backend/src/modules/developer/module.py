@@ -24,5 +24,13 @@ def _restore(_db: Session, _workspace_id: str, _data: dict[str, Any]) -> None:
 
 
 registry.register_production(
-    ModuleSpec(MODULE, _snapshot, _restore, invariants=(), production_ready=True, label="開放 API")
+    ModuleSpec(
+        MODULE,
+        _snapshot,
+        _restore,
+        invariants=(),
+        production_ready=True,
+        label="開放 API",
+        description="API 金鑰與 webhook，讓其他系統讀寫訂單。",
+    )
 )

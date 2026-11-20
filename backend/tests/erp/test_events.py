@@ -284,3 +284,53 @@ def test_consumer_run_system_bound_to_event_company(
     assert failures == []
     assert [str(c) for c in derived] == [second_company]
     assert first_company != second_company and len(results) == 1
+
+
+def test_consume_round_robin_across_companies(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings
+):
+    """一家公司積了很多事件（例如啟用會計後游標退回 0）也不會用掉整個額度：每一輪每家公司
+    處理一個事件，另一家公司每次都有進度（SP6 (c) I-2）。"""
+    busy = owner.ready()
+    quiet = owner.create_company(TAX_IDS[1], name="乙公司")
+    seen: list[tuple[str, int]] = []
+
+    def handler(_db: Session, event: events.BusinessEventRow) -> None:
+        seen.append((str(event.company_id), event.seq))
+
+    events.register_consumer("test.fair", handler, event_types=frozenset({"test.happened"}))
+    try:
+        run_emit(prod_engine, prod_settings, busy, n=250)
+        run_emit(prod_engine, prod_settings, quiet, n=2)
+        # 額度 3：兩家公司都處理到（不是先把 busy 的 250 筆做完）
+        assert events.consume(prod_engine, "test.fair", batch=3) == 3
+        assert {c for c, _ in seen} == {busy, quiet}
+        assert events.consume(prod_engine, "test.fair", batch=3) == 3
+        assert [s for c, s in seen if c == quiet] == [1, 2]
+        # 積壓超過一次的額度：分幾次處理完，同一家公司依序、不漏不重複
+        while events.consume(prod_engine, "test.fair", batch=100):
+            pass
+        assert [s for c, s in seen if c == busy] == list(range(1, 251))
+        assert events.consume(prod_engine, "test.fair", batch=100) == 0
+    finally:
+        events.unregister_consumer("test.fair")
+
+
+def test_consume_backlog_larger_than_batch_needs_several_ticks(
+    owner: ErpUser, prod_engine: Engine, prod_settings: Settings
+):
+    company = owner.ready()
+    seen: list[int] = []
+    events.register_consumer(
+        "test.backlog",
+        lambda _db, event: seen.append(event.seq),
+        event_types=frozenset({"test.happened"}),
+    )
+    try:
+        run_emit(prod_engine, prod_settings, company, n=150)
+        assert events.consume(prod_engine, "test.backlog", batch=100) == 100
+        assert seen == list(range(1, 101))
+        assert events.consume(prod_engine, "test.backlog", batch=100) == 50
+        assert seen == list(range(1, 151))
+    finally:
+        events.unregister_consumer("test.backlog")

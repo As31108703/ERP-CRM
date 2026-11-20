@@ -6,6 +6,8 @@ import { routeOpen } from "../shared/production/routes";
 /** 正式模式公司、成員、委任與稽核的 API 路徑。 */
 export const COMPANY_API = {
   company: "/api/v1/company",
+  modules: "/api/v1/company/modules",
+  enableModule: "/api/v1/company/modules/enable",
   members: "/api/v1/company/members",
   invite: "/api/v1/company/members/invite",
   invitations: "/api/v1/company/invitations",

@@ -30,6 +30,8 @@
   price_includes_tax, lines: [{description, qty, unit_price_minor, tax_type}], carrier_type?,
   carrier_id?, npoban?, want_paper?, remark?}`（`einvoice.issue_manual`，`einvoice:issue`）→
   `{result: 發票 id}`。
+- `GET …/manual-notes`（`einvoice:read`）→ `{notes: [白話提醒]}`：啟用會計時，手動開立的發票會自動
+  入帳、第一張傳票過帳後開帳日不能再改（`manual.manual_notes`）；沒有會計時是空的。
 - `POST …/invoices/{id}/retry {}`（`einvoice.retry`）、`PATCH …/invoices/{id} {buyer_tax_id?,
   buyer_name?, buyer_email?, buyer_address?, carrier_type?, carrier_id?, npoban?,
   zero_tax_reason?, customs_clearance_mark?}`（`einvoice.fix_rejected`）。
@@ -651,6 +653,12 @@ def list_invoices(
         "limit": limit,
     }
     return views.list_invoices(ctx, query)
+
+
+@router.get("/manual-notes")
+def manual_notes(ctx: CommandContext = Depends(company_read(READ))) -> dict[str, Any]:
+    _company(ctx)
+    return {"notes": manual.manual_notes(ctx)}
 
 
 @router.get("/invoices/{rid}")
