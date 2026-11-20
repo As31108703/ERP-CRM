@@ -208,6 +208,7 @@ def test_role_permissions_table():
         "company:manage_engagements",
         "audit:read",
         "guide:write",
+        "privacy:manage",  # SP6 Task 20
     }
     assert table["accountant"] == {
         "crm:read",
@@ -216,6 +217,7 @@ def test_role_permissions_table():
         "company:manage_engagements",
         "audit:read",
         "guide:write",
+        "privacy:manage",  # SP6 Task 20
     }
     assert table["sales"] == {"crm:read", "crm:write", "company:read", "guide:write"}
     assert table["warehouse"] == {"crm:read", "company:read", "guide:write"}
