@@ -1,6 +1,7 @@
 """通路帳號主檔的命令與查詢（子專案 2 §5.3，藍圖 #29）。
 
-`(kind, external_shop_id)` 全域唯一（同一個平台賣場不能同時掛在兩家公司），公司內也唯一；
+`(kind, external_shop_id)` 在同一家公司內唯一（使用者決定，migration 000515）：不同公司可以
+登記同一個平台賣場編號，衝突檢查只看本公司（含已封存的帳號），不透露其他公司是否登記過。
 官網（`website`）沒有店鋪編號。建立後通路種類不能改。
 """
 
@@ -53,7 +54,9 @@ def _missing() -> Problem:
 
 
 def _taken() -> Problem:
-    return Problem(409, "channel_account_taken", "這個通路的店鋪編號已經建立過通路帳號")
+    return Problem(
+        409, "channel_account_taken", "你已經用這個店鋪編號建立過這個通路的帳號（含已封存的帳號）"
+    )
 
 
 def get_channel(
@@ -91,16 +94,19 @@ def _warehouse(ctx: CommandContext, value: object) -> uuid.UUID | None:
 def _check_unique(
     ctx: CommandContext, kind: str, shop_id: str | None, exclude: uuid.UUID | None
 ) -> None:
-    """全域（跨公司）檢查；先用 advisory lock 序列化同一個店鋪編號的並行建立，因為公司列鎖
-    只能序列化同一家公司。資料庫的唯一索引是最後防線。"""
+    """本公司內檢查（含已封存的帳號）；先用 advisory lock 序列化同一家公司同一個店鋪編號的並行
+    建立。資料庫的 `(company_id, kind, external_shop_id)` 唯一索引是最後防線。"""
     if shop_id is None:
         return
+    company_id = ctx.require_workspace().id
     ctx.db.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"),
-        {"k": f"channel:{kind}:{shop_id}"},
+        {"k": f"channel:{company_id}:{kind}:{shop_id}"},
     )
     stmt = select(ChannelAccountRow.id).where(
-        ChannelAccountRow.kind == kind, ChannelAccountRow.external_shop_id == shop_id
+        ChannelAccountRow.company_id == company_id,
+        ChannelAccountRow.kind == kind,
+        ChannelAccountRow.external_shop_id == shop_id,
     )
     if any(i != exclude for i in ctx.db.execute(stmt).scalars()):
         raise _taken()
