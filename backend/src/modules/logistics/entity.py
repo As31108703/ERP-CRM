@@ -63,7 +63,7 @@ STATUS_LABELS: dict[str, str] = {
     "created": "已建立寄件單",
     "in_transit": "運送中",
     "arrived_store": "已到店",
-    "delivered": "已送達",
+    "delivered": "已取貨",
     "returning": "退回中",
     "returned": "已退回",
     "failed": "建立失敗",

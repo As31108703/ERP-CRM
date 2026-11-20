@@ -103,7 +103,7 @@ def consignment_label(c: ConsignmentRow) -> str:
     if status == "in_transit":
         return f"已出貨（{ref}）"
     if status == "delivered":
-        return f"已取貨（{store}）" if store and c.service != "home" else f"已送達（{ref}）"
+        return f"已取貨（{store}）" if store and c.service != "home" else f"已取貨（{ref}）"
     if status == "created":
         return f"已建立寄件單（{ref}）"
     if status == "returning":

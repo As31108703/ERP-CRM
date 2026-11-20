@@ -75,7 +75,7 @@ STATUS_LABELS: dict[str, str] = {
     "pending_payment": "待付款",
     "awaiting_shipment": "待出貨",
     "shipped": "已出貨",
-    "delivered": "已送達",
+    "delivered": "已取貨",
     "completed": "已完成",
     "cancelled": "已取消",
     "return_requested": "申請退貨",

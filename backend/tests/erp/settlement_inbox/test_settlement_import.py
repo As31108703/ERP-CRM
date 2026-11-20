@@ -86,7 +86,7 @@ def test_preview_then_commit_into_sp3(pay_owner: PayUser):
     assert {(r["kind_label"], r["status_label"]) for r in after["results"]} == {("撥款", "已匯入")}
     assert {s["status"] for s in after["statements"]} == {None}
 
-    # 子專案 3 的撥款頁看得到這兩份「還沒入帳」（待比對）的撥款
+    # 子專案 3 的撥款頁看得到這兩份「待比對」的撥款
     items = pay_owner.ok(pay_owner.get(PAYOUTS))["items"]
     assert sorted(i["payout_date"] for i in items) == ["2026-11-15", "2026-11-22"]
     assert {i["status"] for i in items} == {"unconfirmed"}

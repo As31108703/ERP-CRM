@@ -135,7 +135,7 @@ def sync(ctx: CommandContext, row: ChannelOrderRow, order: UnifiedOrder) -> None
             ctx.db.flush()
     if order.status in DELIVERED_STATES and current.status not in TERMINAL:
         # 已經是送達（或其他終結狀態）時不再寫一筆：內容有變的重送（例如 delivered → completed）
-        # 不會在時間軸多出一次「已送達」
+        # 不會在時間軸多出一次「已取貨」
         consignments.apply_status(
             ctx,
             current,
