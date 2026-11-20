@@ -150,6 +150,44 @@ MESSAGES: dict[str, str] = {
         "單據日期 {value} 不在開帳日 {opening_date} 之前；開帳日當天起的交易請在新系統做"
     ),
     "due_before_doc": "『到期日』{value} 早於單據日期 {doc_date}，請對照原單據再填一次",
+    # --- 新增科目（Task 6） ---
+    "account_exists": "『科目代碼』{value} 已經在科目表裡（{name}），請換一個代碼，或刪掉這一列",
+    "parent_missing": (
+        "『上層科目代碼』{value} 不在公司的科目表，也不是這個檔案裡其他列新增的科目。"
+        "請對照科目表再填一次"
+    ),
+    "parent_archived": "上層科目 {value} {name} 已經封存，不能在底下新增科目",
+    "parent_has_entries": "上層科目 {value} {name} 已經有傳票，不能再分細項；請改在同一層新增科目",
+    "parent_roles_move": (
+        "上層科目 {value} {name} 有了子科目後會變成不能直接記帳的彙總科目，"
+        "它的系統用途（{roles}）會移到新的科目 {child}"
+    ),
+    # --- 科目期初餘額（Task 6） ---
+    "account_missing": (
+        "『科目代碼』{value} 不在公司的科目表。請先到會計的科目表新增，或用『新增科目』範本一起匯入"
+    ),
+    "account_not_postable": "科目 {value} {name}{why}，請改填可以記帳的科目",
+    "party_required": "{message}",
+    "both_sides": "『借方餘額』和『貸方餘額』都有填，一個科目只能填其中一邊",
+    "amount_missing": (
+        "『借方餘額』和『貸方餘額』都是空的，請填其中一邊；餘額是 0 的科目可以刪掉這一列"
+    ),
+    "control_mismatch": (
+        "{label}：您填 {user}，{detail_label}合計 {detail}，差 {diff}。"
+        "請檢查是否漏了某張{doc_label}"
+    ),
+}
+
+# `account_not_postable` 的原因
+NOT_POSTABLE_ARCHIVED = "已經封存"
+NOT_POSTABLE_PARENT = "底下還有細項"
+
+# `control_mismatch` 的明細名稱與單據名稱，依統制科目的明細來源分類（不是角色清單）：
+# 期初未沖項目依應收／應付（`accounting.opening.open_items_side`），存貨角色是庫存期初開帳單
+CONTROL_DETAIL_LABELS: dict[str, tuple[str, str]] = {
+    "receivable": ("期初應收明細", "發票"),
+    "payable": ("期初應付明細", "發票"),
+    "inventory": ("期初庫存明細", "期初開帳單"),
 }
 
 # `opening_exists` 的後半句：期初庫存（作廢期初開帳單後重新匯入）與期初應收應付（SP3 的期初餘額頁）

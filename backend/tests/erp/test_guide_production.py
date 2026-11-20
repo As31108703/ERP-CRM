@@ -66,6 +66,7 @@ def test_retail_setup_and_flows(owner: ErpUser):
     assert [s["id"] for s in guide["steps"]] == [
         "workspace",
         "company-profile",
+        "migration",
         "invite",
         "customer",
         "item",
@@ -94,7 +95,7 @@ def test_retail_setup_and_flows(owner: ErpUser):
     guide = _guide(owner)
     assert guide["stage"] == "choose"
     # 含已完成的「建立公司」
-    assert (guide["setup_done"], guide["setup_total"]) == (8, 8)
+    assert (guide["setup_done"], guide["setup_total"]) == (9, 9)
     # 電子發票的「開通電子發票」流程（子專案 4，裁定 R-19）
     assert [f["id"] for f in guide["available_flows"]] == [
         "retail-store",

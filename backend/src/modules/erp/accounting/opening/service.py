@@ -609,12 +609,12 @@ def _check_lines(ctx: CommandContext, lines: list[OpeningLineIn]) -> None:
             raise Problem(
                 422,
                 "party_required",
-                _party_account_message(ctx.db, company_id, account, what),
+                party_account_message(ctx.db, company_id, account, what),
                 detail={"account_id": str(account.id)},
             )
 
 
-def _party_account_message(
+def party_account_message(
     db: Session, company_id: uuid.UUID, account: AccountRow, what: str
 ) -> str:
     """要帶往來對象、又不逐筆記未沖項目的科目（例如應收票據）：期初表沒有往來對象，說明完整的
