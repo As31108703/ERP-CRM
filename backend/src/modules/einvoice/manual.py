@@ -180,7 +180,6 @@ def manual_notes(ctx: CommandContext) -> list[str]:
     ]
 
 
-
 def _qty(value: object, n: int) -> Decimal:
     if isinstance(value, bool) or not isinstance(value, str | int):
         raise _invalid(f"第 {n} 列的數量不正確")
