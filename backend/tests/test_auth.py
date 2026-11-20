@@ -837,8 +837,10 @@ def _routes(app) -> list[tuple[str, str]]:
 PLATFORM = "/api/v1/platform"
 
 
-def test_production_routes_require_auth(prod: TestClient, outbox: list):
-    """沒有登入時，正式模式的每個 /api/v1 路由不是 401 就是 404，且不建立任何 session。"""
+def test_production_routes_require_auth(new_client, outbox: list):
+    """沒有登入時，正式模式的每個 /api/v1 路由不是 401 就是 404，且不建立任何 session。
+    平台管理後台預設關閉（沒有白名單時一律 404），這裡設定白名單才檢查它的登入要求。"""
+    prod = new_client(platform={"allowed_hosts": ["testserver"]})
     routes = _routes(prod.app)
     assert ("GET", f"{AUTH}/me") in routes
     assert len(routes) > 50

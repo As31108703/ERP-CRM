@@ -71,6 +71,10 @@ def closure(roots: list[str]) -> set[str]:
         if module in seen:
             continue
         seen.add(module)
+        # `import a.b.c` 也會執行 a.b 的 `__init__.py`：上層套件一併展開
+        parent = module.rsplit(".", 1)[0]
+        if parent.startswith(EXPANDED) and parent not in seen:
+            stack.append(parent)
         path = _file(module)
         if path is None:
             continue

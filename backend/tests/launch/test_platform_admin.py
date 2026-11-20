@@ -69,8 +69,18 @@ def _billing_hooks() -> Iterator[None]:
     subscription._PAID_CHECK[:] = saved
 
 
+# 平台管理後台預設關閉：測試的 app 以 `testserver` 為平台網域
+PLATFORM_HOSTS = {"allowed_hosts": ["testserver"]}
+
+
 def _cloud(make: Callable[..., TestClient], **overrides: Any) -> TestClient:
-    return make(deployment="cloud", mail=CLOUD_MAIL, public_url=SITE, **overrides)
+    settings = {
+        "deployment": "cloud",
+        "mail": CLOUD_MAIL,
+        "public_url": SITE,
+        "platform": PLATFORM_HOSTS,
+    }
+    return make(**(settings | overrides))
 
 
 @pytest.fixture
@@ -437,7 +447,8 @@ def test_company_list_has_no_business_data(
     res = operator.get("/companies")
     body = _ok(res)
     dumped = res.text
-    for secret in ("好客商行", "茉莉綠茶隱藏版", doc_no, "0912", "王小明", "owner@example.com"):
+    secrets = ("好客商行", "茉莉綠茶隱藏版", doc_no, "0912-345-678", "0912345678", "王小明")
+    for secret in (*secrets, "owner@example.com"):
         assert secret not in dumped
     assert body["next_cursor"] is None
     by_id = {c["id"]: c for c in body["items"]}
@@ -489,8 +500,9 @@ def test_company_list_has_no_business_data(
     assert detail["owners"] == [{"email": "owner@example.com"}]
     assert detail["subscription"]["status"] == "trialing"
     assert detail["bills"] == []
-    for secret in ("好客商行", "茉莉綠茶隱藏版", doc_no, "0912", "王小明"):
+    for secret in secrets:
         assert secret not in res.text
+    assert set(detail) == {*mine, "subscription", "bills", "owners"}
     assert error(operator.get(f"/companies/{uuid.uuid4()}")) == (404, "company_missing")
     [got] = _audit(prod_engine, "companies.get")
     assert got["company_id"] == uuid.UUID(company)
@@ -653,6 +665,13 @@ def test_admin_plan_change_reactivates_flow(
     assert _ok(replay) == {"result": {"bill_id": bill["id"]}, "replayed": True}
     assert replay.headers["Idempotent-Replayed"] == "true"
     assert len(_audit(prod_engine, "billing.bill_paid")) == 1
+    # 重送也留一筆平台稽核（標記為重送、不帶 result）
+    assert [r["detail"].get("replayed") for r in _audit(prod_engine, "bills.mark_paid")] == [
+        None,
+        True,
+    ]
+    page = _ok(admin.get("/bills", company_id=company, limit="1"))
+    assert [b["id"] for b in page["items"]] == [bill["id"]] and page["next_cursor"] is None
     conflict = admin.post(f"/bills/{bill['id']}/mark-paid", {"payment_ref": "別的"}, key=key)
     assert error(conflict) == (409, "idempotency_conflict")
     # 已付的帳單再登記：409 bill_status，失敗也留一筆平台稽核
@@ -673,6 +692,8 @@ def test_suspend_unsuspend_and_extend_trial(
     sub = _sub(prod_engine, company)
     assert (sub["status"], sub["suspended_from_status"]) == ("suspended", "trialing")
     assert error(owner.post(ITEMS, {"name": "停權時的商品"})) == (403, "read_only")
+    shown = _ok(admin.get(f"/companies/{company}"))["subscription"]
+    assert (shown["status"], shown["suspended_reason"]) == ("suspended", "大量註冊濫用")
     assert error(admin.post(f"/companies/{company}/suspend", {"reason": "再一次"})) == (
         409,
         "subscription_status",
@@ -730,6 +751,7 @@ def test_operator_invite_accept_and_disable(
 ) -> None:
     admin = Operator(app_client, prod_engine, fake_clock, "admin@example.com", "admin").ready()
     invited = _ok(admin.post("/operators", {"email": "New.Staff@Example.com", "role": "billing"}))
+    assert invited["result"]["mail_sent"] is True
     [mail] = outbox
     assert mail["to"] == "new.staff@example.com"
     token = re.search(r"/platform/accept-invite#token=([0-9a-f]{64})", mail["body"]).group(1)  # type: ignore[union-attr]
@@ -750,6 +772,9 @@ def test_operator_invite_accept_and_disable(
     assert error(res) == (422, "totp_invalid")
     res = stranger.post(f"{P}/auth/accept", json={**body, "totp": staff.code()}, headers=ORIGIN)
     assert _ok(res) == {"email": "new.staff@example.com", "role": "billing"}
+    # 接受之後邀請不再保留 TOTP 金鑰的副本
+    [kept] = _rows(prod_engine, "SELECT totp_secret_enc FROM platform_invite")
+    assert kept["totp_secret_enc"] == ""
     # 連結只能用一次
     res = stranger.post(f"{P}/auth/accept", json={**body, "totp": staff.code()}, headers=ORIGIN)
     assert error(res) == (410, "token_invalid")
@@ -856,3 +881,177 @@ def test_health_has_only_aggregates(
         assert consumer["max_lag"] >= 0
     assert "好客商行" not in res.text and "owner@example.com" not in res.text
     assert len(_audit(prod_engine, "health.get")) == 1
+
+
+# --- 預設關閉、方法不符、停權期間的帳單與日期、邀請信上限、Origin ------------------------------
+
+
+def test_no_allowlist_means_closed(make_prod_client: Callable[..., TestClient]) -> None:
+    from loguru import logger
+
+    errors: list[str] = []
+    sink = logger.add(lambda m: errors.append(str(m)), level="ERROR", format="{message}")
+    try:
+        closed = _cloud(make_prod_client, platform={})
+    finally:
+        logger.remove(sink)
+    assert any("APP__PLATFORM__ALLOWED_HOSTS" in e for e in errors)
+    c = TestClient(closed.app, base_url=HTTPS)
+    assert error(c.get(f"{P}/companies")) == (404, "not_found")
+    assert error(c.post(f"{P}/auth/login", json={}, headers=ORIGIN)) == (404, "not_found")
+    res = c.get(f"{P}/auth/login")
+    assert error(res) == (404, "not_found") and "allow" not in res.headers
+
+
+def test_wrong_method_from_rejected_host_is_404(
+    make_prod_client: Callable[..., TestClient],
+) -> None:
+    hosts = _cloud(make_prod_client, platform={"allowed_hosts": ["ops.example.com"]})
+    outside = TestClient(hosts.app, base_url="https://erp.example.com")
+    for method, path in (
+        ("GET", "/auth/login"),
+        ("DELETE", f"/companies/{uuid.uuid4()}/plan"),
+        ("PUT", "/plans/standard"),
+    ):
+        res = outside.request(method, f"{P}{path}")
+        assert error(res) == (404, "not_found"), (method, path)
+        assert "allow" not in res.headers
+        # 回應照樣帶安全標頭
+        assert "x-content-type-options" in res.headers
+    inside = TestClient(hosts.app, base_url="https://ops.example.com")
+    assert inside.get(f"{P}/auth/login").status_code == 405
+
+
+def test_platform_origin_from_allowed_hosts(
+    make_prod_client: Callable[..., TestClient], prod_engine: Engine, fake_clock: FakeClock
+) -> None:
+    """公司端設定了 APP__ALLOWED_ORIGINS，平台網域的寫入照樣通過 Origin 檢查。"""
+    seed_plans(prod_engine)
+    app = _cloud(
+        make_prod_client,
+        allowed_origins=[SITE],
+        platform={"allowed_hosts": ["ops.example.com"]},
+    )
+    admin = Operator(
+        app,
+        prod_engine,
+        fake_clock,
+        "admin@example.com",
+        "admin",
+        base_url="https://ops.example.com",
+    )
+    res = admin.client.post(
+        f"{P}/auth/login",
+        json={"email": admin.email, "password": OP_PASSWORD, "totp": admin.code()},
+        headers={"Origin": "https://ops.example.com"},
+    )
+    assert res.status_code == 200, res.text
+    other = admin.client.post(
+        f"{P}/auth/login",
+        json={"email": admin.email, "password": OP_PASSWORD, "totp": admin.code()},
+        headers={"Origin": "https://evil.example.com"},
+    )
+    assert error(other) == (403, "origin_invalid")
+
+
+def test_invite_mail_throttled_is_reported(
+    app_client: TestClient,
+    prod_engine: Engine,
+    fake_clock: FakeClock,
+    outbox: list[dict[str, str]],
+) -> None:
+    admin = Operator(app_client, prod_engine, fake_clock, "admin@example.com", "admin").ready()
+    sent = [
+        _ok(admin.post("/operators", {"email": "x@example.com", "role": "operator"}))["result"][
+            "mail_sent"
+        ]
+        for _ in range(6)
+    ]
+    assert sent == [True] * 5 + [False]
+    assert len(outbox) == 5
+
+
+def test_unsuspend_applies_bills_paid_while_suspended(
+    make_prod_client: Callable[..., TestClient],
+    prod_engine: Engine,
+    einv_operator: EinvUser,
+    fake_clock: FakeClock,
+) -> None:
+    """審查 I-3 情境 A：停權期間付清的帳單在解除停權時補套用，公司恢復付費中。"""
+    seed_plans(prod_engine)
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE billing_plan SET yearly_price = 12000, monthly_price = 1000 "
+                "WHERE code IN ('standard', 'advanced')"
+            )
+        )
+    cloud = _cloud(make_prod_client, billing={"operator_company_id": einv_operator.company_id})
+    boss = ErpUser(cloud.app, prod_engine, "boss@example.com")
+    company = boss.create_company("12345675", name="好客商行")
+    _set_sub(prod_engine, company, status="read_only", read_only_reason="trial_expired")
+    admin = Operator(cloud, prod_engine, fake_clock, "admin@example.com", "admin").ready()
+    _ok(admin.post(f"/companies/{company}/plan", STANDARD_YEARLY))
+    assert run_due_once(prod_engine, _settings(cloud), kind=subscription.ISSUE_BILL) == 1
+    [bill] = _ok(admin.get(f"/companies/{company}"))["bills"]
+
+    _ok(admin.post(f"/companies/{company}/suspend", {"reason": "調查中"}))
+    _ok(admin.post(f"/bills/{bill['id']}/mark-paid", {"payment_ref": "匯款"}))
+    # 停權中付款：帳單已付，訂閱仍停權
+    assert _sub(prod_engine, company)["status"] == "suspended"
+    assert error(boss.post(ITEMS, {"name": "停權中"})) == (403, "read_only")
+
+    _ok(admin.post(f"/companies/{company}/unsuspend"))
+    sub = _sub(prod_engine, company)
+    assert (sub["status"], sub["plan_code"], sub["read_only_reason"]) == (
+        "active",
+        "standard",
+        None,
+    )
+    [done] = _audit(prod_engine, "companies.unsuspend")
+    assert done["detail"]["applied_bills"] == [bill["id"]]
+    boss.ok(boss.post(ITEMS, {"name": "解除後的商品"}))
+
+
+def test_unsuspend_shifts_grace_and_purge_dates(
+    app_client: TestClient, prod_engine: Engine, fake_clock: FakeClock
+) -> None:
+    """審查 I-3 情境 B：停權跨過刪除日也不會在解除後立刻被刪除；日期依停權天數順延。"""
+    owner = ErpUser(app_client.app, prod_engine, "owner@example.com")
+    company = owner.ready()
+    purge = fake_clock.now + timedelta(days=10)
+    until = fake_clock.now + timedelta(days=10)
+    _set_sub(
+        prod_engine,
+        company,
+        status="cancelled",
+        read_only_reason="cancelled",
+        read_only_until=until,
+        purge_after=purge,
+    )
+    admin = Operator(app_client, prod_engine, fake_clock, "admin@example.com", "admin").ready()
+    _ok(admin.post(f"/companies/{company}/suspend", {"reason": "調查中"}))
+    started = _sub(prod_engine, company)["suspended_at"]
+    fake_clock.advance(days=30)
+    admin.ready()
+    _ok(admin.post(f"/companies/{company}/unsuspend"))
+    sub = _sub(prod_engine, company)
+    shift = fake_clock.now - started
+    assert (sub["status"], sub["read_only_reason"]) == ("cancelled", "cancelled")
+    assert sub["purge_after"] == purge + shift
+    assert sub["read_only_until"] == until + shift
+    assert sub["purge_after"] > fake_clock.now
+    assert sub["suspended_at"] is None
+
+    # 逾期寬限的公司：寬限到期日也順延
+    _set_sub(prod_engine, company, status="past_due", read_only_reason=None, purge_after=None)
+    grace = fake_clock.now + timedelta(days=3)
+    _set_sub(prod_engine, company, grace_ends_at=grace)
+    _ok(admin.post(f"/companies/{company}/suspend", {"reason": "再查"}))
+    started = _sub(prod_engine, company)["suspended_at"]
+    fake_clock.advance(days=5)
+    admin.ready()
+    _ok(admin.post(f"/companies/{company}/unsuspend"))
+    sub = _sub(prod_engine, company)
+    assert sub["status"] == "past_due"
+    assert sub["grace_ends_at"] == grace + (fake_clock.now - started)

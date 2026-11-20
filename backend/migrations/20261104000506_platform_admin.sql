@@ -13,7 +13,9 @@
 --   reauth_failures 累計 5 次重新驗證失敗就作廢這個工作階段。
 -- - platform_invite：admin 邀請的新營運人員。權杖只存 sha256；TOTP 金鑰在邀請時產生並加密保存，
 --   受邀人開啟連結時取得設定網址（不放進信件）。
--- - billing_subscription.suspended_from_*：平台停權前的狀態與唯讀原因，解除停權時還原。
+-- - billing_subscription.suspended_from_*、suspended_at：平台停權前的狀態、唯讀原因與停權時間；
+--   解除停權時還原狀態，寬限、試用、唯讀保留與刪除日期依停權天數順延，停權期間付清的帳單補套用。
+-- - platform_invite.totp_secret_enc：接受或作廢後清成空字串（不留營運人員 TOTP 金鑰的副本）。
 CREATE TABLE platform_operator (
     id UUID PRIMARY KEY,
     email TEXT NOT NULL UNIQUE CHECK (email = lower(email) AND char_length(email) <= 254),
@@ -62,12 +64,14 @@ CREATE INDEX platform_audit_log_key_idx
 ALTER TABLE billing_subscription
     ADD COLUMN suspended_from_status TEXT
         CHECK (suspended_from_status IN ('trialing', 'active', 'past_due', 'read_only', 'cancelled')),
-    ADD COLUMN suspended_from_reason TEXT;
+    ADD COLUMN suspended_from_reason TEXT,
+    ADD COLUMN suspended_at TIMESTAMPTZ;
 -- +goose StatementEnd
 
 -- +goose Down
 -- +goose StatementBegin
 ALTER TABLE billing_subscription
+    DROP COLUMN IF EXISTS suspended_at,
     DROP COLUMN IF EXISTS suspended_from_reason,
     DROP COLUMN IF EXISTS suspended_from_status;
 DROP INDEX IF EXISTS platform_audit_log_key_idx;

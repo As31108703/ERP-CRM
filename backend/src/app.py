@@ -47,6 +47,7 @@ from src.modules.license.router import router as license_router
 from src.modules.logistics.map_sessions import map_router as cvs_map_router
 from src.modules.manufacturing.router import router as manufacturing_router
 from src.modules.migration.router import router as migration_router
+from src.modules.platform_admin import guard as platform_guard
 from src.modules.platform_admin.router import router as platform_admin_router
 from src.modules.projects.router import router as projects_router
 from src.modules.reports.router import router as reports_router
@@ -133,6 +134,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     check_integrations(settings.app, settings.integrations)
     for warning in integration_warnings(settings):
         logger.warning(warning)
+    # 平台管理後台預設關閉：雲端正式模式沒有網域或 IP 白名單時平台路由一律 404（只列變數名稱）
+    if platform_guard.unrestricted(settings):
+        logger.error(platform_guard.UNRESTRICTED_MESSAGE)
     # 模擬模式不能帶電子發票／綠界相關的環境變數（訊息只列變數名稱）
     check_simulation_env(settings.app.mode, os.environ, loaded=settings.model_fields_set)
     # 自動建立工作區的預設值不合法時直接啟動失敗，不要等到每個新 session 才出錯
@@ -171,6 +175,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
     app.state.engine = engine
     app.state.scheduler = None
+    # 平台管理後台的入口檢查在路由比對之前（最內層，回應照樣帶安全標頭）
+    app.add_middleware(platform_guard.PlatformGuardMiddleware)
     app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(SessionCookieMiddleware)
     register_error_handlers(app)

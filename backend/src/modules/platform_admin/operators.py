@@ -191,8 +191,11 @@ def invite(
     ctx: auth.OperatorContext,
     body: dict[str, Any],
     mails: list[tuple[str, str, str]],
-) -> InviteRow:
-    """`POST /operators {email, role}`：建立邀請並排入邀請信（提交之後才寄）。"""
+) -> tuple[InviteRow, bool]:
+    """`POST /operators {email, role}`：建立邀請並排入邀請信（提交之後才寄），
+    回傳 (邀請, 是否寄信)。
+    同一個 email 這一小時寄信已達上限時照樣建立邀請但不寄信（`mail_sent` 為 False，畫面提示
+    稍後再邀請一次）。"""
     _address, key = auth_service.parse_email(body.get("email"))
     role = body.get("role")
     ensure(role in ROLES, 422, "payload_invalid", "角色只能是 operator、billing 或 admin")
@@ -208,7 +211,7 @@ def invite(
             col(InviteRow.accepted_at).is_(None),
             col(InviteRow.revoked_at).is_(None),
         )
-        .values(revoked_at=now)
+        .values(revoked_at=now, totp_secret_enc="")
         .execution_options(synchronize_session=False)
     )
     token = token_hex(32)
@@ -223,10 +226,11 @@ def invite(
     )
     db.add(row)
     db.flush()
-    if throttle.allow_mail(db, key, now):
-        subject, content = _invite_mail(settings, token, role)
-        mails.append((key, subject, content))
-    return row
+    if not throttle.allow_mail(db, key, now):
+        return row, False
+    subject, content = _invite_mail(settings, token, role)
+    mails.append((key, subject, content))
+    return row, True
 
 
 def disable(db: Session, ctx: auth.OperatorContext, operator_id: object) -> OperatorRow:
@@ -255,7 +259,7 @@ def disable(db: Session, ctx: auth.OperatorContext, operator_id: object) -> Oper
             col(InviteRow.accepted_at).is_(None),
             col(InviteRow.revoked_at).is_(None),
         )
-        .values(revoked_at=ctx.now)
+        .values(revoked_at=ctx.now, totp_secret_enc="")
         .execution_options(synchronize_session=False)
     )
     db.flush()

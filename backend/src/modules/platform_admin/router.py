@@ -40,9 +40,9 @@ from src.modules.platform_admin.entity import (
     PLANS_MANAGE,
     roles_for,
 )
-from src.modules.platform_admin.guard import platform_guard
+from src.modules.platform_admin.guard import check_platform_origin, platform_guard
 from src.platform import platform_audit
-from src.platform.pipeline import check_origin, parse_body, raw_body, retry_on_lock_conflict
+from src.platform.pipeline import parse_body, raw_body, retry_on_lock_conflict
 
 PREFIX = "/api/v1/platform"
 router = APIRouter(prefix=PREFIX, dependencies=[Depends(platform_guard)])
@@ -132,7 +132,7 @@ def _write(
     handler: Handler,
 ) -> dict[str, Any]:
     settings = _settings(request)
-    check_origin(request, settings)
+    check_platform_origin(request, settings)
     with retry_on_lock_conflict(), Session(request.app.state.engine, expire_on_commit=False) as db:
         try:
             now = clock.utcnow()
@@ -163,6 +163,14 @@ def _write(
                     409,
                     "idempotency_conflict",
                     "相同識別不能使用不同參數",
+                )
+                # 重送也記一筆（不帶 result，之後的查詢仍然對到原本那筆）
+                platform_audit.record(
+                    db,
+                    action=action,
+                    operator_id=ctx.operator_id,
+                    detail={"key": key, "replayed": True},
+                    at=now,
                 )
                 db.commit()
                 response.headers[REPLAYED_HEADER] = "true"
@@ -333,11 +341,17 @@ _company_write(
 
 @router.get("/bills")
 def list_bills(
-    request: Request, company_id: str | None = None, status: str | None = None
-) -> list[dict[str, Any]]:
+    request: Request,
+    company_id: str | None = None,
+    status: str | None = None,
+    cursor: str | None = None,
+    limit: str | None = None,
+) -> dict[str, Any]:
     def run(db: Session, _ctx: auth.OperatorContext) -> tuple[Any, dict[str, Any]]:
-        out = bills.list_bills(db, company_id=company_id, status=status)
-        return out, {"count": len(out), "status": status or None}
+        out = bills.list_bills(
+            db, company_id=company_id, status=status, cursor=cursor, limit=_limit(limit)
+        )
+        return out, {"count": len(out["items"]), "status": status or None}
 
     return _read(request, BILLS_MANAGE, "bills.list", run)
 
@@ -483,11 +497,11 @@ def invite_operator(
 
     def handler(db: Session, ctx: auth.OperatorContext, body: dict[str, Any]) -> Effect:
         mails: list[tuple[str, str, str]] = []
-        row = operators.invite(db, settings, ctx, body, mails)
+        row, sent = operators.invite(db, settings, ctx, body, mails)
         # 受邀人的 email 不進平台稽核，只記邀請 id 與角色
         return Effect(
-            result={"invite_id": str(row.id)},
-            detail={"invite_id": str(row.id), "role": row.role},
+            result={"invite_id": str(row.id), "mail_sent": sent},
+            detail={"invite_id": str(row.id), "role": row.role, "mail_sent": sent},
             mails=mails,
         )
 

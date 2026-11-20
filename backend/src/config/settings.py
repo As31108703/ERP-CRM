@@ -35,7 +35,8 @@ class PlatformConfig(BaseModel):
     - `allowed_cidrs`：非空時只接受這些網段的用戶端 IP（`APP__PLATFORM__ALLOWED_CIDRS`），IP 取
       連線來源（反向代理後面由 uvicorn 的 `--proxy-headers --forwarded-allow-ips` 處理，不直接讀
       X-Forwarded-For）；
-    - 兩者都空時不限制（啟動時記一筆提醒，見 `integration_warnings`）。
+    - 兩者都空時平台路由一律 404（預設關閉；啟動時記一筆 error 等級的日誌），至少要設定一項；
+      只設定一項時只檢查那一項。
     格式不符時拒絕啟動，訊息不帶入輸入值。"""
 
     model_config = _HIDE_INPUT
@@ -350,17 +351,6 @@ def integration_warnings(settings: "Settings") -> list[str]:
         warnings.append(
             "已設定 INTEGRATIONS__WEBHOOK_STUB_HOST：送往測試替身主機的 webhook 不受內部位址限制，"
             "只能用在測試環境"
-        )
-    app = settings.app
-    if (
-        app.mode == "production"
-        and app.deployment == "cloud"
-        and not app.platform.allowed_hosts
-        and not app.platform.allowed_cidrs
-    ):
-        warnings.append(
-            "平台管理後台沒有限制網域與 IP（APP__PLATFORM__ALLOWED_HOSTS、"
-            "APP__PLATFORM__ALLOWED_CIDRS 都是空的），上線前請設定"
         )
     return warnings
 

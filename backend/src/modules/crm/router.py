@@ -6,7 +6,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy import func
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from src.core.problem import Problem
 from src.modules.catalog.seed import SEED_CRM, register_seeder
@@ -123,11 +123,27 @@ def _record_counter(collection: str) -> Callable[[Session, uuid.UUID], int]:
     return count
 
 
+def _record_counter_many(collection: str) -> limits_counted.CountMany:
+    def count_many(db: Session, company_ids: list[uuid.UUID]) -> dict[uuid.UUID, int]:
+        stmt = (
+            select(CrmRecordRow.workspace_id, func.count())
+            .where(
+                col(CrmRecordRow.workspace_id).in_(company_ids),
+                CrmRecordRow.collection == collection,
+            )
+            .group_by(CrmRecordRow.workspace_id)
+        )
+        return {row[0]: int(row[1]) for row in db.exec(stmt)}
+
+    return count_many
+
+
 for _collection in PRODUCTION_COLLECTIONS:
     limits_counted.register_counted(
         limits_counted.collection_key(CrmRecordRow.__tablename__, _collection),
         COLLECTION_LABELS[_collection],
         _record_counter(_collection),
+        count_many=_record_counter_many(_collection),
     )
 register_seeder(MODULE, service.seed_crm, order=SEED_CRM)
 

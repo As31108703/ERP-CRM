@@ -47,9 +47,10 @@ from src.modules.platform_admin.entity import (
     PlatformSessionRow,
     capabilities_of,
 )
+from src.modules.platform_admin.guard import check_platform_origin
 from src.platform import platform_audit, secretbox
 from src.platform.pipeline import check_csrf as _check_csrf
-from src.platform.pipeline import check_origin, parse_body, retry_on_lock_conflict
+from src.platform.pipeline import parse_body, retry_on_lock_conflict
 
 COOKIE = "erpcrm_platform"
 COOKIE_PATH = "/api/v1/platform"
@@ -308,7 +309,7 @@ def _login_email(body: dict[str, Any]) -> str:
 def login(request: Request, raw: bytes, response: Response) -> dict[str, Any]:
     """`POST /api/v1/platform/auth/login {email, password, totp}`。"""
     settings: Settings = request.app.state.settings
-    check_origin(request, settings)
+    check_platform_origin(request, settings)
     with _transaction(request) as db:
         now = clock.utcnow()
         ip = _hit_ip(request, db, now)
@@ -380,7 +381,7 @@ def reauth(request: Request, raw: bytes) -> dict[str, Any]:
     """`POST /api/v1/platform/auth/reauth {totp}`：敏感操作前再次輸入 TOTP。失敗時與登入共用
     email＋IP 的失敗計數，並累計這個工作階段的失敗（5 次作廢）；401 `totp_invalid`。"""
     settings: Settings = request.app.state.settings
-    check_origin(request, settings)
+    check_platform_origin(request, settings)
     with _transaction(request) as db:
         now = clock.utcnow()
         ctx = require_operator(request, db=db, now=now, touch_session=False)
@@ -425,7 +426,7 @@ def reauth(request: Request, raw: bytes) -> dict[str, Any]:
 def logout(request: Request, response: Response) -> dict[str, str]:
     """`POST /api/v1/platform/auth/logout`：作廢目前的工作階段並清除 cookie。"""
     settings: Settings = request.app.state.settings
-    check_origin(request, settings)
+    check_platform_origin(request, settings)
     with _transaction(request) as db:
         now = clock.utcnow()
         ctx = require_operator(request, db=db, now=now, touch_session=False)
@@ -476,7 +477,7 @@ def accept_setup(request: Request, raw: bytes) -> dict[str, str]:
     """`POST /api/v1/platform/auth/accept/setup {token}`：受邀人開啟邀請連結後取得 TOTP 設定網址
     （金鑰在邀請時產生並加密保存，不放進信件）。不取用權杖。"""
     settings: Settings = request.app.state.settings
-    check_origin(request, settings)
+    check_platform_origin(request, settings)
     with _transaction(request) as db:
         now = clock.utcnow()
         _hit_ip(request, db, now)
@@ -499,7 +500,7 @@ def accept(request: Request, raw: bytes) -> dict[str, str]:
     from src.modules.platform_admin import operators
 
     settings: Settings = request.app.state.settings
-    check_origin(request, settings)
+    check_platform_origin(request, settings)
     with _transaction(request) as db:
         now = clock.utcnow()
         _hit_ip(request, db, now)
@@ -522,6 +523,8 @@ def accept(request: Request, raw: bytes) -> dict[str, str]:
             now=now,
         )
         invite.accepted_at = now
+        # 不留營運人員 TOTP 金鑰的副本（只剩 `platform_operator` 那一份）
+        invite.totp_secret_enc = ""
         db.add(invite)
         platform_audit.record(
             db,

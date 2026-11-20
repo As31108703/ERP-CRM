@@ -405,8 +405,8 @@ SUSPEND_REASON_MAX = 200
 
 
 def suspend(row: SubscriptionRow, reason: object, now: datetime) -> tuple[str, str]:
-    """平台停權（濫用等）：轉為 `suspended`（唯讀，需人工解除），記下原本的狀態與唯讀原因。
-    已停權或已刪除 409 `subscription_status`。呼叫端已鎖住並提交。"""
+    """平台停權（濫用等）：轉為 `suspended`（唯讀，需人工解除），記下原本的狀態、唯讀原因與停權
+    時間。已停權或已刪除 409 `subscription_status`。呼叫端已鎖住並提交。"""
     ensure(
         isinstance(reason, str) and 0 < len(reason.strip()) <= SUSPEND_REASON_MAX,
         422,
@@ -419,6 +419,7 @@ def suspend(row: SubscriptionRow, reason: object, now: datetime) -> tuple[str, s
     before = row.status
     row.suspended_from_status = row.status
     row.suspended_from_reason = row.read_only_reason
+    row.suspended_at = now
     row.status = SUSPENDED
     row.suspended_reason = reason.strip()
     row.row_version += 1
@@ -426,19 +427,63 @@ def suspend(row: SubscriptionRow, reason: object, now: datetime) -> tuple[str, s
     return before, row.status
 
 
-def unsuspend(row: SubscriptionRow, now: datetime) -> tuple[str, str]:
-    """解除平台停權：還原停權前的狀態與唯讀原因（之後的到期轉換由每日排程照常計算）。
-    不是平台停權的公司（例如統一編號已釋出）409 `subscription_status`。"""
+# 停權期間付清的帳單（`billing_bill` 屬於 Task 9 的 `bills`，這裡只讀，避免循環匯入）
+_PAID_SINCE = text(
+    "SELECT id, period_start, period_end, plan_code, cycle, extra_seats FROM billing_bill "
+    "WHERE company_id = :c AND status = 'paid' AND paid_at >= :since "
+    "ORDER BY period_start, paid_at"
+)
+
+
+@dataclass(frozen=True)
+class Unsuspended:
+    """解除停權的結果：前後狀態、順延的天數（秒數）與補套用的帳單。"""
+
+    before: str
+    after: str
+    shifted_seconds: int
+    applied_bills: list[str]
+
+
+def unsuspend(db: Session, row: SubscriptionRow, now: datetime) -> Unsuspended:
+    """解除平台停權（preflight 之後的 Task 11 裁定 I-3：停權不應該讓客戶吃虧）：
+
+    1. 還原停權前的狀態與唯讀原因；
+    2. 試用到期、寬限、唯讀保留與刪除日期依停權的時間長度順延（停權期間每日排程不處理這家公司）；
+    3. 停權期間付清的帳單依期間先後以 `apply_paid` 補套用（R-22 同一條路徑；停權中付款時
+       `apply_paid` 不會改訂閱）。
+    不是平台停權的公司（例如統一編號已釋出）409 `subscription_status`。呼叫端已鎖住並提交。"""
     if row.status != SUSPENDED or row.suspended_from_status is None:
         raise Problem(409, "subscription_status", "這家公司不是由平台停權，不能在這裡解除")
+    since = row.suspended_at or now
+    shift = max(now - since, timedelta(0))
     before = row.status
     row.status = row.suspended_from_status
     row.read_only_reason = row.suspended_from_reason
+    for name in ("trial_ends_at", "grace_ends_at", "read_only_until", "purge_after"):
+        value = getattr(row, name)
+        if value is not None:
+            setattr(row, name, value + shift)
     row.suspended_from_status = row.suspended_from_reason = None
+    row.suspended_at = None
     row.suspended_reason = None
+    applied: list[str] = []
+    for bill in db.execute(_PAID_SINCE, {"c": row.company_id, "since": since}).all():
+        moved = apply_paid(
+            row,
+            period_start=bill.period_start,
+            period_end=bill.period_end,
+            plan_code=bill.plan_code,
+            cycle=bill.cycle,
+            extra_seats=bill.extra_seats,
+            now=now,
+            bump=False,
+        )
+        if moved is not None:
+            applied.append(str(bill.id))
     row.row_version += 1
     row.updated_at = now
-    return before, row.status
+    return Unsuspended(before, row.status, int(shift.total_seconds()), applied)
 
 
 # --- 帳單（Task 9）的期間與排入 ------------------------------------------------------------

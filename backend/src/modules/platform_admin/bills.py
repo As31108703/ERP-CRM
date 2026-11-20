@@ -8,14 +8,35 @@ from typing import Any
 
 from sqlmodel import Session
 
-from src.core.problem import Problem
+from src.core.problem import Problem, ensure
 from src.modules.billing import platform_api
 from src.modules.platform_admin import companies
 
 
-def list_bills(db: Session, *, company_id: str | None, status: str | None) -> list[dict[str, Any]]:
+def list_bills(
+    db: Session,
+    *,
+    company_id: str | None,
+    status: str | None,
+    cursor: str | None,
+    limit: int | None,
+) -> dict[str, Any]:
+    """`GET /bills?company_id=&status=&cursor=&limit=`：開立時間新到舊，每頁 `limit`（1–100，
+    預設 50）張，分頁方式與公司清單相同。"""
+    size = companies.DEFAULT_LIMIT if limit is None else limit
+    ensure(
+        1 <= size <= companies.MAX_LIMIT,
+        422,
+        "payload_invalid",
+        f"每頁筆數需為 1 到 {companies.MAX_LIMIT}",
+    )
     company = companies.parse_company_id(company_id) if company_id else None
-    return platform_api.list_bills(db, company_id=company, status=status or None)
+    before = companies.decode_cursor(cursor) if cursor else None
+    items, after = platform_api.bills_page(
+        db, company_id=company, status=status or None, limit=size, before=before
+    )
+    next_cursor = companies.encode_cursor(*after) if after is not None else None
+    return {"items": items, "next_cursor": next_cursor}
 
 
 def issue(db: Session, body: dict[str, Any], operator_id: uuid.UUID) -> uuid.UUID:

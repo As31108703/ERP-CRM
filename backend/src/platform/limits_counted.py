@@ -30,19 +30,30 @@ from src.platform.context import CommandContext
 INSERTED_KEY = "inserted"
 
 
+CountMany = Callable[[Session, list[uuid.UUID]], dict[uuid.UUID, int]]
+
+
 @dataclass(frozen=True)
 class Counted:
     name: str
     label: str
     count: Callable[[Session, uuid.UUID], int]
+    # 一次算多家公司（平台後台的公司清單）；沒有時逐家呼叫 `count`
+    count_many: CountMany | None = None
 
 
 _COUNTED: dict[str, Counted] = {}
 
 
-def register_counted(name: str, label: str, count: Callable[[Session, uuid.UUID], int]) -> None:
+def register_counted(
+    name: str,
+    label: str,
+    count: Callable[[Session, uuid.UUID], int],
+    *,
+    count_many: CountMany | None = None,
+) -> None:
     """登記計數的集合（`label` 是訊息用的白話名稱，例如「商品」）。同名重複登記時取代。"""
-    _COUNTED[name] = Counted(name, label, count)
+    _COUNTED[name] = Counted(name, label, count, count_many)
 
 
 def register_table(model: Any, label: str) -> None:
@@ -52,7 +63,16 @@ def register_table(model: Any, label: str) -> None:
         stmt = select(func.count()).select_from(model).where(model.workspace_id == company_id)
         return int(db.execute(stmt).scalar_one())
 
-    register_counted(model.__tablename__, label, count)
+    def count_many(db: Session, company_ids: list[uuid.UUID]) -> dict[uuid.UUID, int]:
+        stmt = (
+            select(model.workspace_id, func.count())
+            .select_from(model)
+            .where(model.workspace_id.in_(company_ids))
+            .group_by(model.workspace_id)
+        )
+        return {row[0]: int(row[1]) for row in db.execute(stmt)}
+
+    register_counted(model.__tablename__, label, count, count_many=count_many)
 
 
 def collection_key(table: str, collection: str | None = None) -> str:
@@ -120,3 +140,19 @@ def check_plan_records(ctx: CommandContext) -> None:
 def usage(db: Session, company_id: uuid.UUID) -> dict[str, int]:
     """每個登記集合目前的筆數。"""
     return {c.name: c.count(db, company_id) for c in counted_collections()}
+
+
+def usage_many(db: Session, company_ids: list[uuid.UUID]) -> dict[uuid.UUID, dict[str, int]]:
+    """多家公司各登記集合的筆數：有 `count_many` 的集合每個一次查詢，其他逐家計算。"""
+    out: dict[uuid.UUID, dict[str, int]] = {c: {} for c in company_ids}
+    if not company_ids:
+        return out
+    for counted in counted_collections():
+        if counted.count_many is not None:
+            found = counted.count_many(db, company_ids)
+            for company_id in company_ids:
+                out[company_id][counted.name] = found.get(company_id, 0)
+        else:
+            for company_id in company_ids:
+                out[company_id][counted.name] = counted.count(db, company_id)
+    return out

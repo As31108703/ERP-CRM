@@ -5,7 +5,8 @@
 不回傳任何業務資料（客戶、商品、單據、帳務、發票）、成員 email 以外的個資或稽核內容；公司詳情
 另外列出帳單（我們自己的帳務資料）與老闆的 email（聯絡用）。
 
-搜尋 `q` 只是篩選畫面：統一編號只留數字後前綴相符，或公司名稱以 `casefold` 後的子字串相符；
+搜尋 `q` 只是篩選畫面：統一編號只留數字後前綴相符，或公司名稱的子字串相符
+（兩邊都以資料庫的 `lower()` 比較）；
 不用於任何資料比對。
 
 改方案、延長試用、停權與解除都在呼叫端的交易內鎖住訂閱列後執行（`billing.subscription`），
@@ -45,13 +46,13 @@ def parse_company_id(raw: object) -> uuid.UUID:
         raise missing() from None
 
 
-def _encode_cursor(created_at: datetime, company_id: uuid.UUID) -> str:
+def encode_cursor(created_at: datetime, row_id: uuid.UUID) -> str:
     # 微秒精度（`clock.iso` 只到毫秒，同一毫秒內建立的公司會被跳過）
-    raw = f"{created_at.astimezone(UTC).isoformat()}|{company_id}".encode()
+    raw = f"{created_at.astimezone(UTC).isoformat()}|{row_id}".encode()
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
-def _decode_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
+def decode_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
     try:
         padded = cursor + "=" * (-len(cursor) % 4)
         at, company = base64.urlsafe_b64decode(padded.encode("ascii")).decode().split("|")
@@ -65,16 +66,24 @@ def _decode_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
 
 _LIST = """
 SELECT w.id, w.company_name, w.tax_id, w.created_at,
-       s.plan_code, s.status, s.read_only_reason,
-       (SELECT count(*) FROM membership m
-         WHERE m.company_id = w.id AND m.status = 'active') AS members,
-       (SELECT max(a.at) FROM audit_log a WHERE a.company_id = w.id) AS last_activity_at
+       s.plan_code, s.status, s.read_only_reason
 FROM workspace w
 LEFT JOIN billing_subscription s ON s.company_id = w.id
 WHERE w.tax_id IS NOT NULL {filters}
 ORDER BY w.created_at DESC, w.id DESC
 LIMIT :limit
 """
+# 一頁的公司一次查詢：有效成員數與最後活動時間（`audit_log (company_id, at DESC)` 索引）
+_MEMBERS = text(
+    "SELECT company_id, count(*) AS n FROM membership "
+    "WHERE company_id = ANY(:ids) AND status = 'active' GROUP BY company_id"
+)
+# 每家公司一個 max（索引的最新一筆，不掃描整家公司的稽核紀錄）
+_LAST_ACTIVITY = text(
+    "SELECT i.id AS company_id, "
+    "(SELECT max(a.at) FROM audit_log a WHERE a.company_id = i.id) AS at "
+    "FROM unnest(CAST(:ids AS uuid[])) AS i(id)"
+)
 
 
 def _filters(
@@ -87,9 +96,10 @@ def _filters(
         params["id"] = single
     if q is not None and q.strip():
         ensure(len(q) <= Q_MAX, 422, "payload_invalid", f"搜尋字詞最多 {Q_MAX} 個字")
-        needle = q.strip().casefold()
+        # 兩邊都以資料庫的 lower() 比較，規則一致
+        needle = q.strip()
         digits = _NON_DIGIT.sub("", q)
-        matches = ["strpos(lower(w.company_name), :name) > 0"]
+        matches = ["strpos(lower(w.company_name), lower(:name)) > 0"]
         params["name"] = needle
         if digits:
             matches.append("strpos(w.tax_id, :digits) = 1")
@@ -100,30 +110,40 @@ def _filters(
         clauses.append("s.status = :status")
         params["status"] = status
     if cursor:
-        at, company_id = _decode_cursor(cursor)
+        at, company_id = decode_cursor(cursor)
         clauses.append("(w.created_at, w.id) < (:cursor_at, :cursor_id)")
         params["cursor_at"], params["cursor_id"] = at, company_id
     return "".join(f" AND {c}" for c in clauses), params
 
 
-def _item(db: Session, row: Any) -> dict[str, Any]:
-    status = row.status
-    return {
-        "id": str(row.id),
-        "name": row.company_name,
-        "tax_id": row.tax_id,
-        "plan_code": row.plan_code,
-        "status": status,
-        "read_only_reason": (
-            subscription.read_only_reason(status, row.read_only_reason) if status else None
-        ),
-        "members": int(row.members),
-        "usage": limits_counted.usage(db, row.id),
-        "last_activity_at": (
-            clock.iso(row.last_activity_at) if row.last_activity_at is not None else None
-        ),
-        "created_at": clock.iso(row.created_at),
-    }
+def _items(db: Session, rows: list[Any]) -> list[dict[str, Any]]:
+    ids = [r.id for r in rows]
+    if not ids:
+        return []
+    members = {r.company_id: int(r.n) for r in db.execute(_MEMBERS, {"ids": ids})}
+    activity = {r.company_id: r.at for r in db.execute(_LAST_ACTIVITY, {"ids": ids})}
+    usage = limits_counted.usage_many(db, ids)
+    out = []
+    for row in rows:
+        status = row.status
+        last = activity.get(row.id)
+        out.append(
+            {
+                "id": str(row.id),
+                "name": row.company_name,
+                "tax_id": row.tax_id,
+                "plan_code": row.plan_code,
+                "status": status,
+                "read_only_reason": (
+                    subscription.read_only_reason(status, row.read_only_reason) if status else None
+                ),
+                "members": members.get(row.id, 0),
+                "usage": usage[row.id],
+                "last_activity_at": clock.iso(last) if last is not None else None,
+                "created_at": clock.iso(row.created_at),
+            }
+        )
+    return out
 
 
 def list_companies(
@@ -141,9 +161,9 @@ def list_companies(
     rows = db.execute(text(_LIST.format(filters=filters)), {**params, "limit": size + 1}).all()
     page = rows[:size]
     next_cursor = (
-        _encode_cursor(page[-1].created_at, page[-1].id) if len(rows) > size and page else None
+        encode_cursor(page[-1].created_at, page[-1].id) if len(rows) > size and page else None
     )
-    return {"items": [_item(db, r) for r in page], "next_cursor": next_cursor}
+    return {"items": _items(db, list(page)), "next_cursor": next_cursor}
 
 
 def get_company(db: Session, company_id: uuid.UUID) -> dict[str, Any]:
@@ -152,9 +172,14 @@ def get_company(db: Session, company_id: uuid.UUID) -> dict[str, Any]:
     row = db.execute(text(_LIST.format(filters=filters)), {**params, "limit": 1}).first()
     if row is None:
         raise missing()
-    out = _item(db, row)
+    [out] = _items(db, [row])
     sub = db.get(SubscriptionRow, company_id)
-    out["subscription"] = subscription.subscription_out(sub) if sub is not None else None
+    out["subscription"] = (
+        # 停權原因是營運人員自己寫的說明，只在平台後台顯示
+        {**subscription.subscription_out(sub), "suspended_reason": sub.suspended_reason}
+        if sub is not None
+        else None
+    )
     out["bills"] = platform_api.list_bills(db, company_id=company_id)
     out["owners"] = [{"email": e} for e in permissions.owner_emails(db, company_id)]
     return out
@@ -228,7 +253,12 @@ def suspend(
 
 def unsuspend(db: Session, company_id: uuid.UUID, now: datetime) -> dict[str, Any]:
     row = _locked(db, company_id)
-    before, after = subscription.unsuspend(row, now)
+    done = subscription.unsuspend(db, row, now)
     db.add(row)
     db.flush()
-    return {"from": before, "to": after}
+    return {
+        "from": done.before,
+        "to": done.after,
+        "shifted_seconds": done.shifted_seconds,
+        "applied_bills": done.applied_bills,
+    }
