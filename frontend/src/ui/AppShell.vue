@@ -91,10 +91,12 @@ watchEffect(() => {
         <SupportBand />
         <ReadOnlyBand />
         <LicenseBand v-if="selfHosted" />
+        <!-- 條款閘門（或略過後的提示列）與其他狀態色帶排在一起，在引導列與通知之前 -->
+        <LegalAcceptGate />
       </template>
-      <GuideBar v-if="store.hasWorkspace || auth.isProduction" />
+      <!-- 閘門擋住主內容時，引導列的下一步也點不到：一起隱藏 -->
+      <GuideBar v-if="(store.hasWorkspace || auth.isProduction) && !auth.legalBlocking" />
       <div class="shell__notices"><slot name="notices" /></div>
-      <LegalAcceptGate v-if="auth.isProduction" />
       <slot v-if="!auth.legalBlocking" />
       <LicenseFooter v-if="selfHosted" />
     </main>

@@ -99,7 +99,9 @@ async function signOut(): Promise<void> {
 <template>
   <section v-if="auth.legalBlocking" ref="root" class="lgate" aria-labelledby="lgate-title" data-testid="legal-gate">
     <h1 id="lgate-title" ref="heading" class="lgate__title" tabindex="-1">條款有更新，請先看過再繼續</h1>
-    <p class="lgate__lead">以下文件有新版本。請看過改了什麼，同意後就能繼續使用；需要的話也可以先匯出資料。</p>
+    <p class="lgate__lead" data-testid="legal-gate-lead">
+      以下文件有新版本。請看過改了什麼，同意後就能繼續使用{{ canExport ? "；需要的話也可以先匯出資料" : "" }}。
+    </p>
     <p v-if="error" class="lgate__error" role="alert" data-testid="legal-gate-error">{{ error }}</p>
     <ul class="lgate__list">
       <li v-for="d in items" :key="itemKey(d)" class="lgate__item" :data-testid="`legal-gate-item-${d.kind}`">
