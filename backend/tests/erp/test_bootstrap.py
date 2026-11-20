@@ -141,7 +141,7 @@ def _snapshot(setup: str, settings: Settings) -> str:
         timeout=60,
     )
     assert done.returncode == 0, done.stderr
-    # create_app 的啟動日誌（Task 17 起是 stdout 的 JSON 行）不算登記內容：只取最後一行的快照
+    # 建立 app 會把結構化日誌寫到 stdout，快照只取最後一行（json.dumps 的結果）
     return done.stdout.strip().splitlines()[-1]
 
 
