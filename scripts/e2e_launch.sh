@@ -25,7 +25,8 @@
 #   `up` 建立兩個新的資料庫 erpcrm_e2e_launch_<時間>、erpcrm_e2e_launch_self_<時間>；已存在就拒絕。
 #   本腳本不刪除任何資料庫，用完請自行移除。
 # - 狀態目錄 E2E_LAUNCH_DIR（預設 ${TMPDIR:-/tmp}/erpcrm-launch-e2e）放金鑰、日誌、程序編號與
-#   e2e.env；權限 700。
+#   e2e.env；權限 700。`up` 時記下這份程式碼的目錄（root 檔），另一個 checkout（worktree）的
+#   `up`、`down` 會拒絕，不會停掉或清掉別人的環境；`down` 完成後移除記錄。
 
 set -euo pipefail
 
@@ -150,12 +151,22 @@ stop_bg() {
   local name="$1" pid
   [ -f "$DIR/$name.pid" ] || return 0
   pid="$(cat "$DIR/$name.pid")"
-  rm -f "$DIR/$name.pid"
-  # 程序編號可能已被系統重複使用：不是本腳本啟動的程序就不送訊號
+  # 程序編號可能已被系統重複使用：不是本腳本啟動的程序就不送訊號。
+  # 程序編號檔只在程序已結束（或內容不是程序編號）時移除；程序還在、但不是這份程式碼啟動的，
+  # 保留檔案，讓啟動它的那一份還找得到
   if ! owned_pid "$name" "$pid"; then
-    echo "略過 $name（程序 $pid 已結束或不是本腳本啟動的）" >&2
+    if ! [[ "$pid" =~ ^[0-9]+$ ]]; then
+      rm -f "$DIR/$name.pid"
+      echo "略過 $name（程序編號檔的內容不對，已移除）" >&2
+    elif [ -e "/proc/$pid" ]; then
+      echo "略過 $name（程序 $pid 不是本腳本啟動的，保留程序編號檔）" >&2
+    else
+      rm -f "$DIR/$name.pid"
+      echo "略過 $name（程序 $pid 已結束）" >&2
+    fi
     return 0
   fi
+  rm -f "$DIR/$name.pid"
   # setsid 讓每個程序自成一個程序群組，連同子程序一起結束
   kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
   for _ in $(seq 1 20); do
@@ -163,6 +174,24 @@ stop_bg() {
     sleep 0.5
   done
   kill -KILL -- "-$pid" 2>/dev/null || true
+}
+
+# 狀態目錄記下啟動它的程式碼目錄（ROOT）：另一個 checkout（worktree）不能動到這套環境
+claim_dir() { # up 開始時：狀態目錄沒有主人（或就是這份）才繼續，並記下 ROOT
+  local owner=""
+  [ -f "$DIR/root" ] && owner="$(cat "$DIR/root")"
+  if [ -n "$owner" ] && [ "$owner" != "$ROOT" ]; then
+    die "狀態目錄 $DIR 屬於另一份程式碼（$owner），請先在那裡執行 down，或另設 E2E_LAUNCH_DIR"
+  fi
+  printf '%s\n' "$ROOT" >"$DIR/root"
+}
+
+check_owner() { # down 之前：狀態目錄是別的 checkout 啟動的就拒絕（沒有記錄時照舊處理）
+  local owner=""
+  [ -f "$DIR/root" ] && owner="$(cat "$DIR/root")"
+  if [ -n "$owner" ] && [ "$owner" != "$ROOT" ]; then
+    die "這套 e2e 環境是 $owner 啟動的，請在那裡執行 down（或另設 E2E_LAUNCH_DIR）"
+  fi
 }
 
 wait_http() { # wait_http 網址 說明
@@ -222,11 +251,13 @@ cmd_up() {
   for port in $APP_PORT $API_PORT $SELF_APP_PORT $SELF_API_PORT $MAILPIT_PORT $SMTP_PORT; do
     if ss -ltn "sport = :$port" | grep -q LISTEN; then die "連接埠 $port 已被使用（先執行 $0 down？）"; fi
   done
+  mkdir -p "$DIR"
+  chmod 700 "$DIR"
+  # 狀態目錄屬於另一個 checkout 時不開始（這裡失敗也不清理：那是另一套環境）
+  claim_dir
   # 埠都空著才開始（上面失敗時不清理：可能是另一套正在使用的 e2e 環境）
   # 中途失敗：停掉已啟動的程序與 Mailpit、移除本腳本建立的標記檔（資料庫保留）
   trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "啟動失敗，清理已啟動的部分…" >&2; cmd_down || true; fi' EXIT
-  mkdir -p "$DIR"
-  chmod 700 "$DIR"
   [ -f "$DIR/secret_key" ] || (umask 077 && python3 -c 'import secrets; print(secrets.token_urlsafe(48))' >"$DIR/secret_key")
   local stamp
   stamp="$(date +%Y%m%d%H%M%S)"
@@ -303,6 +334,7 @@ EOF
 }
 
 cmd_down() {
+  check_owner
   for name in frontend-cloud frontend-self backend-cloud worker-cloud backend-self worker-self; do
     stop_bg "$name"
   done
@@ -310,6 +342,8 @@ cmd_down() {
   if [ -f "$DIR/dev_image_created" ]; then
     rm -f "$BACKEND/.dev-image" "$DIR/dev_image_created"
   fi
+  # 還有程序編號檔（程序還在、但不是本腳本啟動的）時保留主人記錄
+  if ! compgen -G "$DIR/*.pid" >/dev/null; then rm -f "$DIR/root"; fi
   echo "已停止。資料庫 $(cat "$DIR/db_cloud" 2>/dev/null || echo '-')、$(cat "$DIR/db_self" 2>/dev/null || echo '-') 保留，用完請自行移除。"
 }
 
