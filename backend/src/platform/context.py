@@ -61,6 +61,10 @@ class WorkspaceRow(SQLModel, table=True):
     archived_at: datetime | None = Field(
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
     )
+    # 統一編號已釋出（停用期滿刪除或平台釋出）：不再占用統一編號，同一個統一編號可以再建立公司
+    tax_id_released_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
 
 
 class HistoryRow(SQLModel, table=True):

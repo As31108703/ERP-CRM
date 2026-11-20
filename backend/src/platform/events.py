@@ -20,7 +20,8 @@ TRUNCATE）。寫入只有一個入口 `emit`，必須在正式模式的命令�
 `evt_consumer_cursor`；handler 失敗時只回滾該事件的變更，寫一筆 `evt_consumer_failure`
 （錯誤先遮蔽密鑰再截斷到 512 字）並照樣推進游標，不卡住後面的事件。handler 拋 `Paused`
 （`events.run_system` 遇到公司唯讀或方案不含命令的模組）時該公司停在這個事件、不推進游標、
-不記失敗。游標列以
+不記失敗；停用或停權的公司另暫停 6 小時（游標的 `paused_until`）。已封存（停用期滿刪除）的
+公司不處理。游標列以
 `FOR UPDATE SKIP LOCKED` 鎖住，多個工作程序同時處理同一個讀取方也不會重複處理。
 """
 
@@ -171,8 +172,15 @@ class Paused(BaseException):  # noqa: N818  （不是錯誤：讀取方暫停）
     """讀取方對這家公司暫停（例如公司唯讀）：`consume` 回滾這個事件的變更、不推進游標、不寫
     `evt_consumer_failure`，換下一家公司；恢復之後從同一個事件接續。
 
+    `delay` 有值時（停用或停權的公司，不會很快恢復）這個讀取方對這家公司暫停到 `now + delay`
+    （游標的 `paused_until`），不每 5 秒重試；沒有值時下一輪就再試（例如試用到期付款後立即恢復）。
+
     繼承 `BaseException`（preflight R-4）：handler 裡 `except Exception` 記錄失敗的程式（例如
     入帳的 `record_failure`）不會把它吞掉。"""
+
+    def __init__(self, delay: timedelta | None = None) -> None:
+        super().__init__(delay)
+        self.delay = delay
 
 
 @dataclass(frozen=True)
@@ -247,9 +255,24 @@ def run_system(
     except Exception as exc:
         # 公司唯讀，或降級後方案不含命令的模組（例如自動入帳 `posting.post_event`）：停在這個
         # 事件，恢復可寫或升級之後接續，不跳過事件（計畫裁定 9、子專案 6 Task 8）
-        if jobs.is_plan_blocked(exc):
-            raise Paused() from None
+        delay = jobs.pause_delay(exc)
+        if delay is not None:
+            # 停用或停權的公司：暫停較久（Task 10）；其他情況下一輪再試
+            raise Paused(delay if delay == jobs.STOPPED_DEFER else None) from None
         raise
+
+
+_RESUME = text(
+    "UPDATE evt_consumer_cursor SET paused_until = NULL "
+    "WHERE company_id = :c AND paused_until IS NOT NULL"
+)
+
+
+def resume_company(db: Session, company_id: uuid.UUID, now: datetime) -> None:
+    """公司恢復可寫（付款恢復訂閱、解除停權）：清掉讀取方的暫停、延後的工作提前到現在
+    （`jobs.release_deferred`），下一輪就接續處理。"""
+    db.execute(_RESUME, {"c": company_id})
+    jobs.release_deferred(db, company_id, now)
 
 
 def unregister_consumer(name: str) -> None:
@@ -261,10 +284,17 @@ def consumers() -> list[str]:
     return sorted(_CONSUMERS)
 
 
+# 已封存（停用期滿刪除）的公司與暫停中的游標不處理
 _PENDING_COMPANIES = text(
     "SELECT s.company_id FROM evt_company_seq s "
+    "JOIN workspace w ON w.id = s.company_id AND w.archived_at IS NULL "
     "LEFT JOIN evt_consumer_cursor c ON c.consumer = :n AND c.company_id = s.company_id "
-    "WHERE s.last_seq > COALESCE(c.last_seq, 0) ORDER BY s.company_id"
+    "WHERE s.last_seq > COALESCE(c.last_seq, 0) "
+    "AND (c.paused_until IS NULL OR c.paused_until <= now()) ORDER BY s.company_id"
+)
+_PAUSE = text(
+    "UPDATE evt_consumer_cursor SET paused_until = now() + :delay "
+    "WHERE consumer = :n AND company_id = :c"
 )
 _ENSURE_CURSOR = text(
     "INSERT INTO evt_consumer_cursor (consumer, company_id, last_seq) VALUES (:n, :c, 0) "
@@ -349,8 +379,11 @@ def consume(
         try:
             while done < batch and _step(engine, consumer, company_id, settings):
                 done += 1
-        except Paused:
+        except Paused as paused:
             # 這家公司暫停（`_step` 已回滾、游標不動、不記失敗），換下一家
+            if paused.delay is not None:
+                with engine.begin() as conn:
+                    conn.execute(_PAUSE, {"delay": paused.delay, "n": name, "c": company_id})
             continue
         if done >= batch:
             break

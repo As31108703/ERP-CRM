@@ -30,6 +30,7 @@ from src.modules.billing.router import router as billing_router
 from src.modules.catalog.router import router as catalog_router
 from src.modules.company.audit_router import router as audit_router
 from src.modules.company.router import router as company_router
+from src.modules.company_export.router import router as company_export_router
 
 # 匯入時登記 crm 紀錄在稽核紀錄中的個資欄位
 from src.modules.crm import personal as _crm_audit_fields  # noqa: F401
@@ -202,6 +203,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.include_router(cvs_map_router)
         # 從舊系統搬資料（子專案 6 §5.3）：平台功能，只在正式模式提供
         app.include_router(migration_router)
+        # 完整資料匯出包（子專案 6 §5.5.6）：平台功能，兩種部署都有，只有 owner
+        app.include_router(company_export_router)
         # 公司目前的限制（唯讀橫幅、用量提醒）：兩種部署都有（子專案 6，preflight R-42）
         app.include_router(limits_router)
         # 方案與帳單（子專案 6 §5.5）：只在雲端版且設定了營運公司（preflight R-6）；

@@ -11,6 +11,9 @@
 - 已付：`pay` 改帳單為 `paid`，以 `subscription.apply_paid`（R-22）恢復訂閱；沖帳讀取方
   （`settlement.py`）與平台後台的人工登記（`platform_api.mark_paid_manual`）共用。
   取消沖帳或出貨單沖回（`reopen`）時改回 `open`，訂閱由下一次每日排程依 Task 8 的規則判斷。
+- 作廢：`void` 只改帳單（平台後台的人工作廢，營運公司的單據由會計處理）；`withdraw` 是系統作廢
+  （停止訂閱時尚未開始的期間、恢復訂閱時過期的帳單，Task 10 修正回合 1 I-2），另排入平台工作
+  `billing.reverse_operator_doc`（`issue.py`）在營運公司沖回出貨單與電子發票。
 - 發票號碼：讀取時以營運公司出貨單的 `invoice_no` 為準（`invoice_nos`；查詢由 `issue.py` 以
   `register_invoice_lookup` 登記）；`einvoice_no` 欄位只是快取（計畫裁定 27）。
 - `register_paid_check`：「從 `period_start` 開始的那一期已付帳單」的條件（`PaidTerms`）給 Task 8 的
@@ -33,7 +36,7 @@ from src.core.problem import Problem
 from src.core.tax import add_tax
 from src.modules.billing import mails, plans, subscription
 from src.modules.billing.entity import MONTHLY, YEARLY, SubscriptionRow
-from src.platform import platform_audit
+from src.platform import events, jobs, platform_audit
 
 OPEN = "open"
 PAID = "paid"
@@ -52,6 +55,10 @@ PLAN_PRICE_MISSING = "billing.plan_price_missing"
 ISSUE_FAILED = "billing.issue_failed"
 STATUS_CHANGED = "billing.status_changed"
 PERIOD_RENEWED = "billing.period_renewed"
+OPERATOR_DOC_REVERSED = "billing.operator_doc_reversed"
+OPERATOR_DOC_REVERSE_FAILED = "billing.operator_doc_reverse_failed"
+# 平台工作：在營運公司沖回作廢帳單的出貨單（handler 在 `issue.py`）
+REVERSE_OPERATOR_DOC = "billing.reverse_operator_doc"
 
 
 def _ts(nullable: bool = True) -> Column:  # type: ignore[type-arg]
@@ -468,6 +475,8 @@ def pay(
         )
         if moved is not None:
             db.add(row)
+            # 停用中付款恢復：事件讀取方的暫停與延後的工作一併解除（Task 10、m-6）
+            events.resume_company(db, bill.company_id, now)
         _record_moves(db, row, moved, now, operator_id)
     db.flush()
     return True
@@ -507,9 +516,12 @@ def bill_status_problem(row: BillRow, verb: str) -> Problem:
     )
 
 
-def void(db: Session, bill: BillRow, *, reason: str, now: datetime, operator_id: uuid.UUID) -> None:
+def void(
+    db: Session, bill: BillRow, *, reason: str, now: datetime, operator_id: uuid.UUID | None
+) -> None:
     """作廢未付的帳單（已加鎖）；已付或已作廢 409 `bill_status`。營運公司的訂單與出貨單不在
-    這裡處理，由我們的會計依一般流程作廢或開折讓。"""
+    這裡處理：平台後台的人工作廢由我們的會計依一般流程處理，系統作廢見 `withdraw`。
+    `operator_id` 為 None 時是系統作廢。"""
     if bill.status != OPEN:
         raise bill_status_problem(bill, "作廢")
     bill.status = VOID
@@ -526,6 +538,43 @@ def void(db: Session, bill: BillRow, *, reason: str, now: datetime, operator_id:
         at=now,
     )
     db.flush()
+
+
+def withdraw(db: Session, bill: BillRow, *, reason: str, now: datetime) -> None:
+    """系統作廢未付的帳單（已加鎖）：`void` 之後排入平台工作 `billing.reverse_operator_doc`
+    （`reverse:{帳單}`），在營運公司沖回出貨單：還沒開發票時作廢出貨單與訂單（撤回發票請求），
+    已開發票時開銷貨退回單，發票依子專案 4 的一般流程作廢或開折讓。"""
+    void(db, bill, reason=reason, now=now, operator_id=None)
+    if bill.operator_sales_doc_id is not None:
+        jobs.insert_job(
+            db,
+            REVERSE_OPERATOR_DOC,
+            {"bill_id": str(bill.id)},
+            company_id=None,
+            dedup_key=f"reverse:{bill.id}",
+            now=now,
+        )
+
+
+def withdraw_open(
+    db: Session,
+    company_id: uuid.UUID,
+    *,
+    reason: str,
+    now: datetime,
+    since: date | None = None,
+    before: date | None = None,
+) -> list[uuid.UUID]:
+    """系統作廢公司未付的帳單（`period_start >= since`、`< before`），回傳作廢的帳單 id。"""
+    stmt = select(BillRow).where(BillRow.company_id == company_id, BillRow.status == OPEN)
+    if since is not None:
+        stmt = stmt.where(BillRow.period_start >= since)
+    if before is not None:
+        stmt = stmt.where(BillRow.period_start < before)
+    rows = list(db.exec(stmt.order_by(col(BillRow.period_start)).with_for_update()).all())
+    for row in rows:
+        withdraw(db, row, reason=reason, now=now)
+    return [r.id for r in rows]
 
 
 def install() -> None:

@@ -24,6 +24,12 @@
   邏輯，`shipments.post_doc`）；子專案 5 刷到草稿出貨單時先過帳再帶回託運單號；
 - `set_tracking(ctx, shipment_id, carrier, tracking_no)`：同命令 `shipment.set_tracking`，
   已過帳的出貨單寫 `sales.tracking_set`；
+- `reverse_shipment(ctx, shipment_id, reason, doc_date) -> "voided" | "returned" | "none"`：沖回
+  一張已過帳的出貨單（子專案 6 Task 10：停止訂閱時作廢訂閱費帳單）。還沒開發票、也沒有退回時
+  作廢出貨單（撤回發票請求，與命令 `shipment.void` 同一套邏輯）並作廢訂單；已開發票或已有退回時
+  以剩下的數量開銷貨退回單並過帳（`sales_return.create`／`post` 同一套邏輯），發票依子專案 4 的
+  一般流程作廢或開折讓。已作廢或已全部退回時回 `"none"`。發票正在開立時 409
+  `invoice_in_progress`（稍後再試）；
 - `invoice_issued`／`invoice_voided`／`invoice_adjusted`：發票請求的回呼（見 `callbacks`）；
   子專案 4 以系統身分執行同名命令（`sales.invoice_*`，handler 為 `callbacks` 的同名函式）；
 - `open_demand(db, company_id, *, item_ids=None) -> list[OpenDemand]`：已確認與部分出貨訂單
@@ -43,14 +49,15 @@ from typing import Any, Literal
 from sqlalchemy import func, select
 from sqlmodel import Session
 
+from src.core.problem import Problem
 from src.modules.erp.common import docs
 from src.modules.erp.common.qty import format_qty
-from src.modules.erp.sales import callbacks, channel_orders, orders, shipments
+from src.modules.erp.sales import callbacks, channel_orders, orders, returns, shipments
 from src.modules.erp.sales.channel_orders import ChannelOrder, ChannelOrderLine, ChannelOrderResult
 from src.modules.erp.sales.demand import OpenDemand, open_demand
 from src.modules.erp.sales.entity import SalesOrderLineRow, SalesOrderRow
 from src.modules.erp.sales.orders import validate_invoice_fields
-from src.modules.erp.sales.shipment_entity import ShipmentDepositRow, ShipmentRow
+from src.modules.erp.sales.shipment_entity import ReturnRow, ShipmentDepositRow, ShipmentRow
 from src.platform.context import CommandContext
 
 __all__ = [
@@ -71,6 +78,7 @@ __all__ = [
     "open_demand",
     "order_view",
     "post_shipment",
+    "reverse_shipment",
     "set_tracking",
     "ship_order",
     "shipment_invoice_nos",
@@ -155,6 +163,29 @@ def ship_order(
 
 def post_shipment(ctx: CommandContext, shipment_id: uuid.UUID) -> None:
     shipments.post_doc(ctx, docs.load(ctx, ShipmentRow, shipment_id))
+
+
+def reverse_shipment(
+    ctx: CommandContext, shipment_id: uuid.UUID, reason: str, doc_date: date
+) -> Literal["voided", "returned", "none"]:
+    doc = docs.load(ctx, ShipmentRow, shipment_id)
+    if doc.status != docs.POSTED:
+        return "none"
+    if not doc.invoice_no and not shipments.has_returns(ctx, doc):
+        shipments.void(ctx, {"reason": reason}, str(doc.id), doc.row_version)
+        order = shipments.order_of(ctx, doc)
+        if order is not None and order.status in orders.VOIDABLE:
+            orders.void_doc(ctx, order, reason, channel=False)
+        return "voided"
+    body = {"shipment_id": str(doc.id), "doc_date": doc_date.isoformat(), "notes": reason}
+    try:
+        return_id = returns.create(ctx, body)
+    except Problem as exc:
+        if exc.code == "nothing_to_return":
+            return "none"
+        raise
+    returns.post(ctx, {}, return_id, docs.load(ctx, ReturnRow, return_id).row_version)
+    return "returned"
 
 
 def set_tracking(

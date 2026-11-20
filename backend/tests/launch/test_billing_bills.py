@@ -887,6 +887,209 @@ def test_company_sees_only_own_bills(
     assert error(other.get(f"{BILLS}/not-a-uuid/invoice.pdf")) == (404, "bill_missing")
 
 
+# --- 停止訂閱與恢復訂閱（Task 10 修正回合 1 I-2、m-7） ------------------------------------
+
+CANCEL = "/api/v1/billing/cancel"
+RESUME = "/api/v1/billing/resume"
+
+
+def _reverse(cloud: TestClient, engine: Engine) -> int:
+    done = 0
+    while run_due_once(engine, _settings(cloud), kind=bills.REVERSE_OPERATOR_DOC):
+        done += 1
+    return done
+
+
+def test_cancel_after_renewal_bill_voids_it_and_resume_issues_fresh(
+    boss: LaunchUser, operator: EinvUser, cloud: TestClient, prod_engine: Engine
+) -> None:
+    """I-2：續期帳單（與電子發票）開出後才申請停止訂閱：本期結束轉為停用時，系統作廢這張還沒
+    開始的帳單，營運公司開銷貨退回單、電子發票依一般流程作廢；兩個月後恢復訂閱，開的是今天
+    開始的新帳單，不沿用舊的。"""
+    company = _customer_company(boss)
+    op = operator.company_id
+    end_day = _today() - timedelta(days=60)
+    end = _active_until(prod_engine, company, end_day)
+    _tick_at(cloud, prod_engine, end - timedelta(days=7))
+    assert _issue(cloud, prod_engine) == 1
+    operator.run_jobs()
+    [renewal] = _bills(prod_engine, company)
+    assert (renewal["status"], renewal["period_start"]) == ("open", end_day)
+    shipment = renewal["operator_sales_doc_id"]
+    number = _scalar(prod_engine, "SELECT invoice_no FROM sal_shipment WHERE id = :i", i=shipment)
+    assert number is not None
+
+    boss.ok(boss.post(CANCEL, {"confirm_downloaded": True}))
+    assert _bills(prod_engine, company)[0]["status"] == "open"
+    _tick_at(cloud, prod_engine, end + timedelta(hours=2))
+    assert _sub(prod_engine, company)["status"] == "cancelled"
+    [renewal] = _bills(prod_engine, company)
+    assert renewal["status"] == "void"
+    assert renewal["voided_reason"] == "停止訂閱：作廢尚未開始的期間的帳單"
+    [voided] = _rows(
+        prod_engine,
+        "SELECT actor_kind, operator_id FROM platform_audit_log "
+        "WHERE action = 'billing.bill_voided'",
+    )
+    assert (voided["actor_kind"], voided["operator_id"]) == ("system", None)
+
+    # 營運公司：已開發票的出貨單開銷貨退回單，發票依一般流程作廢
+    assert _reverse(cloud, prod_engine) == 1
+    [ret] = _rows(
+        prod_engine,
+        "SELECT status FROM sal_return WHERE workspace_id = :c AND shipment_id = :s",
+        c=op,
+        s=shipment,
+    )
+    assert ret["status"] == "posted"
+    [reversed_] = _rows(
+        prod_engine,
+        "SELECT detail FROM platform_audit_log WHERE action = 'billing.operator_doc_reversed'",
+    )
+    assert reversed_["detail"] == {"bill_id": str(renewal["id"]), "result": "returned"}
+    operator.run_jobs()
+    status = _scalar(
+        prod_engine,
+        "SELECT status FROM einvoice WHERE company_id = :c AND number = :n",
+        c=op,
+        n=number,
+    )
+    assert status == "voided"
+    assert _reverse(cloud, prod_engine) == 0
+
+    # 兩個月後恢復訂閱：沒有沿用作廢的帳單，開今天開始的新帳單
+    boss.ok(boss.post(RESUME, {}))
+    assert _issue(cloud, prod_engine) == 1
+    bills_ = _bills(prod_engine, company)
+    assert [(b["status"], b["period_start"]) for b in bills_] == [
+        ("void", end_day),
+        ("open", _today()),
+    ]
+
+
+def test_cancel_while_past_due_then_resume_voids_stale_bill(
+    boss: LaunchUser, operator: EinvUser, cloud: TestClient, prod_engine: Engine
+) -> None:
+    """I-2：逾期時停止訂閱（立即停用），逾期的帳單期間已開始、留著；之後恢復訂閱時這張帳單
+    已過期，系統作廢（還沒開發票：營運公司作廢出貨單與訂單、撤回發票請求），開今天開始的新
+    帳單。"""
+    company = _customer_company(boss)
+    op = operator.company_id
+    end_day = _today() - timedelta(days=3)
+    end = _active_until(prod_engine, company, end_day)
+    _tick_at(cloud, prod_engine, end - timedelta(days=7))
+    assert _issue(cloud, prod_engine) == 1
+    _tick_at(cloud, prod_engine, end + timedelta(hours=2))
+    assert _sub(prod_engine, company)["status"] == "past_due"
+
+    boss.ok(boss.post(CANCEL, {"confirm_downloaded": True}))
+    assert _sub(prod_engine, company)["status"] == "cancelled"
+    [stale] = _bills(prod_engine, company)
+    assert (stale["status"], stale["period_start"]) == ("open", end_day)
+    assert _reverse(cloud, prod_engine) == 0
+
+    boss.ok(boss.post(RESUME, {}))
+    [stale] = [b for b in _bills(prod_engine, company) if b["id"] == stale["id"]]
+    assert (stale["status"], stale["voided_reason"]) == (
+        "void",
+        "恢復訂閱：帳單的期間已過，改開新的帳單",
+    )
+    [resumed] = _rows(
+        prod_engine,
+        "SELECT detail FROM platform_audit_log WHERE action = 'billing.resume_requested'",
+    )
+    assert resumed["detail"] == {"voided_bills": [str(stale["id"])]}
+    assert _reverse(cloud, prod_engine) == 1
+    shipment = _rows(
+        prod_engine, "SELECT * FROM sal_shipment WHERE id = :i", i=stale["operator_sales_doc_id"]
+    )[0]
+    assert shipment["status"] == "voided"
+    order = _scalar(
+        prod_engine, "SELECT status FROM sal_order WHERE id = :i", i=stale["operator_order_id"]
+    )
+    assert order == "voided"
+    request = _scalar(
+        prod_engine,
+        "SELECT status FROM evt_invoice_request "
+        "WHERE company_id = :c AND source_id = :s AND kind = 'sale'",
+        c=op,
+        s=shipment["id"],
+    )
+    assert request == "withdrawn"
+    [done] = _rows(
+        prod_engine,
+        "SELECT detail FROM platform_audit_log WHERE action = 'billing.operator_doc_reversed'",
+    )
+    assert done["detail"]["result"] == "voided"
+
+    assert _issue(cloud, prod_engine) == 1
+    fresh = [b for b in _bills(prod_engine, company) if b["status"] == "open"]
+    assert [b["period_start"] for b in fresh] == [_today()]
+    # 新帳單付款後恢復為付費中，期間從今天開始
+    with platform_session(prod_engine) as db:
+        platform_api.mark_paid_manual(db, fresh[0]["id"], "匯款", uuid.uuid4())
+    sub = _sub(prod_engine, company)
+    assert sub["status"] == "active"
+    assert sub["current_period_start"].astimezone(TAIPEI).date() == _today()
+
+
+def test_reregistered_tax_id_gets_new_operator_customer(
+    boss: LaunchUser, operator: EinvUser, cloud: TestClient, prod_engine: Engine
+) -> None:
+    """m-7：統一編號被刪除的公司釋出後由新公司註冊：開帳單時不沿用舊公司在營運公司的客戶
+    （即使已封存），建立新的客戶（編號由新公司 id 推得、名稱與發票抬頭是新公司的），舊客戶不再
+    帶這個統一編號。"""
+    old = _customer_company(boss)
+    boss.ok(boss.post(CHOOSE, STANDARD_YEARLY))
+    assert _issue(cloud, prod_engine) == 1
+    op = operator.company_id
+    customers = (
+        "SELECT r.id, r.name, r.archived_at, p.code, p.tax_id, p.invoice_title FROM crm_record r "
+        "JOIN party_trade_profile p ON p.company_id = r.workspace_id AND p.party_id = r.id "
+        "WHERE r.workspace_id = :c AND r.collection = 'customers' ORDER BY r.created_at"
+    )
+    [first] = _rows(prod_engine, customers, c=op)
+    assert first["code"] == issue.customer_code(uuid.UUID(old))
+    # 舊公司刪除、統一編號釋出；營運公司的會計封存了舊客戶
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE workspace SET archived_at = now(), tax_id_released_at = now() WHERE id = :c"
+            ),
+            {"c": old},
+        )
+        conn.execute(
+            text("UPDATE crm_record SET archived_at = now() WHERE id = :i"), {"i": first["id"]}
+        )
+    newcomer = LaunchUser(cloud.app, prod_engine, "new@example.com")
+    new = newcomer.create_company(CUSTOMER_TAX_ID, name="新來的商行")
+    newcomer.ok(newcomer.post(CHOOSE, STANDARD_YEARLY))
+    assert _issue(cloud, prod_engine) == 1
+    [bill] = _bills(prod_engine, new)
+    old_row, new_row = _rows(prod_engine, customers, c=op)
+    assert old_row["id"] == first["id"] and old_row["tax_id"] is None
+    assert (new_row["code"], new_row["tax_id"], new_row["name"], new_row["invoice_title"]) == (
+        issue.customer_code(uuid.UUID(new)),
+        CUSTOMER_TAX_ID,
+        "新來的商行",
+        "新來的商行",
+    )
+    order_customer = _scalar(
+        prod_engine, "SELECT customer_id FROM sal_order WHERE id = :i", i=bill["operator_order_id"]
+    )
+    assert order_customer == new_row["id"]
+    detached = "SELECT detail FROM platform_audit_log WHERE action = :a"
+    assert _rows(prod_engine, detached, a=issue.CUSTOMER_DETACHED)[0]["detail"] == {
+        "party_id": str(first["id"])
+    }
+    # 下一張帳單以編號找到新客戶，不再建立
+    with platform_session(prod_engine) as db:
+        platform_api.void_bill(db, bill["id"], "重開", uuid.uuid4())
+        platform_api.request_issue(db, uuid.UUID(new), uuid.uuid4())
+    assert _issue(cloud, prod_engine) == 1
+    assert len(_rows(prod_engine, customers, c=op)) == 2
+
+
 # --- 匯入關係 --------------------------------------------------------------------------
 
 

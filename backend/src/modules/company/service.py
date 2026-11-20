@@ -219,7 +219,12 @@ def create_company(
             tax_id=valid_tax_id,
             seq=0,
         )
-        .on_conflict_do_nothing(index_elements=["tax_id"], index_where=text("tax_id IS NOT NULL"))
+        # 與唯一索引 `workspace_tax_id_idx` 的條件相同：已釋出的統一編號（停用期滿刪除、平台釋出）
+        # 不再占用，可以再建立公司（子專案 6 Task 10）
+        .on_conflict_do_nothing(
+            index_elements=["tax_id"],
+            index_where=text("tax_id IS NOT NULL AND tax_id_released_at IS NULL"),
+        )
         .returning(WorkspaceRow.__table__.c.id)
     ).first()
     if inserted is None:
