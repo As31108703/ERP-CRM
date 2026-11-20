@@ -25,7 +25,9 @@ from src.modules.erp import invoice_hooks, store_invoice_hooks
 from src.modules.erp.accounting.vat import output_sources
 from src.modules.erp.accounting.workspace import pending_summary
 from src.modules.erp.inventory import consistency
+from src.modules.license import state as license_state
 from src.modules.migration import state as migration_state
+from src.platform import limits
 from tests.erp.helpers import ErpUser
 from tests.prod_helpers import CLOUD_MAIL, SITE
 
@@ -58,6 +60,17 @@ def _backfilled_settings(db: Session, company: object, _now: object) -> None:
             company_id=company.id,  # type: ignore[attr-defined]
             opening_status=migration_state.COMPLETED,
         )
+    )
+
+
+@pytest.fixture(autouse=True)
+def _no_license_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """自架版不套授權的限制（試用 14 天）。子專案 2–5 的測試會把時鐘往後撥超過 14 天（例如定期
+    傳票的下一期），不能因試用到期而變成唯讀；授權本身的測試在 `tests/launch`。建立 app 時
+    會重新登記來源，所以連 `state.limits_for` 一起換掉。"""
+    monkeypatch.setattr(license_state, "limits_for", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        limits, "_SOURCES", {k: v for k, v in limits._SOURCES.items() if k != "self_hosted"}
     )
 
 
