@@ -19,6 +19,7 @@ from src.config.settings import (
 from src.core import clock, logs
 from src.core.db import make_engine
 from src.middleware.errors import register_error_handlers
+from src.middleware.export_audit import ExportAuditMiddleware
 from src.middleware.headers import SecurityHeadersMiddleware
 from src.middleware.request_log import RequestLogMiddleware
 from src.middleware.session import SessionCookieMiddleware
@@ -54,6 +55,7 @@ from src.modules.ops import upgrade as ops_upgrade
 from src.modules.ops.router import router as ops_router
 from src.modules.platform_admin import guard as platform_guard
 from src.modules.platform_admin.router import router as platform_admin_router
+from src.modules.privacy.router import router as privacy_router
 from src.modules.projects.router import router as projects_router
 from src.modules.reports.router import router as reports_router
 from src.modules.sales.router import router as sales_router
@@ -191,6 +193,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.add_middleware(support_identity.SupportGuardMiddleware)
     app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(SessionCookieMiddleware)
+    # 匯出稽核（子專案 6 Task 20）：正式模式的 CSV／XLSX 下載寫一筆 `data.exported`
+    if settings.app.mode == "production":
+        app.add_middleware(ExportAuditMiddleware)
     # 每個請求一行日誌與監控計數（最外層：平台入口的 404、安全標頭與例外都算在內）
     app.add_middleware(RequestLogMiddleware)
     register_error_handlers(app)
@@ -223,6 +228,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.include_router(company_export_router)
         # 公司目前的限制（唯讀橫幅、用量提醒）：兩種部署都有（子專案 6，preflight R-42）
         app.include_router(limits_router)
+        # 個資保護（子專案 6 Task 20）：個資請求、查找、匯出、停止利用並遮蔽、顯示完整個資
+        app.include_router(privacy_router)
         # 方案與帳單（子專案 6 §5.5）：只在雲端版且設定了營運公司（preflight R-6）；
         # 其他情況的 `/api/v1/billing` 一律 404
         if billing_subscription.billing_active(settings):

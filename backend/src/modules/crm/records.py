@@ -19,6 +19,8 @@ from typing import Any
 from src.core.money import check_int
 from src.core.problem import Problem, ensure
 from src.modules.crm.entity import CrmRecordRow
+from src.modules.crm.personal import TABLE
+from src.modules.privacy import mask
 from src.platform.context import CommandContext
 from src.platform.records import (
     LOST,
@@ -223,6 +225,8 @@ def generic_update(
     if row.archived_at is not None:
         raise _archived()
     before = row.customer_id
+    # 業務、倉管看到的是遮罩值（子專案 6 Task 20）：原樣存回時不改
+    payload = mask.keep_unmasked(payload, TABLE, row)
     _apply(row, payload)
     _check_customer_active(ctx, row, before)
     row.row_version += 1

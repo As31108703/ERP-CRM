@@ -23,6 +23,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from src.modules.erp.common import master, routes
 from src.modules.erp.retail import members, price_rules, store_sale_import, store_sales
 from src.modules.erp.retail.entity import StoreSaleRow
+from src.modules.privacy import listexport
 from src.platform import commands
 from src.platform.commands import Command
 from src.platform.context import CommandContext
@@ -81,6 +82,14 @@ def list_members(
     return members.list_members(
         ctx, q=q, include_archived=include_archived, cursor=cursor, limit=limit
     )
+
+
+@router.get("/members/export", dependencies=[Gate])
+def export_members(ctx: CommandContext = Read) -> Response:
+    """會員清單 CSV（未封存；業務、倉管的電話是遮罩值）。下載寫匯出稽核（子專案 6 Task 20）。"""
+    master.require_module(ctx, MODULE)
+    header, rows = members.export_rows(ctx, listexport.LIST_EXPORT_MAX + 1)
+    return listexport.csv_response("會員.csv", header, rows, personal=True)
 
 
 @router.get("/members/{rid}/history", dependencies=[Gate])

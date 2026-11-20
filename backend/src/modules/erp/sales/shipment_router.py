@@ -78,6 +78,7 @@ def _mount(base: str, prefix: str, model: type[Any], mod: Any, verbs: tuple[str,
             verbs={verb: (f"{prefix}.{verb}", getattr(mod, verb)) for verb in verbs},
             out=mod.out,
             summary=mod.summary,
+            prefetch=getattr(mod, "prefetch", None),
         ),
     )
 

@@ -13,6 +13,8 @@ from src.modules.catalog.seed import SEED_CRM, register_seeder
 from src.modules.crm import invariants, service, snapshot
 from src.modules.crm import records as crm_records
 from src.modules.crm.entity import CrmRecordRow
+from src.modules.crm.personal import TABLE
+from src.modules.privacy import mask
 from src.platform import audit, commands, limits_counted, records, registry
 from src.platform.commands import Command
 from src.platform.context import CommandContext
@@ -277,7 +279,9 @@ def list_records(
     )
     extra = _RECORD_EXTRAS.get(collection)
     extras = extra(ctx, rows) if extra is not None else {}
-    items = [{**record_item(r), **extras.get(r.id, {})} for r in rows]
+    items = [
+        mask.mask_personal(ctx, TABLE, {**record_item(r), **extras.get(r.id, {})}, r) for r in rows
+    ]
     return {"items": items, "next_cursor": next_cursor}
 
 

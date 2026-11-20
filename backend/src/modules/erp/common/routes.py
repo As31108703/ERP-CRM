@@ -77,6 +77,8 @@ class DocResource:
     # 明細的可見判斷；看不到的明細與不存在一樣 404 doc_missing
     scope: Callable[[CommandContext, Any], Any] | None = None
     visible: Callable[[CommandContext, Any], bool] | None = None
+    # 清單的一頁算摘要之前先一次查好整頁要用的資料（例如個資的限制顯示），避免逐列查詢
+    prefetch: Callable[[CommandContext, list[Any]], None] | None = None
 
 
 def _query_invalid() -> Problem:
@@ -162,6 +164,8 @@ def list_docs(
     rows = list(ctx.db.execute(stmt).scalars())
     more = len(rows) > n
     rows = rows[:n]
+    if res.prefetch is not None:
+        res.prefetch(ctx, rows)
     return {
         "items": [_with_status_label(res, res.summary(ctx, row)) for row in rows],
         "next_cursor": encode_cursor(rows[-1]) if more else None,

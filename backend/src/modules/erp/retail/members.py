@@ -25,6 +25,7 @@ from src.modules.erp.common.sequence import next_code
 from src.modules.erp.inventory import doc_lines as dl
 from src.modules.erp.inventory.codes import normalize_code
 from src.modules.erp.retail.entity import MemberRow, StoreSaleLineRow, StoreSaleRow
+from src.modules.privacy import mask
 from src.platform import audit, limits_counted
 from src.platform.context import CommandContext
 
@@ -179,6 +180,8 @@ def update_member(
     master.only_keys(body, ALLOWED)
     row = get_member(ctx, rid, expect_version=version)
     ensure(row.archived_at is None, 409, "record_archived", "這筆資料已封存")
+    # 業務、倉管看到的是遮罩值（子專案 6 Task 20）：原樣存回時不改
+    body = mask.keep_unmasked(body, MemberRow.__tablename__, row)
     _apply(ctx, row, body)
     row.row_version += 1
     row.updated_at = ctx.now
@@ -242,8 +245,9 @@ def match_members(ctx: CommandContext, values: set[str]) -> dict[str, uuid.UUID 
 # --- 輸出 -------------------------------------------------------------------------------
 
 
-def member_out(row: MemberRow) -> dict[str, Any]:
-    return {
+def member_out(row: MemberRow, ctx: CommandContext | None = None) -> dict[str, Any]:
+    """會員的輸出；給 `ctx` 時依身分遮罩電話（業務、倉管，子專案 6 Task 20）。"""
+    out = {
         "id": str(row.id),
         "member_no": row.member_no,
         "name": row.name,
@@ -255,6 +259,35 @@ def member_out(row: MemberRow) -> dict[str, Any]:
         "archived_at": clock.iso(row.archived_at) if row.archived_at is not None else None,
         "row_version": row.row_version,
     }
+    return mask.mask_personal(ctx, MemberRow.__tablename__, out) if ctx is not None else out
+
+
+EXPORT_HEADER = ["會員編號", "姓名", "手機", "Email", "生日", "加入日期"]
+
+
+def export_rows(ctx: CommandContext, limit: int) -> tuple[list[str], list[list[Any]]]:
+    """會員清單匯出的列（依建立順序，未封存），與畫面清單相同的遮罩。"""
+    company = ctx.require_workspace()
+    stmt = (
+        select(MemberRow)
+        .where(MemberRow.workspace_id == company.id, MemberRow.archived_at.is_(None))
+        .order_by(MemberRow.seq)
+        .limit(limit)
+    )
+    rows = []
+    for row in ctx.db.execute(stmt).scalars():
+        out = member_out(row, ctx)
+        rows.append(
+            [
+                out["member_no"],
+                out["name"],
+                out["phone"],
+                out["email"],
+                out["birthday"],
+                out["joined_on"],
+            ]
+        )
+    return EXPORT_HEADER, rows
 
 
 def _limit(value: str | None) -> int:
@@ -297,7 +330,7 @@ def list_members(
     more = len(rows) > n
     rows = rows[:n]
     return {
-        "items": [member_out(r) for r in rows],
+        "items": [member_out(r, ctx) for r in rows],
         "next_cursor": str(rows[-1].seq) if more else None,
     }
 

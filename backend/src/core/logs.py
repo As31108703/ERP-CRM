@@ -52,9 +52,9 @@ _handler_ids: list[int] = []
 _process = "api"
 
 # 網址中的權杖（前綴之後到 `/`、`?` 為止）：進站通知的路由碼、沙盒選店連結的權杖、
-# 診斷包的下載代碼（`preview` 不是代碼，照記）
+# 診斷包的下載代碼（`preview` 不是代碼，照記）、當事人資料檔的下載代碼
 _HOOK_TOKEN = re.compile(
-    r"^(/api/hooks/[^/?]+/|/api/open/v1/sandbox/cvs-map/"
+    r"^(/api/hooks/[^/?]+/|/api/open/v1/sandbox/cvs-map/|/api/v1/privacy/exports/"
     r"|/api/v1/ops/diagnostics/(?!preview(?:[/?]|$)))[^/?]+"
 )
 _ACCESS_LOGGER = "uvicorn.access"

@@ -34,6 +34,7 @@ from sqlmodel import Field, Session, SQLModel, select
 from src.core import clock
 from src.core.problem import Problem
 from src.modules.erp import invoice_hooks
+from src.modules.privacy import mask
 from src.platform import secretbox
 from src.platform.context import CommandContext
 
@@ -76,6 +77,11 @@ CONTENT_KEYS = (
     "statement_key",
 )
 _LIST_KEYS = frozenset({"lines", "deposit_applied", "invoice_split"})
+# 內容中的個資鍵（買方姓名、Email、地址與載具；統一編號是營業人的識別，不是個人資料）：
+# 個資保護（子專案 6 Task 20）的限制顯示與保存期滿清除以這份宣告為準
+PERSONAL_CONTENT_KEYS = frozenset({"buyer_name", "buyer_email", "buyer_address", "carrier_id_enc"})
+if not PERSONAL_CONTENT_KEYS <= set(CONTENT_KEYS):
+    raise RuntimeError("PERSONAL_CONTENT_KEYS 必須是 CONTENT_KEYS 中的鍵")
 
 
 class InvoiceRequestRow(SQLModel, table=True):
@@ -329,8 +335,14 @@ def masked_content(ctx: CommandContext, content: dict[str, Any]) -> dict[str, An
     return out
 
 
+def prefetched(ctx: CommandContext, rows: list[InvoiceRequestRow]) -> list[InvoiceRequestRow]:
+    """清單的一頁：一次查好限制顯示，`out` 不再逐列查詢。"""
+    mask.prefetch_restricted(ctx, InvoiceRequestRow.__tablename__, [r.id for r in rows])
+    return list(rows)
+
+
 def out(ctx: CommandContext, row: InvoiceRequestRow) -> dict[str, Any]:
-    return {
+    data = {
         "id": row.id,
         "kind": row.kind,
         "source_kind": row.source_kind,
@@ -344,3 +356,12 @@ def out(ctx: CommandContext, row: InvoiceRequestRow) -> dict[str, Any]:
         "invoice_date": row.invoice_date.isoformat() if row.invoice_date else None,
         "created_at": clock.iso(row.created_at),
     }
+    # 停止利用而依法保留的發票請求（子專案 6 Task 20）：沒有老闆、會計、記帳士角色時買方個資為 null
+    if mask.is_restricted(ctx, InvoiceRequestRow.__tablename__, row.id):
+        content = data["content"]
+        for key in PERSONAL_CONTENT_KEYS:
+            if key in content:
+                content[key] = None
+        content["carrier_id_masked"] = None
+        data[mask.RESTRICTED_KEY] = True
+    return data

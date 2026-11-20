@@ -71,6 +71,7 @@ from src.modules.einvoice.request_mapping import (
 )
 from src.modules.erp.common import routes
 from src.modules.erp.sales.orders import CARRIER_TYPE_LABELS
+from src.modules.privacy import mask
 from src.platform import secretbox
 from src.platform.context import CommandContext
 
@@ -231,8 +232,14 @@ def _allowance_totals(db: Session, ids: list[uuid.UUID]) -> dict[uuid.UUID, int]
     return {invoice_id: int(total or 0) for invoice_id, total in rows}
 
 
+def _prefetched(ctx: CommandContext, page: list[EinvoiceRow]) -> list[EinvoiceRow]:
+    """清單的一頁：一次查好限制顯示，`item_out` 不再逐列查詢。"""
+    mask.prefetch_restricted(ctx, EinvoiceRow.__tablename__, [inv.id for inv in page])
+    return page
+
+
 def item_out(ctx: CommandContext, inv: EinvoiceRow, allowance_total: int) -> dict[str, Any]:
-    return {
+    data = {
         "id": str(inv.id),
         "number": inv.number,
         "issued_at": _iso(inv.issued_at),
@@ -245,6 +252,12 @@ def item_out(ctx: CommandContext, inv: EinvoiceRow, allowance_total: int) -> dic
         "deadline_at": None if inv.status in _NO_DEADLINE else _iso(inv.store_deadline_at),
         "simulated": inv.provider == "simulated" or ctx.mode != "production",
     }
+    # 停止利用而依法保留的發票（子專案 6 Task 20）：沒有老闆、會計、記帳士角色時買方個資為 null
+    if mask.is_restricted(ctx, EinvoiceRow.__tablename__, inv.id):
+        if inv.buyer_tax_id is None:
+            data["buyer_label"] = None
+        data[mask.RESTRICTED_KEY] = True
+    return data
 
 
 def _vat_bounds(ctx: CommandContext, value: str) -> tuple[date, date]:
@@ -341,7 +354,7 @@ def _list(
     page, more = rows[:limit], len(rows) > limit
     totals = _allowance_totals(ctx.db, [inv.id for inv in page])
     return {
-        "items": [item_out(ctx, inv, totals.get(inv.id, 0)) for inv in page],
+        "items": [item_out(ctx, inv, totals.get(inv.id, 0)) for inv in _prefetched(ctx, page)],
         "next_cursor": encode_cursor(page[-1]) if more else None,
     }
 
@@ -539,14 +552,16 @@ def detail(ctx: CommandContext, rid: str) -> dict[str, Any]:
                 label = MSG_B2B_CONTACT_AUTO.format(doc_no=doc_no or "")
                 warnings.append({"code": "b2b_contact_buyer", "label": label})
                 break
+    head = item_out(ctx, inv, adjust.allowed_total(db, inv.id))
+    restricted = bool(head.get(mask.RESTRICTED_KEY))
     return {
-        **item_out(ctx, inv, adjust.allowed_total(db, inv.id)),
+        **head,
         "kind": inv.kind,
         "period": inv.period,
         "random_number": inv.random_number,
         "buyer_tax_id": inv.buyer_tax_id,
-        "buyer_name": inv.buyer_name,
-        "carrier": _carrier(ctx, inv),
+        "buyer_name": None if restricted else inv.buyer_name,
+        "carrier": None if restricted else _carrier(ctx, inv),
         "donate_npoban": inv.donate_npoban,
         "print_mark": inv.print_mark,
         "tax_type_label": TAX_TYPE_LABELS.get(inv.tax_type, inv.tax_type),

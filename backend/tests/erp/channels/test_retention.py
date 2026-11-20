@@ -4,6 +4,7 @@
 import json
 import os
 import uuid
+from datetime import timedelta
 from typing import Any
 
 import httpx
@@ -500,6 +501,98 @@ def _age_all(user: ChnUser, days: int) -> None:
         d=f"{days} days",
         c=user.company_id,
     )
+
+
+def test_purge_pii_open_order_after_365_days(shop: ChnUser):
+    """從未結案的訂單在建立 365 天後也遮蔽（子專案 6 Task 20，preflight R-47）；狀態不變。"""
+    extra = {
+        "note": "請在晚上送達",
+        "invoice_hint": {"carrier_type": "3J0002", "carrier_id": "/ABC1234"},
+        "buyer": {"email": "buyer@example.com"},
+    }
+    old = shop.unified(
+        source={"external_order_id": "ORD-OPEN-OLD"}, status="pending_payment", **extra
+    )
+    young = shop.unified(
+        source={"external_order_id": "ORD-OPEN-NEW"}, status="pending_payment", **extra
+    )
+    shop.ingest(old)
+    shop.ingest(young)
+    _age(
+        shop.engine,
+        "UPDATE channel_order SET created_at = now() - interval '366 days' "
+        "WHERE external_order_id = 'ORD-OPEN-OLD'",
+    )
+    _age(
+        shop.engine,
+        "UPDATE channel_order SET created_at = now() - interval '364 days' "
+        "WHERE external_order_id = 'ORD-OPEN-NEW'",
+    )
+
+    _run(shop, retention.PII_KIND)
+
+    [masked] = shop.rows("SELECT * FROM channel_order WHERE external_order_id = 'ORD-OPEN-OLD'")
+    assert masked["pii_masked_at"] is not None
+    assert masked["status"] == "pending_payment"
+    _assert_masked(masked["unified"])
+    for revision in _revisions(shop, str(masked["id"])):
+        _assert_masked(revision)
+    [kept] = shop.rows(
+        "SELECT unified, pii_masked_at FROM channel_order WHERE external_order_id = 'ORD-OPEN-NEW'"
+    )
+    assert kept["pii_masked_at"] is None
+    assert kept["unified"]["recipient"]["name"] == "王小明"
+
+
+def test_purge_pii_open_order_counts_from_placed_at(shop: ChnUser):
+    """R-47 的 365 天從訂單日期（下單時間，`placed_at`）算：剛匯入、但兩年前下單的未結案訂單照樣
+    遮蔽，與當事人查找的單據日期相同（T20 修正 m-3）。"""
+    placed = (clock.utcnow() - timedelta(days=400)).replace(microsecond=0)
+    old = shop.unified(
+        source={"external_order_id": "ORD-PLACED-OLD"}, status="pending_payment", placed_at=placed
+    )
+    shop.ingest(old)
+    assert retention.ordered_at({"placed_at": placed.isoformat()}, clock.utcnow()) == placed
+    _run(shop, retention.PII_KIND)
+    [row] = shop.rows(
+        "SELECT pii_masked_at, status FROM channel_order WHERE external_order_id = 'ORD-PLACED-OLD'"
+    )
+    assert row["pii_masked_at"] is not None and row["status"] == "pending_payment"
+
+
+def test_purge_pii_open_pass_has_cursor(shop: ChnUser, monkeypatch: pytest.MonkeyPatch):
+    """未結案 365 天的那一段也從上一次停下的位置繼續：一直遮蔽失敗的舊訂單比每次上限還多，
+    較新的到期訂單照樣輪得到（T20 修正 m-2）。"""
+    monkeypatch.setattr(retention, "PII_MAX", 2)
+    original = retention.mask_handler
+    ids = []
+    for n in range(4):
+        shop.ingest(
+            shop.unified(source={"external_order_id": f"ORD-OPEN-{n}"}, status="pending_payment")
+        )
+        [row] = shop.rows(
+            "SELECT id FROM channel_order WHERE external_order_id = :e", e=f"ORD-OPEN-{n}"
+        )
+        ids.append(str(row["id"]))
+        _age(
+            shop.engine,
+            "UPDATE channel_order SET created_at = now() - CAST(:d AS interval), "
+            "unified = jsonb_set(unified, '{placed_at}', "
+            "to_jsonb(now() - CAST(:d AS interval))) WHERE id = :i",
+            d=f"{400 - n} days",
+            i=row["id"],
+        )
+    stuck, young = ids[:3], ids[3]
+    _failing_for(monkeypatch, set(stuck))
+    _run(shop, retention.PII_KIND)
+    assert _order(shop, young)["pii_masked_at"] is None
+    _run(shop, retention.PII_KIND)
+    assert _order(shop, young)["pii_masked_at"] is not None
+    assert all(_order(shop, o)["pii_masked_at"] is None for o in stuck)
+    monkeypatch.setattr(retention, "mask_handler", original)
+    _run(shop, retention.PII_KIND)
+    _run(shop, retention.PII_KIND)
+    assert all(_order(shop, o)["pii_masked_at"] is not None for o in stuck)
 
 
 def test_purge_pii_runs_with_module_off(shop: ChnUser):

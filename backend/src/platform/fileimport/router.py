@@ -148,7 +148,9 @@ def download_problems(
     content, media_type, name = service.problems_file(ctx, k, batch)
     ext = "xlsx" if media_type == service.XLSX_MEDIA_TYPE else "csv"
     disposition = f"attachment; filename=\"problems.{ext}\"; filename*=UTF-8''{quote(name)}"
-    return Response(content, media_type=media_type, headers={"Content-Disposition": disposition})
+    # 問題清單是上傳檔的原值（可能含客戶個資）：匯出稽核記為含個資（子專案 6 Task 20）
+    headers = {"Content-Disposition": disposition, "X-Export-Personal": "1"}
+    return Response(content, media_type=media_type, headers=headers)
 
 
 BatchHandler = Callable[[CommandContext, ImportKind, ImpBatchRow, dict[str, Any]], str]
