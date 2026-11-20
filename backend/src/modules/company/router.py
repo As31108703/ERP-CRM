@@ -2,6 +2,7 @@
 
 - 建立公司、接受邀請、以邀請連結建立帳號與切換公司是帳號層級的操作，不需要 `X-Company-Id`，
   走 `CommandPipeline.auth_write`（Origin、帳號或 IP 速率、CSRF）；
+- 啟用模組：`GET /modules`、`POST /modules/enable {module}`（見 `company.modules`）；
 - 其餘在 `X-Company-Id` 指定的公司範圍內執行：寫入走 `CommandPipeline.mutate`，讀取用
   `company_read(permission)`，依細部設計 §5.5 檢查權限。
 """
@@ -11,7 +12,7 @@ from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response
 
-from src.modules.company import service, tax_id_claims
+from src.modules.company import modules, service, tax_id_claims
 from src.modules.company.entity import COMMANDS, MODULE
 from src.platform import commands
 from src.platform.context import CommandContext
@@ -120,6 +121,18 @@ def update(
     request: Request, raw: bytes = Raw, pipeline: CommandPipeline = Pipeline
 ) -> MutationResponse:
     return _mutate(request, raw, pipeline, "company.update", service.update_company)
+
+
+@router.get("/modules")
+def module_catalog(ctx: CommandContext = Depends(company_read("company:read"))) -> dict[str, Any]:
+    return modules.catalog(ctx)
+
+
+@router.post("/modules/enable")
+def enable_module(
+    request: Request, raw: bytes = Raw, pipeline: CommandPipeline = Pipeline
+) -> MutationResponse:
+    return _mutate(request, raw, pipeline, "company.module_enable", modules.enable)
 
 
 @router.post("/members/invite")

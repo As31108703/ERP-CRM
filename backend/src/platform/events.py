@@ -17,7 +17,8 @@ TRUNCATE）。寫入只有一個入口 `emit`，必須在正式模式的命令�
 
 讀取方（consumer）以 `register_consumer(name, handler, ...)` 登記，同時宣告每 5 秒的週期工作
 `events.consume:{name}`。`consume` 逐公司、逐事件在自己的交易內呼叫 handler 並推進游標
-`evt_consumer_cursor`；handler 失敗時只回滾該事件的變更，寫一筆 `evt_consumer_failure`
+`evt_consumer_cursor`（公司之間輪流，每輪每家一個事件，額度 `batch` 由所有公司共用）；
+handler 失敗時只回滾該事件的變更，寫一筆 `evt_consumer_failure`
 （錯誤先遮蔽密鑰再截斷到 512 字）並照樣推進游標，不卡住後面的事件。handler 拋 `Paused`
 （`events.run_system` 遇到公司唯讀或方案不含命令的模組）時該公司停在這個事件、不推進游標、
 不記失敗；停用或停權的公司另暫停 6 小時（游標的 `paused_until`）。已封存（停用期滿刪除）的
@@ -290,7 +291,8 @@ _PENDING_COMPANIES = text(
     "JOIN workspace w ON w.id = s.company_id AND w.archived_at IS NULL "
     "LEFT JOIN evt_consumer_cursor c ON c.consumer = :n AND c.company_id = s.company_id "
     "WHERE s.last_seq > COALESCE(c.last_seq, 0) "
-    "AND (c.paused_until IS NULL OR c.paused_until <= now()) ORDER BY s.company_id"
+    "AND (c.paused_until IS NULL OR c.paused_until <= now()) "
+    "ORDER BY c.updated_at NULLS FIRST, s.company_id"
 )
 _PAUSE = text(
     "UPDATE evt_consumer_cursor SET paused_until = now() + :delay "
@@ -375,16 +377,23 @@ def consume(
     with engine.connect() as conn:
         companies = list(conn.execute(_PENDING_COMPANIES, {"n": name}).scalars())
     done = 0
-    for company_id in companies:
-        try:
-            while done < batch and _step(engine, consumer, company_id, settings):
-                done += 1
-        except Paused as paused:
-            # 這家公司暫停（`_step` 已回滾、游標不動、不記失敗），換下一家
-            if paused.delay is not None:
-                with engine.begin() as conn:
-                    conn.execute(_PAUSE, {"delay": paused.delay, "n": name, "c": company_id})
-            continue
-        if done >= batch:
-            break
+    # 公司之間輪流：每一輪每家公司處理一個事件，直到這次的額度用完或都沒有事件。一家公司積了
+    # 很多事件（例如剛啟用會計、游標退回 0 補傳票）也不會用掉整個額度讓其他公司等（SP6 (c) I-2）；
+    # 公司依游標最後推進的時間排序（最久沒處理的先），額度不夠所有公司時下一次輪到後面的公司
+    active = companies
+    while active and done < batch:
+        still: list[uuid.UUID] = []
+        for company_id in active:
+            if done >= batch:
+                break
+            try:
+                if _step(engine, consumer, company_id, settings):
+                    done += 1
+                    still.append(company_id)
+            except Paused as paused:
+                # 這家公司暫停（`_step` 已回滾、游標不動、不記失敗），這次不再處理它
+                if paused.delay is not None:
+                    with engine.begin() as conn:
+                        conn.execute(_PAUSE, {"delay": paused.delay, "n": name, "c": company_id})
+        active = still
     return done

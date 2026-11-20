@@ -90,6 +90,7 @@ SPEC = registry.ModuleSpec(
     production_ready=True,
     production_collections=PRODUCTION_COLLECTIONS,
     label="客戶",
+    description="客戶、聯絡人與商機。",
 )
 registry.register(SPEC)
 commands.register(

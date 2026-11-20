@@ -6,7 +6,12 @@
 - `extra(db, company_id, event) -> dict[str, Any]`：規則需要的其他資料：官網已收款的出貨要顯示的
   `payment_note`（訂單上的收款備註）；月底成本結算（`cost.period_closed`）的 `labor_weights`、
   `overhead_weights`、`account_names`（`conversion.rule_extra`，該月直接人工與製造費用各科目的
-  發生額與科目名稱）。
+  發生額與科目名稱）；電子發票的開立與折讓（`rules.INVOICE_EVENTS`）的 `invoice_source_kind`
+  （發票的 `source_kind`）、`buyer_has_tax_id`，以及買方統編等於客戶統編（交易資料
+  `party_trade_profile.tax_id`，同一家公司的客戶統編不重複）時的 `customer_id`、`customer_name`、
+  `customer_terms`（`{kind, terms_days}`，算到期日）。以統編這個權威鍵查，不比對名稱。折讓另外帶
+  `invoice_posting`：那張發票最近一筆 `invoice.issued` 的入帳狀態（`posted|skipped|failed`；
+  還沒有入帳紀錄時 `missing`，沒有開立事件時 None）。
 """
 
 import uuid
@@ -15,7 +20,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlmodel import Session
 
-from src.modules.erp.accounting.posting import conversion
+from src.modules.erp.accounting.posting import conversion, rules
 from src.platform.events import BusinessEventRow
 
 _LOOKUPS: tuple[tuple[str, str, str], ...] = (
@@ -76,4 +81,57 @@ def extra(db: Session, company_id: uuid.UUID, event: BusinessEventRow) -> dict[s
     yyyymm = payload.get("yyyymm")
     if event.event_type == conversion.COST_CLOSED and isinstance(yyyymm, str):
         out.update(conversion.rule_extra(db, company_id, yyyymm))
+    invoice_id = _uuid(payload.get("invoice_id"))
+    if event.event_type in rules.INVOICE_EVENTS and invoice_id is not None:
+        out.update(_invoice_extra(db, company_id, invoice_id))
+        if event.event_type == rules.ALLOWANCE_ISSUED:
+            out["invoice_posting"] = _issued_posting(db, company_id, invoice_id)
+    return out
+
+
+_ISSUED_POSTING = text(
+    "SELECT COALESCE(l.status, 'missing') FROM evt_business_event e"
+    " LEFT JOIN acc_posting_log l ON l.event_id = e.id"
+    " WHERE e.company_id = :c AND e.event_type = :t AND e.doc_kind = :k AND e.doc_id = :i"
+    " ORDER BY e.id DESC LIMIT 1"
+)
+
+
+def _issued_posting(db: Session, company_id: uuid.UUID, invoice_id: uuid.UUID) -> str | None:
+    value = db.execute(
+        _ISSUED_POSTING,
+        {
+            "c": company_id,
+            "t": rules.INVOICE_ISSUED,
+            "k": rules.INVOICE_DOC_KIND,
+            "i": invoice_id,
+        },
+    ).scalar()
+    return value if isinstance(value, str) else None
+
+
+_INVOICE = text("SELECT source_kind, buyer_tax_id FROM einvoice WHERE company_id = :c AND id = :i")
+_CUSTOMER_BY_TAX_ID = text(
+    "SELECT p.party_id, p.payment_terms, p.terms_days, r.name FROM party_trade_profile p"
+    " JOIN crm_record r ON r.workspace_id = p.company_id AND r.id = p.party_id"
+    " WHERE p.company_id = :c AND p.collection = 'customers' AND p.tax_id = :t"
+    " ORDER BY r.archived_at NULLS FIRST, p.created_at LIMIT 1"
+)
+
+
+def _invoice_extra(db: Session, company_id: uuid.UUID, invoice_id: uuid.UUID) -> dict[str, Any]:
+    invoice = db.execute(_INVOICE, {"c": company_id, "i": invoice_id}).first()
+    if invoice is None:
+        return {}
+    out: dict[str, Any] = {
+        "invoice_source_kind": invoice.source_kind,
+        "buyer_has_tax_id": bool(invoice.buyer_tax_id),
+    }
+    if not invoice.buyer_tax_id:
+        return out
+    customer = db.execute(_CUSTOMER_BY_TAX_ID, {"c": company_id, "t": invoice.buyer_tax_id}).first()
+    if customer is not None:
+        out["customer_id"] = str(customer.party_id)
+        out["customer_name"] = customer.name
+        out["customer_terms"] = {"kind": customer.payment_terms, "terms_days": customer.terms_days}
     return out

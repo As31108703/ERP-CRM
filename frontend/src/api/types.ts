@@ -646,6 +646,20 @@ export interface ChannelAccountOut {
   archived_at: string | null;
 }
 
+/** 公司資料「啟用模組」的一列（`GET /api/v1/company/modules`），文字都由後端給。 */
+export interface CompanyModule {
+  key: string;
+  label: string;
+  description: string;
+  enabled: boolean;
+  status_label: string;
+  can_enable: boolean;
+  reason: string | null;
+  notice: string | null;
+  confirm: string | null;
+  next: { label: string; to: string; explanation: string } | null;
+}
+
 export interface ErpSettings {
   opening_date: string;
   row_version: number;

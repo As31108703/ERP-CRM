@@ -35,6 +35,15 @@ LABELS = {
     "manufacturing": "製造",
     "accounting": "會計",
 }
+# 各模組的一句說明（`ModuleSpec.description`，公司資料「啟用模組」顯示）
+DESCRIPTIONS = {
+    "inventory": "商品、倉庫、庫存數量與期初開帳。",
+    "purchasing": "供應商、採購單、進貨與進貨退出。",
+    "sales": "報價、訂單、出貨、銷貨退回與訂金。",
+    "retail": "門市銷售、收銀機檔案匯入與會員。",
+    "manufacturing": "BOM、工單、領料完工、MRP 與成本結算。",
+    "accounting": "單據自動產生傳票、應收應付、銀行對帳、月結、營業稅與財務報表。",
+}
 
 
 def _snapshot(_db: Session, _workspace_id: str) -> dict[str, Any]:
@@ -48,6 +57,12 @@ def _restore(_db: Session, _workspace_id: str, _data: dict[str, Any]) -> None:
 for _name in NAMES:
     registry.register_production(
         ModuleSpec(
-            _name, _snapshot, _restore, invariants=(), production_ready=True, label=LABELS[_name]
+            _name,
+            _snapshot,
+            _restore,
+            invariants=(),
+            production_ready=True,
+            label=LABELS[_name],
+            description=DESCRIPTIONS[_name],
         )
     )
