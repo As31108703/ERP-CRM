@@ -15,6 +15,7 @@
 """
 
 import uuid
+from datetime import datetime
 from typing import Any
 
 from sqlmodel import Session
@@ -32,8 +33,37 @@ VOID_HINT = "營運公司的訂單與出貨單不會自動作廢，請會計在�
 def list_bills(
     db: Session, *, company_id: uuid.UUID | None = None, status: str | None = None
 ) -> list[dict[str, Any]]:
+    return _out(db, _search(db, company_id, status, None, None))
+
+
+def bills_page(
+    db: Session,
+    *,
+    company_id: uuid.UUID | None = None,
+    status: str | None = None,
+    limit: int,
+    before: tuple[datetime, uuid.UUID] | None = None,
+) -> tuple[list[dict[str, Any]], tuple[datetime, uuid.UUID] | None]:
+    """一頁帳單（開立時間新到舊），回傳 (帳單, 下一頁的位置)；`before` 是上一頁最後一張的
+    `(issued_at, id)`，沒有下一頁時位置是 None。"""
+    rows = _search(db, company_id, status, limit + 1, before)
+    page = rows[:limit]
+    after = (page[-1].issued_at, page[-1].id) if len(rows) > limit and page else None
+    return _out(db, page), after
+
+
+def _search(
+    db: Session,
+    company_id: uuid.UUID | None,
+    status: str | None,
+    limit: int | None,
+    before: tuple[datetime, uuid.UUID] | None,
+) -> list[bills.BillRow]:
     ensure(status is None or status in bills.STATUSES, 422, "payload_invalid", "帳單狀態不正確")
-    rows = bills.search(db, company_id=company_id, status=status)
+    return bills.search(db, company_id=company_id, status=status, limit=limit, before=before)
+
+
+def _out(db: Session, rows: list[bills.BillRow]) -> list[dict[str, Any]]:
     names = bills.plan_names(db, rows)
     numbers = bills.invoice_nos(db, rows)
     return [

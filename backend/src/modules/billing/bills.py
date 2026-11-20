@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import BigInteger, Column, DateTime
+from sqlalchemy import BigInteger, Column, DateTime, tuple_
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlmodel import Field, Session, SQLModel, col, select
 
@@ -223,14 +223,25 @@ def of_company(db: Session, company_id: uuid.UUID) -> list[BillRow]:
 
 
 def search(
-    db: Session, *, company_id: uuid.UUID | None = None, status: str | None = None
+    db: Session,
+    *,
+    company_id: uuid.UUID | None = None,
+    status: str | None = None,
+    limit: int | None = None,
+    before: tuple[datetime, uuid.UUID] | None = None,
 ) -> list[BillRow]:
+    """帳單，開立時間新到舊；`before` 是分頁位置（上一頁最後一張的 `(issued_at, id)`）。"""
     stmt = select(BillRow)
     if company_id is not None:
         stmt = stmt.where(BillRow.company_id == company_id)
     if status is not None:
         stmt = stmt.where(BillRow.status == status)
-    return list(db.exec(stmt.order_by(col(BillRow.issued_at).desc(), col(BillRow.id))).all())
+    if before is not None:
+        stmt = stmt.where(tuple_(col(BillRow.issued_at), col(BillRow.id)) < tuple_(*before))
+    stmt = stmt.order_by(col(BillRow.issued_at).desc(), col(BillRow.id).desc())
+    if limit is not None:
+        stmt = stmt.limit(limit)
+    return list(db.exec(stmt).all())
 
 
 def by_sales_doc(db: Session, operator_company_id: uuid.UUID, doc_id: uuid.UUID) -> BillRow | None:

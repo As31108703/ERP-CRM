@@ -74,6 +74,10 @@ class SubscriptionRow(SQLModel, table=True):
     pending_cycle: str | None = None
     pending_extra_seats: int | None = None
     suspended_reason: str | None = None
+    # 平台停權前的狀態與唯讀原因（Task 11），解除停權時還原；不是平台停權時為空
+    suspended_from_status: str | None = None
+    suspended_from_reason: str | None = None
+    suspended_at: datetime | None = Field(default=None, sa_column=_ts())
     row_version: int = 1
     updated_at: datetime = Field(sa_column=_ts(nullable=False))
 
