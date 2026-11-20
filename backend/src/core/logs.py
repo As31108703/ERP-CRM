@@ -51,16 +51,20 @@ _handler_ids: list[int] = []
 # 這個程序的種類（`configure(process=…)`），寫進每一行與錯誤檔名
 _process = "api"
 
-# 網址中的權杖（前綴之後到 `/`、`?` 為止）：進站通知的路由碼、沙盒選店連結的權杖
-_HOOK_TOKEN = re.compile(r"^(/api/hooks/[^/?]+/|/api/open/v1/sandbox/cvs-map/)[^/?]+")
+# 網址中的權杖（前綴之後到 `/`、`?` 為止）：進站通知的路由碼、沙盒選店連結的權杖、
+# 診斷包的下載代碼（`preview` 不是代碼，照記）
+_HOOK_TOKEN = re.compile(
+    r"^(/api/hooks/[^/?]+/|/api/open/v1/sandbox/cvs-map/"
+    r"|/api/v1/ops/diagnostics/(?!preview(?:[/?]|$)))[^/?]+"
+)
 _ACCESS_LOGGER = "uvicorn.access"
 # uvicorn 以 dictConfig 自己裝 handler 的 logger：改成轉進 loguru
 _UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", _ACCESS_LOGGER)
 
-# 錯誤檔：每種程序（api、worker）各自一個檔，每天（UTC）一個，保留 7 天
+# 錯誤檔：每種程序（api、worker、ops＝備份與還原演練）各自一個檔，每天（UTC）一個，保留 7 天
 ERROR_FILE = "errors-{process}-{day}.jsonl"
 ERROR_RETENTION_DAYS = 7
-PROCESSES = ("api", "worker")
+PROCESSES = ("api", "worker", "ops")
 FORMAT_FAILED = "［日誌格式化失敗］"
 # 日誌本身的欄位；結構化欄位放在 JSON 最上層，不能蓋掉這些
 _RESERVED = frozenset({"time", "level", "logger", "process", "pid", "message", "exception"})
@@ -324,11 +328,11 @@ def configure(
     process: str = "api",
     stream: TextIO | None = None,
 ) -> None:
-    """設定日誌輸出（可重複呼叫，只保留一份）。`process` 是程序種類（api 或 worker）。
+    """設定日誌輸出（可重複呼叫，只保留一份）。`process` 是程序種類（api、worker 或 ops）。
     等級沿用 `LOGURU_LEVEL`，預設 DEBUG；`stream` 只給測試攔截輸出。"""
     global _process
     if process not in PROCESSES:
-        raise ValueError("process 只能是 api 或 worker")
+        raise ValueError("process 只能是 api、worker 或 ops")
     _process = process
     _install_std_logging()
     for handler in (_DEFAULT_HANDLER, *_handler_ids):

@@ -603,16 +603,16 @@ def test_entrypoint_refuses_pending_self_hosted(tmp_path: Path) -> None:
     assert code == 0, out
     assert "up" not in goose_calls.split()
 
-    # 只有升級命令本身與唯讀的資料驗證不受限制
-    for sub in ("upgrade", "verify"):
+    # 只有升級命令本身、唯讀的資料驗證、診斷包與備份解密（Task 18）不受限制
+    for sub in (("upgrade",), ("verify",), ("diagnose",), ("backup", "decrypt")):
         code, out, goose_calls = _entrypoint(
-            tmp_path, "self_hosted", "python", "-m", "src.cli", sub
+            tmp_path, "self_hosted", "python", "-m", "src.cli", *sub
         )
         assert code == 0, out
-        assert f"fake python -m src.cli {sub}" in out and goose_calls == ""
-    # 其他命令要等資料庫更新完成
-    for sub in ("create-owner", "jobs"):
-        code, out, _calls = _entrypoint(tmp_path, "self_hosted", "python", "-m", "src.cli", sub)
+        assert f"fake python -m src.cli {' '.join(sub)}" in out and goose_calls == ""
+    # 其他命令（含備份與還原演練）要等資料庫更新完成
+    for sub in (("create-owner",), ("jobs",), ("backup", "run"), ("backup", "drill"), ("ops",)):
+        code, out, _calls = _entrypoint(tmp_path, "self_hosted", "python", "-m", "src.cli", *sub)
         assert code == 1 and "fake python" not in out
         assert "python -m src.cli upgrade" in out
 

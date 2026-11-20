@@ -15,7 +15,8 @@
   - `erpcrm_consumer_failures_total{consumer}`：事件讀取方的處理失敗紀錄數（preflight R-45）；
   - `erpcrm_einvoice_storage_overdue`：開立超過 48 小時仍未存證（`stored`）的發票張數；
   - `erpcrm_db_pool_checked_out`：這個程序的連線池借出中的連線數；
-  - `erpcrm_companies`：未封存的正式公司數。
+  - `erpcrm_companies`：未封存的正式公司數；
+  - `erpcrm_restore_drill_last_success_timestamp_seconds`：最近一次成功的還原演練（Task 18）。
   標籤一律不含公司 id 或名稱。
 - `GET /api/metrics`（只在正式模式掛載）：沒有設定 `APP__METRICS_TOKEN`，或請求的
   `Authorization: Bearer …` 不符時一律 404（與不存在的網址相同，預設關閉）；GET 以外的方法
@@ -167,6 +168,19 @@ _STORAGE_OVERDUE = text(
     "WHERE status = 'issued' AND stored_at IS NULL AND issued_at < :cutoff"
 )
 _COMPANIES = text("SELECT count(*) FROM workspace WHERE tax_id IS NOT NULL AND archived_at IS NULL")
+# 還原演練（Task 18）：最近一筆紀錄與最近一次成功的時間
+_DRILL_LAST = text(
+    "SELECT status, finished_at, backup_file, checks, count_diff, message FROM ops_drill_log "
+    "ORDER BY id DESC LIMIT 1"
+)
+_DRILL_LAST_OK = text("SELECT max(finished_at) FROM ops_drill_log WHERE status = 'ok'")
+# 最近一次演練用的備份檔（判斷每日備份有沒有加密：加密的是 `.dump.enc`）
+_DRILL_LAST_BACKUP = text(
+    "SELECT backup_file FROM ops_drill_log WHERE backup_file IS NOT NULL ORDER BY id DESC LIMIT 1"
+)
+ENCRYPTED_SUFFIX = ".dump.enc"
+# 最近一次成功的還原演練超過這麼久（或從來沒有）時，`/api/ready` 的 `restore_drill` 為 warn
+DRILL_STALE = timedelta(hours=48)
 
 
 def job_stats(db: Session, now: datetime) -> list[dict[str, Any]]:
@@ -194,6 +208,20 @@ def consumer_stats(db: Session, now: datetime, window: timedelta) -> list[dict[s
     ]
 
 
+def drill_stats(db: Session) -> dict[str, Any]:
+    """還原演練：`last` 是最近一筆紀錄（沒有時 None），`last_ok_at` 是最近一次成功的完成時間，
+    `backup_encrypted` 是最近一次演練用的每日備份有沒有加密（還沒有演練過備份時 None）。"""
+    row = db.execute(_DRILL_LAST).mappings().first()
+    backup_file = db.execute(_DRILL_LAST_BACKUP).scalar()
+    return {
+        "last": dict(row) if row is not None else None,
+        "last_ok_at": db.execute(_DRILL_LAST_OK).scalar(),
+        "backup_encrypted": (
+            None if backup_file is None else str(backup_file).endswith(ENCRYPTED_SUFFIX)
+        ),
+    }
+
+
 class _Snapshot(Collector):
     """一次讀取的資料庫數值（`render` 每次讀取建立一個）。"""
 
@@ -217,6 +245,7 @@ class _Snapshot(Collector):
                 failures.add_metric([row.consumer], int(row.failures))
             overdue = db.execute(_STORAGE_OVERDUE, {"cutoff": self.now - STORAGE_OVERDUE}).scalar()
             companies = db.execute(_COMPANIES).scalar()
+            drill_ok = db.execute(_DRILL_LAST_OK).scalar()
         yield queued
         yield oldest
         yield failures
@@ -232,6 +261,11 @@ class _Snapshot(Collector):
             value=int(checkout()) if callable(checkout) else 0,
         )
         yield GaugeMetricFamily("erpcrm_companies", "未封存的正式公司數", value=int(companies or 0))
+        yield GaugeMetricFamily(
+            "erpcrm_restore_drill_last_success_timestamp_seconds",
+            "最近一次成功的還原演練完成時間（Unix 秒；沒有時為 0）",
+            value=drill_ok.timestamp() if drill_ok is not None else 0,
+        )
 
 
 def render(engine: Engine, now: datetime) -> bytes:

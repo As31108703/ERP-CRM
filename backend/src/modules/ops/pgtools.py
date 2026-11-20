@@ -8,6 +8,7 @@
 """
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from sqlalchemy import text
 from sqlmodel import Session
 
 from src.config.settings import Settings
+from src.platform import redact
 
 # `pg_restore --list` 讀得出來、而且至少這麼大，才算是可用的備份檔
 MIN_DUMP_BYTES = 1024
@@ -29,6 +31,25 @@ class ToolError(Exception):
         super().__init__(f"{tool} 執行失敗")
         self.tool = tool
         self.detail = detail
+
+
+# 工具錯誤輸出裡可能帶資料列內容的行（`DETAIL: Failing row contains (…)`、`Key (…)=(…)` 等）
+_DATA_LINE_PREFIXES = ("DETAIL:", "CONTEXT:", "HINT:", "QUERY:", "LINE ", "COMMAND WAS:")
+
+
+def _data_line(line: str) -> bool:
+    # 工具會在行首加上自己的名稱（`pg_restore: detail: …`）
+    bare = re.sub(r"^(pg_restore|pg_dump|psql):\s*", "", line.strip(), flags=re.IGNORECASE)
+    return bare.upper().startswith(_DATA_LINE_PREFIXES)
+
+
+def safe_message(exc: "ToolError", settings: Settings) -> str:
+    """給紀錄與畫面的工具錯誤：去掉可能帶資料內容的行，再經 `scrub_pii` 與密鑰遮蔽。"""
+    lines = [line for line in exc.detail.splitlines() if not _data_line(line)]
+    text_value = f"{exc.tool} 執行失敗：" + " / ".join(
+        line.strip() for line in lines if line.strip()
+    )
+    return redact.scrub_pii(redact.redact(text_value, redact.settings_secrets(settings)))
 
 
 def pg_env(settings: Settings, database: str | None = None) -> dict[str, str]:

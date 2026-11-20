@@ -52,6 +52,7 @@ from src.modules.manufacturing.router import router as manufacturing_router
 from src.modules.migration.router import router as migration_router
 from src.modules.ops import ready as ops_ready
 from src.modules.ops import upgrade as ops_upgrade
+from src.modules.ops.router import router as ops_router
 from src.modules.platform_admin import guard as platform_guard
 from src.modules.platform_admin.router import router as platform_admin_router
 from src.modules.privacy.router import router as privacy_router
@@ -236,6 +237,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # 系統授權（子專案 6 §5.4）：只在自架版；雲端版的 `/api/v1/license` 一律 404
         if settings.app.deployment == "self_hosted":
             app.include_router(license_router)
+            # 診斷包（子專案 6 Task 18）：同樣只在自架版，只有 owner
+            app.include_router(ops_router)
         # 平台管理後台（子專案 6 §5.5.7）：只在雲端版；網域與 IP 白名單由 `platform_guard` 檢查，
         # 自架版與模擬模式的 `/api/v1/platform/` 一律 404
         if settings.app.deployment == "cloud":

@@ -7,7 +7,8 @@ import { errorText, get, PLATFORM_API, type HealthView } from "../platformApi";
  * 平台健康（`health.read`：營運客服、管理員）：只有跨公司的聚合數字，沒有任何公司的資料。
  * - 背景工作：每個種類排隊中的數量，與最早一筆已到期的工作等了多久；
  * - 事件讀取方：落後的最大事件數與最近 24 小時的處理失敗數；
- * - 還原演練結果（Task 18 之後提供）與最近 5 分鐘的錯誤率（監控指標完成前沒有）。
+ * - 最近一次還原演練：狀態、說明、提醒與各項摘要都照登後端的文字（不另外維護標籤）；
+ * - 最近 5 分鐘的錯誤率。
  * 工作種類與讀取方名稱是系統代碼，照原樣顯示。
  */
 const view = shallowRef<HealthView | null>(null);
@@ -34,7 +35,7 @@ function age(seconds: number): string {
   return `${Math.floor(seconds / 3600)} 小時 ${Math.floor((seconds % 3600) / 60)} 分鐘`;
 }
 
-const drill = computed(() => Object.entries(view.value?.restore_drill ?? {}));
+const drill = computed(() => view.value?.restore_drill ?? null);
 const errorRate = computed(() => {
   const rate = view.value?.error_rate_5m;
   return typeof rate === "number" ? `${(rate * 100).toFixed(2)}%` : null;
@@ -53,9 +54,12 @@ const errorRate = computed(() => {
         <dl class="pf-dl">
           <dt>還原演練</dt>
           <dd data-testid="health-drill">
-            <template v-if="drill.length === 0">還沒有演練結果。</template>
+            <template v-if="!drill">還沒有演練結果。</template>
             <template v-else>
-              <span v-for="[k, v] in drill" :key="k" class="pf-kv"><span class="num">{{ k }}</span>：{{ v }}</span>
+              <span class="pf-kv" :class="drill.status === 'ok' ? 'pf-ok' : 'pf-bad'" data-testid="health-drill-status">{{ drill.status_label }}</span>
+              <span v-if="drill.message" class="pf-kv" data-testid="health-drill-message">{{ drill.message }}</span>
+              <span v-for="w in drill.warnings" :key="w" class="pf-kv pf-bad" role="alert" data-testid="health-drill-warning">{{ w }}</span>
+              <span v-for="item in drill.items" :key="item.label" class="pf-kv" data-testid="health-drill-item">{{ item.label }}：{{ item.value }}</span>
             </template>
           </dd>
           <dt>最近 5 分鐘錯誤率</dt>
@@ -113,5 +117,11 @@ const errorRate = computed(() => {
 <style scoped>
 .pf-kv {
   display: block;
+}
+.pf-ok {
+  color: var(--ok, inherit);
+}
+.pf-bad {
+  color: var(--danger, inherit);
 }
 </style>
