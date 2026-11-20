@@ -210,6 +210,9 @@ def test_link_templates_match_frontend_fixture() -> None:
     fixture = Path(__file__).resolve().parents[3] / "frontend/tests/fixtures/privacy-links.json"
     if not fixture.exists():
         pytest.skip("沒有前端原始碼（例如在映像檔內執行）")
+    from src import bootstrap
+
+    bootstrap.load()  # 各模組登記自己的來源；單獨執行這個測試時也要齊全
     assert sources.link_templates() == json.loads(fixture.read_text(encoding="utf-8"))
 
 
