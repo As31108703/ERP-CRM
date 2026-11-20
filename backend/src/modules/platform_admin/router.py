@@ -4,6 +4,9 @@
 （`entity.CAPABILITIES`）。平台路由不屬於任何公司，不走命令管線：
 
 - 讀取（`_read`）：一個交易內更新工作階段的最後存取時間、查詢，並寫一筆平台稽核紀錄；
+- 支援授權（子專案 6 Task 12）：`GET /support/grants` 列出目前可以進入的授權；
+  `POST /support/grants/{id}/enter` 產生一次性入口（不走 `_write`：權杖只能出現在回應，不能存進
+  平台稽核的冪等結果），寫平台稽核 `support.entered`，失敗寫 `support.enter.failed`；
 - 寫入（`_write`）：Origin → 工作階段 → 角色（不符 403 `platform_forbidden`，並寫一筆
   `platform.forbidden`）→ CSRF → 敏感操作的重新驗證（401 `platform_reauth_required`）→
   `Idempotency-Key`（必填；同一位營運人員 24 小時內同一把 key 回放原本的結果，內容不同 409
@@ -38,9 +41,11 @@ from src.modules.platform_admin.entity import (
     HEALTH_READ,
     OPERATORS_MANAGE,
     PLANS_MANAGE,
+    SUPPORT_VIEW,
     roles_for,
 )
 from src.modules.platform_admin.guard import check_platform_origin, platform_guard
+from src.modules.support import identity as support_identity
 from src.platform import platform_audit
 from src.platform.pipeline import parse_body, raw_body, retry_on_lock_conflict
 
@@ -549,3 +554,54 @@ def platform_health(request: Request) -> dict[str, Any]:
     return _read(
         request, HEALTH_READ, "health.get", lambda db, ctx: (health.health(db, ctx.now), None)
     )
+
+
+# --- 支援授權（子專案 6 Task 12）---------------------------------------------------------------
+
+
+@router.get("/support/grants")
+def support_grants(request: Request) -> list[dict[str, Any]]:
+    def run(db: Session, ctx: auth.OperatorContext) -> tuple[Any, dict[str, Any]]:
+        out = support_identity.operator_grants(db, ctx.operator_id, ctx.now)
+        return out, {"count": len(out)}
+
+    return _read(request, SUPPORT_VIEW, support_identity.GRANTS_LISTED, run)
+
+
+@router.post("/support/grants/{grant_id}/enter")
+def enter_support(request: Request, grant_id: str) -> dict[str, Any]:
+    """產生進入公司的一次性入口（60 秒）：Origin → 工作階段 → 角色 → CSRF → 授權。"""
+    settings = _settings(request)
+    check_platform_origin(request, settings)
+    with retry_on_lock_conflict(), Session(request.app.state.engine, expire_on_commit=False) as db:
+        try:
+            now = clock.utcnow()
+            ctx = auth.require_operator(request, db=db, now=now)
+            _check_role(db, ctx, SUPPORT_VIEW, support_identity.ENTERED)
+            auth.check_csrf(request, ctx)
+            try:
+                out, company_id = support_identity.enter(db, settings, ctx, grant_id)
+            except Problem as exc:
+                db.rollback()
+                platform_audit.record(
+                    db,
+                    action=support_identity.ENTER_FAILED,
+                    operator_id=ctx.operator_id,
+                    detail={"code": exc.code},
+                    at=now,
+                )
+                db.commit()
+                raise
+            platform_audit.record(
+                db,
+                action=support_identity.ENTERED,
+                operator_id=ctx.operator_id,
+                company_id=company_id,
+                detail={"grant_id": out["grant_id"]},
+                at=now,
+            )
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+    return out

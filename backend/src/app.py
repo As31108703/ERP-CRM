@@ -54,6 +54,8 @@ from src.modules.projects.router import router as projects_router
 from src.modules.reports.router import router as reports_router
 from src.modules.sales.router import router as sales_router
 from src.modules.services.router import router as services_router
+from src.modules.support import identity as support_identity
+from src.modules.support.router import router as support_router
 from src.modules.wallets.router import router as wallets_router
 from src.modules.workbench.router import router as workbench_router
 from src.modules.workspace.retention import start_scheduler
@@ -178,6 +180,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.scheduler = None
     # 平台管理後台的入口檢查在路由比對之前（最內層，回應照樣帶安全標頭）
     app.add_middleware(platform_guard.PlatformGuardMiddleware)
+    # 平台支援人員（帶 `X-Support-Grant`）：寫入一律 403、檔案回應改回 403（正式模式）
+    if settings.app.mode == "production":
+        app.add_middleware(support_identity.SupportGuardMiddleware)
     app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(SessionCookieMiddleware)
     register_error_handlers(app)
@@ -218,6 +223,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # 自架版與模擬模式的 `/api/v1/platform/` 一律 404
         if settings.app.deployment == "cloud":
             app.include_router(platform_admin_router)
+            # 支援授權與平台支援人員的唯讀身分（子專案 6 Task 12）：只在雲端版
+            app.include_router(support_router)
     # 開放 API（子專案 5，API 金鑰身分）：自己的子應用，兩種模式都掛（模擬模式是沙盒）；
     # 子應用有自己的 state 與錯誤處理器（裁定 R-22），安全標頭 middleware 照樣套用
     app.mount(OPEN_API_PREFIX, create_open_api(settings, engine))

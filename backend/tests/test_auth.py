@@ -851,9 +851,20 @@ def test_production_routes_require_auth(new_client, outbox: list):
         f"{PLATFORM}/auth/accept": (410, "token_invalid"),
         f"{PLATFORM}/auth/accept/setup": (410, "token_invalid"),
     }
+    # 平台支援人員（子專案 6 Task 12）：沒有支援工作階段時讀不到身分、空的入口權杖一律 410，
+    # 結束支援是冪等的（只清 cookie）；都不發支援工作階段的 cookie
+    support_public = {
+        ("GET", "/api/v1/support/session"): (404, "support_grant_missing"),
+        ("POST", "/api/v1/support/session/start"): (410, "token_invalid"),
+    }
     for method, path in routes:
         res = prod.request(method, path, content=b"{}", headers=ORIGIN)
-        if path.startswith(f"{PLATFORM}/"):
+        assert re.search(r"erpcrm_support=[0-9a-f]", res.headers.get("set-cookie", "")) is None
+        if path == "/api/v1/support/session/end":
+            assert res.status_code == 200 and res.json() == {"status": "ok"}
+        elif (method, path) in support_public:
+            assert error(res) == support_public[(method, path)], (method, path, res.text)
+        elif path.startswith(f"{PLATFORM}/"):
             expected = platform_public.get(path, (401, "platform_auth_required"))
             assert error(res) == expected, (method, path, res.text)
             assert "erpcrm_platform=" not in res.headers.get("set-cookie", "")

@@ -39,6 +39,13 @@ API 金鑰身分（`run_api_key`／`api_key_read`，子專案 5 §5.11）：外�
 模擬模式含工作區大小上限）→ 正式模式寫稽核（`actor_kind="api_key"`、`account_id` 為空、
 記下 `api_key_id`）→ 收據。模擬模式鎖的是擁有沙盒的 `workspace_session` 列，與畫面上的
 命令同一把鎖。
+
+平台支援人員（子專案 6 Task 12，preflight R-27）：請求帶 `X-Support-Grant` 時，
+- 讀取（`company_read`／`touch_session`）改走支援身分（`support.identity.support_read`）：只在
+  雲端正式模式、只接受 GET，需要 cookie `erpcrm_support` 與有效的支援授權，角色是
+  `platform_support`（只有 `:read` 權限），每次查看都寫公司與平台的稽核紀錄；
+- 寫入（命令、偏好、驗證路由）在 Origin 檢查之後、身分檢查之前一律 403 `support_read_only`
+  （`reject_support_write`）。
 """
 
 import hmac
@@ -103,6 +110,8 @@ _UUID_RE = re.compile(
 )
 # 沒有指定權限的讀取（touch_session）在正式模式需要的權限
 READ_PERMISSION = "company:read"
+# 平台支援人員的請求以這個標頭帶支援授權 id（子專案 6 Task 12）
+SUPPORT_HEADER = "x-support-grant"
 
 Handler = Callable[[CommandContext, dict[str, Any]], str | None]
 AuthHandler = Callable[[auth_service.AuthContext, dict[str, Any]], Any]
@@ -306,6 +315,23 @@ def retry_on_lock_conflict() -> Iterator[None]:
         raise
 
 
+def support_requested(request: Request) -> bool:
+    """請求帶 `X-Support-Grant`（平台支援人員）。"""
+    return SUPPORT_HEADER in request.headers
+
+
+def support_read_only() -> Problem:
+    return Problem(403, "support_read_only", "平台支援人員只能查看，不能修改資料")
+
+
+def reject_support_write(request: Request, settings: Settings) -> None:
+    """寫入請求帶 `X-Support-Grant`：Origin 檢查之後、任何身分檢查之前一律 403
+    `support_read_only`（平台支援人員只能查看）。不帶標頭的請求不受影響。"""
+    if support_requested(request):
+        check_origin(request, settings)
+        raise support_read_only()
+
+
 def company_header(request: Request) -> uuid.UUID:
     """`X-Company-Id`；缺少或不是 UUID 時 422 company_required。"""
     raw = request.headers.get(COMPANY_HEADER, "").strip()
@@ -423,8 +449,16 @@ def recheck_session(db: Session, request: Request, auth_session: AuthSessionRow)
 
 def _production_read(request: Request, permission: str) -> Iterator[CommandContext]:
     """正式模式的讀取：帳號 → 帳號速率 → `X-Company-Id` → 有效角色 → 權限，
-    之後以單一 REPEATABLE READ 交易交出唯讀用的 context（不加鎖、不寫入）。"""
+    之後以單一 REPEATABLE READ 交易交出唯讀用的 context（不加鎖、不寫入）。
+
+    請求帶 `X-Support-Grant` 時改走平台支援人員的唯讀身分（`support.identity.support_read`），
+    不看 `erpcrm_auth`。"""
     settings = _settings(request)
+    if support_requested(request):
+        from src.modules.support import identity
+
+        yield from identity.support_read(request, settings, permission)
+        return
     account, auth_session = _production_account(request, settings)
     company_id = company_header(request)
     with Session(request.app.state.engine, expire_on_commit=False) as db:
@@ -664,6 +698,7 @@ class CommandPipeline:
     ) -> T:
         """正式模式的偏好寫入：帳號、速率、Origin＋CSRF、公司、角色、公司列鎖、權限、body、
         handler。不需要 Idempotency-Key，不增加序號，不寫 history 與收據。"""
+        reject_support_write(request, settings)
         account, auth_session = _production_account(request, settings)
         check_origin(request, settings)
         check_csrf(request, auth_session.csrf)
@@ -699,7 +734,9 @@ class CommandPipeline:
         before_lock: Callable[[uuid.UUID], None] | None = None,
     ) -> MutationResponse:
         """正式模式的業務命令（順序見模組說明）。整個命令在同一個交易，失敗時整筆回滾；
-        速率計數在第 3 步已另外提交。"""
+        速率計數在第 3 步已另外提交。平台支援人員（帶 `X-Support-Grant`）在 Origin 檢查之後、
+        身分檢查之前一律 403 `support_read_only`。"""
+        reject_support_write(request, settings)
         account, auth_session = _production_account(request, settings)
         # 4：Origin 與 CSRF
         check_origin(request, settings)
@@ -851,6 +888,7 @@ class CommandPipeline:
         settings = _settings(request)
         commands.require_available(settings, action, None, path=commands.route_path(request))
         check_origin(request, settings)
+        reject_support_write(request, settings)
         with retry_on_lock_conflict():
             return self._auth_write(
                 request,

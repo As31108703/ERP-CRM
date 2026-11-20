@@ -91,7 +91,9 @@ class CommandContext:
     系統身分（`actor_kind="system"`）：沒有帳號與工作階段，`workspace` 是工作所屬的公司。
     API 金鑰身分（`actor_kind="api_key"`，`pipeline.run_api_key`／`api_key_read`）：沒有帳號與
     工作階段，`workspace` 是金鑰所屬的公司（模擬模式是沙盒金鑰的工作區），`api_key_id`／
-    `api_key` 是這把金鑰。"""
+    `api_key` 是這把金鑰。
+    平台支援人員（`actor_kind="platform_operator"`，`pipeline.company_read` 的支援分支）：只能讀取，
+    沒有帳號與工作階段，`workspace` 是支援授權的公司。"""
 
     db: Session
     session_row: WorkspaceSessionRow | None
@@ -114,6 +116,10 @@ class CommandContext:
     # API 金鑰身分（`actor_kind="api_key"`）：呼叫的金鑰；其他身分為 None
     api_key_id: uuid.UUID | None = None
     api_key: "ApiKeyRow | None" = None
+    # 平台支援人員的唯讀身分（`actor_kind="platform_operator"`，子專案 6 Task 12）：沒有帳號與
+    # 工作階段，`roles` 是 `{"platform_support"}`；記下營運人員與依據的支援授權
+    platform_operator_id: uuid.UUID | None = None
+    support_grant_id: int | None = None
     # 只在第一次執行時回給客戶端一次的值（例如新建金鑰的原文，`{"key": …}`）：放在寫入回應的
     # `reveal`，不寫入收據、history 與稽核；重送（replayed）時沒有
     reveal: dict[str, str] | None = None

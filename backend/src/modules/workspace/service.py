@@ -166,7 +166,6 @@ def production_view(ctx: CommandContext) -> dict[str, Any]:
     （`nav_features`）、開放的模組、引導狀態與 csrf，不回傳整份快照與報表
     （細部設計 §9 第 4 點）。"""
     company = ctx.require_workspace()
-    assert ctx.auth_session is not None
     ready = set(registry.production_ready_modules())
     return {
         "mode": "production",
@@ -184,7 +183,8 @@ def production_view(ctx: CommandContext) -> dict[str, Any]:
         "nav_features": nav_features(ctx.db, company.id),
         "modules": [m for m in company.modules if m in ready],
         "guide": guide_production.view(ctx.db, company),
-        "csrf": ctx.auth_session.csrf,
+        # 平台支援人員（子專案 6 Task 12）沒有工作階段，也不能寫入：沒有 csrf
+        "csrf": ctx.auth_session.csrf if ctx.auth_session is not None else "",
     }
 
 
