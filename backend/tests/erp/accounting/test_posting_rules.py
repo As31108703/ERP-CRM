@@ -395,6 +395,14 @@ def test_type_sets():
         "sales.deposit_invoiced",
         # Task 7：月底成本傳票
         "cost.period_closed",
+        # SP6 使用者決定 (b)：手動開立的發票與它的折讓
+        "invoice.issued",
+        "allowance.issued",
+    }
+    assert rules.REVERSAL_OF == {
+        "invoice.voided": "invoice.issued",
+        "invoice.cancelled": "invoice.issued",
+        "allowance.voided": "allowance.issued",
     }
     assert rules.HANDLED == frozenset({"purchasing.supplier_invoice_set"})
 

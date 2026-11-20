@@ -8,8 +8,12 @@
     規則：原事件 `posted` → 以 `corrections.reverse` 產生鏡像沖回（原傳票已被調整時沖回最新的
     更正傳票；沖回日期是反向事件的日期）；原事件 `skipped|handled` → `skipped`；原事件 `failed`
     → 原事件與本事件都改為 `skipped`（「原事件已被作廢，不需要入帳」）。
+  - `rules.REVERSAL_OF` 的型別（電子發票的作廢、註銷重開、折讓作廢）沒有 `reverses_event_id`：
+    原事件是同一張單據（`doc_kind`、`doc_id`）最近一筆指定型別的事件，之後與反向事件相同；
+    找不到原事件時記 `skipped`。
   - 一般事件：`HANDLED` 的型別執行 `register_after` 的處理、記 `handled`；沒有規則的型別記
-    `skipped`；其他：查名稱 → 規則 → 在 SAVEPOINT 內 `create_and_post`（`kind="auto"`、
+    `skipped`；規則拋 `rules.NotPosted`（例如不是手動開立的發票）記 `skipped`；其他：
+    查名稱 → 規則 → 在 SAVEPOINT 內 `create_and_post`（`kind="auto"`、
     `source_kind="business_event"`、`source_id=str(event_id)`）→ 補未沖項目的備註／單據 →
     `auto_match` → `register_after` 的處理。
   - `post_to="first_open"` 且原月份已鎖定時，日期改為第一個未鎖定月份的 1 號，摘要加
@@ -347,6 +351,9 @@ def _void_reason(event: BusinessEventRow) -> str:
         yyyymm = payload.get("yyyymm")
         which = f" {month(yyyymm)} 月" if isinstance(yyyymm, str) and len(yyyymm) == 6 else ""
         return f"重新開啟{which}成本結算"
+    if event.event_type in rules.REVERSAL_OF:
+        # 電子發票的作廢、註銷重開、折讓作廢：事件名稱本身就是原因（例如「發票作廢 AB12345678」）
+        return f"{rules.EVENT_LABELS[event.event_type]} {event.doc_no or ''}"[: messages.REASON_MAX]
     label = rules.EVENT_LABELS.get(event.event_type, "單據")
     return f"{label}單 {event.doc_no or ''} 作廢"[: messages.REASON_MAX]
 
@@ -354,9 +361,32 @@ def _void_reason(event: BusinessEventRow) -> str:
 ORIGINAL_VOIDED = "原事件已被作廢，不需要入帳"
 
 
-def _mirror(ctx: CommandContext, event: BusinessEventRow, post_to: str) -> _Result:
-    assert event.reverses_event_id is not None
-    original = _event(ctx, event.reverses_event_id)
+def _original_id(ctx: CommandContext, event: BusinessEventRow) -> int | None:
+    """反向事件要沖回的原事件：`reverses_event_id`；`rules.REVERSAL_OF` 的型別是同一張單據
+    最近一筆原事件型別的事件（找不到時 None）。"""
+    if event.reverses_event_id is not None:
+        return event.reverses_event_id
+    original_type = rules.REVERSAL_OF.get(event.event_type)
+    if original_type is None or event.doc_id is None:
+        return None
+    return ctx.db.execute(
+        select(BusinessEventRow.id)
+        .where(
+            BusinessEventRow.company_id == event.company_id,
+            BusinessEventRow.event_type == original_type,
+            BusinessEventRow.doc_kind == event.doc_kind,
+            BusinessEventRow.doc_id == event.doc_id,
+            BusinessEventRow.id < event.id,  # type: ignore[operator]
+        )
+        .order_by(BusinessEventRow.id.desc())  # type: ignore[attr-defined]
+        .limit(1)
+    ).scalar_one_or_none()
+
+
+def _mirror(
+    ctx: CommandContext, event: BusinessEventRow, original_id: int, post_to: str
+) -> _Result:
+    original = _event(ctx, original_id)
     log = _lock_log(ctx, original)
     if log.status == POSTED:
         assert log.voucher_id is not None
@@ -394,8 +424,13 @@ def _mirror(ctx: CommandContext, event: BusinessEventRow, post_to: str) -> _Resu
 def _process(
     ctx: CommandContext, event: BusinessEventRow, post_to: str, original_actor: uuid.UUID | None
 ) -> _Result:
-    if event.reverses_event_id is not None:
-        result = _mirror(ctx, event, post_to)
+    if event.reverses_event_id is not None or event.event_type in rules.REVERSAL_OF:
+        original_id = _original_id(ctx, event)
+        result = (
+            _mirror(ctx, event, original_id, post_to)
+            if original_id is not None
+            else _Result(SKIPPED, message="找不到原本的事件，不需要入帳")
+        )
         # 反向事件（來源單據作廢）也執行登記的處理，例如把進項憑證改為作廢
         _run_after(ctx, event, result.voucher_id)
         return result
@@ -406,7 +441,10 @@ def _process(
     if rule is None:
         return _Result(SKIPPED, message="這種事件不需要入帳")
     roles = RoleAccounts(ctx.db, ctx.require_workspace().id)
-    out = _run_rule(rule, _rule_input(ctx, event, roles, partial=False))
+    try:
+        out = _run_rule(rule, _rule_input(ctx, event, roles, partial=False))
+    except rules.NotPosted as exc:
+        return _Result(SKIPPED, message=exc.message)
     if not out.lines:
         return _Result(SKIPPED, message="金額是 0，不需要入帳")
     voucher_id = service.create_and_post(ctx, _voucher_in(ctx, event, out, post_to, original_actor))
@@ -586,18 +624,22 @@ def complete_manually(ctx: CommandContext, event_id: int) -> uuid.UUID:
     if log.status != FAILED or log.attempts == 0:
         raise not_failed()
     rule = rules.RULES.get(event.event_type)
+    no_voucher = Problem(
+        422,
+        "payload_invalid",
+        "這筆事件沒有可以手動完成的傳票；請依說明處理後按「重新入帳」",
+    )
     if event.reverses_event_id is not None or rule is None:
-        raise Problem(
-            422,
-            "payload_invalid",
-            "這筆事件沒有可以手動完成的傳票；請依說明處理後按「重新入帳」",
-        )
+        raise no_voucher
     existing = _open_draft(ctx, log)
     if existing is not None:
         # 已經手動完成過（例如連點兩下）：回傳同一張草稿
         return existing
     roles = _LenientRoles(ctx)
-    out = _run_rule(rule, _rule_input(ctx, event, roles, partial=True))
+    try:
+        out = _run_rule(rule, _rule_input(ctx, event, roles, partial=True))
+    except rules.NotPosted:
+        raise no_voucher from None
     lines = [line for line in out.lines if line.account_id not in roles.placeholders]
     missing = [line for line in out.lines if line.account_id in roles.placeholders]
     if not lines:
@@ -674,7 +716,7 @@ def _manual_auto_match(ctx: CommandContext, event: BusinessEventRow, voucher: Vo
     roles = _LenientRoles(ctx)
     try:
         out = _run_rule(rule, _rule_input(ctx, event, roles, partial=True))
-    except Problem:
+    except (Problem, rules.NotPosted):
         return
     _auto_match(ctx, event, voucher, roles, out.auto_match)
 
