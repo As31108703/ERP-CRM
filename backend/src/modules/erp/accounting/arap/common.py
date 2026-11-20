@@ -17,6 +17,7 @@ from sqlalchemy import select
 from sqlalchemy import text as sql
 from sqlmodel import Session
 
+from src.core import clock
 from src.core.problem import Problem
 from src.modules.erp import date_guard
 from src.modules.erp.accounting.coa.entity import AccBankAccountRow
@@ -167,7 +168,7 @@ def load_items(ctx: CommandContext, ids: list[uuid.UUID]) -> dict[uuid.UUID, Ope
 
 
 def item_label(item: OpenItemRow) -> str:
-    return item.doc_no or item.invoice_no or messages.slash_date(item.doc_date)
+    return item.doc_no or item.invoice_no or clock.slash_date(item.doc_date)
 
 
 def exceeds(item: OpenItemRow, wanted: int, verb: str) -> Problem:

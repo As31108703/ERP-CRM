@@ -83,10 +83,6 @@ def _operator(db: Session, value: object) -> OperatorRow | None:
     return row
 
 
-def _taipei(value: datetime) -> str:
-    return value.astimezone(clock.TAIPEI).strftime("%Y/%m/%d %H:%M")
-
-
 def _mail(ctx_db: Session, company_id: uuid.UUID, subject: str, body: str) -> list[tuple]:
     return [
         (email, f"{SUBJECT_PREFIX}{subject}", body)
@@ -100,7 +96,7 @@ def _created_mail(company: str, row: SupportGrantRow, operator: OperatorRow | No
         f"{auth_service.MAIL_GREETING}\n\n"
         f"「{company}」已允許平台支援人員查看公司資料{who}，支援授權 #{row.id}。\n\n"
         f"{EXPLAIN.format(hours=row.hours)}\n"
-        f"授權到 {_taipei(row.expires_at)} 自動失效。\n\n"
+        f"授權到 {clock.slash_datetime_taipei(row.expires_at)} 自動失效。\n\n"
         "如果這不是你公司的人建立的，請登入後到『支援授權』撤銷。\n"
     )
 
@@ -178,7 +174,7 @@ def revoke(ctx: CommandContext, grant_id: str) -> str:
             company.id,
             "支援授權已撤銷",
             f"{auth_service.MAIL_GREETING}\n\n「{company.company_name}」的支援授權 #{row.id} "
-            f"已在 {_taipei(ctx.now)} 撤銷，平台支援人員不能再查看公司資料。\n",
+            f"已在 {clock.slash_datetime_taipei(ctx.now)} 撤銷，平台支援人員不能再查看公司資料。\n",
         )
     )
     return str(row.id)
@@ -244,7 +240,7 @@ def close_expired(db: Session, grant_id: int) -> list[tuple]:
         row.company_id,
         "支援授權已到期",
         f"{auth_service.MAIL_GREETING}\n\n「{name}」的支援授權 #{row.id} 已在 "
-        f"{_taipei(row.expires_at)} 到期，平台支援人員不能再查看公司資料。\n",
+        f"{clock.slash_datetime_taipei(row.expires_at)} 到期，平台支援人員不能再查看公司資料。\n",
     )
 
 

@@ -81,11 +81,6 @@ def send(
     return True
 
 
-def _day(value: datetime) -> str:
-    """台北日期，例如 2026/12/04。"""
-    return value.astimezone(clock.TAIPEI).strftime("%Y/%m/%d")
-
-
 def _key(value: datetime) -> str:
     return value.astimezone(clock.TAIPEI).date().isoformat()
 
@@ -99,7 +94,7 @@ def due(row: SubscriptionRow, company: str, now: datetime) -> list[Reminder]:
     out: list[Reminder] = []
     if row.status == TRIALING and row.trial_ends_at is not None:
         left = days_until(row.trial_ends_at, now)
-        ends = _day(row.trial_ends_at)
+        ends = clock.slash_date(row.trial_ends_at)
         # 排程漏跑時補寄（去重鍵不變，最多寄一次）；同時符合時只寄較緊急的一封
         for low, high, kind in ((1, 1, TRIAL_1D), (2, 7, TRIAL_7D)):
             if low <= left <= high:
@@ -126,7 +121,8 @@ def due(row: SubscriptionRow, company: str, now: datetime) -> list[Reminder]:
                     f"帳單逾期，{grace_left} 天後轉為唯讀",
                     body(
                         company,
-                        f"的訂閱帳單尚未付款，{_day(row.grace_ends_at)} 起只能查詢與匯出。"
+                        f"的訂閱帳單尚未付款，{clock.slash_date(row.grace_ends_at)} "
+                        "起只能查詢與匯出。"
                         f"{NEXT_STEP}查看帳單與繳費方式。",
                     ),
                 )
@@ -176,7 +172,8 @@ def _read_only(row: SubscriptionRow, company: str, now: datetime) -> list[Remind
                 f"公司資料將在 {left} 天後刪除",
                 body(
                     company,
-                    f"的資料將在 {_day(purge)} 刪除，刪除後無法復原。請先下載完整資料匯出包；"
+                    f"的資料將在 {clock.slash_date(purge)} 刪除，刪除後無法復原。"
+                    "請先下載完整資料匯出包；"
                     f"要繼續使用，{NEXT_STEP}選擇方案。",
                 ),
             )
@@ -191,7 +188,7 @@ def _read_only(row: SubscriptionRow, company: str, now: datetime) -> list[Remind
                     "公司資料保留中，請記得下載完整資料",
                     body(
                         company,
-                        f"目前只能查詢與匯出，資料將保留到 {_day(purge)}，之後會刪除。"
+                        f"目前只能查詢與匯出，資料將保留到 {clock.slash_date(purge)}，之後會刪除。"
                         f"請先下載完整資料匯出包；要繼續使用，{NEXT_STEP}選擇方案。",
                     ),
                 )

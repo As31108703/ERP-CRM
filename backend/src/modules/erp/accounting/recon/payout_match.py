@@ -38,6 +38,7 @@ from typing import Any
 from sqlalchemy import delete, func, select
 from sqlmodel import Session
 
+from src.core import clock
 from src.core.problem import Problem
 from src.modules.erp.accounting import settings as acc_settings
 from src.modules.erp.accounting.arap import common as arap_common
@@ -67,7 +68,7 @@ from src.modules.erp.accounting.voucher import corrections, messages, open_items
 from src.modules.erp.accounting.voucher import periods as gl_periods
 from src.modules.erp.accounting.voucher import service as voucher_service
 from src.modules.erp.accounting.voucher.entity import OpenItemRow
-from src.modules.erp.accounting.voucher.messages import slash_date, yuan
+from src.modules.erp.accounting.voucher.messages import yuan
 from src.modules.erp.accounting.voucher.service import LineIn, VoucherIn
 from src.modules.erp.sales.channel_entity import ChannelAccountRow
 from src.platform.context import CommandContext
@@ -798,7 +799,7 @@ def rule_statement_key(
         same = line.amount == row.net_amount
         reason = (
             f"摘要或備註寫了撥款編號 {row.statement_key}（{channel.display_name} "
-            f"{slash_date(row.period_from)}～{slash_date(row.period_to)}，淨額 "
+            f"{clock.slash_date(row.period_from)}～{clock.slash_date(row.period_to)}，淨額 "
             f"{yuan(row.net_amount)} 元）"
         )
         reason += "，金額相同" if same else "；金額和撥款淨額不同，請確認是不是分批提領"
@@ -875,8 +876,8 @@ def _clear(
     voucher = bank_resolve.post_line_voucher(
         ctx,
         line,
-        f"平台撥款：{channel.display_name}撥入{bank.display_name} {slash_date(line.txn_date)} "
-        f"{yuan(amount)} 元，沖掉「{clearing.name}」",
+        f"平台撥款：{channel.display_name}撥入{bank.display_name} "
+        f"{clock.slash_date(line.txn_date)} {yuan(amount)} 元，沖掉「{clearing.name}」",
         [
             LineIn(account_id=bank.account_id, debit=amount, memo=memo),
             LineIn(account_id=clearing.id, credit=amount, memo=memo),

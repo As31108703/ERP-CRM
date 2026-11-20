@@ -39,6 +39,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlmodel import Session, col
 
+from src.core import clock
 from src.core.money import INT_MAX
 from src.core.problem import Problem
 from src.core.twd import round_half_up
@@ -80,10 +81,6 @@ VOID_REASON = "搬遷重匯"
 VOID_ACTION = "migration.void_opening_batch"
 # 批次結果（`imp_batch.result`）裡的作廢時間
 VOIDED_AT = "voided_at"
-
-
-def _slash(day: date) -> str:
-    return day.strftime("%Y/%m/%d")
 
 
 def _main_warehouse(ctx: CommandContext) -> uuid.UUID | None:
@@ -148,9 +145,9 @@ def _lot_conflicts(
                 field="expiry_date",
                 item_code=item_code,
                 lot_no=lot,
-                value=_slash(expiry) if expiry else NO_EXPIRY,
+                value=clock.slash_date(expiry) if expiry else NO_EXPIRY,
                 source=LOT_EXPIRY_ROW.format(other_row=other_row),
-                kept=_slash(other) if other else NO_EXPIRY,
+                kept=clock.slash_date(other) if other else NO_EXPIRY,
                 hint=LOT_EXPIRY_ROW_HINT,
             )
 
@@ -228,11 +225,11 @@ def _precheck(
                             field="expiry_date",
                             item_code=code,
                             lot_no=lot,
-                            value=_slash(expiry),
+                            value=clock.slash_date(expiry),
                             source=LOT_EXPIRY_SYSTEM,
-                            kept=_slash(kept) if kept else NO_EXPIRY,
+                            kept=clock.slash_date(kept) if kept else NO_EXPIRY,
                             hint=LOT_EXPIRY_SYSTEM_HINT.format(
-                                kept=_slash(kept) if kept else NO_EXPIRY
+                                kept=clock.slash_date(kept) if kept else NO_EXPIRY
                             ),
                         )
                     expiry = kept if expiry is None else expiry
@@ -243,8 +240,8 @@ def _precheck(
                     r.row_no,
                     "expiry_past",
                     field="expiry_date",
-                    value=_slash(expiry),
-                    opening_date=_slash(day),
+                    value=clock.slash_date(expiry),
+                    opening_date=clock.slash_date(day),
                 )
         elif lot:
             checks.warning(r.row_no, "lot_not_tracked", field="lot_no", value=lot, item_code=code)

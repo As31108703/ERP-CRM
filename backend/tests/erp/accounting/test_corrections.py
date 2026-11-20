@@ -217,7 +217,7 @@ def test_reverse_into_first_open_month(acc_owner: AccUser, prod_engine: Engine):
     acc_owner.lock_period("202610", at=None)
     doc = acc_owner.voucher(original)
     reverse = next(a for a in doc["secondary_actions"] if a["verb"] == "reverse")
-    assert "10 月已經結帳" in reverse["hint"] and "2026/11/1" in reverse["hint"]
+    assert "10 月已經結帳" in reverse["hint"] and "2026/11/01" in reverse["hint"]
     # 指定鎖定月份的日期：409 period_locked
     res = acc_owner.post(
         f"{VOUCHERS}/{original}/reverse",

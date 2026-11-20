@@ -48,7 +48,7 @@ def consumers_out(db: Session, now: datetime) -> list[dict[str, Any]]:
 
 
 def _taipei(at: datetime | None) -> str:
-    return at.astimezone(clock.TAIPEI).strftime("%Y/%m/%d %H:%M") if at is not None else "沒有"
+    return clock.slash_datetime_taipei(at) if at is not None else "沒有"
 
 
 def _checks_text(checks: list[dict[str, Any]]) -> str:

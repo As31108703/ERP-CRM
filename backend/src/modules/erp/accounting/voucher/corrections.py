@@ -30,6 +30,7 @@ from typing import Any
 from sqlalchemy import func, select, text
 from sqlmodel import Session
 
+from src.core import clock
 from src.core.problem import Problem
 from src.modules.erp.accounting.voucher import messages, open_items, periods, service
 from src.modules.erp.accounting.voucher.entity import VoucherRow
@@ -178,7 +179,7 @@ def _opening_reversal_date(
         raise Problem(
             422,
             "payload_invalid",
-            f"開帳傳票只能在開帳日（{messages.slash_date(original.voucher_date)}）沖回",
+            f"開帳傳票只能在開帳日（{clock.slash_date(original.voucher_date)}）沖回",
         )
     row = periods.locked_row(ctx.db, original.company_id, original.period)
     if row is not None:
@@ -241,9 +242,7 @@ def _reverse(
     }
     v = VoucherIn(
         voucher_date=when,
-        summary=(
-            f"沖回 {original.doc_no}（{messages.slash_date(original.voucher_date)}）：{reason}"
-        ),
+        summary=(f"沖回 {original.doc_no}（{clock.slash_date(original.voucher_date)}）：{reason}"),
         lines=[
             LineIn(
                 account_id=line.account_id,

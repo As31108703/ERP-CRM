@@ -364,10 +364,6 @@ def refresh_invoice_no(db: Session, row: BillRow) -> None:
 # --- 輸出 ------------------------------------------------------------------------------
 
 
-def _day(value: date) -> str:
-    return value.strftime("%Y/%m/%d")
-
-
 def last_day(row: BillRow) -> date:
     """期間的最後一天（`period_end` 不含）。"""
     return row.period_end - timedelta(days=1)
@@ -417,10 +413,10 @@ def mail_text(bill: BillRow, plan_name: str, company: str, settings: Settings) -
     )
     text_ = (
         f"的訂閱費帳單已開立。\n\n"
-        f"期間：{_day(bill.period_start)} 至 {_day(last_day(bill))}\n"
+        f"期間：{clock.slash_date(bill.period_start)} 至 {clock.slash_date(last_day(bill))}\n"
         f"{items}\n"
         f"未稅 {bill.amount_net:,} 元，營業稅 {bill.tax:,} 元，合計 {bill.total:,} 元\n"
-        f"繳費期限：{_day(bill.due_date)}\n"
+        f"繳費期限：{clock.slash_date(bill.due_date)}\n"
         f"繳費方式：{pay}\n\n"
         f"電子發票開立後可以在『方案與帳單』下載。{mails.NEXT_STEP}查看帳單"
     )
