@@ -20,6 +20,7 @@ from src.platform.fileimport import reader
 # fixture：雲端版正式模式的 app 與 owner
 from tests.erp.conftest import erp_app, owner  # noqa: F401
 from tests.erp.helpers import ErpUser, add_member
+from tests.launch.test_migration_opening import _engage_bookkeeper
 from tests.prod_helpers import error
 
 STATUS = "/api/v1/migration/status"
@@ -203,10 +204,15 @@ def test_status_and_opening_date(erp_app: TestClient, prod_engine: Engine, owner
         "label": "商品",
         "order": "2",
         "status": "todo",
+        "status_label": "還沒做",
         "batches": [],
         "skipped": False,
         "requires_module": None,
+        "requires_module_label": None,
+        "writable": True,
+        "reason": None,
     }
+    assert status["opening_date_reason"] is None
     today = clock.utcnow().astimezone(clock.TAIPEI).date()
     nxt = _next_month(today)
     res = owner.post(
@@ -347,10 +353,64 @@ def test_status_and_info_tell_the_wizard(owner: ErpUser):  # noqa: F811
     owner.ready()
     steps = {s["key"]: s for s in owner.ok(owner.get(STATUS))["steps"]}
     assert steps["migration.account_balance"]["requires_module"] == "accounting"
+    # 模組名稱取自模組自己宣告的 ModuleSpec.label
+    assert steps["migration.account_balance"]["requires_module_label"] == "會計"
     assert steps["migration.member"]["requires_module"] == "retail"
+    assert steps["migration.member"]["requires_module_label"] == "零售"
     assert steps["migration.item"]["requires_module"] is None
+    assert steps["migration.item"]["requires_module_label"] is None
     assert steps["reconcile"]["requires_module"] is None
+    assert all(s["writable"] and s["reason"] is None for s in steps.values())
     info = owner.ok(owner.get(f"/api/v1/imports/{ITEM_KIND}/info"))
     assert info["params_editable"] is True
     info = owner.ok(owner.get("/api/v1/imports/migration.opening_stock/info"))
     assert info["params_editable"] is False
+
+
+def _step_access(user: ErpUser) -> dict[str, tuple[bool, str | None]]:
+    return {s["key"]: (s["writable"], s["reason"]) for s in user.ok(user.get(STATUS))["steps"]}
+
+
+def test_step_access_for_warehouse_user(
+    erp_app: TestClient,  # noqa: F811
+    prod_engine: Engine,
+    owner: ErpUser,  # noqa: F811
+):
+    """倉管只能做期初庫存；其他步驟不能寫，並說明要找誰（依權限表推得的角色名稱）。"""
+    company = owner.ready()
+    keeper = ErpUser(erp_app.app, prod_engine, "keeper@example.com")
+    add_member(prod_engine, keeper, company, "warehouse")
+    access = _step_access(keeper)
+    assert access["migration.opening_stock"] == (True, None)
+    assert access["migration.item"] == (False, "你的角色不能做這一步，請找老闆或會計")
+    assert access["migration.receivable"] == (
+        False,
+        "你的角色不能做這一步，請找老闆或會計或記帳士",
+    )
+    assert access["complete"] == (False, "你的角色不能做這一步，請找老闆或會計")
+    status = keeper.ok(keeper.get(STATUS))
+    assert status["opening_date_reason"] == "你的角色不能做這一步，請找老闆或會計"
+
+
+def test_step_access_for_bookkeeper(
+    erp_app: TestClient,  # noqa: F811
+    prod_engine: Engine,
+    owner: ErpUser,  # noqa: F811
+):
+    """委任的記帳士能做應收應付與科目餘額，不能做主檔與期初庫存。"""
+    company = owner.ready()
+    keeper = ErpUser(erp_app.app, prod_engine, "bookkeeper@example.com")
+    _engage_bookkeeper(prod_engine, company, keeper)
+    access = _step_access(keeper)
+    for kind in ("migration.receivable", "migration.payable", "migration.account_balance"):
+        assert access[kind] == (True, None)
+    assert access["reconcile"] == (True, None)
+    assert access["migration.customer"] == (False, "你的角色不能做這一步，請找老闆或會計")
+    assert access["migration.opening_stock"] == (
+        False,
+        "你的角色不能做這一步，請找老闆或會計或倉管",
+    )
+    assert access["complete"][0] is False
+    # 被擋的步驟照樣由後端拒絕（畫面只是先說明）
+    res = keeper.post(SKIP, {"kind": "migration.customer"})
+    assert error(res) == (403, "permission_denied")

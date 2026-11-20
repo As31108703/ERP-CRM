@@ -5,6 +5,7 @@ import { downloadFile } from "../../../lib/download";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import ItemForm from "../../inventory/production/ItemForm.vue";
 import { erpErrorMessage, staleAfter } from "./errors";
+import { importPoll } from "./importPoll";
 import { problemText } from "./importProblems";
 import "./erp.css";
 
@@ -56,8 +57,6 @@ export interface Batch {
 }
 
 const API = "/api/v1/imports";
-/** 背景寫入時重新讀取批次的間隔。 */
-const POLL_MS = 2000;
 const MAX_BYTES = 20 * 1024 * 1024;
 const LIST_CAP = 50;
 const store = useWorkspaceStore();
@@ -105,7 +104,13 @@ const fields = computed<ImportField[]>(() => batch.value?.fields ?? []);
 const fieldOf = (key: string): ImportField | undefined => fields.value.find((f) => f.key === key);
 const fieldLabel = (key: string): string => fieldOf(key)?.label ?? "欄位";
 const mapping = computed(() => batch.value?.status === "needs_mapping" || remap.value);
-const importable = computed(() => (batch.value ? batch.value.summary.ok + batch.value.summary.warning : 0));
+/** 選了「用檔案內容更新」：已存在的列這次會更新，算在可以匯入的列裡。 */
+const updating = computed(() => policyShown.value && policy.value === "update");
+const importable = computed(() => {
+  const b = batch.value;
+  if (!b) return 0;
+  return b.summary.ok + b.summary.warning + (updating.value ? b.summary.existing : 0);
+});
 const problems = computed(() => (batch.value ? batch.value.rows.filter((r) => r.level === "error" && !r.skipped) : []));
 const warnings = computed(() => (batch.value ? batch.value.rows.filter((r) => r.level === "warning" && !r.skipped) : []));
 const skippedRows = computed(() => (batch.value ? batch.value.rows.filter((r) => r.skipped) : []));
@@ -296,11 +301,11 @@ function stopPoll(): void {
   if (pollTimer !== null) clearTimeout(pollTimer);
   pollTimer = null;
 }
-/** 批次寫入中時，過 `POLL_MS` 再讀一次（讀到完成就通知頁面）。 */
+/** 批次寫入中時，過 `importPoll.intervalMs`（2 秒）再讀一次（讀到完成就通知頁面）。 */
 function schedulePoll(): void {
   stopPoll();
   if (disposed || batch.value?.status !== "committing") return;
-  pollTimer = setTimeout(() => void poll(), POLL_MS);
+  pollTimer = setTimeout(() => void poll(), importPoll.intervalMs);
 }
 async function poll(): Promise<void> {
   pollTimer = null;
@@ -308,10 +313,12 @@ async function poll(): Promise<void> {
   if (!b || disposed) return;
   try {
     await load(b.id);
+    // 讀到了就清掉之前一時讀不到的錯誤
+    error.value = "";
   } catch (err) {
     error.value = erpErrorMessage(err);
     // 網路或伺服器一時讀不到就稍後再試；批次不見了（4xx）就停
-    if (!staleAfter(err)) pollTimer = setTimeout(() => void poll(), POLL_MS);
+    if (!staleAfter(err)) pollTimer = setTimeout(() => void poll(), importPoll.intervalMs);
     return;
   }
   if (batch.value?.status === "committed") emit("done", batch.value);
@@ -462,7 +469,9 @@ const committed = computed(() => batch.value?.status === "committed");
       <section v-else-if="!committed" class="ppage__section" data-testid="import-review">
         <h2 class="ppage__section-title">第 3 步：檢查結果</h2>
         <p class="import-summary" data-testid="import-summary">可以匯入 {{ importable }} 列、有問題 {{ batch.summary.error }} 列</p>
-        <p v-if="batch.summary.existing" class="ppage__meta" data-testid="import-existing">另有 {{ batch.summary.existing }} 列之前已經匯入過，這次會自動略過。</p>
+        <p v-if="batch.summary.existing" class="ppage__meta" data-testid="import-existing">
+          {{ updating ? `其中 ${batch.summary.existing} 列之前已經匯入過，這次會用檔案內容更新。` : `另有 ${batch.summary.existing} 列之前已經匯入過，這次會自動略過。` }}
+        </p>
         <p v-if="batch.counts.skipped" class="ppage__meta">已略過 {{ batch.counts.skipped }} 列。</p>
         <p v-for="n in notices" :key="n" class="erp-void" role="status" data-testid="import-file-notice">{{ n }}</p>
         <fieldset v-if="policyShown" class="import-policy" data-testid="import-policy">
@@ -530,12 +539,12 @@ const committed = computed(() => batch.value?.status === "committed");
           <button type="button" class="btn btn--primary" :disabled="store.busy || batch.summary.error > 0 || importable === 0" data-testid="import-confirm" @click="confirm">確認匯入</button>
           <button type="button" class="btn btn--ghost" :disabled="store.busy" data-testid="import-remap" @click="remap = true">重新設定欄位</button>
         </div>
-        <p v-if="batch.summary.error > 0" class="ppage__meta">還有 {{ batch.summary.error }} 列有問題，修正或略過之後才能確認匯入。</p>
+        <p v-if="batch.summary.error > 0" class="ppage__meta" data-testid="import-confirm-blocked">還有 {{ batch.summary.error }} 列有問題，{{ partialAllowed ? "修正或略過之後" : "修正檔案後重新上傳" }}才能確認匯入。</p>
       </section>
 
       <section v-else class="ppage__section" data-testid="import-done">
         <h2 class="ppage__section-title">已匯入完成</h2>
-        <p>這份檔案已經匯入，共 {{ importable + batch.summary.existing }} 列。</p>
+        <p>這份檔案已經匯入，共 {{ batch.summary.ok + batch.summary.warning + batch.summary.existing }} 列。</p>
       </section>
     </template>
   </div>

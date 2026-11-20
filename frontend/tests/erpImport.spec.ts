@@ -4,6 +4,7 @@ import { err } from "./erpDocHarness";
 import { batchOut, health, installXhr, json, retailBase, uploadFile } from "./erpRetailHarness";
 import { GENERIC_PROBLEM, problemText } from "../src/modules/shared/production/importProblems";
 import { migBase, migStatus, PAGE as MIG_PAGE } from "./migrationHarness";
+import { importPoll } from "../src/modules/shared/production/importPoll";
 
 beforeEach(() => {
   resetClient();
@@ -280,6 +281,28 @@ describe("import wizard for migration", () => {
     expect(bodyOf(calls[0])).toEqual({ params: { existing_policy: "update" } });
   });
 
+  it("update policy counts existing rows as importable", async () => {
+    // 檔案每一列都已存在：選「用檔案內容更新」時可以確認，說明改成會更新（不是略過）
+    let policy = "skip";
+    const { wrapper } = await openUpload("migration.item", {
+      "/api/v1/imports/migration.item/info": info(true),
+      "/api/v1/imports/batches/b1": () => json(200, migBatch("migration.item", { params: { existing_policy: policy }, summary: { ok: 0, warning: 0, error: 0, existing: 3 } })),
+      "POST /api/v1/imports/batches/b1/params": () => {
+        policy = "update";
+        return json(200, { result: "b1" });
+      },
+    });
+    await uploadFile(wrapper, "b1", "items.csv");
+    await settle();
+    expect(wrapper.get("[data-testid=import-existing]").text()).toContain("這次會自動略過");
+    expect((wrapper.get("[data-testid=import-confirm]").element as HTMLButtonElement).disabled).toBe(true);
+    await wrapper.get("[data-testid=import-policy-update]").setValue(true);
+    await settle();
+    expect(wrapper.get("[data-testid=import-summary]").text()).toBe("可以匯入 3 列、有問題 0 列");
+    expect(wrapper.get("[data-testid=import-existing]").text()).toContain("這次會用檔案內容更新");
+    expect((wrapper.get("[data-testid=import-confirm]").element as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it("policy is hidden when the kind cannot update existing data", async () => {
     const { wrapper } = await openUpload("migration.opening_stock", { "/api/v1/imports/migration.opening_stock/info": info(false) });
     expect(wrapper.find("[data-testid=import-policy]").exists()).toBe(false);
@@ -371,5 +394,87 @@ describe("import wizard for migration", () => {
     await settle();
     expect(wrapper.find("[data-testid=import-pick]").exists()).toBe(false);
     expect(wrapper.get("[data-testid=import-failed-message]").text()).toBe("背景寫入中斷了");
+  });
+});
+
+describe("import wizard background polling", () => {
+  const before = importPoll.intervalMs;
+  beforeEach(() => {
+    importPoll.intervalMs = 30;
+  });
+  afterEach(() => {
+    importPoll.intervalMs = before;
+  });
+
+  /** 打開一個寫入中的批次（從步驟的批次清單），批次的回應由 `batch` 決定。 */
+  async function resumeCommitting(batch: () => Response) {
+    let statusGets = 0;
+    const fetchMock = stubApi(
+      migBase({
+        "/api/v1/migration/status": () => {
+          statusGets += 1;
+          return json(200, migStatus({ row_version: 2 }, { "migration.opening_stock": { batches: [{ id: "b1", status: "committing", rows: 3, committed_at: null, voided: false }] } }));
+        },
+        "/api/v1/imports/migration.opening_stock/info": info(false),
+        "/api/v1/imports/batches/b1": batch,
+      }),
+    );
+    const { wrapper } = await mountApp(MIG_PAGE);
+    await wrapper.get("[data-testid=mig-step-migration\\.opening_stock]").trigger("click");
+    await settle();
+    await wrapper.get("[data-testid=mig-batch-open-b1]").trigger("click");
+    await settle();
+    const gets = () => fetchMock.mock.calls.filter((c) => c[0] === "/api/v1/imports/batches/b1").length;
+    return { wrapper, gets, statusGets: () => statusGets };
+  }
+  const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  it("success emits done and the step list reloads", async () => {
+    let n = 0;
+    const { wrapper, statusGets } = await resumeCommitting(() => {
+      n += 1;
+      return json(200, migBatch("migration.opening_stock", { status: n < 3 ? "committing" : "committed" }));
+    });
+    const before = statusGets();
+    await waitFor(() => wrapper.find("[data-testid=import-done]").exists());
+    expect(wrapper.find("[data-testid=import-done]").exists()).toBe(true);
+    await waitFor(() => statusGets() > before);
+    expect(statusGets()).toBeGreaterThan(before);
+  });
+
+  it("unmount stops polling", async () => {
+    const { wrapper, gets } = await resumeCommitting(() => json(200, migBatch("migration.opening_stock", { status: "committing" })));
+    await wrapper.get("[data-testid=mig-wizard-close]").trigger("click");
+    await settle();
+    const count = gets();
+    await pause(150);
+    await settle();
+    expect(gets()).toBe(count);
+  });
+
+  it("a 4xx stops polling and keeps the message", async () => {
+    let n = 0;
+    const { wrapper, gets } = await resumeCommitting(() => {
+      n += 1;
+      return n === 1 ? json(200, migBatch("migration.opening_stock", { status: "committing" })) : json(404, { error: { code: "import_batch_missing", message: "找不到這批資料（後端）" } });
+    });
+    await waitFor(() => wrapper.find("[data-testid=import-error]").exists());
+    expect(wrapper.get("[data-testid=import-error]").text()).toBe("找不到這批資料（後端）");
+    const count = gets();
+    await pause(150);
+    await settle();
+    expect(gets()).toBe(count);
+  });
+
+  it("a transient error is cleared once polling recovers", async () => {
+    let n = 0;
+    const { wrapper } = await resumeCommitting(() => {
+      n += 1;
+      if (n === 2) return json(503, { error: { code: "unavailable", message: "暫時讀不到（後端）" } });
+      return json(200, migBatch("migration.opening_stock", { status: n < 4 ? "committing" : "committed" }));
+    });
+    await waitFor(() => wrapper.find("[data-testid=import-done]").exists());
+    expect(n).toBeGreaterThanOrEqual(4);
+    expect(wrapper.find("[data-testid=import-error]").exists()).toBe(false);
   });
 });

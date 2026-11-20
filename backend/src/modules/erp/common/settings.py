@@ -55,6 +55,16 @@ def opening_date(db: Session, company_id: uuid.UUID | str) -> date:
     return row.opening_date
 
 
+def opening_date_locked() -> Problem:
+    """已有過帳單據或傳票時不能改開帳日（409；搬遷精靈的狀態也以這句說明鎖住的原因）。"""
+    return Problem(
+        409,
+        "opening_date_locked",
+        "已經有過帳的單據或傳票，開帳日不能再改，否則已經記的帳會落在開帳日之前。"
+        "開帳日之前的交易請以期初餘額表示",
+    )
+
+
 def opening_date_invalid() -> Problem:
     return Problem(422, "opening_date_invalid", "開帳日必須是某個月的 1 號，例如 2027-01-01")
 
@@ -89,12 +99,7 @@ def set_opening_date(ctx: CommandContext, opening_date: date, expect_version: in
     company = ctx.require_workspace()
     row = locked_setting(ctx, expect_version)
     if docs.has_posted_docs(ctx.db, company.id):
-        raise Problem(
-            409,
-            "opening_date_locked",
-            "已經有過帳的單據或傳票，開帳日不能再改，否則已經記的帳會落在開帳日之前。"
-            "開帳日之前的交易請以期初餘額表示",
-        )
+        raise opening_date_locked()
     row.opening_date = opening_date
     row.row_version += 1
     row.updated_at = ctx.now

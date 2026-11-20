@@ -47,11 +47,14 @@ describe("migration wizard", () => {
       "核對",
       "完成開帳",
     ]);
-    expect(wrapper.get("[data-testid=mig-step-opening-date]").text()).toContain("完成");
-    expect(wrapper.get("[data-testid=mig-step-migration\\.warehouse]").text()).toContain("完成");
-    expect(wrapper.get("[data-testid=mig-step-migration\\.item]").text()).toContain("已略過");
-    expect(wrapper.get("[data-testid=mig-step-migration\\.customer]").text()).toContain("還沒做");
-    expect(wrapper.get("[data-testid=mig-step-migration\\.receivable]").text()).toContain("還沒開放");
+    // 第 1 步的狀態燈顯示目前的開帳日；其他步驟的狀態名稱照登後端的 status_label
+    const opening = wrapper.get("[data-testid=mig-step-opening-date]");
+    expect(opening.text()).toContain("2026/12/1");
+    expect(opening.find(".signal--ok").exists()).toBe(true);
+    expect(wrapper.get("[data-testid=mig-step-migration\\.warehouse]").text()).toContain("完成（後端）");
+    expect(wrapper.get("[data-testid=mig-step-migration\\.item]").text()).toContain("已略過（後端）");
+    expect(wrapper.get("[data-testid=mig-step-migration\\.customer]").text()).toContain("還沒做（後端）");
+    expect(wrapper.get("[data-testid=mig-step-migration\\.receivable]").text()).toContain("還沒開放（後端）");
 
     // 略過的步驟可以取消略過
     await wrapper.get("[data-testid=mig-step-migration\\.item]").trigger("click");
@@ -74,10 +77,10 @@ describe("migration wizard", () => {
     await wrapper.get("[data-testid=mig-step-migration\\.opening_stock]").trigger("click");
     await settle();
     expect(wrapper.get("[data-testid=mig-note-opening-stock]").text()).toBe("開帳前請把工單結案；期初庫存只填原料、半成品、成品。");
-    expect(wrapper.get("[data-testid=mig-batch-bs]").text()).toContain("已作廢");
+    expect(wrapper.get("[data-testid=mig-batch-bs]").text()).toContain("已作廢（後端）");
     expect(wrapper.find("[data-testid=mig-batch-void-bs]").exists()).toBe(false);
     const failed = wrapper.get("[data-testid=mig-batch-bf]");
-    expect(failed.text()).toContain("寫入失敗");
+    expect(failed.text()).toContain("寫入失敗（後端）");
     expect(failed.find(".signal--warn").exists()).toBe(true);
   });
 
@@ -98,7 +101,7 @@ describe("migration wizard", () => {
     await wrapper.get("[data-testid=mig-skip-migration\\.warehouse]").trigger("click");
     await settle();
     expect(bodyOf(callsTo(fetchMock, "/api/v1/migration/skip")[0])).toEqual({ kind: "migration.warehouse" });
-    expect(wrapper.get("[data-testid=mig-step-migration\\.warehouse]").text()).toContain("已略過");
+    expect(wrapper.get("[data-testid=mig-step-migration\\.warehouse]").text()).toContain("已略過（後端）");
   });
 
   it("opening date defaults to next month first", async () => {
@@ -120,11 +123,12 @@ describe("migration wizard", () => {
   });
 
   it("opening date locked shows the reason and no form", async () => {
-    stubApi(migBase({ "/api/v1/migration/status": migStatus({ opening_date_locked: true, row_version: 2 }) }));
+    // 原因是後端的句子（前端不另存）
+    stubApi(migBase({ "/api/v1/migration/status": migStatus({ opening_date_locked: true, opening_date_reason: "開帳日鎖住了（後端）", row_version: 2 }) }));
     const { wrapper } = await mountApp(PAGE);
     await wrapper.get("[data-testid=mig-step-opening-date]").trigger("click");
     await settle();
-    expect(wrapper.get("[data-testid=mig-opening-locked]").text()).toContain("已經有過帳的單據或傳票");
+    expect(wrapper.get("[data-testid=mig-opening-reason]").text()).toBe("開帳日鎖住了（後端）");
     expect(wrapper.find("[data-testid=mig-opening-input]").exists()).toBe(false);
     expect(wrapper.get("[data-testid=mig-opening-current]").text()).toBe("目前的開帳日：2026/12/1");
   });
@@ -151,6 +155,7 @@ describe("migration wizard", () => {
     expect(ar).toContain("NT$ 120,000");
     expect(wrapper.get("[data-testid=mig-recon-stock]").text()).toContain("NT$ 12,345.50");
     expect(wrapper.get("[data-testid=mig-recon-ar_aging]").text()).toContain("未到期");
+    expect(wrapper.find("[data-testid=mig-recon-trial-balance] .signal--ok").exists()).toBe(true);
 
     recon = reconciliation();
     await wrapper.get("[data-testid=mig-recon-reload]").trigger("click");
@@ -213,6 +218,79 @@ describe("migration wizard", () => {
       ["去盤點", "/erp/inventory/counts"],
       ["新增調整傳票", "/erp/accounting/vouchers/new"],
     ]);
+  });
+
+  it("steps the role cannot do are disabled with the backend reason", async () => {
+    const REASON = "你的角色不能做這一步，請找老闆或會計（後端）";
+    stubApi(
+      migBase({
+        "/api/v1/migration/status": migStatus({ row_version: 2, opening_date_reason: REASON }, {
+          "migration.customer": { writable: false, reason: REASON, batches: [{ id: "bc", status: "checked", rows: 2, committed_at: null, voided: false }] },
+          "migration.opening_stock": { writable: true },
+          complete: { writable: false, reason: REASON },
+        }),
+      }),
+    );
+    const { wrapper } = await mountApp(PAGE);
+    await wrapper.get("[data-testid=mig-step-migration\\.customer]").trigger("click");
+    await settle();
+    expect((wrapper.get("[data-testid=mig-upload-migration\\.customer]").element as HTMLButtonElement).disabled).toBe(true);
+    expect((wrapper.get("[data-testid=mig-skip-migration\\.customer]").element as HTMLButtonElement).disabled).toBe(true);
+    expect(wrapper.get("[data-testid=mig-reason-migration\\.customer]").text()).toBe(REASON);
+    // 下載範本是讀取，照樣可以；不能寫的人也不能打開批次繼續處理
+    expect((wrapper.get("[data-testid=mig-template-migration\\.customer]").element as HTMLButtonElement).disabled).toBe(false);
+    expect(wrapper.find("[data-testid=mig-batch-open-bc]").exists()).toBe(false);
+    await wrapper.get("[data-testid=mig-step-migration\\.opening_stock]").trigger("click");
+    await settle();
+    expect((wrapper.get("[data-testid=mig-upload-migration\\.opening_stock]").element as HTMLButtonElement).disabled).toBe(false);
+    expect(wrapper.find("[data-testid=mig-reason-migration\\.opening_stock]").exists()).toBe(false);
+    // 開帳日與完成開帳也照後端的原因
+    await wrapper.get("[data-testid=mig-step-opening-date]").trigger("click");
+    await settle();
+    expect(wrapper.get("[data-testid=mig-opening-reason]").text()).toBe(REASON);
+    expect((wrapper.get("[data-testid=mig-opening-save]").element as HTMLButtonElement).disabled).toBe(true);
+    await wrapper.get("[data-testid=mig-step-complete]").trigger("click");
+    await settle();
+    expect((wrapper.get("[data-testid=mig-complete-btn]").element as HTMLButtonElement).disabled).toBe(true);
+    expect(wrapper.get("[data-testid=mig-complete-reason]").text()).toBe(REASON);
+  });
+
+  it("locked step names the module from the backend", async () => {
+    stubApi(migBase({ "/api/v1/migration/status": migStatus({ row_version: 2 }) }));
+    const { wrapper } = await mountApp(PAGE);
+    await wrapper.get("[data-testid=mig-step-migration\\.supplier]").trigger("click");
+    await settle();
+    expect(wrapper.get("[data-testid=mig-locked-migration\\.member]").text()).toBe("零售模組完成後開放");
+    expect(wrapper.find("[data-testid=mig-upload-migration\\.member]").exists()).toBe(false);
+  });
+
+  it("after completion step 1 counts as set and batches cannot be reopened", async () => {
+    stubApi(
+      migBase({
+        "/api/v1/migration/status": migStatus(
+          { opening_status: "completed", completed_at: "2026-11-20T03:00:00Z", row_version: 1, opening_date: "2026-11-01" },
+          { "migration.warehouse": { status: "done", batches: [{ id: "bw", status: "checked", rows: 2, committed_at: null, voided: false }] } },
+        ),
+      }),
+    );
+    const { wrapper } = await mountApp(PAGE);
+    expect(wrapper.find("[data-testid=mig-step-opening-date] .signal--ok").exists()).toBe(true);
+    await wrapper.get("[data-testid=mig-step-opening-date]").trigger("click");
+    await settle();
+    // 已定的開帳日照登，不換成下個月 1 號
+    expect((wrapper.get("[data-testid=mig-opening-input]").element as HTMLInputElement).value).toBe("2026-11-01");
+    await wrapper.get("[data-testid=mig-step-migration\\.warehouse]").trigger("click");
+    await settle();
+    expect(wrapper.find("[data-testid=mig-batch-open-bw]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=mig-upload-migration\\.warehouse]").exists()).toBe(false);
+  });
+
+  it("picking a step moves focus to its panel", async () => {
+    stubApi(migBase({ "/api/v1/migration/status": migStatus({ row_version: 2 }) }));
+    const { wrapper } = await mountApp(PAGE);
+    await wrapper.get("[data-testid=mig-step-migration\\.warehouse]").trigger("click");
+    await settle();
+    expect(document.activeElement).toBe(wrapper.get("[data-testid=mig-panel]").element);
   });
 
   it("home shortcut and route need only migration:read", async () => {

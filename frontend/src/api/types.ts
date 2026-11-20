@@ -2580,6 +2580,8 @@ export type MigrationStepStatus = "todo" | "done" | "skipped" | "locked";
 export interface MigrationBatch {
   id: string;
   status: "needs_mapping" | "checked" | "committing" | "committed" | "failed" | string;
+  /** 狀態的白話名稱（後端；作廢的批次是「已作廢」）。 */
+  status_label?: string;
   rows: number;
   committed_at: string | null;
   voided: boolean;
@@ -2592,16 +2594,24 @@ export interface MigrationStep {
   /** 精靈順序（"2"、"2a"…；同一個數字是同一步，字母是附屬的種類）。 */
   order: string;
   status: MigrationStepStatus;
+  /** 狀態的白話名稱（後端）。 */
+  status_label?: string;
   batches: MigrationBatch[];
   skipped: boolean;
-  /** 這一步要啟用的模組（沒有限制時 null）。 */
+  /** 這一步要啟用的模組與它的名稱（沒有限制時 null）。 */
   requires_module?: string | null;
+  requires_module_label?: string | null;
+  /** 目前的人能不能做這一步（角色權限）；不能時 `reason` 說明要找誰。 */
+  writable?: boolean;
+  reason?: string | null;
 }
 
 /** `GET /api/v1/migration/status` */
 export interface MigrationStatus {
   opening_date: string;
   opening_date_locked: boolean;
+  /** 目前的人不能改開帳日時的說明（已有過帳單據、已完成開帳或角色沒有權限）；可以改時 null。 */
+  opening_date_reason?: string | null;
   opening_status: "not_started" | "in_progress" | "completed" | string;
   completed_at: string | null;
   accounting_enabled: boolean;

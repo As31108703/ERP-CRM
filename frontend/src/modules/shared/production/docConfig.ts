@@ -9,6 +9,8 @@ export interface HeaderField {
    */
   type: "text" | "date" | "textarea" | "checkbox" | "select" | "warehouse" | "supplier" | "customer" | "number" | "item" | "money" | "qty";
   options?: { value: string; label: string }[];
+  /** 下拉選項改取後端 `/erp/options` 的這一組（例如付款方式 `payment_terms`）；前端不另存名稱。 */
+  optionsFrom?: "payment_terms";
   required?: boolean;
   /** 建立後不能改（不放進修改的內容）。 */
   createOnly?: boolean;

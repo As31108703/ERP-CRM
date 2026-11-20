@@ -5,7 +5,7 @@ import { ApiError } from "../../../api/client";
 import type { MigrationReconciliation } from "../../../api/types";
 import { formatCents, formatTwd } from "../../../lib/twd";
 import { useWorkspaceStore } from "../../../stores/workspace";
-import { usePermissions } from "../../company/production";
+import StatusSignal from "../../../ui/StatusSignal.vue";
 import { erpErrorMessage } from "../../shared/production/errors";
 import { fetchReconciliation, MIGRATION_API } from "./migrationApi";
 
@@ -17,11 +17,11 @@ import { fetchReconciliation, MIGRATION_API } from "./migrationApi";
  * - `blockers`（紅，處理完才能按「下一步」）與 `warnings`（黃，只是提醒；寫入失敗的批次也在這裡）。
  * 句子都是後端寫好的，原樣顯示。會計啟用而開帳傳票還沒過帳時，可以在這裡過帳。
  */
-const props = defineProps<{ accountingEnabled: boolean; completed: boolean }>();
+/** `writable`／`reason`：後端的核對步驟是否可寫（過帳開帳傳票的權限）與不能時的說明。 */
+const props = defineProps<{ accountingEnabled: boolean; completed: boolean; writable: boolean; reason: string | null }>();
 const emit = defineEmits<{ next: []; changed: [] }>();
 
 const store = useWorkspaceStore();
-const { can } = usePermissions();
 const data = shallowRef<MigrationReconciliation | null>(null);
 const loadError = ref("");
 const error = ref("");
@@ -41,7 +41,7 @@ onMounted(() => void load());
 const blockers = computed(() => data.value?.blockers ?? []);
 const warnings = computed(() => data.value?.warnings ?? []);
 const clean = computed(() => data.value !== null && blockers.value.length === 0);
-const canPost = computed(() => props.accountingEnabled && !props.completed && can("migration:finance"));
+const postShown = computed(() => props.accountingEnabled && !props.completed);
 
 async function postOpening(): Promise<void> {
   if (store.busy) return;
@@ -93,6 +93,9 @@ defineExpose({ load });
           </li>
         </ul>
         <p class="ppage__meta" data-testid="mig-recon-totals">借方合計 {{ formatTwd(data.debit_total) }}、貸方合計 {{ formatTwd(data.credit_total) }}{{ data.balanced ? "，借貸平衡" : "" }}</p>
+        <p class="ppage__meta" data-testid="mig-recon-trial-balance">
+          <StatusSignal :tone="data.trial_balance_ok ? 'ok' : 'danger'" :label="data.trial_balance_ok ? '試算表平衡，統制科目與明細相符' : '試算表還沒平衡或統制科目與明細不符，請看上面紅色的事項'" />
+        </p>
       </template>
 
       <template v-if="data.stock_summary.length">
@@ -118,11 +121,12 @@ defineExpose({ load });
         </template>
       </template>
 
-      <div v-if="canPost" class="ppage__actions" data-testid="mig-recon-post">
+      <div v-if="postShown" class="ppage__actions" data-testid="mig-recon-post">
         <label v-if="offerSuspense" class="ppage__check"><input v-model="suspense" type="checkbox" data-testid="mig-recon-suspense" /> 差額先記到「期初待確認」，之後請記帳士調整</label>
-        <button type="button" class="btn" :disabled="store.busy" data-testid="mig-recon-post-btn" @click="postOpening">過帳開帳傳票</button>
+        <button type="button" class="btn" :disabled="store.busy || !writable" data-testid="mig-recon-post-btn" @click="postOpening">過帳開帳傳票</button>
         <RouterLink to="/erp/accounting/opening" class="btn btn--ghost btn--sm">打開期初餘額</RouterLink>
       </div>
+      <p v-if="postShown && !writable && reason" class="ppage__meta" data-testid="mig-recon-post-reason">{{ reason }}</p>
       <p v-if="error" class="ppage__error" role="alert" data-testid="mig-recon-error">{{ error }}</p>
     </template>
 

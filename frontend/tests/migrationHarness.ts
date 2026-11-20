@@ -11,7 +11,18 @@ export function migView(modules: string[] = MIG_MODS) {
 }
 
 export function step(key: string, label: string, order: string, over: Record<string, unknown> = {}) {
-  return { key, label, order, status: "todo", batches: [], skipped: false, requires_module: null, ...over };
+  return { key, label, order, status: "todo", batches: [] as Record<string, unknown>[], skipped: false, requires_module: null, requires_module_label: null, writable: true, reason: null, ...over };
+}
+
+/** 後端的狀態名稱（測試用的假名稱加「（後端）」，確認前端照登、不自己對照）。 */
+const STEP_LABELS: Record<string, string> = { todo: "還沒做（後端）", done: "完成（後端）", skipped: "已略過（後端）", locked: "還沒開放（後端）" };
+const BATCH_LABELS: Record<string, string> = { committed: "已匯入（後端）", committing: "匯入中（後端）", failed: "寫入失敗（後端）", checked: "已檢查（後端）", needs_mapping: "要設定欄位（後端）" };
+function labelled(s: ReturnType<typeof step>) {
+  return {
+    status_label: STEP_LABELS[String(s.status)],
+    ...s,
+    batches: s.batches.map((b) => ({ status_label: b.voided ? "已作廢（後端）" : BATCH_LABELS[String(b.status)], ...b })),
+  };
 }
 
 /** 後端 `GET /migration/status` 的形狀（步驟順序與後端 `fields.KINDS` 相同，標籤加「（後端）」以確認照登）。 */
@@ -22,18 +33,19 @@ export function migStatus(over: Record<string, unknown> = {}, steps: Record<stri
     step("migration.bundle_line", "組合商品組成", "2a"),
     step("migration.customer", "客戶", "3"),
     step("migration.supplier", "供應商", "4"),
-    step("migration.member", "會員", "4a", { requires_module: "retail", status: "locked" }),
+    step("migration.member", "會員", "4a", { requires_module: "retail", requires_module_label: "零售", status: "locked" }),
     step("migration.opening_stock", "期初庫存", "5"),
-    step("migration.receivable", "期初應收", "6", { requires_module: "accounting" }),
-    step("migration.payable", "期初應付", "7", { requires_module: "accounting" }),
-    step("migration.account", "新增科目", "8a", { requires_module: "accounting" }),
-    step("migration.account_balance", "科目期初餘額", "8", { requires_module: "accounting" }),
+    step("migration.receivable", "期初應收", "6", { requires_module: "accounting", requires_module_label: "會計" }),
+    step("migration.payable", "期初應付", "7", { requires_module: "accounting", requires_module_label: "會計" }),
+    step("migration.account", "新增科目", "8a", { requires_module: "accounting", requires_module_label: "會計" }),
+    step("migration.account_balance", "科目期初餘額", "8", { requires_module: "accounting", requires_module_label: "會計" }),
     step("reconcile", "核對", "9"),
     step("complete", "完成開帳", "10"),
-  ].map((s) => ({ ...s, ...(steps[s.key] ?? {}) }));
+  ].map((s) => labelled({ ...s, ...(steps[s.key] ?? {}) }));
   return {
     opening_date: "2026-12-01",
     opening_date_locked: false,
+    opening_date_reason: null,
     opening_status: "in_progress",
     completed_at: null,
     accounting_enabled: true,

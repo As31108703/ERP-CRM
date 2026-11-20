@@ -1,12 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, shallowRef, watch } from "vue";
+import { computed, nextTick, onMounted, ref, shallowRef, watch } from "vue";
 import { RouterLink } from "vue-router";
 import { ApiError } from "../../../api/client";
 import type { MigrationStatus } from "../../../api/types";
 import { formatDateTime } from "../../../lib/format";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import StatusSignal from "../../../ui/StatusSignal.vue";
-import { usePermissions } from "../../company/production";
 import { erpErrorMessage } from "../../shared/production/errors";
 import PageHead from "../../shared/PageHead.vue";
 import MigrationStep from "./MigrationStep.vue";
@@ -24,7 +23,6 @@ import { type SignalState, stepState } from "./stepState";
  * 這一頁的按鈕在唯讀期間不另外開放（不在唯讀允許清單，裁定 R-30），由後端回覆唯讀訊息。
  */
 const store = useWorkspaceStore();
-const { can } = usePermissions();
 
 const status = shallowRef<MigrationStatus | null>(null);
 const loadError = ref("");
@@ -44,8 +42,14 @@ onMounted(() => void load());
 
 const groups = computed<StepGroup[]>(() => groupSteps(status.value?.steps ?? []));
 const completed = computed(() => status.value?.opening_status === "completed");
-/** 開帳日從沒改過（設定的紀錄版本還是 1）而且還能改：預設下個月 1 號。 */
-const openingTouched = computed(() => (status.value ? status.value.row_version > 1 || status.value.opening_date_locked : false));
+/** 開帳日已經定了：改過（紀錄版本大於 1）、已有過帳單據而鎖住，或已經完成開帳。從沒定過時預設下個月 1 號。 */
+const openingTouched = computed(() => (status.value ? status.value.row_version > 1 || status.value.opening_date_locked || completed.value : false));
+/** 第 11 步（完成開帳）的後端步驟：角色能不能按完成與重新開帳（`writable`／`reason`）。 */
+const completeStep = computed(() => status.value?.steps.find((s) => s.key === COMPLETE) ?? null);
+const completeWritable = computed(() => completeStep.value?.writable !== false);
+const reconcileStep = computed(() => status.value?.steps.find((s) => s.key === RECONCILE) ?? null);
+/** 不能改開帳日的原因（後端的句子：已有過帳單據、已完成開帳或角色沒有權限）。 */
+const openingReason = computed(() => status.value?.opening_date_reason ?? null);
 
 /**
  * 一步的標題：主要種類的名稱，附屬的種類放在括號裡（例如「商品（含組合商品組成）」）；
@@ -65,7 +69,8 @@ interface Entry {
 }
 const entries = computed<Entry[]>(() => {
   if (!status.value) return [];
-  const first: Entry = { id: OPENING, n: 1, title: "設定開帳日", state: openingTouched.value ? { tone: "ok", label: "完成" } : { tone: "info", label: "還沒做" }, group: null };
+  // 第 1 步不是後端的步驟：狀態燈直接顯示目前的開帳日（定了是綠色）
+  const first: Entry = { id: OPENING, n: 1, title: "設定開帳日", state: { tone: openingTouched.value ? "ok" : "info", label: dateText(status.value.opening_date) }, group: null };
   return [first, ...groups.value.map((g, i) => ({ id: g.main.key, n: i + 2, title: groupTitle(g), state: stepState(g.main), group: g }))];
 });
 const current = computed<Entry | null>(() => entries.value.find((e) => e.id === selected.value) ?? null);
@@ -86,10 +91,6 @@ async function saveOpeningDate(): Promise<void> {
   const s = status.value;
   if (!s || store.busy) return;
   openingError.value = "";
-  if (!/^\d{4}-\d{2}-01$/.test(openingInput.value)) {
-    openingError.value = "開帳日要選某個月的 1 號，例如 2027-01-01。";
-    return;
-  }
   const res = await store.run("POST", MIGRATION_API.openingDate, { opening_date: openingInput.value }, { recordVersion: s.row_version, localError: true });
   if (res === null) {
     openingError.value = store.lastError ? erpErrorMessage(store.lastError) : store.error;
@@ -134,8 +135,16 @@ async function reopen(): Promise<void> {
   await load();
 }
 
-function select(id: string): void {
+/** 換到另一步：把焦點移到右邊的內容（窄螢幕的步驟清單在上面，同時捲過去）。 */
+const panel = ref<HTMLElement | null>(null);
+async function select(id: string): Promise<void> {
   selected.value = id;
+  await nextTick();
+  const el = panel.value;
+  if (!el) return;
+  const narrow = typeof window.matchMedia === "function" && window.matchMedia("(max-width: 759.98px)").matches;
+  el.focus({ preventScroll: !narrow });
+  if (narrow && typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "start" });
 }
 </script>
 
@@ -167,27 +176,35 @@ function select(id: string): void {
         </ol>
       </nav>
 
-      <div class="mig__panel">
+      <div ref="panel" class="mig__panel" tabindex="-1" data-testid="mig-panel">
         <!-- 第 1 步：開帳日 -->
         <section v-if="current?.id === OPENING" class="ppage__section" data-testid="mig-opening" aria-labelledby="mig-opening-title">
           <h2 id="mig-opening-title" class="ppage__section-title">第 1 步：設定開帳日</h2>
           <p class="ppage__lead">開帳日當天起的交易在新系統做；之前的交易留在舊系統，只把開帳日那天的餘額搬進來。開帳日要是某個月的 1 號。</p>
           <p class="ppage__meta" data-testid="mig-opening-current">目前的開帳日：{{ dateText(status.opening_date) }}</p>
-          <p v-if="status.opening_date_locked" class="erp-void" role="status" data-testid="mig-opening-locked">已經有過帳的單據或傳票，開帳日不能再改，否則已經記的帳會落在開帳日之前。</p>
-          <form v-else class="ppage__form" @submit.prevent="saveOpeningDate">
+          <p v-if="openingReason" class="erp-void" role="status" data-testid="mig-opening-reason">{{ openingReason }}</p>
+          <form v-if="!status.opening_date_locked" class="ppage__form" @submit.prevent="saveOpeningDate">
             <label class="field">
               <span class="field__label">開帳日</span>
-              <input v-model="openingInput" type="date" :disabled="completed || !can('migration:complete')" data-testid="mig-opening-input" />
+              <input v-model="openingInput" type="date" :disabled="openingReason !== null" data-testid="mig-opening-input" />
             </label>
             <div class="ppage__actions">
-              <button type="submit" class="btn btn--primary" :disabled="store.busy || completed || !can('migration:complete')" data-testid="mig-opening-save">設定開帳日</button>
+              <button type="submit" class="btn btn--primary" :disabled="store.busy || openingReason !== null" data-testid="mig-opening-save">設定開帳日</button>
             </div>
           </form>
           <p v-if="openingError" class="ppage__error" role="alert" data-testid="mig-opening-error">{{ openingError }}</p>
         </section>
 
         <!-- 第 10 步：核對 -->
-        <ReconcilePanel v-else-if="current?.id === RECONCILE" :accounting-enabled="status.accounting_enabled" :completed="completed" @changed="load" @next="select(COMPLETE)" />
+        <ReconcilePanel
+          v-else-if="current?.id === RECONCILE"
+          :accounting-enabled="status.accounting_enabled"
+          :completed="completed"
+          :writable="reconcileStep?.writable !== false"
+          :reason="reconcileStep?.reason ?? null"
+          @changed="load"
+          @next="select(COMPLETE)"
+        />
 
         <!-- 第 11 步：完成開帳 -->
         <section v-else-if="current?.id === COMPLETE" class="ppage__section" data-testid="mig-complete" aria-labelledby="mig-complete-title">
@@ -195,8 +212,9 @@ function select(id: string): void {
           <template v-if="!completed">
             <p class="ppage__lead">核對沒有問題後按「完成開帳」。完成後才能結算開帳月的成本與月結。</p>
             <div class="ppage__actions">
-              <button type="button" class="btn btn--primary" :disabled="store.busy || !can('migration:complete')" data-testid="mig-complete-btn" @click="complete">完成開帳</button>
+              <button type="button" class="btn btn--primary" :disabled="store.busy || !completeWritable" data-testid="mig-complete-btn" @click="complete">完成開帳</button>
             </div>
+            <p v-if="!completeWritable" class="ppage__meta" data-testid="mig-complete-reason">{{ completeStep?.reason }}</p>
             <p v-if="completeError" class="ppage__error" role="alert" data-testid="mig-complete-error">{{ completeError }}</p>
           </template>
           <template v-else>
@@ -204,11 +222,12 @@ function select(id: string): void {
             <form class="ppage__form" data-testid="mig-reopen" @submit.prevent="reopen">
               <label class="field">
                 <span class="field__label">重新開帳的原因 *</span>
-                <textarea v-model="reopenReason" rows="2" maxlength="200" :disabled="!can('migration:complete')" data-testid="mig-reopen-reason" />
+                <textarea v-model="reopenReason" rows="2" maxlength="200" :disabled="!completeWritable" data-testid="mig-reopen-reason" />
               </label>
               <div class="ppage__actions">
-                <button type="submit" class="btn" :disabled="store.busy || !can('migration:complete')" data-testid="mig-reopen-btn">重新開帳</button>
+                <button type="submit" class="btn" :disabled="store.busy || !completeWritable" data-testid="mig-reopen-btn">重新開帳</button>
               </div>
+              <p v-if="!completeWritable" class="ppage__meta">{{ completeStep?.reason }}</p>
             </form>
             <div v-if="reopenError" class="ppage__error" role="alert" data-testid="mig-reopen-error">
               <p>{{ reopenError }}</p>
@@ -277,6 +296,7 @@ function select(id: string): void {
 }
 .mig__panel {
   min-width: 0;
+  outline: none;
   display: grid;
   gap: var(--gap);
 }
