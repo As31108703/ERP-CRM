@@ -127,6 +127,10 @@ docker compose -f docker-compose.selfhosted.yaml run --rm backend-self python -m
 | 命令 | 用途 |
 |---|---|
 | `verify` | 只做資料驗證，印出每一項的代碼與計數 |
+| `backup run` | 做一份每日備份到 `./data/selfhosted/backups/daily/`（設定 `APP__BACKUP__ENCRYPTION_KEY` 時加密），並清除超過 35 天的備份；每月 1 號的備份另外保留 12 份。請用主機的排程（例如 cron）每天執行 |
+| `backup drill` | 還原演練：把最新的每日備份還原到 `erpcrm_restore_drill` 資料庫並檢查，結果寫進還原演練紀錄（`/api/ready` 的 `restore_drill`） |
+| `backup decrypt 檔案 --out 輸出檔` | 把加密的備份解密成 `pg_restore` 可以讀的檔案（用完請刪除） |
+| `diagnose --out /backups/diag.zip` | 產生診斷包（版本、非機密設定、筆數、檢查結果與已遮蔽個資的錯誤日誌，不含資料內容與密碼）；升級沒有完成、系統無法啟動時也能執行 |
 | `reset-password EMAIL` | 沒有寄信設定時，印出一次性重設密碼連結 |
 | `invite-link EMAIL --role R` | 沒有寄信設定時，印出加入公司的邀請連結 |
 | `license reset-clock` | 伺服器時鐘曾被調到未來又改回來，系統因此顯示「伺服器時間異常」並變成唯讀時，把看過的最晚時間重設為現在（只能在主機上執行，沒有網頁或 API） |

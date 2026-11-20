@@ -141,7 +141,8 @@ def _snapshot(setup: str, settings: Settings) -> str:
         timeout=60,
     )
     assert done.returncode == 0, done.stderr
-    return done.stdout
+    # create_app 的啟動日誌（Task 17 起是 stdout 的 JSON 行）不算登記內容：只取最後一行的快照
+    return done.stdout.strip().splitlines()[-1]
 
 
 def test_load_alone_equals_create_app(prod_settings: Settings):

@@ -15,8 +15,17 @@
 - `upgrade [--yes]`：先備份、確認備份可讀，再套用資料庫更新並驗證（子專案 6 §5.4.3，
   `src/modules/ops/upgrade.py`）。結束碼：成功 0、失敗 1、前置檢查拒絕 2；
   `upgrade --mark-restored`：用備份還原後，把失敗的升級紀錄標記為已還原；
-- `verify`：資料驗證（庫存餘額、傳票借貸、稽核與只能新增的 trigger、未套用的 migration），
-  只印代碼與計數；有任何一項不通過時結束碼 1；
+- `verify [--database restore_drill]`：資料驗證（庫存餘額、傳票借貸、稽核與只能新增的 trigger、
+  未套用的 migration），只印代碼與計數；有任何一項不通過時結束碼 1。`--database restore_drill`
+  改為檢查還原演練的資料庫（`drill.DRILL_DATABASE`）；
+- `backup run`：做一份每日備份（`src/modules/ops/backup.py`，有設定 `APP__BACKUP__ENCRYPTION_KEY`
+  時加密），並清除過期的備份；
+- `backup decrypt SRC --out DST`：把加密的備份解密成 `pg_restore` 可以讀的檔案（不連資料庫）；
+- `backup drill`：還原演練：把最新的每日備份還原到演練資料庫並檢查，結果寫進 `ops_drill_log`；
+  失敗時結束碼 1；
+- `ops daemon --only backup|drill`：常駐，每天 02:30 備份或 04:00 還原演練（台北時間）；
+- `diagnose --out PATH`：產生去識別化的診斷包（zip，`src/modules/ops/diagnose.py`），印出每個
+  檔案的摘要；不含資料內容、密碼或金鑰；
 - `license reset-clock`：自架版。伺服器時鐘曾被調到未來又改回來、系統因此以未來的時間判斷授權
   而唯讀時，把看過的最晚時間重設為現在（寫平台稽核）。只有主機上的維運人員能執行，沒有對應的
   網頁或 API；
@@ -31,22 +40,31 @@
 
 import argparse
 import getpass
+import os
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
+from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, col, select
 
 from src import bootstrap
 from src.config.settings import Settings
-from src.core import clock
+from src.core import clock, logs
 from src.core.db import make_engine
 from src.core.problem import Problem
 from src.modules.auth import passwords, service, tokens
 from src.modules.auth.entity import AccountRow
 from src.modules.company import service as company_service
 from src.modules.license import state as license_state
+from src.modules.ops import backup as ops_backup
+from src.modules.ops import crypto as ops_crypto
+from src.modules.ops import daemon as ops_daemon
+from src.modules.ops import diagnose as ops_diagnose
+from src.modules.ops import drill as ops_drill
+from src.modules.ops import pgtools
 from src.modules.ops import rotate as ops_rotate
 from src.modules.ops import upgrade as ops_upgrade
 from src.modules.ops import verify as ops_verify
@@ -248,12 +266,105 @@ def _upgrade(args: argparse.Namespace, settings: Settings) -> int:
     return ops_upgrade.run(settings)
 
 
+# `verify --database` 接受的名稱 → 資料庫（呼叫時才讀，演練資料庫名稱只有一個來源）
+VERIFY_DATABASES = ("restore_drill",)
+
+
 def _verify(args: argparse.Namespace, settings: Settings) -> int:
-    with session_for(settings) as db:
-        results = ops_verify.run_checks(db)
+    target = settings
+    if args.database == "restore_drill":
+        name = ops_drill.check_database(ops_drill.DRILL_DATABASE, settings)
+        target = ops_drill.drill_settings(settings, name)
+        print(f"檢查還原演練的資料庫（{name}）")
+    try:
+        with session_for(target) as db:
+            results = ops_verify.run_checks(db)
+            tables = len(ops_verify.table_counts(db))
+    except OperationalError:
+        if target is settings:
+            raise
+        # 只說明原因，不印連線錯誤（含主機與資料庫名稱）
+        raise CliError(
+            "drill_missing",
+            "還原演練的資料庫不存在或連不上，請先執行 python -m src.cli backup drill",
+        ) from None
     for result in results:
         print(f"{result.code}：{'通過' if result.ok else '不通過'}（{result.count}）")
+    print(f"資料表：{tables} 張")
     return 0 if all(r.ok for r in results) else 1
+
+
+def _checked_engine(settings: Settings) -> None:
+    """確認資料庫的模式標記與 APP__MODE 相符（備份與演練之前）。"""
+    engine = make_engine(settings)
+    try:
+        check_instance(engine, settings)
+    finally:
+        engine.dispose()
+
+
+def _backup_run(args: argparse.Namespace, settings: Settings) -> int:
+    _checked_engine(settings)
+    try:
+        path = ops_backup.run_backup(settings, clock.utcnow())
+    except (ops_backup.BackupError, ops_crypto.BackupCryptoError) as exc:
+        raise CliError("backup_failed", str(exc)) from None
+    except pgtools.ToolError as exc:
+        raise CliError("backup_failed", f"{exc.tool} 執行失敗：{exc.detail}") from None
+    print(f"已備份：{path}")
+    return 0
+
+
+def _backup_decrypt(args: argparse.Namespace, settings: Settings) -> int:
+    key = settings.app.backup.encryption_key
+    if key is None:
+        raise CliError("backup_key_missing", "沒有設定 APP__BACKUP__ENCRYPTION_KEY，無法解密")
+    source, target = os.path.abspath(args.src), os.path.abspath(args.out)
+    if os.path.lexists(target):
+        raise CliError("output_exists", "輸出檔已存在，請指定新的檔名")
+    try:
+        ops_crypto.decrypt_file(Path(source), Path(target), key)
+    except ops_crypto.BackupCryptoError as exc:
+        raise CliError("backup_decrypt_failed", str(exc)) from None
+    except OSError as exc:
+        raise CliError("backup_decrypt_failed", f"無法讀寫檔案（{exc.strerror}）") from None
+    print(f"已解密：{target}")
+    print("解密後的檔案含公司資料，用完請刪除。")
+    return 0
+
+
+def _backup_drill(args: argparse.Namespace, settings: Settings) -> int:
+    _checked_engine(settings)
+    result = ops_drill.run_drill(settings, clock.utcnow(), database=ops_drill.DRILL_DATABASE)
+    print(result.message)
+    for check in result.checks:
+        print(f"{check['code']}：{'通過' if check['ok'] else '不通過'}（{check['count']}）")
+    for table, (expected, actual) in result.count_diff.items():
+        print(f"{table}：備份當下 {expected}，還原後 {actual}")
+    return 0 if result.ok else 1
+
+
+def _ops_daemon(args: argparse.Namespace, settings: Settings) -> int:
+    logs.configure(settings, process="ops")
+    _checked_engine(settings)
+    ops_daemon.run(settings, args.only)
+    return 0
+
+
+def _diagnose(args: argparse.Namespace, settings: Settings) -> int:
+    target = os.path.abspath(args.out)
+    if os.path.lexists(target):
+        raise CliError("output_exists", "輸出檔已存在，請指定新的檔名")
+    with session_for(settings) as db:
+        content, files = ops_diagnose.build_bundle(db, settings, clock.utcnow())
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(content)
+    print(f"已產生診斷包：{target}")
+    for item in files:
+        print(f"- {item['name']}：{item['summary']}")
+    print("診斷包不會自動傳給任何人，需要時請自行寄給客服。")
+    return 0
 
 
 def _rotate_secret(args: argparse.Namespace, settings: Settings) -> int:
@@ -332,7 +443,39 @@ def _parser() -> argparse.ArgumentParser:
     upgrade.set_defaults(run=_upgrade)
 
     verify = sub.add_parser("verify", help="資料驗證（只印代碼與計數）")
+    verify.add_argument(
+        "--database",
+        choices=VERIFY_DATABASES,
+        default=None,
+        help="restore_drill：檢查還原演練的資料庫",
+    )
     verify.set_defaults(run=_verify)
+
+    backup_parser = sub.add_parser("backup", help="每日備份、解密與還原演練")
+    backup_sub = backup_parser.add_subparsers(dest="backup_command", required=True)
+    backup_run = backup_sub.add_parser("run", help="做一份每日備份並清除過期的備份")
+    backup_run.set_defaults(run=_backup_run)
+    decrypt = backup_sub.add_parser("decrypt", help="把加密的備份解密成 pg_restore 可以讀的檔案")
+    decrypt.add_argument("src", help="加密的備份檔（.dump.enc）")
+    decrypt.add_argument("--out", required=True, help="解密後的檔案（不能已存在）")
+    decrypt.set_defaults(run=_backup_decrypt)
+    drill_parser = backup_sub.add_parser("drill", help="還原演練：還原最新的每日備份並檢查")
+    drill_parser.set_defaults(run=_backup_drill)
+
+    ops_parser = sub.add_parser("ops", help="維運常駐程序")
+    ops_sub = ops_parser.add_subparsers(dest="ops_command", required=True)
+    daemon_parser = ops_sub.add_parser("daemon", help="依排程執行備份或還原演練")
+    daemon_parser.add_argument(
+        "--only",
+        required=True,
+        choices=tuple(ops_daemon.SCHEDULE),
+        help="backup：每天 02:30 備份；drill：每天 04:00 還原演練（台北時間）",
+    )
+    daemon_parser.set_defaults(run=_ops_daemon)
+
+    diagnose = sub.add_parser("diagnose", help="產生去識別化的診斷包")
+    diagnose.add_argument("--out", required=True, help="診斷包（zip）的路徑（不能已存在）")
+    diagnose.set_defaults(run=_diagnose)
 
     rotate = sub.add_parser("rotate-secret", help="所有加密欄位改用目前的 APP__SECRET_KEY 重新加密")
     rotate.add_argument("--dry-run", action="store_true", help="只統計，不寫入資料庫")
@@ -359,7 +502,7 @@ def main(argv: list[str] | None = None, *, settings: Settings | None = None) -> 
     except (CliError, Problem) as exc:
         print(f"錯誤（{exc.code}）：{exc.message}", file=sys.stderr)
         return 1
-    # 大部分子命令成功時不回傳；upgrade、verify、rotate-secret 回傳自己的結束碼
+    # 大部分子命令成功時不回傳；upgrade、verify、rotate-secret、backup 等回傳自己的結束碼
     return result if isinstance(result, int) else 0
 
 

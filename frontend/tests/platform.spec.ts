@@ -697,6 +697,52 @@ describe("platform console", () => {
   });
 });
 
+describe("platform health", () => {
+  const HEALTH = { jobs: [], consumers: [], error_rate_5m: 0, restore_drill: null };
+  const DRILL = {
+    status: "failed",
+    status_label: "失敗（後端）",
+    message: "還原演練失敗：1 張表的列數與備份當下不同：workspace",
+    warning: "超過 48 小時沒有成功的還原演練（後端）",
+    finished_at: "2026-11-20T20:00:00.000Z",
+    last_ok_at: null,
+    items: [
+      { label: "演練時間（後端）", value: "2026/11/21 04:00" },
+      { label: "列數比對（後端）", value: "1 張表與備份當下不同：workspace" },
+    ],
+  };
+
+  it("restore drill shows the backend text verbatim", async () => {
+    stubApi({ [`${P}/me`]: me("operator"), [`${P}/health`]: { ...HEALTH, restore_drill: DRILL } });
+    const { wrapper } = await mountPlatform("/health");
+    const drill = wrapper.get("[data-testid=health-drill]");
+    expect(drill.get("[data-testid=health-drill-status]").text()).toBe("失敗（後端）");
+    expect(drill.get("[data-testid=health-drill-message]").text()).toBe(DRILL.message);
+    expect(drill.get("[data-testid=health-drill-warning]").text()).toBe("超過 48 小時沒有成功的還原演練（後端）");
+    expect(drill.findAll("[data-testid=health-drill-item]").map((i) => i.text())).toEqual([
+      "演練時間（後端）：2026/11/21 04:00",
+      "列數比對（後端）：1 張表與備份當下不同：workspace",
+    ]);
+    // 沒有把後端的代碼或時間戳記當成標籤顯示
+    expect(drill.text()).not.toContain("finished_at");
+    expect(drill.text()).not.toContain("status");
+  });
+
+  it("restore drill without results and without a warning", async () => {
+    stubApi({ [`${P}/me`]: me("operator"), [`${P}/health`]: HEALTH });
+    const { wrapper } = await mountPlatform("/health");
+    expect(wrapper.get("[data-testid=health-drill]").text()).toBe("還沒有演練結果。");
+    stubApi({
+      [`${P}/me`]: me("operator"),
+      [`${P}/health`]: { ...HEALTH, restore_drill: { ...DRILL, status: "ok", status_label: "成功（後端）", warning: null, items: [] } },
+    });
+    const second = await mountPlatform("/health");
+    const drill = second.wrapper.get("[data-testid=health-drill]");
+    expect(drill.get("[data-testid=health-drill-status]").text()).toBe("成功（後端）");
+    expect(drill.find("[data-testid=health-drill-warning]").exists()).toBe(false);
+  });
+});
+
 describe("platform entry is separate", () => {
   /** src 底下的檔案（含 .vue）以相對路徑或別名 import 的目標。 */
   function files(dir: string): string[] {

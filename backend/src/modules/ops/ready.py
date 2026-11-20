@@ -16,7 +16,8 @@
   超過 15 分鐘為 `warn`；
 - `consumer_lag`：事件讀取方落後的事件數（取最大值），超過 1,000 為 `warn`；
 - `consumer_failures`：最近 24 小時事件讀取方的處理失敗數，大於 0 為 `warn`（preflight R-45）；
-- `restore_drill`：Task 18 加上（演練紀錄的表建立之前省略）。
+- `restore_drill`（Task 18）：最近一次成功的還原演練完成至今的秒數（從來沒有成功過為 null）；
+  48 小時內沒有成功的演練為 `warn`。
 
 結果在每個程序快取 `CACHE_SECONDS` 秒（公開網址，不讓頻繁的探測打滿資料庫）。
 
@@ -114,6 +115,15 @@ def _consumers(db: Session, _settings: Settings, now: datetime) -> list[Check]:
     ]
 
 
+def _restore_drill(db: Session, _settings: Settings, now: datetime) -> list[Check]:
+    last_ok = metrics.drill_stats(db)["last_ok_at"]
+    if last_ok is None:
+        return [Check("restore_drill", "warn", None)]
+    age = max(0, int((now - last_ok).total_seconds()))
+    status: Status = "ok" if last_ok >= now - metrics.DRILL_STALE else "warn"
+    return [Check("restore_drill", status, age)]
+
+
 DbCheck = Callable[[Session, Settings, datetime], list[Check]]
 
 
@@ -126,6 +136,7 @@ def _db_checks(settings: Settings) -> list[tuple[tuple[str, ...], DbCheck]]:
         (("worker",), _worker),
         (("jobs_oldest_age",), _jobs_oldest_age),
         (("consumer_lag", "consumer_failures"), _consumers),
+        (("restore_drill",), _restore_drill),
     ]
     return out
 

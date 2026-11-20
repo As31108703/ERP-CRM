@@ -207,10 +207,22 @@ export interface OperatorsView {
   role_options: Option[];
 }
 
+/** 最近一次還原演練（Task 18）：文字都由後端提供，畫面照登。 */
+export interface RestoreDrillView {
+  status: "ok" | "failed";
+  status_label: string;
+  message: string;
+  /** 48 小時內沒有成功演練時的提醒；沒有時 null。 */
+  warning: string | null;
+  finished_at: string | null;
+  last_ok_at: string | null;
+  items: { label: string; value: string }[];
+}
+
 export interface HealthView {
   jobs: { kind: string; queued: number; oldest_age_seconds: number }[];
   consumers: { name: string; max_lag: number; failures_24h: number }[];
-  restore_drill: Record<string, unknown> | null;
+  restore_drill: RestoreDrillView | null;
   error_rate_5m: number | null;
 }
 

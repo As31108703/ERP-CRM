@@ -7,6 +7,11 @@
 # - frontend-prod：正式模式前端，連接埠 FRONTEND_PROD_PORT（預設 18081）
 # - mailpit：本機收信，信件都寄到這裡，不會寄到外部；網頁介面 http://localhost:8025
 # - prod-db-init：只在 erpcrm_prod 不存在時建立，絕不刪除任何資料庫
+# - backup、restore-drill（`--profile ops` 才啟動）：每天 02:30 備份 erpcrm_prod 到
+#   ./data/backups（PROD_BACKUP_ENCRYPTION_KEY 有值時加密），04:00 把最新備份還原到
+#   erpcrm_restore_drill 並檢查（只會刪除重建這個演練用的資料庫）：
+#
+#   docker compose --profile ops -f docker-compose.yaml -f docker-compose.production.yaml up -d
 #
 # 模擬模式的 backend、frontend 不受影響：正式模式的前端與後端在獨立的 prod 網路，
 # 那裡的後端別名同樣是 backend，因此兩邊共用同一份 nginx.conf。
@@ -161,6 +166,55 @@ services:
     networks:
       default: {}
       prod: {}
+
+  # 每日備份（同一個映像檔，正式模式的環境變數，備份 erpcrm_prod）。不跑 migration
+  # （由 backend-prod 負責），等 backend-prod 健康檢查通過才啟動
+  backup:
+    profiles: ["ops"]
+    restart: always
+    build:
+      context: ./backend
+    env_file:
+      - .env
+    environment:
+      <<: *prod-env
+      APP__BACKUP__DIR: /backups
+      # 備份加密金鑰（至少 32 字元，請另外保存：遺失就無法還原）；空白時不加密
+      APP__BACKUP__ENCRYPTION_KEY: ${PROD_BACKUP_ENCRYPTION_KEY:-}
+    volumes:
+      - ./data/backups:/backups
+      - ./data/logs:/workdir/logs
+    entrypoint: []
+    command: ["python", "-m", "src.cli", "ops", "daemon", "--only", "backup"]
+    depends_on:
+      db:
+        condition: service_healthy
+      backend-prod:
+        condition: service_healthy
+
+  # 每日還原演練：把最新的每日備份還原到 erpcrm_restore_drill（同一個 postgres），跑一致性檢查並
+  # 比對每張表的列數，結果寫進 erpcrm_prod 的 ops_drill_log（/api/ready 的 restore_drill）
+  restore-drill:
+    profiles: ["ops"]
+    restart: always
+    build:
+      context: ./backend
+    env_file:
+      - .env
+    environment:
+      <<: *prod-env
+      APP__BACKUP__DIR: /backups
+      APP__BACKUP__ENCRYPTION_KEY: ${PROD_BACKUP_ENCRYPTION_KEY:-}
+    volumes:
+      - ./data/backups:/backups
+      - ./data/logs:/workdir/logs
+    entrypoint: []
+    command: ["python", "-m", "src.cli", "ops", "daemon", "--only", "drill"]
+    depends_on:
+      db:
+        condition: service_healthy
+      backend-prod:
+        condition: service_healthy
 
   frontend-prod:
     restart: always

@@ -389,6 +389,18 @@ def test_ready_ok_and_degraded(
     client = make_prod_client()  # 自架版
     _beat(prod_engine)
     texts: list[str] = []
+    # 從來沒有還原演練：restore_drill 為 warn（Task 18）
+    status, body, raw = _ready(client)
+    assert status == 200 and body["status"] == "warn", body
+    assert body["checks"][-1] == {"code": "restore_drill", "status": "warn", "value": None}
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO ops_drill_log (started_at, finished_at, status) "
+                "VALUES (:now, :now, 'ok')"
+            ),
+            {"now": clock.utcnow()},
+        )
     status, body, raw = _ready(client)
     texts.append(raw)
     assert status == 200 and body["status"] == "ok", body
@@ -401,6 +413,7 @@ def test_ready_ok_and_degraded(
         "jobs_oldest_age",
         "consumer_lag",
         "consumer_failures",
+        "restore_drill",
     ]
     checks = {c["code"]: c for c in body["checks"]}
     assert checks["migrations"]["value"] == 0 and checks["license"]["value"] == "trial"

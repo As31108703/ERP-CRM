@@ -9,6 +9,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # 正式模式的金鑰最短長度（字元）
 SECRET_KEY_MIN_LENGTH = 32
+# 備份加密金鑰的最短長度（字元）
+BACKUP_KEY_MIN_LENGTH = 32
 
 # 所有設定模型都不把輸入值放進驗證錯誤：pydantic 預設會附上 input_value，
 # 會把金鑰、SMTP 密碼等整包輸入印進日誌
@@ -73,12 +75,42 @@ class PlatformConfig(BaseModel):
 
 
 class BackupConfig(BaseModel):
-    """資料庫備份（子專案 6 §5.4.3、preflight R-36）。`dir`（`APP__BACKUP__DIR`）是備份檔的目錄：
-    自架版升級前的備份寫在這裡（容器內掛 volume）。Task 18 再加上加密與保留天數。"""
+    """資料庫備份（子專案 6 §5.4.3、Task 18、preflight R-36），環境變數 `APP__BACKUP__*`：
+
+    - `dir`：備份檔的目錄（容器內掛 volume）。自架版升級前的備份、每日備份（`daily/`）與每月
+      保留的備份（`monthly/`）都在這裡；
+    - `encryption_key`：有值時每日備份以 AES-256-GCM 加密（`.dump.enc`），不留明文。金鑰請另外
+      保存：遺失就無法還原。空字串視同沒有設定；
+    - `retention_days`：每日備份保留天數（預設 35）；
+    - `monthly_keep`：每月 1 號的備份另外保留幾份（預設 12）。
+    驗證錯誤不帶入輸入值。"""
 
     model_config = _HIDE_INPUT
 
     dir: str = "/backups"
+    encryption_key: SecretStr | None = None
+    retention_days: int = 35
+    monthly_keep: int = 12
+
+    @field_validator("encryption_key")
+    @classmethod
+    def _check_encryption_key(cls, value: SecretStr | None) -> SecretStr | None:
+        # 只看是否為空與長度，不印出內容
+        if value is None or not value.get_secret_value().strip():
+            return None
+        key = value.get_secret_value().strip()
+        if len(key) < BACKUP_KEY_MIN_LENGTH:
+            raise ValueError(
+                f"APP__BACKUP__ENCRYPTION_KEY 至少要 {BACKUP_KEY_MIN_LENGTH} 個字元（建議隨機產生）"
+            )
+        return SecretStr(key)
+
+    @field_validator("retention_days", "monthly_keep")
+    @classmethod
+    def _check_positive(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("APP__BACKUP__RETENTION_DAYS 與 APP__BACKUP__MONTHLY_KEEP 至少為 1")
+        return value
 
 
 class AppConfig(BaseModel):
@@ -127,7 +159,8 @@ class AppConfig(BaseModel):
     # 平台管理後台的網域與 IP 白名單
     # （`APP__PLATFORM__ALLOWED_HOSTS`、`APP__PLATFORM__ALLOWED_CIDRS`）
     platform: PlatformConfig = PlatformConfig()
-    # 備份目錄（`APP__BACKUP__DIR`，預設 /backups）
+    # 備份（`APP__BACKUP__DIR`、`APP__BACKUP__ENCRYPTION_KEY`、`APP__BACKUP__RETENTION_DAYS`、
+    # `APP__BACKUP__MONTHLY_KEEP`）
     backup: BackupConfig = BackupConfig()
     # `GET /api/metrics` 的權杖（`APP__METRICS_TOKEN`，請求帶 `Authorization: Bearer …`）；
     # 沒有設定時監控指標一律 404（預設關閉）
