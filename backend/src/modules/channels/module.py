@@ -44,7 +44,15 @@ def _restore(_db: Session, _workspace_id: str, _data: dict[str, Any]) -> None:
 
 
 registry.register_production(
-    ModuleSpec(MODULE, _snapshot, _restore, invariants=(), production_ready=True, label="通路")
+    ModuleSpec(
+        MODULE,
+        _snapshot,
+        _restore,
+        invariants=(),
+        production_ready=True,
+        label="通路",
+        description="串接蝦皮、momo、PChome 等通路，匯入訂單並回傳出貨。",
+    )
 )
 
 for _kind, (_fields, _display, _labels) in CREDENTIAL_KINDS.items():

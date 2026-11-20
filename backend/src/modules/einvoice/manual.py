@@ -91,6 +91,7 @@ FIX_KEYS = frozenset(
 NOT_FIXABLE = frozenset({"negative_lines", "mixed_zero_rated"})
 ZERO_REASONS = tuple(f"7{n}" for n in range(1, 10))
 CLEARANCE_MARKS = ("1", "2")
+ACCOUNTING = "accounting"
 MSG_NOT_LIVE = "電子發票還沒啟用，請先完成『電子發票設定』"
 RETRY_ACTION = "einvoice.retry"
 MSG_RETRY = "只有等待重新送出、而且送出失敗過的發票可以重新送出"
@@ -162,6 +163,23 @@ def invoice_status(message: str) -> Problem:
 
 
 # --- 手動開立 -----------------------------------------------------------------------------
+
+
+def manual_notes(ctx: CommandContext) -> list[str]:
+    """手動開立頁的提醒（`GET /einvoice/manual-notes`）：公司啟用會計時，手動開立的發票會自動
+    入帳（SP6 使用者決定 (b)），而且第一張傳票過帳後開帳日就不能再改。"""
+    company = ctx.require_workspace()
+    if ACCOUNTING not in company.modules:
+        return []
+    from src.modules.erp.common.settings import opening_date
+
+    day = opening_date(ctx.db, company.id)
+    return [
+        "這張發票開出後會自動記銷貨收入與銷項稅額（應收記在統編相同的客戶）。"
+        "出貨單已經記過的銷售請不要再手動開立，以免重複記收入。",
+        f"發票的傳票過帳後，開帳日（{day.year}/{day.month}/{day.day}）就不能再改。"
+        "還在搬資料、開帳日還沒確定時，請先在「從舊系統搬資料」設定開帳日。",
+    ]
 
 
 def _qty(value: object, n: int) -> Decimal:

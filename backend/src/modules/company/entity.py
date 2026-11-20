@@ -28,6 +28,8 @@ COMMANDS: tuple[Command, ...] = (
     # 統一編號被別人先建立公司時提出申請（子專案 6 計畫裁定 17；只在雲端版）
     Command("company.tax_id_claim", "auth:write", "create", cloud_only=True, label="申請統一編號"),
     Command("company.update", "company:manage", "update"),
+    # 建立公司之後啟用模組（SP6 使用者決定 (c)，`company.modules`）
+    Command("company.module_enable", "company:manage", "transition", label="啟用模組"),
     Command("company.invite", "company:manage_members", "create"),
     Command("company.member_update", "company:manage_members", "update"),
     # 移除成員是成員資格的狀態轉換（status → removed），紀錄保留

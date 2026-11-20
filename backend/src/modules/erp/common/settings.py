@@ -11,6 +11,7 @@
 """
 
 import uuid
+from collections.abc import Callable
 from datetime import date, datetime
 
 from sqlalchemy import Column, DateTime
@@ -91,6 +92,17 @@ def locked_setting(ctx: CommandContext, version: int) -> ErpCompanySettingRow:
     return row
 
 
+OpeningChanged = Callable[[CommandContext, date], None]
+_ON_CHANGED: list[OpeningChanged] = []
+
+
+def register_opening_changed(fn: OpeningChanged) -> None:
+    """開帳日改了之後（同一個交易）要做的事，例如會計把開帳日之前入帳失敗的事件改為不需要入帳；
+    進銷存不 import 會計，由會計登記。同一個函式只登記一次。"""
+    if fn not in _ON_CHANGED:
+        _ON_CHANGED.append(fn)
+
+
 def set_opening_date(ctx: CommandContext, opening_date: date, expect_version: int) -> None:
     """修改開帳日。依序檢查：某月 1 號（422 opening_date_invalid）→ 紀錄版本（409
     record_stale）→ 已有過帳單據或傳票（`docs.has_posted_docs`，含其他模組登記的檢查；409
@@ -104,6 +116,9 @@ def set_opening_date(ctx: CommandContext, opening_date: date, expect_version: in
     row.row_version += 1
     row.updated_at = ctx.now
     ctx.db.add(row)
+    ctx.db.flush()
+    for fn in _ON_CHANGED:
+        fn(ctx, opening_date)
 
 
 def _create_settings(db: Session, company: WorkspaceRow, now: datetime) -> None:

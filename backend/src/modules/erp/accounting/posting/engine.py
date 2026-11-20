@@ -8,8 +8,19 @@
     規則：原事件 `posted` → 以 `corrections.reverse` 產生鏡像沖回（原傳票已被調整時沖回最新的
     更正傳票；沖回日期是反向事件的日期）；原事件 `skipped|handled` → `skipped`；原事件 `failed`
     → 原事件與本事件都改為 `skipped`（「原事件已被作廢，不需要入帳」）。
+  - `rules.REVERSAL_OF` 的型別（電子發票的作廢、註銷重開、折讓作廢）沒有 `reverses_event_id`：
+    原事件是同一張單據（`doc_kind`、`doc_id`）最近一筆指定型別的事件，之後與反向事件相同；
+    找不到原事件時記 `skipped`。
+  - **開帳日之前**的事件（任何型別，含反向事件）一律記 `skipped`（代碼 `before_opening`）
+    「開帳日之前的交易由期初餘額涵蓋」；開帳日之後沖回開帳日之前原單據的反向事件也記 `skipped`
+    （`original_before_opening`）並說明以調整傳票處理（月結第 1 步列為提醒）。開帳日變更的掛鉤
+    （`erp.settings`）：改晚時開帳日之前已失敗的紀錄由 `skip_before_opening` 改為 `skipped`
+    （手動完成的草稿作廢）；改早時 `reopen_after_opening` 把因開帳日而不需要入帳、現在在開帳日之後
+    的紀錄改為 `failed`（`opening_moved`）並排入補傳票的工作依序重新處理；原單據還是
+    `opening_moved` 時，反向事件 409 `original_not_posted`（先等原單據入帳）。
   - 一般事件：`HANDLED` 的型別執行 `register_after` 的處理、記 `handled`；沒有規則的型別記
-    `skipped`；其他：查名稱 → 規則 → 在 SAVEPOINT 內 `create_and_post`（`kind="auto"`、
+    `skipped`；規則拋 `rules.NotPosted`（例如不是手動開立的發票）記 `skipped`；其他：
+    查名稱 → 規則 → 在 SAVEPOINT 內 `create_and_post`（`kind="auto"`、
     `source_kind="business_event"`、`source_id=str(event_id)`）→ 補未沖項目的備註／單據 →
     `auto_match` → `register_after` 的處理。
   - `post_to="first_open"` 且原月份已鎖定時，日期改為第一個未鎖定月份的 1 號，摘要加
@@ -62,6 +73,7 @@ from src.modules.erp.accounting.voucher import corrections, messages, open_items
 from src.modules.erp.accounting.voucher.entity import OpenItemRow, VoucherRow
 from src.modules.erp.accounting.voucher.messages import yuan
 from src.modules.erp.accounting.voucher.service import VoucherIn
+from src.modules.erp.common.settings import opening_date
 from src.platform import audit
 from src.platform.context import CommandContext
 from src.platform.events import BusinessEventRow
@@ -347,6 +359,9 @@ def _void_reason(event: BusinessEventRow) -> str:
         yyyymm = payload.get("yyyymm")
         which = f" {month(yyyymm)} 月" if isinstance(yyyymm, str) and len(yyyymm) == 6 else ""
         return f"重新開啟{which}成本結算"
+    if event.event_type in rules.REVERSAL_OF:
+        # 電子發票的作廢、註銷重開、折讓作廢：事件名稱本身就是原因（例如「發票作廢 AB12345678」）
+        return f"{rules.EVENT_LABELS[event.event_type]} {event.doc_no or ''}"[: messages.REASON_MAX]
     label = rules.EVENT_LABELS.get(event.event_type, "單據")
     return f"{label}單 {event.doc_no or ''} 作廢"[: messages.REASON_MAX]
 
@@ -354,10 +369,42 @@ def _void_reason(event: BusinessEventRow) -> str:
 ORIGINAL_VOIDED = "原事件已被作廢，不需要入帳"
 
 
-def _mirror(ctx: CommandContext, event: BusinessEventRow, post_to: str) -> _Result:
-    assert event.reverses_event_id is not None
-    original = _event(ctx, event.reverses_event_id)
+def _original_id(ctx: CommandContext, event: BusinessEventRow) -> int | None:
+    """反向事件要沖回的原事件：`reverses_event_id`；`rules.REVERSAL_OF` 的型別是同一張單據
+    最近一筆原事件型別的事件（找不到時 None）。"""
+    if event.reverses_event_id is not None:
+        return event.reverses_event_id
+    original_type = rules.REVERSAL_OF.get(event.event_type)
+    if original_type is None or event.doc_id is None:
+        return None
+    return ctx.db.execute(
+        select(BusinessEventRow.id)
+        .where(
+            BusinessEventRow.company_id == event.company_id,
+            BusinessEventRow.event_type == original_type,
+            BusinessEventRow.doc_kind == event.doc_kind,
+            BusinessEventRow.doc_id == event.doc_id,
+            BusinessEventRow.id < event.id,  # type: ignore[operator]
+        )
+        .order_by(BusinessEventRow.id.desc())  # type: ignore[attr-defined]
+        .limit(1)
+    ).scalar_one_or_none()
+
+
+def _mirror(
+    ctx: CommandContext, event: BusinessEventRow, original_id: int, post_to: str
+) -> _Result:
+    original = _event(ctx, original_id)
     log = _lock_log(ctx, original)
+    if log.status != POSTED and _before_opening(ctx, original):
+        # 原單據在開帳日之前（由期初餘額涵蓋）：沒有傳票可以沖回
+        if log.status not in DONE:
+            log.status, log.code, log.message = SKIPPED, CODE_BEFORE_OPENING, BEFORE_OPENING
+            _touch(ctx, log)
+        return _Result(SKIPPED, code=CODE_ORIGINAL_BEFORE_OPENING, message=ORIGINAL_BEFORE_OPENING)
+    if log.status == FAILED and log.code == CODE_OPENING_MOVED:
+        # 開帳日改早、原單據要重新入帳：先等原單據有傳票再沖回（不要把兩筆都當成不需要入帳）
+        raise Problem(409, CODE_ORIGINAL_PENDING, ORIGINAL_PENDING)
     if log.status == POSTED:
         assert log.voucher_id is not None
         target = _live_voucher(ctx, log.voucher_id)
@@ -391,11 +438,42 @@ def _mirror(ctx: CommandContext, event: BusinessEventRow, post_to: str) -> _Resu
 # --- 入帳 -------------------------------------------------------------------------------------
 
 
+# 因開帳日而不需要入帳的紀錄帶代碼，開帳日改早時才找得回來（`reopen_after_opening`）
+CODE_BEFORE_OPENING = "before_opening"
+CODE_ORIGINAL_BEFORE_OPENING = "original_before_opening"
+CODE_OPENING_MOVED = "opening_moved"
+CODE_ORIGINAL_PENDING = "original_not_posted"
+# 規則拋 `NotPosted` 的原因也可能跟著開帳日改變（例如原發票在開帳日之前的折讓）
+OPENING_RELATED = frozenset({CODE_BEFORE_OPENING, CODE_ORIGINAL_BEFORE_OPENING, "invoice_skipped"})
+BEFORE_OPENING = "開帳日之前的交易由期初餘額涵蓋，不需要入帳"
+OPENING_MOVED = (
+    "開帳日改早了，這筆交易現在在開帳日之後，要入帳。系統會在背景依序補上；也可以按「重新入帳」"
+)
+ORIGINAL_PENDING = "原單據還沒入帳（開帳日改早後要重新入帳），請先處理原單據，再按「重新入帳」"
+ORIGINAL_BEFORE_OPENING = (
+    "原單據在開帳日之前，金額已包含在期初餘額，系統不自動沖回；"
+    "作廢或折讓影響的期初金額請以調整傳票處理"
+)
+
+
+def _before_opening(ctx: CommandContext, event: BusinessEventRow) -> bool:
+    return event.occurred_on < opening_date(ctx.db, ctx.require_workspace().id)
+
+
 def _process(
     ctx: CommandContext, event: BusinessEventRow, post_to: str, original_actor: uuid.UUID | None
 ) -> _Result:
-    if event.reverses_event_id is not None:
-        result = _mirror(ctx, event, post_to)
+    # 會計從開帳日開始記帳（SP3 裁定 T6-M5、SP6 使用者決定 (c)）：任何型別的事件都一樣，
+    # 開帳日之前的交易由期初餘額涵蓋，記為不需要入帳（不會變成永遠失敗、卡住月結）
+    if _before_opening(ctx, event):
+        return _Result(SKIPPED, code=CODE_BEFORE_OPENING, message=BEFORE_OPENING)
+    if event.reverses_event_id is not None or event.event_type in rules.REVERSAL_OF:
+        original_id = _original_id(ctx, event)
+        result = (
+            _mirror(ctx, event, original_id, post_to)
+            if original_id is not None
+            else _Result(SKIPPED, message="找不到原本的事件，不需要入帳")
+        )
         # 反向事件（來源單據作廢）也執行登記的處理，例如把進項憑證改為作廢
         _run_after(ctx, event, result.voucher_id)
         return result
@@ -406,7 +484,10 @@ def _process(
     if rule is None:
         return _Result(SKIPPED, message="這種事件不需要入帳")
     roles = RoleAccounts(ctx.db, ctx.require_workspace().id)
-    out = _run_rule(rule, _rule_input(ctx, event, roles, partial=False))
+    try:
+        out = _run_rule(rule, _rule_input(ctx, event, roles, partial=False))
+    except rules.NotPosted as exc:
+        return _Result(SKIPPED, code=exc.code, message=exc.message)
     if not out.lines:
         return _Result(SKIPPED, message="金額是 0，不需要入帳")
     voucher_id = service.create_and_post(ctx, _voucher_in(ctx, event, out, post_to, original_actor))
@@ -495,6 +576,89 @@ def post_event(
             },
         )
     return _outcome(log, problem)
+
+
+_FAILED_BEFORE = text(
+    "SELECT l.event_id FROM acc_posting_log l JOIN evt_business_event e ON e.id = l.event_id"
+    " WHERE l.company_id = :c AND l.status = 'failed' AND e.occurred_on < :d"
+)
+_OPENING_SKIPPED = text(
+    "SELECT l.event_id FROM acc_posting_log l"
+    " WHERE l.company_id = :c AND l.status = 'skipped' AND l.code = ANY(:codes)"
+)
+
+
+def _locked_logs(ctx: CommandContext, event_ids: list[int]) -> list[PostingLogRow]:
+    if not event_ids:
+        return []
+    stmt = (
+        select(PostingLogRow)
+        .where(
+            PostingLogRow.company_id == ctx.require_workspace().id,
+            PostingLogRow.event_id.in_(event_ids),  # type: ignore[attr-defined]
+        )
+        .order_by(PostingLogRow.seq)  # type: ignore[arg-type]
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return list(ctx.db.execute(stmt).scalars())
+
+
+DRAFT_VOID_REASON = "開帳日改了，這筆交易在開帳日之前、由期初餘額涵蓋，手動完成的草稿作廢"
+
+
+def skip_before_opening(ctx: CommandContext, day: date) -> int:
+    """開帳日改到 `day`：開帳日之前、入帳失敗的事件改為不需要入帳（`before_opening`，由期初
+    餘額涵蓋），不留在入帳待處理、不擋月結；已經手動完成、還沒過帳的草稿一併作廢（否則它還會以
+    「傳票草稿還沒過帳」擋月結，而且已經不能過帳）。回傳改了幾筆。"""
+    company_id = ctx.require_workspace().id
+    ids = list(ctx.db.execute(_FAILED_BEFORE, {"c": company_id, "d": day}).scalars())
+    logs = _locked_logs(ctx, ids)
+    for log in logs:
+        draft = _open_draft(ctx, log)
+        if draft is not None:
+            row = service.load(ctx, draft)
+            service.void_draft(ctx, draft, DRAFT_VOID_REASON, row.row_version)
+        log.status, log.code, log.message = SKIPPED, CODE_BEFORE_OPENING, BEFORE_OPENING
+        _touch(ctx, log)
+    ctx.db.flush()
+    return len(logs)
+
+
+def _original_date(ctx: CommandContext, event: BusinessEventRow) -> date:
+    original_id = _original_id(ctx, event)
+    if original_id is None:
+        return event.occurred_on
+    original = ctx.db.get(BusinessEventRow, original_id)
+    return original.occurred_on if original is not None else event.occurred_on
+
+
+def reopen_after_opening(ctx: CommandContext, day: date) -> int:
+    """開帳日改早到 `day`：因開帳日而記為不需要入帳（`OPENING_RELATED` 代碼）的事件，現在
+    在開帳日當天或之後的（反向事件與折讓看原單據的日期），改為入帳失敗 `opening_moved`
+    （`attempts` 至少 1，列在入帳待處理，可以「重新入帳」），回傳改了幾筆。呼叫端另外排入
+    補傳票的工作，讓讀取方依事件順序重新處理（原單據一定先於作廢與折讓）。"""
+    company_id = ctx.require_workspace().id
+    ids = list(
+        ctx.db.execute(
+            _OPENING_SKIPPED, {"c": company_id, "codes": sorted(OPENING_RELATED)}
+        ).scalars()
+    )
+    changed = 0
+    for log in _locked_logs(ctx, ids):
+        event = ctx.db.get(BusinessEventRow, log.event_id)
+        if event is None:
+            continue
+        own = event.occurred_on >= day
+        related = log.code == CODE_BEFORE_OPENING or _original_date(ctx, event) >= day
+        if not (own and related):
+            continue
+        log.status, log.code, log.message = FAILED, CODE_OPENING_MOVED, OPENING_MOVED
+        log.attempts = max(log.attempts, 1)
+        _touch(ctx, log)
+        changed += 1
+    ctx.db.flush()
+    return changed
 
 
 UNEXPECTED_CODE = "posting_error"
@@ -586,18 +750,22 @@ def complete_manually(ctx: CommandContext, event_id: int) -> uuid.UUID:
     if log.status != FAILED or log.attempts == 0:
         raise not_failed()
     rule = rules.RULES.get(event.event_type)
+    no_voucher = Problem(
+        422,
+        "payload_invalid",
+        "這筆事件沒有可以手動完成的傳票；請依說明處理後按「重新入帳」",
+    )
     if event.reverses_event_id is not None or rule is None:
-        raise Problem(
-            422,
-            "payload_invalid",
-            "這筆事件沒有可以手動完成的傳票；請依說明處理後按「重新入帳」",
-        )
+        raise no_voucher
     existing = _open_draft(ctx, log)
     if existing is not None:
         # 已經手動完成過（例如連點兩下）：回傳同一張草稿
         return existing
     roles = _LenientRoles(ctx)
-    out = _run_rule(rule, _rule_input(ctx, event, roles, partial=True))
+    try:
+        out = _run_rule(rule, _rule_input(ctx, event, roles, partial=True))
+    except rules.NotPosted:
+        raise no_voucher from None
     lines = [line for line in out.lines if line.account_id not in roles.placeholders]
     missing = [line for line in out.lines if line.account_id in roles.placeholders]
     if not lines:
@@ -674,7 +842,7 @@ def _manual_auto_match(ctx: CommandContext, event: BusinessEventRow, voucher: Vo
     roles = _LenientRoles(ctx)
     try:
         out = _run_rule(rule, _rule_input(ctx, event, roles, partial=True))
-    except Problem:
+    except (Problem, rules.NotPosted):
         return
     _auto_match(ctx, event, voucher, roles, out.auto_match)
 
