@@ -309,7 +309,7 @@ def session_payload(
 ) -> dict[str, Any]:
     """login 與 me 共用的回應。除了 csrf 之外不含任何機密。"""
     companies, firms = _memberships(db, account, settings)
-    return {
+    out = {
         "account": _account_out(account),
         "csrf": session.csrf,
         # 工作階段的 id（不是權杖）：前端以它判斷暫存的寫入是不是這個工作階段送出的
@@ -320,6 +320,42 @@ def session_payload(
             str(session.active_company_id) if session.active_company_id is not None else None
         ),
     }
+    # 條款的重新同意（只在雲端版）：重大變更的新版生效後，先顯示差異摘要再請使用者同意；
+    # 沒有同意照樣可以登入、查詢與匯出
+    from src.modules.legal import service as legal_service
+
+    if legal_service.enabled(settings):
+        out["pending_legal"] = legal_service.pending(db, account.id, clock.utcnow())
+    return out
+
+
+def invitations(request: Request, db: Session) -> dict[str, Any]:
+    """`GET /api/v1/auth/invitations`：寄給目前帳號（已驗證的 email）、尚未接受的邀請（公司成員、
+    雲端版另有事務所同仁），`[{kind, id, inviter_name, company_or_firm_name, roles, role_labels,
+    expires_at}]`。邀請信因收件人額度延後或沒收到時，受邀人登入後照樣看得到並可以接受。"""
+    from src.modules.company import service as company_service
+    from src.modules.firm import service as firm_service
+
+    settings = request.app.state.settings
+    account, _session = require_account(request, db, rate_limit=settings.app.rate_limit_per_minute)
+    now = clock.utcnow()
+    items = company_service.inbox(db, account, now)
+    if settings.app.deployment == "cloud":
+        items += firm_service.inbox(db, account, now)
+    return {"invitations": items}
+
+
+def accept_invitation(ctx: AuthContext, kind: str, invitation_id: str) -> dict[str, Any]:
+    """`POST /api/v1/auth/invitations/{kind}/{id}/accept`：接受收件匣裡的邀請（`company`：公司成員；
+    `firm`：事務所同仁，只在雲端版）。不存在、email 不符或過期一律 404 invitation_missing。"""
+    from src.modules.company import service as company_service
+    from src.modules.firm import service as firm_service
+
+    if kind == company_service.INVITATION_KIND:
+        return company_service.accept_by_id(ctx, invitation_id)
+    if kind == firm_service.MEMBER_INVITATION_KIND and ctx.settings.app.deployment == "cloud":
+        return firm_service.accept_by_id(ctx, invitation_id)
+    raise company_service.invitation_missing()
 
 
 def me(request: Request, db: Session) -> dict[str, Any]:
@@ -468,10 +504,22 @@ def insert_account(
 
 
 def register(ctx: AuthContext, body: dict[str, Any]) -> dict[str, str]:
-    """任何人都能註冊；email 已存在時回應完全相同（一律 202 sent），改寄一封提醒信。"""
+    """任何人都能註冊；email 已存在時回應完全相同（一律 202 sent），改寄一封提醒信。
+
+    有生效的服務條款與隱私權政策時必須帶 `accept: {terms: 版本, privacy: 版本}`（子專案 6
+    §5.6.7），缺少或不是目前版本 409 legal_acceptance_required（這個檢查與 email 是否存在無關）；
+    同意的版本跟著驗證信的連結存，驗證 email 時才寫同意紀錄（別人對未驗證的帳號重新註冊不會
+    留下記在那個帳號名下的紀錄）。"""
+    from src.modules.legal import service as legal_service
+
     email, key = parse_email(body.get("email"))
     password = passwords.check_policy(body.get("password"))
     name = parse_display_name(body.get("display_name"))
+    documents = (
+        legal_service.check_register(ctx.db, body.get("accept"), ctx.now)
+        if legal_service.enabled(ctx.settings)
+        else []
+    )
     # 不論 email 是否存在都做一次雜湊，回應時間不透露帳號是否存在
     password_hash = passwords.hash_password(password)
     account_id = insert_account(
@@ -495,6 +543,7 @@ def register(ctx: AuthContext, body: dict[str, Any]) -> dict[str, str]:
             account_id=target,
             password_hash=password_hash,
             display_name=name,
+            legal_accept=legal_service.pack(documents, ctx.now, ctx.ip),
         )
         _queue_mail(ctx, email, key, *_verify_mail(ctx, token))
     elif existing is not None and existing.disabled_at is None:
@@ -514,6 +563,11 @@ def verify(ctx: AuthContext, body: dict[str, Any]) -> dict[str, str]:
             account.password_hash = row.password_hash
         if row.display_name is not None:
             account.display_name = row.display_name
+        # 這個連結那次註冊同意的條款（證明是信箱的主人之後才記在帳號名下）
+        if row.legal_accept is not None:
+            from src.modules.legal import service as legal_service
+
+            legal_service.record_packed(ctx.db, row.legal_accept, account.id)
     # 驗證完成後，其他尚未使用的驗證連結一律作廢，不能再改寫密碼
     tokens.revoke(ctx.db, "verify_email", account.id, ctx.now)
     ctx.db.add(account)

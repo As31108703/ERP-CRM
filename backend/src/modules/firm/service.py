@@ -22,6 +22,7 @@
 
 import re
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -35,9 +36,10 @@ from src.core import clock
 from src.core.ids import token_hex
 from src.core.problem import Problem, ensure
 from src.middleware.session import hash_token
+from src.modules.auth import invite_mail, throttle, tokens
 from src.modules.auth import service as auth_service
-from src.modules.auth import throttle, tokens
 from src.modules.auth.entity import AccountRow
+from src.modules.company import hooks as company_hooks
 from src.modules.company import tax_id as tax_ids
 from src.modules.firm import client_hooks
 from src.modules.firm.client_hooks import NAME_SORT
@@ -73,6 +75,16 @@ CLIENTS_PER_PAGE = 20
 _HEX64_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 # 邀請的回應：不論對方是否存在、是不是公司老闆或事務所負責人，內容都相同
 SENT: dict[str, str] = {"status": "sent"}
+# 收件人的邀請信額度用完：邀請照樣建立，信件下一個整點起補寄（計畫裁定 19）
+DEFERRED: dict[str, Any] = {**SENT, "mail_deferred": True}
+# 每個帳號最多建立幾家事務所（計畫裁定 18；事務所沒有封存，preflight R-41 以 created_by 計算）
+FIRM_LIMIT = 3
+FIRM_LIMIT_MESSAGE = "每個帳號最多建立 3 家記帳事務所"
+# 建立事務所時鎖住同一個帳號（並行建立也不會超過上限）
+_FIRM_CREATE_LOCK = 7316
+# 延後寄出的邀請信（`invite_mail`）與受邀人收件匣的邀請種類
+MEMBER_INVITATION_KIND = "firm"
+ENGAGEMENT_INVITATION_KIND = "engagement"
 
 
 def _audit_firm_event(
@@ -341,12 +353,30 @@ def _queue(
     key: str,
     now: datetime,
     mail: tuple[str, str],
-) -> None:
+    *,
+    bypass_global: bool = False,
+) -> bool:
     """排入提交後寄出的邀請信，信尾加上代寄聲明。邀請信有自己的收件人額度，以發起的公司或
-    事務所（`scope_id`）與收件人計算（與驗證、重設密碼信分開），超過時不寄，回應不變。"""
-    if throttle.allow_invite_mail(db, scope_id, key, now):
-        subject, content = mail
-        mails.append((email, subject, content + auth_service.INVITE_FOOTER))
+    事務所（`scope_id`）與收件人計算（與驗證、重設密碼信分開）；超過時不寄、回傳 False，由
+    呼叫端排入延後寄送（`invite_mail.defer`）。"""
+    if not throttle.allow_invite_mail(db, scope_id, key, now, bypass_global=bypass_global):
+        return False
+    subject, content = mail
+    mails.append((email, subject, content + auth_service.INVITE_FOOTER))
+    return True
+
+
+def _engagement_job_id(invite_id: uuid.UUID, sent_at: datetime) -> str:
+    """委任邀請延後寄送的 id：寄出紀錄重送時沿用同一列，加上這次寄出的時間才不會被舊的工作擋下。"""
+    return f"{invite_id}.{int(sent_at.timestamp() * 1000)}"
+
+
+def _sent_at(db: Session, invite_id: uuid.UUID) -> datetime:
+    return db.exec(
+        select(EngagementInviteRow.sent_at)
+        .where(EngagementInviteRow.id == invite_id)
+        .execution_options(populate_existing=True)
+    ).one()
 
 
 def _site(settings: Settings) -> str:
@@ -359,7 +389,8 @@ def _site(settings: Settings) -> str:
 
 def create(ctx: auth_service.AuthContext, body: dict[str, Any]) -> dict[str, Any]:
     """`POST /api/v1/firm {name, tax_id?}`：已驗證 email 的帳號建立事務所，成為 firm_owner。
-    統一編號選填，只用於顯示（不要求唯一）。"""
+    統一編號選填，只用於顯示（不要求唯一）。這個帳號建立過的事務所已有 `FIRM_LIMIT` 家時
+    409 firm_limit。"""
     account, _session = ctx.require()
     _only_keys(body, {"name", "tax_id"})
     if account.email_verified_at is None:
@@ -369,6 +400,15 @@ def create(ctx: auth_service.AuthContext, body: dict[str, Any]) -> dict[str, Any
     ensure(0 < len(name) <= NAME_MAX, 422, "name_invalid", f"名稱需為 1 到 {NAME_MAX} 個字元")
     raw_tax_id = body.get("tax_id")
     tax_id = None if raw_tax_id in (None, "") else tax_ids.validate(raw_tax_id)
+    ctx.db.execute(
+        text("SELECT pg_advisory_xact_lock(:k, hashtext(:a))"),
+        {"k": _FIRM_CREATE_LOCK, "a": str(account.id)},
+    )
+    created = ctx.db.execute(
+        text("SELECT count(*) FROM firm WHERE created_by = :a"), {"a": account.id}
+    ).scalar_one()
+    if created >= FIRM_LIMIT:
+        raise Problem(409, "firm_limit", FIRM_LIMIT_MESSAGE)
     firm = FirmRow(name=name, tax_id=tax_id, created_by=account.id, created_at=ctx.now)
     ctx.db.add(firm)
     ctx.db.flush()
@@ -551,7 +591,7 @@ def _member_invite_mail(settings: Settings, firm: FirmRow, token: str) -> tuple[
 
 def invite_member(
     ctx: auth_service.AuthContext, body: dict[str, Any], raw_firm_id: str
-) -> dict[str, str]:
+) -> dict[str, Any]:
     """`POST /{firm_id}/members/invite {email}`（firm_owner）：寄出加入事務所的邀請（提交之後
     才寄），回 202 `{status:"sent"}`。同一個 email 尚未接受的舊邀請一併作廢；已是有效成員時
     409 member_exists。超過發起帳號的每小時上限時回應相同，但不建立邀請、不寄信。"""
@@ -597,7 +637,7 @@ def invite_member(
     )
     ctx.db.add(row)
     ctx.db.flush()
-    _queue(
+    sent = _queue(
         ctx.mails,
         ctx.db,
         firm_id,
@@ -606,6 +646,9 @@ def invite_member(
         ctx.now,
         _member_invite_mail(ctx.settings, firm, token),
     )
+    if not sent:
+        # 收件人額度用完：邀請照樣建立，下一個整點起補寄（受邀人登入後也能在收件匣接受）
+        invite_mail.defer(ctx.db, MEMBER_INVITATION_KIND, str(row.id), ctx.now)
     _audit_firm_event(
         ctx,
         action="firm.member_invite",
@@ -613,7 +656,7 @@ def invite_member(
         actor_account_id=account.id,
         target=str(row.id),
     )
-    return SENT
+    return SENT if sent else DEFERRED
 
 
 def _token_invalid() -> Problem:
@@ -632,17 +675,40 @@ def accept_invitation(ctx: auth_service.AuthContext, body: dict[str, Any]) -> di
     token = body["token"]
     if not isinstance(token, str) or _HEX64_RE.fullmatch(token) is None:
         raise _token_invalid()
-    token_hash = hash_token(token)
-    firm_id = ctx.db.exec(
-        select(FirmInvitationRow.firm_id).where(FirmInvitationRow.token_hash == token_hash)
-    ).first()
+    return _accept(ctx, account, FirmInvitationRow.token_hash == hash_token(token), _token_invalid)
+
+
+def _invitation_missing() -> Problem:
+    return Problem(404, "invitation_missing", "找不到這份邀請，可能已過期或已被撤回")
+
+
+def accept_by_id(ctx: auth_service.AuthContext, raw_id: str) -> dict[str, Any]:
+    """`POST /api/v1/auth/invitations/firm/{id}/accept`：登入的帳號（已驗證的 email）接受寄給
+    自己的同仁邀請；不存在、email 不符、已接受、已撤回或已過期一律 404 invitation_missing。"""
+    account, _session = ctx.require()
+    invitation_id = _parse_uuid(raw_id)
+    if invitation_id is None or account.email_verified_at is None:
+        raise _invitation_missing()
+    match = (FirmInvitationRow.id == invitation_id) & (  # type: ignore[arg-type]
+        FirmInvitationRow.email_key == account.email_key
+    )
+    return _accept(ctx, account, match, _invitation_missing)
+
+
+def _accept(
+    ctx: auth_service.AuthContext,
+    account: AccountRow,
+    match: Any,
+    fail: Callable[[], Problem],
+) -> dict[str, Any]:
+    firm_id = ctx.db.exec(select(FirmInvitationRow.firm_id).where(match)).first()
     firm = _lock_firm(ctx.db, firm_id) if firm_id is not None else None
     if firm is None:
-        raise _token_invalid()
+        raise fail()
     invitation = ctx.db.exec(
         select(FirmInvitationRow)
         .where(
-            FirmInvitationRow.token_hash == token_hash,
+            match,
             FirmInvitationRow.expires_at > ctx.now,  # type: ignore[operator]
             col(FirmInvitationRow.accepted_at).is_(None),
             col(FirmInvitationRow.revoked_at).is_(None),
@@ -651,7 +717,7 @@ def accept_invitation(ctx: auth_service.AuthContext, body: dict[str, Any]) -> di
         .execution_options(populate_existing=True)
     ).first()
     if invitation is None or not _inviter_valid(ctx.db, invitation):
-        raise _token_invalid()
+        raise fail()
     if invitation.email_key != account.email_key:
         raise Problem(
             403, "invitation_email_mismatch", "這份邀請寄給另一個 email，請以受邀的 email 登入"
@@ -798,7 +864,7 @@ _OWNED_COMPANIES = text(
 
 def invite_company(
     ctx: auth_service.AuthContext, body: dict[str, Any], raw_firm_id: str
-) -> dict[str, str]:
+) -> dict[str, Any]:
     """`POST /{firm_id}/engagements/invite {email}`（firm_owner）：寄給公司老闆。
 
     一律寫入（或更新）這個 email 的寄出紀錄。對方帳號是公司的有效 owner 時，對他每一家公司
@@ -856,13 +922,39 @@ def invite_company(
                 actor_account_id=account.id,
                 target=str(eid),
             )
-    if not companies:
-        mail = _join_platform_mail(ctx.settings, firm.name, "公司")
-        _queue(ctx.mails, ctx.db, firm_id, email, key, ctx.now, mail)
-    elif created:
-        mail = _engagement_mail(ctx.settings, firm.name, created)
-        _queue(ctx.mails, ctx.db, firm_id, email, key, ctx.now, mail)
-    return SENT
+    mail = (
+        _join_platform_mail(ctx.settings, firm.name, "公司")
+        if not companies
+        else _engagement_mail(ctx.settings, firm.name, created)
+        if created
+        else None
+    )
+    deferred = _send_or_defer(ctx.db, ctx.mails, firm_id, email, key, ctx.now, mail, invite_id)
+    return DEFERRED if deferred else SENT
+
+
+def _send_or_defer(
+    db: Session,
+    mails: list[tuple[str, str, str]],
+    scope_id: uuid.UUID,
+    email: str,
+    key: str,
+    now: datetime,
+    mail: tuple[str, str] | None,
+    invite_id: uuid.UUID,
+    *,
+    bypass_global: bool = False,
+) -> bool:
+    """委任邀請的信：額度用完時排入延後寄送；回傳回應的 `mail_deferred`。不需要寄信時（對方已有
+    pending 或 active 的委任）照樣計入收件人的額度（只是不寄），額度的消耗與回應的順序因此不因
+    對方是否存在、是不是老闆或事務所負責人而不同（修正回合 1 I-1）。"""
+    if mail is None:
+        return not throttle.allow_invite_mail(db, scope_id, key, now, bypass_global=bypass_global)
+    if _queue(mails, db, scope_id, email, key, now, mail, bypass_global=bypass_global):
+        return False
+    job_id = _engagement_job_id(invite_id, _sent_at(db, invite_id))
+    invite_mail.defer(db, ENGAGEMENT_INVITATION_KIND, job_id, now)
+    return True
 
 
 def invite_firm(ctx: CommandContext, body: dict[str, Any]) -> None:
@@ -916,12 +1008,25 @@ def invite_firm(ctx: CommandContext, body: dict[str, Any]) -> None:
         )
         if eid is not None:
             created.append(firm.name)
-    if not firms:
-        mail = _join_platform_mail(ctx.settings, company.company_name, "記帳事務所")
-        _queue(ctx.mails, ctx.db, company.id, email, key, ctx.now, mail)
-    elif created:
-        mail = _engagement_mail(ctx.settings, company.company_name, created)
-        _queue(ctx.mails, ctx.db, company.id, email, key, ctx.now, mail)
+    mail = (
+        _join_platform_mail(ctx.settings, company.company_name, "記帳事務所")
+        if not firms
+        else _engagement_mail(ctx.settings, company.company_name, created)
+        if created
+        else None
+    )
+    # 付費中的公司寄邀請信不受收件人的全域額度限制（計畫裁定 19）
+    ctx.mail_deferred = _send_or_defer(
+        ctx.db,
+        ctx.mails,
+        company.id,
+        email,
+        key,
+        ctx.now,
+        mail,
+        invite_id,
+        bypass_global=company_hooks.paying(ctx.db, company.id),
+    )
 
 
 def _invite_missing() -> Problem:
@@ -1217,3 +1322,134 @@ def assign(
 
 def _assignees_invalid() -> Problem:
     return Problem(422, "assignees_invalid", "請選擇本事務所的同仁")
+
+
+# --- 受邀人收件匣與延後寄出的邀請信（子專案 6 計畫裁定 19） ------------------------------------
+
+_INBOX = text(
+    """
+    SELECT i.id, i.expires_at, f.name AS firm_name, a.display_name AS inviter_name
+    FROM firm_invitation i
+    JOIN firm f ON f.id = i.firm_id
+    LEFT JOIN account a ON a.id = i.invited_by
+    WHERE i.email_key = :key AND i.accepted_at IS NULL AND i.revoked_at IS NULL
+      AND i.expires_at > :now
+    ORDER BY i.created_at, i.id
+    """
+)
+
+
+def inbox(db: Session, account: AccountRow, now: datetime) -> list[dict[str, Any]]:
+    """寄給這個帳號（已驗證的 email）、尚未接受的事務所同仁邀請。"""
+    if account.email_verified_at is None:
+        return []
+    return [
+        {
+            "kind": MEMBER_INVITATION_KIND,
+            "id": str(r.id),
+            "inviter_name": r.inviter_name,
+            "company_or_firm_name": r.firm_name,
+            "roles": [FIRM_STAFF],
+            "role_labels": [FIRM_ROLE_LABELS[FIRM_STAFF]],
+            "expires_at": clock.iso(r.expires_at),
+        }
+        for r in db.execute(_INBOX, {"key": account.email_key, "now": now})
+    ]
+
+
+def _deferred_member(
+    db: Session, settings: Settings, payload: dict[str, Any], now: datetime
+) -> invite_mail.Pending | None:
+    """補寄事務所同仁邀請：邀請仍有效、邀請人仍是負責人時才寄，寄的時候換一組新權杖。"""
+    invitation_id = _parse_uuid(payload.get("id"))
+    row = db.get(FirmInvitationRow, invitation_id) if invitation_id is not None else None
+    if row is None or row.accepted_at is not None or row.revoked_at is not None:
+        return None
+    if row.expires_at <= now or not _inviter_valid(db, row):
+        return None
+    firm = db.get(FirmRow, row.firm_id)
+    if firm is None:
+        return None
+    invitation = row
+
+    def compose(session: Session) -> tuple[str, str]:
+        token = token_hex(32)
+        invitation.token_hash = hash_token(token)
+        session.add(invitation)
+        session.flush()
+        subject, content = _member_invite_mail(settings, firm, token)
+        return subject, content + auth_service.INVITE_FOOTER
+
+    return invite_mail.Pending(
+        scope_id=firm.id,
+        email=row.email,
+        email_key=row.email_key,
+        bypass_global=False,
+        compose=compose,
+    )
+
+
+_INVITE_ENGAGEMENTS = text(
+    """
+    SELECT e.status, w.company_name, f.name AS firm_name
+    FROM engagement e
+    JOIN workspace w ON w.id = e.company_id
+    JOIN firm f ON f.id = e.firm_id
+    WHERE e.invite_id = :invite
+    ORDER BY w.company_name, f.name, e.id
+    """
+)
+
+
+def _deferred_engagement(
+    db: Session, settings: Settings, payload: dict[str, Any], now: datetime
+) -> invite_mail.Pending | None:
+    """補寄委任邀請的信：寄出紀錄未撤回、也沒有更新的一次寄出時才寄。這次寄出建立的委任還在
+    pending 時寄委任通知；沒有任何委任（對方當時沒有公司或事務所）時寄「邀請你加入」；委任已被
+    處理時不寄。"""
+    raw = str(payload.get("id", ""))
+    invite_part, _sep, _stamp = raw.partition(".")
+    invite_id = _parse_uuid(invite_part)
+    invite = db.get(EngagementInviteRow, invite_id) if invite_id is not None else None
+    if invite is None or invite.revoked_at is not None:
+        return None
+    if _engagement_job_id(invite.id, invite.sent_at) != raw:
+        return None
+    rows = db.execute(_INVITE_ENGAGEMENTS, {"invite": invite.id}).all()
+    by_firm = invite.initiated_by == BY_FIRM
+    if by_firm:
+        assert invite.firm_id is not None
+        firm = db.get(FirmRow, invite.firm_id)
+        if firm is None:
+            return None
+        inviter, wanted, scope = firm.name, "公司", firm.id
+        bypass = False
+    else:
+        assert invite.company_id is not None
+        company = db.get(WorkspaceRow, invite.company_id)
+        if company is None or company.archived_at is not None:
+            return None
+        inviter, wanted, scope = company.company_name, "記帳事務所", company.id
+        bypass = company_hooks.paying(db, company.id)
+    if not rows:
+        mail = _join_platform_mail(settings, inviter, wanted)
+    else:
+        targets = [r.company_name if by_firm else r.firm_name for r in rows if r.status == PENDING]
+        if not targets:
+            return None
+        mail = _engagement_mail(settings, inviter, targets)
+
+    def compose(_session: Session) -> tuple[str, str]:
+        return mail[0], mail[1] + auth_service.INVITE_FOOTER
+
+    return invite_mail.Pending(
+        scope_id=scope,
+        email=invite.invitee_email,
+        email_key=invite.invitee_key,
+        bypass_global=bypass,
+        compose=compose,
+    )
+
+
+invite_mail.register(MEMBER_INVITATION_KIND, _deferred_member)
+invite_mail.register(ENGAGEMENT_INVITATION_KIND, _deferred_engagement)

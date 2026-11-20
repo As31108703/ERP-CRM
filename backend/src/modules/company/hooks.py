@@ -7,6 +7,9 @@
   雲端版開始試用的 `billing.trial`，preflight R-7）；沒有給時一律執行。
 - `register_precheck(name, fn)`：建立公司**之前**（寫入公司列之前）的檢查
   `fn(db, settings, account_id)`，拋出 Problem 時不建立（例如每個帳號同時試用中的公司上限）。
+- `register_paying(fn)`／`paying(db, company_id)`：公司是不是付費中（雲端版的訂閱 `active`，由
+  `billing` 登記；沒有登記時一律 False）。付費中的公司寄邀請信不受收件人的全域額度限制
+  （子專案 6 計畫裁定 19），公司模組不必匯入 billing。
 """
 
 from collections.abc import Callable
@@ -25,6 +28,8 @@ Precheck = Callable[[Session, Settings, UUID], None]
 # 名稱 → (掛鉤, 是否適用)；同名重複登記時取代原本的設定
 _HOOKS: dict[str, tuple[Hook, Applies | None]] = {}
 _PRECHECKS: dict[str, Precheck] = {}
+Paying = Callable[[Session, UUID], bool]
+_PAYING: list[Paying] = []
 
 
 def register(name: str, fn: Hook, *, applies: Applies | None = None) -> None:
@@ -47,3 +52,12 @@ def run(db: Session, company: WorkspaceRow, now: datetime, *, settings: Settings
         fn, applies = _HOOKS[name]
         if applies is None or applies(settings):
             fn(db, company, now)
+
+
+def register_paying(fn: Paying) -> None:
+    """登記「公司是不是付費中」的判斷（再次登記時取代）。"""
+    _PAYING[:] = [fn]
+
+
+def paying(db: Session, company_id: UUID) -> bool:
+    return any(fn(db, company_id) for fn in _PAYING)

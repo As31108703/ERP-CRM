@@ -862,6 +862,11 @@ def test_production_routes_require_auth(new_client, outbox: list):
         assert re.search(r"erpcrm_support=[0-9a-f]", res.headers.get("set-cookie", "")) is None
         if path == "/api/v1/support/session/end":
             assert res.status_code == 200 and res.json() == {"status": "ok"}
+        elif (method, path) == ("GET", "/api/v1/legal"):
+            # 條款是公開頁（子專案 6 Task 21）：沒有生效的文件時是空清單
+            assert res.status_code == 200 and res.json() == {"documents": []}
+        elif (method, path) == ("GET", "/api/v1/legal/x"):
+            assert error(res) == (404, "legal_missing"), res.text
         elif (method, path) in support_public:
             assert error(res) == support_public[(method, path)], (method, path, res.text)
         elif path.startswith(f"{PLATFORM}/"):

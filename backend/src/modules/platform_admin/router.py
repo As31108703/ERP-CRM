@@ -33,15 +33,28 @@ from src.core import clock
 from src.core.canonical import digest
 from src.core.problem import Problem, ensure
 from src.modules.auth import service as auth_service
-from src.modules.platform_admin import auth, bills, companies, health, operators, plans
+from src.modules.platform_admin import (
+    auth,
+    bills,
+    companies,
+    health,
+    incidents,
+    legal_admin,
+    operators,
+    plans,
+    tax_id_claims,
+)
 from src.modules.platform_admin.entity import (
     BILLS_MANAGE,
     COMPANIES_MANAGE,
     COMPANIES_READ,
     HEALTH_READ,
+    INCIDENTS_MANAGE,
+    LEGAL_MANAGE,
     OPERATORS_MANAGE,
     PLANS_MANAGE,
     SUPPORT_VIEW,
+    TAX_ID_CLAIMS_MANAGE,
     roles_for,
 )
 from src.modules.platform_admin.guard import check_platform_origin, platform_guard
@@ -615,3 +628,263 @@ def enter_support(request: Request, grant_id: str) -> dict[str, Any]:
             db.rollback()
             raise
     return out
+
+
+# --- 條款（子專案 6 Task 21）------------------------------------------------------------------
+
+
+@router.get("/legal")
+def list_legal(request: Request) -> dict[str, Any]:
+    def run(db: Session, ctx: auth.OperatorContext) -> tuple[Any, None]:
+        return legal_admin.list_documents(db, ctx.now), None
+
+    return _read(request, LEGAL_MANAGE, "legal.list", run)
+
+
+@router.get("/legal/{kind}/{version}")
+def get_legal(request: Request, kind: str, version: str) -> dict[str, Any]:
+    def run(db: Session, _ctx: auth.OperatorContext) -> tuple[Any, dict[str, Any]]:
+        return legal_admin.get_document(db, kind, version), {"kind": kind, "version": version}
+
+    return _read(request, LEGAL_MANAGE, "legal.get", run)
+
+
+@router.post("/legal")
+def publish_legal(
+    request: Request, response: Response, background: BackgroundTasks, raw: bytes = Raw
+) -> dict[str, Any]:
+    def handler(db: Session, ctx: auth.OperatorContext, body: dict[str, Any]) -> Effect:
+        result, detail = legal_admin.publish(db, ctx.operator_id, body, ctx.now)
+        return Effect(result=result, detail=detail)
+
+    return _write(
+        request,
+        raw,
+        background,
+        response,
+        capability=LEGAL_MANAGE,
+        action="legal.publish",
+        reauth=True,
+        handler=handler,
+    )
+
+
+@router.patch("/legal/{kind}/{version}")
+def change_legal(
+    request: Request,
+    response: Response,
+    background: BackgroundTasks,
+    kind: str,
+    version: str,
+    raw: bytes = Raw,
+) -> dict[str, Any]:
+    """已發布的版本不能修改：一律 409 `legal_document_published`（失敗也寫平台稽核）。"""
+
+    def handler(db: Session, _ctx: auth.OperatorContext, _body: dict[str, Any]) -> Effect:
+        legal_admin.refuse_change(db, kind, version)
+        raise AssertionError("unreachable")
+
+    return _write(
+        request,
+        raw,
+        background,
+        response,
+        capability=LEGAL_MANAGE,
+        action="legal.change",
+        reauth=False,
+        handler=handler,
+    )
+
+
+# --- 個資事故（子專案 6 Task 21）---------------------------------------------------------------
+
+
+@router.get("/incidents")
+def list_incidents(request: Request) -> dict[str, Any]:
+    def run(db: Session, ctx: auth.OperatorContext) -> tuple[Any, dict[str, Any]]:
+        out = incidents.list_incidents(db, ctx.now)
+        return out, {"count": len(out["items"])}
+
+    return _read(request, INCIDENTS_MANAGE, "incidents.list", run)
+
+
+@router.get("/incidents/{incident_id}")
+def get_incident(request: Request, incident_id: str) -> dict[str, Any]:
+    def run(db: Session, ctx: auth.OperatorContext) -> tuple[Any, dict[str, Any]]:
+        out = incidents.get_incident(db, incident_id, ctx.now)
+        return out, {"incident_id": out["id"]}
+
+    return _read(request, INCIDENTS_MANAGE, "incidents.get", run)
+
+
+@router.get("/incidents/{incident_id}/notice-drafts")
+def incident_drafts(request: Request, incident_id: str) -> dict[str, Any]:
+    def run(db: Session, _ctx: auth.OperatorContext) -> tuple[Any, dict[str, Any]]:
+        out = incidents.notice_drafts(db, incident_id)
+        return out, {"incident_id": out["incident_id"], "drafts": len(out["drafts"])}
+
+    return _read(request, INCIDENTS_MANAGE, "incidents.notice_drafts", run)
+
+
+@router.get("/incidents/{incident_id}/export")
+def export_incident(request: Request, incident_id: str) -> dict[str, Any]:
+    def run(db: Session, ctx: auth.OperatorContext) -> tuple[Any, dict[str, Any]]:
+        out = incidents.export(db, incident_id, ctx.now)
+        return out, {"incident_id": out["incident"]["id"]}
+
+    return _read(request, INCIDENTS_MANAGE, "incidents.export", run)
+
+
+def _incident_write(
+    path: str,
+    action: str,
+    run: Callable[[Session, auth.OperatorContext, str, dict[str, Any], list], dict[str, Any]],
+    *,
+    method: str = "POST",
+    reauth: bool = False,
+) -> None:
+    def endpoint(
+        request: Request,
+        response: Response,
+        background: BackgroundTasks,
+        incident_id: str,
+        raw: bytes = Raw,
+    ) -> dict[str, Any]:
+        def handler(db: Session, ctx: auth.OperatorContext, body: dict[str, Any]) -> Effect:
+            mails: list[tuple[str, str, str]] = []
+            detail = run(db, ctx, incident_id, body, mails)
+            return Effect(result={"incident_id": detail["incident_id"]}, detail=detail, mails=mails)
+
+        return _write(
+            request,
+            raw,
+            background,
+            response,
+            capability=INCIDENTS_MANAGE,
+            action=action,
+            reauth=reauth,
+            handler=handler,
+        )
+
+    router.add_api_route(f"/incidents/{{incident_id}}{path}", endpoint, methods=[method])
+
+
+@router.post("/incidents")
+def create_incident(
+    request: Request, response: Response, background: BackgroundTasks, raw: bytes = Raw
+) -> dict[str, Any]:
+    def handler(db: Session, ctx: auth.OperatorContext, body: dict[str, Any]) -> Effect:
+        incident_id = incidents.create(db, ctx.operator_id, body, ctx.now)
+        return Effect(result={"incident_id": incident_id}, detail={"incident_id": incident_id})
+
+    return _write(
+        request,
+        raw,
+        background,
+        response,
+        capability=INCIDENTS_MANAGE,
+        action="incidents.create",
+        reauth=False,
+        handler=handler,
+    )
+
+
+_incident_write(
+    "",
+    "incidents.update",
+    lambda db, ctx, iid, body, _m: incidents.update(db, ctx.operator_id, iid, body, ctx.now),
+    method="PATCH",
+)
+_incident_write(
+    "/events",
+    "incidents.event",
+    lambda db, ctx, iid, body, _m: {
+        "incident_id": incidents.add_event(db, ctx.operator_id, iid, body, ctx.now)
+    },
+)
+_incident_write(
+    "/companies",
+    "incidents.companies",
+    lambda db, ctx, iid, body, _m: incidents.add_companies(db, ctx.operator_id, iid, body, ctx.now),
+)
+# 寄信給受影響的帳號：真的寄出，需要重新驗證
+_incident_write(
+    "/notify-accounts",
+    "incidents.notify_accounts",
+    lambda db, ctx, iid, body, mails: incidents.notify_accounts(
+        db, ctx.operator_id, iid, body, ctx.now, mails
+    ),
+    reauth=True,
+)
+
+
+# --- 統一編號申請（子專案 6 Task 21）-----------------------------------------------------------
+
+
+@router.get("/tax-id-claims")
+def list_tax_id_claims(request: Request, status: str | None = None) -> dict[str, Any]:
+    def run(db: Session, _ctx: auth.OperatorContext) -> tuple[Any, dict[str, Any]]:
+        out = tax_id_claims.list_claims(db, status)
+        return out, {"count": len(out["items"]), "status": status or None}
+
+    return _read(request, TAX_ID_CLAIMS_MANAGE, "tax_id_claims.list", run)
+
+
+@router.post("/tax-id-claims/{claim_id}/release")
+def release_tax_id(
+    request: Request,
+    response: Response,
+    background: BackgroundTasks,
+    claim_id: str,
+    raw: bytes = Raw,
+) -> dict[str, Any]:
+    """釋出統一編號：效果不可逆，需要重新驗證並再輸入一次統一編號確認。"""
+    settings = _settings(request)
+
+    def handler(db: Session, ctx: auth.OperatorContext, body: dict[str, Any]) -> Effect:
+        mails: list[tuple[str, str, str]] = []
+        detail, company_id = tax_id_claims.release(
+            db, settings, ctx.operator_id, claim_id, body, ctx.now, mails
+        )
+        return Effect(
+            result={"claim_id": detail["claim_id"]},
+            company_id=company_id,
+            detail=detail,
+            mails=mails,
+        )
+
+    return _write(
+        request,
+        raw,
+        background,
+        response,
+        capability=TAX_ID_CLAIMS_MANAGE,
+        action="tax_id_claims.release",
+        reauth=True,
+        handler=handler,
+    )
+
+
+@router.post("/tax-id-claims/{claim_id}/reject")
+def reject_tax_id(
+    request: Request,
+    response: Response,
+    background: BackgroundTasks,
+    claim_id: str,
+    raw: bytes = Raw,
+) -> dict[str, Any]:
+    def handler(db: Session, ctx: auth.OperatorContext, body: dict[str, Any]) -> Effect:
+        mails: list[tuple[str, str, str]] = []
+        detail = tax_id_claims.reject(db, ctx.operator_id, claim_id, body, ctx.now, mails)
+        return Effect(result={"claim_id": detail["claim_id"]}, detail=detail, mails=mails)
+
+    return _write(
+        request,
+        raw,
+        background,
+        response,
+        capability=TAX_ID_CLAIMS_MANAGE,
+        action="tax_id_claims.reject",
+        reauth=False,
+        handler=handler,
+    )

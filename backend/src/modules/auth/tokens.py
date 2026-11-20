@@ -5,7 +5,7 @@
 
 import uuid
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Any, Literal
 
 from sqlalchemy import update
 from sqlmodel import Session
@@ -41,6 +41,7 @@ def issue(
     email: str | None = None,
     password_hash: str | None = None,
     display_name: str | None = None,
+    legal_accept: dict[str, Any] | None = None,
 ) -> str:
     """建立權杖並回傳明文（只用來組連結，不得寫進日誌）。
 
@@ -57,6 +58,7 @@ def issue(
             email=email,
             password_hash=password_hash,
             display_name=display_name,
+            legal_accept=legal_accept,
             expires_at=now + TTL[purpose],
             created_at=now,
         )
@@ -104,6 +106,7 @@ def consume(db: Session, purpose: Purpose, token: object, now: datetime) -> Auth
             AuthTokenRow.email,
             AuthTokenRow.password_hash,
             AuthTokenRow.display_name,
+            AuthTokenRow.legal_accept,
         )
         .execution_options(synchronize_session=False)
     ).first()
@@ -116,6 +119,7 @@ def consume(db: Session, purpose: Purpose, token: object, now: datetime) -> Auth
         email=row.email,
         password_hash=row.password_hash,
         display_name=row.display_name,
+        legal_accept=row.legal_accept,
         expires_at=now,
         used_at=now,
     )

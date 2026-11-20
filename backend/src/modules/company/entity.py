@@ -25,6 +25,8 @@ COMMANDS: tuple[Command, ...] = (
     Command("company.accept", "auth:write", "system"),
     Command("company.signup", "auth:write", "create"),
     Command("company.switch", "auth:write", "system"),
+    # 統一編號被別人先建立公司時提出申請（子專案 6 計畫裁定 17；只在雲端版）
+    Command("company.tax_id_claim", "auth:write", "create", cloud_only=True, label="申請統一編號"),
     Command("company.update", "company:manage", "update"),
     Command("company.invite", "company:manage_members", "create"),
     Command("company.member_update", "company:manage_members", "update"),

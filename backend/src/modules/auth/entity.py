@@ -2,8 +2,10 @@
 
 import uuid
 from datetime import datetime
+from typing import Any
 
 from sqlalchemy import ARRAY, Column, DateTime, Text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlmodel import Field, SQLModel
 
 from src.core import clock
@@ -67,6 +69,10 @@ class AuthTokenRow(SQLModel, table=True):
     email: str | None = None
     password_hash: str | None = None
     display_name: str | None = None
+    # 註冊時同意的條款版本（驗證 email 時才寫同意紀錄，見 migration 514）
+    legal_accept: dict[str, Any] | None = Field(
+        default=None, sa_column=Column(JSONB, nullable=True)
+    )
     expires_at: datetime = Field(sa_column=_tz())
     used_at: datetime | None = Field(default=None, sa_column=_tz(nullable=True))
     created_at: datetime = Field(default_factory=_now, sa_column=_tz())

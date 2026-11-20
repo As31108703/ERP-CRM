@@ -27,6 +27,9 @@ COMPANIES_MANAGE = "companies.manage"
 OPERATORS_MANAGE = "operators.manage"
 PLANS_MANAGE = "plans.manage"
 SUPPORT_VIEW = "support.view"
+LEGAL_MANAGE = "legal.manage"
+INCIDENTS_MANAGE = "incidents.manage"
+TAX_ID_CLAIMS_MANAGE = "tax_id_claims.manage"
 CAPABILITIES: dict[str, frozenset[str]] = {
     # 公司清單：名稱、統編、方案、狀態、成員數、各集合筆數、最後活動時間、建立時間
     COMPANIES_READ: frozenset({OPERATOR, BILLING, ADMIN}),
@@ -41,6 +44,10 @@ CAPABILITIES: dict[str, frozenset[str]] = {
     PLANS_MANAGE: frozenset({ADMIN}),
     # 以支援授權查看公司資料（需公司授權；Task 12 實作）
     SUPPORT_VIEW: frozenset({OPERATOR, ADMIN}),
+    # 條款發布、個資事故、統一編號申請的審核與釋出（子專案 6 Task 21）
+    LEGAL_MANAGE: frozenset({ADMIN}),
+    INCIDENTS_MANAGE: frozenset({ADMIN}),
+    TAX_ID_CLAIMS_MANAGE: frozenset({ADMIN}),
 }
 
 

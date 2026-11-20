@@ -11,7 +11,7 @@ from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response
 
-from src.modules.company import service
+from src.modules.company import service, tax_id_claims
 from src.modules.company.entity import COMMANDS, MODULE
 from src.platform import commands
 from src.platform.context import CommandContext
@@ -32,7 +32,14 @@ Pipeline = Depends(get_pipeline)
 Raw = Depends(raw_body)
 
 
-def _account_route(path: str, action: str, handler: AuthHandler, *, requires_session: bool) -> None:
+def _account_route(
+    path: str,
+    action: str,
+    handler: AuthHandler,
+    *,
+    requires_session: bool,
+    status_code: int = 200,
+) -> None:
     def endpoint(
         request: Request,
         response: Response,
@@ -50,7 +57,7 @@ def _account_route(path: str, action: str, handler: AuthHandler, *, requires_ses
             requires_session=requires_session,
         )
 
-    router.add_api_route(path, endpoint, methods=["POST"], name=action)
+    router.add_api_route(path, endpoint, methods=["POST"], name=action, status_code=status_code)
 
 
 _account_route("", "company.create", service.create, requires_session=True)
@@ -58,6 +65,14 @@ _account_route("/switch", "company.switch", service.switch, requires_session=Tru
 _account_route("/invitations/accept", "company.accept", service.accept, requires_session=True)
 # 還沒有帳號的人以邀請連結設定密碼（沒有工作階段：Origin 與 IP 節流）
 _account_route("/invitations/signup", "company.signup", service.signup, requires_session=False)
+# 統一編號申請（只在雲端版；自架版的命令一律 404 not_available_in_production）
+_account_route(
+    "/tax-id-claims",
+    tax_id_claims.CLAIM,
+    tax_id_claims.claim,
+    requires_session=True,
+    status_code=202,
+)
 
 
 @router.get("")
