@@ -18,8 +18,11 @@
 7. 不論成功或失敗，最後都刪掉演練資料庫（`finally`，同樣經過守門）：還原出來的是明文的完整資料，
    不留在伺服器上。`keep=True`（`backup drill --keep`）才留著給
    `python -m src.cli verify --database restore_drill` 檢查，檢查完請再演練一次（不加 `--keep`）
-   刪掉；
+   刪掉（這次沒有建立演練資料庫時，`--keep` 不算留著，照樣刪掉上一次留下的）；
 8. 結果寫進**主資料庫**的 `ops_drill_log`（`ok`：檢查全部通過且列數全部相符；其餘 `failed`）。
+
+連不上維護用資料庫（`postgres`）時不取鎖、不 DROP，照樣記一筆失敗（訊息只有例外類型），CLI 以
+`drill_failed` 結束。
 
 紀錄與輸出只有代碼、計數、表名與檔名，不含資料內容；外部工具的錯誤訊息去掉 `DETAIL` 等可能帶
 資料的行，再經 `scrub_pii` 與密鑰遮蔽（`pgtools.safe_message`）。
@@ -59,8 +62,8 @@ _LOCK = text("SELECT pg_try_advisory_lock(hashtextextended(:k, 0))")
 _UNLOCK = text("SELECT pg_advisory_unlock(hashtextextended(:k, 0))")
 
 _INSERT = text(
-    "INSERT INTO ops_drill_log (started_at, finished_at, backup_file, status, checks, "
-    "count_diff, message) VALUES (:started, :finished, :backup, :status, "
+    "INSERT INTO ops_drill_log (started_at, finished_at, backup_file, backup_encrypted, status, "
+    "checks, count_diff, message) VALUES (:started, :finished, :backup, :encrypted, :status, "
     "CAST(:checks AS jsonb), CAST(:diff AS jsonb), :message) RETURNING id"
 )
 
@@ -73,9 +76,15 @@ class DrillResult:
     finished_at: datetime
     database: str = ""
     backup_file: str | None = None
+    # 演練用的每日備份有沒有加密（找不到備份時 None）
+    backup_encrypted: bool | None = None
     checks: list[dict[str, Any]] = field(default_factory=list)
     count_diff: dict[str, list[int | None]] = field(default_factory=dict)
+    # 這次演練建立了演練資料庫（`--keep` 只在建立之後才算留著）
+    created: bool = False
     kept: bool = False
+    # 連不上維護用資料庫（`postgres`）：沒有取鎖、也沒有碰任何資料庫
+    unreachable: bool = False
     id: int | None = None
 
     @property
@@ -185,6 +194,7 @@ def _restore_and_check(
                 return
             source = temp
         _recreate(admin, name, settings)
+        result.created = True
         pgtools.restore(drill_settings(settings, name), source, name)
     except pgtools.ToolError as exc:
         result.message = "還原演練失敗：" + pgtools.safe_message(exc, settings)
@@ -222,6 +232,7 @@ def _drill_locked(admin: Connection, settings: Settings, name: str, result: Dril
             return
         dump, counts = found
         result.backup_file = str(dump)
+        result.backup_encrypted = dump.name.endswith(backup.ENCRYPTED)
         _restore_and_check(admin, settings, name, dump, counts, result)
 
 
@@ -233,6 +244,7 @@ def _record(engine: Engine, result: DrillResult) -> None:
                 "started": result.started_at,
                 "finished": result.finished_at,
                 "backup": result.backup_file,
+                "encrypted": result.backup_encrypted,
                 "status": result.status,
                 "checks": json.dumps(result.checks),
                 "diff": json.dumps(result.count_diff),
@@ -252,6 +264,33 @@ def _cleanup(admin: Connection, name: str, settings: Settings, result: DrillResu
         )
 
 
+def _locked_run(
+    admin: Connection, settings: Settings, name: str, lock_key: str, keep: bool, result: DrillResult
+) -> None:
+    if not admin.execute(_LOCK, {"k": lock_key}).scalar():
+        result.message = "還原演練失敗：另一個還原演練正在進行"
+        return
+    try:
+        _drill_locked(admin, settings, name, result)
+    except backup.BackupError as exc:
+        result.status = FAILED
+        result.message = str(exc)
+    except Exception as exc:
+        # 只記例外類型：連線錯誤的訊息含主機與資料庫名稱
+        result.status = FAILED
+        result.message = f"還原演練失敗（{type(exc).__name__}）"
+    finally:
+        try:
+            if keep and result.created:
+                result.kept = True
+            else:
+                # 還原出來的是明文的完整資料：不論成功或失敗都刪掉（經過守門）。`--keep` 但這次
+                # 沒有建立演練資料庫時也一樣，不留下上一次的
+                _cleanup(admin, name, settings, result)
+        finally:
+            admin.execute(_UNLOCK, {"k": lock_key})
+
+
 def run_drill(
     settings: Settings, now: datetime, *, database: str | None = None, keep: bool = False
 ) -> DrillResult:
@@ -264,28 +303,19 @@ def run_drill(
     engine = make_engine(settings)
     lock_key = f"erpcrm restore drill:{name}"
     try:
-        with admin_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as admin:
-            if not admin.execute(_LOCK, {"k": lock_key}).scalar():
-                result.message = "還原演練失敗：另一個還原演練正在進行"
-            else:
-                try:
-                    _drill_locked(admin, settings, name, result)
-                except backup.BackupError as exc:
-                    result.status = FAILED
-                    result.message = str(exc)
-                except Exception as exc:
-                    # 只記例外類型：連線錯誤的訊息含主機與資料庫名稱
-                    result.status = FAILED
-                    result.message = f"還原演練失敗（{type(exc).__name__}）"
-                finally:
-                    try:
-                        if keep:
-                            result.kept = True
-                        else:
-                            # 還原出來的是明文的完整資料：不論成功或失敗都刪掉（經過守門）
-                            _cleanup(admin, name, settings, result)
-                    finally:
-                        admin.execute(_UNLOCK, {"k": lock_key})
+        try:
+            admin_conn = admin_engine.connect()
+        except Exception as exc:
+            # 連不上維護用資料庫：沒有取鎖、沒有 DROP（fail closed）。只記例外類型：連線錯誤的
+            # 訊息含主機、帳號與資料庫名稱
+            admin_conn = None
+            result.unreachable = True
+            result.message = (
+                f"還原演練失敗：連不上維護用資料庫 {MAINTENANCE_DATABASE}（{type(exc).__name__}）"
+            )
+        if admin_conn is not None:
+            with admin_conn.execution_options(isolation_level="AUTOCOMMIT") as admin:
+                _locked_run(admin, settings, name, lock_key, keep, result)
         result.finished_at = now + timedelta(seconds=time.monotonic() - started)
         _record(engine, result)
     finally:

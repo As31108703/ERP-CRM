@@ -174,11 +174,11 @@ _DRILL_LAST = text(
     "ORDER BY id DESC LIMIT 1"
 )
 _DRILL_LAST_OK = text("SELECT max(finished_at) FROM ops_drill_log WHERE status = 'ok'")
-# 最近一次演練用的備份檔（判斷每日備份有沒有加密：加密的是 `.dump.enc`）
-_DRILL_LAST_BACKUP = text(
-    "SELECT backup_file FROM ops_drill_log WHERE backup_file IS NOT NULL ORDER BY id DESC LIMIT 1"
+# 最近一次演練用的每日備份有沒有加密（演練找到備份時寫入 `backup_encrypted`）
+_DRILL_LAST_ENCRYPTED = text(
+    "SELECT backup_encrypted FROM ops_drill_log WHERE backup_encrypted IS NOT NULL "
+    "ORDER BY id DESC LIMIT 1"
 )
-ENCRYPTED_SUFFIX = ".dump.enc"
 # 最近一次成功的還原演練超過這麼久（或從來沒有）時，`/api/ready` 的 `restore_drill` 為 warn
 DRILL_STALE = timedelta(hours=48)
 
@@ -212,13 +212,10 @@ def drill_stats(db: Session) -> dict[str, Any]:
     """還原演練：`last` 是最近一筆紀錄（沒有時 None），`last_ok_at` 是最近一次成功的完成時間，
     `backup_encrypted` 是最近一次演練用的每日備份有沒有加密（還沒有演練過備份時 None）。"""
     row = db.execute(_DRILL_LAST).mappings().first()
-    backup_file = db.execute(_DRILL_LAST_BACKUP).scalar()
     return {
         "last": dict(row) if row is not None else None,
         "last_ok_at": db.execute(_DRILL_LAST_OK).scalar(),
-        "backup_encrypted": (
-            None if backup_file is None else str(backup_file).endswith(ENCRYPTED_SUFFIX)
-        ),
+        "backup_encrypted": db.execute(_DRILL_LAST_ENCRYPTED).scalar(),
     }
 
 

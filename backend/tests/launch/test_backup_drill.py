@@ -309,6 +309,47 @@ def test_drill_restores_and_logs(ops: Ops) -> None:
     assert third.status == "ok" and not _drill_db_exists()
 
 
+def test_drill_keep_only_when_created_and_encrypted_column(ops: Ops) -> None:
+    """N-3：這次沒有建立演練資料庫時（找不到備份）`--keep` 不算留著；N-2：每一筆紀錄寫下演練
+    用的每日備份有沒有加密（找不到備份時是 NULL）。"""
+    missing = drill.run_drill(ops.settings, clock.utcnow(), keep=True)
+    assert missing.status == "failed" and not missing.created and not missing.kept
+    assert not _drill_db_exists()
+    plain = ops.with_backup(encryption_key=None)
+    backup.run_backup(plain, clock.utcnow())
+    assert drill.run_drill(plain, clock.utcnow()).status == "ok"
+    backup.run_backup(ops.settings, clock.utcnow() + timedelta(seconds=1))
+    assert drill.run_drill(ops.settings, clock.utcnow()).status == "ok"
+    assert [r["backup_encrypted"] for r in ops.drills()] == [None, False, True]
+
+
+def test_drill_records_unreachable_maintenance_db(
+    ops: Ops, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N-1：連不上維護用資料庫時照樣記一筆失敗（只有例外類型，沒有主機與帳號），CLI 不印
+    traceback，以 drill_failed 結束。"""
+    backup.run_backup(ops.settings, clock.utcnow())
+    real = drill.make_engine
+
+    def unreachable(settings: Settings) -> Engine:
+        if settings.database.name == drill.MAINTENANCE_DATABASE:
+            database = settings.database.model_copy(update={"host": "127.0.0.1", "port": 9})
+            settings = settings.model_copy(update={"database": database})
+        return real(settings)
+
+    monkeypatch.setattr(drill, "make_engine", unreachable)
+    result = drill.run_drill(ops.settings, clock.utcnow())
+    assert result.status == "failed" and result.unreachable
+    [row] = ops.drills()
+    assert row["status"] == "failed" and "OperationalError" in row["message"]
+    assert "連不上維護用資料庫" in row["message"]
+    for leaked in ("127.0.0.1", ops.settings.database.user, ops.settings.database.host):
+        assert leaked not in row["message"], leaked
+    code, out = _cli(ops.settings, capsys, "backup", "drill")
+    assert code == 1 and "drill_failed" in out and "Traceback" not in out
+    assert ops.settings.database.user not in out and len(ops.drills()) == 2
+
+
 def test_drill_refuses_other_databases(ops: Ops, monkeypatch: pytest.MonkeyPatch) -> None:
     statements: list[str] = []
     engines: list[Any] = []
@@ -588,8 +629,19 @@ def test_tool_errors_drop_data_lines() -> None:
         "Command was: COPY public.customer (id, name) FROM stdin;",
     )
     message = pgtools.safe_message(error, Settings())
-    assert message.startswith("pg_restore 執行失敗：") and "x_pkey" in message
+    assert message.startswith("pg_restore 執行失敗：") and "duplicate key" in message
     for leaked in ("canary.user", "王小明", "臺北市", "Failing row", "COPY"):
+        assert leaked not in message, leaked
+    # N-4：`ERROR:` 行引號裡的值（COPY 的型別錯誤會帶出一個欄位值）也遮蔽
+    typed = pgtools.ToolError(
+        "pg_restore",
+        'pg_restore: error: COPY failed for table "customer": '
+        'ERROR:  invalid input syntax for type integer: "王小明"\n'
+        "ERROR:  value too long for type character varying(8): 'A123456789'",
+    )
+    message = pgtools.safe_message(typed, Settings())
+    assert "invalid input syntax for type integer" in message and "value too long" in message
+    for leaked in ("王小明", "A123456789"):
         assert leaked not in message, leaked
 
 

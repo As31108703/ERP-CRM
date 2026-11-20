@@ -340,6 +340,8 @@ def _backup_drill(args: argparse.Namespace, settings: Settings) -> int:
     _checked_engine(settings)
     ops_daemon.install_sigterm()
     result = ops_drill.run_drill(settings, clock.utcnow(), keep=args.keep)
+    if result.unreachable:
+        raise CliError("drill_failed", result.message)
     print(result.message)
     if result.kept:
         print(
