@@ -1202,6 +1202,11 @@ def _restricted_view(ctx: CommandContext, doc: ShipmentRow, data: dict[str, Any]
     return data
 
 
+def prefetch(ctx: CommandContext, docs: list[ShipmentRow]) -> None:
+    """清單的一頁：一次查好限制顯示（`mask.prefetch_restricted`）。"""
+    mask.prefetch_restricted(ctx, KIND, [d.id for d in docs])
+
+
 def summary(ctx: CommandContext, doc: ShipmentRow) -> dict[str, Any]:
     rows = dl.lines_of(ctx, ShipmentLineRow, doc)
     amounts = doc_amounts(ctx, doc, rows)

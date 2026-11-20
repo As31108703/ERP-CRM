@@ -232,6 +232,12 @@ def _allowance_totals(db: Session, ids: list[uuid.UUID]) -> dict[uuid.UUID, int]
     return {invoice_id: int(total or 0) for invoice_id, total in rows}
 
 
+def _prefetched(ctx: CommandContext, page: list[EinvoiceRow]) -> list[EinvoiceRow]:
+    """清單的一頁：一次查好限制顯示，`item_out` 不再逐列查詢。"""
+    mask.prefetch_restricted(ctx, EinvoiceRow.__tablename__, [inv.id for inv in page])
+    return page
+
+
 def item_out(ctx: CommandContext, inv: EinvoiceRow, allowance_total: int) -> dict[str, Any]:
     data = {
         "id": str(inv.id),
@@ -348,7 +354,7 @@ def _list(
     page, more = rows[:limit], len(rows) > limit
     totals = _allowance_totals(ctx.db, [inv.id for inv in page])
     return {
-        "items": [item_out(ctx, inv, totals.get(inv.id, 0)) for inv in page],
+        "items": [item_out(ctx, inv, totals.get(inv.id, 0)) for inv in _prefetched(ctx, page)],
         "next_cursor": encode_cursor(page[-1]) if more else None,
     }
 

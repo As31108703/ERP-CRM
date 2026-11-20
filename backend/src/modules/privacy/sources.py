@@ -2,7 +2,9 @@
 
 - `parse_key(kind, raw)`：只接受權威的查找鍵，**沒有姓名查找**：
   - `email`：去除空白後 `casefold`；
-  - `phone`：只留數字（`core.text.digits_only`），9–10 碼；
+  - `phone`：只留數字（`core.text.digits_only`），開頭的國碼 `886`（含其後多打的 `0`）換成
+    `0`（`+886 912…` 與 `0912…` 是同一支電話），9–10 碼。比對時資料庫的值套用同一條規則
+    （`phone_sql`）；這是通用的機械規則，不是對照表；
   - `tax_id`：統一編號（`company.tax_id.validate`）；
   - `member_no`：會員編號（`normalize_code`：NFKC、去頭尾空白、casefold）；
   - `record_id`：紀錄編號，標準寫法的 UUID 或單號（NFKC、去頭尾空白、轉大寫）。
@@ -46,6 +48,20 @@ KEY_KINDS: dict[str, str] = {
 }
 RAW_MAX = 200
 PHONE_DIGITS = (9, 10)
+# 國碼：digits_only 之後開頭的 886（或 8860）換成 0
+_COUNTRY_RE = re.compile(r"^8860?", re.ASCII)
+
+
+def normalize_phone(raw: str) -> str:
+    """電話的比對值：只留數字，開頭的國碼 `886` 換成 `0`。"""
+    return _COUNTRY_RE.sub("0", digits_only(raw), count=1)
+
+
+def phone_sql(expr: str) -> str:
+    """資料庫端與 `normalize_phone` 相同的正規化（`expr` 是 SQL 運算式）。"""
+    return f"regexp_replace(regexp_replace({expr}, '[^0-9]', '', 'g'), '^8860?', '0')"
+
+
 _EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 _DOC_NO_RE = re.compile(r"[A-Z0-9][A-Z0-9-]{2,59}", re.ASCII)
 
@@ -90,7 +106,7 @@ def parse_key(kind: object, raw: object) -> SubjectKey:
         if _EMAIL_RE.fullmatch(value) is None:
             raise key_invalid()
     elif kind == "phone":
-        value = digits_only(value)
+        value = normalize_phone(value)
         if not PHONE_DIGITS[0] <= len(value) <= PHONE_DIGITS[1]:
             raise key_invalid()
     elif kind == "tax_id":
@@ -272,7 +288,7 @@ def personal_target(table: str, target_id: str, row: dict[str, Any]) -> RetainTa
 IMPORT_SOURCE = "imports"
 _IMPORT_MATCH = {
     "email": "lower(btrim(v)) = :key",
-    "phone": "regexp_replace(v, '[^0-9]', '', 'g') = :key",
+    "phone": phone_sql("v") + " = :key",
     "tax_id": "btrim(v) = :key",
     "member_no": "lower(btrim(v)) = :key",
 }

@@ -335,6 +335,12 @@ def masked_content(ctx: CommandContext, content: dict[str, Any]) -> dict[str, An
     return out
 
 
+def prefetched(ctx: CommandContext, rows: list[InvoiceRequestRow]) -> list[InvoiceRequestRow]:
+    """清單的一頁：一次查好限制顯示，`out` 不再逐列查詢。"""
+    mask.prefetch_restricted(ctx, InvoiceRequestRow.__tablename__, [r.id for r in rows])
+    return list(rows)
+
+
 def out(ctx: CommandContext, row: InvoiceRequestRow) -> dict[str, Any]:
     data = {
         "id": row.id,

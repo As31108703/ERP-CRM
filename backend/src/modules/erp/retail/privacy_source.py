@@ -19,7 +19,7 @@ SOURCE = "retail"
 TABLE = MemberRow.__tablename__
 _MATCH = {
     "email": "lower(btrim(m.email)) = :v",
-    "phone": "m.phone_key = :v",
+    "phone": sources.phone_sql("m.phone_key") + " = :v",
     "member_no": "m.member_no_key = :v",
     "record_id": "m.id::text = :v",
 }

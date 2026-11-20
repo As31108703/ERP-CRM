@@ -844,7 +844,9 @@ def export_rows(ctx: CommandContext, limit: int) -> tuple[list[str], list[list[A
         .limit(limit)
     )
     rows = []
-    for doc in ctx.db.execute(stmt).scalars():
+    docs = list(ctx.db.execute(stmt).scalars())
+    prefetch(ctx, docs)
+    for doc in docs:
         head = summary(ctx, doc)
         buyer = personal_view(ctx, doc, {"buyer": dict(doc.buyer or {})})["buyer"] or {}
         rows.append(
@@ -860,6 +862,11 @@ def export_rows(ctx: CommandContext, limit: int) -> tuple[list[str], list[list[A
             ]
         )
     return EXPORT_HEADER, rows
+
+
+def prefetch(ctx: CommandContext, docs: list[SalesOrderRow]) -> None:
+    """清單與匯出的一頁：一次查好限制顯示（`mask.prefetch_restricted`）。"""
+    mask.prefetch_restricted(ctx, KIND, [d.id for d in docs])
 
 
 def summary(ctx: CommandContext, doc: SalesOrderRow) -> dict[str, Any]:

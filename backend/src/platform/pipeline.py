@@ -1295,6 +1295,7 @@ def _api_key_identity(request: Request, settings: Settings) -> ApiKeyRow:
             db.rollback()
             raise
     request_log.note(request, company_id=key.workspace_id)
+    request_log.note_actor(request, "api_key", api_key_id=key.id)
     return key
 
 

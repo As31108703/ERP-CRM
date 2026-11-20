@@ -381,3 +381,199 @@ def test_role_hints_mention_privacy_requests() -> None:
         assert "privacy:manage" in ROLE_PERMISSIONS[role]
     for role in ("sales", "warehouse", "bookkeeper"):
         assert "privacy:manage" not in ROLE_PERMISSIONS[role]
+
+
+# --- 修正第 1 輪（T20 審查 I-1、m-1–m-9） -------------------------------------------------------
+
+
+def _count(w: World, table: str) -> int:
+    return w.owner.rows(f"SELECT count(*) AS n FROM {table}")[0]["n"]
+
+
+def test_lookup_is_post_read_without_command(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """查找是 POST 的讀取：查找鍵在 body，不進網址；不建立收據或命令稽核，只有 `privacy.lookup`；
+    檢查 Origin 與 CSRF；每個帳號每小時有上限（I-1、m-9）。"""
+    from src.modules.privacy import requests
+
+    w = world
+    url = f"{PRIVACY}/lookup"
+    # GET 已移除
+    res = w.owner.client.get(
+        url, params={"key_kind": "phone", "key_value": PHONE}, headers={"X-Company-Id": w.company}
+    )
+    assert res.status_code == 405
+    receipts, audits = _count(w, "receipt"), _count(w, "audit_log")
+    res = w.owner.lookup("phone", PHONE)
+    assert res.status_code == 200, res.text
+    assert _count(w, "receipt") == receipts
+    assert _count(w, "audit_log") == audits + 1
+    assert w.owner.audit_rows("privacy.lookup")[-1]["changes"]["key_kind"] == "phone"
+    body = {"key_kind": "phone", "key_value": PHONE}
+    headers = {"X-Company-Id": w.company}
+    # 沒有 CSRF、跨來源：拒絕，也不寫稽核
+    res = w.owner.client.post(url, json=body, headers={**headers, "Origin": "http://testserver"})
+    assert error(res) == (403, "csrf_invalid")
+    res = w.owner.client.post(
+        url,
+        json=body,
+        headers={**headers, "Origin": "https://evil.example", "x-csrf-token": w.owner.csrf},
+    )
+    assert error(res) == (403, "origin_invalid")
+    assert error(w.owner.post(url, {"key_kind": "phone"})) == (422, "payload_invalid")
+    assert _count(w, "audit_log") == audits + 1
+    # 次數上限
+    monkeypatch.setattr(requests, "LOOKUP_LIMIT", 2)
+    assert w.owner.lookup("email", EMAIL).status_code == 200
+    res = w.owner.lookup("email", EMAIL)
+    assert error(res) == (429, "rate_limit")
+    assert _count(w, "audit_log") == audits + 2
+
+
+def test_lookup_phone_with_country_code(world: World) -> None:
+    """`+886 912 345 678` 與 `0912-345-678` 是同一支電話：查找鍵與資料庫的值套用同一條機械規則
+    （m-9）。"""
+    from src.modules.privacy import sources
+
+    w = world
+    assert sources.normalize_phone("+886 912 345 678") == "0912345678"
+    assert sources.normalize_phone("886-0912-345-678") == "0912345678"
+    assert sources.normalize_phone("02-2345-6789") == "0223456789"
+    stored = w.owner.ok(w.owner.post(CUSTOMERS, {"name": "陳大文", "phone": "+886 912 345 678"}))
+    found = {h["target_id"] for h in w.owner.ok(w.owner.lookup("phone", "0912345678"))["hits"]}
+    assert stored["result"] in found and w.customer in found
+    found = {h["target_id"] for h in w.owner.ok(w.owner.lookup("phone", "+886912345678"))["hits"]}
+    assert stored["result"] in found and w.customer in found and w.other not in found
+
+
+def test_privacy_secrets_masked_in_access_logs() -> None:
+    """隨附的 nginx 與後端存取日誌：當事人資料檔的下載代碼與 `key_value=` 記成 `***`（I-1）。"""
+    from src.core import logs
+    from tests.launch.test_support import NGINX, _nginx_map
+
+    request_uri = _nginx_map(NGINX.read_text(encoding="utf-8"), "log_request_uri")
+    token = "Ab" * 20
+    assert request_uri(f"/api/v1/privacy/exports/{token}") == "/api/v1/privacy/exports/***"
+    assert (
+        request_uri("/api/v1/privacy/lookup?key_kind=phone&key_value=0912345678")
+        == "/api/v1/privacy/lookup?key_kind=phone&key_value=***"
+    )
+    assert (
+        request_uri("/api/v1/privacy/lookup?key_value=a%40b.com&key_kind=email")
+        == "/api/v1/privacy/lookup?key_value=***&key_kind=email"
+    )
+    assert request_uri("/api/v1/privacy/requests") == "/api/v1/privacy/requests"
+    assert logs.access_path(f"/api/v1/privacy/exports/{token}") == "/api/v1/privacy/exports/***"
+
+
+def test_export_refused_when_audit_fails(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """匯出稽核寫不進去時回 500，檔案內容一個字也不送出（m-8）。"""
+    from src.middleware import export_audit
+
+    def broken(_engine: object, _values: object) -> None:
+        raise RuntimeError("audit down")
+
+    monkeypatch.setattr(export_audit, "_write", broken)
+    w = world
+    client = TestClient(
+        w.owner.client.app, base_url="http://testserver", raise_server_exceptions=False
+    )
+    client.cookies = w.owner.client.cookies
+    res = client.get(f"{CUSTOMERS}/export", headers={"X-Company-Id": w.company})
+    assert res.status_code == 500
+    assert not res.headers.get("content-type", "").startswith("text/csv")
+    assert PHONE not in res.text and "王小明" not in res.text
+    assert w.owner.audit_rows("data.exported") == []
+
+
+def test_exports_escape_formulas(world: World) -> None:
+    """三個清單匯出與當事人資料檔：以 `=`、`+`、`@` 開頭的值前面加 `'`，不會變成公式（m-8）。"""
+    w = world
+    evil = '=HYPERLINK("http://x")'
+    customer = w.owner.ok(w.owner.post(CUSTOMERS, {"name": evil, "phone": PHONE}))["result"]
+    w.owner.ok(w.owner.post(MEMBERS, {"name": "@SUM(1)", "phone": "0933111222", "email": EMAIL}))
+    w.owner.sale_order(customer_id=customer, buyer={"name": "+SUM(1)", "phone": PHONE})
+
+    def cells(path: str) -> list[str]:
+        res = w.owner.get(path)
+        assert res.status_code == 200, res.text
+        import csv as csv_mod
+
+        rows = csv_mod.reader(io.StringIO(res.content.decode("utf-8-sig")))
+        return [c for row in rows for c in row]
+
+    for path, value in (
+        (f"{CUSTOMERS}/export", evil),
+        (f"{MEMBERS}/export", "@SUM(1)"),
+        (f"{SALES_ORDERS}/export", evil),
+    ):
+        found = cells(path)
+        assert "'" + value in found, path
+        assert not any(c.startswith(("=", "+", "@")) for c in found), path
+    request_id = w.owner.ok(w.owner.new_request(kind="access"))["result"]
+    token = w.owner.subject("export", request_id).json()["reveal"]["download_token"]
+    download = w.owner.client.get(f"{PRIVACY}/exports/{token}", headers={"X-Company-Id": w.company})
+    book = load_workbook(io.BytesIO(download.content))
+    values = [
+        str(c)
+        for ws in book.worksheets
+        for row in ws.iter_rows(values_only=True)
+        for c in row
+        if c is not None
+    ]
+    assert "'" + evil in values
+    assert not any(v.startswith(("=", "+", "@")) for v in values)
+
+
+def test_list_export_truncation_is_announced(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """超過一次的上限：只寫前面的筆數，最後一列說明，回應帶 `X-Export-Truncated: 1`，稽核也記
+    `truncated`（m-7）。"""
+    from src.modules.privacy import listexport
+
+    w = world
+    monkeypatch.setattr(listexport, "LIST_EXPORT_MAX", 1)
+    res = w.owner.get(f"{CUSTOMERS}/export")
+    assert res.status_code == 200, res.text
+    assert res.headers["X-Export-Truncated"] == "1"
+    assert res.headers["X-Export-Rows"] == "1"
+    lines = res.content.decode("utf-8-sig").strip().splitlines()
+    assert len(lines) == 3 and lines[-1] == "只匯出前 1 筆，還有資料沒有匯出"
+    [row] = w.owner.audit_rows("data.exported")
+    assert row["changes"]["truncated"] is True and row["changes"]["rows"] == 1
+    monkeypatch.setattr(listexport, "LIST_EXPORT_MAX", 5000)
+    res = w.owner.get(f"{CUSTOMERS}/export")
+    assert "X-Export-Truncated" not in res.headers
+    assert "truncated" not in w.owner.audit_rows("data.exported")[-1]["changes"]
+
+
+def test_export_audit_records_platform_operator(world: World, prod_engine: Engine) -> None:
+    """不是帳號的身分（平台支援人員）照記下的身分寫匯出稽核，不寫成匿名帳號（m-6）。"""
+    import uuid
+
+    from starlette.applications import Starlette
+    from starlette.requests import Request
+    from starlette.responses import Response
+    from starlette.routing import Route
+
+    from src.middleware import request_log
+    from src.middleware.export_audit import ExportAuditMiddleware
+    from src.middleware.request_log import RequestLogMiddleware
+
+    w = world
+    operator = uuid.uuid4()
+
+    def endpoint(request: Request) -> Response:
+        request_log.note(request, company_id=w.company)
+        request_log.note_actor(
+            request, "platform_operator", platform_operator_id=operator, support_grant_id=7
+        )
+        return Response("a\n1\n", media_type="text/csv", headers={"X-Export-Rows": "1"})
+
+    mini = Starlette(routes=[Route("/x.csv", endpoint)])
+    mini.state.engine = prod_engine
+    mini.add_middleware(ExportAuditMiddleware)
+    mini.add_middleware(RequestLogMiddleware)
+    assert TestClient(mini).get("/x.csv").status_code == 200
+    [row] = w.owner.audit_rows("data.exported")
+    assert row["actor_kind"] == "platform_operator"
+    assert (row["platform_operator_id"], row["support_grant_id"]) == (operator, 7)
+    assert row["account_id"] is None

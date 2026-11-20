@@ -5,15 +5,18 @@
 - `privacy.request_close {status, result_note}`（「結案個資請求」）：`done` 或 `rejected`。
 - `GET /api/v1/privacy/requests`：`[{id, kind, kind_label, received_on, due_on, days_left, status,
   status_label, result_note}]`，未結案的在前、依期限排序；`days_left` 以台北日期計算，逾期為負數。
-- `GET /api/v1/privacy/lookup?key_kind=&key_value=`：`{hits, plan}`；`plan.erase` 是停止利用時
+- `POST /api/v1/privacy/lookup {key_kind, key_value}`（讀取，不是命令，查找鍵放在 body，不進網址
+  與存取日誌）：`{hits, plan}`；`plan.erase` 是停止利用時
   立即覆寫的客戶關係資料，`plan.restrict` 是依法保留的帳務單據與清除日（`clear_after`）與畫面用的
-  「依法保留至」（`retained_until`）。查找也寫稽核 `privacy.lookup`（只記鍵的種類與筆數，不記值）。
+  「依法保留至」（`retained_until`）。查找也寫稽核 `privacy.lookup`（只記鍵的種類與筆數，不記值），
+  每個帳號在每家公司每小時最多 `LOOKUP_LIMIT` 次（`auth.throttle.hit_window`，超過 429）。
 全部 `allowed_when_read_only=True`（唯讀的公司照樣要回應當事人）。
 """
 
 import hashlib
 import hmac
 import re
+import uuid
 from datetime import date, timedelta
 from typing import Any
 
@@ -23,6 +26,7 @@ from sqlmodel import Session
 from src.config.settings import Settings
 from src.core import clock
 from src.core.problem import Problem, ensure
+from src.modules.auth import throttle
 from src.modules.privacy import retention, sources
 from src.modules.privacy.entity import PrivacyRequestRow
 from src.platform import audit, secretbox
@@ -36,6 +40,10 @@ TARGET = "privacy_request"
 DUE_DAYS = 30
 NOTE_MAX = 2000
 LIST_MAX = 200
+LOOKUP_LIMIT = 60
+LOOKUP_WINDOW = timedelta(hours=1)
+LOOKUP_SCOPE = "privacy_lookup"
+LOOKUP_KEYS = frozenset({"key_kind", "key_value"})
 KINDS: dict[str, str] = {
     "access": "查詢或請求閱覽、複製",
     "correction": "更正或補充",
@@ -58,11 +66,32 @@ def request_missing() -> Problem:
     return Problem(404, "privacy_request_missing", "找不到這筆個資請求")
 
 
-def subject_hash(settings: Settings, key: sources.SubjectKey) -> str:
-    """查找鍵的 HMAC（以 `APP__SECRET_KEY` 衍生的金鑰；不能由雜湊反推手機或 Email）。"""
-    secret = secretbox.derive_key(settings, _HASH_PURPOSE)
-    message = f"{key.kind}:{key.value}".encode()
+def _hmac(secret: bytes, company_id: uuid.UUID, key: sources.SubjectKey) -> str:
+    message = f"{company_id}:{key.kind}:{key.value}".encode()
     return hmac.new(secret, message, hashlib.sha256).hexdigest()
+
+
+def subject_hash(settings: Settings, company_id: uuid.UUID, key: sources.SubjectKey) -> str:
+    """查找鍵的 HMAC（以目前的 `APP__SECRET_KEY` 衍生的金鑰；不能由雜湊反推手機或 Email）。
+    訊息含公司 id：同一個人在不同公司的請求雜湊不同，讀得到資料庫的人也不能跨公司串連。"""
+    return _hmac(secretbox.derive_key(settings, _HASH_PURPOSE), company_id, key)
+
+
+def _hash_matches(ctx: CommandContext, row: PrivacyRequestRow, key: sources.SubjectKey) -> bool:
+    """比對請求的雜湊：先用目前的金鑰，再逐把試 `APP__SECRET_KEYS_PREVIOUS`。以舊金鑰比對成功時
+    改存目前金鑰的雜湊（換過金鑰之後，未結案的請求照樣能匯出與停止利用）。"""
+    if key.kind != row.subject_key_kind:
+        return False
+    current, *previous = secretbox.derive_keys(ctx.settings, _HASH_PURPOSE)
+    if hmac.compare_digest(_hmac(current, row.company_id, key), row.subject_key_hash):
+        return True
+    for secret in previous:
+        if hmac.compare_digest(_hmac(secret, row.company_id, key), row.subject_key_hash):
+            row.subject_key_hash = _hmac(current, row.company_id, key)
+            ctx.db.add(row)
+            ctx.db.flush()
+            return True
+    return False
 
 
 def today(ctx: CommandContext) -> date:
@@ -105,7 +134,7 @@ def create_request(ctx: CommandContext, body: dict[str, Any]) -> str:
         verification_note=note or "",
         due_on=received + timedelta(days=DUE_DAYS),
         subject_key_kind=key.kind,
-        subject_key_hash=subject_hash(ctx.settings, key),
+        subject_key_hash=subject_hash(ctx.settings, ctx.require_workspace().id, key),
         created_by=ctx.account.id if ctx.account is not None else None,
         created_at=ctx.now,
     )
@@ -146,9 +175,7 @@ def subject_of(
     row = load_request(ctx, body["request_id"], lock=True)
     require_open(row)
     key = sources.parse_key(body["key_kind"], body["key_value"])
-    if key.kind != row.subject_key_kind or not hmac.compare_digest(
-        subject_hash(ctx.settings, key), row.subject_key_hash
-    ):
+    if not _hash_matches(ctx, row, key):
         raise Problem(422, "privacy_key_mismatch", "查找鍵與這筆請求的當事人不同")
     return row, key
 
@@ -222,10 +249,30 @@ def plan(hits: list[sources.Hit], day: date) -> dict[str, Any]:
     return {"erase": erase, "restrict": restrict}
 
 
-def lookup(ctx: CommandContext, key_kind: str, key_value: str) -> dict[str, Any]:
-    key = sources.parse_key(key_kind, key_value)
+def lookup(ctx: CommandContext, body: dict[str, Any]) -> dict[str, Any]:
+    ensure(set(body) == LOOKUP_KEYS, 422, "payload_invalid", "參數不符")
+    key = sources.parse_key(body["key_kind"], body["key_value"])
     hits = sources.find_subject(ctx.db, ctx.require_workspace().id, key)
     return {"hits": [h.out() for h in hits], "plan": plan(hits, today(ctx))}
+
+
+def throttle_lookup(engine: Any, ctx: CommandContext) -> None:
+    """查找的次數上限（另開短交易提交計數；超過的那次不計數）。鍵是帳號與公司。"""
+    assert ctx.account is not None
+    with Session(engine) as db:
+        try:
+            throttle.hit_window(
+                db,
+                LOOKUP_SCOPE,
+                f"{ctx.account.id}|{ctx.require_workspace().id}",
+                clock.utcnow(),
+                LOOKUP_WINDOW,
+                LOOKUP_LIMIT,
+            )
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
 
 
 def record_lookup(engine: Any, ctx: CommandContext, key_kind: str, hits: int, request: Any) -> None:

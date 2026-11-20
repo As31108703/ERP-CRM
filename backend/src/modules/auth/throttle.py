@@ -16,6 +16,7 @@
   `AUTH_IP_LIMIT` 次，超過回 429 `rate_limit`。
 - 已登入的請求：每個帳號每分鐘 `APP__RATE_LIMIT_PER_MINUTE` 次（同一帳號的所有工作階段合計）。
 - 寄信：同一個 email 每小時最多 `MAIL_LIMIT` 封，超過時不寄，但回應不變。
+- 個資查找（`privacy_lookup`）：每個帳號在每家公司每小時的次數上限（`hit_window`）。
 - 邀請：每個發起帳號每小時 `INVITE_SENDER_LIMIT` 次（公司成員邀請、事務所同仁邀請、委任邀請
   合計）；邀請信每個（發起的公司或事務所, 收件 email）每小時 `INVITE_MAIL_LIMIT` 封，另外每個
   收件 email 全域每小時 `INVITE_MAIL_GLOBAL_LIMIT` 封（與驗證、重設密碼信分開計數）。
@@ -90,6 +91,18 @@ def hit_ip(db: Session, ip: str, now: datetime) -> None:
     row = _count(db, "auth_ip", ip, now, WINDOW)
     if row.window_count > AUTH_IP_LIMIT:
         retry = _ms(row.window_start + WINDOW - now)
+        raise Problem(429, "rate_limit", "操作較密集，請稍候再試", retry)
+
+
+def hit_window(
+    db: Session, scope: str, value: str, now: datetime, window: timedelta, limit: int
+) -> None:
+    """以 `(scope, value)` 為鍵、每 `window` 最多 `limit` 次（例如個資查找每個帳號每小時的上限）。
+    超過時 429 rate_limit；呼叫端在失敗時回滾，超過上限的請求不計數。`scope` 須在
+    `login_attempt_scope_check` 裡。"""
+    row = _count(db, scope, value, now, window)
+    if row.window_count > limit:
+        retry = _ms(row.window_start + window - now)
         raise Problem(429, "rate_limit", "操作較密集，請稍候再試", retry)
 
 

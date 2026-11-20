@@ -14,9 +14,9 @@ from sqlalchemy import text
 from sqlmodel import Session
 
 from src.core import clock
+from src.modules.channels import retention
 from src.modules.channels.entity import ChannelOrderRow
 from src.modules.privacy import mask, sources
-from src.platform.records import parse_loose_instant
 
 SOURCE = "channels"
 TABLE = ChannelOrderRow.__tablename__
@@ -29,16 +29,19 @@ _MATCH = {
         "OR lower(btrim(o.unified #>> '{recipient,email}')) = :v)"
     ),
     "phone": (
-        "(regexp_replace(o.unified #>> '{buyer,phone}', '[^0-9]', '', 'g') = :v "
-        "OR regexp_replace(o.unified #>> '{recipient,phone}', '[^0-9]', '', 'g') = :v)"
+        "("
+        + sources.phone_sql("o.unified #>> '{buyer,phone}'")
+        + " = :v OR "
+        + sources.phone_sql("o.unified #>> '{recipient,phone}'")
+        + " = :v)"
     ),
     "record_id": "(o.id::text = :v OR upper(o.external_order_id) = :v)",
 }
 
 
 def _order_date(unified: dict[str, Any], created: Any) -> date:
-    placed = parse_loose_instant(unified.get("placed_at"))
-    return (placed or created).astimezone(clock.TAIPEI).date()
+    """單據日期：與 R-47 遮蔽相同的訂單日期（`retention.ordered_at`），以台北日期計。"""
+    return retention.ordered_at(unified, created).astimezone(clock.TAIPEI).date()
 
 
 def find(

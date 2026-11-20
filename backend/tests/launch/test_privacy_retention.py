@@ -217,3 +217,70 @@ def test_stale_committing_import_file_and_expired_exports_cleared(world: World) 
     }
     assert data[stale] is None and data[fresh] is not None
     assert w.owner.rows("SELECT file_data FROM privacy_export") == [{"file_data": None}]
+
+
+def test_sweeper_redacts_einvoice_void_corrections(world: World) -> None:
+    """作廢或註銷重開的更正內容（`einvoice_void.corrections`）裡的買方個資也一併登記並清除；
+    原因、狀態與其他更正不動（T20 修正 m-8）。"""
+    w = world
+    void_id = new_id()
+    exec_sql(
+        w.owner.engine,
+        "INSERT INTO einvoice_void (id, company_id, invoice_id, kind, reason, corrections, status) "
+        "VALUES (:id, :c, :i, 'cancel', '買方資料打錯', CAST(:corr AS jsonb), 'rejected')",
+        id=void_id,
+        c=w.company,
+        i=w.invoice_id,
+        corr='{"buyer_name": "王小明", "buyer_email": "' + EMAIL + '", "buyer_tax_id": null}',
+    )
+    _erase(w)
+    [entry] = w.owner.rows(
+        "SELECT json_keys FROM pii_retention WHERE target_table = 'einvoice_void'"
+    )
+    assert sorted(entry["json_keys"]) == ["corrections.buyer_email", "corrections.buyer_name"]
+    exec_sql(w.owner.engine, "UPDATE pii_retention SET clear_after = current_date - 1")
+    w.owner.run_scheduled(retention.KIND)
+    [void] = w.owner.rows("SELECT * FROM einvoice_void WHERE id = :i", i=void_id)
+    assert void["corrections"] == {
+        "buyer_name": ERASED,
+        "buyer_email": ERASED,
+        "buyer_tax_id": None,
+    }
+    assert (void["reason"], void["status"], void["kind"]) == ("買方資料打錯", "rejected", "cancel")
+    assert all(r["cleared_at"] is not None for r in w.owner.rows("SELECT * FROM pii_retention"))
+
+
+def test_request_hash_survives_key_rotation(world: World) -> None:
+    """換了 `APP__SECRET_KEY`（舊的放進 `APP__SECRET_KEYS_PREVIOUS`）之後，未結案的請求照樣能停止
+    利用，雜湊改存新金鑰算的值；雜湊含公司 id，同一個人在不同公司的雜湊不同（T20 修正 m-1）。"""
+    import uuid
+
+    from src.modules.privacy import requests, sources
+    from tests.launch.test_rotate_secret import K2, keyed
+
+    w = world
+    request_id = w.owner.ok(w.owner.new_request())["result"]
+    [before] = w.owner.rows(
+        "SELECT subject_key_hash FROM privacy_request WHERE id = :i", i=request_id
+    )
+    app = w.owner.client.app
+    base = app.state.settings
+    old = base.app.secret_key.get_secret_value()
+    app.state.settings = keyed(base, K2, (old,))
+    try:
+        # 打錯當事人照樣 422
+        res = w.owner.subject("erase", request_id, key_value="0987-654-321")
+        assert res.json()["error"]["code"] == "privacy_key_mismatch"
+        res = w.owner.subject("erase", request_id)
+        assert res.status_code == 200, res.text
+        [after] = w.owner.rows(
+            "SELECT subject_key_hash FROM privacy_request WHERE id = :i", i=request_id
+        )
+        key = sources.parse_key("phone", "0912345678")
+        company = uuid.UUID(w.company)
+        assert after["subject_key_hash"] == requests.subject_hash(app.state.settings, company, key)
+        assert after["subject_key_hash"] != before["subject_key_hash"]
+    finally:
+        app.state.settings = base
+    other = uuid.uuid4()
+    assert requests.subject_hash(base, company, key) != requests.subject_hash(base, other, key)

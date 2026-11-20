@@ -55,7 +55,7 @@ def export_orders(ctx: CommandContext = Depends(company_read("sales:read"))) -> 
     """訂單清單 CSV（新的在前；業務、倉管的買方電話與地址是遮罩值，停止利用的訂單買方欄位為空）。
     下載寫匯出稽核（子專案 6 Task 20）。"""
     master.require_module(ctx, MODULE)
-    header, rows = orders.export_rows(ctx, listexport.LIST_EXPORT_MAX)
+    header, rows = orders.export_rows(ctx, listexport.LIST_EXPORT_MAX + 1)
     return listexport.csv_response("訂單.csv", header, rows, personal=True)
 
 
@@ -73,6 +73,7 @@ def _mount(base: str, prefix: str, model: type[Any], mod: Any, verbs: tuple[str,
             verbs={verb: (f"{prefix}.{verb}", getattr(mod, verb)) for verb in verbs},
             out=mod.out,
             summary=mod.summary,
+            prefetch=getattr(mod, "prefetch", None),
         ),
     )
 

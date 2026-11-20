@@ -126,7 +126,7 @@ def export_customers(ctx: CommandContext = Depends(company_read("crm:read"))) ->
     """客戶清單 CSV（未封存的客戶與交易資料；業務、倉管的電話與地址是遮罩值）。下載寫匯出稽核
     （子專案 6 Task 20）。"""
     master.require_module(ctx, CRM)
-    header, rows = service.customer_export_rows(ctx, listexport.LIST_EXPORT_MAX)
+    header, rows = service.customer_export_rows(ctx, listexport.LIST_EXPORT_MAX + 1)
     return listexport.csv_response("客戶.csv", header, rows, personal=True)
 
 

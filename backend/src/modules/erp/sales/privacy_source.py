@@ -27,7 +27,7 @@ REQUEST_TABLE = "evt_invoice_request"
 _RECORD = "(o.id::text = :v OR upper(o.doc_no) = :v)"
 _ORDER_MATCH = {
     "email": "lower(btrim(o.buyer ->> 'email')) = :v",
-    "phone": "regexp_replace(o.buyer ->> 'phone', '[^0-9]', '', 'g') = :v",
+    "phone": sources.phone_sql("o.buyer ->> 'phone'") + " = :v",
     "tax_id": "o.buyer_tax_id = :v",
     "record_id": _RECORD,
 }

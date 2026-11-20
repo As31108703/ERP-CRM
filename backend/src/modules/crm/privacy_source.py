@@ -20,7 +20,7 @@ SOURCE = "crm"
 COLLECTIONS = {"customers": "客戶", "contacts": "聯絡人"}
 _MATCH = {
     "email": "lower(btrim(r.email)) = :v",
-    "phone": "regexp_replace(r.phone, '[^0-9]', '', 'g') = :v",
+    "phone": sources.phone_sql("r.phone") + " = :v",
     "tax_id": (
         "r.id IN (SELECT p.party_id FROM party_trade_profile p "
         "WHERE p.company_id = r.workspace_id AND p.tax_id = :v)"

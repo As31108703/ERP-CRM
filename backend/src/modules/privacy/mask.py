@@ -152,7 +152,26 @@ def restricted_ids(ctx: CommandContext, table: str, ids: Iterable[object]) -> se
     return {str(r) for r in rows.scalars()}
 
 
+# 清單與匯出先一次查好整頁的限制顯示（`prefetch_restricted`），逐列的 `is_restricted` 直接用；
+# 存在這個請求的讀取交易（`Session.info`），交易結束就丟掉
+_CACHE = "erpcrm.pii_restricted"
+
+
+def prefetch_restricted(ctx: CommandContext, table: str, ids: Iterable[object]) -> None:
+    """清單或匯出的一頁：一次查好 `ids` 的限制顯示，之後的 `is_restricted` 不再逐列查詢。"""
+    keys = {str(i) for i in ids if i is not None}
+    if not keys:
+        return
+    found = restricted_ids(ctx, table, keys)
+    cache = ctx.db.info.setdefault(_CACHE, {}).setdefault(table, {})
+    for key in keys:
+        cache[key] = key in found
+
+
 def is_restricted(ctx: CommandContext, table: str, target_id: object) -> bool:
+    cached = ctx.db.info.get(_CACHE, {}).get(table, {}).get(str(target_id))
+    if cached is not None:
+        return bool(cached)
     return bool(restricted_ids(ctx, table, [target_id]))
 
 

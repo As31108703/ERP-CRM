@@ -54,6 +54,7 @@ from src.config.settings import Settings
 from src.core import clock
 from src.core.ids import token_hex
 from src.core.problem import Problem
+from src.middleware import request_log
 from src.middleware.errors import problem_response
 from src.middleware.session import cookie_secure, hash_token
 from src.modules.platform_admin.auth import ABSOLUTE_TIMEOUT, OperatorContext
@@ -362,6 +363,13 @@ def support_read(request: Request, settings: Settings, permission: str) -> Itera
             raise
     if denied is not None:
         raise denied
+    request_log.note(request, company_id=company_id)
+    request_log.note_actor(
+        request,
+        "platform_operator",
+        platform_operator_id=support.operator.id,
+        support_grant_id=support.grant.id,
+    )
     with Session(engine, expire_on_commit=False) as db:
         db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
         workspace = load_company(db, company_id)

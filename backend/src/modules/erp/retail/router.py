@@ -88,7 +88,7 @@ def list_members(
 def export_members(ctx: CommandContext = Read) -> Response:
     """會員清單 CSV（未封存；業務、倉管的電話是遮罩值）。下載寫匯出稽核（子專案 6 Task 20）。"""
     master.require_module(ctx, MODULE)
-    header, rows = members.export_rows(ctx, listexport.LIST_EXPORT_MAX)
+    header, rows = members.export_rows(ctx, listexport.LIST_EXPORT_MAX + 1)
     return listexport.csv_response("會員.csv", header, rows, personal=True)
 
 

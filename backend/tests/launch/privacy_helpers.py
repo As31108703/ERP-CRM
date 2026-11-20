@@ -26,11 +26,7 @@ class PrivUser(EinvUser):
     """正式模式的使用者，加上個資請求的操作。"""
 
     def lookup(self, key_kind: str, key_value: str) -> httpx.Response:
-        return self.client.get(
-            f"{PRIVACY}/lookup",
-            params={"key_kind": key_kind, "key_value": key_value},
-            headers={"X-Company-Id": str(self.company_id)},
-        )
+        return self.post(f"{PRIVACY}/lookup", {"key_kind": key_kind, "key_value": key_value})
 
     def new_request(
         self, key_kind: str = "phone", key_value: str = PHONE, kind: str = "erasure"

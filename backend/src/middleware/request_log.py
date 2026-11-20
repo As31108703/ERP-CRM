@@ -41,6 +41,23 @@ def note(request: Request, *, company_id: object = None, account_id: object = No
         info["account_id"] = str(account_id)
 
 
+def note_actor(request: Request, actor_kind: str, **ids: object) -> None:
+    """記下不是帳號的身分（例如平台支援人員：`actor_kind="platform_operator"`、
+    `platform_operator_id`、`support_grant_id`；API 金鑰：`api_key_id`），給匯出稽核寫進
+    稽核紀錄。不寫進請求日誌那一行。"""
+    info = request.scope.get(_SCOPE_KEY)
+    if not isinstance(info, dict):
+        return
+    info["actor"] = {"actor_kind": actor_kind, **ids}
+
+
+def actor(scope: Scope) -> dict[str, object]:
+    """`note_actor` 記下的身分；沒有時是一般帳號 `{"actor_kind": "account"}`。"""
+    info = scope.get(_SCOPE_KEY)
+    found = info.get("actor") if isinstance(info, dict) else None
+    return dict(found) if isinstance(found, dict) else {"actor_kind": "account"}
+
+
 def request_id(scope: Scope) -> str | None:
     """這個請求的 request_id（不在 `RequestLogMiddleware` 底下時為 None）。"""
     info = scope.get(_SCOPE_KEY)

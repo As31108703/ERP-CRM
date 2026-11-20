@@ -12,7 +12,8 @@
   單據，沒有老闆、會計、記帳士角色時 403 `pii_restricted`。
 - 系統命令 `privacy.retention_clear`（「保存期滿清除個資」，`retention.py`）。
 
-讀取（`privacy:manage`）：`GET /requests`、`GET /lookup?key_kind=&key_value=`（寫稽核
+讀取（`privacy:manage`）：`GET /requests`、`POST /lookup {key_kind, key_value}`（讀取，不是命令：
+查找鍵放在 body，不進網址與存取日誌；檢查 Origin 與 CSRF；每個帳號每小時有次數上限；寫稽核
 `privacy.lookup`）、`GET /options`（查找鍵與請求種類的白話名稱與固定說明，畫面照登，
 preflight R-29）、`GET /exports/{token}`（下載 xlsx，回應標頭 `X-Export-Rows`、
 `X-Export-Personal: 1`，由匯出稽核中介層寫 `data.exported`）。
@@ -32,9 +33,13 @@ from src.platform.context import CommandContext
 from src.platform.pipeline import (
     CommandPipeline,
     MutationResponse,
+    check_csrf,
+    check_origin,
     company_read,
     get_pipeline,
+    parse_body,
     raw_body,
+    support_read_only,
 )
 
 MODULE = "privacy"
@@ -146,15 +151,21 @@ def options(ctx: CommandContext = Manage) -> dict[str, Any]:
     }
 
 
-@router.get("/lookup")
-def lookup(
-    request: Request,
-    key_kind: str = "",
-    key_value: str = "",
-    ctx: CommandContext = Manage,
-) -> dict[str, Any]:
-    out = requests.lookup(ctx, key_kind, key_value)
-    requests.record_lookup(request.app.state.engine, ctx, key_kind, len(out["hits"]), request)
+@router.post("/lookup")
+def lookup(request: Request, raw: bytes = Raw, ctx: CommandContext = Manage) -> dict[str, Any]:
+    """讀取（不是命令，不寫收據）：查找鍵放在 body，不會出現在網址與任何存取日誌。
+    POST 照寫入檢查 Origin 與 CSRF（跨站表單不能用掉次數上限或寫稽核）。"""
+    if ctx.auth_session is None:
+        raise support_read_only()
+    check_origin(request, ctx.settings)
+    check_csrf(request, ctx.auth_session.csrf)
+    body = parse_body(raw)
+    ensure(set(body) == requests.LOOKUP_KEYS, 422, "payload_invalid", "參數不符")
+    requests.throttle_lookup(request.app.state.engine, ctx)
+    out = requests.lookup(ctx, body)
+    requests.record_lookup(
+        request.app.state.engine, ctx, str(body["key_kind"]), len(out["hits"]), request
+    )
     return out
 
 

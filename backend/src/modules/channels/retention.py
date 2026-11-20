@@ -8,9 +8,12 @@
   （`module_exempt`：略過模組閘、可以在已封存的公司執行，公司列鎖、history 與稽核照舊）：
   把 `unified` 與它所有修訂的買方、收件人改成 `privacy.mask_person`（姓名留第一個字加
   「○○」、電話只留末三碼、Email 與地址清空、超商門市保留），買家備註與發票載具號碼清空，
-  寫 `pii_masked_at`。從未結案的訂單（例如一直停在待付款）在建立 365 天後也照樣遮蔽
-  （子專案 6 Task 20，preflight R-47）：結案的候選掃完後，再依 `(created_at, id)` 由舊到新掃
-  建立超過 365 天、還沒遮蔽的訂單（不論狀態；`channel_order_pii_open_idx`），同一次排程的名額內。
+  寫 `pii_masked_at`。從未結案的訂單（例如一直停在待付款）在訂單日期 365 天後也照樣遮蔽
+  （子專案 6 Task 20，preflight R-47）。訂單日期是 `ordered_at`：下單時間 `unified.placed_at`
+  與建立時間較早的那個（匯入舊報表的訂單照下單時間算；資料庫端是同一條規則
+  `erpcrm_channel_ordered_at`）。結案的候選掃完後，同一次排程剩下的名額依 `(訂單日期, id)`
+  掃訂單日期超過 365 天、還沒遮蔽的訂單（不論狀態；`channel_order_pii_open_idx`），也從上一次
+  停下的位置（`channel_pii_open_cursor`）之後繼續、到尾端再從頭，遮蔽失敗的訂單不會每天佔住名額。
   不能還原；只動平台訂單自己的內容，銷售訂單、出貨單、發票與傳票
   （帳務與法定紀錄）一律不動。`raw_digest` 不變：平台之後再送同樣的內容只是 `unchanged`，
   不會把個資寫回來；內容真的改變而重新採用時，`ingest` 會清除 `pii_masked_at`，等結案
@@ -32,7 +35,7 @@ from datetime import datetime, time, timedelta
 from typing import Any
 
 from loguru import logger
-from sqlalchemy import text, tuple_
+from sqlalchemy import func, text, tuple_
 from sqlmodel import Session, select
 
 from src.core import clock
@@ -45,6 +48,7 @@ from src.platform import audit, commands, jobs
 from src.platform.commands import Command
 from src.platform.context import CommandContext
 from src.platform.purge import delete_in_batches
+from src.platform.records import parse_loose_instant
 
 PII_KIND = "channels.purge_pii"
 BLOBS_KIND = "channels.purge_blobs"
@@ -81,12 +85,19 @@ __all__ = ["mask_person", "masked_for_storage", "purge_blobs", "purge_pii", "swe
 # --- 個資遮蔽 -------------------------------------------------------------------------------
 
 
+def ordered_at(unified: dict[str, Any] | None, created_at: datetime) -> datetime:
+    """訂單日期：下單時間（`unified.placed_at`）與建立時間較早的那個；下單時間解析不了時是建立
+    時間。與資料庫的 `erpcrm_channel_ordered_at` 相同。"""
+    placed = parse_loose_instant((unified or {}).get("placed_at"))
+    return created_at if placed is None else min(created_at, placed)
+
+
 def _expired(row: ChannelOrderRow, cutoff: datetime, open_cutoff: datetime) -> bool:
     if row.pii_masked_at is not None:
         return False
     if row.status in CLOSED and row.updated_at < cutoff:
         return True
-    return row.created_at < open_cutoff
+    return ordered_at(row.unified, row.created_at) < open_cutoff
 
 
 def mask_handler(channel_order_id: uuid.UUID, cutoff: datetime) -> Any:
@@ -123,33 +134,40 @@ def mask_handler(channel_order_id: uuid.UUID, cutoff: datetime) -> Any:
     return handler
 
 
-_CURSOR_READ = text("SELECT after_updated_at, after_id FROM channel_pii_cursor")
-_CURSOR_WRITE = text(
-    "INSERT INTO channel_pii_cursor (singleton, after_updated_at, after_id) "
-    "VALUES (TRUE, :at, :id) ON CONFLICT (singleton) DO UPDATE "
-    "SET after_updated_at = EXCLUDED.after_updated_at, after_id = EXCLUDED.after_id"
-)
-_CURSOR_CLEAR = text("DELETE FROM channel_pii_cursor")
+# 兩段各自停下的位置：結案 180 天的候選 `(updated_at, id)`、訂單日期 365 天的候選 `(訂單日期, id)`
+_CLOSED_CURSOR = ("channel_pii_cursor", "after_updated_at")
+_OPEN_CURSOR = ("channel_pii_open_cursor", "after_at")
 # 一次讀幾張候選（keyset 分頁）
 PII_PAGE = 500
 
 Position = tuple[datetime, uuid.UUID]
 
 
-def _load_cursor(job: jobs.JobContext) -> Position | None:
+def _load_cursor(job: jobs.JobContext, cursor: tuple[str, str] = _CLOSED_CURSOR) -> Position | None:
+    table, column = cursor
     with Session(job.engine) as db:
-        row = db.execute(_CURSOR_READ).first()
+        row = db.execute(text(f"SELECT {column} AS at, after_id FROM {table}")).first()
         db.rollback()
-    return None if row is None else (row.after_updated_at, row.after_id)
+    return None if row is None else (row.at, row.after_id)
 
 
-def _save_cursor(job: jobs.JobContext, position: Position | None) -> None:
+def _save_cursor(
+    job: jobs.JobContext, position: Position | None, cursor: tuple[str, str] = _CLOSED_CURSOR
+) -> None:
     """記下停下的位置（短交易；不在任何命令的交易裡）。None 表示下一次從頭開始。"""
+    table, column = cursor
     with Session(job.engine) as db:
         if position is None:
-            db.execute(_CURSOR_CLEAR)
+            db.execute(text(f"DELETE FROM {table}"))
         else:
-            db.execute(_CURSOR_WRITE, {"at": position[0], "id": position[1]})
+            db.execute(
+                text(
+                    f"INSERT INTO {table} (singleton, {column}, after_id) VALUES (TRUE, :at, :id) "
+                    f"ON CONFLICT (singleton) DO UPDATE SET {column} = EXCLUDED.{column}, "
+                    "after_id = EXCLUDED.after_id"
+                ),
+                {"at": position[0], "id": position[1]},
+            )
         db.commit()
 
 
@@ -183,42 +201,62 @@ def _candidates(
 
 
 def purge_pii(job: jobs.JobContext) -> int:
-    """遮蔽結案超過 180 天、或建立超過 365 天的平台訂單，回傳遮蔽的張數。
+    """遮蔽結案超過 180 天、或訂單日期超過 365 天的平台訂單，回傳遮蔽的張數。
 
-    候選以 `(updated_at, id)` 的 keyset 分頁，從上一次停下的位置（`channel_pii_cursor`）之後
-    繼續，到尾端再從頭補到起點為止；每次最多試 `PII_MAX` 張。遮蔽失敗的訂單（任何例外）只記公司
-    id 與錯誤種類，下一輪再試，不會一直佔住前段的名額，讓其他公司排不到。"""
+    兩段候選各自以 keyset 分頁，從上一次停下的位置之後繼續，到尾端再從頭補到起點為止；兩段合計
+    每次最多試 `PII_MAX` 張（結案的先）。遮蔽失敗的訂單（任何例外）只記公司 id 與錯誤種類，下一輪
+    再試，不會一直佔住前段的名額，讓其他公司排不到。"""
     now = clock.utcnow()
     cutoff = now - PII_AFTER
     open_cutoff = now - OPEN_PII_AFTER
-    start = _load_cursor(job)
+
+    def closed(after: Position | None, until: Position | None, limit: int) -> list[Any]:
+        return _candidates(job, cutoff, after=after, until=until, limit=limit)
+
+    def still_open(after: Position | None, until: Position | None, limit: int) -> list[Any]:
+        return _open_candidates(job, open_cutoff, after=after, until=until, limit=limit)
+
+    done, attempted = _sweep(job, _CLOSED_CURSOR, closed, cutoff, PII_MAX)
+    more, _ = _sweep(job, _OPEN_CURSOR, still_open, cutoff, PII_MAX - attempted)
+    return done + more
+
+
+def _sweep(
+    job: jobs.JobContext,
+    cursor: tuple[str, str],
+    fetch: Any,
+    cutoff: datetime,
+    budget: int,
+) -> tuple[int, int]:
+    """從 `cursor` 記下的位置之後掃到尾端，再從頭掃到起點（含）；沒有起點時只掃一遍。
+    回傳（遮蔽的張數, 試過的張數）。"""
+    start = _load_cursor(job, cursor)
     position = start
-    # 從起點之後掃到尾端，再從頭掃到起點（含）；沒有起點時只掃一遍
     until: Position | None = None
     wrapped = start is None
     done = attempted = 0
-    while attempted < PII_MAX and not job.lease_lost:
-        page = _candidates(
-            job, cutoff, after=position, until=until, limit=min(PII_PAGE, PII_MAX - attempted)
-        )
+    if budget <= 0:
+        return 0, 0
+    while attempted < budget and not job.lease_lost:
+        page = fetch(position, until, min(PII_PAGE, budget - attempted))
         if not page:
             if wrapped:
                 position = None
                 break
             wrapped, position, until = True, None, start
             continue
-        for company_id, order_id, updated_at in page:
+        for company_id, order_id, at in page:
             if job.lease_lost:
                 break
             attempted += 1
-            position = (updated_at, order_id)
+            position = (at, order_id)
             if _mask_one(job, company_id, order_id, cutoff):
                 done += 1
                 if done % 100 == 0:
                     job.extend_lease()
-        _save_cursor(job, position)
-    _save_cursor(job, position)
-    return done + _purge_open(job, cutoff, open_cutoff, PII_MAX - attempted)
+        _save_cursor(job, position, cursor)
+    _save_cursor(job, position, cursor)
+    return done, attempted
 
 
 def _mask_one(
@@ -247,45 +285,28 @@ def _mask_one(
 def _open_candidates(
     job: jobs.JobContext,
     open_cutoff: datetime,
-    after: tuple[datetime, uuid.UUID] | None,
+    *,
+    after: Position | None,
+    until: Position | None,
     limit: int,
 ) -> list[Any]:
-    """建立超過 365 天、還沒遮蔽的訂單（不論狀態），依 `(created_at, id)` 由舊到新。"""
-    key = tuple_(ChannelOrderRow.created_at, ChannelOrderRow.id)
-    stmt = select(
-        ChannelOrderRow.workspace_id, ChannelOrderRow.id, ChannelOrderRow.created_at
-    ).where(
+    """訂單日期超過 365 天、還沒遮蔽的訂單（不論狀態），依 `(訂單日期, id)` 由舊到新、在 `after`
+    之後（不含）到 `until`（含）之間。運算式與 `channel_order_pii_open_idx` 相同。"""
+    at = func.erpcrm_channel_ordered_at(ChannelOrderRow.unified, ChannelOrderRow.created_at)
+    key = tuple_(at, ChannelOrderRow.id)
+    stmt = select(ChannelOrderRow.workspace_id, ChannelOrderRow.id, at).where(
         ChannelOrderRow.pii_masked_at.is_(None),  # type: ignore[union-attr]
-        ChannelOrderRow.created_at < open_cutoff,  # type: ignore[operator]
+        at < open_cutoff,
     )
     if after is not None:
         stmt = stmt.where(key > tuple_(*after))
-    stmt = stmt.order_by(ChannelOrderRow.created_at, ChannelOrderRow.id).limit(limit)  # type: ignore[arg-type]
+    if until is not None:
+        stmt = stmt.where(key <= tuple_(*until))
+    stmt = stmt.order_by(at, ChannelOrderRow.id).limit(limit)  # type: ignore[arg-type]
     with Session(job.engine) as db:
         rows = list(db.execute(stmt).all())
         db.rollback()
     return rows
-
-
-def _purge_open(job: jobs.JobContext, cutoff: datetime, open_cutoff: datetime, budget: int) -> int:
-    """從未結案（或結案不到 180 天）、但建立超過 365 天的訂單（preflight R-47）。這一輪內由舊到新
-    往後掃，遮蔽失敗的訂單不會擋住後面的。"""
-    done = attempted = 0
-    after: tuple[datetime, uuid.UUID] | None = None
-    while attempted < budget and not job.lease_lost:
-        page = _open_candidates(job, open_cutoff, after, min(PII_PAGE, budget - attempted))
-        if not page:
-            break
-        for company_id, order_id, created_at in page:
-            if job.lease_lost:
-                break
-            attempted += 1
-            after = (created_at, order_id)
-            if _mask_one(job, company_id, order_id, cutoff):
-                done += 1
-                if done % 100 == 0:
-                    job.extend_lease()
-    return done
 
 
 # --- 確認匯入的暫存 ---------------------------------------------------------------------------

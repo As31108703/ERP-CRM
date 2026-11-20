@@ -20,8 +20,12 @@
 -- 6. 三個守門函式（`evt_invoice_request_guard`、`einvoice_guard`、`einvoice_void_guard`）以 000511
 --    的內容整段複製，**保留停用刪除（`erpcrm_purge_row_allowed`）與金鑰輪換（`erpcrm_rotate_*`）
 --    兩段**，再加上個資清除的放行段。之後改寫這三個函式的 migration 必須保留這三段。
--- 7. `channel_order_pii_open_idx`：從未結案的平台訂單在建立 365 天後也要遮蔽（preflight R-47），
---    `channels.purge_pii` 依 `(created_at, id)` 找這些訂單。
+-- 7. `channel_order_pii_open_idx`：從未結案的平台訂單在訂單日期 365 天後也要遮蔽（preflight R-47）。
+--    訂單日期是 `erpcrm_channel_ordered_at(unified, created_at)`：平台的下單時間
+--    `unified.placed_at` 與建立時間較早的那個（匯入兩年前的報表，訂單日期是兩年前，不是匯入日；
+--    與當事人查找的單據日期相同）。`channels.purge_pii` 依 `(訂單日期, id)` 找這些訂單，
+--    從上一次停下的位置（`channel_pii_open_cursor`，只有一列的作業紀錄）之後繼續，到尾端再從頭，
+--    一直遮蔽失敗的訂單不會每天佔住名額。
 
 CREATE TABLE privacy_request (
     id BIGSERIAL PRIMARY KEY,
@@ -84,8 +88,43 @@ COMMENT ON COLUMN privacy_request.subject_key_hash IS '[secret] 當事人查找�
 COMMENT ON COLUMN privacy_export.token_hash IS '[secret] 下載代碼的雜湊';
 COMMENT ON COLUMN privacy_export.file_data IS '[secret] 匯出給當事人的暫存檔（24 小時）';
 
-CREATE INDEX channel_order_pii_open_idx ON channel_order (created_at, id)
+-- 下單時間一律是帶時區的 ISO 字串（`unified.placed_at`）；解析不了時只看建立時間。時區固定
+-- UTC（沒有時區的字串視為 UTC，與 `records.parse_loose_instant` 相同），結果不受連線設定影響
+CREATE FUNCTION erpcrm_channel_ordered_at(unified jsonb, created timestamptz)
+RETURNS timestamptz
+LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE
+SET timezone = 'UTC'
+AS $$
+DECLARE
+    placed timestamptz;
+BEGIN
+    BEGIN
+        placed := (unified ->> 'placed_at')::timestamptz;
+    EXCEPTION WHEN others THEN
+        placed := NULL;
+    END;
+    RETURN LEAST(created, placed);
+END;
+$$;
+
+CREATE INDEX channel_order_pii_open_idx
+    ON channel_order (erpcrm_channel_ordered_at(unified, created_at), id)
     WHERE pii_masked_at IS NULL;
+
+CREATE TABLE channel_pii_open_cursor (
+    singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+    after_at TIMESTAMPTZ NOT NULL,
+    after_id UUID NOT NULL
+);
+
+-- 個資查找的次數上限（`privacy_lookup`，每個帳號在每家公司每小時）
+ALTER TABLE login_attempt DROP CONSTRAINT login_attempt_scope_check;
+ALTER TABLE login_attempt ADD CONSTRAINT login_attempt_scope_check CHECK (
+    scope IN (
+        'login_pair', 'login_ip', 'login_email', 'auth_ip', 'mail_email',
+        'invite_sender', 'invite_mail', 'invite_mail_email', 'privacy_lookup'
+    )
+);
 
 -- 加密的欄位或鍵（名稱以 `_enc` 結尾）清除成 null，其他改成固定的刪除字樣；舊值必須是字串
 CREATE OR REPLACE FUNCTION erpcrm_pii_erased(name text, old_value jsonb, new_value jsonb)
@@ -448,7 +487,17 @@ $$;
 
 DROP FUNCTION IF EXISTS erpcrm_pii_redact_ok(text, text, uuid, jsonb, jsonb);
 DROP FUNCTION IF EXISTS erpcrm_pii_erased(text, jsonb, jsonb);
+DELETE FROM login_attempt WHERE scope = 'privacy_lookup';
+ALTER TABLE login_attempt DROP CONSTRAINT login_attempt_scope_check;
+ALTER TABLE login_attempt ADD CONSTRAINT login_attempt_scope_check CHECK (
+    scope IN (
+        'login_pair', 'login_ip', 'login_email', 'auth_ip', 'mail_email',
+        'invite_sender', 'invite_mail', 'invite_mail_email'
+    )
+);
+DROP TABLE IF EXISTS channel_pii_open_cursor;
 DROP INDEX IF EXISTS channel_order_pii_open_idx;
+DROP FUNCTION IF EXISTS erpcrm_channel_ordered_at(jsonb, timestamptz);
 DROP TABLE IF EXISTS privacy_export;
 DROP TABLE IF EXISTS pii_retention;
 DROP TABLE IF EXISTS pii_restriction;
