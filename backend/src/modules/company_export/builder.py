@@ -82,6 +82,8 @@ SKIP_TABLES = frozenset(
         "integration_credential",
         "platform_audit_log",
         "billing_company_record",
+        # 個資事故的受影響公司是平台的事故紀錄（Task 21）
+        "incident_company",
     }
 )
 # Excel 另外輸出的帳（主檔與單據之外）：一張表一個名稱，明細表由外鍵推得

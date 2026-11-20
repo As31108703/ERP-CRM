@@ -45,6 +45,7 @@ from src.modules.billing.entity import (
     READ_ONLY,
     READ_ONLY_STATUSES,
     SUSPENDED,
+    TAX_ID_RELEASED,
     TRIALING,
     YEARLY,
     SubscriptionRow,
@@ -167,6 +168,18 @@ def _trial_precheck(db: Session, settings: Settings, account_id: uuid.UUID) -> N
 
 hooks.register(HOOK_NAME, _start_trial, applies=billing_active)
 hooks.register_precheck(PRECHECK_NAME, _trial_precheck)
+
+
+def _paying(db: Session, company_id: uuid.UUID) -> bool:
+    """付費中（`active`）的公司：寄邀請信不受收件人的全域額度限制（計畫裁定 19）。沒有訂閱列
+    （未啟用方案與帳單）時 False。"""
+    status = db.execute(
+        text("SELECT status FROM billing_subscription WHERE company_id = :c"), {"c": company_id}
+    ).scalar()
+    return status == ACTIVE
+
+
+hooks.register_paying(_paying)
 
 
 # --- 限制來源 --------------------------------------------------------------------------
@@ -423,6 +436,25 @@ def suspend(row: SubscriptionRow, reason: object, now: datetime) -> tuple[str, s
     row.suspended_at = now
     row.status = SUSPENDED
     row.suspended_reason = reason.strip()
+    row.row_version += 1
+    row.updated_at = now
+    return before, row.status
+
+
+def release_tax_id(row: SubscriptionRow, now: datetime) -> tuple[str, str]:
+    """平台釋出被先佔的統一編號（計畫裁定 17b，`platform_admin.tax_id_claims`）：轉為 `suspended`
+    （`suspended_reason = "tax_id_released"`，唯讀：仍可登入、查詢與匯出），`purge_after` 為
+    90 天後（期滿由 `billing.purge` 刪除）。不是平台停權：不記停權前的狀態，`unsuspend` 一律
+    409。已刪除 409 `subscription_status`。呼叫端已鎖住並提交。"""
+    if row.status == CLOSED:
+        raise Problem(409, "subscription_status", "這家公司已刪除")
+    before = row.status
+    row.status = SUSPENDED
+    row.suspended_reason = TAX_ID_RELEASED
+    row.suspended_from_status = row.suspended_from_reason = None
+    row.suspended_at = now
+    row.purge_after = now + timedelta(days=CANCELLED_READ_ONLY_DAYS)
+    row.read_only_until = row.purge_after
     row.row_version += 1
     row.updated_at = now
     return before, row.status

@@ -112,22 +112,110 @@ def allow_invite(db: Session, account_id: uuid.UUID, now: datetime) -> bool:
     return row.window_count <= INVITE_SENDER_LIMIT
 
 
-def allow_invite_mail(db: Session, sender_scope: uuid.UUID, email_key: str, now: datetime) -> bool:
+def _pair_value(sender_scope: uuid.UUID, email_key: str) -> str:
+    return f"{sender_scope}|{len(email_key)}:{email_key}"
+
+
+def allow_invite_mail(
+    db: Session,
+    sender_scope: uuid.UUID,
+    email_key: str,
+    now: datetime,
+    *,
+    bypass_global: bool = False,
+) -> bool:
     """這個 email 這一小時還能不能收到這個發起方（公司或事務所的 id）寄的邀請信。
 
     - 每個（發起方, 收件 email）每小時 `INVITE_MAIL_LIMIT` 封：一家事務所寄滿了，
       別家公司寄給同一個人仍寄得出；
     - 每個收件 email 全域每小時 `INVITE_MAIL_GLOBAL_LIMIT` 封。只有通過發起方額度的邀請才計入，
-      單一發起方最多用掉全域額度的 `INVITE_MAIL_LIMIT` 封。
+      單一發起方最多用掉全域額度的 `INVITE_MAIL_LIMIT` 封。`bypass_global`（發起的公司訂閱為
+      付費中，子專案 6 計畫裁定 19）不檢查也不計入全域額度：別人大量寄送不會擋住付費客戶
+      邀請自己的同仁。
     與 `allow_mail`（驗證信、重設密碼信）分開計數，別人大量邀請也不會用完收件人自己的
-    驗證與重設密碼額度。"""
-    pair = _count(
-        db, "invite_mail", f"{sender_scope}|{len(email_key)}:{email_key}", now, MAIL_WINDOW
-    )
+    驗證與重設密碼額度。不能寄時由呼叫端照樣建立邀請，並排入延後寄送（`invite_mail`）。"""
+    pair = _count(db, "invite_mail", _pair_value(sender_scope, email_key), now, MAIL_WINDOW)
     if pair.window_count > INVITE_MAIL_LIMIT:
         return False
+    if bypass_global:
+        return True
     total = _count(db, "invite_mail_email", email_key, now, MAIL_WINDOW)
     return total.window_count <= INVITE_MAIL_GLOBAL_LIMIT
+
+
+_PEEK = text(
+    "SELECT window_start, window_count FROM login_attempt WHERE key_hash = :key AND scope = :scope"
+)
+
+
+def _peek_exceeds(
+    db: Session, scope: str, value: str, now: datetime, window: timedelta, limit: int
+) -> timedelta | None:
+    """只讀取：這個視窗的計數已達上限時回傳距離視窗結束的時間，否則 None（不計數）。"""
+    row = db.execute(_PEEK, {"key": key(scope, value), "scope": scope}).first()
+    if row is None or row.window_start is None:
+        return None
+    if row.window_start > now or row.window_start + window <= now:
+        return None
+    return row.window_start + window - now if row.window_count >= limit else None
+
+
+def invite_mail_exhausted(
+    db: Session,
+    sender_scope: uuid.UUID,
+    email_key: str,
+    now: datetime,
+    *,
+    bypass_global: bool = False,
+) -> bool:
+    """只讀取、不計數：這個收件 email 目前是否已用完邀請信的額度（`allow_invite_mail` 的條件）。
+    委任邀請不需要寄信時，以它決定回應的 `mail_deferred`，回應不因對方是否存在而不同。"""
+    pair = _pair_value(sender_scope, email_key)
+    if _peek_exceeds(db, "invite_mail", pair, now, MAIL_WINDOW, INVITE_MAIL_LIMIT) is not None:
+        return True
+    if bypass_global:
+        return False
+    return (
+        _peek_exceeds(
+            db, "invite_mail_email", email_key, now, MAIL_WINDOW, INVITE_MAIL_GLOBAL_LIMIT
+        )
+        is not None
+    )
+
+
+# 統一編號申請（子專案 6 計畫裁定 17）：每個帳號每天 3 次
+TAX_ID_CLAIM_LIMIT = 3
+TAX_ID_CLAIM_WINDOW = timedelta(days=1)
+
+
+def hit_tax_id_claim(db: Session, account_id: uuid.UUID, now: datetime) -> None:
+    """記一次統一編號申請；這個帳號 24 小時內超過上限時 429 rate_limit（呼叫端回滾，
+    超過上限的請求不計數）。"""
+    row = _count(db, "tax_id_claim", str(account_id), now, TAX_ID_CLAIM_WINDOW)
+    if row.window_count > TAX_ID_CLAIM_LIMIT:
+        retry = _ms(row.window_start + TAX_ID_CLAIM_WINDOW - now)
+        raise Problem(
+            429,
+            "rate_limit",
+            f"每個帳號每天最多提出 {TAX_ID_CLAIM_LIMIT} 次申請，請明天再試",
+            retry,
+        )
+
+
+# 開放 API 的金鑰驗證失敗（preflight R-48）：每個 IP 每分鐘 `AUTH_IP_LIMIT` 次 401，與沒有
+# 工作階段的驗證路由同一個速率。只計失敗；超過時在解析金鑰之前回 429（不論金鑰是否存在）
+
+
+def check_api_key_ip(db: Session, ip: str, now: datetime) -> None:
+    """只讀取：這個 IP 這一分鐘的金鑰驗證失敗已達上限時 429 rate_limit。"""
+    wait = _peek_exceeds(db, "api_key_ip", ip, now, WINDOW, AUTH_IP_LIMIT)
+    if wait is not None:
+        raise Problem(429, "rate_limit", "驗證失敗的次數過多，請稍候再試", _ms(wait))
+
+
+def hit_api_key_ip(db: Session, ip: str, now: datetime) -> None:
+    """記一次金鑰驗證失敗（呼叫端提交）。鍵是 IP 的 sha256，計數列由 `purge` 清除。"""
+    _count(db, "api_key_ip", ip, now, WINDOW)
 
 
 _ACCOUNT_HIT = text(

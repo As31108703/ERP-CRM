@@ -123,6 +123,9 @@ class CommandContext:
     # 只在第一次執行時回給客戶端一次的值（例如新建金鑰的原文，`{"key": …}`）：放在寫入回應的
     # `reveal`，不寫入收據、history 與稽核；重送（replayed）時沒有
     reveal: dict[str, str] | None = None
+    # 邀請信因收件人額度延後寄出（子專案 6 計畫裁定 19）：寫入回應加 `mail_deferred: true`；
+    # 重送（replayed）時沒有
+    mail_deferred: bool = False
 
     @property
     def workspace_id(self) -> str:

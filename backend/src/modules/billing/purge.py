@@ -58,8 +58,16 @@ STARTED = "purge.started"
 FINISHED = "purge.finished"
 SKIPPED = "purge.skipped"
 # 刪除後保留的表：訂閱、帳單、刪除紀錄與平台稽核（我們自己的帳務與稽核紀錄）
+# 條款的同意紀錄（契約證據）與個資事故的受影響公司（事故紀錄）也是我們自己的紀錄（Task 21）
 KEEP = frozenset(
-    {"billing_subscription", "billing_bill", "billing_company_record", "platform_audit_log"}
+    {
+        "billing_subscription",
+        "billing_bill",
+        "billing_company_record",
+        "platform_audit_log",
+        "legal_acceptance",
+        "incident_company",
+    }
 )
 
 

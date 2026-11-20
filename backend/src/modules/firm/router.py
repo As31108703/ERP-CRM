@@ -209,15 +209,15 @@ def invite_firm(
     background: BackgroundTasks,
     raw: bytes = Raw,
     pipeline: CommandPipeline = Pipeline,
-) -> dict[str, str]:
+) -> dict[str, Any]:
     def handler(ctx: CommandContext, body: dict[str, Any]) -> None:
         service.invite_firm(ctx, body)
 
-    pipeline.mutate(
+    out = pipeline.mutate(
         request, raw, action="engagement.invite", handler=handler, background=background
     )
-    # 不回傳收據與版本：回應內容不隨對方是否存在而改變
-    return service.SENT
+    # 不回傳收據與版本：回應內容不隨對方是否存在而改變；收件人額度用完時信件延後寄出
+    return service.DEFERRED if out.get("mail_deferred") else service.SENT
 
 
 @router.post(f"{ENGAGEMENTS}/invites/{{invite_id}}/revoke")

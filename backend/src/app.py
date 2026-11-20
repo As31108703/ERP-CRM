@@ -44,6 +44,7 @@ from src.modules.firm.router import router as firm_router
 from src.modules.guide.router import router as guide_router
 from src.modules.inventory.router import router as inventory_router
 from src.modules.learning.router import router as learning_router
+from src.modules.legal.router import router as legal_router
 from src.modules.license import state as license_state
 from src.modules.license.router import router as license_router
 from src.modules.logistics.map_sessions import map_router as cvs_map_router
@@ -238,6 +239,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.include_router(platform_admin_router)
             # 支援授權與平台支援人員的唯讀身分（子專案 6 Task 12）：只在雲端版
             app.include_router(support_router)
+            # 條款的公開頁與同意（子專案 6 Task 21）：只在雲端版；自架版以授權檔附帶的文件處理
+            app.include_router(legal_router)
     # 開放 API（子專案 5，API 金鑰身分）：自己的子應用，兩種模式都掛（模擬模式是沙盒）；
     # 子應用有自己的 state 與錯誤處理器（裁定 R-22），安全標頭 middleware 照樣套用
     app.mount(OPEN_API_PREFIX, create_open_api(settings, engine))
