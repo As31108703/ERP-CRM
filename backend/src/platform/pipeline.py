@@ -48,6 +48,7 @@ API 金鑰身分（`run_api_key`／`api_key_read`，子專案 5 §5.11）：外�
   （`reject_support_write`）。
 """
 
+import functools
 import hmac
 import json
 import re
@@ -72,6 +73,7 @@ from src.core import clock
 from src.core.canonical import digest
 from src.core.ids import token_hex
 from src.core.problem import Problem, ensure
+from src.middleware import request_log
 from src.middleware.session import hash_token, request_scheme, session_token
 from src.modules.auth import service as auth_service
 from src.modules.auth import throttle as auth_throttle
@@ -82,6 +84,7 @@ from src.platform import (
     invariants,
     limits,
     limits_counted,
+    metrics,
     permissions,
     ratelimit,
     receipts,
@@ -116,6 +119,38 @@ SUPPORT_HEADER = "x-support-grant"
 Handler = Callable[[CommandContext, dict[str, Any]], str | None]
 AuthHandler = Callable[[auth_service.AuthContext, dict[str, Any]], Any]
 T = TypeVar("T")
+
+
+def _outcome(out: object) -> str:
+    """命令結果的監控分類：重送（收據回放）為 replayed，其他為 ok。"""
+    if isinstance(out, dict):
+        replayed = out.get("replayed")
+    elif isinstance(out, JSONResponse):
+        replayed = out.headers.get(REPLAYED_HEADER) == "true"
+    else:
+        replayed = getattr(out, "replayed", False)
+    return "replayed" if replayed else "ok"
+
+
+def _counted[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
+    """命令的監控計數 `erpcrm_commands_total{action,outcome}`（子專案 6 Task 17）：`action` 是
+    命令表宣告的名稱（關鍵字參數）；Problem 記為 rejected，其他例外記為 error。"""
+
+    @functools.wraps(fn)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        action = str(kwargs.get("action", ""))
+        try:
+            out = fn(*args, **kwargs)
+        except Problem:
+            metrics.count_command(action, "rejected")
+            raise
+        except Exception:
+            metrics.count_command(action, "error")
+            raise
+        metrics.count_command(action, _outcome(out))
+        return out
+
+    return wrapper
 
 
 class MutationResponse(TypedDict):
@@ -385,6 +420,7 @@ def company_context(
     company_id: uuid.UUID,
     *,
     lock: bool,
+    request: Request | None = None,
 ) -> CommandContext:
     """正式模式第 6–7 步：有效角色（不是成員時 404 company_missing），寫入時鎖住公司列。
 
@@ -410,6 +446,9 @@ def company_context(
         firm_id=firm_id,
     )
     production_limits(ctx)
+    if request is not None:
+        # 請求日誌的公司 id：確認是成員之後才記（只有 id，不記標頭原文或公司名稱）
+        request_log.note(request, company_id=workspace.id)
     return ctx
 
 
@@ -463,7 +502,9 @@ def _production_read(request: Request, permission: str) -> Iterator[CommandConte
     company_id = company_header(request)
     with Session(request.app.state.engine, expire_on_commit=False) as db:
         db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
-        ctx = company_context(db, settings, account, auth_session, company_id, lock=False)
+        ctx = company_context(
+            db, settings, account, auth_session, company_id, lock=False, request=request
+        )
         permissions.check(ctx, permission)
         yield ctx
 
@@ -520,7 +561,9 @@ def _precheck_access(
     任何資料，鎖內直接回原本的結果（preflight R-3）。"""
     with Session(request.app.state.engine, expire_on_commit=False) as db:
         try:
-            ctx = company_context(db, settings, account, auth_session, company_id, lock=False)
+            ctx = company_context(
+                db, settings, account, auth_session, company_id, lock=False, request=request
+            )
             command = commands.get(action)
             permissions.check(ctx, command.permission)
             if limits_check:
@@ -606,6 +649,7 @@ class CommandPipeline:
             db.commit()
             return out
 
+    @_counted
     def mutate(
         self,
         request: Request,
@@ -708,7 +752,9 @@ class CommandPipeline:
             Session(request.app.state.engine, expire_on_commit=False) as db,
         ):
             try:
-                ctx = company_context(db, settings, account, auth_session, company_id, lock=True)
+                ctx = company_context(
+                    db, settings, account, auth_session, company_id, lock=True, request=request
+                )
                 recheck_session(db, request, auth_session)
                 permissions.check(ctx, commands.get(action).permission)
                 body = parse_body(raw, body_limit)
@@ -770,7 +816,9 @@ class CommandPipeline:
         ):
             try:
                 # 6–7：有效角色與公司列鎖
-                ctx = company_context(db, settings, account, auth_session, company_id, lock=True)
+                ctx = company_context(
+                    db, settings, account, auth_session, company_id, lock=True, request=request
+                )
                 # 7 之後：工作階段仍有效、csrf 仍相符（並行的登出或輪換）
                 recheck_session(db, request, auth_session)
                 workspace = ctx.require_workspace()
@@ -1100,6 +1148,7 @@ class SystemResult:
     replayed: bool
 
 
+@_counted
 def run_system(
     engine: Engine,
     settings: Settings,
@@ -1245,6 +1294,7 @@ def _api_key_identity(request: Request, settings: Settings) -> ApiKeyRow:
         except BaseException:
             db.rollback()
             raise
+    request_log.note(request, company_id=key.workspace_id)
     return key
 
 
@@ -1335,6 +1385,7 @@ def _api_key_result(body: dict[str, Any]) -> str | None:
     return value if isinstance(value, str) else None
 
 
+@_counted
 def run_api_key(
     request: Request,
     raw: bytes,

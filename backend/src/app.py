@@ -20,6 +20,7 @@ from src.core import clock, logs
 from src.core.db import make_engine
 from src.middleware.errors import register_error_handlers
 from src.middleware.headers import SecurityHeadersMiddleware
+from src.middleware.request_log import RequestLogMiddleware
 from src.middleware.session import SessionCookieMiddleware
 from src.modules.administration.router import router as administration_router
 from src.modules.auth.router import router as auth_router
@@ -48,6 +49,7 @@ from src.modules.license.router import router as license_router
 from src.modules.logistics.map_sessions import map_router as cvs_map_router
 from src.modules.manufacturing.router import router as manufacturing_router
 from src.modules.migration.router import router as migration_router
+from src.modules.ops import ready as ops_ready
 from src.modules.ops import upgrade as ops_upgrade
 from src.modules.platform_admin import guard as platform_guard
 from src.modules.platform_admin.router import router as platform_admin_router
@@ -61,7 +63,7 @@ from src.modules.wallets.router import router as wallets_router
 from src.modules.workbench.router import router as workbench_router
 from src.modules.workspace.retention import start_scheduler
 from src.modules.workspace.router import router as workspace_router
-from src.platform import commands, jobs, limits
+from src.platform import commands, jobs, limits, metrics
 from src.platform.instance import check_instance
 from src.platform.integrations import inbound
 from src.platform.limits_router import router as limits_router
@@ -129,9 +131,9 @@ ROUTERS: list[APIRouter] = [
 def create_app(settings: Settings | None = None) -> FastAPI:
     # 所有模組的登記（命令表、模組登錄、掛鉤）；其他入口（命令列、背景工作程序）也呼叫它
     bootstrap.load()
-    # 日誌不印變數值（外送請求的密鑰不會出現在 logger.exception 的追蹤訊息）
-    logs.configure()
     settings = settings or Settings()
+    # 日誌：stdout 的 JSON 行（去個資、不印變數值），設定了 APP__LOG_DIR 時另寫錯誤檔
+    logs.configure(settings)
     # Settings 的 validator 已檢查過，但 model_copy(update=...) 會略過 validator，這裡再檢查一次
     check_production_settings(settings.app, settings.mail)
     # 雲端版不能讓 webhook 送到內部網路（APP__WEBHOOK_ALLOW_PRIVATE）
@@ -188,6 +190,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.add_middleware(support_identity.SupportGuardMiddleware)
     app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(SessionCookieMiddleware)
+    # 每個請求一行日誌與監控計數（最外層：平台入口的 404、安全標頭與例外都算在內）
+    app.add_middleware(RequestLogMiddleware)
     register_error_handlers(app)
     production = settings.app.mode == "production"
     # 正式版進銷存與製造（子專案 2）；模組登錄與命令宣告在匯入時完成，兩種模式都相同。
@@ -200,6 +204,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.include_router(router)
     # 帳號、登入與公司只存在於正式模式；模擬模式沒有這些路由（404）
     if production:
+        # 就緒檢查與監控指標（子專案 6 Task 17）：只在正式模式；監控指標沒有權杖時 404
+        app.include_router(ops_ready.router)
+        app.include_router(metrics.router)
         app.include_router(auth_router)
         app.include_router(company_router)
         app.include_router(audit_router)

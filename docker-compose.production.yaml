@@ -35,6 +35,8 @@ x-prod-env: &prod-env
   MAIL__USER: ""
   MAIL__PASSWORD: ""
   MAIL__SENDER: ERP-CRM <noreply@erpcrm.localhost>
+  # 錯誤日誌（ERROR 以上，errors-YYYY-MM-DD.jsonl，保留 7 天）；一般日誌照舊在 stdout
+  APP__LOG_DIR: /workdir/logs
 
 x-prod-network: &prod-network
   # 正式模式的前端（反向代理）使用固定 IP，後端只信任它送來的 X-Forwarded-For，
@@ -96,7 +98,9 @@ services:
     # 上傳的檔案（原始憑證附件）存在主機的 ./data/storage-prod（與模擬模式分開，data/ 不進版控）
     volumes:
       - ./data/storage-prod:/data/storage
-    # 只信任前端 nginx 的 X-Forwarded-For（見 x-prod-network）
+      - ./data/logs:/workdir/logs
+    # 只信任前端 nginx 的 X-Forwarded-For（見 x-prod-network）。
+    # 不記 uvicorn 的存取日誌：每個請求由後端記一行 JSON（只有路由樣板，沒有網址與查詢字串）
     command:
       - python
       - -m
@@ -109,6 +113,7 @@ services:
       - --proxy-headers
       - --forwarded-allow-ips
       - 172.31.181.10
+      - --no-access-log
     healthcheck: *backend-healthcheck
     depends_on:
       db:
@@ -139,6 +144,7 @@ services:
     environment: *prod-env
     volumes:
       - ./data/storage-prod:/data/storage
+      - ./data/logs:/workdir/logs
     entrypoint: []
     command: ["python", "-m", "src.worker"]
     depends_on:

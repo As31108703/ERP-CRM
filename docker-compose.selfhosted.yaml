@@ -39,6 +39,8 @@ x-self-env: &self-env
   APP__LICENSE_FILE: /license/erpcrm.license
   APP__BACKUP__DIR: /backups
   APP__STORAGE_DIR: /data/storage
+  # 錯誤日誌（ERROR 以上，errors-YYYY-MM-DD.jsonl，保留 7 天）；一般日誌照舊在 stdout
+  APP__LOG_DIR: /workdir/logs
   DATABASE__HOST: db-self
   DATABASE__PORT: 5432
   DATABASE__USER: erpcrm
@@ -56,6 +58,8 @@ x-self-build: &self-build
 x-self-volumes: &self-volumes
   # 上傳的檔案（原始憑證附件）
   - ./data/selfhosted/storage:/data/storage
+  # 錯誤日誌
+  - ./data/selfhosted/logs:/workdir/logs
   # 升級前的備份（python -m src.cli upgrade）
   - ./data/selfhosted/backups:/backups
   # 授權檔：把收到的授權檔存成 ./data/selfhosted/license/erpcrm.license（也可以在網頁上傳）
@@ -104,6 +108,8 @@ services:
       - --proxy-headers
       - --forwarded-allow-ips
       - *self-frontend-ip
+      # 不記 uvicorn 的存取日誌：每個請求由後端記一行 JSON（只有路由樣板）
+      - --no-access-log
     healthcheck:
       test:
         - CMD

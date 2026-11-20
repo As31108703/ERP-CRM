@@ -127,8 +127,9 @@ class _Listener:
 
 def main() -> None:
     bootstrap.load()
-    logs.configure()
     settings = Settings()
+    # 同 create_app：stdout 的 JSON 行（去個資），設定了 APP__LOG_DIR 時另寫錯誤檔
+    logs.configure(settings, process="worker")
     # 與 create_app 相同：模擬模式不能帶電子發票／綠界相關的環境變數
     check_simulation_env(settings.app.mode, os.environ, loaded=settings.model_fields_set)
     check_integrations(settings.app, settings.integrations)
