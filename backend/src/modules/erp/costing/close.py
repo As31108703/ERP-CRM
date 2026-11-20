@@ -279,9 +279,13 @@ def close(ctx: CommandContext, body: dict[str, Any], yyyymm: str) -> str:
     labor, overhead = conversion(manufacturing, body)
     reasons = status_reasons(ctx.db, company.id, month, dl.today(ctx))
     if not reasons:
-        reasons = [
-            message for _code, message in api.close_preconditions.run(ctx.db, company.id, month)
-        ]
+        ctx.db.info[api.CLOSE_COMMAND_KEY] = True
+        try:
+            reasons = [
+                message for _code, message in api.close_preconditions.run(ctx.db, company.id, month)
+            ]
+        finally:
+            ctx.db.info.pop(api.CLOSE_COMMAND_KEY, None)
         drafts = draft_rows(ctx.db, company.id, month)
         if drafts and not ack:
             reasons.append(_draft_reason(drafts))

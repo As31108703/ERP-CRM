@@ -8,18 +8,28 @@
 月結與成本結算的測試另用開帳日 2026-10-01 的公司（開帳月已經結束，才能結算）。
 """
 
+import threading
+import time
+import uuid
+from collections.abc import Callable
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
+from sqlmodel import Session
 
+from src.config.settings import Settings
 from src.core.problem import Problem
+from src.modules.erp.accounting.closing import preconditions as closing_preconditions
+from src.modules.erp.accounting.closing.month import lock as month_lock
 from src.modules.erp.accounting.opening import service as acc_opening_service
-from src.modules.migration import accounts, completion
-from tests.erp.accounting.helpers import ACCOUNTS, OPENING, AccUser
+from src.modules.erp.costing import api as costing_api
+from src.modules.erp.costing.close import close as cost_close_fn
+from src.modules.migration import accounts, completion, state
+from tests.erp.accounting.helpers import ACCOUNTS, OPENING, AccUser, consume_all
 from tests.erp.conftest import erp_app  # noqa: F401
-from tests.erp.helpers import OPENINGS
+from tests.erp.helpers import OPENINGS, erp_ctx
 from tests.launch.test_migration_opening import (
     ITEM_HEADER,
     OPEN_HEADER,
@@ -590,3 +600,127 @@ def test_guide_migration_step(erp_app: TestClient, prod_engine: Engine):  # noqa
     assert _complete(user).status_code == 200
     step = next(s for s in user.view()["guide"]["steps"] if s["id"] == "migration")
     assert step["done"] is True
+
+
+# --- 鎖的順序（m-6、I-4） ---------------------------------------------------------------------
+
+
+def _in_thread(fn: Callable[[], Any], out: dict[str, Any], key: str) -> threading.Thread:
+    def run() -> None:
+        try:
+            out[key] = fn()
+        except Problem as exc:
+            out[key] = exc
+        except Exception as exc:  # noqa: BLE001  （死結等資料庫錯誤也要記下來給斷言）
+            out[key] = exc
+        out[f"{key}_at"] = time.monotonic()
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread
+
+
+def test_lock_order_reopen_vs_cost_and_month_close(
+    books: AccUser,
+    prod_engine: Engine,
+    prod_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """重新開帳與開帳月的成本結算、月結同時進行：後到的一方等前一方交易結束，結果固定，沒有死結。"""
+    company = books.company_id
+    assert _complete(books).status_code == 200
+    month = "202610"
+
+    def reopen() -> str:
+        with erp_ctx(prod_engine, prod_settings, company) as ctx:
+            version = state.read(ctx.db, ctx.require_workspace().id).row_version  # type: ignore[union-attr]
+            return completion.reopen(ctx, {"reason": "測試"}, version)
+
+    # 1. 成本結算先在前置條件以共享鎖讀到開帳狀態並持有，重新開帳等它結束後看到已結算 → 擋下
+    cost_holds = threading.Event()
+    original_cost = costing_api.close_preconditions._entries[completion.PRECONDITION].fn
+
+    def cost_and_hold(db: Session, company_id: uuid.UUID, yyyymm: str) -> list[str]:
+        out = original_cost(db, company_id, yyyymm)
+        cost_holds.set()
+        time.sleep(1.0)  # 讓重新開帳先去等開帳狀態列的鎖
+        return out
+
+    monkeypatch.setitem(
+        costing_api.close_preconditions._entries,
+        completion.PRECONDITION,
+        costing_api._Entry(completion.PRECONDITION, cost_and_hold),
+    )
+
+    def cost_close() -> str:
+        with erp_ctx(prod_engine, prod_settings, company) as ctx:
+            return cost_close_fn(ctx, {}, month)
+
+    out: dict[str, Any] = {}
+    c = _in_thread(cost_close, out, "cost")
+    assert cost_holds.wait(10)
+    r = _in_thread(reopen, out, "reopen")
+    c.join(30)
+    r.join(30)
+    assert isinstance(out["cost"], str), out["cost"]
+    assert isinstance(out["reopen"], Problem) and out["reopen"].code == "reopen_blocked"
+    assert out["reopen"].message.startswith("開帳月已經結算成本")
+    assert out["reopen_at"] > out["cost_at"]
+    monkeypatch.undo()
+    consume_all(prod_engine, prod_settings)  # 成本結算的事件先入帳，月結第 1 步才不會等它
+
+    # 2. 月結先鎖期間列；重新開帳先鎖開帳狀態列再等期間列。月結的前置條件只做一般讀取，
+    #    不會反過來等開帳狀態列（I-4），月結完成後重新開帳看到已結帳 → 擋下
+    reopen_holds = threading.Event()
+    original_blocked = completion.reopen_blocked
+
+    def blocked_after_signal(db: Session, workspace: Any) -> Problem | None:
+        reopen_holds.set()  # 這時已持有開帳狀態列的 FOR UPDATE
+        return original_blocked(db, workspace)
+
+    monkeypatch.setattr(completion, "reopen_blocked", blocked_after_signal)
+    original_closing = closing_preconditions._CHECKS[completion.PRECONDITION]
+
+    def closing_after_reopen(db: Session, company_id: uuid.UUID, yyyymm: str) -> list[str]:
+        assert reopen_holds.wait(10)
+        return original_closing(db, company_id, yyyymm)
+
+    monkeypatch.setitem(
+        closing_preconditions._CHECKS, completion.PRECONDITION, closing_after_reopen
+    )
+
+    def month_close() -> None:
+        with erp_ctx(prod_engine, prod_settings, company) as ctx:
+            ctx.roles = frozenset({"owner"})
+            month_lock(ctx, month, acknowledge_drafts=True)
+
+    out = {}
+    m = _in_thread(month_close, out, "month")
+    time.sleep(0.5)  # 月結先拿到期間列的鎖
+    r = _in_thread(reopen, out, "reopen")
+    m.join(30)
+    r.join(30)
+    assert out["month"] is None, out["month"]
+    assert isinstance(out["reopen"], Problem) and out["reopen"].code == "reopen_blocked"
+    assert out["reopen"].message.startswith("開帳月已經結帳")
+    assert out["reopen_at"] > out["month_at"]
+    assert _status(books)["opening_status"] == "completed"
+
+
+def test_precondition_locks_only_in_cost_close_command(books: AccUser, prod_engine: Engine):
+    """檢查頁與月結的前置條件是一般讀取；只有成本結算命令內加共享鎖（m-9、I-4）。"""
+    seen: list[bool] = []
+    original = state.opening_completed
+
+    def spy(db: Session, company_id: uuid.UUID, *, share_lock: bool = False) -> bool:
+        seen.append(share_lock)
+        return original(db, company_id, share_lock=share_lock)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(state, "opening_completed", spy)
+        _cost_reasons(books, "202610")
+        _closing_reasons(books, "202610")
+        assert seen and not any(seen)
+        seen.clear()
+        books.post(f"{COSTING}/202610/close", {})
+        assert seen == [True]

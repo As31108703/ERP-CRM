@@ -27,8 +27,9 @@
     已結算成本 409 `reopen_blocked`（`detail.links`：盤點、調整傳票；沖回開帳傳票不能解除這兩種
     鎖定，所以不列）；不自動沖回開帳傳票（裁定 R-18）。
   完成與重新開帳以 `mig_settings.row_version`（狀態的 `opening_version`）作 `If-Match-Record`，
-  並鎖住這一列（FOR UPDATE）；搬遷的寫入（`state.require_not_completed`）與前置條件（FOR SHARE）
-  鎖同一列，彼此依序執行。
+  並鎖住這一列（FOR UPDATE）；搬遷的寫入（`state.require_not_completed`）鎖同一列。成本結算命令
+  的前置條件以 FOR SHARE 讀這一列，與重新開帳依序執行；月結的前置條件只做一般讀取（月結與
+  重新開帳經由總帳期間列依序執行，再鎖這一列會形成反向的鎖順序）；檢查頁等讀取一律不加鎖。
 - 前置條件（藍圖 #66）：開帳日所在月份還沒完成開帳時，成本結算與月結都擋下，原因
   `NOT_COMPLETED`。月結那一條在子專案 3 自己的「期初餘額還沒完成」已經出現時不重複
   （裁定 R-20）；成本結算那一條不論會計狀態一律檢查。
@@ -394,19 +395,26 @@ def reopen(ctx: CommandContext, body: dict[str, Any], version: int) -> str:
 # --- 前置條件（藍圖 #66） -----------------------------------------------------------------------
 
 
-def _opening_month_open(db: Session, company_id: uuid.UUID, yyyymm: str) -> bool:
-    """`yyyymm` 是開帳月而且還沒完成開帳。開帳狀態列加共享鎖：成本結算、月結與重新開帳
-    （FOR UPDATE）依序執行，不會出現「開帳月已結算、開帳狀態卻是進行中」。"""
+def _opening_month_open(
+    db: Session, company_id: uuid.UUID, yyyymm: str, *, share_lock: bool = False
+) -> bool:
+    """`yyyymm` 是開帳月而且還沒完成開帳。"""
     if yyyymm != month_of(opening_date(db, company_id)):
         return False
-    return not state.opening_completed(db, company_id, share_lock=True)
+    return not state.opening_completed(db, company_id, share_lock=share_lock)
 
 
 def _cost_precondition(db: Session, company_id: uuid.UUID, yyyymm: str) -> list[str]:
-    return [NOT_COMPLETED] if _opening_month_open(db, company_id, yyyymm) else []
+    # 只在成本結算命令內加共享鎖（與重新開帳的 FOR UPDATE 依序執行，不會出現「開帳月已結算、
+    # 開帳狀態卻是進行中」）；檢查頁是一般讀取，不等搬遷寫入的列鎖
+    lock = costing_api.in_close_command(db)
+    return [NOT_COMPLETED] if _opening_month_open(db, company_id, yyyymm, share_lock=lock) else []
 
 
 def _closing_precondition(db: Session, company_id: uuid.UUID, yyyymm: str) -> list[str]:
+    # 一般讀取、不加鎖：月結先鎖期間列（FOR UPDATE）再跑前置條件，重新開帳與過帳開帳傳票先鎖
+    # 開帳狀態列再讀期間列（FOR SHARE）；這裡再鎖開帳狀態列會形成反向的鎖順序。月結與重新開帳
+    # 已經經由期間列依序執行
     if not _opening_month_open(db, company_id, yyyymm):
         return []
     # 子專案 3 自己的「期初餘額還沒完成」已經擋下開帳月時不重複（裁定 R-20）
