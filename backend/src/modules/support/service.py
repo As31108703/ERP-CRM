@@ -231,9 +231,9 @@ def grants_view(ctx: CommandContext) -> dict[str, Any]:
 _COMPANY_NAME = text("SELECT company_name FROM workspace WHERE id = :c")
 
 
-def expired_mails(db: Session, grant_id: int) -> list[tuple]:
-    """到期通知：授權存在、沒有被撤銷時寄給所有 owner。依這個授權的支援工作階段（含沒有兌換的
-    入口）一併刪除（呼叫端提交）。"""
+def close_expired(db: Session, grant_id: int) -> list[tuple]:
+    """授權到期的收尾：刪除依這個授權的支援工作階段（含沒有兌換的入口），回傳要寄的到期通知
+    （授權存在、沒有被撤銷時寄給所有 owner；撤銷時已寄過）。呼叫端提交後再寄。"""
     db.execute(delete(SupportSessionRow).where(col(SupportSessionRow.grant_id) == grant_id))
     row = db.get(SupportGrantRow, grant_id)
     if row is None or row.revoked_at is not None:
@@ -256,7 +256,7 @@ def run_expired(job: jobs.JobContext) -> None:
         return
     with Session(job.engine) as db:
         try:
-            mails = expired_mails(db, grant_id)
+            mails = close_expired(db, grant_id)
             db.commit()
         except BaseException:
             db.rollback()

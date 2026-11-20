@@ -6,6 +6,7 @@
 """
 
 import re
+import threading
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -562,6 +563,66 @@ def test_support_no_audit_read(
         f"/api/v1/company/members/{owner.account_id}", {"roles": ["platform_support"]}
     )
     assert res.status_code in (409, 422), res.text
+
+
+def test_revoke_during_inflight_read_no_deadlock(
+    app_client: TestClient,
+    prod_engine: Engine,
+    owner: LaunchUser,
+    fake_clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """支援讀取與撤銷同時進行：兩者都先鎖授權列、再鎖支援工作階段列，撤銷等讀取提交，
+    不會互相鎖死（死結會被轉成 429）；撤銷提交之後的讀取一律 404。"""
+    owner.ready()
+    grant = _grant(owner)
+    op = Operator(app_client, prod_engine, fake_clock, "a@example.com")
+    op.join(grant)
+    paused, release = threading.Event(), threading.Event()
+    original = identity.resolve
+
+    def held(*args: Any, **kwargs: Any) -> Any:
+        # 讀取已經鎖住授權列、還沒鎖工作階段列：在這裡停住，讓撤銷進來
+        if not paused.is_set():
+            paused.set()
+            assert release.wait(30)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(identity, "resolve", held)
+    results: dict[str, httpx.Response] = {}
+
+    def read() -> None:
+        results["read"] = op.get(SHIPMENTS)
+
+    def revoke() -> None:
+        results["revoke"] = owner.post(f"{GRANTS}/{grant}/revoke", {})
+
+    reader = threading.Thread(target=read)
+    reader.start()
+    assert paused.wait(30)
+    revoker = threading.Thread(target=revoke)
+    revoker.start()
+    # 等撤銷真的卡在鎖上（以 Event 的逾時當計時器，最多 30 秒）
+    blocked = threading.Event()
+    waiting = text(
+        "SELECT count(*) FROM pg_stat_activity "
+        "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+    )
+    for _ in range(600):
+        with prod_engine.connect() as conn:
+            if conn.execute(waiting).scalar():
+                break
+        blocked.wait(0.05)
+    else:
+        pytest.fail("撤銷沒有等授權列的鎖")
+    release.set()
+    reader.join(30)
+    revoker.join(30)
+    assert not reader.is_alive() and not revoker.is_alive()
+    # 讀取在撤銷之前通過檢查：照常回應；撤銷等它提交後成功，兩邊都不是 429
+    assert results["read"].status_code == 200, results["read"].text
+    assert results["revoke"].status_code == 200, results["revoke"].text
+    assert error(op.get(SHIPMENTS)) == (404, "support_grant_missing")
 
 
 # --- 通知信與到期 ----------------------------------------------------------------------------

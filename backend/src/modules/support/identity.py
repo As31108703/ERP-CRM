@@ -197,6 +197,8 @@ def resolve(
     return Support(session=session, grant=grant, operator=operator, company=company)
 
 
+_LOCK_GRANT = text("SELECT id FROM support_grant WHERE id = :id FOR UPDATE")
+
 # 以授權列計數（原子更新，同一個授權的並行讀取依序計數）；視窗過了就重新開始
 _RATE_HIT = text(
     "UPDATE support_grant SET "
@@ -339,6 +341,10 @@ def support_read(request: Request, settings: Settings, permission: str) -> Itera
     with retry_on_lock_conflict(), Session(engine, expire_on_commit=False) as db:
         try:
             now = clock.utcnow()
+            # 鎖的順序與撤銷（`service.revoke`）相同：先授權列、再支援工作階段列，兩者並行時
+            # 撤銷等這次讀取提交（或反過來），不會互相鎖死
+            if db.execute(_LOCK_GRANT, {"id": grant_id}).first() is None:
+                raise grant_missing()
             support = resolve(db, request, now, grant_id=grant_id, company_id=company_id, lock=True)
             _hit(db, support, now)
             roles = frozenset({permissions.PLATFORM_SUPPORT})
