@@ -6,8 +6,8 @@
   的人無法離線猜出備用碼；
 - 用過的 TOTP 時間步記在 `account.totp_last_step`，同一組碼不能重複使用。
 - 金鑰輪換（子專案 6 Task 19）：解密與備用碼比對依序試目前與舊的金鑰
-  （`APP__SECRET_KEYS_PREVIOUS`）；產生備用碼時記下 `APP__SECRET_KEY_VERSION`
-  （`account.backup_codes_key_version`），`rotate-secret` 據此統計仍以舊金鑰驗證的帳號。
+  （`APP__SECRET_KEYS_PREVIOUS`）；產生備用碼時記下金鑰的指紋（`secretbox.key_id`，存在
+  `account.backup_codes_key_id`），`rotate-secret` 據此統計仍以舊金鑰驗證的帳號。
 """
 
 import hashlib

@@ -2,13 +2,18 @@
 -- +goose StatementBegin
 -- 子專案 6 Task 19：全系統金鑰輪換（`python -m src.cli rotate-secret`，`modules/ops/rotate.py`）。
 --
--- 1. `account.backup_codes_key_version`：備用碼以哪一版 `APP__SECRET_KEY` 計算（產生時寫入
---    `APP__SECRET_KEY_VERSION`）。備用碼是 HMAC，無法重新計算，輪換後由使用者重新產生；
---    `rotate-secret` 以這個欄位統計仍以舊金鑰驗證的帳號。
+-- 1. `account.backup_codes_key_id`：計算備用碼時 `APP__SECRET_KEY` 的指紋（`secretbox.key_id`，
+--    金鑰衍生值的前 8 位元組，不能反推金鑰；換了金鑰就不同，不必由人維護版本號）。備用碼是
+--    HMAC，無法重新計算，輪換後由使用者重新產生；`rotate-secret` 統計指紋不是目前金鑰的帳號。
+--    既有的列是 NULL（在這之前產生，視為舊金鑰；沒有設定舊金鑰時 `rotate-secret` 補上目前的指紋：
+--    那時只有目前的金鑰驗得過任何備用碼）。
 -- 2. `erpcrm_rotate_allowed()`：這個交易是否正在輪換金鑰（`rotate-secret` 在每一批的交易內
 --    `SET LOCAL erpcrm.rotate_secret = 'on'`）。`erpcrm_rotate_column_only(old_row, new_row, col)` 與
 --    `erpcrm_rotate_json_only(old_row, new_row, col, key)`：旗標開著、而且整列只有那一個欄位（或 JSONB
---    欄位的那一個鍵）改變、新舊值都是字串（密文換密文，不能清掉或新增）時為真。
+--    欄位的那一個鍵）改變、舊值是字串、新值是 Fernet 密文（`gAAAAA` 開頭）而且與舊值不同
+--    （密文換密文，不能清掉、新增或換成任意字串）時為真。旗標是一般的連線設定，任何能對資料庫
+--    下 SQL 的人都能設定：與 000507 的 `erpcrm.purge_company` 相同，前提是能直接下 SQL 的人本來
+--    就受信任；旗標只是讓應用程式的一般寫入碰不到這些鎖定的值。
 -- 3. 只能新增或送出後鎖定的表放行輪換（其他欄位、其他鍵照樣拒絕）：
 --    - `evt_invoice_request_guard`：`content` 的 `carrier_id_enc`；
 --    - `einvoice_guard`：已送出的發票的 `carrier_id_enc`（preflight R-26）；
@@ -21,7 +26,7 @@
 --    （`tests/launch/test_rotate_secret.py` 要求 `_enc`／`ciphertext` 欄位都已登記輪換、bytea
 --    欄位不是已登記就是有標記）。
 
-ALTER TABLE account ADD COLUMN backup_codes_key_version INT NOT NULL DEFAULT 1;
+ALTER TABLE account ADD COLUMN backup_codes_key_id TEXT;
 
 CREATE OR REPLACE FUNCTION erpcrm_rotate_allowed()
  RETURNS boolean
@@ -39,6 +44,8 @@ AS $$
     SELECT erpcrm_rotate_allowed()
         AND jsonb_typeof(old_row -> col) = 'string'
         AND jsonb_typeof(new_row -> col) = 'string'
+        AND (new_row ->> col) LIKE 'gAAAAA%'
+        AND (new_row ->> col) <> (old_row ->> col)
         AND (old_row - col) = (new_row - col)
 $$;
 
@@ -52,6 +59,8 @@ AS $$
         AND jsonb_typeof(new_row -> col) = 'object'
         AND jsonb_typeof(old_row -> col -> key) = 'string'
         AND jsonb_typeof(new_row -> col -> key) = 'string'
+        AND (new_row -> col ->> key) LIKE 'gAAAAA%'
+        AND (new_row -> col ->> key) <> (old_row -> col ->> key)
         AND (old_row - col) = (new_row - col)
         AND ((old_row -> col) - key) = ((new_row -> col) - key)
 $$;
@@ -322,5 +331,5 @@ COMMENT ON COLUMN acc_vat_period.media_snapshot IS NULL;
 DROP FUNCTION IF EXISTS erpcrm_rotate_json_only(jsonb, jsonb, text, text);
 DROP FUNCTION IF EXISTS erpcrm_rotate_column_only(jsonb, jsonb, text);
 DROP FUNCTION IF EXISTS erpcrm_rotate_allowed();
-ALTER TABLE account DROP COLUMN IF EXISTS backup_codes_key_version;
+ALTER TABLE account DROP COLUMN IF EXISTS backup_codes_key_id;
 -- +goose StatementEnd

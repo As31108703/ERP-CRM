@@ -1,19 +1,27 @@
 """全系統金鑰輪換（子專案 6 Task 19，`python -m src.cli rotate-secret [--dry-run]`）。
 
 只在主機上由維運人員執行，沒有對應的網頁或 API。步驟（runbook）：
-1. 產生新的 `APP__SECRET_KEY`，把舊的放進 `APP__SECRET_KEYS_PREVIOUS`（JSON 陣列），
-   `APP__SECRET_KEY_VERSION` 加 1，重新啟動；這時新舊金鑰都能解密，系統照常運作；
+1. 產生新的 `APP__SECRET_KEY`，把舊的放進 `APP__SECRET_KEYS_PREVIOUS`（JSON 陣列），重新啟動；
+   這時新舊金鑰都能解密，系統照常運作；
 2. 執行 `rotate-secret`：依 `secretbox.registered_columns()`（各模組在加密程式旁登記）逐欄重新
    加密，以主鍵排序、每批 500 列、每列加鎖（`FOR UPDATE`），每批一個交易；
-3. 重新產生備用碼的帳號數歸零（或已通知）、再執行一次確認「重新加密 0 筆、無法解開 0 筆」之後，
-   才移除 `APP__SECRET_KEYS_PREVIOUS`。
+3. 最後一行是「可以移除舊金鑰」、備用碼的帳號數歸零（或已通知）之後，才移除
+   `APP__SECRET_KEYS_PREVIOUS`。
+
+輪換期間應用程式照常寫入，會把還沒輪換的舊密文原樣複製到已經做完的表（訂單的載具 → 發票請求
+→ 發票 → 作廢更正；webhook 的 `secret_enc` → `previous_secret_enc`）。所以每一輪做完都再檢查
+一次全部欄位，還有舊密文就再做一輪，最多 `MAX_PASSES` 輪；仍有舊密文時最後一行是
+「還有 N 筆用舊金鑰，請再執行一次」，結束碼 2（修正回合 1 I-1）。複製的先後關係不另外維護清單。
 
 安全性：
 - 可以中斷、可以重複執行：每批在同一個交易內提交，中斷時每一列不是舊金鑰就是新金鑰加密，兩者
-  都能解開；已經是目前金鑰加密的列直接略過（只在 `key_version_column` 與目前版本不同時補寫版本）；
+  都能解開；已經是目前金鑰加密的列直接略過。死結或序列化失敗時重做那一批（最多
+  `BATCH_RETRIES` 次）；
 - 有綁定（`bind`）的欄位先以綁定解開，綁定不符或解不開的列不動，只計入「無法解開」；
 - 只能新增或送出後鎖定的表（發票請求、已送出的發票、作廢紀錄）在
-  `SET LOCAL erpcrm.rotate_secret = 'on'` 下只放行密文那一個值改變（migration 000511）；
+  `SET LOCAL erpcrm.rotate_secret = 'on'` 下只放行密文那一個值換成另一個 Fernet 密文
+  （migration 000511）；旗標隨交易結束；
+- 開始前先確認資料庫裡名稱以 `_enc` 結尾或名為 `ciphertext` 的欄位全部有登記，漏登記就拒絕執行；
 - 結果只有欄位名稱與筆數，不印、不記任何金鑰、密文或明文；錯誤訊息也不帶值。
 """
 
@@ -22,13 +30,18 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from sqlalchemy import Connection, Engine, text
+from sqlalchemy.exc import DBAPIError
 
 from src.config.settings import Settings
 from src.platform import secretbox
 from src.platform.company_data import quote
 
 BATCH = 500
+MAX_PASSES = 3
+BATCH_RETRIES = 3
 ROTATE_FLAG = "SET LOCAL erpcrm.rotate_secret = 'on'"
+# 死結、序列化失敗：重做那一批
+_RETRY_SQLSTATES = frozenset({"40P01", "40001"})
 
 
 class RotateError(RuntimeError):
@@ -38,17 +51,20 @@ class RotateError(RuntimeError):
 @dataclass
 class ColumnResult:
     label: str
+    # 這次重新加密的筆數（各輪合計）
     rotated: int = 0
+    # 最後一次檢查時：已是目前的金鑰、仍是舊金鑰、無法解開的筆數
     current: int = 0
+    remaining: int = 0
     unreadable: int = 0
 
 
 @dataclass
 class RotateResult:
     dry_run: bool
-    key_version: int
     columns: list[ColumnResult] = field(default_factory=list)
-    # 備用碼以舊版金鑰計算、還沒重新產生的帳號數
+    passes: int = 0
+    # 備用碼以舊金鑰計算、還沒重新產生的帳號數
     stale_backup_accounts: int = 0
 
     @property
@@ -58,6 +74,26 @@ class RotateResult:
     @property
     def rotated(self) -> int:
         return sum(c.rotated for c in self.columns)
+
+    @property
+    def remaining(self) -> int:
+        return sum(c.remaining for c in self.columns)
+
+    @property
+    def exit_code(self) -> int:
+        if self.unreadable:
+            return 1
+        if self.remaining and not self.dry_run:
+            return 2
+        return 0
+
+
+@dataclass
+class _Pass:
+    rotated: int = 0
+    current: int = 0
+    remaining: int = 0
+    unreadable: int = 0
 
 
 def _columns_of(conn: Connection, table: str) -> dict[str, str]:
@@ -69,6 +105,20 @@ def _columns_of(conn: Connection, table: str) -> dict[str, str]:
         {"t": table},
     )
     return {r.column_name: r.data_type for r in rows}
+
+
+def encrypted_catalog_columns(conn: Connection) -> set[tuple[str, str]]:
+    """資料庫裡名稱以 `_enc` 結尾或名為 `ciphertext` 的欄位（盤點規則）。"""
+    rows = conn.execute(
+        text(
+            "SELECT c.table_name, c.column_name FROM information_schema.columns c "
+            "JOIN information_schema.tables t ON t.table_schema = c.table_schema "
+            "AND t.table_name = c.table_name WHERE c.table_schema = 'public' "
+            "AND t.table_type = 'BASE TABLE' "
+            "AND (c.column_name LIKE '%\\_enc' OR c.column_name = 'ciphertext')"
+        )
+    )
+    return {(r.table_name, r.column_name) for r in rows}
 
 
 def primary_key(conn: Connection, table: str) -> list[str]:
@@ -94,9 +144,15 @@ def _check_registered(conn: Connection, col: secretbox.EncryptedColumn) -> list[
         raise RotateError(f"登記的加密欄位 {col.label} 所在的表沒有主鍵")
     if col.json_key is not None and columns[col.column] != "jsonb":
         raise RotateError(f"登記的加密欄位 {col.label} 不是 JSONB")
-    if col.key_version_column is not None and col.key_version_column not in columns:
-        raise RotateError(f"登記的加密欄位 {col.label} 沒有版本欄位")
     return pk
+
+
+def _check_inventory(conn: Connection, columns: list[secretbox.EncryptedColumn]) -> None:
+    """資料庫裡的加密欄位全部有登記（漏一個就拒絕執行，避免輪換後移除舊金鑰時資料解不開）。"""
+    plain = {(c.table, c.column) for c in columns if c.json_key is None}
+    missing = sorted(f"{t}.{c}" for t, c in encrypted_catalog_columns(conn) - plain)
+    if missing:
+        raise RotateError("加密欄位沒有登記輪換：" + "、".join(missing))
 
 
 def _value(col: secretbox.EncryptedColumn, row: Mapping[str, Any]) -> str | None:
@@ -142,41 +198,36 @@ def _select(col: secretbox.EncryptedColumn, pk: list[str], *, lock: bool, after:
     return text(sql + (" FOR UPDATE" if lock else ""))
 
 
-def _update(col: secretbox.EncryptedColumn, pk: list[str], *, value: bool, version: bool) -> Any:
+def _update(col: secretbox.EncryptedColumn, pk: list[str]) -> Any:
     table, column = quote(col.table), quote(col.column)
-    sets: list[str] = []
-    if value:
-        if col.json_key is not None:
-            new = "to_jsonb(CAST(:v AS text))"
-            sets.append(f"{column} = jsonb_set({column}, ARRAY[CAST(:key AS text)], {new})")
-        else:
-            sets.append(f"{column} = :v")
-    if version:
-        assert col.key_version_column is not None
-        sets.append(f"{quote(col.key_version_column)} = :ver")
+    if col.json_key is not None:
+        new = "to_jsonb(CAST(:v AS text))"
+        assignment = f"{column} = jsonb_set({column}, ARRAY[CAST(:key AS text)], {new})"
+    else:
+        assignment = f"{column} = :v"
     where = " AND ".join(f"{quote(name)} = :k{i}" for i, name in enumerate(pk))
-    return text(f"UPDATE {table} SET {', '.join(sets)} WHERE {where}")
+    return text(f"UPDATE {table} SET {assignment} WHERE {where}")
 
 
-def _rotate_column(
+def _batch(
     engine: Engine,
     settings: Settings,
     col: secretbox.EncryptedColumn,
     pk: list[str],
+    last: dict[str, Any] | None,
     *,
-    dry_run: bool,
+    write: bool,
     batch: int,
-) -> ColumnResult:
-    result = ColumnResult(col.label)
-    version = settings.app.secret_key_version
-    last: dict[str, Any] | None = None
-    while True:
-        with engine.connect() as conn:
-            trans = conn.begin()
+) -> tuple[_Pass, list[Mapping[str, Any]]]:
+    """處理一批（一個交易）：`write` 為 False 時只統計、不加鎖、回滾。"""
+    counts = _Pass()
+    with engine.connect() as conn:
+        trans = conn.begin()
+        try:
             conn.execute(text(ROTATE_FLAG))
             rows = list(
                 conn.execute(
-                    _select(col, pk, lock=not dry_run, after=last is not None),
+                    _select(col, pk, lock=write, after=last is not None),
                     {"key": col.json_key, "n": batch, **(last or {})},
                 ).mappings()
             )
@@ -185,79 +236,156 @@ def _rotate_column(
                 if value is None:
                     continue
                 if not _readable(settings, col, row, value):
-                    result.unreadable += 1
-                    continue
-                current = secretbox.is_current(settings, col.purpose, value)
-                stale_version = (
-                    col.key_version_column is not None and row[col.key_version_column] != version
-                )
-                if current:
-                    result.current += 1
+                    counts.unreadable += 1
+                elif secretbox.is_current(settings, col.purpose, value):
+                    counts.current += 1
+                elif not write:
+                    counts.remaining += 1
                 else:
-                    result.rotated += 1
-                if dry_run or (current and not stale_version):
-                    continue
-                params: dict[str, Any] = {
-                    **_pk_params(pk, row),
-                    "key": col.json_key,
-                    "ver": version,
-                }
-                if not current:
+                    params = {**_pk_params(pk, row), "key": col.json_key}
                     params["v"] = secretbox.rotate_text(settings, col.purpose, value)
-                conn.execute(
-                    _update(col, pk, value=not current, version=col.key_version_column is not None),
-                    params,
-                )
-            if dry_run:
-                trans.rollback()
-            else:
-                trans.commit()
+                    conn.execute(_update(col, pk), params)
+                    counts.rotated += 1
+        except BaseException:
+            trans.rollback()
+            raise
+        if write:
+            trans.commit()
+        else:
+            trans.rollback()
+    return counts, rows
+
+
+def _retryable(exc: DBAPIError) -> bool:
+    return getattr(exc.orig, "sqlstate", None) in _RETRY_SQLSTATES
+
+
+def _scan_column(
+    engine: Engine,
+    settings: Settings,
+    col: secretbox.EncryptedColumn,
+    pk: list[str],
+    *,
+    write: bool,
+    batch: int,
+) -> _Pass:
+    """一欄從頭到尾一輪（`write` 為 False 時只統計）。"""
+    total = _Pass()
+    last: dict[str, Any] | None = None
+    while True:
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                counts, rows = _batch(engine, settings, col, pk, last, write=write, batch=batch)
+                break
+            except DBAPIError as exc:
+                # 死結或序列化失敗：那一批整個回滾了，重做（不印錯誤內容）
+                if not _retryable(exc) or attempt >= BATCH_RETRIES:
+                    raise
+        total.rotated += counts.rotated
+        total.current += counts.current
+        total.remaining += counts.remaining
+        total.unreadable += counts.unreadable
         if len(rows) < batch:
-            return result
+            return total
         last = _pk_params(pk, rows[-1])
 
 
 def stale_backup_accounts(engine: Engine, settings: Settings) -> int:
-    """備用碼以舊版金鑰計算、還沒重新產生的帳號數（備用碼是 HMAC，無法重新加密）。"""
+    """備用碼以舊金鑰計算、還沒重新產生的帳號數（備用碼是 HMAC，無法重新加密）。比對產生時
+    記下的金鑰指紋（`secretbox.key_id`）；NULL 是指紋欄位加入之前產生的，視為舊金鑰。"""
     with engine.connect() as conn:
         count = conn.execute(
             text(
                 "SELECT count(*) FROM account WHERE cardinality(backup_code_hashes) > 0 "
-                "AND backup_codes_key_version <> :v"
+                "AND backup_codes_key_id IS DISTINCT FROM :k"
             ),
-            {"v": settings.app.secret_key_version},
+            {"k": secretbox.key_id(settings)},
         ).scalar_one()
     return int(count)
 
 
+def _stamp_unknown_backup_codes(engine: Engine, settings: Settings) -> None:
+    """沒有設定舊金鑰時，指紋是 NULL（指紋欄位加入前產生）的備用碼只可能以目前的金鑰驗證
+    （沒有別的金鑰驗得過），補上目前的指紋，之後換金鑰時才算得出來。"""
+    if settings.app.secret_keys_previous:
+        return
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE account SET backup_codes_key_id = :k WHERE backup_codes_key_id IS NULL "
+                "AND cardinality(backup_code_hashes) > 0"
+            ),
+            {"k": secretbox.key_id(settings)},
+        )
+
+
 def run(
-    engine: Engine, settings: Settings, *, dry_run: bool = False, batch: int = BATCH
+    engine: Engine,
+    settings: Settings,
+    *,
+    dry_run: bool = False,
+    batch: int = BATCH,
+    max_passes: int = MAX_PASSES,
 ) -> RotateResult:
     """依登記的加密欄位重新加密（見模組說明）。`dry_run` 只統計，不寫入。"""
+    # 各模組在匯入時登記自己的加密欄位：確保全部匯入（重複呼叫沒有副作用）
+    from src import bootstrap
+
+    bootstrap.load()
     secretbox.keys(settings)  # 沒有目前的金鑰時直接拋錯（訊息不帶值）
     columns = secretbox.registered_columns()
     with engine.connect() as conn:
+        _check_inventory(conn, columns)
         keys = [_check_registered(conn, col) for col in columns]
-    result = RotateResult(dry_run=dry_run, key_version=settings.app.secret_key_version)
-    for col, pk in zip(columns, keys, strict=True):
-        result.columns.append(
-            _rotate_column(engine, settings, col, pk, dry_run=dry_run, batch=batch)
-        )
+    result = RotateResult(dry_run=dry_run, columns=[ColumnResult(c.label) for c in columns])
+    targets = list(zip(columns, keys, result.columns, strict=True))
+    if not dry_run:
+        while result.passes < max_passes:
+            result.passes += 1
+            for col, pk, out in targets:
+                out.rotated += _scan_column(
+                    engine, settings, col, pk, write=True, batch=batch
+                ).rotated
+            # 檢查：輪換期間新寫入（複製）的舊密文
+            if _verify(engine, settings, targets, batch) == 0:
+                break
+        _stamp_unknown_backup_codes(engine, settings)
+    else:
+        _verify(engine, settings, targets, batch)
     result.stale_backup_accounts = stale_backup_accounts(engine, settings)
     return result
 
 
+def _verify(
+    engine: Engine,
+    settings: Settings,
+    targets: list[tuple[secretbox.EncryptedColumn, list[str], ColumnResult]],
+    batch: int,
+) -> int:
+    """只統計一輪，寫進各欄的 current／remaining／unreadable；回傳仍是舊金鑰的筆數。"""
+    for col, pk, out in targets:
+        counts = _scan_column(engine, settings, col, pk, write=False, batch=batch)
+        out.current, out.remaining, out.unreadable = (
+            counts.current,
+            counts.remaining,
+            counts.unreadable,
+        )
+    return sum(out.remaining for _c, _p, out in targets)
+
+
 def report(result: RotateResult) -> list[str]:
-    """給命令列印出的文字：只有欄位名稱與筆數。"""
+    """給命令列印出的文字：只有欄位名稱與筆數。最後一行說明可不可以移除舊金鑰。"""
     lines: list[str] = []
     if result.dry_run:
         lines.append("試算（--dry-run）：只統計，不寫入資料庫")
-    verb = "需要重新加密" if result.dry_run else "重新加密"
     for c in result.columns:
-        lines.append(
-            f"{c.label}：{verb} {c.rotated} 筆、已是目前的金鑰 {c.current} 筆、"
-            f"無法解開 {c.unreadable} 筆"
-        )
+        if result.dry_run:
+            head = f"{c.label}：需要重新加密 {c.remaining} 筆"
+        else:
+            head = f"{c.label}：重新加密 {c.rotated} 筆"
+        lines.append(f"{head}、已是目前的金鑰 {c.current} 筆、無法解開 {c.unreadable} 筆")
     if result.unreadable:
         lines.append(
             f"有 {result.unreadable} 筆無法以目前或舊的金鑰解開（金鑰設定不完整、密文被搬動或資料"
@@ -267,4 +395,14 @@ def report(result: RotateResult) -> list[str]:
         f"{result.stale_backup_accounts} 個帳號的備用碼仍以舊金鑰驗證；"
         "移除 APP__SECRET_KEYS_PREVIOUS 之前，請通知他們重新產生備用碼"
     )
+    if result.dry_run:
+        lines.append(f"試算：還有 {result.remaining} 筆用舊金鑰（沒有寫入）")
+    elif result.remaining:
+        lines.append(f"還有 {result.remaining} 筆用舊金鑰，請再執行一次")
+    elif result.unreadable:
+        lines.append("有無法解開的資料，查明之前不要移除舊金鑰")
+    elif result.stale_backup_accounts:
+        lines.append("可以移除舊金鑰（APP__SECRET_KEYS_PREVIOUS），但請先處理上一行的備用碼")
+    else:
+        lines.append("可以移除舊金鑰（APP__SECRET_KEYS_PREVIOUS）")
     return lines

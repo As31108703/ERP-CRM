@@ -23,9 +23,8 @@ x-prod-env: &prod-env
   APP__MODE: production
   APP__DEPLOYMENT: cloud
   APP__SECRET_KEY: ${PROD_SECRET_KEY:?請在 .env 設定 PROD_SECRET_KEY（至少 32 字元的隨機字串）}
-  # 金鑰輪換期間的舊金鑰（JSON 陣列）與目前金鑰的版本，見 README「金鑰輪換」
+  # 金鑰輪換期間的舊金鑰（JSON 陣列），見 README「金鑰輪換」
   APP__SECRET_KEYS_PREVIOUS: ${PROD_SECRET_KEYS_PREVIOUS:-[]}
-  APP__SECRET_KEY_VERSION: ${PROD_SECRET_KEY_VERSION:-1}
   APP__PUBLIC_URL: http://localhost:${FRONTEND_PROD_PORT:-18081}
   # .env 的模擬模式設定不能帶進正式模式
   APP__PUBLIC_DEMO: "false"

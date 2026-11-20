@@ -20,10 +20,10 @@
 - `license reset-clock`：自架版。伺服器時鐘曾被調到未來又改回來、系統因此以未來的時間判斷授權
   而唯讀時，把看過的最晚時間重設為現在（寫平台稽核）。只有主機上的維運人員能執行，沒有對應的
   網頁或 API；
-- `rotate-secret [--dry-run]`：換上新的 `APP__SECRET_KEY`（舊的放進 `APP__SECRET_KEYS_PREVIOUS`、
-  `APP__SECRET_KEY_VERSION` 加 1）後，把所有登記的加密欄位改用新金鑰重新加密
-  （`src/modules/ops/rotate.py`，可以中斷、可以重複執行）；只印欄位名稱與筆數，不印金鑰或明文。
-  有解不開的資料時結束碼 1。只在主機上執行，沒有對應的網頁或 API。
+- `rotate-secret [--dry-run]`：換上新的 `APP__SECRET_KEY`（舊的放進 `APP__SECRET_KEYS_PREVIOUS`）
+  後，把所有登記的加密欄位改用新金鑰重新加密（`src/modules/ops/rotate.py`，可以中斷、可以重複
+  執行）；只印欄位名稱與筆數，不印金鑰或明文。有解不開的資料時結束碼 1，仍有舊金鑰的密文時
+  結束碼 2。只在主機上執行，沒有對應的網頁或 API。
 
 連結的網址開頭是 `APP__PUBLIC_URL`；沒有設定時只印出路徑。
 連結只印到標準輸出給執行的人，不寫進日誌。
@@ -267,7 +267,7 @@ def _rotate_secret(args: argparse.Namespace, settings: Settings) -> int:
         engine.dispose()
     for line in ops_rotate.report(result):
         print(line)
-    return 1 if result.unreadable else 0
+    return result.exit_code
 
 
 def _license_reset_clock(args: argparse.Namespace, settings: Settings) -> None:

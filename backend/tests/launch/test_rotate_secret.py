@@ -20,7 +20,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr, ValidationError
 from sqlalchemy import Engine, text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlmodel import Session, select
 
 from src import bootstrap, cli
@@ -78,15 +78,12 @@ class World:
     void_id: str
 
 
-def keyed(
-    base: Settings, current: str, previous: tuple[str, ...] = (), version: int = 1
-) -> Settings:
+def keyed(base: Settings, current: str, previous: tuple[str, ...] = ()) -> Settings:
     app = AppConfig.model_validate(
         base.app.model_dump()
         | {
             "secret_key": SecretStr(current),
             "secret_keys_previous": [SecretStr(p) for p in previous],
-            "secret_key_version": version,
         }
     )
     return base.model_copy(update={"app": app})
@@ -397,8 +394,8 @@ def test_rotate_end_to_end(
     assert ("einvoice_void", "corrections", "carrier_id_enc") in locations
     assert sorted(locations - registered, key=str) == []
 
-    both = keyed(base, K2, (K1,), version=2)
-    only_new = keyed(base, K2, version=2)
+    both = keyed(base, K2, (K1,))
+    only_new = keyed(base, K2)
     # 換上 K2、K1 放進舊金鑰：所有讀取照常；只有 K2 時解不開
     assert read_all(prod_engine, both, w) == want
     with pytest.raises((RuntimeError, Problem)):
@@ -407,21 +404,20 @@ def test_rotate_end_to_end(
     code, out = run_cli(both, capsys)
     assert code == 0, out
     got = counts(out)
-    assert got["account.totp_secret_enc"] == (1, 0, 0)
-    assert got["platform_operator.totp_secret_enc"] == (1, 0, 0)
-    assert got["platform_invite.totp_secret_enc"] == (1, 0, 0)  # 已接受的空字串略過
-    assert got["integration_credential.ciphertext"] == (1, 0, 0)
-    assert got["webhook_endpoint.secret_enc"] == (1, 0, 0)
-    assert got["webhook_endpoint.previous_secret_enc"] == (1, 0, 0)
-    assert got["sal_order.carrier_id_enc"] == (1, 0, 0)
+    assert "可以移除舊金鑰" in out
+    assert got["account.totp_secret_enc"] == (1, 1, 0)
+    assert got["platform_operator.totp_secret_enc"] == (1, 1, 0)
+    assert got["platform_invite.totp_secret_enc"] == (1, 1, 0)  # 已接受的空字串略過
+    assert got["integration_credential.ciphertext"] == (1, 1, 0)
+    assert got["webhook_endpoint.secret_enc"] == (1, 1, 0)
+    assert got["webhook_endpoint.previous_secret_enc"] == (1, 1, 0)
+    assert got["sal_order.carrier_id_enc"] == (1, 1, 0)
     assert got["evt_invoice_request.content->carrier_id_enc"][0] >= 1
     assert got["einvoice.carrier_id_enc"][0] >= 1
-    assert got["einvoice_void.corrections->carrier_id_enc"] == (1, 0, 0)
+    assert got["einvoice_void.corrections->carrier_id_enc"] == (1, 1, 0)
 
     # 移除 K1 之後所有讀取照常（備用碼除外，見 `expected`）
     assert read_all(prod_engine, only_new, w) == expected(w, backup=False)
-    [cred] = _rows(prod_engine, "SELECT key_version FROM integration_credential")
-    assert cred["key_version"] == 2
 
     # 可重複執行：第二次全部已是目前的金鑰
     code, out = run_cli(only_new, capsys)
@@ -456,7 +452,7 @@ def test_rotate_resumes_after_interruption(
     """中途中斷（第 3 列重新加密時失敗）：已提交的列是新金鑰、其餘仍是舊金鑰，新舊金鑰都設定
     時全部照常讀取；再執行一次完成，拿掉舊金鑰後也照常。"""
     w = world
-    both = keyed(base, K2, (K1,), version=2)
+    both = keyed(base, K2, (K1,))
     real = secretbox.rotate_text
     calls = {"n": 0}
 
@@ -474,7 +470,7 @@ def test_rotate_resumes_after_interruption(
     result = rotate.run(prod_engine, both, batch=1)
     assert result.unreadable == 0
     assert sum(c.current for c in result.columns) >= 2
-    assert read_all(prod_engine, keyed(base, K2, version=2), w) == expected(w, backup=False)
+    assert read_all(prod_engine, keyed(base, K2), w) == expected(w, backup=False)
 
 
 def test_rotate_bypass_only_carrier_key(world: World, prod_engine: Engine) -> None:
@@ -510,6 +506,8 @@ def test_rotate_bypass_only_carrier_key(world: World, prod_engine: Engine) -> No
     )
     rid = w.request_id
     assert attempt(request_carrier, True, v=new_value, i=rid)
+    # 只接受 Fernet 密文，不接受任意字串
+    assert not attempt(request_carrier, True, v="plain-carrier", i=rid)
     assert not attempt(request_name, True, v="別人", i=rid)
     assert not attempt(request_both, True, v=new_value, i=rid)
     assert not attempt(request_carrier, False, v=new_value, i=rid)
@@ -523,6 +521,7 @@ def test_rotate_bypass_only_carrier_key(world: World, prod_engine: Engine) -> No
     iid = w.invoice_id
     invoice_carrier = "UPDATE einvoice SET carrier_id_enc = :v WHERE id = :i"
     assert attempt(invoice_carrier, True, v=new_value, i=iid)
+    assert not attempt(invoice_carrier, True, v="plain-carrier", i=iid)
     assert not attempt(invoice_carrier, False, v=new_value, i=iid)
     assert not attempt("UPDATE einvoice SET buyer_name = :v WHERE id = :i", True, v="別人", i=iid)
     assert not attempt(
@@ -539,6 +538,7 @@ def test_rotate_bypass_only_carrier_key(world: World, prod_engine: Engine) -> No
         "to_jsonb(CAST(:v AS text))) WHERE id = :i"
     )
     assert attempt(void_carrier, True, v=new_value, i=vid)
+    assert not attempt(void_carrier, True, v="plain-carrier", i=vid)
     assert not attempt(void_carrier, False, v=new_value, i=vid)
     assert not attempt(
         "UPDATE einvoice_void SET corrections = jsonb_set(corrections, '{carrier_type}', "
@@ -559,7 +559,7 @@ def test_backup_codes_report(
     """K1 計算的備用碼在 K2＋舊金鑰 K1 下可用；輸出統計仍以舊金鑰驗證的帳號，且不含任何金鑰或
     明文。"""
     w = world
-    both = keyed(base, K2, (K1,), version=2)
+    both = keyed(base, K2, (K1,))
     [account] = _rows(
         prod_engine,
         "SELECT backup_code_hashes FROM account WHERE id = :a",
@@ -567,7 +567,7 @@ def test_backup_codes_report(
     )
     hashes = account["backup_code_hashes"]
     assert totp.take_backup_code(both, hashes, w.backup_codes[1]) is not None
-    assert totp.take_backup_code(keyed(base, K2, version=2), hashes, w.backup_codes[1]) is None
+    assert totp.take_backup_code(keyed(base, K2), hashes, w.backup_codes[1]) is None
     # 新產生的備用碼以目前的金鑰計算
     assert totp.hash_backup_code(both, "abcde-fghjk") != totp.hash_backup_code(base, "abcde-fghjk")
 
@@ -595,10 +595,13 @@ def test_backup_codes_report(
     assert [s for s in secrets if s in out] == []
     assert FERNET_PREFIX not in out
 
-    # 重新產生（以目前的版本記錄）之後不再計入
+    # 以目前的金鑰重新產生（記下目前金鑰的指紋）之後不再計入；指紋不是金鑰本身
+    fingerprint = secretbox.key_id(both)
+    assert fingerprint != secretbox.key_id(base) and K2 not in fingerprint
     _exec(
         prod_engine,
-        "UPDATE account SET backup_codes_key_version = 2 WHERE id = :a",
+        "UPDATE account SET backup_codes_key_id = :k WHERE id = :a",
+        k=fingerprint,
         a=str(w.user.account_id),
     )
     code, out = run_cli(both, capsys)
@@ -608,18 +611,17 @@ def test_backup_codes_report(
 def test_dry_run_changes_nothing(
     world: World, prod_engine: Engine, base: Settings, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    both = keyed(base, K2, (K1,), version=2)
+    both = keyed(base, K2, (K1,))
     before = _snapshot(prod_engine)
-    key_versions = _rows(prod_engine, "SELECT key_version FROM integration_credential")
     code, out = run_cli(both, capsys, "--dry-run")
     assert code == 0, out
     assert "試算" in out
     assert counts(out)["account.totp_secret_enc"] == (1, 0, 0)
     assert _snapshot(prod_engine) == before
-    assert _rows(prod_engine, "SELECT key_version FROM integration_credential") == key_versions
+    assert "試算：還有" in out
     # 試算之後只有 K2 仍然解不開
     with pytest.raises((RuntimeError, Problem)):
-        read_all(prod_engine, keyed(base, K2, version=2), world)
+        read_all(prod_engine, keyed(base, K2), world)
 
 
 def test_unknown_key_rows_untouched(
@@ -633,7 +635,7 @@ def test_unknown_key_rows_untouched(
         e=foreign,
         a=str(world.user.account_id),
     )
-    code, out = run_cli(keyed(base, K2, (K1,), version=2), capsys)
+    code, out = run_cli(keyed(base, K2, (K1,)), capsys)
     assert code == 1
     assert counts(out)["account.totp_secret_enc"] == (0, 0, 1)
     assert "無法解開" in out and "不要移除 APP__SECRET_KEYS_PREVIOUS" in out
@@ -683,20 +685,13 @@ def test_previous_keys_settings_rules(prod_settings: Settings) -> None:
     short = "short-previous-key"
     base = prod_settings.app.model_dump()
     with pytest.raises(ValidationError) as exc:
-        AppConfig.model_validate(
-            base | {"secret_keys_previous": [SecretStr(short)], "secret_key_version": 2}
-        )
+        AppConfig.model_validate(base | {"secret_keys_previous": [SecretStr(short)]})
     assert "第 1 把長度不足" in str(exc.value) and short not in str(exc.value)
     with pytest.raises(ValidationError) as exc:
-        AppConfig.model_validate(base | {"secret_keys_previous": [SecretStr(K2)]})
-    assert "APP__SECRET_KEY_VERSION 必須大於 1" in str(exc.value) and K2 not in str(exc.value)
-    with pytest.raises(ValidationError) as exc:
-        AppConfig.model_validate(
-            base | {"secret_keys_previous": [SecretStr(K1)], "secret_key_version": 2}
-        )
+        AppConfig.model_validate(base | {"secret_keys_previous": [SecretStr(K1)]})
     assert "相同" in str(exc.value) and K1 not in str(exc.value)
 
-    s = keyed(prod_settings, K2, (K1,), version=2)
+    s = keyed(prod_settings, K2, (K1,))
     assert secretbox.keys(s) == [K2.encode(), K1.encode()]
     assert redact.redact(f"boom {K1} {K2}", redact.settings_secrets(s)) == "boom *** ***"
 
@@ -709,6 +704,184 @@ def test_rotate_command_is_cli_only(erp_app: TestClient) -> None:
     }
     assert not any(name.startswith("src.modules.ops.rotate") for name in names)
     assert "rotate" not in {n.split(".")[-1] for n in names if n.startswith("src.modules.ops")}
+
+
+# --- 修正回合 1 -----------------------------------------------------------------------
+
+
+def _inject_old(engine: Engine, base: Settings, account_id: Any) -> None:
+    """模擬輪換期間應用程式寫入舊金鑰的密文（例如把還沒輪換的載具複製到已經做完的表）。"""
+    _exec(
+        engine,
+        "UPDATE account SET totp_secret_enc = :e WHERE id = :a",
+        e=totp.encrypt_secret(base, totp.new_secret()),
+        a=str(account_id),
+    )
+
+
+def _inject_during(
+    monkeypatch: pytest.MonkeyPatch, engine: Engine, base: Settings, account_id: Any, times: int
+) -> dict[str, int]:
+    """處理 webhook 欄位（在 account 之後）的寫入輪時，往已經做完的 account 寫入舊密文。"""
+    real = rotate._scan_column
+    done = {"n": 0}
+
+    def scan(eng: Engine, s: Settings, col: Any, pk: Any, *, write: bool, batch: int) -> Any:
+        if write and col.label == "webhook_endpoint.secret_enc" and done["n"] < times:
+            done["n"] += 1
+            _inject_old(engine, base, account_id)
+        return real(eng, s, col, pk, write=write, batch=batch)
+
+    monkeypatch.setattr(rotate, "_scan_column", scan)
+    return done
+
+
+def test_copy_during_run_rotated_by_next_pass(
+    world: World,
+    prod_engine: Engine,
+    base: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """輪換期間寫進已做完的表的舊密文：檢查時發現、再做一輪，最後可以移除舊金鑰（I-1）。"""
+    done = _inject_during(monkeypatch, prod_engine, base, world.user.account_id, times=1)
+    code, out = run_cli(keyed(base, K2, (K1,)), capsys)
+    assert done["n"] == 1
+    assert code == 0, out
+    assert counts(out)["account.totp_secret_enc"] == (2, 1, 0)
+    assert out.strip().splitlines()[-1].startswith("可以移除舊金鑰")
+    [row] = _rows(
+        prod_engine,
+        "SELECT totp_secret_enc FROM account WHERE id = :a",
+        a=str(world.user.account_id),
+    )
+    totp.decrypt_secret(keyed(base, K2), row["totp_secret_enc"])
+
+
+def test_residue_after_max_passes_exit_2(
+    world: World,
+    prod_engine: Engine,
+    base: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """每一輪都有新寫入的舊密文：做滿 `MAX_PASSES` 輪仍有剩，最後一行請再執行一次，結束碼 2。"""
+    done = _inject_during(monkeypatch, prod_engine, base, world.user.account_id, times=99)
+    code, out = run_cli(keyed(base, K2, (K1,)), capsys)
+    assert done["n"] == rotate.MAX_PASSES
+    assert code == 2, out
+    assert out.strip().splitlines()[-1] == "還有 1 筆用舊金鑰，請再執行一次"
+    assert "可以移除舊金鑰" not in out
+
+
+class _Deadlock(Exception):
+    sqlstate = "40P01"
+
+
+def test_batch_retried_on_deadlock(
+    world: World, prod_engine: Engine, base: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """死結（或序列化失敗）時重做那一批，不中斷整個輪換；其他資料庫錯誤照常拋出（m-3）。"""
+    real = rotate._batch
+    calls = {"n": 0}
+
+    def flaky(*args: Any, **kwargs: Any) -> Any:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OperationalError("SELECT", {}, _Deadlock())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(rotate, "_batch", flaky)
+    result = rotate.run(prod_engine, keyed(base, K2, (K1,)))
+    assert calls["n"] > 1
+    assert result.remaining == 0 and result.unreadable == 0
+    assert result.columns[0].rotated >= 1
+
+    def always(*_args: Any, **_kwargs: Any) -> Any:
+        raise OperationalError("SELECT", {}, _Deadlock())
+
+    monkeypatch.setattr(rotate, "_batch", always)
+    with pytest.raises(OperationalError):
+        rotate.run(prod_engine, keyed(base, K2, (K1,)))
+
+
+def test_rotate_flag_ends_with_transaction(
+    world: World, prod_engine: Engine, base: Settings
+) -> None:
+    """旗標以 `SET LOCAL` 設定，隨交易結束：輪換之後同一個連線池的連線不帶旗標，改載具密文照樣被
+    拒絕（m-6）。"""
+    rotate.run(prod_engine, keyed(base, K2, (K1,)))
+    new_value = totp.encrypt_secret(base, "x")  # 任何 Fernet 密文
+    for _ in range(prod_engine.pool.size() + 1):
+        with prod_engine.connect() as conn:
+            flag = conn.execute(
+                text("SELECT current_setting('erpcrm.rotate_secret', true)")
+            ).scalar()
+            assert flag in (None, "")
+            with pytest.raises(DBAPIError) as exc:
+                conn.execute(
+                    text(
+                        "UPDATE evt_invoice_request SET content = jsonb_set(content, "
+                        "'{carrier_id_enc}', to_jsonb(CAST(:v AS text))) WHERE id = :i"
+                    ),
+                    {"v": new_value, "i": world.request_id},
+                )
+            assert getattr(exc.value.orig, "sqlstate", None) == "42501"
+            conn.rollback()
+
+
+def test_run_refuses_unregistered_column(
+    world: World, prod_engine: Engine, base: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """執行時自己確認登記完整：資料庫裡有加密欄位沒有登記就拒絕執行，訊息只有表與欄位（m-2）。"""
+    trimmed = {k: v for k, v in secretbox._COLUMNS.items() if k[0] != "account"}
+    monkeypatch.setattr(secretbox, "_COLUMNS", trimmed)
+    with pytest.raises(rotate.RotateError, match="account.totp_secret_enc"):
+        rotate.run(prod_engine, keyed(base, K2, (K1,)))
+
+
+def test_backup_fingerprint_stamped_without_previous_keys(
+    world: World, prod_engine: Engine, base: Settings
+) -> None:
+    """指紋是 NULL 的備用碼（指紋欄位加入前產生）：沒有設定舊金鑰時只可能以目前的金鑰驗證，
+    `rotate-secret` 補上目前的指紋；之後換金鑰就算得出來。"""
+    account = str(world.user.account_id)
+    assert rotate.stale_backup_accounts(prod_engine, base) == 1
+    result = rotate.run(prod_engine, base)
+    assert result.stale_backup_accounts == 0 and result.rotated == 0
+    [row] = _rows(prod_engine, "SELECT backup_codes_key_id FROM account WHERE id = :a", a=account)
+    assert row["backup_codes_key_id"] == secretbox.key_id(base)
+    assert rotate.stale_backup_accounts(prod_engine, keyed(base, K2, (K1,))) == 1
+
+
+def _calls(tree: ast.AST, names: set[str]) -> bool:
+    return any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in names
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "secretbox"
+        for node in ast.walk(tree)
+    )
+
+
+def test_encrypting_packages_register_columns() -> None:
+    """呼叫 `secretbox.encrypt_text`／`encrypt_bound` 的模組，所在的套件（同一個目錄）一定有
+    `secretbox.register_column`：新的加密寫入不會漏登記輪換（m-4）。"""
+    encrypting: set[Path] = set()
+    registering: set[Path] = set()
+    for path in SRC.rglob("*.py"):
+        if path.name == "secretbox.py":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        if _calls(tree, {"encrypt_text", "encrypt_bound"}):
+            encrypting.add(path)
+        if _calls(tree, {"register_column"}):
+            registering.add(path)
+    assert encrypting, "找不到任何加密的呼叫，檢查條件可能錯了"
+    packages = {p.parent for p in registering}
+    missing = sorted(str(p.relative_to(SRC)) for p in encrypting if p.parent not in packages)
+    assert missing == []
 
 
 @pytest.fixture(autouse=True)

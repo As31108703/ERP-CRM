@@ -39,7 +39,7 @@ from src.middleware.session import (
 )
 from src.modules.auth import mailer, passwords, throttle, tokens, totp
 from src.modules.auth.entity import AccountRow, AuthSessionRow, AuthTokenRow, KnownDeviceRow
-from src.platform import audit
+from src.platform import audit, secretbox
 
 IDLE_TIMEOUT = timedelta(hours=12)
 ABSOLUTE_TIMEOUT = timedelta(days=7)
@@ -805,7 +805,7 @@ def totp_enable(ctx: AuthContext, body: dict[str, Any]) -> dict[str, list[str]]:
     account.totp_enabled = True
     account.totp_last_step = step
     account.backup_code_hashes = [totp.hash_backup_code(ctx.settings, c) for c in codes]
-    account.backup_codes_key_version = ctx.settings.app.secret_key_version
+    account.backup_codes_key_id = secretbox.key_id(ctx.settings)
     ctx.db.add(account)
     _drop_sessions(ctx.db, account.id, keep=session.id)
     _audit(ctx, "auth.totp_enabled", account)

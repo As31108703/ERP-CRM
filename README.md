@@ -283,7 +283,6 @@ PostgreSQL 只在 `./data/postgres` 第一次建立時設定密碼，之後一�
 | `APP__DEPLOYMENT` | `cloud` | `cloud`（雲端版，開放註冊、有記帳事務所）或 `self_hosted`（自架版，見下方） |
 | `APP__SECRET_KEY` | 未設定 | 正式模式必填，至少 32 字元。用來加密兩步驟驗證的金鑰、載具號碼、外部服務金鑰與 webhook 密鑰。不能直接更換，要換時照「金鑰輪換」的步驟 |
 | `APP__SECRET_KEYS_PREVIOUS` | `[]` | 金鑰輪換期間的舊金鑰，JSON 陣列（新的在前），每把至少 32 字元。解密與備用碼驗證會依序試這些舊金鑰 |
-| `APP__SECRET_KEY_VERSION` | `1` | 目前金鑰的版本，每換一次金鑰加 1；設定了舊金鑰時必須大於 1 |
 | `APP__PUBLIC_URL` | 未設定 | 對外網址，例如 `https://erp.example.com`。信件與命令列印出的連結以它開頭；寄信（`MAIL__BACKEND=smtp`）時必填。不從請求的 Host 推得，避免連結被指到別的網站 |
 | `APP__RATE_LIMIT_PER_MINUTE` | `600` | 每個帳號每分鐘的請求上限 |
 | `APP__RECORD_LIMIT` | 不限制 | 每類資料的筆數上限（模擬模式固定 500 筆，不讀這個設定） |
@@ -322,7 +321,7 @@ PostgreSQL 只在 `./data/postgres` 第一次建立時設定密碼，之後一�
 | 變數 | 預設值 | 說明 |
 | --- | --- | --- |
 | `PROD_SECRET_KEY` | 無，必填 | 交給 backend-prod 的 `APP__SECRET_KEY`。沒有設定時 compose 會直接報錯 |
-| `PROD_SECRET_KEYS_PREVIOUS`、`PROD_SECRET_KEY_VERSION` | `[]`、`1` | 交給 `APP__SECRET_KEYS_PREVIOUS`、`APP__SECRET_KEY_VERSION`（見「金鑰輪換」） |
+| `PROD_SECRET_KEYS_PREVIOUS` | `[]` | 交給 `APP__SECRET_KEYS_PREVIOUS`（見「金鑰輪換」） |
 | `FRONTEND_PROD_PORT` | `18081` | 正式模式前端的主機連接埠；`APP__PUBLIC_URL` 也跟著用這個埠 |
 | `PROD_TRUSTED_PROXIES` | 空白 | 前面還有一層反向代理時，列出它連進 frontend-prod 的 IP 或網段（逗號分隔），用戶端 IP 與 https／網址才會正確；不能用 `*`（見上方「HTTPS 反向代理」） |
 
@@ -687,10 +686,10 @@ ECPAY_LOGISTICS_STAGE_MERCHANT_ID=<測試特店編號> ECPAY_LOGISTICS_STAGE_HAS
 
 `APP__SECRET_KEY` 外洩或定期更換時，在主機上照這個順序做（沒有對應的網頁或 API）：
 
-1. 產生新的金鑰設為 `APP__SECRET_KEY`，舊的放進 `APP__SECRET_KEYS_PREVIOUS`（例如 `["舊金鑰"]`），`APP__SECRET_KEY_VERSION` 加 1，重新啟動後端與背景工作程序。這時新舊金鑰都能解密，系統照常運作。
-2. 執行 `python -m src.cli rotate-secret`（可先加 `--dry-run` 試算）：所有加密欄位（帳號與營運人員的兩步驟驗證金鑰、載具號碼、憑證保管庫、webhook 密鑰）改用新金鑰重新加密，每批 500 筆、逐列加鎖，中斷後重新執行會接著做完。輸出只有欄位名稱與筆數；有「無法解開」時結束碼 1，先查明再繼續。
-3. 備用碼是單向雜湊，無法重新加密：輸出最後一行列出仍以舊金鑰驗證的帳號數，請通知這些使用者關閉再重新啟用兩步驟驗證，以產生新的備用碼。
-4. 再執行一次 `rotate-secret`，確認每個欄位都是「重新加密 0 筆、無法解開 0 筆」、備用碼的帳號數是 0（或已確認可以讓舊備用碼失效），才移除 `APP__SECRET_KEYS_PREVIOUS` 並重新啟動。
+1. 產生新的金鑰設為 `APP__SECRET_KEY`，舊的放進 `APP__SECRET_KEYS_PREVIOUS`（例如 `["舊金鑰"]`），重新啟動後端與背景工作程序。這時新舊金鑰都能解密，系統照常運作。
+2. 執行 `python -m src.cli rotate-secret`（可先加 `--dry-run` 試算）：所有加密欄位（帳號與營運人員的兩步驟驗證金鑰、載具號碼、憑證保管庫、webhook 密鑰）改用新金鑰重新加密，每批 500 筆、逐列加鎖，中斷後重新執行會接著做完。做完一輪會再檢查一次，輪換期間新寫入的舊密文（例如訂單的載具複製到發票請求）會再處理，最多 3 輪。輸出只有欄位名稱與筆數，最後一行是「可以移除舊金鑰」或「還有 N 筆用舊金鑰，請再執行一次」（結束碼 2）；有「無法解開」時結束碼 1，先查明再繼續。
+3. 備用碼是單向雜湊，無法重新加密：輸出列出仍以舊金鑰驗證的帳號數（以產生備用碼時金鑰的指紋判斷，不必另外設定版本號），請通知這些使用者關閉再重新啟用兩步驟驗證，以產生新的備用碼。
+4. 看到「可以移除舊金鑰」、備用碼的帳號數是 0（或已確認可以讓舊備用碼失效）之後，才移除 `APP__SECRET_KEYS_PREVIOUS` 並重新啟動。
 
 ### 正式模式關閉的功能
 

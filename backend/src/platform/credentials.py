@@ -117,7 +117,6 @@ secretbox.register_column(
         column="ciphertext",
         purpose=CREDENTIAL_PURPOSE,
         bind=lambda row: _bind(row["company_id"], row["id"], row["kind"], row["ref"]),
-        key_version_column="key_version",
     )
 )
 
@@ -167,7 +166,7 @@ def put(ctx: Any, kind: str, values: dict[str, str], *, ref: str = DEFAULT_REF) 
             kind=kind,
             ref=ref,
             ciphertext="",
-            key_version=ctx.settings.app.secret_key_version,
+            key_version=1,
             updated_at=ctx.now,
         )
         .on_conflict_do_nothing(index_elements=["company_id", "kind", "ref"])
@@ -184,7 +183,7 @@ def put(ctx: Any, kind: str, values: dict[str, str], *, ref: str = DEFAULT_REF) 
     display = cleaned[spec.display_field]
     # 末四碼最多露出一半：少於 LAST4_MIN_LENGTH 字的值不留末四碼，畫面只顯示「已設定」
     row.last4 = display[-4:] if len(display) >= LAST4_MIN_LENGTH else None
-    row.key_version = ctx.settings.app.secret_key_version
+    row.key_version = 1
     row.updated_at = ctx.now
     account = getattr(ctx, "account", None)
     row.updated_by = account.id if account is not None else ctx.on_behalf_of_account_id

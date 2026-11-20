@@ -66,6 +66,16 @@ def derive_key(settings: Settings, purpose: bytes) -> bytes:
     return _derive(keys(settings)[0], purpose)
 
 
+# 金鑰指紋的用途：指紋是衍生值的前 8 位元組，不能反推金鑰，也與任何加密用途不同
+_KEY_ID_PURPOSE = b"erpcrm key id"
+
+
+def key_id(settings: Settings) -> str:
+    """目前金鑰的指紋（16 個十六進位字元）。記在以金鑰計算、無法重新加密的資料旁（備用碼），
+    換了金鑰指紋就不同，不必由人維護版本號。"""
+    return _derive(keys(settings)[0], _KEY_ID_PURPOSE)[:8].hex()
+
+
 def derive_keys(settings: Settings, purpose: bytes) -> list[bytes]:
     """每一把金鑰衍生的原始金鑰，目前的在前（驗證 HMAC 時逐把比對）。"""
     return [_derive(key, purpose) for key in keys(settings)]
@@ -151,15 +161,15 @@ class EncryptedColumn:
     - `purpose`：加密用途（衍生金鑰的 `info`）；
     - `bind`：以 `encrypt_bound` 綁定時，從資料列（`RowMapping`）算出綁定字串；輪換前先確認
       綁定相符，不符的列不動、計入「解不開」；
-    - `json_key`：密文放在 JSONB 欄位 `column` 的這個鍵（例如發票請求的 `content`）；
-    - `key_version_column`：重新加密後寫入 `APP__SECRET_KEY_VERSION` 的欄位。"""
+    - `json_key`：密文放在 JSONB 欄位 `column` 的這個鍵（例如發票請求的 `content`）。
+
+    哪一把金鑰加密的由密文本身判斷（`is_current`），不另外記版本。"""
 
     table: str
     column: str
     purpose: bytes
     bind: Callable[[Mapping[str, Any]], str] | None = None
     json_key: str | None = None
-    key_version_column: str | None = None
 
     @property
     def label(self) -> str:
