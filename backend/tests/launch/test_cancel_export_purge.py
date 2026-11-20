@@ -288,8 +288,11 @@ def test_export_package_contents(
     assert a.ok(a.post(EXPORT, {}))["result"] == export_id
     assert error(a.get(f"{EXPORT}/{export_id}")) == (409, "export_pending")
     assert _run_kind(cloud, prod_engine, "company_export.build") == 1
-    [listed] = a.ok(a.get(EXPORTS))
+    exports = a.ok(a.get(EXPORTS))
+    assert "72 小時" in exports["explain"]
+    [listed] = exports["items"]
     assert listed["id"] == export_id and listed["status"] == "ready"
+    assert listed["status_label"] == "可以下載"
     [mail] = [m for m in outbox if m["subject"] == "【星軌 ERP】完整資料匯出包已完成"]
     assert mail["to"] == "a@example.com"
     assert "72 小時" in mail["body"] and "請妥善保存此檔" in mail["body"]

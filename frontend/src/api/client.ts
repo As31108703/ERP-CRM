@@ -67,6 +67,9 @@ let accountId: string | null = null;
 let sessionId: string | null = null;
 let authRequired: ((err: ApiError) => void) | null = null;
 let companyMissing: ((err: ApiError, companyId: string | null) => void) | null = null;
+let supportGrant: string | null = null;
+let supportEnded: ((err: ApiError) => void) | null = null;
+let readOnlyRefused: ((err: ApiError) => void) | null = null;
 
 /** 上次未確認的寫入屬於另一個工作階段、帳號或公司時的說明（不重送，以免重複寫入或以別人的名義寫入）。 */
 export const PENDING_UNVERIFIABLE = "上次操作的結果無法確認，請先檢查資料";
@@ -102,9 +105,25 @@ export function getCompanyId(): string | null {
   return companyId;
 }
 
-/** 正式模式以公司為範圍的標頭（模擬模式或尚未選公司時為空）。下載等自行呼叫 fetch 的地方也用它。 */
+/**
+ * 平台支援人員的檢視（支援模式，preflight R-27）：之後每個請求都另帶 `X-Support-Grant`（授權編號），
+ * 後端以它與 `erpcrm_support` cookie 辨認唯讀的支援身分。null 表示不在支援模式。
+ */
+export function setSupportGrant(id: string | null): void {
+  supportGrant = id;
+}
+
+export function getSupportGrant(): string | null {
+  return supportGrant;
+}
+
+/**
+ * 正式模式以公司為範圍的標頭（模擬模式或尚未選公司時為空）。下載等自行呼叫 fetch 的地方也用它。
+ * 支援模式另帶 `X-Support-Grant`。
+ */
 export function companyHeaders(id: string | null = companyId): Record<string, string> {
-  return mode === "production" && id ? { "X-Company-Id": id } : {};
+  if (mode !== "production" || !id) return {};
+  return supportGrant ? { "X-Company-Id": id, "X-Support-Grant": supportGrant } : { "X-Company-Id": id };
 }
 
 /**
@@ -120,13 +139,26 @@ export function onCompanyMissing(handler: ((err: ApiError, companyId: string | n
   companyMissing = handler;
 }
 
+/** 支援模式的請求回 404 `support_grant_missing`（授權到期、被撤銷或閒置太久）時呼叫，由路由結束支援檢視。 */
+export function onSupportEnded(handler: ((err: ApiError) => void) | null): void {
+  supportEnded = handler;
+}
+
+/** 寫入回 403 `read_only`（例如試用剛好到期）時呼叫，由上限狀態重新讀取 `/api/v1/limits`。 */
+export function onReadOnlyRefused(handler: ((err: ApiError) => void) | null): void {
+  readOnlyRefused = handler;
+}
+
 /**
- * 錯誤回應的共用處理：401 `auth_required` 與 404 `company_missing` 交給路由註冊的處理函式。
+ * 錯誤回應的共用處理：401 `auth_required` 與 404 `company_missing` 交給路由註冊的處理函式；
+ * 支援模式的 404 `support_grant_missing` 結束支援檢視；403 `read_only` 讓唯讀狀態重新讀取。
  * 自行呼叫 fetch 的地方（下載、讀取文字）也要經過這裡。
  */
 export function notify(err: ApiError): ApiError {
   if (err.status === 401 && err.code === "auth_required") authRequired?.(err);
+  else if (mode === "production" && supportGrant && err.status === 404 && err.code === "support_grant_missing") supportEnded?.(err);
   else if (mode === "production" && err.status === 404 && err.code === "company_missing") companyMissing?.(err, companyId);
+  else if (mode === "production" && err.status === 403 && err.code === "read_only") readOnlyRefused?.(err);
   return err;
 }
 

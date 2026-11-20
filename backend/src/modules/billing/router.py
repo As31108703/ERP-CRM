@@ -4,7 +4,9 @@
   → `{subscription, plan, plans, usage, seats}`：
   - `subscription`：目前的訂閱（`subscription_out`）；沒有訂閱資料（訂閱未啟用）時 null；
   - `plan`：目前的方案；`plans`：可以選擇的方案（有效、不含試用，依 `sort`）；
-  - `usage`：各集合的筆數與上限 `[{collection, label, count, limit}]`；`seats`：`{used, limit}`。
+  - `usage`：各集合的筆數與上限 `[{collection, label, count, limit}]`；`seats`：`{used, limit}`；
+  - `cycles`：可以選的繳費週期 `[{value, label}]`；`cancel_explain`：停止訂閱前的說明（Task 13 的
+    停止訂閱對話框照登，90 天唯讀與資料處理）。
 - `POST /api/v1/billing/choose-plan {plan_code, cycle, extra_seats}`（命令 `billing.choose_plan`，
   唯讀時也可以執行）。
 - `POST /api/v1/billing/cancel {confirm_downloaded}`（命令 `billing.cancel`，Task 10）：停止訂閱；
@@ -12,7 +14,8 @@
 - `POST /api/v1/billing/resume {}`（命令 `billing.resume`，Task 10）：取消停止訂閱的申請，或停用中
   重新訂閱（排入新帳單）。
 - `GET /api/v1/billing/bills`（`billing:manage`）→ 本公司的帳單
-  `[{id, period_start, period_end, plan_name, total, status, due_date, einvoice_no, paid_at}]`，
+  `[{id, period_start, period_end, plan_name, total, status, status_label, due_date, einvoice_no,
+  paid_at}]`，
   依期間由新到舊；發票號碼以營運公司出貨單為準（Task 9）。
 - `GET /api/v1/billing/bills/{id}/invoice.pdf`（`billing:manage`）：營運公司開給本公司的 B2B
   電子發票證明聯（子專案 4 的 `einvoice.api.b2b_proof`）。別家公司的帳單一律 404 `bill_missing`；
@@ -26,7 +29,7 @@ from fastapi import APIRouter, Depends, Request, Response
 from src.core import clock
 from src.core.problem import Problem, ensure
 from src.modules.billing import bills, cancel, plans, subscription
-from src.modules.billing.entity import SubscriptionRow
+from src.modules.billing.entity import CYCLE_LABELS, CYCLES, SubscriptionRow
 from src.modules.einvoice import api as einvoice_api
 from src.modules.einvoice import pdf as einvoice_pdf
 from src.platform import limits, limits_counted
@@ -40,6 +43,15 @@ from src.platform.pipeline import (
 )
 
 router = APIRouter(prefix="/api/v1/billing")
+
+
+CANCEL_EXPLAIN = (
+    "停止訂閱後，本期（試用期）結束時公司轉為唯讀；帳單逾期或已經唯讀時立即轉為唯讀。"
+    "唯讀期間只能查詢與匯出，不能新增或修改資料。"
+    f"唯讀 {subscription.CANCELLED_READ_ONLY_DAYS} 天後，公司的所有資料會永久刪除，無法復原。"
+    "電子發票與帳簿依法須保存的資料，請在刪除前下載完整資料匯出包自行保存。"
+    "刪除前都可以恢復訂閱。"
+)
 
 
 def usage_out(ctx: CommandContext, record_limit: int | None) -> list[dict[str, Any]]:
@@ -73,6 +85,8 @@ def read_billing(
         "plans": [plans.plan_out(p) for p in plans.choosable(ctx.db)],
         "usage": usage_out(ctx, found.record_limit),
         "seats": seats_out(ctx, found),
+        "cycles": [{"value": c, "label": CYCLE_LABELS[c]} for c in CYCLES],
+        "cancel_explain": CANCEL_EXPLAIN,
     }
 
 
@@ -134,6 +148,7 @@ def list_bills(
             "plan_name": names.get(r.plan_code),
             "total": r.total,
             "status": r.status,
+            "status_label": bills.STATUS_LABELS.get(r.status, r.status),
             "due_date": r.due_date.isoformat(),
             "einvoice_no": numbers.get(r.id),
             "paid_at": clock.iso(r.paid_at) if r.paid_at is not None else None,

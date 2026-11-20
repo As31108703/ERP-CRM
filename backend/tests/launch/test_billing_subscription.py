@@ -175,6 +175,8 @@ def test_billing_inactive_without_operator(owner: LaunchUser, prod_engine: Engin
     # 方案與帳單的路由也不掛上
     assert owner.get(BILLING).status_code == 404
     assert owner.get("/api/v1/billing/choose-plan").status_code in (404, 405)
+    # 選單也不出現「方案與帳單」
+    assert "billing" not in owner.ok(owner.get("/api/v1/workspace/view"))["nav_features"]
 
 
 def test_tick_backfills_companies_created_while_inactive(
@@ -702,6 +704,19 @@ def test_billing_owner_only(boss: LaunchUser, cloud: TestClient, prod_engine: En
     assert body["subscription"]["status"] == "trialing"
     assert body["plan"]["code"] == "trial"
     assert [p["code"] for p in body["plans"]] == ["standard", "advanced"]
+    # 畫面照登的名稱（Task 13）：狀態、週期、模組與停止訂閱的說明都由後端給
+    assert body["subscription"]["status_label"] == "試用中"
+    assert body["cycles"] == [
+        {"value": "monthly", "label": "月繳"},
+        {"value": "yearly", "label": "年繳"},
+    ]
+    advanced = body["plans"][1]
+    assert len(advanced["module_labels"]) == len(advanced["modules"])
+    assert "製造" in advanced["module_labels"]
+    assert "90 天" in body["cancel_explain"] and "立即" in body["cancel_explain"]
+    assert body["subscription"]["cycle_label"] in {"月繳", "年繳"}
+    # 訂閱啟用時選單出現「方案與帳單」（view 的 nav_features，Task 13 修正 M-9）
+    assert "billing" in boss.ok(boss.get("/api/v1/workspace/view"))["nav_features"]
     assert body["seats"] == {"used": 2, "limit": 5}
 
     for permission in ("billing:manage", "company:export", "support:grant"):

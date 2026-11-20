@@ -30,6 +30,7 @@ READ_ONLY_STATUSES = frozenset({READ_ONLY, CANCELLED, SUSPENDED, CLOSED})
 MONTHLY = "monthly"
 YEARLY = "yearly"
 CYCLES = (MONTHLY, YEARLY)
+CYCLE_LABELS = {MONTHLY: "月繳", YEARLY: "年繳"}
 
 
 def _ts(nullable: bool = True) -> Column:  # type: ignore[type-arg]

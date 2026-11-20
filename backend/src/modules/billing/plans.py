@@ -14,6 +14,7 @@ from sqlalchemy import any_, literal
 from sqlmodel import Session, col, select
 
 from src.modules.billing.entity import PlanRow
+from src.platform import registry
 
 TRIAL = "trial"
 
@@ -48,6 +49,11 @@ def plan_for_module(db: Session, module: str) -> str | None:
     return row.name if row is not None else None
 
 
+def _module_label(module: str) -> str:
+    spec = registry.get_spec(module, registry.PRODUCTION)
+    return spec.label if spec is not None and spec.label else module
+
+
 def plan_out(row: PlanRow) -> dict[str, Any]:
     return {
         "code": row.code,
@@ -60,5 +66,7 @@ def plan_out(row: PlanRow) -> dict[str, Any]:
         "record_limit": row.record_limit,
         "rate_limit_per_minute": row.rate_limit_per_minute,
         "modules": list(row.modules),
+        # 模組的白話名稱（模組自己宣告的 `ModuleSpec.label`），與 `modules` 同順序；畫面照登
+        "module_labels": [_module_label(m) for m in row.modules],
         "api_keys": row.api_keys,
     }

@@ -1,17 +1,21 @@
 <script setup lang="ts">
-import { computed, watchEffect } from "vue";
+import { computed, watch, watchEffect } from "vue";
 import { useRoute } from "vue-router";
 import { useAuthStore } from "../stores/auth";
+import { useLimitsStore } from "../stores/limits";
 import { usePreferencesStore } from "../stores/preferences";
 import { useWorkspaceStore } from "../stores/workspace";
 import CommandBar from "./CommandBar.vue";
 import GlobalLoadingBar from "./GlobalLoadingBar.vue";
 import GuideBar from "./GuideBar.vue";
 import NavRail from "./NavRail.vue";
+import ReadOnlyBand from "./ReadOnlyBand.vue";
+import SupportBand from "./SupportBand.vue";
 
 /**
  * 外殼版面：頂部指令列、左側艦橋導覽軌（760px 以下成為底部列）、主區。
  * 主題試看期間顯示試看列，提醒資料操作已暫停；新手引導模式在主內容上方顯示提示列。
+ * 正式模式在主內容上方顯示支援模式色帶與唯讀／用量提示（`/api/v1/limits`，每次讀到公司資料後重讀）。
  */
 const emit = defineEmits<{ search: []; "quick-create": [] }>();
 
@@ -20,8 +24,21 @@ const prefs = usePreferencesStore();
 const route = useRoute();
 const auth = useAuthStore();
 
-/** 正式模式登入後一律用工作台版面（公司資料由 Task 10 的頁面呈現）。 */
-const appLayout = computed(() => store.hasWorkspace || (auth.isProduction && auth.isAuthenticated));
+/** 正式模式登入後（或平台支援人員檢視中）一律用工作台版面（公司資料由 Task 10 的頁面呈現）。 */
+const appLayout = computed(() => store.hasWorkspace || (auth.isProduction && (auth.isAuthenticated || auth.isSupport)));
+
+// 公司資料（view）每次讀到新的一份就重讀上限與唯讀狀態（寫入後、換公司後都會重讀 view）
+const limits = useLimitsStore();
+watch(
+  () => store.companyView,
+  (view) => {
+    if (!auth.isProduction) return;
+    // 支援模式不讀：色帶由支援色帶取代，而且每次讀取都會在公司的操作紀錄留下一筆支援人員查看
+    if (view && !auth.isSupport) void limits.load();
+    else limits.reset();
+  },
+  { immediate: true },
+);
 
 const preview = computed(() => prefs.previewThemeDef);
 
@@ -52,6 +69,10 @@ watchEffect(() => {
           <button type="button" class="btn btn--primary btn--sm" @click="prefs.applyTheme(preview.id)">套用這個主題</button>
         </span>
       </div>
+      <template v-if="auth.isProduction">
+        <SupportBand />
+        <ReadOnlyBand />
+      </template>
       <GuideBar v-if="store.hasWorkspace || auth.isProduction" />
       <div class="shell__notices"><slot name="notices" /></div>
       <slot />

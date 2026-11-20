@@ -463,11 +463,15 @@ export interface AuditEntry {
   at: string;
   actor: { id: string; display_name: string } | null;
   /** `system` 為背景工作、`api_key` 為外部系統以 API 金鑰呼叫（兩者 `actor` 都是 null）；舊版後端沒有這個欄位。 */
-  actor_kind?: "account" | "system" | "api_key";
+  actor_kind?: "account" | "system" | "api_key" | "platform_operator";
   /** 系統身分代表的帳號（例如上傳檔案的人）。 */
   on_behalf_of?: { id: string; display_name: string } | null;
   /** API 金鑰身分的金鑰（金鑰名稱是句子的主詞）。 */
   api_key?: { id: string; name: string } | null;
+  /** 平台支援人員（`actor_kind = platform_operator`，依公司的支援授權查看資料）。 */
+  platform_operator?: { id: string; display_name: string } | null;
+  /** 平台支援人員依據的支援授權編號。 */
+  support_grant_id?: number | null;
   firm: { id: string; name: string | null } | null;
   event: string;
   event_kind: string | null;
@@ -2635,4 +2639,160 @@ export interface MigrationReconciliation {
   trial_balance_ok: boolean;
   blockers: string[];
   warnings: string[];
+}
+
+// ── SP6 Task 13：上限與唯讀、方案與帳單、匯出包、支援授權 ──
+
+/** 用量提醒（`/api/v1/limits` 的 `warnings`，筆數達上限 80% 以上的集合；`label` 由後端給）。 */
+export interface LimitsWarning {
+  collection: string;
+  label: string;
+  count: number;
+  limit: number;
+}
+
+/** `GET /api/v1/limits`：公司目前的限制；`message` 是後端的白話說明（null 時不顯示）。 */
+export interface LimitsView {
+  write_allowed: boolean;
+  read_only_reason: string | null;
+  message: string | null;
+  days_left: number | null;
+  plan_name: string | null;
+  warnings: LimitsWarning[];
+  seats: { used: number; limit: number | null };
+}
+
+export interface LabelOption {
+  value: string;
+  label: string;
+}
+
+/** 方案（`plans.plan_out`）；價格為整數元，`module_labels` 與 `modules` 同順序。 */
+export interface BillingPlan {
+  code: string;
+  name: string;
+  monthly_price: number;
+  yearly_price: number;
+  extra_seat_monthly_price: number;
+  extra_seat_yearly_price: number;
+  seats: number | null;
+  record_limit: number | null;
+  rate_limit_per_minute: number;
+  modules: string[];
+  module_labels?: string[];
+  api_keys: number | null;
+}
+
+/** 目前的訂閱（`subscription.subscription_out`）；`status_label`、`cycle_label` 由後端給。 */
+export interface BillingSubscription {
+  plan_code: string;
+  cycle: string;
+  cycle_label?: string;
+  extra_seats: number;
+  status: string;
+  status_label?: string;
+  read_only_reason: string | null;
+  trial_ends_at: string | null;
+  current_period_start: string | null;
+  current_period_end: string | null;
+  grace_ends_at: string | null;
+  cancel_requested_at: string | null;
+  read_only_until: string | null;
+  purge_after: string | null;
+  pending_plan_code: string | null;
+  pending_cycle: string | null;
+  pending_extra_seats: number | null;
+  row_version: number;
+}
+
+export interface UsageRow {
+  collection: string;
+  label: string;
+  count: number;
+  limit: number | null;
+}
+
+/** `GET /api/v1/billing`。 */
+export interface BillingView {
+  subscription: BillingSubscription | null;
+  plan: BillingPlan | null;
+  plans: BillingPlan[];
+  usage: UsageRow[];
+  seats: { used: number; limit: number | null };
+  cycles?: LabelOption[];
+  cancel_explain?: string;
+}
+
+/** `GET /api/v1/billing/bills` 的一筆；`total` 為整數元。 */
+export interface BillingBill {
+  id: string;
+  period_start: string;
+  period_end: string;
+  plan_name: string | null;
+  total: number;
+  status: string;
+  status_label?: string;
+  due_date: string;
+  einvoice_no: string | null;
+  paid_at: string | null;
+}
+
+/** `GET /api/v1/company/exports` 的一筆。 */
+export interface CompanyExport {
+  id: string;
+  status: string;
+  status_label?: string;
+  created_at: string;
+  expires_at: string | null;
+  size_bytes: number | null;
+  error_code: string | null;
+}
+
+/** `GET /api/v1/company/exports`：說明（內容與下載期限，後端給）與匯出包，新的在前。 */
+export interface CompanyExportsView {
+  explain: string;
+  items: CompanyExport[];
+}
+
+export interface SupportHoursOption {
+  value: number;
+  label: string;
+  explain: string;
+}
+
+export interface SupportGrant {
+  id: number;
+  hours: number;
+  operator_name: string | null;
+  starts_at: string;
+  expires_at: string;
+  status: string;
+  status_label: string;
+}
+
+/** `GET /api/v1/company/support-grants`（R-29：說明與時長選項由後端給）。 */
+export interface SupportGrantsView {
+  explain: string;
+  hours_options: SupportHoursOption[];
+  grants: SupportGrant[];
+}
+
+/** `GET /api/v1/support/session`：平台支援人員目前的身分（支援模式以它取代 `/auth/me`）。 */
+export interface SupportSessionInfo {
+  grant_id: number;
+  company_id: string;
+  company_name: string;
+  operator_name: string;
+  expires_at: string;
+  role: string;
+  role_label: string;
+  permissions: string[];
+}
+
+/** `POST /api/v1/support/session/start` 的回應。 */
+export interface SupportSessionStarted {
+  grant_id: number;
+  company_id: string;
+  company_name: string;
+  expires_at: string;
 }
