@@ -20,6 +20,7 @@ from src.core import clock
 from src.core.problem import Problem
 from src.modules.billing import (
     bills,
+    cancel,
     issue,
     limits_source,
     platform_api,
@@ -976,7 +977,8 @@ def test_cancel_while_past_due_then_resume_voids_stale_bill(
     帳單。"""
     company = _customer_company(boss)
     op = operator.company_id
-    end_day = _today() - timedelta(days=3)
+    # 繳費期限（期間開始日）已過 `RESUME_GRACE_DAYS` 天以上才算過期（T10 n-1）
+    end_day = _today() - timedelta(days=cancel.RESUME_GRACE_DAYS + 1)
     end = _active_until(prod_engine, company, end_day)
     _tick_at(cloud, prod_engine, end - timedelta(days=7))
     assert _issue(cloud, prod_engine) == 1
@@ -1026,6 +1028,32 @@ def test_cancel_while_past_due_then_resume_voids_stale_bill(
     assert _issue(cloud, prod_engine) == 1
     fresh = [b for b in _bills(prod_engine, company) if b["status"] == "open"]
     assert [b["period_start"] for b in fresh] == [_today()]
+    # 沒付款、幾天後又按一次恢復：繳費期限還沒過 RESUME_GRACE_DAYS 天，沿用同一張帳單（T10 n-1）
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE billing_bill SET period_start = :d, due_date = :d, "
+                "period_end = period_end - :n WHERE id = :i"
+            ),
+            {
+                "d": _today() - timedelta(days=cancel.RESUME_GRACE_DAYS),
+                "n": cancel.RESUME_GRACE_DAYS,
+                "i": fresh[0]["id"],
+            },
+        )
+    boss.ok(boss.post(RESUME, {}))
+    assert [b["status"] for b in _bills(prod_engine, company) if b["id"] == fresh[0]["id"]] == [
+        "open"
+    ]
+    assert _issue(cloud, prod_engine) == 0 and _reverse(cloud, prod_engine) == 0
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE billing_bill SET period_start = :d, due_date = :d, "
+                "period_end = period_end + :n WHERE id = :i"
+            ),
+            {"d": _today(), "n": cancel.RESUME_GRACE_DAYS, "i": fresh[0]["id"]},
+        )
     # 新帳單付款後恢復為付費中，期間從今天開始
     with platform_session(prod_engine) as db:
         platform_api.mark_paid_manual(db, fresh[0]["id"], "匯款", uuid.uuid4())
@@ -1083,6 +1111,25 @@ def test_reregistered_tax_id_gets_new_operator_customer(
     assert _rows(prod_engine, detached, a=issue.CUSTOMER_DETACHED)[0]["detail"] == {
         "party_id": str(first["id"])
     }
+    # 營運公司的稽核也看得到舊客戶為什麼沒有統一編號了（經客戶交易資料的服務，T10 n-2）
+    [noted] = _rows(
+        prod_engine,
+        "SELECT target_kind, target_id, changes FROM audit_log "
+        "WHERE company_id = :c AND event = 'customer_profile.tax_id_detached'",
+        c=op,
+    )
+    assert (noted["target_kind"], noted["target_id"]) == ("customer_profile", str(first["id"]))
+    assert noted["changes"] == {
+        "tax_id": {"from": CUSTOMER_TAX_ID, "to": None},
+        "reason": issue.DETACH_REASON,
+    }
+    [profile] = _rows(
+        prod_engine,
+        "SELECT row_version FROM party_trade_profile WHERE company_id = :c AND party_id = :p",
+        c=op,
+        p=first["id"],
+    )
+    assert profile["row_version"] >= 2
     # 下一張帳單以編號找到新客戶，不再建立
     with platform_session(prod_engine) as db:
         platform_api.void_bill(db, bill["id"], "重開", uuid.uuid4())

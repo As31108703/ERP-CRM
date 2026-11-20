@@ -115,10 +115,8 @@ _REREGISTERED = text(
     "SELECT 1 FROM workspace WHERE tax_id = :t AND id <> :c AND tax_id_released_at IS NOT NULL "
     "LIMIT 1"
 )
-_DETACH_TAX_ID = text(
-    "UPDATE party_trade_profile SET tax_id = NULL, row_version = row_version + 1, "
-    "updated_at = :now WHERE company_id = :op AND party_id = :p"
-)
+# 舊客戶的統一編號被移除時，營運公司稽核記下的原因
+DETACH_REASON = "統一編號已由重新註冊的公司使用"
 
 
 def _archived(company: WorkspaceRow) -> Problem:
@@ -153,7 +151,7 @@ def _customer(ctx: CommandContext, company: WorkspaceRow) -> uuid.UUID:
                 raise _archived(company)
             return found.party_id
         # 統一編號屬於重新註冊的新公司：舊公司的客戶不再帶這個統一編號
-        ctx.db.execute(_DETACH_TAX_ID, {"now": ctx.now, "op": operator, "p": found.party_id})
+        parties_service.detach_tax_id(ctx, found.party_id, DETACH_REASON)
         platform_audit.record(
             ctx.db,
             action=CUSTOMER_DETACHED,

@@ -12,7 +12,8 @@
   - 已停用、暫停或已刪除：409 `subscription_status`；已經申請過：409 `cancel_requested`。
 - `resume(ctx)`：
   - 尚未生效（付費中或試用中、已申請停止）：取消申請，照常續用；
-  - 停用中（`cancelled`）：期間在今天之前的未付帳單已經過期，由系統作廢（同上），再排入今天開始的
+  - 停用中（`cancelled`）：繳費期限已過 `RESUME_GRACE_DAYS` 天的未付帳單已經過期，由系統作廢
+    （同上；期限內的沿用，重複恢復不會每天作廢重開，T10 n-1），沒有未付帳單時再排入今天開始的
     新帳單（Task 9 的 `billing.issue_bill`，與選擇方案相同的期間與去重），付款後由 `apply_paid`
     恢復為付費中；今天的帳單已經有了時不重複開立。刪除日期在 `RESUME_GRACE_DAYS` 天內時延到
     現在起 `RESUME_GRACE_DAYS` 天（刪除日當天恢復也不會被刪，m-2），請在新的刪除日前付款。
@@ -51,7 +52,7 @@ RESUME_REQUESTED = "billing.resume_requested"
 DEFERRED_STATUSES = (ACTIVE, TRIALING)
 # 沒有可以等的已付期間，立即停用
 IMMEDIATE_STATUSES = (PAST_DUE, READ_ONLY)
-# 停用中恢復訂閱時，刪除日期至少留這幾天付款
+# 停用中恢復訂閱時，刪除日期至少留這幾天付款；繳費期限過了這麼多天的未付帳單才算過期
 RESUME_GRACE_DAYS = 7
 CANCEL_VOID_REASON = "停止訂閱：作廢尚未開始的期間的帳單"
 STALE_VOID_REASON = "恢復訂閱：帳單的期間已過，改開新的帳單"
@@ -133,8 +134,14 @@ def resume(ctx: CommandContext) -> str:
         return str(company_id)
     if row.status == CANCELLED:
         today = subscription.taipei_date(ctx.now)
+        # 繳費期限（`due_date = period_start`）過了 `RESUME_GRACE_DAYS` 天的未付帳單才算過期：
+        # 恢復訂閱後沒付款、隔天又按一次，沿用同一張帳單，不會每天作廢再重開（T10 n-1）
         stale = bills.withdraw_open(
-            ctx.db, company_id, reason=STALE_VOID_REASON, now=ctx.now, before=today
+            ctx.db,
+            company_id,
+            reason=STALE_VOID_REASON,
+            now=ctx.now,
+            before=today - timedelta(days=RESUME_GRACE_DAYS),
         )
         ctx.db.flush()
         if ctx.db.execute(_OPEN_BILL, {"c": company_id}).first() is None:
