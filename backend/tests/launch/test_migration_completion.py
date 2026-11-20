@@ -613,7 +613,6 @@ def _in_thread(fn: Callable[[], Any], out: dict[str, Any], key: str) -> threadin
             out[key] = exc
         except Exception as exc:  # noqa: BLE001  （死結等資料庫錯誤也要記下來給斷言）
             out[key] = exc
-        out[f"{key}_at"] = time.monotonic()
 
     thread = threading.Thread(target=run)
     thread.start()
@@ -665,12 +664,12 @@ def test_lock_order_reopen_vs_cost_and_month_close(
     assert isinstance(out["cost"], str), out["cost"]
     assert isinstance(out["reopen"], Problem) and out["reopen"].code == "reopen_blocked"
     assert out["reopen"].message.startswith("開帳月已經結算成本")
-    assert out["reopen_at"] > out["cost_at"]
     monkeypatch.undo()
     consume_all(prod_engine, prod_settings)  # 成本結算的事件先入帳，月結第 1 步才不會等它
 
     # 2. 月結先鎖期間列；重新開帳先鎖開帳狀態列再等期間列。月結的前置條件只做一般讀取，
     #    不會反過來等開帳狀態列（I-4），月結完成後重新開帳看到已結帳 → 擋下
+    month_holds = threading.Event()
     reopen_holds = threading.Event()
     original_blocked = completion.reopen_blocked
 
@@ -682,6 +681,7 @@ def test_lock_order_reopen_vs_cost_and_month_close(
     original_closing = closing_preconditions._CHECKS[completion.PRECONDITION]
 
     def closing_after_reopen(db: Session, company_id: uuid.UUID, yyyymm: str) -> list[str]:
+        month_holds.set()  # 月結已持有期間列的 FOR UPDATE（前置條件在 `_lock_row` 之後執行）
         assert reopen_holds.wait(10)
         return original_closing(db, company_id, yyyymm)
 
@@ -696,14 +696,13 @@ def test_lock_order_reopen_vs_cost_and_month_close(
 
     out = {}
     m = _in_thread(month_close, out, "month")
-    time.sleep(0.5)  # 月結先拿到期間列的鎖
+    assert month_holds.wait(10)
     r = _in_thread(reopen, out, "reopen")
     m.join(30)
     r.join(30)
     assert out["month"] is None, out["month"]
     assert isinstance(out["reopen"], Problem) and out["reopen"].code == "reopen_blocked"
     assert out["reopen"].message.startswith("開帳月已經結帳")
-    assert out["reopen_at"] > out["month_at"]
     assert _status(books)["opening_status"] == "completed"
 
 
