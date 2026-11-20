@@ -21,6 +21,9 @@ const here = fileURLToPath(new URL(".", import.meta.url));
  *   兩個網址都要明確設定、目標是正式模式且 worker 在跑、Mailpit 有回應，否則整個 `production`
  *   專案不執行。`--project chromium` 不會觸發它。
  *   只跑一邊時加 `--project chromium` 或 `--project production`。
+ * - `selfhosted`：自架版（E2E_SELF_BASE_URL，沒有預設值），`selfhosted*.spec.ts`。子專案 6 的
+ *   `production-launch.spec.ts` 與 `selfhosted.spec.ts` 需要 `scripts/e2e_launch.sh up` 起來的專用環境
+ *   （主機上的後端、背景工作程序與前端，全新的資料庫與自己的 Mailpit），載入它產生的 e2e.env 再執行。
  */
 export default defineConfig({
   testDir: here,
@@ -40,7 +43,7 @@ export default defineConfig({
     trace: "retain-on-failure",
   },
   projects: [
-    { name: "chromium", testIgnore: "**/production*.spec.ts", use: { ...devices["Desktop Chrome"] } },
+    { name: "chromium", testIgnore: ["**/production*.spec.ts", "**/selfhosted*.spec.ts"], use: { ...devices["Desktop Chrome"] } },
     // 只檢查、不寫入：正式模式的目標要明確指定而且已就緒（見 production.target.ts）
     { name: "production-target", testMatch: /production\.target\.ts$/ },
     {
@@ -49,6 +52,12 @@ export default defineConfig({
       dependencies: ["production-target"],
       // 沒有預設值：未設定時 production-target 會先失敗
       use: { ...devices["Desktop Chrome"], baseURL: process.env.E2E_PROD_BASE_URL },
+    },
+    // 自架版（子專案 6）：E2E_SELF_BASE_URL 沒有預設值，沒設定時檔案內的測試略過
+    {
+      name: "selfhosted",
+      testMatch: "**/selfhosted*.spec.ts",
+      use: { ...devices["Desktop Chrome"], baseURL: process.env.E2E_SELF_BASE_URL },
     },
   ],
 });

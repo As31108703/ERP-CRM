@@ -179,6 +179,15 @@ def test_billing_inactive_without_operator(owner: LaunchUser, prod_engine: Engin
     assert "billing" not in owner.ok(owner.get("/api/v1/workspace/view"))["nav_features"]
 
 
+def test_blank_operator_setting_means_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`.env` 留空或 compose 的 `${X:-}` 給空字串時視同沒有設定（不讓後端啟動失敗）。"""
+    monkeypatch.setenv("APP__BILLING__OPERATOR_COMPANY_ID", "  ")
+    assert Settings(_env_file=None).app.billing.operator_company_id is None
+    company = uuid.uuid4()
+    monkeypatch.setenv("APP__BILLING__OPERATOR_COMPANY_ID", f" {company} ")
+    assert Settings(_env_file=None).app.billing.operator_company_id == company
+
+
 def test_tick_backfills_companies_created_while_inactive(
     owner: LaunchUser, cloud: TestClient, prod_engine: Engine
 ) -> None:

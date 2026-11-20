@@ -27,6 +27,14 @@ class BillingConfig(BaseModel):
     # 帳單上的繳費方式說明（例如我們的銀行帳戶），原樣印在帳單與帳單信
     bank_instructions: str = ""
 
+    @field_validator("operator_company_id", mode="before")
+    @classmethod
+    def _blank_operator(cls, value: object) -> object:
+        # 空字串（compose 的 `${X:-}`、.env 留空）視同沒有設定
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
+
 
 class PlatformConfig(BaseModel):
     """平台管理後台（子專案 6 §5.5.7，只在雲端正式模式掛載）的存取限制。
