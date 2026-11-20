@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  formatDate,
   formatDateTime,
   formatSim,
   localInputToIso,
@@ -73,5 +74,24 @@ describe("datetime helpers", () => {
     expect(formatDateTime("2026-11-01T16:30:00Z")).toContain("2026/11/02");
     expect(formatDateTime("2026-11-01T16:30:00Z")).toContain("00:30");
     expect(formatDateTime("garbage")).toBe("—");
+  });
+});
+
+describe("formatDate", () => {
+  it("pads month and day like the backend", () => {
+    expect(formatDate("2026-01-05")).toBe("2026/01/05");
+    expect(formatDate("2026-11-20")).toBe("2026/11/20");
+  });
+
+  it("uses the Taipei date for instants", () => {
+    // UTC 11/02 17:00 是臺北 11/03 01:00
+    expect(formatDate("2026-11-02T17:00:00Z")).toBe("2026/11/03");
+    expect(formatDate("2026-11-03T06:20:00+00:00")).toBe("2026/11/03");
+  });
+
+  it("shows a dash for missing or bad values", () => {
+    expect(formatDate(null)).toBe("—");
+    expect(formatDate("")).toBe("—");
+    expect(formatDate("not a date")).toBe("—");
   });
 });

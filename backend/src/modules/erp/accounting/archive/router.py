@@ -44,7 +44,10 @@ MANUAL_LABEL = "下載會計作業說明"
 
 commands.register_production(
     MODULE,
-    Command(EXPORT_ALL, "accounting:read", "create", label=EXPORT_LABEL),
+    # 取回資料：公司唯讀時照樣可以匯出（`limits.READ_ONLY_REQUIRED`）
+    Command(
+        EXPORT_ALL, "accounting:read", "create", label=EXPORT_LABEL, allowed_when_read_only=True
+    ),
 )
 
 router = APIRouter(prefix="/api/v1/accounting/archives")

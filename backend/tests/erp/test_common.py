@@ -132,7 +132,7 @@ def test_date_guard_before_opening(
             date_guard.check(ctx, date(2026, 10, 31), "x")
         assert (exc.value.status, exc.value.code) == (409, "before_opening")
         assert exc.value.message == (
-            "開帳日是 2026/11/1，這張單據的日期 2026/10/31 在開帳日之前。開帳前的交易請留在舊系統"
+            "開帳日是 2026/11/01，這張單據的日期 2026/10/31 在開帳日之前。開帳前的交易請留在舊系統"
         )
         date_guard.check(ctx, date(2026, 11, 1), "x")
 

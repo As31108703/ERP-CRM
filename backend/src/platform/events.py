@@ -17,8 +17,12 @@ TRUNCATE）。寫入只有一個入口 `emit`，必須在正式模式的命令�
 
 讀取方（consumer）以 `register_consumer(name, handler, ...)` 登記，同時宣告每 5 秒的週期工作
 `events.consume:{name}`。`consume` 逐公司、逐事件在自己的交易內呼叫 handler 並推進游標
-`evt_consumer_cursor`；handler 失敗時只回滾該事件的變更，寫一筆 `evt_consumer_failure`
-（錯誤先遮蔽密鑰再截斷到 512 字）並照樣推進游標，不卡住後面的事件。游標列以
+`evt_consumer_cursor`（公司之間輪流，每輪每家一個事件，額度 `batch` 由所有公司共用）；
+handler 失敗時只回滾該事件的變更，寫一筆 `evt_consumer_failure`
+（錯誤先遮蔽密鑰再截斷到 512 字）並照樣推進游標，不卡住後面的事件。handler 拋 `Paused`
+（`events.run_system` 遇到公司唯讀或方案不含命令的模組）時該公司停在這個事件、不推進游標、
+不記失敗；停用或停權的公司另暫停 6 小時（游標的 `paused_until`）。已封存（停用期滿刪除）的
+公司不處理。游標列以
 `FOR UPDATE SKIP LOCKED` 鎖住，多個工作程序同時處理同一個讀取方也不會重複處理。
 """
 
@@ -165,6 +169,21 @@ def last_seq(db: Session, company_id: uuid.UUID) -> int:
 # --- 讀取方 ----------------------------------------------------------------------------
 
 
+class Paused(BaseException):  # noqa: N818  （不是錯誤：讀取方暫停）
+    """讀取方對這家公司暫停（例如公司唯讀）：`consume` 回滾這個事件的變更、不推進游標、不寫
+    `evt_consumer_failure`，換下一家公司；恢復之後從同一個事件接續。
+
+    `delay` 有值時（停用或停權的公司，不會很快恢復）這個讀取方對這家公司暫停到 `now + delay`
+    （游標的 `paused_until`），不每 5 秒重試；沒有值時下一輪就再試（例如試用到期付款後立即恢復）。
+
+    繼承 `BaseException`（preflight R-4）：handler 裡 `except Exception` 記錄失敗的程式（例如
+    入帳的 `record_failure`）不會把它吞掉。"""
+
+    def __init__(self, delay: timedelta | None = None) -> None:
+        super().__init__(delay)
+        self.delay = delay
+
+
 @dataclass(frozen=True)
 class Consumer:
     name: str
@@ -216,21 +235,45 @@ def run_system(
 ) -> Any:
     """讀取方以系統身分執行命令（`pipeline.run_system`），公司固定是 `event.company_id`。
     子專案 3 到 6 的讀取方一律用這個函式，不直接呼叫 `pipeline.run_system`。
-    `settings` 用 handler 收到的設定（`register_consumer(..., with_settings=True)`）。"""
+    `settings` 用 handler 收到的設定（`register_consumer(..., with_settings=True)`）。
+    公司唯讀而命令沒有宣告 `allowed_when_read_only`（403 read_only），或方案不含命令的模組
+    （403 plan_module）時拋 `Paused`。"""
     if settings is None:
         raise RuntimeError("以系統身分寫入需要設定：請以 with_settings=True 登記讀取方")
     from src.platform import pipeline
 
-    return pipeline.run_system(
-        engine,
-        settings,
-        company_id=event.company_id,
-        action=action,
-        handler=handler,
-        payload=payload,
-        key=key,
-        on_behalf_of_account_id=on_behalf_of_account_id,
-    )
+    try:
+        return pipeline.run_system(
+            engine,
+            settings,
+            company_id=event.company_id,
+            action=action,
+            handler=handler,
+            payload=payload,
+            key=key,
+            on_behalf_of_account_id=on_behalf_of_account_id,
+        )
+    except Exception as exc:
+        # 公司唯讀，或降級後方案不含命令的模組（例如自動入帳 `posting.post_event`）：停在這個
+        # 事件，恢復可寫或升級之後接續，不跳過事件（計畫裁定 9、子專案 6 Task 8）
+        delay = jobs.pause_delay(exc)
+        if delay is not None:
+            # 停用或停權的公司：暫停較久（Task 10）；其他情況下一輪再試
+            raise Paused(delay if delay == jobs.STOPPED_DEFER else None) from None
+        raise
+
+
+_RESUME = text(
+    "UPDATE evt_consumer_cursor SET paused_until = NULL "
+    "WHERE company_id = :c AND paused_until IS NOT NULL"
+)
+
+
+def resume_company(db: Session, company_id: uuid.UUID, now: datetime) -> None:
+    """公司恢復可寫（付款恢復訂閱、解除停權）：清掉讀取方的暫停、延後的工作提前到現在
+    （`jobs.release_deferred`），下一輪就接續處理。"""
+    db.execute(_RESUME, {"c": company_id})
+    jobs.release_deferred(db, company_id, now)
 
 
 def unregister_consumer(name: str) -> None:
@@ -242,10 +285,18 @@ def consumers() -> list[str]:
     return sorted(_CONSUMERS)
 
 
+# 已封存（停用期滿刪除）的公司與暫停中的游標不處理
 _PENDING_COMPANIES = text(
     "SELECT s.company_id FROM evt_company_seq s "
+    "JOIN workspace w ON w.id = s.company_id AND w.archived_at IS NULL "
     "LEFT JOIN evt_consumer_cursor c ON c.consumer = :n AND c.company_id = s.company_id "
-    "WHERE s.last_seq > COALESCE(c.last_seq, 0) ORDER BY s.company_id"
+    "WHERE s.last_seq > COALESCE(c.last_seq, 0) "
+    "AND (c.paused_until IS NULL OR c.paused_until <= now()) "
+    "ORDER BY c.updated_at NULLS FIRST, s.company_id"
+)
+_PAUSE = text(
+    "UPDATE evt_consumer_cursor SET paused_until = now() + :delay "
+    "WHERE consumer = :n AND company_id = :c"
 )
 _ENSURE_CURSOR = text(
     "INSERT INTO evt_consumer_cursor (consumer, company_id, last_seq) VALUES (:n, :c, 0) "
@@ -326,9 +377,23 @@ def consume(
     with engine.connect() as conn:
         companies = list(conn.execute(_PENDING_COMPANIES, {"n": name}).scalars())
     done = 0
-    for company_id in companies:
-        while done < batch and _step(engine, consumer, company_id, settings):
-            done += 1
-        if done >= batch:
-            break
+    # 公司之間輪流：每一輪每家公司處理一個事件，直到這次的額度用完或都沒有事件。一家公司積了
+    # 很多事件（例如剛啟用會計、游標退回 0 補傳票）也不會用掉整個額度讓其他公司等（SP6 (c) I-2）；
+    # 公司依游標最後推進的時間排序（最久沒處理的先），額度不夠所有公司時下一次輪到後面的公司
+    active = companies
+    while active and done < batch:
+        still: list[uuid.UUID] = []
+        for company_id in active:
+            if done >= batch:
+                break
+            try:
+                if _step(engine, consumer, company_id, settings):
+                    done += 1
+                    still.append(company_id)
+            except Paused as paused:
+                # 這家公司暫停（`_step` 已回滾、游標不動、不記失敗），這次不再處理它
+                if paused.delay is not None:
+                    with engine.begin() as conn:
+                        conn.execute(_PAUSE, {"delay": paused.delay, "n": name, "c": company_id})
+        active = still
     return done

@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
 import { get } from "../../api/client";
-import type { CompanyEngagement, OutgoingInvite } from "../../api/types";
+import type { CompanyEngagement, MutationResult, OutgoingInvite } from "../../api/types";
 import { authErrorMessage } from "../../lib/authErrors";
 import { formatDateTime } from "../../lib/format";
 import { useWorkspaceStore } from "../../stores/workspace";
 import PageHead from "../shared/PageHead.vue";
 import EngagementInvites from "./EngagementInvites.vue";
-import { COMPANY_API } from "./production";
+import { COMPANY_API, ENGAGEMENT_MAIL_DEFERRED } from "./production";
 
 /**
  * 委任記帳（公司端，老闆與會計）：邀請記帳事務所、撤回還沒被接受的邀請、
@@ -43,21 +43,24 @@ async function load(): Promise<void> {
 }
 onMounted(load);
 
-async function write(path: string, body: unknown): Promise<boolean> {
+async function write(path: string, body: unknown): Promise<MutationResult | null> {
   error.value = "";
   const res = await store.run("POST", path, body, { localError: true });
   if (res === null) {
     error.value = store.lastError ? authErrorMessage(store.lastError) : store.error;
-    return false;
+    return null;
   }
   await load();
-  return true;
+  return res;
 }
 
 async function invite(email: string): Promise<void> {
   sent.value = "";
-  if (await write(`${COMPANY_API.engagements}/invite`, { email })) {
-    sent.value = `已寄出給 ${email}。對方接受之後，事務所的名稱才會出現在下方的委任清單。`;
+  const res = await write(`${COMPANY_API.engagements}/invite`, { email });
+  if (res) {
+    sent.value = res.mail_deferred
+      ? `${ENGAGEMENT_MAIL_DEFERRED}。對方接受之後，事務所的名稱才會出現在下方的委任清單。`
+      : `已寄出給 ${email}。對方接受之後，事務所的名稱才會出現在下方的委任清單。`;
     invites.value?.clear();
   }
 }

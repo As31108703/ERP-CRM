@@ -18,9 +18,10 @@ def test_channel_account_uniqueness(erp_app: TestClient, prod_engine: Engine, ow
     assert [(c["id"], c["external_shop_id"]) for c in got] == [(first, "12345")]
     dup = {"kind": "shopee", "display_name": "重複", "external_shop_id": "12345"}
     assert error(owner.post(CHANNELS, dup)) == (409, "channel_account_taken")
-    # 另一家公司也不能掛同一個賣場
+    # 賣場編號每家公司各自唯一（migration 000515）：另一家公司可以登記同一個編號
     other = ErpUser(erp_app.app, prod_engine, "other@example.com")
     other.ready(tax_id=TAX_IDS[1])
+    assert other.post(CHANNELS, dup).status_code == 200
     assert error(other.post(CHANNELS, dup)) == (409, "channel_account_taken")
     # 不同通路的同一個編號、官網沒有店鋪編號都可以
     assert (

@@ -182,7 +182,10 @@ def test_role_permissions_table():
     """細部設計 §5.5 的表格（子專案 2 §5.14 的列另由 tests/erp/test_modes.py 檢查；
     子專案 3 的會計權限另由 tests/erp/accounting/test_module.py 檢查；子專案 4 的電子發票權限
     另由 tests/erp/einvoice/test_module.py 檢查；子專案 5 的通路、物流與開發者權限另由
-    tests/erp/channels/test_module.py 檢查）。"""
+    tests/erp/channels/test_module.py 檢查；子專案 6 的搬遷權限另由
+    tests/launch/test_migration_fields.py 檢查；方案與帳單、完整資料匯出與支援授權另由
+    tests/launch/test_billing_subscription.py 檢查；系統授權另由 tests/launch/test_license.py
+    檢查）。"""
     sp2 = frozenset(
         p
         for p in permissions.known_permissions()
@@ -191,6 +194,8 @@ def test_role_permissions_table():
         | {"accounting", "arap", "expense", "recon", "vat"}
         | {"einvoice"}
         | {"channels", "logistics", "developer"}
+        | {"migration", "billing", "support", "license"}
+        or p == "company:export"
     )
     table = {r: perms - sp2 for r, perms in permissions.ROLE_PERMISSIONS.items()}
     assert set(table) == {"owner", "accountant", "sales", "warehouse", "bookkeeper"}
@@ -203,6 +208,7 @@ def test_role_permissions_table():
         "company:manage_engagements",
         "audit:read",
         "guide:write",
+        "privacy:manage",  # SP6 Task 20
     }
     assert table["accountant"] == {
         "crm:read",
@@ -211,6 +217,7 @@ def test_role_permissions_table():
         "company:manage_engagements",
         "audit:read",
         "guide:write",
+        "privacy:manage",  # SP6 Task 20
     }
     assert table["sales"] == {"crm:read", "crm:write", "company:read", "guide:write"}
     assert table["warehouse"] == {"crm:read", "company:read", "guide:write"}

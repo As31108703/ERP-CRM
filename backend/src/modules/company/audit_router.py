@@ -5,12 +5,18 @@
 
 每筆只回傳結構化資料，白話說明由前端產生：
 `{at, actor:{id,display_name}, actor_kind, on_behalf_of:{id,display_name}|null,
-api_key:{id,name}|null, firm:{id,name}|null, event, event_kind, event_label, target_kind,
+api_key:{id,name}|null, firm:{id,name}|null, platform_operator:{id,display_name}|null,
+support_grant_id, event, event_kind, event_label, target_kind,
 target_label, target_id, changes, value_labels, ip, user_agent}`
-- `actor_kind`：`account`（帳號）、`system`（背景工作，`actor` 為 null）或 `api_key`
-  （外部系統以 API 金鑰呼叫，`actor` 為 null）；
+- `actor_kind`：`account`（帳號）、`system`（背景工作，`actor` 為 null）、`api_key`
+  （外部系統以 API 金鑰呼叫，`actor` 為 null）或 `platform_operator`（平台支援人員，`actor`
+  為 null）；
 - `on_behalf_of`：系統身分代表的帳號（例如上傳檔案的人），沒有時為 null；
 - `api_key`：API 金鑰身分的金鑰 `{id, name}`（句子主詞「API 金鑰『name』」），其他身分為 null；
+- `platform_operator`、`support_grant_id`：`actor_kind` 為 `platform_operator`（平台支援人員依
+  支援授權查看，事件 `support.viewed`，子專案 6 Task 12）時的營運人員 `{id, display_name}` 與
+  授權 id，其他身分為 null。句子由前端組成，例如「平台支援人員 陳大文（依你的授權 #3）查看了
+  出貨單 SH-202701-0012」（單號在 `changes.doc_no`）；
 - `event_kind`：命令事件取自命令表的類型；驗證事件固定為 "auth"；
 - `event_label`：驗證事件為固定的中文說明；命令事件為命令宣告的 `label`（沒有宣告為 null）；
 - `target_label`：目標種類登記的白話名詞（`audit.register_target`），未登記為 null；
@@ -42,12 +48,13 @@ MAX_LIMIT = 200
 EVENT_MAX = 100
 
 _COLUMNS = "a.id, a.at, a.account_id, a.firm_id, a.event, a.target_kind, a.target_id, " + (
-    "a.changes, a.ip, a.user_agent, a.actor_kind, a.on_behalf_of_account_id, a.api_key_id"
+    "a.changes, a.ip, a.user_agent, a.actor_kind, a.on_behalf_of_account_id, a.api_key_id, "
+    "a.platform_operator_id, a.support_grant_id"
 )
 # 兩段各自依索引取前 n 筆再合併：公司的紀錄，以及成員在成員期間的驗證事件
 _QUERY = f"""
 SELECT u.*, acc.display_name, ob.display_name AS on_behalf_name, f.name AS firm_name,
-       k.name AS api_key_name
+       k.name AS api_key_name, po.display_name AS platform_operator_name
 FROM (
     (SELECT {_COLUMNS} FROM audit_log a
      WHERE a.company_id = :company {{filters}}
@@ -63,6 +70,7 @@ LEFT JOIN account acc ON acc.id = u.account_id
 LEFT JOIN account ob ON ob.id = u.on_behalf_of_account_id
 LEFT JOIN firm f ON f.id = u.firm_id
 LEFT JOIN api_key k ON k.workspace_id = :company AND k.id = u.api_key_id
+LEFT JOIN platform_operator po ON po.id = u.platform_operator_id
 ORDER BY u.at DESC, u.id DESC
 LIMIT :n
 """
@@ -105,6 +113,8 @@ def _instant(value: str | None) -> datetime | None:
 def _event_kind(event: str) -> str | None:
     if event in audit.AUTH_EVENTS:
         return audit.AUTH_KIND
+    if (info := audit.event_info(event)) is not None:
+        return info[0]
     try:
         return commands.get(event).kind
     except KeyError:
@@ -114,6 +124,8 @@ def _event_kind(event: str) -> str | None:
 def _event_label(event: str) -> str | None:
     if event in audit.AUTH_EVENTS:
         return audit.AUTH_EVENTS[event]
+    if (info := audit.event_info(event)) is not None:
+        return info[1]
     try:
         return commands.get(event).label
     except KeyError:
@@ -161,6 +173,12 @@ def _item(row: Any) -> dict[str, Any]:
         "firm": (
             {"id": str(row.firm_id), "name": row.firm_name} if row.firm_id is not None else None
         ),
+        "platform_operator": (
+            {"id": str(row.platform_operator_id), "display_name": row.platform_operator_name}
+            if row.platform_operator_id is not None
+            else None
+        ),
+        "support_grant_id": row.support_grant_id,
         "event": row.event,
         "event_kind": _event_kind(row.event),
         "event_label": _event_label(row.event),

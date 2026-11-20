@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import { get } from "../../api/client";
-import type { CompanyInvitation, CompanyMember, RoleOption } from "../../api/types";
+import type { CompanyInvitation, CompanyMember, MutationResult, RoleOption } from "../../api/types";
 import { authErrorMessage } from "../../lib/authErrors";
 import { formatDateTime } from "../../lib/format";
 import { useAuthStore } from "../../stores/auth";
 import { useWorkspaceStore } from "../../stores/workspace";
 import PageHead from "../shared/PageHead.vue";
 import { fieldOf, MEMBER_FIELDS } from "./fields";
-import { COMPANY_API, rolesText, usePermissions } from "./production";
+import { COMPANY_API, INVITE_MAIL_DEFERRED, rolesText, usePermissions } from "./production";
 
 /**
  * 成員與權限：所有成員都看得到名單；老闆可以邀請、調整角色、移除成員與撤回邀請。
@@ -50,8 +50,8 @@ async function load(): Promise<void> {
 }
 onMounted(load);
 
-/** 寫入：失敗時在頁面上說明原因，成功後重新讀取名單。 */
-async function write(method: "POST" | "PATCH" | "DELETE", path: string, body: unknown, done: string): Promise<boolean> {
+/** 寫入：失敗時在頁面上說明原因，成功後重新讀取名單。`done` 可以依回應決定說明。 */
+async function write(method: "POST" | "PATCH" | "DELETE", path: string, body: unknown, done: string | ((res: MutationResult) => string)): Promise<boolean> {
   error.value = "";
   notice.value = "";
   const res = await store.run(method, path, body, { localError: true });
@@ -59,7 +59,7 @@ async function write(method: "POST" | "PATCH" | "DELETE", path: string, body: un
     error.value = store.lastError ? authErrorMessage(store.lastError) : store.error;
     return false;
   }
-  notice.value = done;
+  notice.value = typeof done === "function" ? done(res) : done;
   await load();
   return true;
 }
@@ -74,7 +74,9 @@ async function invite(): Promise<void> {
     error.value = "請至少選一個角色。";
     return;
   }
-  const ok = await write("POST", COMPANY_API.invite, { email, roles: [...inviteRoles.value] }, `邀請信已寄到 ${email}，對方點信中的連結就能加入。`);
+  const ok = await write("POST", COMPANY_API.invite, { email, roles: [...inviteRoles.value] }, (res) =>
+    res.mail_deferred ? `${INVITE_MAIL_DEFERRED}。` : `邀請信已寄到 ${email}，對方點信中的連結就能加入。`,
+  );
   if (ok) {
     inviteEmail.value = "";
     inviteRoles.value = [];

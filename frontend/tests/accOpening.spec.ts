@@ -253,7 +253,7 @@ describe("opening wizard", () => {
         { verb: "delete_open_item", label: "移除（後端）" },
       ],
     };
-    const late = "期初未沖項目的日期要在開帳日（2026/11/1）或之前（後端）";
+    const late = "期初未沖項目的日期要在開帳日（2026/11/01）或之前（後端）";
     let posts = 0;
     const fetchMock = stubApi(
       base("owner", {

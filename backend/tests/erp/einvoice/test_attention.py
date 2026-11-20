@@ -21,7 +21,7 @@ from src.modules.einvoice.providers.simulated import SimulatedProvider
 from src.modules.erp.accounting import api as acc_api
 from src.platform import jobs
 from tests.erp.einvoice.helpers import EINV, EinvUser, PinnedClock
-from tests.erp.helpers import SHIPMENTS
+from tests.erp.helpers import SHIPMENTS, add_member
 from tests.prod_helpers import TAX_IDS, error
 
 
@@ -48,16 +48,19 @@ def sweep(o: EinvUser) -> None:
 
 
 def test_codes_and_countdown(einv_owner: EinvUser, monkeypatch: pytest.MonkeyPatch):
-    """情境 7：加值中心連不上 → 距存證期限不到 24 小時、重試超過 3 次；同一張只算一次；
-    恢復後按重試 → 項目消失。時間依裁定 R-23b 固定在 11/7 04:00（離期限 19 小時 59 分）。"""
+    """情境 7：加值中心連不上 → 第一次失敗就列「送出失敗」（SP6 使用者決定，原本要 4 次以上），
+    帶『重試』動作；距存證期限不到 24 小時另列一項；同一張只算一次；恢復後按重試 → 項目消失。
+    時間依裁定 R-23b 固定在 11/7 04:00（離期限 19 小時 59 分）。"""
     o = einv_owner
     clk = PinnedClock(monkeypatch, tpe(2026, 11, 5))
     o.login()
     o.ready_einvoice()
     original = SimulatedProvider.issue
     down = {"on": True}
+    calls = {"n": 0}
 
     def flaky(self: SimulatedProvider, req: IssueRequest) -> IssueResult:
+        calls["n"] += 1
         if down["on"]:
             raise ProviderError("retryable", "SIM_DOWN", "加值中心暫時無法連線")
         return original(self, req)
@@ -66,22 +69,28 @@ def test_codes_and_countdown(einv_owner: EinvUser, monkeypatch: pytest.MonkeyPat
     _shipment, rid = o.sell()
     o.run_jobs()
     inv = o.invoice_of(rid)
-    assert inv["status"] == "queued"
-    clk.set(tpe(2026, 11, 7, 4), o)
+    assert inv["status"] == "queued" and inv["attempts"] == 1
+    # 第一次失敗就列出，並帶重試動作
     data = attention(o)
-    assert codes_of(data, inv["id"]) == ["deadline_near"]
+    assert codes_of(data, inv["id"]) == ["send_failed"]
     [item] = data["items"]
-    assert datetime.fromisoformat(item["deadline_at"]) == datetime(
-        2026, 11, 7, 23, 59, 59, tzinfo=TAIPEI
-    )
-    assert item["title"] and item["next_step"] and item["source_doc_no"]
+    assert item["title"] == "送出加值中心失敗：加值中心暫時無法連線"
+    assert item["next_step"] == "系統會自動重試，你也可以按『重試』立刻重新送出"
+    assert item["actions"] == {"retry_issue": True}
+    assert data["count"] == 1
+
+    clk.set(tpe(2026, 11, 7, 4), o)
     with o.engine.begin() as conn:
         conn.execute(text("UPDATE einvoice SET attempts = 4 WHERE id = :i"), {"i": inv["id"]})
     data = attention(o)
-    assert sorted(codes_of(data, inv["id"])) == ["deadline_near", "retry_exceeded"]
-    retry = next(i for i in data["items"] if i["code"] == "retry_exceeded")
-    assert retry["title"].startswith("已經重試 4 次仍然失敗：加值中心暫時無法連線")
-    assert retry["next_step"] == "系統會繼續重試，也可以按『重試』"
+    assert sorted(codes_of(data, inv["id"])) == ["deadline_near", "send_failed"]
+    near = next(i for i in data["items"] if i["code"] == "deadline_near")
+    assert datetime.fromisoformat(near["deadline_at"]) == datetime(
+        2026, 11, 7, 23, 59, 59, tzinfo=TAIPEI
+    )
+    assert near["title"] and near["next_step"] and near["source_doc_no"]
+    retry = next(i for i in data["items"] if i["code"] == "send_failed")
+    assert retry["title"].startswith("已經送出 4 次仍然失敗：加值中心暫時無法連線")
     assert data["count"] == 1
     summary = o.ok(o.get(f"{EINV}/summary"))
     assert summary["status"] == "live" and summary["attention_count"] == 1
@@ -89,12 +98,89 @@ def test_codes_and_countdown(einv_owner: EinvUser, monkeypatch: pytest.MonkeyPat
 
     down["on"] = False
     fresh = o.invoice(inv["id"])
-    res = o.post(f"{EINV}/invoices/{inv['id']}/retry", {}, record_version=fresh["row_version"])
+    path = f"{EINV}/invoices/{inv['id']}/retry"
+    key = f"retry-{uuid.uuid4().hex}"
+    res = o.post(path, {}, record_version=fresh["row_version"], key=key)
     assert res.status_code == 200, res.text
+    # 排入後、工作執行前：錯誤已清掉，清單不再列出、明細也不能再按重試（M-2）
+    assert "send_failed" not in codes_of(attention(o), inv["id"])
+    assert o.ok(o.get(f"{EINV}/invoices/{inv['id']}"))["actions"]["retry"] is False
+    # 同一把冪等鍵重送：回放結果，不再排入
+    again = o.post(path, {}, record_version=fresh["row_version"], key=key)
+    assert again.status_code == 200, again.text
+    # 舊版本號再按一次（例如雙擊、兩個分頁）：版本不符，不會重複排入
+    assert error(o.post(path, {}, record_version=fresh["row_version"]))[0] == 409
+    before = calls["n"]
     o.run_jobs()
     assert o.invoice(inv["id"])["status"] == "issued"
+    assert calls["n"] == before + 1  # 只送出一次
+    assert len(o.rows("SELECT id FROM einvoice WHERE id = :i", i=inv["id"])) == 1
     data = attention(o)
     assert codes_of(data, inv["id"]) == [] and data["count"] == 0
+
+
+def test_send_failed_next_step_matches_action(
+    einv_owner: EinvUser, monkeypatch: pytest.MonkeyPatch
+):
+    """只有真的能按『重試』時下一步才這樣寫（M-1）：送出結果不確定、正在查詢的不帶動作並說明會先
+    查詢；暫停中的不列（恢復後才會送出，列在暫停送出那一項）。"""
+    o = einv_owner
+    o.login()
+    o.ready_einvoice()
+
+    def down(self: SimulatedProvider, req: IssueRequest) -> IssueResult:
+        raise ProviderError("retryable", "SIM_DOWN", "加值中心暫時無法連線")
+
+    monkeypatch.setattr(SimulatedProvider, "issue", down)
+    _shipment, rid = o.sell()
+    o.run_jobs()
+    inv = o.invoice_of(rid)
+    [item] = [i for i in attention(o)["items"] if i["code"] == "send_failed"]
+    assert item["actions"] == {"retry_issue": True}
+    with o.engine.begin() as conn:
+        conn.execute(
+            text("UPDATE einvoice SET status = 'issuing', needs_query = true WHERE id = :i"),
+            {"i": inv["id"]},
+        )
+    [item] = [i for i in attention(o)["items"] if i["code"] == "send_failed"]
+    assert item["actions"] == {}
+    assert "按『重試』" not in item["next_step"]
+    assert item["next_step"].startswith("上一次送出沒有確定結果，系統會先向加值中心查詢")
+    with o.engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE einvoice SET status = 'queued', needs_query = false, "
+                "held_reason = 'suspended' WHERE id = :i"
+            ),
+            {"i": inv["id"]},
+        )
+    assert "send_failed" not in codes_of(attention(o), inv["id"])
+
+
+def test_send_failed_retry_permission(
+    einv_owner: EinvUser, erp_app: TestClient, prod_engine: Engine, monkeypatch: pytest.MonkeyPatch
+):
+    """沒有開立權限的角色看得到項目，但 `retry_issue` 是 false，直接呼叫 403。"""
+    o = einv_owner
+    o.login()
+    company = o.ready_einvoice()
+
+    def down(self: SimulatedProvider, req: IssueRequest) -> IssueResult:
+        raise ProviderError("retryable", "SIM_DOWN", "加值中心暫時無法連線")
+
+    monkeypatch.setattr(SimulatedProvider, "issue", down)
+    _shipment, rid = o.sell()
+    o.run_jobs()
+    inv = o.invoice_of(rid)
+    viewer = EinvUser(erp_app.app, prod_engine, "viewer-retry@example.com")
+    add_member(prod_engine, viewer, company, "warehouse")
+    [item] = [i for i in attention(viewer)["items"] if i["code"] == "send_failed"]
+    assert item["actions"] == {"retry_issue": False}
+    [mine] = [i for i in attention(o)["items"] if i["code"] == "send_failed"]
+    assert mine["actions"] == {"retry_issue": True}
+    fresh = o.invoice(inv["id"])
+    res = viewer.post(f"{EINV}/invoices/{inv['id']}/retry", {}, record_version=fresh["row_version"])
+    assert res.status_code == 403
 
 
 def test_store_overdue_and_sweep(einv_owner: EinvUser, monkeypatch: pytest.MonkeyPatch):

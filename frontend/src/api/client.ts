@@ -1,5 +1,6 @@
 import { ref } from "vue";
-import type { AppMode, ErrorBody } from "./types";
+import { ApiError, decodeError, errorFrom } from "./errors";
+import type { AppMode } from "./types";
 import {
   clearPending,
   readPending,
@@ -9,28 +10,8 @@ import {
   type PendingOperation,
 } from "./pending";
 
-export class ApiError extends Error {
-  readonly status: number;
-  readonly code: string;
-  readonly retryAfterMs: number | null;
-  /** 後端錯誤的結構化資訊（例如 record_stale 的 `current_version`）；沒有時為 null。 */
-  readonly detail: Record<string, unknown> | null;
-
-  constructor(
-    status: number,
-    code: string,
-    message: string,
-    retryAfterMs: number | null = null,
-    detail: Record<string, unknown> | null = null,
-  ) {
-    super(message);
-    this.name = "ApiError";
-    this.status = status;
-    this.code = code;
-    this.retryAfterMs = retryAfterMs;
-    this.detail = detail;
-  }
-}
+// 錯誤型別與解碼放在 errors.ts（平台後台只匯入那兩個純函式，不帶進這支請求模組）；這裡再匯出維持相容
+export { ApiError, decodeError };
 
 /** 進行中的 API 請求數，頂部全域讀取進度條依此顯示。 */
 export const inflight = ref(0);
@@ -67,6 +48,9 @@ let accountId: string | null = null;
 let sessionId: string | null = null;
 let authRequired: ((err: ApiError) => void) | null = null;
 let companyMissing: ((err: ApiError, companyId: string | null) => void) | null = null;
+let supportGrant: string | null = null;
+let supportEnded: ((err: ApiError) => void) | null = null;
+let readOnlyRefused: ((err: ApiError) => void) | null = null;
 
 /** 上次未確認的寫入屬於另一個工作階段、帳號或公司時的說明（不重送，以免重複寫入或以別人的名義寫入）。 */
 export const PENDING_UNVERIFIABLE = "上次操作的結果無法確認，請先檢查資料";
@@ -102,9 +86,21 @@ export function getCompanyId(): string | null {
   return companyId;
 }
 
-/** 正式模式以公司為範圍的標頭（模擬模式或尚未選公司時為空）。下載等自行呼叫 fetch 的地方也用它。 */
+/**
+ * 平台支援人員的檢視（支援模式，preflight R-27）：之後每個請求都另帶 `X-Support-Grant`（授權編號），
+ * 後端以它與 `erpcrm_support` cookie 辨認唯讀的支援身分。null 表示不在支援模式。
+ */
+export function setSupportGrant(id: string | null): void {
+  supportGrant = id;
+}
+
+/**
+ * 正式模式以公司為範圍的標頭（模擬模式或尚未選公司時為空）。下載等自行呼叫 fetch 的地方也用它。
+ * 支援模式另帶 `X-Support-Grant`。
+ */
 export function companyHeaders(id: string | null = companyId): Record<string, string> {
-  return mode === "production" && id ? { "X-Company-Id": id } : {};
+  if (mode !== "production" || !id) return {};
+  return supportGrant ? { "X-Company-Id": id, "X-Support-Grant": supportGrant } : { "X-Company-Id": id };
 }
 
 /**
@@ -120,13 +116,26 @@ export function onCompanyMissing(handler: ((err: ApiError, companyId: string | n
   companyMissing = handler;
 }
 
+/** 支援模式的請求回 404 `support_grant_missing`（授權到期、被撤銷或閒置太久）時呼叫，由路由結束支援檢視。 */
+export function onSupportEnded(handler: ((err: ApiError) => void) | null): void {
+  supportEnded = handler;
+}
+
+/** 寫入回 403 `read_only`（例如試用剛好到期）時呼叫，由上限狀態重新讀取 `/api/v1/limits`。 */
+export function onReadOnlyRefused(handler: ((err: ApiError) => void) | null): void {
+  readOnlyRefused = handler;
+}
+
 /**
- * 錯誤回應的共用處理：401 `auth_required` 與 404 `company_missing` 交給路由註冊的處理函式。
+ * 錯誤回應的共用處理：401 `auth_required` 與 404 `company_missing` 交給路由註冊的處理函式；
+ * 支援模式的 404 `support_grant_missing` 結束支援檢視；403 `read_only` 讓唯讀狀態重新讀取。
  * 自行呼叫 fetch 的地方（下載、讀取文字）也要經過這裡。
  */
 export function notify(err: ApiError): ApiError {
   if (err.status === 401 && err.code === "auth_required") authRequired?.(err);
+  else if (mode === "production" && supportGrant && err.status === 404 && err.code === "support_grant_missing") supportEnded?.(err);
   else if (mode === "production" && err.status === 404 && err.code === "company_missing") companyMissing?.(err, companyId);
+  else if (mode === "production" && err.status === 403 && err.code === "read_only") readOnlyRefused?.(err);
   return err;
 }
 
@@ -148,45 +157,6 @@ export function dropPending(): boolean {
 
 function newKey(): string {
   return crypto.randomUUID();
-}
-
-/** 由狀態碼、回應文字與 Retry-After 標頭組出 ApiError（fetch 與 XHR 共用）。 */
-function errorFrom(status: number, text: string, retryAfter: string | null): ApiError {
-  let code = `http_${status}`;
-  let message = `請求失敗（HTTP ${status}）`;
-  let retryAfterMs: number | null = null;
-  let detail: Record<string, unknown> | null = null;
-  try {
-    const data = JSON.parse(text) as Partial<ErrorBody> & { message?: string; code?: string };
-    if (data?.error) {
-      code = data.error.code || code;
-      message = data.error.message || message;
-      if (typeof data.error.retry_after_ms === "number") retryAfterMs = data.error.retry_after_ms;
-      const d = data.error.detail;
-      if (d && typeof d === "object" && !Array.isArray(d)) detail = d as Record<string, unknown>;
-    } else {
-      code = data?.code || code;
-      message = data?.message || message;
-    }
-  } catch {
-    // 非 JSON 回應（例如 nginx 的 502 頁面），使用預設訊息
-  }
-  if (retryAfterMs === null) {
-    const seconds = retryAfter === null ? NaN : Number(retryAfter);
-    if (Number.isFinite(seconds) && seconds >= 0) retryAfterMs = seconds * 1000;
-  }
-  return new ApiError(status, code, message, retryAfterMs, detail);
-}
-
-/** 把非 2xx 的 fetch 回應解成 ApiError（下載等非 JSON 請求也共用）。 */
-export async function decodeError(res: Response): Promise<ApiError> {
-  let text = "";
-  try {
-    text = await res.text();
-  } catch {
-    // 讀不到內容時沿用預設訊息
-  }
-  return errorFrom(res.status, text, res.headers.get("Retry-After"));
 }
 
 async function request<T>(path: string, init: RequestInit): Promise<T> {
@@ -483,4 +453,19 @@ export async function retryPending<T>(): Promise<T | null> {
     throw new ApiError(0, "pending_unverifiable", `${PENDING_UNVERIFIABLE}。`);
   }
   return send<T>(op);
+}
+
+/**
+ * 內容含個資的寫入與讀取（SP6 Task 22：個資請求的查找鍵、停止利用、顯示完整個資）：帶 csrf、冪等鍵與
+ * 公司，與 `mutate` 相同，但**不存成 pending**（sessionStorage 不留下查找鍵或當事人資料），也不動到
+ * 其他操作的 pending。結果不明時請使用者再按一次（查找是讀取；匯出會另產生一份；停止利用重做也一樣）。
+ */
+export function mutateTransient<T>(method: MutateMethod, path: string, body: unknown): Promise<T> {
+  const op: PendingOperation = { key: newKey(), method, path, body, version: session.version };
+  if (mode === "production") {
+    if (companyId) op.companyId = companyId;
+    if (accountId) op.accountId = accountId;
+    if (sessionId) op.sessionId = sessionId;
+  }
+  return sendWithCsrfRefresh<T>(op);
 }

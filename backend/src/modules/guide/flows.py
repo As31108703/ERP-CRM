@@ -29,6 +29,9 @@ from src.modules.erp.sales.orders import SHIPPED as SALES_SHIPPED
 from src.modules.inventory import router as inventory_router
 from src.modules.manufacturing import router as manufacturing_router
 from src.modules.manufacturing.service import COMPLETED, RESERVED, STARTED
+
+# 載入搬遷模組的命令宣告（`migration.complete` 的模組由命令表推導；裁定 R-2）
+from src.modules.migration import router as _migration_router  # noqa: F401
 from src.modules.sales import router as sales_router
 from src.modules.services import router as services_router
 from src.modules.services.service import ACCEPTED, DELIVERABLE
@@ -282,6 +285,12 @@ def _has_open_bank_account(world: World) -> bool:
     return bool(world.get("acc_bank_open"))
 
 
+def _opening_completed(world: World) -> bool:
+    """已完成開帳（`world["opening_completed"]`，由 `guide.production` 查出，`mig_settings` 的
+    目前狀態；重新開帳後就不算）。SP6 上線前就存在的公司回填為已完成。"""
+    return bool(world.get("opening_completed"))
+
+
 def _opening_settled(world: World) -> bool:
     """期初餘額已處理：開帳傳票已過帳（且沒有沖回），或選了「沒有期初餘額」。
     看的是現在的狀態（`world["acc_opening"]`，由 `guide.production` 查出），沖回後就不算。"""
@@ -364,6 +373,16 @@ PRODUCTION_SETUP_STEPS: tuple[GuideStep, ...] = (
         "填寫公司資料",
         "到公司設定確認公司名稱與產業，之後的單據與報表都會用到。",
         _exists,
+    ),
+    # 搬遷（子專案 6）：平台功能，每家正式模式公司都有；完成條件只看目前的開帳狀態
+    _state_step(
+        "migration",
+        "migration.complete",
+        "erp-migration",
+        "從舊系統搬資料（或略過）",
+        "到「從舊系統搬資料」依序匯入舊系統的商品、客戶、期初庫存與帳款，核對後按「完成開帳」；"
+        "沒有舊資料的話，直接核對並完成開帳。開帳月要完成開帳才能結算成本與月結。",
+        _opening_completed,
     ),
     _step(
         "invite",

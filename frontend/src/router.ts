@@ -7,12 +7,14 @@ import {
   type RouterHistory,
   type RouteRecordRaw,
 } from "vue-router";
-import { getMode, onAuthRequired, onCompanyMissing } from "./api/client";
+import { getMode, onAuthRequired, onCompanyMissing, onReadOnlyRefused, onSupportEnded } from "./api/client";
 import { safeRedirect } from "./lib/redirect";
+import { SUPPORT_ROUTE } from "./lib/supportMode";
 // 建立公司是新帳號登入後的第一頁，直接打包進主程式（登入後立即顯示，不必等延遲載入）
 import CreateCompanyPage from "./modules/company/CreateCompanyPage.vue";
 import { homePath } from "./modules/company/production";
 import { useAuthStore } from "./stores/auth";
+import { useLimitsStore } from "./stores/limits";
 import { usePreferencesStore } from "./stores/preferences";
 import { MODULE_ROUTES } from "./lib/records";
 import { ERP_ROUTES } from "./modules/shared/production/routes";
@@ -57,10 +59,11 @@ const named: { name: string; title: string }[] = [
  * 正式模式的帳號頁（模擬模式不存在，前往時回到工作總覽）。`meta.auth`：
  * - `guest`：未登入才看得到（登入、註冊、忘記密碼），已登入時回到首頁；
  * - `public`：登入與否都可進入（信件連結：驗證信箱、重設密碼、接受邀請）；
- * - `account`：需要登入，但不需要公司（帳號設定、建立公司）。
+ * - `account`：需要登入，但不需要公司（帳號設定、建立公司）；
+ * - `support`：平台支援人員的入口（確認兌換入口權杖、支援檢視已結束的說明），登入與否都可進入。
  * 這些頁面與 lib/linkToken 的信件連結路徑同名。
  */
-export type AuthAccess = "guest" | "public" | "account";
+export type AuthAccess = "guest" | "public" | "account" | "support";
 
 export const AUTH_ROUTES = {
   login: "login",
@@ -87,7 +90,16 @@ const CLOUD_ONLY = new Set<string>([
   AUTH_ROUTES.firmEngagements,
   AUTH_ROUTES.acceptFirmInvite,
   "company-engagements",
+  // SP6 Task 13：方案與帳單、支援授權只在雲端版（自架版的限制來自授權檔）
+  "company-billing",
+  "company-support",
+  SUPPORT_ROUTE,
+  // SP6 Task 23：條款與同意只在雲端版（自架版的條款隨授權檔）
+  "legal",
 ]);
+
+/** 只在自架版正式模式存在的頁面（SP6 Task 22：系統授權來自授權檔，雲端版沒有）。 */
+const SELF_HOSTED_ONLY = new Set<string>(["company-license"]);
 
 /** 模擬模式專用的頁面：正式模式前往時回到首頁。 */
 const SIMULATION_ONLY = new Set<string>(["build", "custom", "learning", "capabilities", "blueprint", "administration", "reports", "settings", "sandbox-developer"]);
@@ -128,6 +140,10 @@ const authRoutes: { path: string; name: string; title: string; auth: AuthAccess;
   { path: "/firm/:firmId/members", name: AUTH_ROUTES.firmMembers, title: "事務所同仁", auth: "account", component: () => import("./modules/firm/FirmMembersPage.vue") },
   { path: "/firm/:firmId/engagements", name: AUTH_ROUTES.firmEngagements, title: "委任與邀請", auth: "account", component: () => import("./modules/firm/FirmEngagementsPage.vue") },
   { path: "/accept-firm-invite", name: AUTH_ROUTES.acceptFirmInvite, title: "加入事務所", auth: "public", component: () => import("./modules/firm/AcceptFirmInvitePage.vue") },
+  { path: "/support", name: SUPPORT_ROUTE, title: "平台支援人員檢視", auth: "support", component: () => import("./modules/support/production/SupportEntryPage.vue") },
+  // SP6 Task 23：條款公開頁（`/#/legal/terms`，preflight R-29）、我的邀請
+  { path: "/legal/:kind", name: "legal", title: "條款", auth: "public", component: () => import("./modules/legal/LegalPage.vue") },
+  { path: "/account/invitations", name: "account-invitations", title: "我的邀請", auth: "account", component: () => import("./modules/auth/InvitationsInboxPage.vue") },
 ];
 
 /** 正式模式公司範圍內的頁面：`permission` 是進入這一頁需要的權限（view 的 permissions）。 */
@@ -136,6 +152,13 @@ const companyRoutes: { path: string; name: string; title: string; permission: st
   { path: "/company/members", name: "company-members", title: "成員與權限", permission: "company:read", component: () => import("./modules/company/MembersPage.vue") },
   { path: "/company/engagements", name: "company-engagements", title: "委任記帳", permission: "company:manage_engagements", component: () => import("./modules/company/EngagementsPage.vue") },
   { path: "/company/audit", name: "company-audit", title: "操作紀錄", permission: "audit:read", component: () => import("./modules/company/AuditPage.vue") },
+  // SP6 Task 13：方案與帳單（含停止訂閱與完整資料匯出包）、支援授權（雲端版）；自架版的匯出包另有一頁
+  { path: "/company/billing", name: "company-billing", title: "方案與帳單", permission: "billing:manage", component: () => import("./modules/billing/production/BillingPage.vue") },
+  { path: "/company/support", name: "company-support", title: "支援授權", permission: "support:grant", component: () => import("./modules/support/production/SupportGrantsPage.vue") },
+  { path: "/company/export", name: "company-export", title: "完整資料匯出包", permission: "company:export", component: () => import("./modules/billing/production/ExportPage.vue") },
+  // SP6 Task 22：系統授權與診斷包（自架版、只有老闆）、個資請求（老闆與會計）
+  { path: "/company/license", name: "company-license", title: "系統授權", permission: "license:manage", component: () => import("./modules/license/production/LicensePage.vue") },
+  { path: "/company/privacy", name: "company-privacy", title: "個資請求", permission: "privacy:manage", component: () => import("./modules/privacy/production/PrivacyRequestsPage.vue") },
 ];
 
 export const routes: RouteRecordRaw[] = [
@@ -235,6 +258,19 @@ export function createAppRouter(history: RouterHistory = createWebHashHistory())
     })();
   });
 
+  // 支援讀取回 404 support_grant_missing（授權到期、被撤銷或閒置太久）：離開支援模式並說明
+  onSupportEnded(() => {
+    const auth = useAuthStore();
+    if (!auth.isSupport) return;
+    auth.supportExpired();
+    void router.replace({ name: SUPPORT_ROUTE });
+  });
+
+  // 寫入回 403 read_only（例如試用剛好到期）：重讀唯讀狀態，色帶與按鈕立刻反映
+  onReadOnlyRefused(() => {
+    void useLimitsStore().load();
+  });
+
   router.beforeEach(async (to) => {
     // 公開串接文件：不看模式、登入、公司或工作區
     if (to.meta.docs) return true;
@@ -267,14 +303,20 @@ export function createAppRouter(history: RouterHistory = createWebHashHistory())
     const name = typeof to.name === "string" ? to.name : "";
     // 自架版沒有記帳事務所
     if (CLOUD_ONLY.has(name) && !auth.isCloud && auth.deployment !== null) return { path: "/" };
-    if (access === "public") return true;
+    if (SELF_HOSTED_ONLY.has(name) && auth.deployment !== null && auth.deployment !== "self_hosted") return { path: "/" };
+    if (access === "public" || access === "support") return true;
     // 登入狀態暫時無法確認（不是 401）：留在原路由，由 App 顯示說明與「重新讀取」
     if (auth.checkError) return true;
-    if (access === "guest") return auth.isAuthenticated ? (safeRedirect(to.query.redirect) ?? "/") : true;
-    if (!auth.isAuthenticated) return loginLocation(to);
-    if (access === "account") return true;
-    // 沒有公司也沒有事務所：先建立公司（只有事務所的帳號以客戶清單為首頁）
-    if (auth.companies.length === 0 && auth.firms.length === 0) return { name: AUTH_ROUTES.companyCreate };
+    if (auth.isSupport) {
+      // 平台支援人員只看這家公司的頁面；帳號頁（登入、帳號設定、建立公司）一律回到首頁
+      if (access) return { path: "/overview" };
+    } else {
+      if (access === "guest") return auth.isAuthenticated ? (safeRedirect(to.query.redirect) ?? "/") : true;
+      if (!auth.isAuthenticated) return loginLocation(to);
+      if (access === "account") return true;
+      // 沒有公司也沒有事務所：先建立公司（只有事務所的帳號以客戶清單為首頁）
+      if (auth.companies.length === 0 && auth.firms.length === 0) return { name: AUTH_ROUTES.companyCreate };
+    }
     // 記帳士的首頁是客戶清單；還沒進入任何公司時，公司範圍的頁面也回到客戶清單
     const home = homePath();
     if (name === "overview" && home !== "/overview") return home;

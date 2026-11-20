@@ -5,6 +5,7 @@ import { useWorkspaceStore } from "../../../stores/workspace";
 import { usePermissions } from "../../company/production";
 import PageHead from "../../shared/PageHead.vue";
 import { erpErrorMessage } from "../../shared/production/errors";
+import { useErpOptions } from "../../shared/production/useErpOptions";
 import { useMasterList } from "../../shared/production/useMasterList";
 
 const store = useWorkspaceStore();
@@ -16,7 +17,9 @@ const editing = ref<WarehouseOut | null>(null);
 const creating = ref(false);
 const error = ref("");
 const v = reactive({ code: "", name: "", kind: "warehouse", nettable: true });
-const KIND: Record<string, string> = { warehouse: "倉庫", store: "門市", subcontractor: "委外廠" };
+/** 倉庫種類的選項與名稱來自後端（`/erp/options` 的 `warehouse_kinds`），前端不另存名稱表。 */
+const { options } = useErpOptions();
+const kindLabel = (kind: string): string => options.value.warehouse_kinds.find((o) => o.value === kind)?.label ?? kind;
 
 function open(row: WarehouseOut | null): void {
   editing.value = row;
@@ -70,9 +73,7 @@ async function submit(): Promise<void> {
         <label class="field">
           <span class="field__label">種類</span>
           <select v-model="v.kind" :disabled="editing !== null" data-testid="warehouse-field-kind">
-            <option value="warehouse">倉庫</option>
-            <option value="store">門市</option>
-            <option value="subcontractor">委外廠</option>
+            <option v-for="o in options.warehouse_kinds" :key="o.value" :value="o.value">{{ o.label }}</option>
           </select>
           <span v-if="editing" class="field__hint">種類建立後不能更改。</span>
         </label>
@@ -99,7 +100,7 @@ async function submit(): Promise<void> {
         <li v-for="r in items" :key="r.id" class="ppage__row" data-testid="warehouse-row">
           <div class="ppage__main">
             <span class="ppage__name">{{ r.name }}</span>
-            <span class="ppage__meta">{{ r.code }} · {{ KIND[r.kind] ?? r.kind }}{{ r.nettable ? "" : " · 庫存不算入可賣數量" }}</span>
+            <span class="ppage__meta">{{ r.code }} · {{ kindLabel(r.kind) }}{{ r.nettable ? "" : " · 庫存不算入可賣數量" }}</span>
           </div>
           <div v-if="can('inventory:manage')" class="ppage__actions">
             <button type="button" class="btn btn--sm" :data-testid="`warehouse-edit-${r.id}`" @click="open(r)">修改</button>

@@ -305,3 +305,20 @@ describe("einvoice manual issue", () => {
     expect(box.find("[data-testid=einv-setup-link]").exists()).toBe(false);
   });
 });
+
+describe("einvoice manual issue notes", () => {
+  it("shows the backend notes about posting and the opening date verbatim", async () => {
+    stubApi(einvBase({ [`${API}/manual-notes`]: { notes: ["會自動記銷貨收入與銷項稅額（後端）", "開帳日會鎖住（後端）"] } }));
+    const { wrapper } = await mountApp("/erp/einvoice/issue");
+    await settle();
+    const notes = wrapper.get("[data-testid=einv-manual-notes]").findAll("p").map((p) => p.text());
+    expect(notes).toEqual(["會自動記銷貨收入與銷項稅額（後端）", "開帳日會鎖住（後端）"]);
+  });
+
+  it("no notes block when the backend has none", async () => {
+    stubApi(einvBase({ [`${API}/manual-notes`]: { notes: [] } }));
+    const { wrapper } = await mountApp("/erp/einvoice/issue");
+    await settle();
+    expect(wrapper.find("[data-testid=einv-manual-notes]").exists()).toBe(false);
+  });
+});

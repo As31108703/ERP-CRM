@@ -55,6 +55,7 @@ from src.modules.erp.sales.shipment_entity import (
     ShipmentLineRow,
     ShipmentRow,
 )
+from src.modules.privacy import mask
 from src.platform import audit, events
 from src.platform.context import CommandContext
 from src.platform.records import parse_id
@@ -1185,7 +1186,25 @@ def out(ctx: CommandContext, doc: ShipmentRow) -> dict[str, Any]:
         data["total_cost_minor"] = total_cost
         net_cents = sum(amounts.net_cents)
         data["gross_margin_minor"] = net_cents - total_cost if total_cost is not None else None
+    return _restricted_view(ctx, doc, data)
+
+
+def _restricted_view(ctx: CommandContext, doc: ShipmentRow, data: dict[str, Any]) -> dict[str, Any]:
+    """停止利用而依法保留的出貨單（子專案 6 Task 20）：沒有老闆、會計、記帳士角色時，來自訂單
+    買方的名稱為 null 並帶 `pii_restricted`。"""
+    if not mask.is_restricted(ctx, KIND, doc.id):
+        return data
+    if doc.customer_id is None:
+        for key in ("customer_name", "party_name"):
+            if key in data:
+                data[key] = None
+    data[mask.RESTRICTED_KEY] = True
     return data
+
+
+def prefetch(ctx: CommandContext, docs: list[ShipmentRow]) -> None:
+    """清單的一頁：一次查好限制顯示（`mask.prefetch_restricted`）。"""
+    mask.prefetch_restricted(ctx, KIND, [d.id for d in docs])
 
 
 def summary(ctx: CommandContext, doc: ShipmentRow) -> dict[str, Any]:
@@ -1197,7 +1216,7 @@ def summary(ctx: CommandContext, doc: ShipmentRow) -> dict[str, Any]:
     )
     if name is None and order is not None:
         name = (order.buyer or {}).get("name")
-    return {
+    data = {
         "id": str(doc.id),
         "doc_no": doc.doc_no,
         "doc_date": doc.doc_date.isoformat(),
@@ -1206,3 +1225,4 @@ def summary(ctx: CommandContext, doc: ShipmentRow) -> dict[str, Any]:
         "total": str(amounts.total),
         "row_version": doc.row_version,
     }
+    return _restricted_view(ctx, doc, data)

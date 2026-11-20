@@ -132,6 +132,7 @@ def test_create_company_and_owner(cloud: TestClient, prod_engine: Engine):
     assert [s["id"] for s in guide["steps"]] == [
         "workspace",
         "company-profile",
+        "migration",
         "invite",
         "customer",
         "item",
@@ -195,6 +196,7 @@ def test_create_company_validation(cloud: TestClient, prod_engine: Engine):
     assert [s["id"] for s in steps] == [
         "workspace",
         "company-profile",
+        "migration",
         "invite",
         "customer",
         "item",
@@ -537,26 +539,31 @@ def test_production_guide_unlocks_after_setup(cloud: TestClient, prod_engine: En
         return guide["stage"], [s["done"] for s in guide["steps"]]
 
     assert owner.patch(COMPANY, {"name": "甲公司"}).status_code == 200
-    assert steps() == ("setup", [True, True, False, False, False, False, False, False])
+    assert steps() == ("setup", [True, True] + [False] * 7)
+    # 從舊系統搬資料（子專案 6）：沒有舊資料時選「沒有期初餘額」後直接完成開帳
+    res = owner.post("/api/v1/accounting/opening/skip", {})
+    assert res.status_code == 200, res.text
+    version = owner.get("/api/v1/migration/status").json()["opening_version"]
+    res = owner.post("/api/v1/migration/complete", {}, record_version=version)
+    assert res.status_code == 200, res.text
+    assert steps() == ("setup", [True] * 3 + [False] * 6)
     invite(owner, outbox, "s@example.com", ["sales"])
-    assert steps() == ("setup", [True, True, True, False, False, False, False, False])
+    assert steps() == ("setup", [True] * 4 + [False] * 5)
     owner.create_customer()
-    assert steps() == ("setup", [True, True, True, True, False, False, False, False])
+    assert steps() == ("setup", [True] * 5 + [False] * 4)
     res = owner.post("/api/v1/inventory/items", {"name": "茉莉綠茶"})
     assert res.status_code == 200, res.text
-    assert steps() == ("setup", [True, True, True, True, True, False, False, False])
+    assert steps() == ("setup", [True] * 6 + [False] * 3)
     res = owner.post("/api/v1/purchasing/suppliers", {"name": "茶葉行", "profile": {}})
     assert res.status_code == 200, res.text
-    assert steps() == ("setup", [True] * 6 + [False, False])
-    # 會計的兩步：新增銀行帳戶、期初餘額（選「沒有期初餘額」也算）
+    # 會計的兩步：新增銀行帳戶、期初餘額（上面已選「沒有期初餘額」，新增銀行帳戶後兩步都完成；
+    # 步驟依序判定，前一步沒完成時後面的也顯示未完成）
+    assert steps() == ("setup", [True] * 7 + [False, False])
     body = {"bank_code": "012", "account_no": "1234-5678-9012", "display_name": "活存"}
     res = owner.post("/api/v1/accounting/bank-accounts", body)
     assert res.status_code == 200, res.text
-    assert steps() == ("setup", [True] * 7 + [False])
-    res = owner.post("/api/v1/accounting/opening/skip", {})
-    assert res.status_code == 200, res.text
-    # 七個設定步驟完成後進入第二段：選擇要練習的業務流程
-    assert steps() == ("choose", [True] * 8)
+    # 八個設定步驟完成後進入第二段：選擇要練習的業務流程
+    assert steps() == ("choose", [True] * 9)
     # GET /guide 與 view 相同
     assert owner.get("/api/v1/guide").json()["stage"] == "choose"
     # 還沒走完業務流程不能結束引導；略過後進入完整模式
@@ -569,7 +576,7 @@ def test_production_guide_unlocks_after_setup(cloud: TestClient, prod_engine: En
     res = owner.post("/api/v1/guide/restart")
     assert res.status_code == 200, res.text
     assert res.json()["stage"] == "setup"
-    assert [s["done"] for s in res.json()["steps"]] == [True] + [False] * 7
+    assert [s["done"] for s in res.json()["steps"]] == [True] + [False] * 8
 
 
 def test_production_templates_use_twd(cloud: TestClient):

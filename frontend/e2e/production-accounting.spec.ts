@@ -1,5 +1,6 @@
 import { expect, test, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import {
+  horizontalOverflow,
   accountByRole,
   apiGet,
   bankStatementCsv,
@@ -184,7 +185,7 @@ async function pickOption(select: Locator, text: string): Promise<void> {
 
 /** 畫面不會左右捲動。 */
 async function noHorizontalScroll(page: Page): Promise<void> {
-  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  const overflow = await horizontalOverflow(page);
   expect(overflow).toBeLessThanOrEqual(0);
 }
 

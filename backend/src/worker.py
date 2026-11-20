@@ -29,7 +29,9 @@ from src.config.settings import (
 )
 from src.core import clock, logs
 from src.core.db import make_engine
-from src.platform import events, jobs, redact
+from src.modules.license import state as license_state
+from src.modules.ops import upgrade as ops_upgrade
+from src.platform import events, jobs, limits, redact
 from src.platform.instance import check_instance
 
 POLL_SECONDS = 5.0
@@ -125,13 +127,16 @@ class _Listener:
 
 def main() -> None:
     bootstrap.load()
-    logs.configure()
     settings = Settings()
+    # 同 create_app：stdout 的 JSON 行（去個資），設定了 APP__LOG_DIR 時另寫錯誤檔
+    logs.configure(settings, process="worker")
     # 與 create_app 相同：模擬模式不能帶電子發票／綠界相關的環境變數
     check_simulation_env(settings.app.mode, os.environ, loaded=settings.model_fields_set)
     check_integrations(settings.app, settings.integrations)
     for warning in integration_warnings(settings):
         logger.warning(warning)
+    # 與 create_app 相同：依方案的掛鉤以這次的設定登記
+    limits.install(settings)
     engine = make_engine(settings)
     stop = threading.Event()
 
@@ -145,6 +150,10 @@ def main() -> None:
     try:
         if not _wait_for_database(engine, settings, stop):
             return
+        # 與 API 相同：上一次升級失敗時不啟動（`ops.upgrade.check_startup`）
+        ops_upgrade.check_startup(engine, settings)
+        # 自架版的授權：啟動時也做一次每日驗證（記下試用起點、更新看過的最晚時間）
+        license_state.run_daily(engine, settings, clock.utcnow())
         logger.info("背景工作程序已啟動（{}）", settings.app.mode)
         while not stop.is_set():
             try:

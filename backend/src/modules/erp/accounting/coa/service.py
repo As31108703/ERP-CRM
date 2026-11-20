@@ -22,6 +22,7 @@ from src.core.problem import Problem
 from src.modules.erp.accounting import settings as acc_settings
 from src.modules.erp.accounting.coa import roles, templates
 from src.modules.erp.accounting.coa.entity import AccBankAccountRow, AccountRoleRow, AccountRow
+from src.modules.erp.accounting.voucher.entity import OpenItemRow
 from src.modules.erp.common import master
 from src.platform import audit
 from src.platform.context import CommandContext
@@ -154,6 +155,15 @@ def linked(row: AccountRow) -> Problem:
     )
 
 
+def has_open_items_for_child(row: AccountRow) -> Problem:
+    return Problem(
+        409,
+        "account_has_open_items",
+        f"『{row.code} {row.name}』已經有期初未沖項目，不能再分細項，否則這些項目會留在不能記帳的"
+        "科目上。請先新增科目再輸入期初應收應付，或到「期初餘額」移除這些項目後再分細項",
+    )
+
+
 def code_taken(code: str) -> Problem:
     return Problem(409, "code_taken", f"科目代碼 {code} 已經有了，請換一個代碼")
 
@@ -182,7 +192,13 @@ def roles_by_account(db: Session, company_id: uuid.UUID) -> dict[uuid.UUID, list
     return {k: roles.ordered(v) for k, v in out.items()}
 
 
-def _linked_ids(db: Session, company_id: uuid.UUID) -> set[uuid.UUID]:
+def accounts_with_open_items(db: Session, company_id: uuid.UUID) -> set[uuid.UUID]:
+    """有未沖項目的科目（期初未沖項目沒有傳票，`has_entries` 看不到它們）。"""
+    stmt = select(OpenItemRow.account_id).where(OpenItemRow.company_id == company_id).distinct()
+    return set(db.execute(stmt).scalars())
+
+
+def linked_account_ids(db: Session, company_id: uuid.UUID) -> set[uuid.UUID]:
     """銀行帳戶與通路帳號專用的科目（不能分細項）。"""
     banks = select(AccBankAccountRow.account_id).where(AccBankAccountRow.company_id == company_id)
     channels = select(AccountRow.id).where(
@@ -293,7 +309,8 @@ def add_child(
     """在 `parent` 下新增一個科目，回傳（新科目, 自動移過來的角色）。
 
     子科目繼承母科目的類別、正常餘額方向、是否需要往來對象、工費類別與說明。母科目原本
-    可以入帳時：已有過帳明細 409 `account_has_balance`；否則變成不可入帳，身上的非 parent
+    可以入帳時：已有過帳明細 409 `account_has_balance`、已有（期初）未沖項目 409
+    `account_has_open_items`；否則變成不可入帳，身上的非 parent
     角色移到這個子科目。銀行帳戶或通路帳號的科目不能分細項（409 `account_linked`），
     否則它會變成不可入帳，收付款都記不進去。"""
     company_id = ctx.require_workspace().id
@@ -309,6 +326,12 @@ def add_child(
     if parent.postable:
         if has_entries(ctx.db, company_id, parent.id):
             raise has_balance_for_child(parent)
+        # 期初未沖項目（沒有傳票）留在變成不可入帳的母科目上，統制科目對照與過帳都會出錯
+        open_item = select(OpenItemRow.id).where(
+            OpenItemRow.company_id == company_id, OpenItemRow.account_id == parent.id
+        )
+        if ctx.db.execute(open_item.limit(1)).first() is not None:
+            raise has_open_items_for_child(parent)
         parent.postable = False
         _touch(ctx, parent)
     child = AccountRow(
@@ -516,7 +539,7 @@ def _check_side_editable(db: Session, row: AccountRow) -> None:
             f"『{row.code} {row.name}』已經有傳票，正常餘額方向不能再改",
         )
     if not _side_editable(
-        row, held, _preset_codes(db, company_id), _linked_ids(db, company_id), False
+        row, held, _preset_codes(db, company_id), linked_account_ids(db, company_id), False
     ):
         raise invalid(
             "這個科目的正常餘額方向由範本或系統角色決定，不能修改；"
@@ -600,7 +623,7 @@ def role_targets(db: Session, company_id: uuid.UUID, role: str) -> list[dict[str
     mapping = role_map(db, company_id)
     current = mapping.get(role)
     holders = {a: r for r, a in mapping.items()}
-    linked_ids = _linked_ids(db, company_id)
+    linked_ids = linked_account_ids(db, company_id)
     return [
         {"id": str(a.id), "code": a.code, "name": a.name}
         for a in all_accounts(db, company_id)
@@ -622,7 +645,7 @@ def move_role(ctx: CommandContext, body: dict[str, Any], role: str) -> str:
     definition = roles.ROLES[role]
     mapping = role_map(ctx.db, target.company_id)
     holders = {a: r for r, a in mapping.items()}
-    if not _eligible(ctx.db, role, target, holders, _linked_ids(ctx.db, target.company_id)):
+    if not _eligible(ctx.db, role, target, holders, linked_account_ids(ctx.db, target.company_id)):
         need = "母科目" if definition.parent else "可以入帳的科目"
         category = roles.CATEGORY_LABELS[definition.category]
         raise invalid(
@@ -686,7 +709,7 @@ def chart(
     cid = _key(company_id)
     held = roles_by_account(db, cid)
     preset = _preset_codes(db, cid)
-    linked_ids = _linked_ids(db, cid)
+    linked_ids = linked_account_ids(db, cid)
     with_entries = accounts_with_entries(db, cid)
     out = []
     for a in all_accounts(db, cid):

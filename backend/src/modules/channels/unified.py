@@ -75,12 +75,38 @@ STATUS_LABELS: dict[str, str] = {
     "pending_payment": "待付款",
     "awaiting_shipment": "待出貨",
     "shipped": "已出貨",
-    "delivered": "已送達",
+    "delivered": "已取貨",
     "completed": "已完成",
     "cancelled": "已取消",
     "return_requested": "申請退貨",
     "unknown": "無法辨識的平台狀態",
 }
+# 宅配送達：買方不必取貨，用「已送達」（超商與自取是「已取貨」，SP6 使用者決定）
+HOME_DELIVERED_LABEL = "已送達"
+PICKUP_KINDS = frozenset({"seller_cvs", "buyer_pickup"})
+
+
+def is_pickup(unified: dict[str, Any] | None, carrier: str | None = None) -> bool:
+    """這張訂單是不是買方取貨（超商或自取）：依訂單自己的出貨方式、物流業者與收件門市判斷；
+    `carrier` 是託運單實際的物流業者（有給時一併判斷）。訂單狀態的用詞與託運單的服務種類
+    （`logistics` 建立託運單時）共用這一條規則，同一條時間軸不會一邊「已取貨」一邊「已送達」。"""
+    data = unified if isinstance(unified, dict) else {}
+    fulfillment = data.get("fulfillment") or {}
+    recipient = data.get("recipient") or {}
+    carriers = (fulfillment.get("carrier") or "", carrier or "")
+    return (
+        fulfillment.get("kind") in PICKUP_KINDS
+        or any(c.startswith("cvs_") for c in carriers)
+        or bool(recipient.get("cvs"))
+    )
+
+
+def status_label(status: str, unified: dict[str, Any] | None) -> str:
+    """訂單狀態的白話；送達時取貨的是「已取貨」，其他（宅配）是「已送達」。"""
+    if status == "delivered" and not is_pickup(unified):
+        return HOME_DELIVERED_LABEL
+    return STATUS_LABELS.get(status, status)
+
 
 Origin = Literal["file", "api", "push", "open_api"]
 ORIGINS: tuple[str, ...] = ("file", "api", "push", "open_api")

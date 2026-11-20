@@ -6,7 +6,7 @@
  */
 
 :root {
-  --font-body: "Noto Sans TC", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-body: "Noto Sans TC Variable", "Noto Sans TC", system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
   --cut: 14px;
   --glow-size: 6px;
@@ -68,7 +68,7 @@
   --star: rgba(214,230,255,.75);
   --nebula-1: rgba(56,120,255,.18);
   --nebula-2: rgba(255,179,71,.06);
-  --font-display: "Orbitron", "Noto Sans TC", sans-serif;
+  --font-display: "Orbitron", "Noto Sans TC Variable", "Noto Sans TC", sans-serif;
   color-scheme: dark;
   --panel-clip: polygon(var(--cut) 0, 100% 0, 100% calc(100% - var(--cut)), calc(100% - var(--cut)) 100%, 0 100%, 0 var(--cut));
   --panel-radius: 0px;
@@ -126,7 +126,7 @@
   --star: rgba(255,230,250,.7);
   --nebula-1: rgba(255,63,164,.16);
   --nebula-2: rgba(53,242,208,.08);
-  --font-display: "Chakra Petch", "Noto Sans TC", sans-serif;
+  --font-display: "Chakra Petch", "Noto Sans TC Variable", "Noto Sans TC", sans-serif;
   color-scheme: dark;
   --panel-clip: none;
   --panel-radius: 3px;
@@ -184,7 +184,7 @@
   --star: rgba(226,237,244,.65);
   --nebula-1: rgba(106,168,255,.12);
   --nebula-2: rgba(124,243,160,.06);
-  --font-display: "Exo 2", "Noto Sans TC", sans-serif;
+  --font-display: "Exo 2", "Noto Sans TC Variable", "Noto Sans TC", sans-serif;
   color-scheme: dark;
   --panel-clip: none;
   --panel-radius: 16px;
@@ -242,7 +242,7 @@
   --star: rgba(220,251,244,.7);
   --nebula-1: rgba(180,140,255,.13);
   --nebula-2: rgba(92,255,214,.07);
-  --font-display: "Rajdhani", "Noto Sans TC", sans-serif;
+  --font-display: "Rajdhani", "Noto Sans TC Variable", "Noto Sans TC", sans-serif;
   color-scheme: dark;
   --panel-clip: polygon(var(--cut) 0, 100% 0, 100% calc(100% - var(--cut)), calc(100% - var(--cut)) 100%, 0 100%, 0 var(--cut));
   --panel-radius: 0px;
@@ -300,7 +300,7 @@
   --star: rgba(255,220,190,.55);
   --nebula-1: rgba(255,90,40,.14);
   --nebula-2: rgba(255,209,102,.06);
-  --font-display: "Chakra Petch", "Noto Sans TC", sans-serif;
+  --font-display: "Chakra Petch", "Noto Sans TC Variable", "Noto Sans TC", sans-serif;
   color-scheme: dark;
   --panel-clip: none;
   --panel-radius: 3px;
@@ -358,7 +358,7 @@
   --star: rgba(236,232,255,.75);
   --nebula-1: rgba(157,123,255,.2);
   --nebula-2: rgba(255,126,182,.1);
-  --font-display: "Exo 2", "Noto Sans TC", sans-serif;
+  --font-display: "Exo 2", "Noto Sans TC Variable", "Noto Sans TC", sans-serif;
   color-scheme: dark;
   --panel-clip: none;
   --panel-radius: 16px;

@@ -78,6 +78,9 @@ class AuditLogRow(SQLModel, table=True):
     on_behalf_of_account_id: uuid.UUID | None = None
     # API 金鑰身分（actor_kind="api_key"）的金鑰（子專案 5）
     api_key_id: uuid.UUID | None = None
+    # 平台支援人員（actor_kind="platform_operator"）與依據的支援授權（子專案 6 Task 12）
+    platform_operator_id: uuid.UUID | None = None
+    support_grant_id: int | None = Field(default=None, sa_column=Column(BigInteger, nullable=True))
 
 
 # --- 欄位差異 --------------------------------------------------------------------------
@@ -142,6 +145,16 @@ def register_table(
         _TABLES[table] = TableSpec(tuple(fields), personal)
 
 
+def personal_columns(table: str, row: Any = None) -> frozenset[str]:
+    """資料表登記的個資欄位（`register_table(..., personal=…)`；依資料列決定的以 `row` 計算，
+    沒有給 `row` 時以空的資料列計算）。沒有登記的資料表為空集合。個資保護（遮罩、匯出、
+    停止利用並遮蔽，子專案 6 Task 20）以這份宣告為準，不另外維護欄位清單。"""
+    spec = _TABLES.get(table)
+    if spec is None:
+        return frozenset()
+    return spec.personal(row)
+
+
 def _spec_of(obj: Any) -> TableSpec | None:
     table = getattr(type(obj), "__tablename__", None)
     return _TABLES.get(table) if isinstance(table, str) else None
@@ -195,13 +208,17 @@ def note(
     target_kind: str | None = _UNSET,
     target_id: str | None = _UNSET,
     changes: dict | None = _UNSET,
+    event: str = _UNSET,
 ) -> None:
-    """handler 明確指定這個命令的稽核目標與變動（取代通用的推得方式）。"""
+    """handler 明確指定這個命令的稽核目標與變動（取代通用的推得方式）。`event` 改寫稽核的
+    事件名稱（預設是命令的 action；例如 `pii.reveal` 記成 `pii.revealed`），不是命令的事件
+    要以 `register_event` 登記說明。"""
     current: dict[str, Any] = ctx.db.info.setdefault(_NOTE_KEY, {})
     for key, value in (
         ("target_kind", target_kind),
         ("target_id", target_id),
         ("changes", changes),
+        ("event", event),
     ):
         if value is not _UNSET:
             current[key] = value
@@ -242,6 +259,53 @@ def register_target(kind: str, noun: str) -> None:
 def target_noun(kind: str | None) -> str | None:
     """目標種類的白話名詞；未登記或沒有目標時為 None。"""
     return _TARGETS.get(kind) if kind is not None else None
+
+
+# --- 路由目標（支援人員的查看紀錄）----------------------------------------------------------
+
+# 單號之類的白話識別：(db, 公司 id, 目標 id) → 例如 "SH-202701-0012"；查不到時 None
+Describe = Callable[[Session, uuid.UUID, str], str | None]
+
+
+@dataclass(frozen=True)
+class RouteTarget:
+    kind: str
+    # 目標 id 所在的路徑參數；清單之類沒有單一目標的路由為 None
+    param: str | None
+    describe: Describe | None = None
+
+
+# 路由樣板（例如 `/api/v1/sales/shipments/{doc_id}`）→ 目標；由掛路由的地方登記
+_ROUTE_TARGETS: dict[str, RouteTarget] = {}
+
+
+def register_route_target(
+    path_template: str, kind: str, param: str | None = None, describe: Describe | None = None
+) -> None:
+    """登記讀取路由的稽核目標（平台支援人員每次查看寫一筆 `support.viewed`，子專案 6 Task 12）：
+    `kind` 是 `target_kind`（與命令的目標種類相同，例如 `shipment`），`param` 是目標 id 所在的
+    路徑參數，`describe` 給出白話識別（單號）。同一個樣板重複登記時取代原本的設定。"""
+    _ROUTE_TARGETS[path_template] = RouteTarget(kind, param, describe)
+
+
+def route_target(path_template: str | None) -> RouteTarget | None:
+    """路由樣板登記的目標；沒有登記時 None（只記路由）。"""
+    return _ROUTE_TARGETS.get(path_template) if path_template is not None else None
+
+
+# --- 命令表以外的事件 ------------------------------------------------------------------------
+
+# 事件 → (event_kind, 白話說明)；由產生事件的模組登記（例如 `support.viewed`）
+_EVENTS: dict[str, tuple[str, str]] = {}
+
+
+def register_event(event: str, kind: str, label: str) -> None:
+    """登記不在命令表、也不是驗證事件的稽核事件（稽核 API 的 `event_kind`、`event_label`）。"""
+    _EVENTS[event] = (kind, label)
+
+
+def event_info(event: str) -> tuple[str, str] | None:
+    return _EVENTS.get(event)
 
 
 # --- 寫入 ------------------------------------------------------------------------------
@@ -288,7 +352,8 @@ def record(
       （例如記帳士以委任身分切換進客戶公司）；
     - IP 與 User-Agent：`ctx.request`（驗證路由），或 `track` 記下的請求（命令）；
     - 身分種類：`ctx.actor_kind`（沒有這個屬性時為 account）；系統身分另記
-      `ctx.on_behalf_of_account_id`（觸發工作的人），API 金鑰身分另記 `ctx.api_key_id`。"""
+      `ctx.on_behalf_of_account_id`（觸發工作的人），API 金鑰身分另記 `ctx.api_key_id`，
+      平台支援人員另記 `ctx.platform_operator_id` 與 `ctx.support_grant_id`。"""
     if company_id is _UNSET:
         workspace = getattr(ctx, "workspace", None)
         company_id = workspace.id if workspace is not None else None
@@ -316,6 +381,8 @@ def record(
             actor_kind=getattr(ctx, "actor_kind", "account"),
             on_behalf_of_account_id=getattr(ctx, "on_behalf_of_account_id", None),
             api_key_id=getattr(ctx, "api_key_id", None),
+            platform_operator_id=getattr(ctx, "platform_operator_id", None),
+            support_grant_id=getattr(ctx, "support_grant_id", None),
         )
     )
 
@@ -332,4 +399,4 @@ def command(ctx: Any, action: str, result: str | None) -> None:
     target_kind = noted.get("target_kind", action.split(".", 1)[0])
     target_id = noted["target_id"] if "target_id" in noted else _target_id(result)
     changes = noted["changes"] if "changes" in noted else _tracked_changes(db, target_id)
-    record(ctx, action, target_kind, target_id, changes)
+    record(ctx, noted.get("event", action), target_kind, target_id, changes)

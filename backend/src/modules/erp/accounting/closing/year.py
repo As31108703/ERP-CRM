@@ -574,7 +574,7 @@ def _preview_step(data: dict[str, Any], closed: bool) -> StepView:
 def _confirm_step(row: YearRow | None) -> StepView:
     closed = row is not None and row.status == CLOSED
     if closed and row is not None:
-        when = row.closed_at.astimezone(clock.TAIPEI).strftime("%Y/%m/%d") if row.closed_at else ""
+        when = clock.slash_date(row.closed_at) if row.closed_at else ""
         who = "，".join(p for p in (row.closed_by_label, when) if p)
         summary = f"已年結（{who}）" if who else "已年結"
     else:

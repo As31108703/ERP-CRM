@@ -11,12 +11,16 @@
 - `PATCH {base}/{id}`（action `{prefix}.update`，需要 `If-Match-Record`）
 - `POST {base}/{id}/{verb}`（action 為 `verbs[verb][0]`，需要 `If-Match-Record`）
 
+清單與明細的路由樣板登記為稽核目標（`audit.register_route_target`，目標種類是命令前綴，明細另以
+單號為白話識別）：平台支援人員每次查看都寫一筆 `support.viewed`（子專案 6 Task 12）。
+
 寫入走 `CommandPipeline.mutate`（模組閘 `module`、body 上限約 1 MiB，R-F18）；
 `If-Match-Record` 在 handler 內解析，排在身分與權限檢查之後。
 正式版 handler 不使用 `records.command`／`precheck`（它拒絕 `bank` 欄位、只接受整數數量）。
 """
 
 import re
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
@@ -24,10 +28,11 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import or_, select, tuple_
+from sqlmodel import Session
 
 from src.core.problem import Problem, ensure
 from src.modules.erp.common import docs
-from src.platform import commands, permissions
+from src.platform import audit, commands, permissions
 from src.platform.context import CommandContext
 from src.platform.pipeline import (
     CommandPipeline,
@@ -72,6 +77,8 @@ class DocResource:
     # 明細的可見判斷；看不到的明細與不存在一樣 404 doc_missing
     scope: Callable[[CommandContext, Any], Any] | None = None
     visible: Callable[[CommandContext, Any], bool] | None = None
+    # 清單的一頁算摘要之前先一次查好整頁要用的資料（例如個資的限制顯示），避免逐列查詢
+    prefetch: Callable[[CommandContext, list[Any]], None] | None = None
 
 
 def _query_invalid() -> Problem:
@@ -157,6 +164,8 @@ def list_docs(
     rows = list(ctx.db.execute(stmt).scalars())
     more = len(rows) > n
     rows = rows[:n]
+    if res.prefetch is not None:
+        res.prefetch(ctx, rows)
     return {
         "items": [_with_status_label(res, res.summary(ctx, row)) for row in rows],
         "next_cursor": encode_cursor(rows[-1]) if more else None,
@@ -233,8 +242,27 @@ def read_doc(ctx: CommandContext, res: DocResource, doc_id: str) -> dict[str, An
     return gate_actions(ctx, res, _with_status_label(res, data))
 
 
+def _doc_no(model: type[Any]) -> audit.Describe:
+    """稽核目標的白話識別：這家公司這張單據的單號；id 不合法或不存在時 None。"""
+
+    def describe(db: Session, company_id: uuid.UUID, target_id: str) -> str | None:
+        try:
+            key = uuid.UUID(target_id)
+        except ValueError:
+            return None
+        stmt = select(model.doc_no).where(model.workspace_id == company_id, model.id == key)
+        return db.execute(stmt).scalar()
+
+    return describe
+
+
 def mount(router: APIRouter, res: DocResource) -> None:
     """在 `router` 掛上單據的清單、明細、建立、修改與狀態轉換路由。"""
+    base = f"{router.prefix}{res.base}"
+    audit.register_route_target(base, res.action_prefix)
+    audit.register_route_target(
+        f"{base}/{{doc_id}}", res.action_prefix, "doc_id", describe=_doc_no(res.model)
+    )
     Read = Depends(company_read(res.read_permission))
     Pipeline = Depends(get_pipeline)
     Raw = Depends(raw_body)

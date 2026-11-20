@@ -708,4 +708,35 @@ describe("vouchers", () => {
     await settle();
     expect(wrapper.get("[data-testid=pending-103-error-message]").text()).toBe(message);
   });
+
+  it("posting pending shows the backfill notice and retries it", async () => {
+    let dead = true;
+    const fetchMock = stubApi(
+      books({
+        [`${API}/posting/pending`]: () =>
+          json(200, {
+            items: [],
+            notices: dead ? [{ code: "backfill_dead", message: "補傳票沒有完成（後端訊息）", actions: [{ verb: "backfill_retry", label: "重新補傳票（後端）" }] }] : [],
+          }),
+        [`POST ${API}/posting/backfill-retry`]: () => {
+          dead = false;
+          return json(200, { result: "c1", version: 2 });
+        },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/accounting/posting-pending");
+    await settle();
+    const box = wrapper.get("[data-testid=pending-notice-backfill_dead]");
+    expect(box.text()).toContain("補傳票沒有完成（後端訊息）");
+    // 有補傳票的提醒時，不說「所有單據都已經入帳」
+    expect(wrapper.find("[data-testid=pending-empty]").exists()).toBe(false);
+    const button = wrapper.get("[data-testid=pending-notice-backfill_retry]");
+    expect(button.text()).toBe("重新補傳票（後端）");
+    await button.trigger("click");
+    await settle();
+    expect(callsTo(fetchMock, `${API}/posting/backfill-retry`)).toHaveLength(1);
+    expect(wrapper.find("[data-testid=pending-notice-backfill_dead]").exists()).toBe(false);
+    // 提醒消失、也沒有待處理的項目：才說都已經入帳
+    expect(wrapper.find("[data-testid=pending-empty]").exists()).toBe(true);
+  });
 });

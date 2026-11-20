@@ -107,6 +107,6 @@ def list_invoice_requests(
         ctx.db, company.id, status=status or None, after_id=after, limit=n
     )
     return {
-        "items": [invoice_requests.out(ctx, r) for r in rows],
+        "items": [invoice_requests.out(ctx, r) for r in invoice_requests.prefetched(ctx, rows)],
         "next_cursor": str(next_id) if next_id is not None else None,
     }

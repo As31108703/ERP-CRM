@@ -179,3 +179,139 @@ describe("members page", () => {
     expect(wrapper.find("[data-testid=member-edit-a2]").exists()).toBe(false);
   });
 });
+
+describe("enable modules", () => {
+  const COMPANY = { company: { id: C1, name: "好客商行", tax_id: "04595257", industry: "retail", modules: ["inventory", "sales", "crm"], created_at: "2026-11-01T00:00:00Z" } };
+  const accounting = (enabled: boolean) => ({
+    key: "accounting",
+    label: "會計（後端）",
+    description: "傳票與報表（後端說明）",
+    enabled,
+    status_label: enabled ? "已啟用（後端）" : "還沒啟用（後端）",
+    can_enable: !enabled,
+    reason: null,
+    notice: enabled ? null : "會計從開帳日 2026/10/01 開始記帳（後端說明）",
+    confirm: enabled ? null : "啟用後不能關閉（後端）",
+    next: enabled ? { label: "填寫期初餘額（後端）", to: "/erp/accounting/opening", explanation: "填好才完整（後端）" } : null,
+  });
+  const INBOX = {
+    key: "settlement_inbox",
+    label: "撥款報表（後端）",
+    description: "撥款（後端說明）",
+    enabled: false,
+    status_label: "還沒啟用（後端）",
+    can_enable: false,
+    reason: "要先啟用會計模組（後端）",
+    notice: null,
+    confirm: null,
+    next: null,
+  };
+
+  it("shows backend text and enables after confirming the notice", async () => {
+    let enabled = false;
+    const fetchMock = stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": session(),
+      "/api/v1/workspace/view": roleView("owner"),
+      "/api/v1/company": COMPANY,
+      "/api/templates": TEMPLATES,
+      "/api/v1/erp/settings": { opening_date: "2026-10-01", row_version: 1, opening_date_locked: true },
+      "/api/v1/company/modules": () => json(200, { items: [accounting(enabled), INBOX] }),
+      "POST /api/v1/company/modules/enable": () => {
+        enabled = true;
+        return json(200, { result: "accounting", version: 2 });
+      },
+    });
+    const { wrapper } = await mountApp("/company");
+    await settle();
+    const row = wrapper.get("[data-testid=module-accounting]");
+    expect(row.text()).toContain("會計（後端）");
+    expect(row.text()).toContain("傳票與報表（後端說明）");
+    expect(row.text()).toContain("還沒啟用（後端）");
+    // 不能啟用的模組只顯示後端的原因，沒有按鈕
+    expect(wrapper.get("[data-testid=module-reason-settlement_inbox]").text()).toBe("要先啟用會計模組（後端）");
+    expect(wrapper.find("[data-testid=module-enable-settlement_inbox]").exists()).toBe(false);
+    // 先看到啟用前的說明，再確定
+    expect(wrapper.find("[data-testid=module-notice-accounting]").exists()).toBe(false);
+    await wrapper.get("[data-testid=module-enable-accounting]").trigger("click");
+    expect(wrapper.get("[data-testid=module-notice-accounting]").text()).toBe("會計從開帳日 2026/10/01 開始記帳（後端說明）");
+    // 確定啟用旁邊重申不能關閉（後端文字）
+    expect(wrapper.get("[data-testid=module-confirm-text-accounting]").text()).toBe("啟用後不能關閉（後端）");
+    await wrapper.get("[data-testid=module-confirm-accounting]").trigger("click");
+    await settle();
+    const [call] = callsTo(fetchMock, "/api/v1/company/modules/enable");
+    expect(bodyOf(call)).toEqual({ module: "accounting" });
+    // 啟用後連到下一步（期初餘額）
+    const next = wrapper.get("[data-testid=module-next-accounting]");
+    expect(next.text()).toBe("填寫期初餘額（後端）");
+    expect(next.attributes("href")).toBe("/erp/accounting/opening");
+    // 按鈕消失後焦點移到下一步的連結
+    expect(document.activeElement).toBe(next.element);
+    expect(wrapper.get("[data-testid=module-accounting]").text()).toContain("已啟用（後端）");
+    expect(wrapper.find("[data-testid=module-enable-accounting]").exists()).toBe(false);
+  });
+
+  function moduleStub(limits: unknown = { write_allowed: true, read_only_reason: null, message: null, days_left: null, plan_name: null, warnings: [], seats: { used: 1, limit: null } }) {
+    return stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": session(),
+      "/api/v1/workspace/view": roleView("owner"),
+      "/api/v1/limits": limits,
+      "/api/v1/company": COMPANY,
+      "/api/templates": TEMPLATES,
+      "/api/v1/erp/settings": { opening_date: "2026-10-01", row_version: 1, opening_date_locked: true },
+      "/api/v1/company/modules": { items: [accounting(false)] },
+    });
+  }
+
+  it("keeps focus through the two-step confirm and describes the confirm button", async () => {
+    moduleStub();
+    const { wrapper } = await mountApp("/company");
+    await settle();
+    await wrapper.get("[data-testid=module-enable-accounting]").trigger("click");
+    await settle();
+    // 「啟用」換成「確定啟用」：焦點移到「確定啟用」，說明與「不能關閉」以 aria-describedby 關聯
+    const confirm = wrapper.get("[data-testid=module-confirm-accounting]");
+    expect(document.activeElement).toBe(confirm.element);
+    const ids = (confirm.attributes("aria-describedby") ?? "").split(" ");
+    expect(ids).toEqual(["module-notice-accounting", "module-confirm-text-accounting"]);
+    expect(document.getElementById(ids[1])?.textContent).toBe("啟用後不能關閉（後端）");
+    // 取消：焦點回到「啟用」
+    await wrapper.get("[data-testid=module-cancel-accounting]").trigger("click");
+    await settle();
+    expect(document.activeElement).toBe(wrapper.get("[data-testid=module-enable-accounting]").element);
+  });
+
+  it("read-only disables enabling with the reason", async () => {
+    const message = "試用已結束，目前只能查詢與匯出（後端）";
+    const fetchMock = moduleStub({ write_allowed: false, read_only_reason: "trial_ended", message, days_left: null, plan_name: null, warnings: [], seats: { used: 1, limit: null } });
+    const { wrapper } = await mountApp("/company");
+    await settle();
+    const button = wrapper.get("[data-testid=module-enable-accounting]");
+    expect(button.attributes("disabled")).toBeDefined();
+    expect(button.attributes("title")).toBe(message);
+    await button.trigger("click");
+    await settle();
+    expect(wrapper.find("[data-testid=module-confirm-accounting]").exists()).toBe(false);
+    expect(callsTo(fetchMock, "/api/v1/company/modules/enable")).toHaveLength(0);
+  });
+
+  it("shows the backend error when enabling is refused", async () => {
+    stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": session(),
+      "/api/v1/workspace/view": roleView("owner"),
+      "/api/v1/company": COMPANY,
+      "/api/templates": TEMPLATES,
+      "/api/v1/erp/settings": { opening_date: "2026-10-01", row_version: 1, opening_date_locked: true },
+      "/api/v1/company/modules": { items: [accounting(false)] },
+      "POST /api/v1/company/modules/enable": () => json(403, { error: { code: "plan_module", message: "會計模組包含在進階方案（後端）" } }),
+    });
+    const { wrapper } = await mountApp("/company");
+    await settle();
+    await wrapper.get("[data-testid=module-enable-accounting]").trigger("click");
+    await wrapper.get("[data-testid=module-confirm-accounting]").trigger("click");
+    await settle();
+    expect(wrapper.get("[data-testid=module-error]").text()).toContain("會計模組包含在進階方案（後端）");
+  });
+});

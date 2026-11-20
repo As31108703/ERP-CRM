@@ -2,8 +2,10 @@
 
 import uuid
 from datetime import datetime
+from typing import Any
 
 from sqlalchemy import ARRAY, Column, DateTime, Text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlmodel import Field, SQLModel
 
 from src.core import clock
@@ -32,6 +34,9 @@ class AccountRow(SQLModel, table=True):
     backup_code_hashes: list[str] = Field(
         default_factory=list, sa_column=Column(ARRAY(Text), nullable=False)
     )
+    # 計算備用碼時金鑰的指紋（`secretbox.key_id`）；NULL 是 000511 之前產生的。金鑰輪換後
+    # 統計仍以舊金鑰驗證的帳號
+    backup_codes_key_id: str | None = None
     email_verified_at: datetime | None = Field(default=None, sa_column=_tz(nullable=True))
     disabled_at: datetime | None = Field(default=None, sa_column=_tz(nullable=True))
     rate_start: datetime = Field(default_factory=_now, sa_column=_tz())
@@ -64,6 +69,10 @@ class AuthTokenRow(SQLModel, table=True):
     email: str | None = None
     password_hash: str | None = None
     display_name: str | None = None
+    # 註冊時同意的條款版本（驗證 email 時才寫同意紀錄，見 migration 514）
+    legal_accept: dict[str, Any] | None = Field(
+        default=None, sa_column=Column(JSONB, nullable=True)
+    )
     expires_at: datetime = Field(sa_column=_tz())
     used_at: datetime | None = Field(default=None, sa_column=_tz(nullable=True))
     created_at: datetime = Field(default_factory=_now, sa_column=_tz())

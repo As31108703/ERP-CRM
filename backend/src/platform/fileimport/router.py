@@ -5,9 +5,12 @@
   `reader.MAX_FILE_BYTES` 413 `file_too_large`；未登記的種類 404 `not_available_in_production`。
 - `GET /api/v1/imports/batches/{id}`（種類的 `read_permission`）→ 批次（見 `service.batch_out`）
 - `POST /api/v1/imports/batches/{id}/mapping|skip|recheck|confirm`（種類的 `permission`）
+- `POST /api/v1/imports/batches/{id}/params {params}`：修改匯入選項並重跑預檢（只有
+  `params_editable` 的種類宣告這個命令，其他種類 404 `not_available_in_production`）
 - `GET /api/v1/imports/batches/{id}/problems`：問題清單下載
 - `GET /api/v1/imports/{kind}/info`（種類的 `read_permission`）→ `{kind, label, extensions,
-  formats_label}`：選檔前要知道的接受副檔名（匯入精靈不寫死）
+  formats_label, params_editable}`：選檔前要知道的接受副檔名（匯入精靈不寫死）與能不能修改
+  匯入選項
 
 批次的路由先以 id 查出種類，才知道是哪個命令（`import.{kind}.{verb}`）與權限；
 查不到時 404 `import_batch_missing`，與別家公司的批次相同。
@@ -22,12 +25,11 @@ from fastapi import APIRouter, Depends, Request, Response
 from sqlmodel import Session, select
 
 from src.config.settings import Settings
-from src.core.problem import Problem
 from src.platform import commands, permissions
 from src.platform.context import CommandContext
 from src.platform.fileimport import reader, service
 from src.platform.fileimport.entity import ImpBatchRow
-from src.platform.fileimport.kinds import ImportKind, action, get_kind, info_out
+from src.platform.fileimport.kinds import ImportKind, action, get_kind, info_out, read_gate
 from src.platform.pipeline import (
     CommandPipeline,
     MutationResponse,
@@ -90,8 +92,7 @@ def _read_ctx(
     commands.require_available(settings, action(k.kind, "upload"), k.module)
     workspace = ctx.require_workspace()
     permissions.check(ctx, k.read_permission)
-    if k.module not in workspace.modules:
-        raise Problem(403, "module_disabled", "模組未啟用")
+    read_gate(k, workspace.modules)
     return k, service.owned_batch(ctx, k, key)
 
 
@@ -147,7 +148,9 @@ def download_problems(
     content, media_type, name = service.problems_file(ctx, k, batch)
     ext = "xlsx" if media_type == service.XLSX_MEDIA_TYPE else "csv"
     disposition = f"attachment; filename=\"problems.{ext}\"; filename*=UTF-8''{quote(name)}"
-    return Response(content, media_type=media_type, headers={"Content-Disposition": disposition})
+    # 問題清單是上傳檔的原值（可能含客戶個資）：匯出稽核記為含個資（子專案 6 Task 20）
+    headers = {"Content-Disposition": disposition, "X-Export-Personal": "1"}
+    return Response(content, media_type=media_type, headers=headers)
 
 
 BatchHandler = Callable[[CommandContext, ImportKind, ImpBatchRow, dict[str, Any]], str]
@@ -231,6 +234,16 @@ def recheck(
     )
 
 
+@router.post("/batches/{batch_id}/params")
+def update_params(
+    request: Request,
+    found: tuple[ImportKind, uuid.UUID] = Depends(_batch_kind),
+    raw: bytes = Depends(raw_body),
+    pipeline: CommandPipeline = Depends(get_pipeline),
+) -> MutationResponse:
+    return _batch_command(request, raw, pipeline, found, "params", service.update_params)
+
+
 @router.post("/batches/{batch_id}/confirm")
 def confirm(
     request: Request,
@@ -257,6 +270,5 @@ def kind_info(
     commands.require_available(settings, action(k.kind, "upload"), k.module)
     workspace = ctx.require_workspace()
     permissions.check(ctx, k.read_permission)
-    if k.module not in workspace.modules:
-        raise Problem(403, "module_disabled", "模組未啟用")
+    read_gate(k, workspace.modules)
     return info_out(k)

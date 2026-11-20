@@ -463,11 +463,15 @@ export interface AuditEntry {
   at: string;
   actor: { id: string; display_name: string } | null;
   /** `system` 為背景工作、`api_key` 為外部系統以 API 金鑰呼叫（兩者 `actor` 都是 null）；舊版後端沒有這個欄位。 */
-  actor_kind?: "account" | "system" | "api_key";
+  actor_kind?: "account" | "system" | "api_key" | "platform_operator";
   /** 系統身分代表的帳號（例如上傳檔案的人）。 */
   on_behalf_of?: { id: string; display_name: string } | null;
   /** API 金鑰身分的金鑰（金鑰名稱是句子的主詞）。 */
   api_key?: { id: string; name: string } | null;
+  /** 平台支援人員（`actor_kind = platform_operator`，依公司的支援授權查看資料）。 */
+  platform_operator?: { id: string; display_name: string } | null;
+  /** 平台支援人員依據的支援授權編號。 */
+  support_grant_id?: number | null;
   firm: { id: string; name: string | null } | null;
   event: string;
   event_kind: string | null;
@@ -640,6 +644,20 @@ export interface ChannelAccountOut {
   default_warehouse_id: string | null;
   row_version: number;
   archived_at: string | null;
+}
+
+/** 公司資料「啟用模組」的一列（`GET /api/v1/company/modules`），文字都由後端給。 */
+export interface CompanyModule {
+  key: string;
+  label: string;
+  description: string;
+  enabled: boolean;
+  status_label: string;
+  can_enable: boolean;
+  reason: string | null;
+  notice: string | null;
+  confirm: string | null;
+  next: { label: string; to: string; explanation: string } | null;
 }
 
 export interface ErpSettings {
@@ -1891,6 +1909,8 @@ export interface EinvAllowance {
   status_label: string;
   last_error: EinvError | null;
   row_version: number;
+  /** 系統依銷貨退回自動開立的折讓：作廢前要看到的提醒（作廢不會調整庫存與銷貨）；手動開的為 null。 */
+  void_warning?: string | null;
   /** `retry_void`：折讓作廢的工作已停止重試（`POST …/allowances/{id}/retry-void`）。 */
   actions: { void: boolean; resolve_issue: boolean; resolve_void: boolean; retry_void?: boolean };
 }
@@ -2569,4 +2589,379 @@ export interface SettlementSummary {
   unparsable_rows: number;
   previous_upload: { at: string; by_name: string | null } | null;
   results: SettlementResult[];
+}
+
+/* ── 從舊系統搬資料（SP6 Task 7；後端 `modules/migration/router.py`） ─────────────── */
+
+/** 搬遷步驟的狀態：`locked` 是這一步要的模組沒有啟用。 */
+export type MigrationStepStatus = "todo" | "done" | "skipped" | "locked";
+
+/** 一個搬遷步驟還沒過期的匯入批次（`voided`：期初資料已作廢重匯）。 */
+export interface MigrationBatch {
+  id: string;
+  status: "needs_mapping" | "checked" | "committing" | "committed" | "failed" | string;
+  /** 狀態的白話名稱（後端；作廢的批次是「已作廢」）。 */
+  status_label?: string;
+  rows: number;
+  committed_at: string | null;
+  voided: boolean;
+}
+
+export interface MigrationStep {
+  /** 搬遷種類（例如 `migration.item`）；最後兩步是 `reconcile`、`complete`。 */
+  key: string;
+  label: string;
+  /** 精靈順序（"2"、"2a"…；同一個數字是同一步，字母是附屬的種類）。 */
+  order: string;
+  status: MigrationStepStatus;
+  /** 狀態的白話名稱（後端）。 */
+  status_label?: string;
+  batches: MigrationBatch[];
+  skipped: boolean;
+  /** 這一步要啟用的模組與它的名稱（沒有限制時 null）。 */
+  requires_module?: string | null;
+  requires_module_label?: string | null;
+  /** 目前的人能不能做這一步（角色權限）；不能時 `reason` 說明要找誰。 */
+  writable?: boolean;
+  reason?: string | null;
+  /**
+   * 鎖住（`status === "locked"`）時的說明與連結（後端，例如「要先啟用會計模組」與
+   * `{label: "前往啟用模組", to: "/company"}`）。沒給時前端沿用「〈模組名稱〉模組完成後開放」。
+   */
+  locked_reason?: string | null;
+  locked_link?: { label: string; to: string } | null;
+}
+
+/** `GET /api/v1/migration/status` */
+export interface MigrationStatus {
+  opening_date: string;
+  opening_date_locked: boolean;
+  /** 目前的人不能改開帳日時的說明（已有過帳單據、已完成開帳或角色沒有權限）；可以改時 null。 */
+  opening_date_reason?: string | null;
+  opening_status: "not_started" | "in_progress" | "completed" | string;
+  completed_at: string | null;
+  accounting_enabled: boolean;
+  steps: MigrationStep[];
+  /** 開帳日設定的紀錄版本（設定開帳日的 If-Match-Record）。 */
+  row_version: number;
+  /** 開帳狀態的版本（完成與重新開帳的 If-Match-Record）。 */
+  opening_version: number;
+}
+
+/** `GET /api/v1/migration/reconciliation`：金額是整數元，只有 `value_total_minor` 是分。 */
+export interface MigrationReconciliation {
+  controls: { role: string; label: string; detail_total: number; ledger_amount: number; diff: number; ok: boolean }[];
+  debit_total: number;
+  credit_total: number;
+  balanced: boolean;
+  suspense_amount: number;
+  stock_summary: { warehouse_code: string; item_count: number; qty_total: string; value_total_minor: number }[];
+  ar_aging: { bucket: string; label: string; amount: number }[];
+  ap_aging: { bucket: string; label: string; amount: number }[];
+  trial_balance_ok: boolean;
+  blockers: string[];
+  warnings: string[];
+}
+
+// ── SP6 Task 13：上限與唯讀、方案與帳單、匯出包、支援授權 ──
+
+/** 用量提醒（`/api/v1/limits` 的 `warnings`，筆數達上限 80% 以上的集合；`label` 由後端給）。 */
+export interface LimitsWarning {
+  collection: string;
+  label: string;
+  count: number;
+  limit: number;
+}
+
+/** `GET /api/v1/limits`：公司目前的限制；`message` 是後端的白話說明（null 時不顯示）。 */
+export interface LimitsView {
+  write_allowed: boolean;
+  read_only_reason: string | null;
+  message: string | null;
+  days_left: number | null;
+  plan_name: string | null;
+  warnings: LimitsWarning[];
+  seats: { used: number; limit: number | null };
+}
+
+export interface LabelOption {
+  value: string;
+  label: string;
+}
+
+/** 方案（`plans.plan_out`）；價格為整數元，`module_labels` 與 `modules` 同順序。 */
+export interface BillingPlan {
+  code: string;
+  name: string;
+  monthly_price: number;
+  yearly_price: number;
+  extra_seat_monthly_price: number;
+  extra_seat_yearly_price: number;
+  seats: number | null;
+  record_limit: number | null;
+  rate_limit_per_minute: number;
+  modules: string[];
+  module_labels?: string[];
+  api_keys: number | null;
+}
+
+/** 目前的訂閱（`subscription.subscription_out`）；`status_label`、`cycle_label` 由後端給。 */
+export interface BillingSubscription {
+  plan_code: string;
+  cycle: string;
+  cycle_label?: string;
+  extra_seats: number;
+  status: string;
+  status_label?: string;
+  read_only_reason: string | null;
+  trial_ends_at: string | null;
+  current_period_start: string | null;
+  current_period_end: string | null;
+  grace_ends_at: string | null;
+  cancel_requested_at: string | null;
+  read_only_until: string | null;
+  purge_after: string | null;
+  pending_plan_code: string | null;
+  pending_cycle: string | null;
+  pending_extra_seats: number | null;
+  row_version: number;
+  /** 能不能停止訂閱、恢復訂閱（後端依訂閱狀態判斷）。 */
+  can_cancel?: boolean;
+  can_resume?: boolean;
+  /** 到期日（`value` 是 ISO 時刻）與名稱（例如「試用到」「資料保留到」）；沒有日期時 null。 */
+  until?: { label: string; value: string } | null;
+}
+
+export interface UsageRow {
+  collection: string;
+  label: string;
+  count: number;
+  limit: number | null;
+}
+
+/** `GET /api/v1/billing`。 */
+export interface BillingView {
+  subscription: BillingSubscription | null;
+  plan: BillingPlan | null;
+  plans: BillingPlan[];
+  usage: UsageRow[];
+  seats: { used: number; limit: number | null };
+  cycles?: LabelOption[];
+  cancel_explain?: string;
+}
+
+/** `GET /api/v1/billing/bills` 的一筆；`total` 為整數元。 */
+export interface BillingBill {
+  id: string;
+  period_start: string;
+  period_end: string;
+  plan_name: string | null;
+  total: number;
+  status: string;
+  status_label?: string;
+  due_date: string;
+  einvoice_no: string | null;
+  paid_at: string | null;
+}
+
+/** `GET /api/v1/company/exports` 的一筆。 */
+export interface CompanyExport {
+  id: string;
+  status: string;
+  status_label?: string;
+  created_at: string;
+  expires_at: string | null;
+  size_bytes: number | null;
+  error_code: string | null;
+}
+
+/** `GET /api/v1/company/exports`：說明（內容與下載期限，後端給）與匯出包，新的在前。 */
+export interface CompanyExportsView {
+  explain: string;
+  items: CompanyExport[];
+}
+
+export interface SupportHoursOption {
+  value: number;
+  label: string;
+  explain: string;
+}
+
+export interface SupportGrant {
+  id: number;
+  hours: number;
+  operator_name: string | null;
+  starts_at: string;
+  expires_at: string;
+  status: string;
+  status_label: string;
+}
+
+/** `GET /api/v1/company/support-grants`（R-29：說明與時長選項由後端給）。 */
+export interface SupportGrantsView {
+  explain: string;
+  hours_options: SupportHoursOption[];
+  grants: SupportGrant[];
+}
+
+/** `GET /api/v1/support/session`：平台支援人員目前的身分（支援模式以它取代 `/auth/me`）。 */
+export interface SupportSessionInfo {
+  grant_id: number;
+  company_id: string;
+  company_name: string;
+  operator_name: string;
+  expires_at: string;
+  role: string;
+  role_label: string;
+  permissions: string[];
+}
+
+/** `POST /api/v1/support/session/start` 的回應。 */
+export interface SupportSessionStarted {
+  grant_id: number;
+  company_id: string;
+  company_name: string;
+  expires_at: string;
+}
+
+// --- SP6 Task 22：系統授權與診斷包、個資請求、遮罩顯示 ---------------------------------------------
+
+/** `GET /api/v1/license`（自架版）：授權狀態；文字（`message`、`footer`、`state_label`）照登後端。 */
+export interface LicenseView {
+  state: string;
+  state_label: string;
+  licensee_name: string | null;
+  licensee_tax_id: string | null;
+  plan: string | null;
+  expires_at: string | null;
+  updates_until: string | null;
+  days_left: number | null;
+  clock_skew: boolean;
+  message: string;
+  /** 每個畫面頁尾的「授權給：…」；沒有可用的授權時是 null。 */
+  footer: string | null;
+  /** 目前的人看得到到期前的剩餘天數提示（老闆與會計，後端決定）。 */
+  remind?: boolean;
+}
+
+/** `GET /api/v1/ops/diagnostics/preview`：診斷包裡每個檔案與內容摘要。 */
+export interface DiagnosticsPreview {
+  explain: string;
+  files: { name: string; summary: string }[];
+}
+
+/** 個資請求的選項（`GET /api/v1/privacy/options`，R-29：查找方式與請求種類由後端給）。 */
+export interface PrivacyOptions {
+  key_kinds: LabelOption[];
+  request_kinds: LabelOption[];
+  close_statuses: LabelOption[];
+  due_days: number;
+  explain: string;
+  stop_use_explain: string;
+  /** 匯出給當事人之後的說明（含下載代碼的期限，後端給）。 */
+  export_note?: string;
+}
+
+/** `GET /api/v1/privacy/requests` 的一筆；`days_left` 結案後是 null，逾期為負數。 */
+export interface PrivacyRequest {
+  id: number;
+  kind: string;
+  kind_label: string;
+  received_on: string;
+  due_on: string;
+  days_left: number | null;
+  status: string;
+  status_label: string;
+  result_note: string | null;
+  row_version: number;
+}
+
+export interface PrivacyRequestsView {
+  explain: string;
+  items: PrivacyRequest[];
+}
+
+/** 查找到的一筆資料（`display` 含個資，只放在元件的區域狀態）。 */
+export interface PrivacyHit {
+  source: string;
+  label: string;
+  target_table: string;
+  target_id: string;
+  display: string;
+  record_class: string;
+  doc_date: string | null;
+  /** 「更正」連到原紀錄的頁面路徑；沒有可以修改的頁面時是 null。 */
+  link: string | null;
+}
+
+export interface PrivacyRetained {
+  hit: PrivacyHit;
+  clear_after: string;
+  retained_until: string;
+  /** 「依法保留至 2036/12/31」（後端的句子）。 */
+  retained_label: string;
+}
+
+/** `POST /api/v1/privacy/lookup` 的回應。 */
+export interface PrivacyLookup {
+  hits: PrivacyHit[];
+  plan: { erase: PrivacyHit[]; restrict: PrivacyRetained[]; summary: string };
+}
+
+// ── SP6 Task 23：條款與同意、我的邀請、統一編號申請 ──
+
+/**
+ * 條款文件的摘要（`GET /api/v1/legal`、409 的 `detail.documents` 與待同意清單共用）；`label` 是後端的白話名稱，
+ * `scope` 說明在哪裡同意（`account`：註冊；`company`：建立公司），`request_field` 是同意時請求要帶的欄位
+ * （`accept`：註冊的 `{種類: 版本}`；`accept_dpa`：建立公司的版本）。
+ */
+export interface LegalDocBrief {
+  kind: string;
+  label: string;
+  version: number;
+  effective_at: string;
+  scope: "account" | "company";
+  request_field: string;
+}
+
+export type LegalDocSummary = LegalDocBrief;
+
+/** `GET /api/v1/legal/{kind}`：目前生效的版本，內容是 Markdown。 */
+export interface LegalDocument extends LegalDocBrief {
+  content_md: string;
+}
+
+/** `pending_legal` 的一筆：重大變更的差異摘要；個資委託處理條款另帶代表同意的公司。 */
+export interface PendingLegal extends LegalDocBrief {
+  summary: string | null;
+  company_id?: string;
+  company_name?: string;
+}
+
+/** 雲端正式模式的登入與 `/auth/me` 另帶待同意的條款（自架版沒有這個欄位）。 */
+export interface SessionPayload {
+  pending_legal?: PendingLegal[];
+}
+
+/** 寫入的回應：邀請信因收件人這一小時的額度延後寄出時為 true（重送時沒有）。 */
+export interface MutationResult {
+  mail_deferred?: boolean;
+}
+
+/** `GET /api/v1/auth/invitations` 的一筆：寄給目前帳號、尚未接受的邀請。 */
+export interface InboxInvitation {
+  kind: string;
+  id: string;
+  inviter_name: string | null;
+  company_or_firm_name: string;
+  roles: string[];
+  role_labels: string[];
+  expires_at: string;
+}
+
+/** `POST /api/v1/company/tax-id-claims` 的回應（202）：`message` 照登。 */
+export interface TaxIdClaimReceived {
+  id: number;
+  status: string;
+  message: string;
 }

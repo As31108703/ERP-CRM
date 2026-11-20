@@ -1,17 +1,27 @@
 <script setup lang="ts">
-import { computed, watchEffect } from "vue";
+import { computed, watch, watchEffect } from "vue";
 import { useRoute } from "vue-router";
 import { useAuthStore } from "../stores/auth";
+import { useLimitsStore } from "../stores/limits";
 import { usePreferencesStore } from "../stores/preferences";
 import { useWorkspaceStore } from "../stores/workspace";
 import CommandBar from "./CommandBar.vue";
 import GlobalLoadingBar from "./GlobalLoadingBar.vue";
 import GuideBar from "./GuideBar.vue";
 import NavRail from "./NavRail.vue";
+import ReadOnlyBand from "./ReadOnlyBand.vue";
+import SupportBand from "./SupportBand.vue";
+// SP6 Task 22：自架版的授權提示與頁尾
+import LicenseBand from "./LicenseBand.vue";
+import LicenseFooter from "./LicenseFooter.vue";
+import { useLicenseStore } from "../stores/license";
+// SP6 Task 23：重新同意條款（有待同意的條款時先顯示，主內容暫不顯示）
+import LegalAcceptGate from "../modules/legal/LegalAcceptGate.vue";
 
 /**
  * 外殼版面：頂部指令列、左側艦橋導覽軌（760px 以下成為底部列）、主區。
  * 主題試看期間顯示試看列，提醒資料操作已暫停；新手引導模式在主內容上方顯示提示列。
+ * 正式模式在主內容上方顯示支援模式色帶與唯讀／用量提示（`/api/v1/limits`，每次讀到公司資料後重讀）。
  */
 const emit = defineEmits<{ search: []; "quick-create": [] }>();
 
@@ -20,8 +30,33 @@ const prefs = usePreferencesStore();
 const route = useRoute();
 const auth = useAuthStore();
 
-/** 正式模式登入後一律用工作台版面（公司資料由 Task 10 的頁面呈現）。 */
-const appLayout = computed(() => store.hasWorkspace || (auth.isProduction && auth.isAuthenticated));
+/** 正式模式登入後（或平台支援人員檢視中）一律用工作台版面（公司資料由 Task 10 的頁面呈現）。 */
+const appLayout = computed(() => store.hasWorkspace || (auth.isProduction && (auth.isAuthenticated || auth.isSupport)));
+
+// 公司資料（view）每次讀到新的一份就重讀上限與唯讀狀態（寫入後、換公司後都會重讀 view）
+const limits = useLimitsStore();
+watch(
+  () => store.companyView,
+  (view) => {
+    if (!auth.isProduction) return;
+    // 支援模式不讀：色帶由支援色帶取代，而且每次讀取都會在公司的操作紀錄留下一筆支援人員查看
+    if (view && !auth.isSupport) void limits.load();
+    else limits.reset();
+  },
+  { immediate: true },
+);
+
+// SP6 Task 22：自架版同時重讀授權狀態（頁尾的「授權給：…」與授權提示）；雲端版、支援模式不讀
+const license = useLicenseStore();
+const selfHosted = computed(() => auth.isProduction && auth.deployment === "self_hosted" && !auth.isSupport);
+watch(
+  () => [store.companyView, selfHosted.value] as const,
+  ([view, on]) => {
+    if (view && on) void license.load();
+    else license.reset();
+  },
+  { immediate: true },
+);
 
 const preview = computed(() => prefs.previewThemeDef);
 
@@ -52,9 +87,18 @@ watchEffect(() => {
           <button type="button" class="btn btn--primary btn--sm" @click="prefs.applyTheme(preview.id)">套用這個主題</button>
         </span>
       </div>
-      <GuideBar v-if="store.hasWorkspace || auth.isProduction" />
+      <template v-if="auth.isProduction">
+        <SupportBand />
+        <ReadOnlyBand />
+        <LicenseBand v-if="selfHosted" />
+        <!-- 條款閘門（或略過後的提示列）與其他狀態色帶排在一起，在引導列與通知之前 -->
+        <LegalAcceptGate />
+      </template>
+      <!-- 閘門擋住主內容時，引導列的下一步也點不到：一起隱藏 -->
+      <GuideBar v-if="(store.hasWorkspace || auth.isProduction) && !auth.legalBlocking" />
       <div class="shell__notices"><slot name="notices" /></div>
-      <slot />
+      <slot v-if="!auth.legalBlocking" />
+      <LicenseFooter v-if="selfHosted" />
     </main>
   </div>
 </template>

@@ -7,7 +7,7 @@
   `unchanged`（不寫入）；不同 → `new_version`（`version + 1`，`supersedes_id` 指向前一版）。
 - `parse(body)`：HTTP（`payout.ingest`）的 JSON → `PayoutStatementIn`；`validate(stmt)`：欄位檢查
   （422 `payload_invalid`）。
-- 狀態（`states`，依資料即時判斷，撥款資料本身只能新增）：`unconfirmed` 還沒入帳、`confirmed`
+- 狀態（`states`，依資料即時判斷，撥款資料本身只能新增）：`unconfirmed` 待比對、`confirmed`
   已入帳、`needs_redo` 已入帳但有新版本（「撥款待處理」）、`superseded` 已有新版本。
 """
 
@@ -48,7 +48,7 @@ CONFIRMED = "confirmed"
 NEEDS_REDO = "needs_redo"
 SUPERSEDED = "superseded"
 STATUS_LABELS: dict[str, str] = {
-    UNCONFIRMED: "還沒入帳",
+    UNCONFIRMED: "待比對",
     CONFIRMED: "已入帳",
     NEEDS_REDO: "有新版本，要重做入帳",
     SUPERSEDED: "已有新版本",

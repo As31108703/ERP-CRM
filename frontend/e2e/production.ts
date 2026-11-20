@@ -1,7 +1,12 @@
-import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { createHmac, randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { inflateRawSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
-import { expect, type APIRequestContext, type APIResponse, type Page } from "@playwright/test";
+import { expect, type APIRequestContext, type APIResponse, type Download, type Page } from "@playwright/test";
+import { launchTargetProblem } from "./launchGuard";
 
 /**
  * 正式模式端對端測試的共用工具：Mailpit 收信、帳號與公司的 API 準備步驟、統一編號產生。
@@ -217,6 +222,8 @@ export async function registerVerified(api: ProdApi, tag: string, name: string):
     email: account.email,
     password: account.password,
     display_name: account.name,
+    // 平台發布了服務條款與隱私權政策時（子專案 6），註冊要帶同意的版本
+    ...(await legalAccept(api, ["terms", "privacy"], (docs) => ({ accept: docs }))),
   });
   expect(res.status(), `註冊 → ${await res.text()}`).toBe(202);
   const link = await mailLink(api.request, account.email, "verify", before);
@@ -225,9 +232,22 @@ export async function registerVerified(api: ProdApi, tag: string, name: string):
   return account;
 }
 
+/**
+ * 目前生效的條款版本（`GET /api/v1/legal`，公開）：有 `kinds` 中的文件時回傳 `body(版本)` 要加進
+ * 請求的欄位，沒有時回傳空物件（平台還沒發布條款的環境照舊）。
+ */
+async function legalAccept(api: ProdApi, kinds: string[], body: (docs: Record<string, number>) => Record<string, unknown>): Promise<Record<string, unknown>> {
+  const res = await api.get("/api/v1/legal");
+  if (!res.ok()) return {};
+  const { documents } = (await res.json()) as { documents: { kind: string; version: number }[] };
+  const docs = Object.fromEntries(documents.filter((d) => kinds.includes(d.kind)).map((d) => [d.kind, d.version]));
+  return Object.keys(docs).length ? body(docs) : {};
+}
+
 /** 已登入的帳號以 API 建立公司（產業範本預設零售），回傳公司 id（並切到這家公司）。 */
 export async function createCompany(api: ProdApi, name: string, taxId = validTaxId(), industry: "retail" | "manufacturing" = "retail"): Promise<string> {
-  const out = await api.ok<{ company: { id: string } }>("POST", "/api/v1/company", { name, tax_id: taxId, industry });
+  const dpa = await legalAccept(api, ["dpa"], (docs) => ({ accept_dpa: docs.dpa }));
+  const out = await api.ok<{ company: { id: string } }>("POST", "/api/v1/company", { name, tax_id: taxId, industry, ...dpa });
   await api.me();
   return out.company.id;
 }
@@ -247,8 +267,37 @@ export async function inviteAndSignup(
   const link = await mailLink(owner.request, account.email, "accept-invite", before);
   const token = new URL(link, owner.baseURL).hash.replace(/^#token=/, "");
   await staffApi.ok("POST", "/api/v1/company/invitations/signup", { token, password: account.password, display_name: name });
-  await staffApi.me();
+  await acceptPendingLegal(staffApi);
   return account;
+}
+
+/**
+ * 以邀請加入的帳號沒有在註冊時同意條款：已發布條款的環境裡，第一次登入會先看到同意畫面。
+ * 這裡代替使用者同意 `/auth/me` 列出的待同意文件（沒有發布條款時是空的，什麼都不做）。
+ */
+export async function acceptPendingLegal(api: ProdApi): Promise<void> {
+  await api.me();
+  const res = await api.get("/api/v1/auth/me");
+  expect(res.ok(), `GET /auth/me → ${res.status()}`).toBeTruthy();
+  const pending = ((await res.json()) as { pending_legal?: { kind: string; version: number; company_id?: string }[] }).pending_legal ?? [];
+  for (const doc of pending) {
+    await api.ok("POST", "/api/v1/legal/accept", { kind: doc.kind, version: doc.version, ...(doc.company_id ? { company_id: doc.company_id } : {}) });
+  }
+}
+
+/**
+ * 畫面左右可以捲動的距離（px）：同時量整頁（`documentElement`）與主區 `#main`，取較大值。
+ * 外殼的主區自己捲動（`overflow-y: auto` 讓 `overflow-x` 也變成 `auto`），內容太寬時是 `#main`
+ * 左右捲動、整頁的寬度不變，只量整頁會漏掉。
+ */
+export async function horizontalOverflow(page: Page): Promise<number> {
+  return page.evaluate(() => {
+    const doc = document.documentElement;
+    const main = document.getElementById("main");
+    const pageOverflow = doc.scrollWidth - doc.clientWidth;
+    const mainOverflow = main ? main.scrollWidth - main.clientWidth : 0;
+    return Math.max(pageOverflow, mainOverflow);
+  });
 }
 
 /** 以介面登入。 */
@@ -737,4 +786,207 @@ export async function openApi(request: APIRequestContext, baseURL: string, key: 
     headers["Content-Type"] = "application/json";
   }
   return request.fetch(new URL(`/api/open/v1${path}`, baseURL).toString(), { method, headers, data: body === undefined ? undefined : JSON.stringify(body) });
+}
+
+// ── 子專案 6：命令列、測試輔助、平台管理後台、Mailpit 帳單信、壓縮檔 ─────────────────────────
+
+/**
+ * 專用 e2e 環境（`scripts/e2e_launch.sh`）提供的三個值，沒有預設值：
+ * - `E2E_PROD_CLI`：以 e2e 後端的設定執行 `python -m src.cli` 的命令開頭（例如
+ *   `scripts/e2e_launch.sh cli prod`），用來建立第一位平台管理員與 `jobs run-once`；
+ * - `E2E_PROD_TOOL`：測試輔助 `python -m tests.launch.e2e_tool` 的命令開頭（把試用到期日改為昨天）；
+ * - `E2E_PLATFORM_BASE_URL`：平台管理後台的網址（和一般使用者的網域不同，例如
+ *   `http://127.0.0.1:18382`）。
+ */
+export const PROD_CLI = process.env.E2E_PROD_CLI?.trim() ?? "";
+export const PROD_TOOL = process.env.E2E_PROD_TOOL?.trim() ?? "";
+export const PLATFORM_BASE_URL = process.env.E2E_PLATFORM_BASE_URL?.trim().replace(/\/+$/, "") ?? "";
+
+/** 子專案 6 的情境需要的環境變數沒設定或指向平常使用的環境時，回傳略過的原因（檢查在 launchGuard.ts）。 */
+export function launchEnvProblem(): string | null {
+  return launchTargetProblem(process.env);
+}
+
+function runPrefix(prefix: string, args: string[], input?: string): string {
+  // 命令開頭由 e2e 環境給（已加上 shell 引號），參數照原樣傳入
+  const res = spawnSync("bash", ["-c", `${prefix} "$@"`, "e2e", ...args], { input, encoding: "utf-8", timeout: 180_000 });
+  if (res.status !== 0) throw new Error(`${prefix} ${args.join(" ")} 結束碼 ${String(res.status)}：${res.stderr.slice(-2000)}`);
+  return res.stdout;
+}
+
+/** 以 e2e 後端的設定執行命令列工具，回傳標準輸出。 */
+export function prodCli(args: string[], input?: string): string {
+  return runPrefix(PROD_CLI, args, input);
+}
+
+/** 測試輔助（`tests/launch/e2e_tool.py`）。 */
+export function prodTool(args: string[]): string {
+  return runPrefix(PROD_TOOL, args);
+}
+
+/** `jobs run-once --kind <kind>`，回傳執行的筆數（背景工作程序也在跑，可能已經先執行了）。 */
+export function runJobOnce(kind: string): number {
+  const out = prodCli(["jobs", "run-once", "--kind", kind]);
+  const m = /執行了 (\d+) 筆背景工作/.exec(out);
+  return m ? Number(m[1]) : 0;
+}
+
+/** RFC 6238 的 6 位數驗證碼（SHA-1、30 秒）。 */
+export function totpCode(secret: string, step: number): string {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  let bits = "";
+  for (const c of secret.replace(/=+$/, "").toUpperCase()) {
+    const v = alphabet.indexOf(c);
+    if (v < 0) throw new Error("驗證器金鑰不是 base32");
+    bits += v.toString(2).padStart(5, "0");
+  }
+  const key = Buffer.from((bits.match(/.{8}/g) ?? []).map((b) => Number.parseInt(b, 2)));
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(step));
+  const mac = createHmac("sha1", key).update(counter).digest();
+  const offset = mac[mac.length - 1] & 0x0f;
+  const value = (mac.readUInt32BE(offset) & 0x7fffffff) % 1_000_000;
+  return String(value).padStart(6, "0");
+}
+
+export interface PlatformAdmin {
+  email: string;
+  name: string;
+  password: string;
+  secret: string;
+  /** 已用過的最後一個時間步（後端拒絕重複使用同一個驗證碼）。 */
+  lastStep: number;
+}
+
+let admin: PlatformAdmin | null = null;
+
+function adminCachePath(): string {
+  const dir = process.env.E2E_LAUNCH_DIR?.trim() || join(tmpdir(), "erpcrm-launch-e2e");
+  mkdirSync(dir, { recursive: true });
+  return join(dir, "platform-admin.json");
+}
+
+/**
+ * 第一位平台管理員：由命令列建立（`platform-operator create`，密碼從標準輸入），從印出的
+ * otpauth 網址取出驗證器金鑰。同一個資料庫已經有管理員時（同一套環境第二次執行）沿用上次記下的
+ * 帳號（狀態目錄的 platform-admin.json）。
+ */
+export function platformAdmin(): PlatformAdmin {
+  if (admin) return admin;
+  const cache = adminCachePath();
+  const fresh: PlatformAdmin = { email: uniqueEmail("platform-admin"), name: "平台管理員", password: PASSWORD, secret: "", lastStep: 0 };
+  try {
+    const out = prodCli(["platform-operator", "create", "--email", fresh.email, "--name", fresh.name], `${fresh.password}\n`);
+    const uri = /otpauth:\/\/\S+/.exec(out)?.[0];
+    if (!uri) throw new Error("命令列沒有印出兩步驟驗證網址");
+    fresh.secret = new URL(uri).searchParams.get("secret") ?? "";
+    admin = fresh;
+  } catch (err) {
+    if (!String(err).includes("admin_exists")) throw err;
+    admin = JSON.parse(readFileSync(cache, "utf-8")) as PlatformAdmin;
+  }
+  writeFileSync(cache, JSON.stringify(admin), { mode: 0o600 });
+  return admin;
+}
+
+/** 下一個還沒用過的驗證碼（同一個 30 秒內已經用過時等到下一個時間步）。 */
+export async function nextTotp(): Promise<string> {
+  const a = platformAdmin();
+  for (;;) {
+    const step = Math.floor(Date.now() / 30_000);
+    if (step > a.lastStep) {
+      a.lastStep = step;
+      writeFileSync(adminCachePath(), JSON.stringify(a), { mode: 0o600 });
+      return totpCode(a.secret, step);
+    }
+    await new Promise((r) => setTimeout(r, (step + 1) * 30_000 - Date.now() + 200));
+  }
+}
+
+/** 在平台管理後台的網域登入（email、密碼與驗證碼一起送出）；登入後 5 分鐘內的敏感操作不必再驗證。 */
+export async function platformLogin(page: Page): Promise<void> {
+  const a = platformAdmin();
+  await page.goto(`${PLATFORM_BASE_URL}/platform/login`);
+  await expect(page.getByTestId("platform-login")).toBeVisible();
+  await page.getByTestId("platform-login-email").fill(a.email);
+  await page.getByTestId("platform-login-password").fill(a.password);
+  await page.getByTestId("platform-login-totp").fill(await nextTotp());
+  await page.getByTestId("platform-login-submit").click();
+  await expect(page.getByTestId("platform-login")).toHaveCount(0);
+}
+
+/** 以平台後台頁面的工作階段（同一個 context 的 cookie）送出平台 API 的寫入。 */
+export async function platformWrite<T = Record<string, unknown>>(page: Page, method: "POST" | "PATCH", path: string, body: unknown): Promise<T> {
+  const me = await page.request.get(`${PLATFORM_BASE_URL}/api/v1/platform/me`);
+  expect(me.ok(), `GET /platform/me → ${me.status()}`).toBeTruthy();
+  const { csrf } = (await me.json()) as { csrf: string };
+  const res = await page.request.fetch(`${PLATFORM_BASE_URL}${path}`, {
+    method,
+    headers: { Origin: PLATFORM_BASE_URL, "Content-Type": "application/json", "X-CSRF-Token": csrf, "Idempotency-Key": randomUUID() },
+    data: JSON.stringify(body),
+  });
+  expect(res.ok(), `${method} ${path} → ${res.status()} ${await res.text()}`).toBeTruthy();
+  return (await res.json()) as T;
+}
+
+/** 寄給 `email` 的新信中，主旨含 `subject` 的那一封的內文（等最多 30 秒）。 */
+export async function mailText(request: APIRequestContext, email: string, subject: RegExp, before: Set<string>): Promise<string> {
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    for (const m of await mailsTo(request, email)) {
+      if (before.has(m.ID)) continue;
+      const full = (await (await request.get(`${MAILPIT_URL}/api/v1/message/${m.ID}`)).json()) as { Subject: string; Text: string };
+      if (subject.test(full.Subject)) return full.Text;
+    }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  throw new Error(`30 秒內沒有收到寄給 ${email}、主旨符合 ${String(subject)} 的信`);
+}
+
+/**
+ * 讀 zip（下載的範本、匯出包、診斷包）：依中央目錄列出每個檔案並解開（只支援不壓縮與 deflate，
+ * 這些檔案都是 Python zipfile／openpyxl 產生的）。
+ */
+export function unzip(buf: Buffer): Map<string, Buffer> {
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65_557); i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error("不是 zip 檔");
+  const count = buf.readUInt16LE(eocd + 10);
+  let p = buf.readUInt32LE(eocd + 16);
+  const out = new Map<string, Buffer>();
+  for (let n = 0; n < count; n++) {
+    if (buf.readUInt32LE(p) !== 0x02014b50) throw new Error("zip 中央目錄格式不符");
+    const method = buf.readUInt16LE(p + 10);
+    const size = buf.readUInt32LE(p + 20);
+    const nameLen = buf.readUInt16LE(p + 28);
+    const extraLen = buf.readUInt16LE(p + 30);
+    const commentLen = buf.readUInt16LE(p + 32);
+    const local = buf.readUInt32LE(p + 42);
+    const name = buf.subarray(p + 46, p + 46 + nameLen).toString("utf-8");
+    const start = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
+    const raw = buf.subarray(start, start + size);
+    out.set(name, method === 8 ? inflateRawSync(raw) : Buffer.from(raw));
+    p += 46 + nameLen + extraLen + commentLen;
+  }
+  return out;
+}
+
+/** 下載的檔案內容。 */
+export async function downloaded(download: Download): Promise<Buffer> {
+  const path = await download.path();
+  if (!path) throw new Error(`下載失敗：${String(await download.failure())}`);
+  return readFileSync(path);
+}
+
+/** xlsx 的工作表名稱（依活頁簿順序）與隱藏的工作表。 */
+export function xlsxSheets(buf: Buffer): { names: string[]; hidden: string[] } {
+  const xml = unzip(buf).get("xl/workbook.xml")?.toString("utf-8") ?? "";
+  const sheets = [...xml.matchAll(/<sheet\b([^>]*)\/?>/g)].map((m) => m[1]);
+  const attr = (s: string, a: string): string => new RegExp(`${a}="([^"]*)"`).exec(s)?.[1] ?? "";
+  return { names: sheets.map((s) => attr(s, "name")), hidden: sheets.filter((s) => attr(s, "state") === "hidden").map((s) => attr(s, "name")) };
 }

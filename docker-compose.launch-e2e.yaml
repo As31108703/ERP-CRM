@@ -1,0 +1,21 @@
+# 子專案 6 端對端測試（production-launch.spec.ts、selfhosted.spec.ts）專用的 Mailpit。獨立的 compose
+# project，不是覆寫檔（沿用電子發票與通路替身的做法）：
+#
+#   docker compose -f docker-compose.launch-e2e.yaml up -d
+#   docker compose -f docker-compose.launch-e2e.yaml down      # 用完就停（沒有 volume）
+#
+# - 有自己的 project 名稱（下方 `name:`），只有 mailpit 一個服務，不會碰到 erp-crm 這個 project 的
+#   db、backend、worker、frontend 或 mailpit（8025），也不會改它們的設定。
+# - 只綁本機：網頁介面與 API 127.0.0.1:18325、SMTP 127.0.0.1:18326（固定，與 scripts/e2e_launch.sh
+#   的 MAILPIT_PORT、SMTP_PORT 相同；要改時兩邊一起改）。信件只在記憶體，重新啟動就清空。不設定重新啟動。
+# - 端對端的後端、背景工作程序與前端跑在主機上、連全新的資料庫，由 `scripts/e2e_launch.sh` 啟動
+#   （它也會啟動這個檔案）。絕對不要把你平常使用的 docker compose 環境改連這裡。
+
+name: erpcrm-launch-e2e
+
+services:
+  mailpit:
+    image: axllent/mailpit:v1.21.8
+    ports:
+      - 127.0.0.1:18325:8025
+      - 127.0.0.1:18326:1025

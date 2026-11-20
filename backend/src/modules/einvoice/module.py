@@ -23,6 +23,7 @@
 只做登記；除了子專案 3 公開的登記處（裁定 R-27），不 import 子專案 2 以外的業務模組。
 """
 
+import uuid
 from datetime import datetime
 from typing import Any
 
@@ -33,6 +34,7 @@ from src.modules.einvoice import attention, external
 from src.modules.einvoice import jobs as _jobs  # noqa: F401  (登記背景工作與系統命令)
 from src.modules.einvoice.entity import (
     CARRIER_POLICY_VENDOR,
+    LIVE,
     NOT_CONFIGURED,
     PROVIDER_ECPAY,
     EinvoiceSettingRow,
@@ -68,7 +70,15 @@ def _restore(_db: Session, _workspace_id: str, _data: dict[str, Any]) -> None:
 
 
 registry.register_production(
-    ModuleSpec(MODULE, _snapshot, _restore, invariants=(), production_ready=True)
+    ModuleSpec(
+        MODULE,
+        _snapshot,
+        _restore,
+        invariants=(),
+        production_ready=True,
+        label="電子發票",
+        description="透過加值中心開立、作廢與折讓電子發票，出貨時自動開立。",
+    )
 )
 
 
@@ -95,6 +105,29 @@ def _on_company_created(db: Session, company: WorkspaceRow, now: datetime) -> No
 
 
 hooks.register(HOOK_NAME, _on_company_created)
+
+# 電子發票設定精靈的頁面（前端路由 `/erp/einvoice/setup`）
+SETUP_PATH = "/erp/einvoice/setup"
+
+
+def _on_enabled(db: Session, company: WorkspaceRow, now: datetime) -> None:
+    """建立公司之後才啟用電子發票：補上設定（已有時不重寫）。"""
+    if db.get(EinvoiceSettingRow, company.id) is None:
+        create_setting(db, company, now)
+
+
+def _enable_setup(db: Session, company_id: uuid.UUID) -> dict[str, str] | None:
+    setting = db.get(EinvoiceSettingRow, company_id)
+    if setting is not None and setting.status == LIVE:
+        return None
+    return {
+        "label": "完成電子發票設定",
+        "to": SETUP_PATH,
+        "explanation": "填寫賣方資料、加值中心金鑰與字軌並試開成功後，才能開立電子發票",
+    }
+
+
+hooks.register_enable(MODULE, hooks.EnableSpec(apply=_on_enabled, setup=_enable_setup))
 
 audit.register_target("einvoice", "電子發票")
 audit.register_target("einvoice_allowance", "折讓單")

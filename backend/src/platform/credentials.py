@@ -111,6 +111,16 @@ def _bind(company_id: uuid.UUID, credential_id: uuid.UUID, kind: str, ref: str) 
     return json.dumps([str(company_id), str(credential_id), kind, ref], ensure_ascii=False)
 
 
+secretbox.register_column(
+    secretbox.EncryptedColumn(
+        table="integration_credential",
+        column="ciphertext",
+        purpose=CREDENTIAL_PURPOSE,
+        bind=lambda row: _bind(row["company_id"], row["id"], row["kind"], row["ref"]),
+    )
+)
+
+
 def _find(
     db: Session, company_id: uuid.UUID, kind: str, ref: str, *, lock: bool = False
 ) -> IntegrationCredentialRow | None:

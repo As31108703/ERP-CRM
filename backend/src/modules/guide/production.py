@@ -5,6 +5,7 @@
   商品（型別與是否封存）、BOM（狀態），以及登記過的單據（`docs.doc_tables()`，帶 `status` 與
   是否已生效 `active`）；出貨單所屬的訂單、完工入庫單所屬的工單一併查出（`order_id`、
   `work_order_id`），判定「訂單全部出貨」「工單已完工」；進貨單另帶明細的商品型別（`item_types`）；
+- 「從舊系統搬資料」只看目前的開帳狀態（`opening_completed`，`migration.state`）；
 - 會計的兩個設定步驟只看目前狀態（`_facts`）：有沒有未封存的銀行帳戶（`acc_bank_open`）、
   期初餘額的狀態（`acc_opening`：已過帳、沒有期初餘額或草稿，沖回後就不算完成）；
 - 電子發票的「開通電子發票」流程五步也只看目前狀態（`einv_steps`：設定精靈各步驟是否完成，
@@ -44,6 +45,8 @@ from src.modules.guide.flows import (
     PRODUCTION_SETUP_STEPS,
     PRODUCTION_SETUP_VARIANTS,
 )
+from src.modules.migration import state as migration_state
+from src.modules.migration.kinds import MODULE as MIGRATION_MODULE
 from src.platform.context import HistoryRow, WorkspaceRow
 from src.platform.events import TAIPEI
 
@@ -162,8 +165,11 @@ def _records(
 
 def _facts(db: Session, workspace: WorkspaceRow) -> dict[str, Any]:
     """完成條件要看的目前狀態（不是 history 指到的某一筆紀錄）：有沒有未封存的銀行帳戶、
-    期初餘額的狀態、電子發票設定精靈各步驟是否完成，以及通路帳號與平台訂單是否存在。"""
-    facts: dict[str, Any] = {}
+    期初餘額的狀態、電子發票設定精靈各步驟是否完成、通路帳號與平台訂單是否存在，以及是否已
+    完成開帳。"""
+    facts: dict[str, Any] = {
+        "opening_completed": migration_state.opening_completed(db, workspace.id)
+    }
     if EINVOICE_MODULE in workspace.modules:
         facts["einv_steps"] = einvoice_settings.setup_progress(db, workspace.id, clock.utcnow())
     if CHANNELS_MODULE in workspace.modules:
@@ -246,7 +252,9 @@ def view(db: Session, workspace: WorkspaceRow) -> dict[str, Any]:
         state,
         records,
         history,
-        (COMPANY_MODULE,),
+        # 平台功能（沒有 ModuleSpec、不在 workspace.modules）的步驟一律出現；其他步驟看公司目前
+        # 啟用的模組（`workspace.modules`），之後新增模組的公司照樣即時反映
+        (COMPANY_MODULE, MIGRATION_MODULE),
         _facts(db, workspace) if guided else None,
     )
     out["cost_close_hint"] = cost_close_hint(db, workspace)

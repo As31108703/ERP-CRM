@@ -125,11 +125,6 @@ def opening_locked(row: AccPeriodRow, opening: date) -> str:
     王小明，12/05）。開帳傳票要記在開帳日 2026/11/1，請先請他重新開啟 11 月」。"""
     month = month_label(row.period)
     return (
-        f"{month}已經結帳{_who(row)}。開帳傳票要記在開帳日 {slash_date(opening)}，"
+        f"{month}已經結帳{_who(row)}。開帳傳票要記在開帳日 {clock.slash_date(opening)}，"
         f"請先請他重新開啟 {month}；之後的月份要更正期初餘額，請用一般傳票調整"
     )
-
-
-def slash_date(d: date) -> str:
-    """白話日期：`2026/11/5`。"""
-    return f"{d.year}/{d.month}/{d.day}"

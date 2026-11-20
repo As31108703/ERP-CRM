@@ -19,6 +19,8 @@ from typing import Any
 from src.core.money import check_int
 from src.core.problem import Problem, ensure
 from src.modules.crm.entity import CrmRecordRow
+from src.modules.crm.personal import TABLE
+from src.modules.privacy import mask
 from src.platform.context import CommandContext
 from src.platform.records import (
     LOST,
@@ -180,6 +182,14 @@ def generic_create(ctx: CommandContext, collection: str, payload: dict[str, Any]
     return str(row.id)
 
 
+def new_record(ctx: CommandContext, collection: str, payload: dict[str, Any]) -> CrmRecordRow:
+    """通用集合的建立（欄位檢查同 `generic_create`），**不**呼叫建立掛鉤：呼叫端在同一個交易
+    自己建立掛鉤原本會建立的資料（例如 `parties.create_customer` 帶指定編號的交易資料）。"""
+    if collection not in RECORD_COLLECTIONS:
+        raise ValueError(f"未知的通用紀錄集合：{collection}")
+    return _new_row(ctx, collection, payload)
+
+
 def create_production_record(
     ctx: CommandContext, collection: str, payload: dict[str, Any]
 ) -> CrmRecordRow:
@@ -215,6 +225,8 @@ def generic_update(
     if row.archived_at is not None:
         raise _archived()
     before = row.customer_id
+    # 業務、倉管看到的是遮罩值（子專案 6 Task 20）：原樣存回時不改
+    payload = mask.keep_unmasked(payload, TABLE, row)
     _apply(row, payload)
     _check_customer_active(ctx, row, before)
     row.row_version += 1

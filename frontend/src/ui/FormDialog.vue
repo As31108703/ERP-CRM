@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive, watch } from "vue";
+import { useWriteGuard } from "../lib/writeGuard";
 import Dialog from "./Dialog.vue";
 
 export interface FormField {
@@ -17,6 +18,8 @@ export interface FormField {
 
 /**
  * 一般表單對話框。`blocked` 有值時（例如外觀試看中、上次操作未確認）停用送出並顯示原因。
+ * 唯讀期間與支援模式（`useWriteGuard`）也停用送出，原因照登後端的唯讀訊息並放在按鈕的 `title`；
+ * 唯讀期間仍可執行的表單（方案、匯出、支援授權等）傳 `allowedWhenReadOnly`。
  * 送出時 emit 欄位值（number 欄位轉成數字，空字串保留給呼叫端決定）。
  * `error` 顯示本地驗證或伺服器錯誤；沒有欄位時顯示「確認執行此模擬操作？」。
  */
@@ -30,8 +33,9 @@ const props = withDefaults(
     busy?: boolean;
     blocked?: string;
     error?: string;
+    allowedWhenReadOnly?: boolean;
   }>(),
-  { initial: () => ({}), submitLabel: "送出", busy: false, blocked: "", error: "" },
+  { initial: () => ({}), submitLabel: "送出", busy: false, blocked: "", error: "", allowedWhenReadOnly: false },
 );
 const emit = defineEmits<{ submit: [values: Record<string, string | number>]; close: [] }>();
 
@@ -50,7 +54,10 @@ watch(
   { immediate: true },
 );
 
-const disabled = computed(() => props.busy || Boolean(props.blocked));
+const guard = useWriteGuard({ allowedWhenReadOnly: () => props.allowedWhenReadOnly });
+const disabled = computed(() => props.busy || Boolean(props.blocked) || guard.disabled.value);
+/** 畫面上的停用說明：呼叫端的原因優先，其次是唯讀或支援模式。 */
+const blockedText = computed(() => props.blocked || guard.reason.value || "");
 
 function submit(): void {
   if (disabled.value) return;
@@ -66,7 +73,7 @@ function submit(): void {
 <template>
   <Dialog :open="open" :title="title" @close="emit('close')">
     <form :id="formId" class="fdlg" novalidate @submit.prevent="submit">
-      <p v-if="blocked" class="fdlg__blocked" role="alert">{{ blocked }}</p>
+      <p v-if="blockedText" class="fdlg__blocked" role="alert" data-testid="form-blocked">{{ blockedText }}</p>
       <p v-if="fields.length === 0" class="fdlg__confirm">確認執行此模擬操作？</p>
       <label v-for="f in fields" :key="f.name" class="field">
         <span class="field__label">{{ f.label }}<span v-if="f.required" class="field__req" aria-hidden="true"> *</span></span>
@@ -95,7 +102,7 @@ function submit(): void {
     </form>
     <template #footer>
       <button type="button" class="btn btn--ghost" @click="emit('close')">取消</button>
-      <button type="submit" class="btn btn--primary" :form="formId" :disabled="disabled">
+      <button type="submit" class="btn btn--primary" :form="formId" :disabled="disabled" :title="guard.reason.value ?? undefined">
         {{ busy ? "處理中…" : submitLabel }}
       </button>
     </template>

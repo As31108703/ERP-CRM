@@ -597,6 +597,15 @@ describe("production guide", () => {
     expect(hint.get("[data-testid=cost-close-link]").attributes("href")).toBe("/erp/costing/close");
   });
 
+  it("production migration step links to the migration wizard", async () => {
+    // SP6：引導的「從舊系統搬資料」步驟（後端 kind `erp-migration`）連到 /erp/migration
+    const { wrapper } = await mountProduction(ProductionHomePage, "/overview");
+    const g = retailGuide();
+    useGuideStore().guide = { ...g, steps: [g.steps[0], step("migration", "setup", "migration", "erp-migration", false), ...g.steps.slice(1)] };
+    await flush();
+    expect(wrapper.get("[data-testid=guide-step-migration] [data-testid=guide-step-link]").attributes("href")).toBe("/erp/migration");
+  });
+
   it("production guide bar on the step page offers the sample file", async () => {
     const { wrapper, fetchMock } = await mountProduction(GuideBar, "/erp/retail/store-sales/import");
     expect(wrapper.get("[data-testid=guide-bar]").text()).toContain("第 2 步／共 2 步：步驟標題-store-sale");

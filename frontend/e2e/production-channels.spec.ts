@@ -1,5 +1,6 @@
 import { expect, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import {
+  horizontalOverflow,
   apiGet,
   channelFixture,
   channelOrders,
@@ -282,20 +283,20 @@ test("channels › cvs batch and status push", async ({ request }) => {
   await expect(page.getByTestId("cvs-print-error")).toHaveCount(0);
   await label.close();
 
-  // 替身送「已取貨」（2067）：訂單時間軸出現已送達，官網收到 order.shipped 與 order.delivered
+  // 替身送「已取貨」（2067）：訂單時間軸出現已取貨，官網收到 order.shipped 與 order.delivered
   await logisticsNotify(request, "2067");
   let delivered = "";
   await expect
     .poll(async () => {
       for (const r of rows) {
         const detail = await apiGet<{ timeline: { text: string }[] }>(w.owner.api, `/api/v1/channels/orders/${r.id}`, w.company);
-        if (detail.timeline.some((t) => t.text.includes("已送達"))) delivered = r.id;
+        if (detail.timeline.some((t) => t.text.includes("已取貨"))) delivered = r.id;
       }
       return delivered;
     }, { timeout: 60_000 })
     .not.toBe("");
   await open(page, `/erp/channels/orders/${delivered}`, "page-channel-order");
-  await expect(page.getByTestId("order-timeline")).toContainText("已送達");
+  await expect(page.getByTestId("order-timeline")).toContainText("已取貨");
   if (!w.webhookStub) return;
   const external = rows.find((r) => r.id === delivered)!.external_order_id;
   const shipped = await expectStubEvent(request, w.hookPath, "order.shipped", (e) => e.data?.order?.external_order_id === external);
@@ -340,7 +341,7 @@ test("channels › hct tracking file and scan on mobile", async ({ request }) =>
   await page.getByTestId("scan-tracking").fill("6800000002");
   await page.getByTestId("scan-tracking").press("Enter");
   await expect(page.getByTestId("scan-ok")).toBeVisible({ timeout: 30_000 });
-  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  const overflow = await horizontalOverflow(page);
   expect(overflow).toBeLessThanOrEqual(0);
   await expect.poll(async () => (await channelOrder(ids[1])).status, { timeout: 60_000 }).toBe("shipped");
   await page.setViewportSize({ width: 1280, height: 720 });
@@ -366,10 +367,10 @@ test("channels › shopee payout into accounting", async ({ browser }) => {
   await expect(statements).toContainText("23,791");
   await page.getByTestId("payout-confirm").click();
   await expect(page.getByTestId("payout-preview-results")).toBeVisible({ timeout: 60_000 });
-  // 清單出現兩筆還沒入帳（待比對）的撥款
+  // 清單出現兩筆待比對的撥款
   await open(page, "/erp/accounting/payouts", "page-payouts");
   await expect(page.getByTestId("payouts-list").locator("[data-testid^=payout-row-]")).toHaveCount(2);
-  await expect(page.getByTestId("payouts-list")).toContainText("還沒入帳");
+  await expect(page.getByTestId("payouts-list")).toContainText("待比對");
   await context.close();
 });
 

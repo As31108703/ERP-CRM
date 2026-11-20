@@ -9,8 +9,16 @@
 
 - `RULES`：有傳票的事件型別 → 規則（`cost.period_closed` 是 `cost_rules.cost_period_closed`）；
 - `HANDLED`：沒有傳票、由 `engine.register_after` 的處理完成的事件型別（記為 `handled`）；
-- 其他所有型別（`invoice.*`、`allowance.*`、`channel_order.*`、`arap.*`、`sales.order_voided`、
-  `inventory.*`、不認得的型別）記為 `skipped`；
+- 電子發票（使用者決定 2026-11-20：手動開立的發票要有傳票）：`invoice.issued` 與
+  `allowance.issued` 只在**手動開立**的發票（`einvoice.source_kind = "manual"`，含它的註銷重開）
+  入帳，其他發票的收入已在出貨、門市銷售或通路單據過帳時入帳，規則拋 `NotPosted`（記為
+  `skipped`）。對方科目是應收帳款，往來對象是統編與買方統編相同的客戶（`names.extra` 以客戶的
+  統編這個權威鍵查，不比對名稱）；找不到客戶時 422 `invoice_customer_missing`（入帳待處理：新增
+  客戶後重新入帳，或手動完成）。`invoice.voided`、`invoice.cancelled`、`allowance.voided` 沒有
+  `reverses_event_id`，由 `REVERSAL_OF` 指出要沖回的原事件型別（同一張發票或折讓單的開立事件），
+  engine 照反向事件沖回；原事件沒有傳票時記為 `skipped`；
+- 其他所有型別（`channel_order.*`、`arap.*`、`sales.order_voided`、`inventory.*`、不認得的型別）
+  記為 `skipped`；
 - `EVENT_LABELS`：事件型別的白話名稱（入帳待處理的 `event_type_label`）。
 """
 
@@ -38,6 +46,15 @@ DEPOSIT_INVOICED = "sales.deposit_invoiced"
 DEPOSIT_VOIDED = "sales.deposit_invoice_voided"
 COST_CLOSED = "cost.period_closed"
 COST_REOPENED = "cost.period_reopened"
+# 電子發票的事件（子專案 4 `einvoice.events`；這裡只用型別字串，不 import 電子發票模組）
+INVOICE_ISSUED = "invoice.issued"
+INVOICE_VOIDED = "invoice.voided"
+INVOICE_CANCELLED = "invoice.cancelled"
+ALLOWANCE_ISSUED = "allowance.issued"
+ALLOWANCE_VOIDED = "allowance.voided"
+INVOICE_DOC_KIND = "einvoice"
+MANUAL_SOURCE = "manual"
+INVOICE_CUSTOMER_MISSING = "invoice_customer_missing"
 
 # 事件型別的白話名稱（入帳待處理的 `event_type_label`；沒有名稱時為 None）
 EVENT_LABELS: dict[str, str] = {
@@ -52,7 +69,22 @@ EVENT_LABELS: dict[str, str] = {
     DEPOSIT_VOIDED: "訂金發票作廢",
     COST_CLOSED: "月底成本結算",
     COST_REOPENED: "重新開啟成本結算",
+    INVOICE_ISSUED: "手動開立發票",
+    INVOICE_VOIDED: "發票作廢",
+    INVOICE_CANCELLED: "發票註銷重開",
+    ALLOWANCE_ISSUED: "發票折讓",
+    ALLOWANCE_VOIDED: "折讓作廢",
 }
+
+# 沒有 `reverses_event_id`、但語意是沖回某一筆開立事件的型別 → 原事件的型別（同一張單據
+# `doc_kind`／`doc_id` 最近一筆）。電子發票的作廢、註銷與折讓作廢事件不帶原事件 id。
+REVERSAL_OF: dict[str, str] = {
+    INVOICE_VOIDED: INVOICE_ISSUED,
+    INVOICE_CANCELLED: INVOICE_ISSUED,
+    ALLOWANCE_VOIDED: ALLOWANCE_ISSUED,
+}
+# 規則需要發票資料（來源、買方客戶）的事件型別（`names.extra` 依 payload 的 `invoice_id` 查）
+INVOICE_EVENTS = frozenset({INVOICE_ISSUED, ALLOWANCE_ISSUED})
 
 HANDLED = frozenset({SUPPLIER_INVOICE})
 
@@ -123,6 +155,17 @@ class RuleOutput:
 
 
 Rule = Callable[[RuleInput], RuleOutput]
+
+
+class NotPosted(Exception):  # noqa: N818  （不是錯誤：這筆事件不需要傳票）
+    """規則判斷這筆事件不需要傳票（例如不是手動開立的發票）：engine 記為 `skipped`，
+    `message` 是入帳紀錄的白話說明。"""
+
+    def __init__(self, message: str, code: str | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        # 入帳紀錄的代碼（例如 `invoice_skipped`：原發票沒有傳票，開帳日改早時要重新處理）
+        self.code = code
 
 
 # --- 共用 -------------------------------------------------------------------------------------
@@ -561,6 +604,127 @@ def deposit_invoiced(inp: RuleInput) -> RuleOutput:
     return RuleOutput(out.lines, summary, inp.occurred_on)
 
 
+# --- 電子發票（手動開立） -----------------------------------------------------------------
+
+NOT_MANUAL = "這張發票的銷貨收入已在出貨、門市銷售或通路單據過帳時入帳，不需要另外入帳"
+
+
+def _require_manual(inp: RuleInput) -> None:
+    if inp.extra.get("invoice_source_kind") != MANUAL_SOURCE:
+        raise NotPosted(NOT_MANUAL)
+
+
+def _invoice_customer(inp: RuleInput, number: str | None, *, refund: bool = False) -> Party:
+    """發票買方的客戶（`names.extra` 以買方統編查到的客戶）；找不到時 422
+    `invoice_customer_missing`（手動完成時不帶往來對象，由使用者補）。"""
+    customer = _uuid(inp.extra.get("customer_id"))
+    if customer is not None:
+        return ("customer", customer)
+    if is_partial(inp):
+        return None
+    no = f" {number}" if number else ""
+    if inp.extra.get("buyer_has_tax_id"):
+        message = (
+            f"發票{no}的買方統編還不是任何客戶的統編，系統不知道這筆應收帳款要記在哪位客戶。"
+            "請到客戶資料新增這個統編的客戶後按「重新入帳」，或按「手動完成這張傳票」自己選擇"
+            "往來對象"
+        )
+    elif refund:
+        message = (
+            f"發票{no}開給消費者（沒有買方統編），系統不知道這筆折讓的錢是怎麼退的。請按「手動完成"
+            "這張傳票」，把應收帳款那一列改成實際退款的科目（例如現金或銀行存款）"
+        )
+    else:
+        message = (
+            f"發票{no}開給消費者（沒有買方統編），系統不知道這筆錢是怎麼收的。請按「手動完成這張"
+            "傳票」，把應收帳款那一列改成實際收款的科目（例如現金或銀行存款）"
+        )
+    raise Problem(422, INVOICE_CUSTOMER_MISSING, message)
+
+
+def _invoice_who(inp: RuleInput) -> str:
+    name = inp.extra.get("customer_name")
+    return name if isinstance(name, str) and name else "買方"
+
+
+INVOICE_NOT_POSTED = "invoice_not_posted"
+ALLOWANCE_INVOICE_SKIPPED = (
+    "原發票沒有傳票（開帳日之前開立，或在發票入帳功能之前開立，金額在期初餘額或當時的帳上），"
+    "折讓不自動入帳；需要時請以調整傳票處理"
+)
+
+
+def _require_invoice_posted(inp: RuleInput, number: str | None) -> None:
+    """折讓只在原發票的開立事件已入帳時入帳：原發票不需要入帳（開帳日之前、功能上線前）時
+    `NotPosted`；原發票還在入帳待處理時 409 `invoice_not_posted`（先處理原發票再重新入帳）。
+    手動完成（partial）時不檢查。"""
+    if is_partial(inp):
+        return
+    status = inp.extra.get("invoice_posting")
+    if status == "posted":
+        return
+    if status in ("skipped", "handled", None):
+        raise NotPosted(ALLOWANCE_INVOICE_SKIPPED, "invoice_skipped")
+    no = f" {number}" if number else ""
+    raise Problem(
+        409,
+        INVOICE_NOT_POSTED,
+        f"原發票{no}還沒有傳票（在入帳待處理），請先處理原發票，再按「重新入帳」",
+    )
+
+
+def manual_invoice(inp: RuleInput) -> RuleOutput:
+    """手動開立的發票：借應收帳款（客戶）總額，貸銷貨收入未稅額、銷項稅額。"""
+    _require_manual(inp)
+    p = inp.payload
+    net = _key(inp, p, "net", "銷售額")
+    tax = _key(inp, p, "tax", "稅額")
+    total = _key(inp, p, "total_amount", "發票總額")
+    _require(inp, net + tax == total, "銷售額加稅額不等於發票總額")
+    number = _text(p.get("number"))
+    customer = _invoice_customer(inp, number)
+    issued_on = _date(p.get("issued_on")) or inp.occurred_on
+    out = _Lines(inp)
+    out.dr(
+        "ar",
+        total,
+        party=customer,
+        due_date=due_from_terms(issued_on, inp.extra.get("customer_terms")),
+        invoice_no=number,
+    )
+    out.cr("sales_revenue", net)
+    out.cr("output_vat", tax, invoice_no=number)
+    summary = (
+        f"手動開立發票 {number or ''} 給{_invoice_who(inp)}：應收 {yuan(total)} 元，"
+        f"其中銷貨收入 {yuan(net)} 元、銷項稅額 {yuan(tax)} 元"
+    )
+    return RuleOutput(out.lines, summary, inp.occurred_on)
+
+
+def manual_allowance(inp: RuleInput) -> RuleOutput:
+    """手動開立的發票開出折讓：借銷貨折讓未稅額、銷項稅額，貸應收帳款（與那張發票的應收沖帳）。"""
+    _require_manual(inp)
+    p = inp.payload
+    number = _text(p.get("invoice_number"))
+    _require_invoice_posted(inp, number)
+    net = _key(inp, p, "amount", "折讓金額")
+    tax = _key(inp, p, "tax_amount", "折讓稅額")
+    customer = _invoice_customer(inp, number, refund=True)
+    out = _Lines(inp)
+    out.dr("sales_allowance", net)
+    out.dr("output_vat", tax, invoice_no=number)
+    out.cr("ar", net + tax, party=customer, invoice_no=number)
+    matches: list[AutoMatch] = []
+    invoice_id = _uuid(p.get("invoice_id"))
+    if customer is not None and invoice_id is not None:
+        matches.append(AutoMatch("ar", customer[0], customer[1], INVOICE_DOC_KIND, invoice_id))
+    summary = (
+        f"發票 {number or ''} 折讓 {inp.doc_no or ''}（{_invoice_who(inp)}）：應收減少 "
+        f"{yuan(net + tax)} 元，其中銷貨折讓 {yuan(net)} 元、銷項稅額 {yuan(tax)} 元"
+    )
+    return RuleOutput(out.lines, summary, inp.occurred_on, auto_match=matches)
+
+
 def _cost_period_closed(inp: RuleInput) -> RuleOutput:
     # cost_rules 使用本檔的型別，在呼叫時才載入（避免循環 import）
     from src.modules.erp.accounting.posting import cost_rules
@@ -577,6 +741,8 @@ RULES: dict[str, Rule] = {
     STORE_SALE: store_sale,
     DEPOSIT_INVOICED: deposit_invoiced,
     COST_CLOSED: _cost_period_closed,
+    INVOICE_ISSUED: manual_invoice,
+    ALLOWANCE_ISSUED: manual_allowance,
 }
 
 

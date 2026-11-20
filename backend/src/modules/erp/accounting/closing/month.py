@@ -284,7 +284,10 @@ def _documents(db: Session, company_id: uuid.UUID, period: str) -> StepView:
         required=True,
         summaries={
             BLOCKED: "還有單據或傳票沒處理完，處理後才能結帳",
-            WARN: "還有業務單據草稿，勾選「日後處理」後可以結帳",
+            # 只有不擋結帳的提醒（例如開帳日之前的原單據要以調整傳票處理）、沒有業務草稿時改用下一句
+            WARN: "還有業務單據草稿，勾選「日後處理」後可以結帳"
+            if found.drafts
+            else "有需要留意的提醒，不影響結帳",
             DONE: "單據都已入帳，也沒有傳票草稿",
         },
     )

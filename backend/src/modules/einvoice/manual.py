@@ -13,7 +13,8 @@
   加值中心開出，例如 `duplicate_number`：原樣改回 `queued`，下一次先查詢，修正回合 1 I-1）。
   其他 409 `invoice_status`。
   `send_generation + 1` 後排入（舊世代還在退避的工作在開始段直接結束）；`needs_query` 不動，
-  上一次可能已經開出時仍會先查詢。
+  上一次可能已經開出時仍會先查詢。上一次的錯誤（`last_error_code/message`）清掉，所以排入後到
+  工作執行前不能再按（也不在需要處理清單）。
 - `fix_rejected(ctx, inv, body)`（`einvoice.fix_rejected`「修正被退回的發票」）：只限 `rejected`，
   否則 409 `invoice_status`；`needs_query`（可能已開出）時不能改欄位（409 `invoice_not_fixable`），
   空的 body 等同重新送出；通路彙總發票不能拿掉統編（422 `draft_buyer_required`）；交付方式依發票
@@ -29,6 +30,7 @@ from typing import Any
 
 from sqlmodel import select
 
+from src.core import clock
 from src.core.problem import Problem
 from src.core.tax import TaxType
 from src.modules.einvoice import issuing
@@ -90,7 +92,9 @@ FIX_KEYS = frozenset(
 NOT_FIXABLE = frozenset({"negative_lines", "mixed_zero_rated"})
 ZERO_REASONS = tuple(f"7{n}" for n in range(1, 10))
 CLEARANCE_MARKS = ("1", "2")
+ACCOUNTING = "accounting"
 MSG_NOT_LIVE = "電子發票還沒啟用，請先完成『電子發票設定』"
+RETRY_ACTION = "einvoice.retry"
 MSG_RETRY = "只有等待重新送出、而且送出失敗過的發票可以重新送出"
 MSG_FIX = "只有被退回的發票可以修正"
 MSG_NOT_FIXABLE = "這張發票的問題在來源單據的金額，請回到來源單據修改"
@@ -126,6 +130,23 @@ def _carrier_type(body: dict[str, Any]) -> str | None:
     return value
 
 
+# 金鑰輪換（`rotate-secret`）：發票的載具號碼，以及註銷重開的更正內容（`corrections`）裡的
+# 載具號碼；已送出的發票與作廢紀錄在 `erpcrm.rotate_secret` 下只放行這個值改變（migration 000511）
+secretbox.register_column(
+    secretbox.EncryptedColumn(
+        table="einvoice", column="carrier_id_enc", purpose=secretbox.CARRIER_ID
+    )
+)
+secretbox.register_column(
+    secretbox.EncryptedColumn(
+        table="einvoice_void",
+        column="corrections",
+        purpose=secretbox.CARRIER_ID,
+        json_key="carrier_id_enc",
+    )
+)
+
+
 def _carrier_enc(ctx: CommandContext, body: dict[str, Any]) -> str | None:
     plain = _text(body, "carrier_id", "載具號碼", CARRIER_ID_MAX)
     return secretbox.encrypt_text(ctx.settings, secretbox.CARRIER_ID, plain) if plain else None
@@ -143,6 +164,23 @@ def invoice_status(message: str) -> Problem:
 
 
 # --- 手動開立 -----------------------------------------------------------------------------
+
+
+def manual_notes(ctx: CommandContext) -> list[str]:
+    """手動開立頁的提醒（`GET /einvoice/manual-notes`）：公司啟用會計時，手動開立的發票會自動
+    入帳（SP6 使用者決定 (b)），而且第一張傳票過帳後開帳日就不能再改。"""
+    company = ctx.require_workspace()
+    if ACCOUNTING not in company.modules:
+        return []
+    from src.modules.erp.common.settings import opening_date
+
+    day = opening_date(ctx.db, company.id)
+    return [
+        "這張發票開出後會自動記銷貨收入與銷項稅額（應收記在統編相同的客戶）。"
+        "出貨單已經記過的銷售請不要再手動開立，以免重複記收入。",
+        f"發票的傳票過帳後，開帳日（{clock.slash_date(day)}）就不能再改。"
+        "還在搬資料、開帳日還沒確定時，請先在「從舊系統搬資料」設定開帳日。",
+    ]
 
 
 def _qty(value: object, n: int) -> Decimal:
@@ -309,6 +347,9 @@ def retry(ctx: CommandContext, inv: EinvoiceRow) -> None:
     if not may_retry(inv):
         raise invoice_status(MSG_RETRY)
     before = inv.status
+    # 清掉上一次的錯誤：需要處理清單與『重試』按鈕在新的工作執行前不再出現（再失敗時重新記下）
+    inv.last_error_code = None
+    inv.last_error_message = None
     if inv.status == "rejected":
         _requeue(ctx, inv)
     else:

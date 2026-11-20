@@ -5,7 +5,7 @@ import type { FirmMember } from "../../api/types";
 import { authErrorMessage } from "../../lib/authErrors";
 import { formatDateTime } from "../../lib/format";
 import { useAuthStore } from "../../stores/auth";
-import { FIRM_API } from "../company/production";
+import { FIRM_API, INVITE_MAIL_DEFERRED } from "../company/production";
 import PageHead from "../shared/PageHead.vue";
 import { useFirm } from "./useFirm";
 
@@ -19,14 +19,14 @@ const error = ref("");
 const notice = ref("");
 const confirming = ref<string | null>(null);
 
-async function run(call: () => Promise<unknown>, done: string): Promise<boolean> {
+async function run<T>(call: () => Promise<T>, done: string | ((res: T) => string)): Promise<boolean> {
   if (busy.value) return false;
   busy.value = true;
   error.value = "";
   notice.value = "";
   try {
-    await call();
-    notice.value = done;
+    const res = await call();
+    notice.value = typeof done === "function" ? done(res) : done;
     await load();
     return true;
   } catch (err) {
@@ -43,7 +43,10 @@ async function invite(): Promise<void> {
     error.value = "請填寫同仁的 email。";
     return;
   }
-  const ok = await run(() => accountPost(`${FIRM_API.firm(firmId.value)}/members/invite`, { email: value }), `邀請信已寄到 ${value}。對方登入後點信中的連結就能加入。`);
+  const ok = await run(
+    () => accountPost<{ status: string; mail_deferred?: boolean }>(`${FIRM_API.firm(firmId.value)}/members/invite`, { email: value }),
+    (res) => (res?.mail_deferred ? `${INVITE_MAIL_DEFERRED}。` : `邀請信已寄到 ${value}。對方登入後點信中的連結就能加入。`),
+  );
   if (ok) email.value = "";
 }
 

@@ -25,6 +25,7 @@ from src.modules.erp.common.sequence import next_code
 from src.modules.erp.inventory.codes import normalize_code
 from src.modules.erp.inventory.entity import WarehouseRow
 from src.modules.erp.parties.entity import BankAccountRow, ProfileRow
+from src.modules.privacy import mask
 from src.platform import audit
 from src.platform.context import CommandContext
 
@@ -33,7 +34,9 @@ TEXT_MAX = 200
 BANK_ACCOUNTS_MAX = 20
 ACCOUNT_DIGITS = (6, 16)
 PREFIX = {"customers": "C", "suppliers": "S"}
-PAYMENT_TERMS = ("cash", "monthly")
+# 收付款條件與白話名稱（`GET /erp/options` 的 `payment_terms`、搬遷範本的下拉選單都取自這裡）
+PAYMENT_TERMS_LABELS: dict[str, str] = {"cash": "現結", "monthly": "月結"}
+PAYMENT_TERMS = tuple(PAYMENT_TERMS_LABELS)
 
 PROFILE_FIELDS = frozenset(
     {
@@ -67,6 +70,9 @@ RECORD_KEYS = ("name", "phone", "email", "notes")
 audit.register_table(ProfileRow.__tablename__, PROFILE_AUDIT, personal=PERSONAL)
 audit.register_target("supplier", "供應商")
 audit.register_target("customer_profile", "客戶交易資料")
+# 客戶的統一編號已由另一家公司使用（例如訂閱帳單的客戶公司刪除後，統一編號被重新註冊）
+TAX_ID_DETACHED = "customer_profile.tax_id_detached"
+audit.register_event(TAX_ID_DETACHED, "customer_profile", "移除客戶的統一編號")
 
 
 def profile_missing() -> Problem:
@@ -351,6 +357,8 @@ def update_customer_profile(
         raise profile_missing()
     if profile.row_version != version:
         raise master.stale(profile.row_version)
+    # 業務、倉管看到的是遮罩值（子專案 6 Task 20）：原樣存回時不改
+    body = mask.keep_unmasked(body, ProfileRow.__tablename__, profile)
     fields = parse_profile(ctx, "customers", body, customer.id)
     before = _view(ctx, None, profile)
     banks = fields.pop("bank_accounts", None)
@@ -367,15 +375,44 @@ def update_customer_profile(
     return str(customer.id)
 
 
+def detach_tax_id(ctx: CommandContext, party_id: uuid.UUID, reason: str) -> bool:
+    """清掉這位客戶交易資料的統一編號（統一編號改由另一家公司使用；封存的客戶也可以），版本加 1，
+    並寫一筆公司稽核（`customer_profile.tax_id_detached`，記原本的統一編號與原因），會計看得到
+    客戶為什麼沒有統一編號了。已經沒有統一編號時不改，回傳 False。"""
+    profile = ctx.db.get(
+        ProfileRow,
+        {"company_id": _company(ctx), "party_id": party_id},
+        with_for_update=True,
+        populate_existing=True,
+    )
+    if profile is None or profile.tax_id is None:
+        return False
+    before = profile.tax_id
+    profile.tax_id = None
+    profile.row_version += 1
+    profile.updated_at = ctx.now
+    ctx.db.add(profile)
+    ctx.db.flush()
+    changes = {"tax_id": {"from": before, "to": None}, "reason": reason}
+    audit.record(ctx, TAX_ID_DETACHED, "customer_profile", str(party_id), changes)
+    return True
+
+
 def read_customer_profile(ctx: CommandContext, customer_id: str) -> dict[str, Any]:
     customer = crm_records.find_record(ctx, "customers", customer_id)
     profile = find_profile(ctx.db, customer.workspace_id, customer.id)
     if profile is None:
         raise profile_missing()
-    return profile_out(ctx, profile)
+    return mask.mask_personal(ctx, ProfileRow.__tablename__, profile_out(ctx, profile))
 
 
 # --- 可能重複 ---------------------------------------------------------------------------
+
+
+def contact_keys(email: str | None, phone: str | None) -> tuple[str, str]:
+    """「可能重複」比對用的鍵：email 去除空白並 `casefold`、手機只留數字（沒填為空字串）。
+    `possible_duplicates` 與搬遷預檢的整批比對共用，「對得上」的定義完全相同。"""
+    return (email.strip().casefold() if email else "", digits_only(phone) if phone else "")
 
 
 def possible_duplicates(
@@ -388,8 +425,7 @@ def possible_duplicates(
 ) -> list[uuid.UUID]:
     """email 去除空白並 `casefold` 後相同、手機只留數字後相同的往來對象（含已封存）。
     只提示可能重複，不合併。"""
-    want_email = email.strip().casefold() if email else ""
-    want_phone = digits_only(phone) if phone else ""
+    want_email, want_phone = contact_keys(email, phone)
     if not want_email and not want_phone:
         return []
     stmt = (
@@ -400,17 +436,20 @@ def possible_duplicates(
     )
     out: list[uuid.UUID] = []
     for record_id, row_email, row_phone in db.execute(stmt):
-        if (want_email and row_email and row_email.strip().casefold() == want_email) or (
-            want_phone and row_phone and digits_only(row_phone) == want_phone
+        row_email_key, row_phone_key = contact_keys(row_email, row_phone)
+        if (want_email and row_email_key == want_email) or (
+            want_phone and row_phone_key == want_phone
         ):
             out.append(record_id)
     return out
 
 
-# --- 供應商 -----------------------------------------------------------------------------
+# --- 供應商與客戶的建立、修改（客戶的建立與修改是服務層函式，搬遷用） ------------------------
+
+NAME_REQUIRED = {"suppliers": "請填供應商名稱", "customers": "請填客戶名稱"}
 
 
-def _record_payload(body: dict[str, Any], *, creating: bool) -> dict[str, Any]:
+def _record_payload(body: dict[str, Any], *, creating: bool, collection: str) -> dict[str, Any]:
     out = {k: body[k] for k in RECORD_KEYS if k in body}
     name = out.get("name")
     if creating or "name" in out:
@@ -418,7 +457,7 @@ def _record_payload(body: dict[str, Any], *, creating: bool) -> dict[str, Any]:
             isinstance(name, str) and name.strip() != "",
             422,
             "name_required",
-            "請填供應商名稱",
+            NAME_REQUIRED[collection],
         )
         out["name"] = name.strip()  # type: ignore[union-attr]
     return out
@@ -432,7 +471,7 @@ def _profile_body(body: dict[str, Any]) -> dict[str, Any]:
 
 def create_supplier(ctx: CommandContext, body: dict[str, Any], *_: Any) -> str:
     master.only_keys(body, SUPPLIER_FIELDS)
-    payload = _record_payload(body, creating=True)
+    payload = _record_payload(body, creating=True, collection="suppliers")
     fields = parse_profile(ctx, "suppliers", _profile_body(body), None)
     party = crm_records.create_production_record(ctx, "suppliers", payload)
     profile = _insert_profile(ctx, party, fields)
@@ -440,22 +479,37 @@ def create_supplier(ctx: CommandContext, body: dict[str, Any], *_: Any) -> str:
     return str(party.id)
 
 
-def update_supplier(
-    ctx: CommandContext, body: dict[str, Any], rid: str | None, version: int | None
+def create_customer(ctx: CommandContext, body: dict[str, Any], *_: Any) -> str:
+    """`{name, phone, email, notes, profile: {code, tax_id, …}}`：與 `create_supplier` 相同的形狀。
+    crm 客戶紀錄與交易資料在同一個交易建立（交易資料帶 `profile.code`，沒填時依流水號），
+    所以每一位客戶一定有交易資料；不經過建立掛鉤（掛鉤只會建立預設的交易資料）。
+    只在正式模式使用（搬遷匯入）。"""
+    if ctx.mode != "production":
+        raise ValueError("客戶的交易資料只在正式模式存在")
+    master.only_keys(body, SUPPLIER_FIELDS)
+    payload = _record_payload(body, creating=True, collection="customers")
+    fields = parse_profile(ctx, "customers", _profile_body(body), None)
+    party = crm_records.new_record(ctx, "customers", payload)
+    profile = _insert_profile(ctx, party, fields)
+    _note(ctx, {}, party, profile)
+    return str(party.id)
+
+
+def _update_party(
+    ctx: CommandContext, collection: str, body: dict[str, Any], rid: str | None, version: int | None
 ) -> str:
-    """`supplier.update`：紀錄版本是 crm 紀錄的 `row_version`；只改交易資料時也會加 1。"""
     assert version is not None
     master.only_keys(body, SUPPLIER_FIELDS)
-    party = crm_records.find_record(ctx, "suppliers", rid, expect_version=version)
+    party = crm_records.find_record(ctx, collection, rid, expect_version=version)
     ensure(party.archived_at is None, 409, "record_archived", "這筆資料已封存")
-    payload = _record_payload(body, creating=False)
+    payload = _record_payload(body, creating=False, collection=collection)
     profile = find_profile(ctx.db, party.workspace_id, party.id)
     if profile is None:
         raise profile_missing()
-    fields = parse_profile(ctx, "suppliers", _profile_body(body), party.id)
+    fields = parse_profile(ctx, collection, _profile_body(body), party.id)
     before = _view(ctx, party, profile)
     crm_records.generic_update(
-        ctx, "suppliers", {**payload, "id": str(party.id)}, record_version=str(version)
+        ctx, collection, {**payload, "id": str(party.id)}, record_version=str(version)
     )
     banks = fields.pop("bank_accounts", None)
     if fields or banks is not None:
@@ -470,6 +524,21 @@ def update_supplier(
             _replace_banks(ctx, party.id, banks)
     _note(ctx, before, party, profile)
     return str(party.id)
+
+
+def update_supplier(
+    ctx: CommandContext, body: dict[str, Any], rid: str | None, version: int | None
+) -> str:
+    """`supplier.update`：紀錄版本是 crm 紀錄的 `row_version`；只改交易資料時也會加 1。"""
+    return _update_party(ctx, "suppliers", body, rid, version)
+
+
+def update_customer(
+    ctx: CommandContext, body: dict[str, Any], rid: str | None, version: int | None
+) -> str:
+    """與 `update_supplier` 相同的形狀與版本規則（crm 紀錄的 `row_version`），給搬遷的
+    「用檔案內容更新」；沒有交易資料 404 `profile_missing`（不在這裡補建）。"""
+    return _update_party(ctx, "customers", body, rid, version)
 
 
 def _set_archived(
@@ -562,10 +631,56 @@ def list_parties(
     pairs = list(ctx.db.execute(stmt.order_by(CrmRecordRow.seq).limit(n + 1)).all())
     more = len(pairs) > n
     pairs = pairs[:n]
-    return {
-        "items": [supplier_out(ctx, r, p) for r, p in pairs],
-        "next_cursor": str(pairs[-1][0].seq) if more and pairs else None,
-    }
+    items = [supplier_out(ctx, r, p) for r, p in pairs]
+    if collection == "customers":
+        items = [masked_customer(ctx, item, r) for item, (r, _p) in zip(items, pairs, strict=True)]
+    return {"items": items, "next_cursor": str(pairs[-1][0].seq) if more and pairs else None}
+
+
+CUSTOMER_EXPORT_HEADER = ["編號", "名稱", "統一編號", "電話", "Email", "發票地址", "送貨地址"]
+
+
+def customer_export_rows(ctx: CommandContext, limit: int) -> tuple[list[str], list[list[Any]]]:
+    """客戶清單匯出的列（依建立順序，未封存的客戶），與畫面清單相同的遮罩。"""
+    stmt = (
+        select(CrmRecordRow, ProfileRow)
+        .outerjoin(
+            ProfileRow,
+            (ProfileRow.company_id == CrmRecordRow.workspace_id)
+            & (ProfileRow.party_id == CrmRecordRow.id),
+        )
+        .where(
+            CrmRecordRow.workspace_id == _company(ctx),
+            CrmRecordRow.collection == "customers",
+            CrmRecordRow.archived_at.is_(None),
+        )
+        .order_by(CrmRecordRow.seq)
+        .limit(limit)
+    )
+    rows = []
+    for record, profile in ctx.db.execute(stmt).all():
+        item = masked_customer(ctx, supplier_out(ctx, record, profile), record)
+        prof = item.get("profile") or {}
+        rows.append(
+            [
+                prof.get("code"),
+                item.get("name"),
+                prof.get("tax_id"),
+                item.get("phone"),
+                item.get("email"),
+                prof.get("billing_address"),
+                prof.get("shipping_address"),
+            ]
+        )
+    return CUSTOMER_EXPORT_HEADER, rows
+
+
+def masked_customer(ctx: CommandContext, item: dict[str, Any], row: CrmRecordRow) -> dict[str, Any]:
+    """客戶（含交易資料）的遮罩顯示（業務、倉管）：電話、地址依個資宣告遮罩（子專案 6 Task 20）。"""
+    mask.mask_personal(ctx, CrmRecordRow.__tablename__, item, row)
+    if isinstance(item.get("profile"), dict):
+        mask.mask_personal(ctx, ProfileRow.__tablename__, item["profile"])
+    return item
 
 
 def list_suppliers(ctx: CommandContext, **kw: Any) -> dict[str, Any]:

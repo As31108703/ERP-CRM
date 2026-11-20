@@ -1,7 +1,7 @@
 """時間工具：儲存與輸出用 UTC，週次以台北時間、週一為一週的第一天。"""
 
 import re
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from src.core.problem import Problem, ensure
@@ -22,6 +22,19 @@ _WEEK_INVALID = "office_week_invalid"
 def utcnow() -> datetime:
     """目前時間（UTC）。測試可用 monkeypatch 取代 `clock.utcnow`。"""
     return datetime.now(UTC)
+
+
+def slash_date(d: date) -> str:
+    """畫面、訊息與信件上的日期：`2026/01/05`（月與日補 0，全後端同一種寫法）。
+    傳入時刻（`datetime`）時取臺北日期。"""
+    if isinstance(d, datetime):
+        d = d.astimezone(TAIPEI).date()
+    return d.strftime("%Y/%m/%d")
+
+
+def slash_datetime_taipei(dt: datetime) -> str:
+    """畫面、訊息與信件上的時刻（換成臺北時間）：`2026/01/05 09:30`。"""
+    return dt.astimezone(TAIPEI).strftime("%Y/%m/%d %H:%M")
 
 
 def iso(dt: datetime) -> str:

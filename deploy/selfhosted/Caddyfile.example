@@ -1,0 +1,28 @@
+# 自架版的 TLS 反向代理範例（Caddy 2）。把 erp.example.com 換成公司的網域，DNS 指到這台主機，
+# Caddy 會自動申請與更新憑證（需要開放 80 與 443 埠）。
+#
+# 只有公司內網使用、沒有公開網域時，可以改用 Caddy 的內部憑證：在網域區塊裡加上 `tls internal`，
+# 並把 Caddy 的根憑證安裝到各台電腦。
+#
+# 記得把 docker compose 的 SELF_PUBLIC_URL 設成 https://erp.example.com（信件與命令列印出的
+# 連結以它開頭），frontend-self 的連接埠只綁本機（例如 FRONTEND_SELF_PORT=127.0.0.1:18082），
+# 外部只能經由 Caddy 連線。
+
+erp.example.com {
+	encode zstd gzip
+
+	# 檔案匯入最多約 27 MiB（frontend 的 nginx 對 /api/v1/imports/ 另有上限）
+	request_body {
+		max_size 32MB
+	}
+
+	reverse_proxy 127.0.0.1:18082 {
+		# 前端的 nginx 保留這兩個標頭，後端才知道使用者看到的是 https 網址
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-Host {host}
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+	}
+}

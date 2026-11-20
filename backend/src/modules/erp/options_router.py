@@ -9,6 +9,8 @@
 商品種類的半成品、製成品只有啟用製造模組的公司才列出。`ledger_item_types` 是存貨明細帳
 可篩選的商品種類：只有有庫存的種類（`bundles.STOCKED_TYPES`，與明細帳的檢查同一份定義）。
 `tax_types` 是稅別（`core.tax.TAX_TYPE_LABELS`，與單據、商品接受的稅別同一份定義）。
+`warehouse_kinds` 是倉庫種類（`inventory.warehouses.KIND_LABELS`）；`payment_terms` 是客戶與供應商的
+收付款條件（`parties.service.PAYMENT_TERMS_LABELS`），都與主檔接受的值同一份定義。
 `replenish_kinds` 是補貨方式（`items.REPLENISH_LABELS`，與商品接受的補貨方式同一份定義）。
 `vat_cycles` 是營業稅申報週期（`accounting.settings.VAT_CYCLE_LABELS`，與會計設定接受的值同一份
 定義）。`vat_counties` 是營業稅申報書的縣市別代號（`accounting.vat.counties.COUNTY_LABELS`，作業要點
@@ -56,7 +58,8 @@ from src.modules.erp.einvoice_labels import (
     EXTERNAL_KIND_LABELS,
     ZERO_TAX_REASON_LABELS,
 )
-from src.modules.erp.inventory import bundles, items
+from src.modules.erp.inventory import bundles, items, warehouses
+from src.modules.erp.parties import service as parties
 from src.modules.erp.sales import channels
 from src.modules.erp.sales.orders import CARRIER_TYPE_HINTS, CARRIER_TYPE_LABELS
 from src.platform.context import CommandContext
@@ -83,6 +86,8 @@ def read_options(ctx: CommandContext = Depends(company_read("company:read"))) ->
             {"value": value, "label": label} for value, label in channels.KIND_LABELS.items()
         ],
         "tax_types": [{"value": value, "label": label} for value, label in TAX_TYPE_LABELS.items()],
+        "warehouse_kinds": voucher_messages.options(warehouses.KIND_LABELS),
+        "payment_terms": voucher_messages.options(parties.PAYMENT_TERMS_LABELS),
         "replenish_kinds": [
             {"value": value, "label": label} for value, label in items.REPLENISH_LABELS.items()
         ],

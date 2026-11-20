@@ -30,7 +30,7 @@ from sqlalchemy import func, select, tuple_
 
 from src.core import clock
 from src.core.problem import Problem, ensure
-from src.modules.channels import ingest, sync
+from src.modules.channels import ingest, privacy_source, sync
 from src.modules.channels.adapters.base import find_adapter
 from src.modules.channels.attention import actions as attention_actions
 from src.modules.channels.attention import explain
@@ -38,11 +38,13 @@ from src.modules.channels.attention import helpers as attention_helpers
 from src.modules.channels.entity import ChannelOrderRevisionRow, ChannelOrderRow
 from src.modules.channels.ingest import ACCEPTED_EVENT, attention_text, load_order
 from src.modules.channels.privacy import masked_unified
-from src.modules.channels.unified import ORDER_STATUSES, STATUS_LABELS
+from src.modules.channels.unified import ORDER_STATUSES
+from src.modules.channels.unified import status_label as order_status_label
 from src.modules.einvoice.platforms import platform_name
 from src.modules.erp.sales import api as sales_api
 from src.modules.erp.sales.channel_entity import ChannelAccountRow
 from src.modules.erp.sales.entity import SalesOrderRow
+from src.modules.privacy import mask
 from src.platform import permissions
 from src.platform.context import CommandContext
 from src.platform.events import BusinessEventRow
@@ -171,7 +173,7 @@ def status_label(row: ChannelOrderRow, shortages: list[dict[str, Any]] | None) -
     """狀態的白話；接單時缺貨而還沒出貨的訂單是「缺貨待補」。"""
     if row.status == AWAITING and shortages:
         return BACKORDER_LABEL
-    return STATUS_LABELS.get(row.status, row.status)
+    return order_status_label(row.status, row.unified)
 
 
 def _summary(
@@ -273,11 +275,11 @@ def _revision_text(rev: ChannelOrderRevisionRow) -> str:
     if rev.note is not None:
         return f"標記已處理：{rev.note}"
     source = ORIGIN_LABELS.get(rev.origin, rev.origin)
-    after = STATUS_LABELS.get(rev.status_after, rev.status_after)
+    after = order_status_label(rev.status_after, rev.unified)
     if rev.status_before is None:
         return f"{source}：收到訂單（{after}）"
     if rev.status_before != rev.status_after:
-        before = STATUS_LABELS.get(rev.status_before, rev.status_before)
+        before = order_status_label(rev.status_before, rev.unified)
         return f"{source}：狀態 {before} → {after}"
     return f"{source}：訂單內容更新（{after}）"
 
@@ -331,12 +333,21 @@ def order_detail(ctx: CommandContext, channel_order_id: object) -> dict[str, Any
     shortages = accepted_shortages(ctx.db, row.workspace_id, {row.id}).get(row.id)
     out = _summary(row, account, doc_no, shortages)
     full = permissions.has(ctx.roles, FULL_PII)
+    if mask.is_restricted(ctx, row.__tablename__, row.id):
+        # 停止利用而依法保留（子專案 6 Task 20）：沒有老闆、會計、記帳士角色時買方個資為 null
+        unified = privacy_source.restricted_unified(row.unified)
+        out[mask.RESTRICTED_KEY] = True
+    elif not full:
+        unified = masked_unified(row.unified)
+    else:
+        # 有 `channels:write` 的角色（老闆、業務、倉管）要依收件人出貨：這是工作輸出，不遮罩
+        unified = row.unified
     out.update(
         {
             "status_raw": row.status_raw,
             "attention_params": row.attention_params or {},
             "covered_hint": covered_hint(row, account),
-            "unified": row.unified if full else masked_unified(row.unified),
+            "unified": unified,
             "timeline": _timeline(ctx, row),
             "row_version": row.row_version,
         }

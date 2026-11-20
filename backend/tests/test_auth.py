@@ -834,18 +834,50 @@ def _routes(app) -> list[tuple[str, str]]:
     return sorted(out)
 
 
-def test_production_routes_require_auth(prod: TestClient, outbox: list):
-    """沒有登入時，正式模式的每個 /api/v1 路由不是 401 就是 404，且不建立任何 session。"""
+PLATFORM = "/api/v1/platform"
+
+
+def test_production_routes_require_auth(new_client, outbox: list):
+    """沒有登入時，正式模式的每個 /api/v1 路由不是 401 就是 404，且不建立任何 session。
+    平台管理後台預設關閉（沒有白名單時一律 404），這裡設定白名單才檢查它的登入要求。"""
+    prod = new_client(platform={"allowed_hosts": ["testserver"]})
     routes = _routes(prod.app)
     assert ("GET", f"{AUTH}/me") in routes
     assert len(routes) > 50
+    # 平台管理後台（子專案 6 Task 11）的帳號另外一套：沒有平台工作階段一律 401
+    # platform_auth_required；不需要工作階段的登入與接受邀請，空的內容一律被拒、不發 cookie
+    platform_public = {
+        f"{PLATFORM}/auth/login": (422, "payload_invalid"),
+        f"{PLATFORM}/auth/accept": (410, "token_invalid"),
+        f"{PLATFORM}/auth/accept/setup": (410, "token_invalid"),
+    }
+    # 平台支援人員（子專案 6 Task 12）：沒有支援工作階段時讀不到身分、空的入口權杖一律 410，
+    # 結束支援是冪等的（只清 cookie）；都不發支援工作階段的 cookie
+    support_public = {
+        ("GET", "/api/v1/support/session"): (404, "support_grant_missing"),
+        ("POST", "/api/v1/support/session/start"): (410, "token_invalid"),
+    }
     for method, path in routes:
         res = prod.request(method, path, content=b"{}", headers=ORIGIN)
-        assert error(res) in {(401, "auth_required"), (404, "not_available_in_production")}, (
-            method,
-            path,
-            res.text,
-        )
+        assert re.search(r"erpcrm_support=[0-9a-f]", res.headers.get("set-cookie", "")) is None
+        if path == "/api/v1/support/session/end":
+            assert res.status_code == 200 and res.json() == {"status": "ok"}
+        elif (method, path) == ("GET", "/api/v1/legal"):
+            # 條款是公開頁（子專案 6 Task 21）：沒有生效的文件時是空清單
+            assert res.status_code == 200 and res.json() == {"documents": []}
+        elif (method, path) == ("GET", "/api/v1/legal/x"):
+            assert error(res) == (404, "legal_missing"), res.text
+        elif (method, path) in support_public:
+            assert error(res) == support_public[(method, path)], (method, path, res.text)
+        elif path.startswith(f"{PLATFORM}/"):
+            expected = platform_public.get(path, (401, "platform_auth_required"))
+            assert error(res) == expected, (method, path, res.text)
+            assert "erpcrm_platform=" not in res.headers.get("set-cookie", "")
+        else:
+            assert error(res) in {
+                (401, "auth_required"),
+                (404, "not_available_in_production"),
+            }, (method, path, res.text)
         assert "erpcrm_session" not in res.headers.get("set-cookie", "")
     assert count(prod.app.state.engine, "workspace_session") == 0
 

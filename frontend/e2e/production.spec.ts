@@ -1,5 +1,6 @@
 import { expect, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import {
+  horizontalOverflow,
   createCompany,
   inviteAndSignup,
   mailLink,
@@ -377,8 +378,7 @@ test.describe("production", () => {
     const mobile = await actor(browser, baseURL!, { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
     const page = mobile.page;
     const noSideScroll = async () => {
-      const width = await page.evaluate(() => document.documentElement.scrollWidth);
-      expect(width).toBeLessThanOrEqual(390);
+      expect(await horizontalOverflow(page)).toBeLessThanOrEqual(0);
     };
 
     await page.goto("/#/login");

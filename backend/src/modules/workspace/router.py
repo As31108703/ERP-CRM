@@ -69,8 +69,9 @@ def view(request: Request, ctx: CommandContext = Touch) -> dict[str, Any]:
 @router.get("/receipts/{key}")
 def receipt(key: str, ctx: CommandContext = Touch) -> dict[str, Any]:
     if ctx.mode == "production":
-        # 範圍 (工作階段, 公司, key)，與命令管線相同
-        assert ctx.auth_session is not None
+        # 範圍 (工作階段, 公司, key)，與命令管線相同；平台支援人員沒有工作階段，也沒有收據
+        if ctx.auth_session is None:
+            raise Problem(404, "receipt_missing", "找不到收據")
         found = receipts.find_production(
             ctx.db, ctx.auth_session.id, ctx.require_workspace().id, key
         )

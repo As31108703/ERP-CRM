@@ -25,14 +25,29 @@ COMMANDS: tuple[Command, ...] = (
     Command("company.accept", "auth:write", "system"),
     Command("company.signup", "auth:write", "create"),
     Command("company.switch", "auth:write", "system"),
+    # 統一編號被別人先建立公司時提出申請（子專案 6 計畫裁定 17；只在雲端版）
+    Command("company.tax_id_claim", "auth:write", "create", cloud_only=True, label="申請統一編號"),
     Command("company.update", "company:manage", "update"),
+    # 建立公司之後啟用模組（SP6 使用者決定 (c)，`company.modules`）
+    Command("company.module_enable", "company:manage", "transition", label="啟用模組"),
     Command("company.invite", "company:manage_members", "create"),
     Command("company.member_update", "company:manage_members", "update"),
     # 移除成員是成員資格的狀態轉換（status → removed），紀錄保留
-    Command("company.member_remove", "company:manage_members", "transition", label="移除成員"),
+    # 移除成員與作廢邀請只會減少存取權，公司唯讀時照樣可以做（離職同仁不能繼續讀取資料）
+    Command(
+        "company.member_remove",
+        "company:manage_members",
+        "transition",
+        label="移除成員",
+        allowed_when_read_only=True,
+    ),
     # 作廢邀請：記下 revoked_at，紀錄保留
     Command(
-        "company.invitation_revoke", "company:manage_members", "transition", label="作廢成員邀請"
+        "company.invitation_revoke",
+        "company:manage_members",
+        "transition",
+        label="作廢成員邀請",
+        allowed_when_read_only=True,
     ),
 )
 

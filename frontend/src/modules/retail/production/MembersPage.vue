@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { reactive, ref } from "vue";
-import { RouterLink } from "vue-router";
+import { onMounted, reactive, ref } from "vue";
+import { RouterLink, useRoute } from "vue-router";
 import { ApiError, get } from "../../../api/client";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import { usePermissions } from "../../company/production";
@@ -9,9 +9,12 @@ import { erpErrorMessage } from "../../shared/production/errors";
 import { docPath } from "../../shared/production/routes";
 import { fmtQty } from "../../shared/production/qty";
 import { useMasterList } from "../../shared/production/useMasterList";
+import MaskedValue from "../../../ui/MaskedValue.vue";
+import ListExportButton from "../../shared/production/ListExportButton.vue";
+import { isMasked } from "../../privacy/production/privacyApi";
 
 /** 零售會員：手機號碼只留數字比對，同一支手機只能登記一位會員。 */
-interface Member { id: string; member_no: string; name: string; phone: string | null; email: string | null; birthday: string | null; joined_on: string | null; notes: string | null; archived_at: string | null; row_version: number }
+interface Member { id: string; member_no: string; name: string; phone: string | null; email: string | null; birthday: string | null; joined_on: string | null; notes: string | null; archived_at: string | null; row_version: number; pii_masked?: string[] }
 interface Hit { kind: string; kind_label?: string; doc_id: string; doc_no: string; doc_date?: string; item_name?: string | null; qty?: string | null; amount?: string | number | null }
 
 const store = useWorkspaceStore();
@@ -42,6 +45,19 @@ function close(): void {
   editing.value = null;
   creating.value = false;
 }
+
+/** 從個資請求的「更正（連到原紀錄）」進來（`?record={id}`）：讀那一位會員並打開修改表單。 */
+const route = useRoute();
+const linkError = ref("");
+onMounted(async () => {
+  const id = route.query.record;
+  if (typeof id !== "string" || !id || !can("retail:write")) return;
+  try {
+    open(await get<Member>(`${API}/${encodeURIComponent(id)}`));
+  } catch (err) {
+    linkError.value = erpErrorMessage(err);
+  }
+});
 
 function explain(): string {
   const err = store.lastError;
@@ -96,6 +112,7 @@ async function toggleHistory(m: Member): Promise<void> {
       <button type="submit" class="btn">搜尋</button>
       <label class="ppage__check"><input v-model="showArchived" type="checkbox" /> 顯示已封存</label>
     </form>
+    <ListExportButton url="/api/v1/retail/members/export" filename="會員.csv" />
     <section v-if="creating || editing" class="ppage__section">
       <h2 class="ppage__section-title">{{ editing ? "修改會員" : "新增會員" }}</h2>
       <form class="ppage__form" novalidate data-testid="member-form" @submit.prevent="submit">
@@ -115,12 +132,13 @@ async function toggleHistory(m: Member): Promise<void> {
     <section class="ppage__section">
       <p v-if="loadError" class="ppage__error" role="alert">{{ loadError }}</p>
       <p v-if="listError" class="ppage__error" role="alert">{{ listError }}</p>
+      <p v-if="linkError" class="ppage__error" role="alert" data-testid="member-link-error">{{ linkError }}</p>
       <p v-if="!loading && !loadError && items.length === 0" class="ppage__empty">還沒有會員。</p>
       <ul class="ppage__list">
         <li v-for="r in items" :key="r.id" class="ppage__row" data-testid="member-row">
           <div class="ppage__main">
             <span class="ppage__name">{{ r.name }} <span v-if="r.archived_at" class="badge badge--muted">已封存</span></span>
-            <span class="ppage__meta">{{ r.member_no }}{{ r.phone ? ` · ${r.phone}` : "" }}{{ r.email ? ` · ${r.email}` : "" }}</span>
+            <span class="ppage__meta">{{ r.member_no }}<template v-if="r.phone"> · <MaskedValue :value="r.phone" target-kind="member" :target-id="r.id" field="phone" :masked="isMasked(r, 'phone')" label="手機" /></template>{{ r.email ? ` · ${r.email}` : "" }}</span>
             <ul v-if="historyOf === r.id" class="ppage__list" data-testid="member-history">
               <li v-if="historyError" class="ppage__error" role="alert">{{ historyError }}</li>
               <li v-else-if="!history.length" class="ppage__empty">還沒有購買紀錄。</li>

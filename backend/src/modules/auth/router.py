@@ -39,6 +39,8 @@ commands.register(
     Command("auth.totp_setup", "auth:write", "update"),
     Command("auth.totp_enable", "auth:write", "update"),
     Command("auth.totp_disable", "auth:write", "update"),
+    # 受邀人在收件匣接受寄給自己的邀請（子專案 6 計畫裁定 19）
+    Command("auth.invitation_accept", "auth:write", "system"),
 )
 
 router = APIRouter(prefix="/api/v1/auth")
@@ -137,6 +139,44 @@ _route(
     requires_session=True,
     lock=service.lock_reauth,
 )
+
+
+@router.get("/invitations")
+def invitations(request: Request, db: Session = Db) -> dict[str, Any]:
+    with retry_on_lock_conflict():
+        try:
+            out = service.invitations(request, db)
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+    return out
+
+
+@router.post("/invitations/{kind}/{invitation_id}/accept", name="auth.invitation_accept")
+def accept_invitation(
+    kind: str,
+    invitation_id: str,
+    request: Request,
+    response: Response,
+    background: BackgroundTasks,
+    raw: bytes = Raw,
+    pipeline: CommandPipeline = Pipeline,
+) -> Any:
+    def handler(ctx: service.AuthContext, body: dict[str, Any]) -> Any:
+        if body:
+            raise Problem(422, "payload_invalid", "參數不符")
+        return service.accept_invitation(ctx, kind, invitation_id)
+
+    return pipeline.auth_write(
+        request,
+        raw,
+        action="auth.invitation_accept",
+        handler=handler,
+        response=response,
+        background=background,
+        requires_session=True,
+    )
 
 
 @router.get("/me")

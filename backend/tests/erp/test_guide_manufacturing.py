@@ -60,6 +60,7 @@ def test_manufacturing_setup_steps(owner: ErpUser):
     assert [s["id"] for s in guide["steps"]] == [
         "workspace",
         "company-profile",
+        "migration",
         "invite",
         "customer",
         "item",
@@ -105,7 +106,7 @@ def test_manufacturing_setup_steps(owner: ErpUser):
     _accounting_setup(owner)
     guide = _guide(owner)
     assert guide["stage"] == "choose"
-    assert (guide["setup_done"], guide["setup_total"]) == (9, 9)
+    assert (guide["setup_done"], guide["setup_total"]) == (10, 10)
     # 電子發票的「開通電子發票」流程（子專案 4，裁定 R-19）
     assert [f["id"] for f in guide["available_flows"]] == [
         "customer-order",
@@ -170,6 +171,7 @@ def test_retail_unchanged(owner: ErpUser):
     assert [s["id"] for s in guide["steps"]] == [
         "workspace",
         "company-profile",
+        "migration",
         "invite",
         "customer",
         "item",

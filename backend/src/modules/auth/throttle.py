@@ -16,12 +16,14 @@
   `AUTH_IP_LIMIT` 次，超過回 429 `rate_limit`。
 - 已登入的請求：每個帳號每分鐘 `APP__RATE_LIMIT_PER_MINUTE` 次（同一帳號的所有工作階段合計）。
 - 寄信：同一個 email 每小時最多 `MAIL_LIMIT` 封，超過時不寄，但回應不變。
+- 個資查找（`privacy_lookup`）：每個帳號在每家公司每小時的次數上限（`hit_window`）。
 - 邀請：每個發起帳號每小時 `INVITE_SENDER_LIMIT` 次（公司成員邀請、事務所同仁邀請、委任邀請
   合計）；邀請信每個（發起的公司或事務所, 收件 email）每小時 `INVITE_MAIL_LIMIT` 封，另外每個
   收件 email 全域每小時 `INVITE_MAIL_GLOBAL_LIMIT` 封（與驗證、重設密碼信分開計數）。
 """
 
 import hashlib
+import ipaddress
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -51,10 +53,28 @@ def key(scope: str, value: str) -> str:
     return hashlib.sha256(f"{scope}:{value}".encode()).hexdigest()
 
 
+UNKNOWN_IP = "unknown"
+
+
 def client_ip(request: Request) -> str:
-    """連線來源 IP。不讀 X-Forwarded-For（任何人都能偽造）；部署在反向代理後面時，
-    由 uvicorn 的 `--proxy-headers --forwarded-allow-ips` 只信任代理送來的值。"""
-    return request.client.host if request.client is not None else "unknown"
+    """連線來源 IP（全系統共用這一個：節流、同意紀錄、開放 API 的白名單與 R-48 節流）。不讀
+    X-Forwarded-For（任何人都能偽造）；部署在反向代理後面時，由 uvicorn 的 `--proxy-headers
+    --forwarded-allow-ips` 只信任代理送來的值。沒有連線來源時是 `unknown`（同一個節流桶）。"""
+    return request.client.host if request.client is not None else UNKNOWN_IP
+
+
+def ip_bucket(ip: str) -> str:
+    """節流用的 IP 桶：IPv6 以 /64 為單位（一個用戶端通常拿到整段 /64，可以任意換位址），IPv4
+    對映的 IPv6 位址當成 IPv4；其他（IPv4、無法解析的值）原樣。"""
+    try:
+        address = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            return str(address.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{address}/64", strict=False))
+    return str(address)
 
 
 _COUNT_IN_WINDOW = text(
@@ -93,6 +113,18 @@ def hit_ip(db: Session, ip: str, now: datetime) -> None:
         raise Problem(429, "rate_limit", "操作較密集，請稍候再試", retry)
 
 
+def hit_window(
+    db: Session, scope: str, value: str, now: datetime, window: timedelta, limit: int
+) -> None:
+    """以 `(scope, value)` 為鍵、每 `window` 最多 `limit` 次（例如個資查找每個帳號每小時的上限）。
+    超過時 429 rate_limit；呼叫端在失敗時回滾，超過上限的請求不計數。`scope` 須在
+    `login_attempt_scope_check` 裡。"""
+    row = _count(db, scope, value, now, window)
+    if row.window_count > limit:
+        retry = _ms(row.window_start + window - now)
+        raise Problem(429, "rate_limit", "操作較密集，請稍候再試", retry)
+
+
 def allow_mail(db: Session, email_key: str, now: datetime) -> bool:
     """這個 email 在這一小時內還能不能再寄信。"""
     return _count(db, "mail_email", email_key, now, MAIL_WINDOW).window_count <= MAIL_LIMIT
@@ -112,22 +144,88 @@ def allow_invite(db: Session, account_id: uuid.UUID, now: datetime) -> bool:
     return row.window_count <= INVITE_SENDER_LIMIT
 
 
-def allow_invite_mail(db: Session, sender_scope: uuid.UUID, email_key: str, now: datetime) -> bool:
+def _pair_value(sender_scope: uuid.UUID, email_key: str) -> str:
+    return f"{sender_scope}|{len(email_key)}:{email_key}"
+
+
+def allow_invite_mail(
+    db: Session,
+    sender_scope: uuid.UUID,
+    email_key: str,
+    now: datetime,
+    *,
+    bypass_global: bool = False,
+) -> bool:
     """這個 email 這一小時還能不能收到這個發起方（公司或事務所的 id）寄的邀請信。
 
     - 每個（發起方, 收件 email）每小時 `INVITE_MAIL_LIMIT` 封：一家事務所寄滿了，
       別家公司寄給同一個人仍寄得出；
     - 每個收件 email 全域每小時 `INVITE_MAIL_GLOBAL_LIMIT` 封。只有通過發起方額度的邀請才計入，
-      單一發起方最多用掉全域額度的 `INVITE_MAIL_LIMIT` 封。
+      單一發起方最多用掉全域額度的 `INVITE_MAIL_LIMIT` 封。`bypass_global`（發起的公司訂閱為
+      付費中，子專案 6 計畫裁定 19）不檢查也不計入全域額度：別人大量寄送不會擋住付費客戶
+      邀請自己的同仁。
     與 `allow_mail`（驗證信、重設密碼信）分開計數，別人大量邀請也不會用完收件人自己的
-    驗證與重設密碼額度。"""
-    pair = _count(
-        db, "invite_mail", f"{sender_scope}|{len(email_key)}:{email_key}", now, MAIL_WINDOW
-    )
+    驗證與重設密碼額度。不能寄時由呼叫端照樣建立邀請，並排入延後寄送（`invite_mail`）。"""
+    pair = _count(db, "invite_mail", _pair_value(sender_scope, email_key), now, MAIL_WINDOW)
     if pair.window_count > INVITE_MAIL_LIMIT:
         return False
+    if bypass_global:
+        return True
     total = _count(db, "invite_mail_email", email_key, now, MAIL_WINDOW)
     return total.window_count <= INVITE_MAIL_GLOBAL_LIMIT
+
+
+_PEEK = text(
+    "SELECT window_start, window_count FROM login_attempt WHERE key_hash = :key AND scope = :scope"
+)
+
+
+def _peek_exceeds(
+    db: Session, scope: str, value: str, now: datetime, window: timedelta, limit: int
+) -> timedelta | None:
+    """只讀取：這個視窗的計數已達上限時回傳距離視窗結束的時間，否則 None（不計數）。"""
+    row = db.execute(_PEEK, {"key": key(scope, value), "scope": scope}).first()
+    if row is None or row.window_start is None:
+        return None
+    if row.window_start > now or row.window_start + window <= now:
+        return None
+    return row.window_start + window - now if row.window_count >= limit else None
+
+
+# 統一編號申請（子專案 6 計畫裁定 17）：每個帳號每天 3 次
+TAX_ID_CLAIM_LIMIT = 3
+TAX_ID_CLAIM_WINDOW = timedelta(days=1)
+
+
+def hit_tax_id_claim(db: Session, account_id: uuid.UUID, now: datetime) -> None:
+    """記一次統一編號申請；這個帳號 24 小時內超過上限時 429 rate_limit（呼叫端回滾，
+    超過上限的請求不計數）。"""
+    row = _count(db, "tax_id_claim", str(account_id), now, TAX_ID_CLAIM_WINDOW)
+    if row.window_count > TAX_ID_CLAIM_LIMIT:
+        retry = _ms(row.window_start + TAX_ID_CLAIM_WINDOW - now)
+        raise Problem(
+            429,
+            "rate_limit",
+            f"每個帳號每天最多提出 {TAX_ID_CLAIM_LIMIT} 次申請，請明天再試",
+            retry,
+        )
+
+
+# 開放 API 的金鑰驗證失敗（preflight R-48）：每個 IP 每分鐘 `AUTH_IP_LIMIT` 次 401，與沒有
+# 工作階段的驗證路由同一個速率。只計失敗；超過時在解析金鑰之前回 429（不論金鑰是否存在）
+
+
+def check_api_key_ip(db: Session, ip: str, now: datetime) -> None:
+    """只讀取：這個 IP（IPv6 以 /64 計，見 `ip_bucket`）這一分鐘的金鑰驗證失敗已達上限時
+    429 rate_limit。"""
+    wait = _peek_exceeds(db, "api_key_ip", ip_bucket(ip), now, WINDOW, AUTH_IP_LIMIT)
+    if wait is not None:
+        raise Problem(429, "rate_limit", "驗證失敗的次數過多，請稍候再試", _ms(wait))
+
+
+def hit_api_key_ip(db: Session, ip: str, now: datetime) -> None:
+    """記一次金鑰驗證失敗（呼叫端提交）。鍵是 IP 的 sha256，計數列由 `purge` 清除。"""
+    _count(db, "api_key_ip", ip_bucket(ip), now, WINDOW)
 
 
 _ACCOUNT_HIT = text(

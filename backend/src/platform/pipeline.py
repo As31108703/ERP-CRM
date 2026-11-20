@@ -14,10 +14,13 @@
 7. 寫入：`SELECT … FOR UPDATE` 鎖住公司的 workspace 列（同一家公司的寫入依序執行），
    取得鎖之後重新計算有效角色（並行的成員異動同樣鎖這一列，已經提交）；
 8. 權限（命令宣告的 permission，讀取依賴指定的 permission），403 permission_denied；
-   之後是模組閘（403 module_disabled）；
 9. Idempotency-Key：收據範圍 `(auth_session, company, key)`，保留 24 小時、沒有張數上限；
-10. body；11. handler；12. `workspace.seq` 加 1，history 的 seq 與 version 都記這個值；
-13. 一致性檢查：略過工作區大小，集合筆數上限改用 `APP__RECORD_LIMIT`（預設不限制）；
+10. body；重送在這裡直接回原本的結果；之後是方案檢查（`limits.check_command`：唯讀 403
+    read_only、方案模組 403 plan_module、公司寫入速率 429 rate_limit）與模組閘（只對業務模組，
+    403 module_disabled）；11. handler，之後是方案的筆數上限（`limits_counted.check_plan_records`，
+    403 plan_record_limit）；12. `workspace.seq` 加 1，history 的 seq 與 version 都記這個值；
+13. 一致性檢查：略過工作區大小，集合筆數上限改用 `APP__RECORD_LIMIT`（預設不限制；有方案或
+    授權來源時不檢查，改由第 11 步的方案上限）；
 14. 稽核紀錄（`audit.command`）；15. 收據。全部在同一個交易，任何一步失敗整筆回滾。
 提交之後才以背景工作寄出 handler 排入的信（`ctx.mails`）。
 
@@ -36,8 +39,16 @@ API 金鑰身分（`run_api_key`／`api_key_read`，子專案 5 §5.11）：外�
 模擬模式含工作區大小上限）→ 正式模式寫稽核（`actor_kind="api_key"`、`account_id` 為空、
 記下 `api_key_id`）→ 收據。模擬模式鎖的是擁有沙盒的 `workspace_session` 列，與畫面上的
 命令同一把鎖。
+
+平台支援人員（子專案 6 Task 12，preflight R-27）：請求帶 `X-Support-Grant` 時，
+- 讀取（`company_read`／`touch_session`）改走支援身分（`support.identity.support_read`）：只在
+  雲端正式模式、只接受 GET，需要 cookie `erpcrm_support` 與有效的支援授權，角色是
+  `platform_support`（只有 `:read` 權限），每次查看都寫公司與平台的稽核紀錄；
+- 寫入（命令、偏好、驗證路由）在 Origin 檢查之後、身分檢查之前一律 403 `support_read_only`
+  （`reject_support_write`）。
 """
 
+import functools
 import hmac
 import json
 import re
@@ -62,6 +73,7 @@ from src.core import clock
 from src.core.canonical import digest
 from src.core.ids import token_hex
 from src.core.problem import Problem, ensure
+from src.middleware import request_log
 from src.middleware.session import hash_token, request_scheme, session_token
 from src.modules.auth import service as auth_service
 from src.modules.auth import throttle as auth_throttle
@@ -70,6 +82,9 @@ from src.platform import (
     audit,
     commands,
     invariants,
+    limits,
+    limits_counted,
+    metrics,
     permissions,
     ratelimit,
     receipts,
@@ -98,10 +113,44 @@ _UUID_RE = re.compile(
 )
 # 沒有指定權限的讀取（touch_session）在正式模式需要的權限
 READ_PERMISSION = "company:read"
+# 平台支援人員的請求以這個標頭帶支援授權 id（子專案 6 Task 12）
+SUPPORT_HEADER = "x-support-grant"
 
 Handler = Callable[[CommandContext, dict[str, Any]], str | None]
 AuthHandler = Callable[[auth_service.AuthContext, dict[str, Any]], Any]
 T = TypeVar("T")
+
+
+def _outcome(out: object) -> str:
+    """命令結果的監控分類：重送（收據回放）為 replayed，其他為 ok。"""
+    if isinstance(out, dict):
+        replayed = out.get("replayed")
+    elif isinstance(out, JSONResponse):
+        replayed = out.headers.get(REPLAYED_HEADER) == "true"
+    else:
+        replayed = getattr(out, "replayed", False)
+    return "replayed" if replayed else "ok"
+
+
+def _counted[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
+    """命令的監控計數 `erpcrm_commands_total{action,outcome}`（子專案 6 Task 17）：`action` 是
+    命令表宣告的名稱（關鍵字參數）；Problem 記為 rejected，其他例外記為 error。"""
+
+    @functools.wraps(fn)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        action = str(kwargs.get("action", ""))
+        try:
+            out = fn(*args, **kwargs)
+        except Problem:
+            metrics.count_command(action, "rejected")
+            raise
+        except Exception:
+            metrics.count_command(action, "error")
+            raise
+        metrics.count_command(action, _outcome(out))
+        return out
+
+    return wrapper
 
 
 class MutationResponse(TypedDict):
@@ -115,6 +164,8 @@ class MutationResponse(TypedDict):
     # 只回一次的值（`ctx.reveal`，例如新建金鑰的原文）：只在第一次執行時出現，
     # 不寫入收據與 history，重送（replayed）時沒有這個欄位
     reveal: NotRequired[dict[str, str]]
+    # 邀請信因收件人額度延後寄出（`ctx.mail_deferred`）；只在第一次執行時出現
+    mail_deferred: NotRequired[bool]
 
 
 async def raw_body(request: Request) -> bytes:
@@ -301,6 +352,23 @@ def retry_on_lock_conflict() -> Iterator[None]:
         raise
 
 
+def support_requested(request: Request) -> bool:
+    """請求帶 `X-Support-Grant`（平台支援人員）。"""
+    return SUPPORT_HEADER in request.headers
+
+
+def support_read_only() -> Problem:
+    return Problem(403, "support_read_only", "平台支援人員只能查看，不能修改資料")
+
+
+def reject_support_write(request: Request, settings: Settings) -> None:
+    """寫入請求帶 `X-Support-Grant`：Origin 檢查之後、任何身分檢查之前一律 403
+    `support_read_only`（平台支援人員只能查看）。不帶標頭的請求不受影響。"""
+    if support_requested(request):
+        check_origin(request, settings)
+        raise support_read_only()
+
+
 def company_header(request: Request) -> uuid.UUID:
     """`X-Company-Id`；缺少或不是 UUID 時 422 company_required。"""
     raw = request.headers.get(COMPANY_HEADER, "").strip()
@@ -354,6 +422,7 @@ def company_context(
     company_id: uuid.UUID,
     *,
     lock: bool,
+    request: Request | None = None,
 ) -> CommandContext:
     """正式模式第 6–7 步：有效角色（不是成員時 404 company_missing），寫入時鎖住公司列。
 
@@ -366,10 +435,7 @@ def company_context(
         roles, firm_id = permissions.effective_roles(
             db, account.id, company_id, deployment=deployment
         )
-    # 一致性檢查的筆數上限（見 records.record_limit）與模式（見 records.session_mode）
-    db.info[records.PRODUCTION_LIMIT_KEY] = settings.app.record_limit
-    db.info[records.MODE_KEY] = records.PRODUCTION
-    return CommandContext(
+    ctx = CommandContext(
         db=db,
         session_row=None,
         workspace=workspace,
@@ -381,6 +447,30 @@ def company_context(
         roles=roles,
         firm_id=firm_id,
     )
+    production_limits(ctx)
+    if request is not None:
+        # 請求日誌的公司 id：確認是成員之後才記（只有 id，不記標頭原文或公司名稱）
+        request_log.note(request, company_id=workspace.id)
+    return ctx
+
+
+def production_limits(ctx: CommandContext) -> None:
+    """正式模式命令與讀取的模式標記（見 `records.session_mode`）與筆數上限（見
+    `records.record_limit`）：有方案或授權來源時地基的 422 record_limit 不檢查，改由
+    `limits_counted.check_plan_records` 擋（403 plan_record_limit）；沒有來源時沿用
+    `APP__RECORD_LIMIT`。"""
+    db = ctx.db
+    db.info[records.PRODUCTION_LIMIT_KEY] = (
+        None if limits.sourced(ctx) else ctx.settings.app.record_limit
+    )
+    db.info[records.MODE_KEY] = records.PRODUCTION
+
+
+def module_gate(workspace: WorkspaceRow, module: str | None) -> None:
+    """模組閘：只對業務模組（有 ModuleSpec 的模組）檢查公司是否啟用（preflight R-1）；
+    平台功能（例如匯入的 `migration`）沒有 ModuleSpec，不在 `workspace.modules`，不檢查。"""
+    if module is not None and registry.get_spec(module, registry.PRODUCTION) is not None:
+        ensure(module in workspace.modules, 403, "module_disabled", "模組未啟用")
 
 
 _SESSION_UNDER_LOCK = text("SELECT csrf FROM auth_session WHERE id = :id FOR SHARE")
@@ -400,13 +490,23 @@ def recheck_session(db: Session, request: Request, auth_session: AuthSessionRow)
 
 def _production_read(request: Request, permission: str) -> Iterator[CommandContext]:
     """正式模式的讀取：帳號 → 帳號速率 → `X-Company-Id` → 有效角色 → 權限，
-    之後以單一 REPEATABLE READ 交易交出唯讀用的 context（不加鎖、不寫入）。"""
+    之後以單一 REPEATABLE READ 交易交出唯讀用的 context（不加鎖、不寫入）。
+
+    請求帶 `X-Support-Grant` 時改走平台支援人員的唯讀身分（`support.identity.support_read`），
+    不看 `erpcrm_auth`。"""
     settings = _settings(request)
+    if support_requested(request):
+        from src.modules.support import identity
+
+        yield from identity.support_read(request, settings, permission)
+        return
     account, auth_session = _production_account(request, settings)
     company_id = company_header(request)
     with Session(request.app.state.engine, expire_on_commit=False) as db:
         db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
-        ctx = company_context(db, settings, account, auth_session, company_id, lock=False)
+        ctx = company_context(
+            db, settings, account, auth_session, company_id, lock=False, request=request
+        )
         permissions.check(ctx, permission)
         yield ctx
 
@@ -454,17 +554,23 @@ def _precheck_access(
     company_id: uuid.UUID,
     action: str,
     module: str | None,
+    *,
+    limits_check: bool = True,
 ) -> None:
     """`before_lock` 之前的唯讀檢查（不加鎖）：成員資格（不是成員 404 company_missing）、
-    命令權限（403 permission_denied）與模組閘（403 module_disabled）。鎖內照常重新檢查。"""
+    命令權限（403 permission_denied）、方案（唯讀與方案模組，不計速率）與模組閘（403
+    module_disabled）。鎖內照常重新檢查。重送（`limits_check=False`）不做方案檢查：重送不寫入
+    任何資料，鎖內直接回原本的結果（preflight R-3）。"""
     with Session(request.app.state.engine, expire_on_commit=False) as db:
         try:
-            ctx = company_context(db, settings, account, auth_session, company_id, lock=False)
-            permissions.check(ctx, commands.get(action).permission)
-            if module is not None:
-                ensure(
-                    module in ctx.require_workspace().modules, 403, "module_disabled", "模組未啟用"
-                )
+            ctx = company_context(
+                db, settings, account, auth_session, company_id, lock=False, request=request
+            )
+            command = commands.get(action)
+            permissions.check(ctx, command.permission)
+            if limits_check:
+                limits.check_command(ctx, command, _plan_module(action, module), count_rate=False)
+            module_gate(ctx.require_workspace(), module)
         finally:
             db.rollback()
 
@@ -480,6 +586,11 @@ def _has_receipt(request: Request, auth_session: AuthSessionRow, company_id: uui
             return receipts.find_production(db, auth_session.id, company_id, key) is not None
         finally:
             db.rollback()
+
+
+def _plan_module(action: str, module: str | None) -> str | None:
+    """方案檢查的模組：管線的模組閘；沒有時是宣告命令的模組。"""
+    return module if module is not None else commands.module_of(action)
 
 
 class CommandPipeline:
@@ -540,6 +651,7 @@ class CommandPipeline:
             db.commit()
             return out
 
+    @_counted
     def mutate(
         self,
         request: Request,
@@ -632,6 +744,7 @@ class CommandPipeline:
     ) -> T:
         """正式模式的偏好寫入：帳號、速率、Origin＋CSRF、公司、角色、公司列鎖、權限、body、
         handler。不需要 Idempotency-Key，不增加序號，不寫 history 與收據。"""
+        reject_support_write(request, settings)
         account, auth_session = _production_account(request, settings)
         check_origin(request, settings)
         check_csrf(request, auth_session.csrf)
@@ -641,7 +754,9 @@ class CommandPipeline:
             Session(request.app.state.engine, expire_on_commit=False) as db,
         ):
             try:
-                ctx = company_context(db, settings, account, auth_session, company_id, lock=True)
+                ctx = company_context(
+                    db, settings, account, auth_session, company_id, lock=True, request=request
+                )
                 recheck_session(db, request, auth_session)
                 permissions.check(ctx, commands.get(action).permission)
                 body = parse_body(raw, body_limit)
@@ -667,7 +782,9 @@ class CommandPipeline:
         before_lock: Callable[[uuid.UUID], None] | None = None,
     ) -> MutationResponse:
         """正式模式的業務命令（順序見模組說明）。整個命令在同一個交易，失敗時整筆回滾；
-        速率計數在第 3 步已另外提交。"""
+        速率計數在第 3 步已另外提交。平台支援人員（帶 `X-Support-Grant`）在 Origin 檢查之後、
+        身分檢查之前一律 403 `support_read_only`。"""
+        reject_support_write(request, settings)
         account, auth_session = _production_account(request, settings)
         # 4：Origin 與 CSRF
         check_origin(request, settings)
@@ -676,13 +793,24 @@ class CommandPipeline:
         company_id = company_header(request)
         # 鎖外的準備工作（例如解析上傳檔），不佔公司列鎖；先確認成員、權限與模組閘
         if before_lock is not None:
-            _precheck_access(request, settings, account, auth_session, company_id, action, module)
+            # 重送（已有同一個 Idempotency-Key 的收據）時鎖內直接回原本的結果，不必做準備工作，
+            # 也不做方案檢查（唯讀或降級之後重送照樣拿到原本的結果）
+            replay = _has_receipt(request, auth_session, company_id)
+            _precheck_access(
+                request,
+                settings,
+                account,
+                auth_session,
+                company_id,
+                action,
+                module,
+                limits_check=not replay,
+            )
             # 準備工作可能呼叫外部服務（例如加值中心）：沒有合格的 Idempotency-Key 時先擋下，
             # 不讓一個鎖內才會被拒絕（422 key_required）的請求在外部留下結果
             key = request.headers.get("idempotency-key", "")
             ensure(_KEY_RE.fullmatch(key) is not None, 422, "key_required", "請提供操作識別")
-            # 重送（已有同一個 Idempotency-Key 的收據）時鎖內直接回原本的結果，不必做準備工作
-            if not _has_receipt(request, auth_session, company_id):
+            if not replay:
                 before_lock(company_id)
         with (
             retry_on_lock_conflict(),
@@ -690,12 +818,15 @@ class CommandPipeline:
         ):
             try:
                 # 6–7：有效角色與公司列鎖
-                ctx = company_context(db, settings, account, auth_session, company_id, lock=True)
+                ctx = company_context(
+                    db, settings, account, auth_session, company_id, lock=True, request=request
+                )
                 # 7 之後：工作階段仍有效、csrf 仍相符（並行的登出或輪換）
                 recheck_session(db, request, auth_session)
                 workspace = ctx.require_workspace()
-                # 8：權限，之後是模組閘
-                permissions.check(ctx, commands.get(action).permission)
+                # 8：權限，之後是方案檢查與模組閘
+                command = commands.get(action)
+                permissions.check(ctx, command.permission)
                 # 9：Idempotency-Key
                 key = request.headers.get("idempotency-key", "")
                 ensure(_KEY_RE.fullmatch(key) is not None, 422, "key_required", "請提供操作識別")
@@ -719,13 +850,16 @@ class CommandPipeline:
                         "replayed": True,
                         "warnings": [],
                     }
-                if module is not None:
-                    ensure(module in workspace.modules, 403, "module_disabled", "模組未啟用")
+                # 方案檢查（唯讀、方案模組、公司寫入速率），重送不檢查（不寫入任何資料）
+                limits.check_command(ctx, command, _plan_module(action, module))
+                module_gate(workspace, module)
                 # 11：業務邏輯；稽核紀錄從這裡開始記下資料列的變動
                 expected = workspace.seq
                 audit.track(db, request)
                 result = handler(ctx, body)
                 db.flush()
+                # 方案的筆數上限（只計這次新增了列的集合）
+                limits_counted.check_plan_records(ctx)
                 # 12：序號與 history
                 workspace.seq = expected + 1
                 db.add(
@@ -771,6 +905,8 @@ class CommandPipeline:
         }
         if ctx.reveal is not None:
             response["reveal"] = ctx.reveal
+        if ctx.mail_deferred:
+            response["mail_deferred"] = True
         return response
 
     def auth_write(
@@ -804,6 +940,7 @@ class CommandPipeline:
         settings = _settings(request)
         commands.require_available(settings, action, None, path=commands.route_path(request))
         check_origin(request, settings)
+        reject_support_write(request, settings)
         with retry_on_lock_conflict():
             return self._auth_write(
                 request,
@@ -1015,6 +1152,7 @@ class SystemResult:
     replayed: bool
 
 
+@_counted
 def run_system(
     engine: Engine,
     settings: Settings,
@@ -1079,13 +1217,6 @@ def run_system(
                         403, "permission_denied", "代表的帳號不是這家公司的成員"
                     ) from None
             owner = commands.module_of(action)
-            if (
-                not command.module_exempt
-                and registry.get_spec(owner, registry.PRODUCTION) is not None
-            ):
-                ensure(owner in workspace.modules, 403, "module_disabled", "模組未啟用")
-            db.info[records.PRODUCTION_LIMIT_KEY] = settings.app.record_limit
-            db.info[records.MODE_KEY] = records.PRODUCTION
             ctx = CommandContext(
                 db=db,
                 session_row=None,
@@ -1096,10 +1227,16 @@ def run_system(
                 actor_kind="system",
                 on_behalf_of_account_id=on_behalf_of_account_id,
             )
+            production_limits(ctx)
+            # 方案檢查：唯讀與方案模組（系統身分不計公司寫入速率；保存期限的義務不檢查方案模組）
+            limits.check_command(ctx, command, None if command.module_exempt else owner)
+            if not command.module_exempt:
+                module_gate(workspace, owner)
             expected = workspace.seq
             audit.track(db, None)
             result = handler(ctx, dict(payload))
             db.flush()
+            limits_counted.check_plan_records(ctx)
             workspace.seq = expected + 1
             db.add(
                 HistoryRow(
@@ -1142,25 +1279,33 @@ REPLAYED_HEADER = "Idempotent-Replayed"
 _API_KEY_IDEMPOTENCY_RE = _SYSTEM_KEY_RE
 
 
-def _client_ip(request: Request) -> str:
-    # 與稽核、登入節流相同：不讀 X-Forwarded-For（代理後面由 uvicorn 的 proxy headers 處理）
-    return request.client.host if request.client is not None else ""
-
-
 def _api_key_identity(request: Request, settings: Settings) -> ApiKeyRow:
     """驗證金鑰並計入金鑰速率，在獨立的短交易提交（之後的步驟失敗也計入速率；超過上限的
-    請求不計數）。驗證失敗不記日誌。"""
+    請求不計數）。驗證失敗不記日誌。
+
+    無效金鑰的節流（preflight R-48）：每次 401 以另一個短交易計入這個 IP 的失敗數
+    （`login_attempt` 範圍 `api_key_ip`，與沒有工作階段的驗證路由同一個速率）；這一分鐘的失敗數
+    已達上限時，在解析金鑰之前就回 429 `rate_limit`。不論金鑰存不存在，失敗的回應與計數都相同，
+    計數只依 IP（鍵是 sha256），由 `throttle.purge` 清除。"""
+    ip = auth_throttle.client_ip(request)
     with retry_on_lock_conflict(), Session(request.app.state.engine, expire_on_commit=False) as db:
         try:
             now = clock.utcnow()
-            key = apikeys.authenticate(
-                db, settings, request.headers.get("authorization"), _client_ip(request), now
-            )
+            auth_throttle.check_api_key_ip(db, ip, now)
+            key = apikeys.authenticate(db, settings, request.headers.get("authorization"), ip, now)
             apikeys.hit(db, key, now)
             db.commit()
+        except Problem as exc:
+            db.rollback()
+            if exc.status == 401:
+                auth_throttle.hit_api_key_ip(db, ip, now)
+                db.commit()
+            raise
         except BaseException:
             db.rollback()
             raise
+    request_log.note(request, company_id=key.workspace_id)
+    request_log.note_actor(request, "api_key", api_key_id=key.id)
     return key
 
 
@@ -1229,10 +1374,7 @@ def _api_key_context(
     session_row: WorkspaceSessionRow | None = None,
 ) -> CommandContext:
     production = settings.app.mode == "production"
-    if production:
-        db.info[records.PRODUCTION_LIMIT_KEY] = settings.app.record_limit
-        db.info[records.MODE_KEY] = records.PRODUCTION
-    return CommandContext(
+    ctx = CommandContext(
         db=db,
         session_row=session_row,
         workspace=workspace,
@@ -1243,6 +1385,9 @@ def _api_key_context(
         api_key_id=key.id,
         api_key=key,
     )
+    if production:
+        production_limits(ctx)
+    return ctx
 
 
 def _api_key_result(body: dict[str, Any]) -> str | None:
@@ -1251,6 +1396,7 @@ def _api_key_result(body: dict[str, Any]) -> str | None:
     return value if isinstance(value, str) else None
 
 
+@_counted
 def run_api_key(
     request: Request,
     raw: bytes,
@@ -1304,16 +1450,18 @@ def run_api_key(
                     status_code=prior["status_code"],
                     headers={REPLAYED_HEADER: "true"},
                 )
+            ctx = _api_key_context(db, settings, workspace, key_row, now, session_row)
             if production:
                 owner = commands.module_of(action)
-                if registry.get_spec(owner, registry.PRODUCTION) is not None:
-                    ensure(owner in workspace.modules, 403, "module_disabled", "模組未啟用")
-            ctx = _api_key_context(db, settings, workspace, key_row, now, session_row)
+                limits.check_command(ctx, commands.get(action), owner)
+                module_gate(workspace, owner)
             expected = workspace.seq
             if production:
                 audit.track(db, request)
             status_code, out = handler(ctx, body)
             db.flush()
+            if production:
+                limits_counted.check_plan_records(ctx)
             if production:
                 result = _api_key_result(out)
                 workspace.seq = expected + 1
@@ -1373,12 +1521,8 @@ def api_key_read(
             now = clock.utcnow()
             workspace, key_row, _ = _api_key_scope(db, settings, key_row, now, lock=False)
             apikeys.require_scope(key_row, scope)
-            if (
-                module is not None
-                and settings.app.mode == "production"
-                and registry.get_spec(module, registry.PRODUCTION) is not None
-            ):
-                ensure(module in workspace.modules, 403, "module_disabled", "模組未啟用")
+            if settings.app.mode == "production":
+                module_gate(workspace, module)
             yield _api_key_context(db, settings, workspace, key_row, now)
 
     return dependency

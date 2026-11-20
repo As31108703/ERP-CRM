@@ -1,8 +1,13 @@
 <script setup lang="ts">
 import type { ProfileForm } from "./tradeProfile";
+import type { ErpOption } from "./useErpOptions";
 
-/** 交易資料欄位（客戶與供應商共用）。`bank`：顯示銀行帳號；`shipping`：顯示收貨地址。 */
-defineProps<{ form: ProfileForm; prefix: string; disabled?: boolean; bank?: boolean; shipping?: boolean }>();
+/**
+ * 交易資料欄位（客戶與供應商共用）。`bank`：顯示銀行帳號；`shipping`：顯示收貨地址。
+ * `terms`：付款方式的選項（頁面以 `useErpOptions` 讀 `/erp/options` 的 `payment_terms` 傳下來；
+ * 前端不另存名稱）。
+ */
+defineProps<{ form: ProfileForm; prefix: string; terms: ErpOption[]; disabled?: boolean; bank?: boolean; shipping?: boolean }>();
 </script>
 
 <template>
@@ -13,8 +18,7 @@ defineProps<{ form: ProfileForm; prefix: string; disabled?: boolean; bank?: bool
   <label class="field">
     <span class="field__label">付款方式</span>
     <select v-model="form.payment_terms" :disabled="disabled" :data-testid="`${prefix}-field-payment_terms`">
-      <option value="cash">現結</option>
-      <option value="monthly">月結</option>
+      <option v-for="o in terms" :key="o.value" :value="o.value">{{ o.label }}</option>
     </select>
   </label>
   <label v-if="form.payment_terms === 'monthly'" class="field">

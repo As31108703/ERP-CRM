@@ -14,7 +14,7 @@ from src.modules.erp import api
 from src.modules.erp.common import docs, routes
 from src.modules.erp.common.docs import DocHeader, DocLine, VoidBlocker
 from src.modules.erp.common.qty import parse_qty
-from src.platform import commands
+from src.platform import commands, limits_counted
 from src.platform.commands import Command
 from src.platform.context import CommandContext
 from tests.erp.helpers import ERP_SETTINGS, ErpUser
@@ -127,6 +127,7 @@ def probe(
             if stmt.strip():
                 conn.execute(text(stmt))
     monkeypatch.setattr(docs, "_TABLES", dict(docs._TABLES))
+    monkeypatch.setattr(limits_counted, "_COUNTED", dict(limits_counted._COUNTED))
     monkeypatch.setattr(commands, "_COMMANDS", dict(commands._COMMANDS))
     monkeypatch.setattr(commands, "_PRODUCTION_ACTIONS", set(commands._PRODUCTION_ACTIONS))
     docs.register_doc_table(

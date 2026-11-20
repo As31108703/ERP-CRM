@@ -14,6 +14,7 @@
 
 import re
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -27,7 +28,7 @@ from src.core import clock
 from src.core.ids import new_id, token_hex
 from src.core.problem import Problem, ensure
 from src.middleware.session import hash_token
-from src.modules.auth import passwords, throttle, tokens
+from src.modules.auth import invite_mail, passwords, throttle, tokens
 from src.modules.auth import service as auth_service
 from src.modules.auth.entity import AccountRow, AuthSessionRow
 from src.modules.catalog.templates import get_template, resolve_modules
@@ -41,7 +42,8 @@ from src.modules.company.entity import (
     MembershipRow,
 )
 from src.modules.guide.entity import GUIDED, GuideStateRow
-from src.platform import audit, permissions
+from src.modules.legal import service as legal_service
+from src.platform import audit, limits, permissions
 from src.platform.context import CommandContext, WorkspaceRow
 
 NAME_MAX = 100
@@ -49,6 +51,8 @@ INVITE_TTL = tokens.TTL["invite"]
 # 自架版建立公司時的交易鎖（只能有一家公司，並行建立也只會成功一次）
 _SINGLE_COMPANY_LOCK = 7311
 _HEX64_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
+# 受邀人收件匣（`GET /api/v1/auth/invitations`）的邀請種類
+INVITATION_KIND = "company"
 
 
 # --- 共用 ----------------------------------------------------------------------------
@@ -201,6 +205,8 @@ def create_company(
         ).first()
         if exists is not None:
             raise Problem(409, "single_company", "自架版只能有一家公司")
+    # 其他模組登記的建立前檢查（例如雲端版每個帳號同時試用中的公司上限），在寫入公司列之前
+    hooks.run_prechecks(db, settings, account_id)
     company_id = uuid.uuid4()
     inserted = db.execute(
         pg_insert(WorkspaceRow.__table__)
@@ -217,7 +223,12 @@ def create_company(
             tax_id=valid_tax_id,
             seq=0,
         )
-        .on_conflict_do_nothing(index_elements=["tax_id"], index_where=text("tax_id IS NOT NULL"))
+        # 與唯一索引 `workspace_tax_id_idx` 的條件相同：已釋出的統一編號（停用期滿刪除、平台釋出）
+        # 不再占用，可以再建立公司（子專案 6 Task 10）
+        .on_conflict_do_nothing(
+            index_elements=["tax_id"],
+            index_where=text("tax_id IS NOT NULL AND tax_id_released_at IS NULL"),
+        )
         .returning(WorkspaceRow.__table__.c.id)
     ).first()
     if inserted is None:
@@ -241,15 +252,17 @@ def create_company(
     company = db.get(WorkspaceRow, company_id)
     assert company is not None
     # 其他模組登記的建立公司掛鉤（例如正式版進銷存的開帳日），在同一個交易內
-    hooks.run(db, company, now)
+    hooks.run(db, company, now, settings=settings)
     db.flush()
     return company
 
 
 def create(ctx: auth_service.AuthContext, body: dict[str, Any]) -> dict[str, Any]:
-    """`POST /api/v1/company {tax_id, name, industry}`：只需登入（帳號一定已驗證 email）。"""
+    """`POST /api/v1/company {tax_id, name, industry, accept_dpa?}`：只需登入（帳號一定已驗證
+    email）。雲端版有生效的個資委託處理條款時必須帶 `accept_dpa: 目前版本`，老闆代表公司同意
+    （否則 409 legal_acceptance_required，公司不會建立）；其他欄位的檢查在前。"""
     account, session = ctx.require()
-    _only_keys(body, {"tax_id", "name", "industry"})
+    _only_keys(body, {"tax_id", "name", "industry", "accept_dpa"})
     company = create_company(
         ctx.db,
         ctx.settings,
@@ -259,6 +272,11 @@ def create(ctx: auth_service.AuthContext, body: dict[str, Any]) -> dict[str, Any
         industry=body.get("industry"),
         now=ctx.now,
     )
+    if legal_service.enabled(ctx.settings):
+        documents = legal_service.check_company(ctx.db, body.get("accept_dpa"), ctx.now)
+        legal_service.record(
+            ctx.db, documents, ctx.now, ctx.ip, account_id=account.id, company_id=company.id
+        )
     csrf = _set_active_company(ctx.db, session, company.id)
     fields = {
         "company_name": company.company_name,
@@ -492,6 +510,14 @@ def update_member(ctx: CommandContext, body: dict[str, Any], account_id: str) ->
     current = _member_roles(ctx.db, company.id, target)
     if permissions.OWNER in current and permissions.OWNER not in roles:
         _ensure_other_owner(ctx.db, company.id)
+    # 只有記帳士角色的成員改為佔名額的角色時，計入方案的成員數上限（子專案 6）
+    limits.check_seats(
+        ctx.db,
+        ctx.settings,
+        company.id,
+        ctx.now,
+        adding=int(limits.takes_seat(roles) and not limits.takes_seat(current)),
+    )
     _replace_roles(ctx.db, company.id, target, roles)
     audit.note(
         ctx,
@@ -533,11 +559,11 @@ def _invite_mail(settings: Settings, company: WorkspaceRow, token: str) -> tuple
     link = tokens.link(auth_service.public_origin(settings), "invite", token)
     days = INVITE_TTL // timedelta(days=1)
     return (
-        "邀請您加入公司",
+        "邀請你加入公司",
         f"{auth_service.MAIL_GREETING}\n\n"
-        f"您受邀加入「{company.company_name}」（統一編號 {company.tax_id}）。"
+        f"你受邀加入「{company.company_name}」（統一編號 {company.tax_id}）。"
         f"請在 {days} 天內開啟以下連結接受邀請：\n{link}\n\n"
-        "如果您不認識這家公司，請忽略這封信。\n" + auth_service.INVITE_FOOTER,
+        "如果你不認識這家公司，請忽略這封信。\n" + auth_service.INVITE_FOOTER,
     )
 
 
@@ -608,6 +634,10 @@ def invite(ctx: CommandContext, body: dict[str, Any]) -> str:
         raise Problem(429, "rate_limit", "這一小時寄出的邀請較多，請稍候再試")
     if _member_by_email(ctx.db, company.id, key):
         raise Problem(409, "member_exists", "這個 email 已經是公司成員")
+    # 方案的成員數上限（子專案 6）：記帳士不佔名額
+    limits.check_seats(
+        ctx.db, ctx.settings, company.id, ctx.now, adding=int(limits.takes_seat(roles))
+    )
     row, token = issue_invitation(
         ctx.db,
         company,
@@ -618,9 +648,14 @@ def invite(ctx: CommandContext, body: dict[str, Any]) -> str:
         now=ctx.now,
     )
     # 邀請信有自己的收件人額度，以（這家公司, 收件人）計算（與驗證、重設密碼信分開，大量邀請
-    # 不會擋掉收件人自己的驗證與重設密碼信）；超過時不寄，回應不變
-    if throttle.allow_invite_mail(ctx.db, company.id, key, ctx.now):
+    # 不會擋掉收件人自己的驗證與重設密碼信）；付費中的公司不受全域額度限制。超過時照樣建立邀請，
+    # 回應加 `mail_deferred`，下一個整點起補寄（受邀人登入後也能在收件匣接受）
+    paying = hooks.paying(ctx.db, company.id)
+    if throttle.allow_invite_mail(ctx.db, company.id, key, ctx.now, bypass_global=paying):
         ctx.mails.append((email, *_invite_mail(ctx.settings, company, token)))
+    else:
+        invite_mail.defer(ctx.db, INVITATION_KIND, str(row.id), ctx.now)
+        ctx.mail_deferred = True
     # 受邀人的 email 是個資，只記已變更；權杖不寫入
     audit.note(
         ctx,
@@ -647,25 +682,35 @@ _VALID_INVITATION = (
 def _lock_invitation(
     db: Session, token: object, now: datetime, settings: Settings
 ) -> tuple[WorkspaceRow, InvitationRow]:
-    """依「公司列 → 邀請 → 帳號」的鎖順序取得有效的邀請（帳號由呼叫端之後再鎖）：
+    """以權杖取得有效的邀請（見 `_lock_valid`）；任何一項不成立時 410 token_invalid。"""
+    if not isinstance(token, str) or _HEX64_RE.fullmatch(token) is None:
+        raise _token_invalid()
+    return _lock_valid(
+        db, InvitationRow.token_hash == hash_token(token), now, settings, _token_invalid
+    )
+
+
+def _lock_valid(
+    db: Session,
+    match: Any,
+    now: datetime,
+    settings: Settings,
+    fail: Callable[[], Problem],
+) -> tuple[WorkspaceRow, InvitationRow]:
+    """依「公司列 → 邀請 → 帳號」的鎖順序取得 `match` 指定的有效邀請（帳號由呼叫端之後再鎖）：
 
     1. 不加鎖查出邀請所屬的公司；2. 鎖住公司列（與成員異動、公司命令相同的鎖）；
     3. 以 `FOR UPDATE` 鎖住邀請並重新確認未接受、未作廢、未過期；
     4. 邀請人（命令列建立的邀請沒有邀請人，不檢查）必須仍能管理這家公司的成員，且帳號未停用。
-    任何一項不成立時 410 token_invalid。"""
-    if not isinstance(token, str) or _HEX64_RE.fullmatch(token) is None:
-        raise _token_invalid()
-    token_hash = hash_token(token)
-    company_id = db.exec(
-        select(InvitationRow.company_id).where(InvitationRow.token_hash == token_hash)
-    ).first()
+    任何一項不成立時拋出 `fail()`。"""
+    company_id = db.exec(select(InvitationRow.company_id).where(match)).first()
     company = _lock_company(db, company_id) if company_id is not None else None
     if company is None:
-        raise _token_invalid()
+        raise fail()
     row = db.exec(
         select(InvitationRow)
         .where(
-            InvitationRow.token_hash == token_hash,
+            match,
             InvitationRow.expires_at > now,  # type: ignore[operator]
             *_VALID_INVITATION,
         )
@@ -673,11 +718,11 @@ def _lock_invitation(
         .execution_options(populate_existing=True)
     ).first()
     if row is None:
-        raise _token_invalid()
+        raise fail()
     if row.invited_by is not None and not _can_manage_members(
         db, row.invited_by, company.id, settings
     ):
-        raise _token_invalid()
+        raise fail()
     return company, row
 
 
@@ -693,6 +738,7 @@ def _can_manage_members(
 
 def _join(
     db: Session,
+    settings: Settings,
     company: WorkspaceRow,
     invitation: InvitationRow,
     account_id: uuid.UUID,
@@ -702,7 +748,8 @@ def _join(
     (加入前的角色（原本不是有效成員時為 None）, 加入後的角色)。
 
     已是有效成員時角色取聯集，不會因此移除任何角色（最後一位 owner 的規則不受影響）；
-    先前被移除的成員恢復為 active。"""
+    先前被移除的成員恢復為 active。加入後才佔名額時檢查方案的成員數上限（403 plan_seats，
+    邀請不會被用掉）。"""
     membership = db.get(MembershipRow, (company.id, account_id))
     prior: list[str] | None = None
     if membership is not None and membership.status == ACTIVE:
@@ -710,6 +757,14 @@ def _join(
         roles = sorted(set(prior) | set(invitation.roles))
     else:
         roles = sorted(set(invitation.roles))
+    limits.check_seats(
+        db,
+        settings,
+        company.id,
+        now,
+        adding=int(limits.takes_seat(roles) and not limits.takes_seat(prior or [])),
+    )
+    if prior is None:
         if membership is None:
             db.add(
                 MembershipRow(
@@ -762,12 +817,69 @@ def accept(ctx: auth_service.AuthContext, body: dict[str, Any]) -> dict[str, Any
         raise Problem(
             403, "invitation_email_mismatch", "這份邀請寄給另一個 email，請以受邀的 email 登入"
         )
-    prior, roles = _join(ctx.db, company, invitation, account.id, ctx.now)
+    prior, roles = _join(ctx.db, ctx.settings, company, invitation, account.id, ctx.now)
     _record_join(ctx, "company.accept", company, invitation, account.id, prior, roles)
     # 接受邀請的權杖證明擁有信箱（鎖的順序：公司列 → 邀請 → 帳號）
     if account.email_verified_at is None:
         account.email_verified_at = ctx.now
         ctx.db.add(account)
+    csrf = _set_active_company(ctx.db, session, company.id)
+    return {"company": company_out(company), "roles": roles, "csrf": csrf}
+
+
+def invitation_missing() -> Problem:
+    return Problem(404, "invitation_missing", "找不到這份邀請，可能已過期或已被撤回")
+
+
+_INBOX = text(
+    """
+    SELECT i.id, i.roles, i.expires_at, w.company_name, a.display_name AS inviter_name
+    FROM invitation i
+    JOIN workspace w ON w.id = i.company_id
+    LEFT JOIN account a ON a.id = i.invited_by
+    WHERE i.email_key = :key AND i.accepted_at IS NULL AND i.revoked_at IS NULL
+      AND i.expires_at > :now AND w.archived_at IS NULL AND w.tax_id IS NOT NULL
+    ORDER BY i.created_at, i.id
+    """
+)
+
+
+def inbox(db: Session, account: AccountRow, now: datetime) -> list[dict[str, Any]]:
+    """寄給這個帳號（已驗證的 email）、尚未接受的公司成員邀請（`GET /api/v1/auth/invitations`；
+    邀請信因額度延後或沒收到時，受邀人登入後照樣看得到）。"""
+    if account.email_verified_at is None:
+        return []
+    return [
+        {
+            "kind": INVITATION_KIND,
+            "id": str(r.id),
+            "inviter_name": r.inviter_name,
+            "company_or_firm_name": r.company_name,
+            "roles": list(r.roles),
+            "role_labels": permissions.role_labels(list(r.roles)),
+            "expires_at": clock.iso(r.expires_at),
+        }
+        for r in db.execute(_INBOX, {"key": account.email_key, "now": now})
+    ]
+
+
+def accept_by_id(ctx: auth_service.AuthContext, raw_id: str) -> dict[str, Any]:
+    """`POST /api/v1/auth/invitations/company/{id}/accept`：登入的帳號（已驗證的 email）接受寄給
+    自己的邀請；不存在、email 不符、已接受、已撤回或已過期一律 404 invitation_missing（不透露
+    邀請是否存在）。效果與以連結接受相同。"""
+    account, session = ctx.require()
+    invitation_id = _parse_uuid(raw_id)
+    if invitation_id is None or account.email_verified_at is None:
+        raise invitation_missing()
+    company, invitation = _lock_valid(
+        ctx.db,
+        (InvitationRow.id == invitation_id) & (InvitationRow.email_key == account.email_key),  # type: ignore[arg-type]
+        ctx.now,
+        ctx.settings,
+        invitation_missing,
+    )
+    prior, roles = _join(ctx.db, ctx.settings, company, invitation, account.id, ctx.now)
+    _record_join(ctx, "company.accept", company, invitation, account.id, prior, roles)
     csrf = _set_active_company(ctx.db, session, company.id)
     return {"company": company_out(company), "roles": roles, "csrf": csrf}
 
@@ -809,8 +921,46 @@ def signup(ctx: auth_service.AuthContext, body: dict[str, Any]) -> dict[str, Any
         tokens.revoke(ctx.db, "verify_email", account.id, ctx.now)
         ctx.db.add(account)
         ctx.db.flush()
-    prior, roles = _join(ctx.db, company, invitation, account.id, ctx.now)
+    prior, roles = _join(ctx.db, ctx.settings, company, invitation, account.id, ctx.now)
     _record_join(ctx, "company.signup", company, invitation, account.id, prior, roles)
     session = auth_service.start_session(ctx, account)
     _set_active_company(ctx.db, session, company.id)
     return auth_service.session_payload(ctx.db, account, session, ctx.settings)
+
+
+# --- 延後寄出的邀請信（子專案 6 計畫裁定 19） ----------------------------------------------------
+
+
+def _deferred(
+    db: Session, settings: Settings, payload: dict[str, Any], now: datetime
+) -> invite_mail.Pending | None:
+    """補寄公司成員邀請：邀請仍有效（未接受、未撤回、未過期、公司未封存）時才寄。可以寄時換一組
+    新權杖（權杖明文從來不存，原本那組沒有寄出過）。"""
+    invitation_id = _parse_uuid(payload.get("id"))
+    row = db.get(InvitationRow, invitation_id) if invitation_id is not None else None
+    if row is None or row.accepted_at is not None or row.revoked_at is not None:
+        return None
+    if row.expires_at <= now:
+        return None
+    company = db.get(WorkspaceRow, row.company_id)
+    if company is None or company.archived_at is not None or company.tax_id is None:
+        return None
+    invitation = row
+
+    def compose(session: Session) -> tuple[str, str]:
+        token = token_hex(32)
+        invitation.token_hash = hash_token(token)
+        session.add(invitation)
+        session.flush()
+        return _invite_mail(settings, company, token)
+
+    return invite_mail.Pending(
+        scope_id=company.id,
+        email=row.email,
+        email_key=row.email_key,
+        bypass_global=hooks.paying(db, company.id),
+        compose=compose,
+    )
+
+
+invite_mail.register(INVITATION_KIND, _deferred)

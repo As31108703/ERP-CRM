@@ -20,6 +20,8 @@ ACCOUNTANT = "accountant"
 SALES = "sales"
 WAREHOUSE = "warehouse"
 BOOKKEEPER = "bookkeeper"
+# 平台支援人員的虛擬角色（見 `_VIRTUAL_PERMISSIONS`）
+PLATFORM_SUPPORT = "platform_support"
 
 _ALL = (OWNER, ACCOUNTANT, SALES, WAREHOUSE, BOOKKEEPER)
 
@@ -30,20 +32,22 @@ ROLE_LABELS: dict[str, str] = {
     SALES: "業務",
     WAREHOUSE: "倉管",
     BOOKKEEPER: "記帳士",
+    PLATFORM_SUPPORT: "平台支援人員",
 }
 # 每個角色能做什麼（邀請與調整角色時給的一句話；後端定義，前端照登）。內容要跟下面的
 # `_TABLE` 一致：改了權限表就一起改這裡（權限名稱是程式代碼，沒辦法直接組成白話句子）
 ROLE_HINTS: dict[str, str] = {
     OWNER: "什麼都能做，包括管理成員、電子發票設定、通路與物流設定、API 金鑰、"
-    "重開已結帳的月份與年度",
+    "重開已結帳的月份與年度、從舊系統搬資料、方案與帳單、完整資料匯出、支援授權、"
+    "系統授權與診斷包、個資請求",
     ACCOUNTANT: "記帳、收付款與對帳、月結與年結、營業稅申報與成本結算，"
     "開立、作廢與折讓電子發票、登錄外部發票，也管客戶、銷貨、進貨與記帳事務所委任，"
-    "查看通路與物流",
+    "查看通路與物流，從舊系統搬資料、個資請求",
     SALES: "管理客戶與聯絡人、開銷貨單與零售、手動開立發票，上傳平台報表、出貨與單號，"
     "看得到客戶欠款",
-    WAREHOUSE: "進貨、管理庫存與生產工單，上傳平台報表、出貨與單號，看得到電子發票",
+    WAREHOUSE: "進貨、管理庫存與生產工單，上傳平台報表、出貨與單號，看得到電子發票，匯入期初庫存",
     BOOKKEEPER: "記帳、確認傳票、收付款與對帳、月結與年結（含重開）、營業稅申報與成本結算，"
-    "登錄外部發票，查看通路與物流",
+    "登錄外部發票，查看通路與物流，匯入期初應收應付與科目餘額",
 }
 
 
@@ -118,10 +122,36 @@ _TABLE: dict[str, set[str]] = {
     "logistics:write": _granted(OWNER, SALES, WAREHOUSE),
     "logistics:manage": _granted(OWNER),
     "developer:manage": _granted(OWNER),
+    # 子專案 6 §5.3.10：資料搬遷（記帳士可以做科目期初餘額，但完成開帳要公司自己的人按）
+    "migration:read": _granted(OWNER, ACCOUNTANT, WAREHOUSE, BOOKKEEPER),
+    "migration:master": _granted(OWNER, ACCOUNTANT),
+    "migration:inventory": _granted(OWNER, ACCOUNTANT, WAREHOUSE),
+    "migration:finance": _granted(OWNER, ACCOUNTANT, BOOKKEEPER),
+    "migration:complete": _granted(OWNER, ACCOUNTANT),
+    # 子專案 6 §5.5、§5.5.6、§5.6：方案與帳單、完整資料匯出、支援授權（只有老闆）
+    "billing:manage": _granted(OWNER),
+    "company:export": _granted(OWNER),
+    "support:grant": _granted(OWNER),
+    # 子專案 6 §5.4：自架版的系統授權（上傳授權檔，只有老闆）
+    "license:manage": _granted(OWNER),
+    # 子專案 6 §5.7：當事人的個資請求（查找、匯出、停止利用並遮蔽）
+    "privacy:manage": _granted(OWNER, ACCOUNTANT),
 }
 
 ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
     role: frozenset(p for p, roles in _TABLE.items() if role in roles) for role in _ALL
+}
+
+# 平台支援人員的虛擬角色（子專案 6 Task 12，preflight R-27）：只在支援授權有效期間以唯讀身分查看，
+# 不是公司的角色，不能指派（不在 `assignable_roles`，`effective_roles` 也不會給）。權限由權限表
+# 機械推得：每個以 `:read` 結尾的權限，但不含 `audit:read`（稽核紀錄只給公司自己的人），加上
+# `company:read`；沒有任何寫入、管理或匯出的權限
+SUPPORT_EXCLUDED = frozenset({"audit:read"})
+_VIRTUAL_PERMISSIONS: dict[str, frozenset[str]] = {
+    PLATFORM_SUPPORT: frozenset(
+        p for p in _TABLE if p.endswith(":read") and p not in SUPPORT_EXCLUDED
+    )
+    | {"company:read"},
 }
 
 
@@ -164,7 +194,7 @@ def permissions_of(roles: frozenset[str]) -> frozenset[str]:
     """角色的權限聯集；未知角色沒有任何權限。"""
     out: set[str] = set()
     for role in roles:
-        out |= ROLE_PERMISSIONS.get(role, frozenset())
+        out |= ROLE_PERMISSIONS.get(role, _VIRTUAL_PERMISSIONS.get(role, frozenset()))
     return frozenset(out)
 
 
@@ -175,12 +205,27 @@ def has(roles: frozenset[str], permission: str) -> bool:
 def check(ctx: CommandContext, permission: str) -> None:
     """目前的有效角色沒有這個權限時 403 permission_denied。"""
     if not has(ctx.roles, permission):
-        raise Problem(403, "permission_denied", "您的角色沒有這項操作的權限")
+        raise Problem(403, "permission_denied", "你的角色沒有這項操作的權限")
+
+
+_OWNER_EMAILS = text(
+    "SELECT a.email FROM membership m "
+    "JOIN membership_role r ON r.company_id = m.company_id AND r.account_id = m.account_id "
+    "JOIN account a ON a.id = m.account_id "
+    "WHERE m.company_id = :c AND m.status = 'active' AND r.role = :owner "
+    "AND a.disabled_at IS NULL ORDER BY a.email"
+)
+
+
+def owner_emails(db: Session, company_id: uuid.UUID) -> list[str]:
+    """公司所有有效 owner 的 email（成員資格有效、帳號未停用），依 email 排序；
+    給系統寄給老闆的通知（webhook 自動停用、訂閱提醒信）。"""
+    return list(db.execute(_OWNER_EMAILS, {"c": company_id, "owner": OWNER}).scalars())
 
 
 def company_missing() -> Problem:
     """不是公司成員、也不是有效的記帳士：與公司不存在相同，不透露公司是否存在。"""
-    return Problem(404, "company_missing", "找不到這家公司，或您沒有存取權")
+    return Problem(404, "company_missing", "找不到這家公司，或你沒有存取權")
 
 
 _MEMBER_ROLES = text(

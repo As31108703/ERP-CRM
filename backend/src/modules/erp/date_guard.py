@@ -19,6 +19,7 @@
 from collections.abc import Callable
 from datetime import date
 
+from src.core import clock
 from src.core.problem import Problem
 from src.modules.erp.common.settings import opening_date
 from src.platform.context import CommandContext
@@ -62,11 +63,6 @@ def check(
             raise problem
 
 
-def slash_date(d: date) -> str:
-    """白話日期：`2027/1/1`（月與日不補 0）。"""
-    return f"{d.year}/{d.month}/{d.day}"
-
-
 def _before_opening(ctx: CommandContext, doc_date: date, _doc_kind: str) -> Problem | None:
     opening = opening_date(ctx.db, ctx.workspace_id)
     if doc_date >= opening:
@@ -74,7 +70,8 @@ def _before_opening(ctx: CommandContext, doc_date: date, _doc_kind: str) -> Prob
     return Problem(
         409,
         "before_opening",
-        f"開帳日是 {slash_date(opening)}，這張單據的日期 {slash_date(doc_date)} 在開帳日之前。"
+        f"開帳日是 {clock.slash_date(opening)}，"
+        f"這張單據的日期 {clock.slash_date(doc_date)} 在開帳日之前。"
         "開帳前的交易請留在舊系統",
         detail={"opening_date": opening.isoformat()},
     )

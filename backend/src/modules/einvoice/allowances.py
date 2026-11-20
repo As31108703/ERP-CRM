@@ -450,6 +450,32 @@ def enqueue(
     )
 
 
+# 提醒裡的下一步只寫做得到的動作：折讓作廢不會回寫退回單（退回單仍記著已開立折讓、不能再作廢），
+# 所以要調整時另開庫存調整單或訂單（SP6 審查 I-1）。前端照登這一句，不另寫說明。
+MSG_AUTO_VOID_WARNING = (
+    "這張折讓單是系統依{doc}自動開立的。作廢折讓單只會作廢電子發票上的折讓："
+    "庫存與銷貨不會自動調整，退回單也維持原狀（不能再作廢）。"
+    "如需調整庫存，請另開庫存調整單；如需重新認列銷貨，請另開訂單並出貨"
+)
+
+
+def request_doc_no(db: Any, request_id: int) -> str | None:
+    """調整請求（銷貨退回）的來源單號。"""
+    from src.modules.erp.invoice_requests import InvoiceRequestRow
+
+    request = db.get(InvoiceRequestRow, request_id)
+    return request.source_doc_no if request is not None else None
+
+
+def void_warning(db: Any, row: EinvoiceAllowanceRow) -> str | None:
+    """系統自動開立的折讓（由銷貨退回的調整請求產生，`request_id` 有值）作廢前的提醒：作廢不會
+    調整庫存與銷貨（SP6 使用者決定）。使用者自己開的折讓回 None。"""
+    if row.request_id is None:
+        return None
+    doc_no = request_doc_no(db, row.request_id)
+    return MSG_AUTO_VOID_WARNING.format(doc=f"銷貨退回 {doc_no} " if doc_no else "銷貨退回")
+
+
 def void_dedup_key(row: EinvoiceAllowanceRow) -> str:
     """目前這一世代的折讓作廢工作的 `dedup_key`。"""
     return f"{VOID_ALLOWANCE_KIND}:{row.id}:{row.send_generation}"

@@ -7,6 +7,7 @@ import PageHead from "../../shared/PageHead.vue";
 import { erpErrorMessage } from "../../shared/production/errors";
 import TradeProfileFields from "../../shared/production/TradeProfileFields.vue";
 import { emptyProfileForm, profileBody, profileToForm } from "../../shared/production/tradeProfile";
+import { useErpOptions } from "../../shared/production/useErpOptions";
 import { useMasterList } from "../../shared/production/useMasterList";
 
 const store = useWorkspaceStore();
@@ -19,6 +20,8 @@ const creating = ref(false);
 const error = ref("");
 const v = reactive({ name: "", phone: "", email: "", notes: "" });
 const profile = ref(emptyProfileForm());
+/** 付款方式的選項（`/erp/options` 的 `payment_terms`）。 */
+const { options } = useErpOptions();
 
 function open(row: SupplierOut | null): void {
   editing.value = row;
@@ -91,7 +94,7 @@ async function submit(): Promise<void> {
           <span class="field__label">Email</span>
           <input v-model="v.email" type="text" maxlength="200" data-testid="supplier-field-email" />
         </label>
-        <TradeProfileFields :form="profile" prefix="supplier" bank />
+        <TradeProfileFields :form="profile" prefix="supplier" :terms="options.payment_terms" bank />
         <label class="field">
           <span class="field__label">備註</span>
           <textarea v-model="v.notes" rows="2" maxlength="2000" data-testid="supplier-field-notes" />

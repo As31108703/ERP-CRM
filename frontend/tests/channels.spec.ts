@@ -315,7 +315,7 @@ describe("channels page", () => {
     );
     await mountApp("/erp/channels");
     await pickFiles([new File(["x"], "a.xlsx")]);
-    expect(q("[data-testid=preview-previous]")?.textContent?.trim()).toBe("這份檔案在 11/3 14:20 由王小明匯入過");
+    expect(q("[data-testid=preview-previous]")?.textContent?.trim()).toBe("這份檔案在 11/03 14:20 由王小明匯入過");
   });
 
   it("attention three parts search does not save", async () => {

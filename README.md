@@ -210,7 +210,7 @@ curl http://localhost:8080/api/health
 
 連接埠：前端 8080 對所有網路介面開放；後端 API 8000 與 PostgreSQL 5436 只綁 `127.0.0.1`，供本機除錯與測試使用，區網其他機器連不到，對外一律經由前端的 nginx。前端埠被占用時，在 `.env` 設定 `FRONTEND_PORT=18080` 之類的值後重新 `docker compose up -d`，再改開 `http://localhost:18080`；其他連接埠請修改 `docker-compose.yaml` 的 `ports`。
 
-要在前面再加一層 HTTPS 反向代理時，請讓它設定 `X-Forwarded-Proto` 與 `X-Forwarded-Host`。前端 nginx 會原樣轉給後端（標頭不存在時才用自己的 scheme 與 Host），後端據此比對寫入請求的 Origin，並在 https 下替 cookie 加上 `Secure`。前端頁面另帶 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY` 與 `Content-Security-Policy: frame-ancestors 'none'`。
+要在前面再加一層 HTTPS 反向代理時，請讓它設定 `X-Forwarded-For`、`X-Forwarded-Proto` 與 `X-Forwarded-Host`，並把它連進前端容器的 IP 或網段設在前端容器的環境變數 `TRUSTED_PROXIES`（逗號分隔；compose 變數 `PROD_TRUSTED_PROXIES`、`SELF_TRUSTED_PROXIES`）。前端 nginx 只採用這些位址送來的標頭：用戶端 IP 取 `X-Forwarded-For` 由右往左第一個不在清單內的位址（登入節流、稽核與平台後台的 IP 白名單都用它），`X-Forwarded-Proto`／`X-Forwarded-Host` 轉給後端比對寫入請求的 Origin，並在 https 下替 cookie 加上 `Secure`。預設空白＝不信任任何一層：標頭一律不採用，用戶端就是連線來源，網址用 nginx 自己的 scheme 與 Host；不接受 `*` 或 `0.0.0.0/0`（`frontend/trusted-proxies.sh`）。**已經在 HTTPS 反向代理後面執行的部署，升級到這一版時要設定 `TRUSTED_PROXIES`，否則寫入請求的 Origin 比對與 `Secure` cookie 會以 http 判斷。**前端頁面另帶 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY` 與 `Content-Security-Policy: frame-ancestors 'none'`。
 
 ## 環境變數
 
@@ -262,7 +262,7 @@ PostgreSQL 只在 `./data/postgres` 第一次建立時設定密碼，之後一�
 
 正式模式（`APP__MODE=production`）有真實的帳號、公司、成員、記帳事務所與操作紀錄，幣別是新臺幣（`/api/health` 回 `"simulation":false,"currency":"TWD"`，並多了 `mode` 與 `deployment`）。前端依 `/api/health` 切換畫面：頂列固定顯示紅色的「正式環境」標籤與色帶，模擬模式的 SIM 標示不會出現。模擬模式的行為、畫面與資料格式都不受影響。
 
-正式模式目前開放客戶管理（crm 的「客戶」與「聯絡人」，子專案 1）、進銷存與零售（子專案 2A，見下方「進銷存與零售」）、製造（子專案 2B，見下方「製造」）、會計（子專案 3，見下方「會計」）、電子發票（子專案 4，見下方「電子發票」）以及通路、物流與開放 API（子專案 5，見下方「通路、物流與開放 API」）。其他模組在正式模式回 404 `not_available_in_production`，之後的子專案再逐一開放。
+正式模式目前開放客戶管理（crm 的「客戶」與「聯絡人」，子專案 1）、進銷存與零售（子專案 2A，見下方「進銷存與零售」）、製造（子專案 2B，見下方「製造」）、會計（子專案 3，見下方「會計」）、電子發票（子專案 4，見下方「電子發票」）、通路、物流與開放 API（子專案 5，見下方「通路、物流與開放 API」），以及上線所需的搬遷精靈、方案與帳單、平台管理後台、自架版授權與維運工具（子專案 6，見下方「搬遷、方案與上線」）。其他模組在正式模式回 404 `not_available_in_production`，之後的子專案再逐一開放。
 
 資料庫需要 **PostgreSQL 15 以上**：去除重複用的唯一索引使用 `NULLS NOT DISTINCT`（例如背景工作的 `bg_job (company_id, dedup_key)`，平台層工作的公司欄位是空的，也要彼此不重複），15 以前的版本建立 migration 時會失敗。docker compose 使用的是 `postgres:16-alpine`。
 
@@ -281,7 +281,8 @@ PostgreSQL 只在 `./data/postgres` 第一次建立時設定密碼，之後一�
 | --- | --- | --- |
 | `APP__MODE` | `simulation` | `production` 為正式模式 |
 | `APP__DEPLOYMENT` | `cloud` | `cloud`（雲端版，開放註冊、有記帳事務所）或 `self_hosted`（自架版，見下方） |
-| `APP__SECRET_KEY` | 未設定 | 正式模式必填，至少 32 字元。用來加密兩步驟驗證的金鑰與簽署權杖，設定後不要更換 |
+| `APP__SECRET_KEY` | 未設定 | 正式模式必填，至少 32 字元。用來加密兩步驟驗證的金鑰、載具號碼、外部服務金鑰與 webhook 密鑰。不能直接更換，要換時照「金鑰輪換」的步驟 |
+| `APP__SECRET_KEYS_PREVIOUS` | `[]` | 金鑰輪換期間的舊金鑰，JSON 陣列（新的在前），每把至少 32 字元。解密與備用碼驗證會依序試這些舊金鑰 |
 | `APP__PUBLIC_URL` | 未設定 | 對外網址，例如 `https://erp.example.com`。信件與命令列印出的連結以它開頭；寄信（`MAIL__BACKEND=smtp`）時必填。不從請求的 Host 推得，避免連結被指到別的網站 |
 | `APP__RATE_LIMIT_PER_MINUTE` | `600` | 每個帳號每分鐘的請求上限 |
 | `APP__RECORD_LIMIT` | 不限制 | 每類資料的筆數上限（模擬模式固定 500 筆，不讀這個設定） |
@@ -315,12 +316,14 @@ PostgreSQL 只在 `./data/postgres` 第一次建立時設定密碼，之後一�
 
 綠界（電子發票與物流）、momo、PChome 的特店編號、帳號與金鑰都不是環境變數，由老闆在設定精靈輸入，存在資料庫的憑證保管庫（以 `APP__SECRET_KEY` 加密，畫面只顯示末四碼）。`EINVOICE__*` 只設在正式模式的服務（例如 compose 覆寫檔的 `environment`），不要寫進模擬模式也會讀到的根目錄 `.env`。
 
-`docker-compose.production.yaml` 另外讀取兩個 compose 變數（寫在根目錄 `.env`）：
+`docker-compose.production.yaml` 另外讀取這些 compose 變數（寫在根目錄 `.env`）：
 
 | 變數 | 預設值 | 說明 |
 | --- | --- | --- |
 | `PROD_SECRET_KEY` | 無，必填 | 交給 backend-prod 的 `APP__SECRET_KEY`。沒有設定時 compose 會直接報錯 |
+| `PROD_SECRET_KEYS_PREVIOUS` | `[]` | 交給 `APP__SECRET_KEYS_PREVIOUS`（見「金鑰輪換」） |
 | `FRONTEND_PROD_PORT` | `18081` | 正式模式前端的主機連接埠；`APP__PUBLIC_URL` 也跟著用這個埠 |
+| `PROD_TRUSTED_PROXIES` | 空白 | 前面還有一層反向代理時，列出它連進 frontend-prod 的 IP 或網段（逗號分隔），用戶端 IP 與 https／網址才會正確；不能用 `*`（見上方「HTTPS 反向代理」） |
 
 ### 本機啟動（雲端版＋Mailpit）
 
@@ -431,6 +434,9 @@ curl http://localhost:18081/api/health
 - 建立公司時依建立當月的年度建好《商業會計項目表》的科目表（2027 年以前是 112 年版 `tw-112`，2028 年起是 117 年版 `tw-117`），之後不會自動換版。可以加細項、封存不用的科目，不能刪除。
 - 「期初餘額」是步驟式的開帳精靈：確認科目表 → 新增銀行帳戶（填銀行代號與帳號，系統在「銀行存款」底下自動建一個同名的細項）→ 輸入期初餘額 → 完成。應收、應付逐筆輸入「期初未沖項目」（之後收款、付款可以直接沖），存貨金額由系統讀庫存期初開帳單，畫面另外讓你填自己帳上的數字核對（例如「存貨期初金額 120,000 元與庫存期初開帳單的 120,000 元相符」）。借貸不平衡時說明差多少、常見原因，可以選擇把差額記到「期初待確認」請記帳士之後調整。剛成立、沒有舊帳的公司可以選「從今天開始，沒有期初餘額」。
 - 開帳傳票過帳後就算「已有過帳傳票」，開帳日不能再改；要改期初餘額時沖回開帳傳票（只能在開帳日）再重新過帳。
+- 任何自動傳票也一樣：例如啟用會計時「手動開立」的第一張電子發票入帳後，開帳日就鎖住（錯誤訊息「已經有過帳的單據或傳票，開帳日不能再改…」）；作廢發票的沖回傳票也是過帳傳票，不會解鎖。還在搬資料、開帳日沒確定時，先在「從舊系統搬資料」設定開帳日再開發票。手動開立頁會以後端的提醒說明這件事。
+- 開帳日之前的交易一律不入帳（由期初餘額涵蓋），入帳紀錄記「開帳日之前的交易由期初餘額涵蓋，不需要入帳」，不會留在入帳待處理擋月結；開帳日改晚時，開帳日之前已入帳失敗的事件也改成這樣。
+- **建立公司之後才啟用會計**（「公司資料 → 啟用模組」，只有老闆）：會計從開帳日開始記帳，開帳日以來的單據由背景工作依序補上傳票（記在單據當天），開帳日當天的期初餘額在搬遷精靈或「期初餘額」填寫。啟用後不能關閉。
 
 **自動入帳與 worker**
 
@@ -487,6 +493,8 @@ curl http://localhost:18081/api/health
 ### 電子發票（子專案 4）
 
 零售與製造範本都有「電子發票」模組，加值中心是綠界（ECPay）。左側選單多一組「電子發票」：發票、手動開立、電子發票設定、字軌、通路發票模式、外部發票。
+
+啟用會計時，「手動開立」的發票（給沒有訂單的銷售）會自動入帳：借應收帳款（統編相同的客戶）、貸銷貨收入與銷項稅額；作廢與註銷重開沖回，折讓記銷貨折讓並與發票的應收沖帳。開給消費者或統編還不是客戶的發票列在入帳待處理（新增客戶後重新入帳，或手動完成）。出貨、門市與通路開的發票不另外入帳（收入在單據過帳時已記）。
 
 **設定精靈與綠界簽約**
 
@@ -568,12 +576,106 @@ ECPAY_LOGISTICS_STAGE_MERCHANT_ID=<測試特店編號> ECPAY_LOGISTICS_STAGE_HAS
 
 **撥款報表**
 
-- 會計在「撥款對帳」頁上傳平台的撥款報表（例如蝦皮「我的進帳」、momo、PChome 的對帳檔）：先預檢每一次撥款的期間、筆數與淨額，金額不符或可能重複的列會標出來，確認後撥款進入撥款對帳（「還沒入帳」），再照子專案 3 的流程比對與入帳。
+- 會計在「撥款對帳」頁上傳平台的撥款報表（例如蝦皮「我的進帳」、momo、PChome 的對帳檔）：先預檢每一次撥款的期間、筆數與淨額，金額不符或可能重複的列會標出來，確認後撥款進入撥款對帳（「待比對」），再照子專案 3 的流程比對與入帳。
 
 **背景同步與資料保存**
 
 - 有 API 的平台每 10 分鐘抓一次單（有推播時跳過），依平台的速率限制排隊；平台拒絕憑證時中斷並在通路卡片說明，按「恢復同步」繼續。
 - 訂單結案 180 天後遮蔽買方與收件人的個資；上傳的報表在寫入後清除原始檔，暫存列 7 天後刪除；webhook 事件保留 30 天。
+
+### 搬遷、方案與上線（子專案 6）
+
+上線前的完整檢查與維運步驟在 `deploy/runbooks/launch-checklist.md`（上市檢查清單），自架版的安裝與升級在 `deploy/selfhosted/README.md`，個資事故處理在 `deploy/runbooks/privacy-incident.md`。
+
+**從舊系統搬資料（`/erp/migration`）**
+
+- 新公司的引導與首頁捷徑都會帶到「從舊系統搬資料」精靈，左側 11 步：設定開帳日 → 倉庫 → 商品（含組合商品組成）→ 客戶 → 供應商（含會員）→ 期初庫存 → 期初應收 → 期初應付 → 科目期初餘額（含新增科目）→ 核對 → 完成開帳。
+- 開帳日沒改過時預設下個月 1 號，「開帳日當天起的交易在新系統做」；已有過帳單據後不能再改。
+- 每一步都有「下載範本」（`.xlsx`：「資料」工作表加上「說明」「範例」兩頁與隱藏的 `_fields`，選項欄有下拉選單）、「上傳檔案」與「我沒有這類資料，略過」。也可以直接上傳 CSV，表頭用範本上的欄位名稱即可。欄位、說明與選項都由後端的欄位定義表產生（`backend/src/modules/migration/fields.py`）。
+- 上傳後先預檢，每一列的問題用白話說明（例如「第 3 列：條碼 4710000000000 和第 2 列重複」），可以下載問題清單改好再上傳。主檔已存在時可以選略過或用檔案內容更新；期初資料已存在一律是錯誤，期初應收應付與科目餘額不能只匯入沒有問題的列。大批資料在背景寫入，寫入失敗整批不寫入，可以重新檢查再確認。
+- 期初應收應付與科目期初餘額需要會計模組。記帳士（委任或自架版的記帳士角色）可以做科目餘額與過帳開帳傳票，但「完成開帳」要公司自己的老闆或會計按。
+- 「核對」頁列出應收、應付、存貨三個統制科目的明細合計、總帳金額與差額，以及借貸合計與帳齡；有問題時不能進下一步。完成開帳後，成本結算等頁面不再提示「還沒完成開帳」；需要修改時可以填原因重新開帳。
+- 權限：`migration:read`（老闆、會計、倉管、記帳士）、`migration:master`（主檔，老闆、會計）、`migration:inventory`（期初庫存，加上倉管）、`migration:finance`（期初應收應付與科目餘額，老闆、會計、記帳士）、`migration:complete`（完成與重新開帳，老闆、會計）。
+
+**方案、試用與帳單（雲端版）**
+
+- 只在雲端正式模式、而且設定了營運公司 `APP__BILLING__OPERATOR_COMPANY_ID` 時啟用（沒設定時沒有試用、沒有方案限制，`/api/ready` 的 `billing_operator` 是 `warn`）。營運公司是我們自己的公司，用它的出貨單與電子發票開立訂閱費，它本身不受方案限制。
+- 新公司先有 30 天試用（試用方案不含製造模組）；一個帳號最多同時試用 3 家（409 `trial_limit`）。到期前頂端色帶倒數，期滿未付費轉為唯讀。
+- 唯讀時頂端色帶顯示原因。正式模式頁面上的按鈕目前不會停用：按下儲存等寫入動作時由後端回 403 `read_only`，頁面顯示同一句原因，資料不會寫入（逐頁改為停用並在滑過時說明原因列在上線後追蹤）。查看、匯出與下載完整資料仍可使用。
+- 老闆在「方案與帳單」（`/company/billing`，`billing:manage`）看用量、選方案（月繳或年繳、加購人數）、看帳單並下載發票。選方案後由背景工作開出帳單：營運公司產生出貨單與發票請求，寄出帳單信（金額、`APP__BILLING__BANK_INSTRUCTIONS` 的繳費方式、期限）。收款可在營運公司的會計沖帳，或由平台後台登記收款；收款後公司恢復可寫，帳期依帳單。
+- 逾期未付先有 14 天寬限，之後轉為唯讀。方案價格為 0 時不開帳單（平台稽核記一筆），上線前要在平台後台填好價格。
+- 每天 02:00（台北時間）由背景工作 `billing.tick` 計算狀態轉換與提醒信。
+
+**停止訂閱與完整資料匯出包**
+
+- 「停止訂閱」分兩段確認：先看說明，再下載完整資料匯出包並勾選「我已下載並保存完整資料」才能送出。試用或已付費的公司在本期結束時轉為唯讀，逾期或已唯讀的公司立即轉為唯讀；之後色帶顯示「還有 N 天可以下載完整資料」。90 天後由背景工作刪除這家公司的資料（帳單、訂閱與平台稽核等我們自己的紀錄保留），統一編號釋出。期滿前可以恢復訂閱。
+- 完整資料匯出包（`company:export`，老闆）：zip 內有 `README.pdf`（說明）與 `data.json`（每張表的資料，不含金鑰、密文與雜湊），檔案在 72 小時內可以下載。雲端版在「方案與帳單」與停止訂閱對話框裡；自架版在「完整資料匯出包」頁（`/company/export`）。
+
+**平台管理後台與第一位管理員（雲端版）**
+
+- 營運人員的後台在 `/platform/`（獨立的 `platform.html`，與一般使用者前端不共用任何狀態）。後端路由 `/api/v1/platform/…` 只在 `APP__PLATFORM__ALLOWED_HOSTS` 或 `APP__PLATFORM__ALLOWED_CIDRS` 至少設定一項時才開放，不符合的請求一律 404。
+- 第一位管理員由命令列建立（密碼從標準輸入讀取，印出兩步驟驗證網址，只顯示一次）：
+
+  ```sh
+  docker compose -f docker-compose.yaml -f docker-compose.production.yaml exec backend-prod \
+    python -m src.cli platform-operator create --email admin@example.com --name 管理員
+  ```
+
+  其他營運人員由管理員在後台邀請。登入一律要 email、密碼與 6 位數驗證碼；改方案、停權、登記收款等操作會再要求一次驗證碼。
+- 角色：營運客服（公司清單、平台健康、支援檢視）、帳務（公司清單、帳單）、管理員（全部，另有方案設定、營運人員、條款、個資事故與統一編號申請）。
+- 公司清單只有名稱、統一編號、方案、狀態、成員數、各類資料的筆數、最後活動時間與建立時間，看不到任何客戶或交易資料。平台健康頁有背景工作延遲、消費者失敗數、錯誤率與還原演練結果。
+- 所有營運人員的操作都寫平台稽核（`platform_audit_log`，只能新增）。
+
+**支援授權**
+
+- 老闆在「支援授權」（`/company/support`，`support:grant`）建立 1、24 或 72 小時的授權（可以只允許特定的支援人員），可以隨時撤銷。
+- 支援人員在平台後台按「進入」，以新分頁開在 `APP__PUBLIC_URL` 的網域：只能查看（所有寫入都被拒絕），頂端有藍色條紋的「平台支援人員檢視中」色帶。每一次查看都寫進公司的操作紀錄，例如「平台支援人員 陳大文（依你的授權 #3）查看了出貨單 …」。
+
+**自架版：授權、升級與診斷包**
+
+- 授權檔是離線簽章的一行文字（Ed25519）。沒有授權時有 14 天試用，期滿或授權無效、過期（另有 14 天寬限）時轉為唯讀。老闆在「系統授權」頁上傳（`license:manage`），或以 `APP__LICENSE_FILE` 指定檔案；每頁頁尾顯示「授權給：公司名稱（統一編號 …），方案，有效至 …」。授權的統一編號必須和公司相同。
+- 授權簽章工具在 `scripts/license/`（`gen_keypair.py`、`issue_license.py`），不在映像內。正式映像只讀 `backend/src/modules/license/public_keys/` 的公鑰；開發映像（建置參數 `DEV_IMAGE=1`）另外讀 `LICENSE_TEST_PUBLIC_KEYS` 的測試公鑰。
+- 伺服器時鐘被調到未來又改回來時：`python -m src.cli license reset-clock`（只有命令列）。
+- 升級：`python -m src.cli upgrade` 先備份並確認備份可讀，再套用資料庫更新並驗證；失敗時印出還原命令，還原後要用舊版映像啟動（見 `deploy/selfhosted/README.md`）。自架版的容器啟動時有沒套用的 migration 就拒絕啟動，不會自動升級。
+- 診斷包：「系統授權」頁先預覽會收哪些檔案，再產生並下載（10 分鐘內、只限產生的人）；或 `python -m src.cli diagnose --out 檔名.zip`。內容只有版本、安全的設定、表名與筆數、檢查結果、升級紀錄、授權狀態與去個資的錯誤日誌，不含任何資料內容、密碼或金鑰。
+
+**備份與還原演練（`--profile ops`）**
+
+- `docker compose --profile ops -f docker-compose.yaml -f docker-compose.production.yaml up -d` 另外啟動兩個服務：`backup` 每天 02:30（台北時間）備份 `erpcrm_prod` 到 `./data/backups/daily/`，每月 1 號的備份另存到 `monthly/`；`restore-drill` 每天 04:00 把最新的備份還原到 `erpcrm_prod_restore_drill`，跑一致性檢查並比對每張表的列數，結果寫進 `ops_drill_log`，最後刪掉演練資料庫。
+- 設了 `PROD_BACKUP_ENCRYPTION_KEY`（compose 交給 `APP__BACKUP__ENCRYPTION_KEY`）時備份以 AES-256-GCM 加密成 `.dump.enc`，不留明文；`python -m src.cli backup decrypt 檔案 --out 輸出檔` 解密。換過金鑰時舊金鑰放進 `APP__BACKUP__PREVIOUS_KEYS`。
+- 立即備份或演練一次：`docker compose --profile ops -f docker-compose.yaml -f docker-compose.production.yaml run --rm backup python -m src.cli backup run`、`… run --rm restore-drill python -m src.cli backup drill`。
+- `python -m src.cli verify` 檢查庫存餘額、傳票借貸、稽核與只能新增的 trigger、未套用的 migration，只印代碼與筆數。
+
+**`/api/ready` 與 `/api/metrics`（正式模式）**
+
+- `GET /api/ready`：`{status, checks: [{code, status, value}]}`，項目依序是 `database`、`billing_operator`（雲端版）、`migrations`、`license`（自架版）、`worker`、`jobs_oldest_age`、`consumer_lag`、`consumer_failures`、`backup_encrypted`（雲端版）、`restore_drill`。只有 `fail`（資料庫連不上、還有沒套用的 migration）回 503，`warn` 仍是 200；回應只有代碼與數字，不需要登入。
+- `GET /api/metrics`：Prometheus 格式，要帶 `Authorization: Bearer <APP__METRICS_TOKEN>`；沒有設定權杖或權杖不符時一律 404。標籤只有路由樣板、方法、狀態碼、命令名稱與工作種類，沒有公司 id 或名稱。計數是每個程序各自的（見上市檢查清單）。
+- 日誌一律是 JSON、去個資（email、電話、身分證字號、長數字、權杖等以機械規則遮蔽），每個請求一行（只有路由樣板，沒有網址與查詢字串），回應帶 `X-Request-Id`。`APP__LOG_DIR` 有值時另寫 `errors-{程序}-YYYY-MM-DD.jsonl`，保留 7 天。
+
+**條款與同意（雲端版）**
+
+- 營運人員在平台後台發布服務條款、隱私權政策與個資委託處理條款（發布後不能修改，只能發布新版本）。發布後新註冊必須勾選同意，建立公司要同意個資委託處理條款。
+- 發布「重大變更」的新版本後，既有帳號登入先看到同意畫面（可以先去匯出資料再決定）。條款內容在 `/#/legal/terms` 等頁面公開。
+- 拿不到自己公司的統一編號（被別人先用了）時，可以提出統一編號申請，由平台管理員線下核對後釋出（只能釋出沒有付過費的公司）。
+
+**新增的環境變數**
+
+| 變數 | 預設值 | 說明 |
+| --- | --- | --- |
+| `APP__BILLING__OPERATOR_COMPANY_ID` | 未設定 | 雲端版的營運公司 id；沒設定時訂閱與帳單不啟用。compose 由根目錄 `.env` 帶入 |
+| `APP__BILLING__BANK_INSTRUCTIONS` | 空字串 | 帳單與帳單信上的繳費方式說明 |
+| `APP__PLATFORM__ALLOWED_HOSTS` | `[]` | 平台管理後台只接受的網域（JSON 陣列），請用和一般使用者不同的子網域 |
+| `APP__PLATFORM__ALLOWED_CIDRS` | `[]` | 平台管理後台只接受的用戶端網段；兩者都沒設定時平台路由一律 404 |
+| `APP__METRICS_TOKEN` | 未設定 | `/api/metrics` 的 Bearer 權杖 |
+| `APP__LOG_DIR` | 未設定 | 錯誤日誌目錄（compose 設為 `/workdir/logs`，掛在主機的 `./data/logs`） |
+| `APP__BACKUP__DIR` | `/backups` | 備份目錄 |
+| `APP__BACKUP__ENCRYPTION_KEY` | 未設定 | 備份加密金鑰，至少 32 字元；空白時不加密 |
+| `APP__BACKUP__RETENTION_DAYS`、`APP__BACKUP__MONTHLY_KEEP` | `35`、`12` | 每日備份保留天數、每月備份保留份數 |
+| `APP__BACKUP__PREVIOUS_KEYS` | `[]` | 換過備份金鑰時的舊金鑰（JSON 陣列） |
+| `APP__LICENSE_FILE` | 未設定 | 自架版的授權檔路徑 |
+| `FRONTEND_SELF_PORT` | `18082` | 自架版 compose（`docker-compose.selfhosted.yaml`）前端的主機連接埠 |
+
+金鑰沒有手動的版本號：備用碼與備份檔都以金鑰的指紋辨識（`APP__SECRET_KEYS_PREVIOUS` 見上方「金鑰輪換」）。完整資料匯出包放在 `APP__STORAGE_DIR` 底下，沒有另外的目錄設定。
 
 ### 帳號、公司與事務所
 
@@ -659,6 +761,16 @@ ECPAY_LOGISTICS_STAGE_MERCHANT_ID=<測試特店編號> ECPAY_LOGISTICS_STAGE_HAS
 | `logistics:write` 建立寄件單、列印標籤、上傳單號檔、刷單號、作廢託運單 | ✓ | | ✓ | ✓ | |
 | `logistics:manage` 物流帳號與綠界物流金鑰 | ✓ | | | | |
 | `developer:manage` 開發者頁：API 金鑰、webhook 端點與投遞紀錄 | ✓ | | | | |
+| `migration:read` 查看「從舊系統搬資料」精靈 | ✓ | ✓ | | ✓ | ✓ |
+| `migration:master` 搬遷倉庫、商品、客戶、供應商、會員 | ✓ | ✓ | | | |
+| `migration:inventory` 搬遷期初庫存 | ✓ | ✓ | | ✓ | |
+| `migration:finance` 搬遷期初應收應付、新增科目、科目期初餘額、核對與過帳開帳傳票 | ✓ | ✓ | | | ✓ |
+| `migration:complete` 完成開帳與重新開帳 | ✓ | ✓ | | | |
+| `billing:manage` 方案與帳單、停止與恢復訂閱（雲端版） | ✓ | | | | |
+| `company:export` 完整資料匯出包 | ✓ | | | | |
+| `support:grant` 支援授權（雲端版） | ✓ | | | | |
+| `license:manage` 系統授權與診斷包（自架版） | ✓ | | | | |
+| `privacy:manage` 個資請求 | ✓ | ✓ | | | |
 
 - 平台的撥款報表在「撥款對帳」頁上傳，沿用 `recon:write`；上傳訂單報表用 `channels:write`。
 - 沒有 `cost:read` 的人在所有畫面都看不到成本、毛利與存貨金額（包括 BOM 展開的估計成本與在製品明細帳），後端回應直接不帶這些欄位。
@@ -670,13 +782,33 @@ ECPAY_LOGISTICS_STAGE_MERCHANT_ID=<測試特店編號> ECPAY_LOGISTICS_STAGE_HAS
 
 ### 正式部署前檢查
 
-上線前請逐項確認（本機的覆寫檔只用於驗證，以下都不成立）：
+完整的上市檢查清單（部署環境、上線前設定、法規待確認、上線當天驗證與維運手冊）在 `deploy/runbooks/launch-checklist.md`。以下是通路與物流（子專案 5）相關的幾項，上線前請逐項確認（本機的覆寫檔只用於驗證，以下都不成立）：
 
 - **固定對外 IP**：momo、PChome 的 API 與部分物流商只接受登記過的來源 IP。主機對外連線要走固定的 IP，把它設在 `INTEGRATIONS__EGRESS_IP`（只用於畫面顯示），通路與物流精靈會請使用者把它加進平台白名單。
 - **從網際網路連得到的 HTTPS 回呼網址**：`APP__PUBLIC_URL` 要是 `https://` 開頭、公開的網域（例如 `https://erp.example.com`），綠界的貨態通知才送得進來（`/api/hooks/…`）。沒有時系統自動改為每 6 小時查詢一次貨態，物流帳號精靈會說明這件事；超商選店也需要 `APP__PUBLIC_URL`。
 - **`APP__PUBLIC_URL`**：信件連結、貨態通知網址與錯誤說明的文件連結都以它開頭，不從請求的 Host 推得。
 - **主機時間同步（NTP）**：開放 API 的事件 id 與 `/events` 的游標依主機時間的先後排序，主機（與資料庫主機）要開啟 NTP 校時；時間往回跳時，補查事件可能漏掉或重複其中幾則（接收端本來就要以 `Erp-Event-Id` 去重）。
+- **平台管理後台用自己的網域**（雲端版）：營運人員的後台（`/platform/`）要放在與一般使用者前端不同的網域，例如 `https://admin.example.com/platform/`，並設在 `APP__PLATFORM__ALLOWED_HOSTS`（`APP__PLATFORM__ALLOWED_HOSTS` 與 `APP__PLATFORM__ALLOWED_CIDRS` 都沒設定時平台路由一律 404）；這個網域不要加進 `APP__ALLOWED_ORIGINS`。支援人員按「進入」時，支援檢視開在 `APP__PUBLIC_URL`（一般前端的網域），顯示公司資料的頁面才不會與持有平台工作階段的後台同一個 origin；兩者共用同一個網域時無法隔離。
 - 測試用的變數 `INTEGRATIONS__WEBHOOK_STUB_HOST`、`INTEGRATIONS__ECPAY_LOGISTICS_BASE_URL_OVERRIDE`、`EINVOICE__ECPAY_BASE_URL_OVERRIDE` 都不要設定（上線後 `GET /api/v1/channels/environment` 的 `stubs` 要是 false；系統不會替你擋）；雲端版不要開啟 `APP__WEBHOOK_ALLOW_PRIVATE`。
+
+### 金鑰輪換
+
+`APP__SECRET_KEY` 外洩或定期更換時，在主機上照這個順序做（沒有對應的網頁或 API）：
+
+1. 產生新的金鑰設為 `APP__SECRET_KEY`，舊的放進 `APP__SECRET_KEYS_PREVIOUS`（例如 `["舊金鑰"]`），重新啟動後端與背景工作程序。這時新舊金鑰都能解密，系統照常運作。
+2. 執行 `python -m src.cli rotate-secret`（可先加 `--dry-run` 試算）：所有加密欄位（帳號與營運人員的兩步驟驗證金鑰、載具號碼、憑證保管庫、webhook 密鑰）改用新金鑰重新加密，每批 500 筆、逐列加鎖，中斷後重新執行會接著做完。做完一輪會再檢查一次，輪換期間新寫入的舊密文（例如訂單的載具複製到發票請求）會再處理，最多 3 輪。輸出只有欄位名稱與筆數，最後一行是「可以移除舊金鑰」或「還有 N 筆用舊金鑰，請再執行一次」（結束碼 2）；有「無法解開」時結束碼 1，先查明再繼續。
+3. 備用碼是單向雜湊，無法重新加密：輸出列出仍以舊金鑰驗證的帳號數（以產生備用碼時金鑰的指紋判斷，不必另外設定版本號），請通知這些使用者關閉再重新啟用兩步驟驗證，以產生新的備用碼。
+4. 看到「可以移除舊金鑰」、備用碼的帳號數是 0（或已確認可以讓舊備用碼失效）之後，才移除 `APP__SECRET_KEYS_PREVIOUS` 並重新啟動。
+
+### 個資保護（子專案 6 Task 20）
+
+- 業務、倉管等角色在清單與匯出看到遮罩的電話與地址，需要時按「顯示」（`POST /api/v1/privacy/reveal`）取得完整值並留下稽核「顯示完整個資」（不記值）；老闆、會計、記帳士看到完整資料。
+- 客戶、會員、訂單清單可匯出 CSV；每次下載（含當事人資料檔）都留下稽核「下載匯出檔」（路由、筆數、是否含個資）。一次最多 5000 筆，超過時檔案最後一列寫明「只匯出前 5000 筆」，回應另帶 `X-Export-Truncated: 1`。
+- 當事人的個資請求由老闆或會計處理（`privacy:manage`）：查找只接受 Email、手機、統一編號、會員編號或紀錄編號（`POST /api/v1/privacy/lookup`，查找鍵放在 body，不進網址與存取日誌；每個帳號每小時有次數上限）。手機的國碼 `+886` 與 `0` 開頭視為同一支。
+- 「停止利用並遮蔽」立即覆寫客戶關係資料（客戶、聯絡人、會員、匯入暫存）並封存；帳務單據（訂單、出貨單、發票請求、發票、平台訂單）依法保留，只限制顯示，保存期滿（10 年帳簿保存期的隔年 1 月 1 日）由每日排程清除個資欄位。
+- **稽核紀錄不改寫**：停止利用之前的稽核紀錄裡，客戶的舊名稱仍以明文保留（客戶名稱不是宣告的個資欄位；電話、Email 等個資欄位在稽核中只記「已變更」）。自然人客戶有此需求時，請在回覆當事人時說明。
+- 前一層代理（例如 TLS 終端的 nginx）不要記錄 `/api/v1/privacy/` 的查詢字串；隨附的 `frontend/nginx.conf` 已把當事人資料檔的下載代碼與 `key_value=` 記成 `***`。
+- 平台訂單從未結案時，在訂單日期（平台的下單時間與建立時間較早者）365 天後遮蔽。
 
 ### 正式模式關閉的功能
 
@@ -897,9 +1029,9 @@ docker compose -f docker-compose.channels-e2e.yaml down
 
 1. 連線精靈連接蝦皮（只有上傳報表），拖進測試用蝦皮報表：預檢說「3 筆需要你處理」，確認後有銷售訂單；待處理照說明建立商品 A003 後「重新比對」成功；同一份檔案再上傳提示「匯入過」，確認後訂單數不變
 2. 開發者頁建立 `erp_live_` 金鑰；webhook 填 `http://` 的外部網址被拒；以金鑰對 `/api/open/v1/orders` 建單（後端允許官網替身時，替身收到驗過簽章的 `order.accepted`）
-3. 物流帳號精靈設定綠界（替身的自編金鑰，只顯示末四碼），官網送進 3 張 7-ELEVEN 取貨訂單，出貨頁勾選後建立寄件單、等「建立進度：3／3」並列印；替身送「已取貨」（2067）通知後，訂單時間軸出現「已送達」（允許官網替身時另驗 `order.shipped` 與 `order.delivered`）
+3. 物流帳號精靈設定綠界（替身的自編金鑰，只顯示末四碼），官網送進 3 張 7-ELEVEN 取貨訂單，出貨頁勾選後建立寄件單、等「建立進度：3／3」並列印；替身送「已取貨」（2067）通知後，訂單時間軸出現「已取貨」（允許官網替身時另驗 `order.shipped` 與 `order.delivered`）
 4. 宅配上傳「訂單編號＋託運單號」檔案（欄名不是系統的名稱，點選兩欄），訂單變已出貨；再以 390px 視窗刷單號完成一張，畫面不左右捲動
-5. 受邀的會計在撥款對帳頁上傳蝦皮「我的進帳」測試檔，預檢看到兩次撥款與淨額，確認後清單出現兩筆「還沒入帳」的撥款
+5. 受邀的會計在撥款對帳頁上傳蝦皮「我的進帳」測試檔，預檢看到兩次撥款與淨額，確認後清單出現兩筆「待比對」的撥款
 6. 連線精靈輸入 momo 供應商的主帳號密碼後只看到「已設定（末四碼 …）」，重新整理後通路頁也看不到原文
 7. momo 商店上傳 E106 測試報表並確認，出貨後出貨單顯示「由momo開立，不需要你開」，也沒有開出任何發票（子專案 4 情境五的延續）
 
@@ -910,6 +1042,27 @@ docker compose -f docker-compose.channels-e2e.yaml down
 ```sh
 docker compose exec db sh -c 'psql -U "$POSTGRES_USER" -d erpcrm_prod -c "DELETE FROM login_attempt"'
 ```
+
+子專案 6 的情境（`frontend/e2e/production-launch.spec.ts` 與自架版的 `frontend/e2e/selfhosted.spec.ts`）同樣只對專用的 e2e 環境執行。`scripts/e2e_launch.sh up` 會在主機上建立這套環境，不碰你平常使用的 docker compose（18080、18081、8025、5436 那一套）：
+
+- 在快速測試資料庫（`E2E_LAUNCH_PG`，預設 `postgresql://erpcrm:erpcrm@localhost:5437`，不接受 5436）建立兩個新的資料庫 `erpcrm_e2e_launch_<時間>` 與 `erpcrm_e2e_launch_self_<時間>` 並套用 migration（已存在就拒絕，腳本不刪除任何資料庫，用完請自行移除）；
+- 以獨立的 `docker-compose.launch-e2e.yaml`（compose project `erpcrm-launch-e2e`，只有 Mailpit，127.0.0.1:18325／18326，沒有 volume）收信；
+- 雲端版：先以測試輔助（`backend/tests/launch/e2e_tool.py`，只接受 `erpcrm_e2e_`／`erpcrm_test_` 開頭的資料庫）建立營運公司，再帶著它的 id 啟動後端（127.0.0.1:18383）與背景工作程序；前端以 `vite preview` 在 18382（`frontend/e2e/vite.preview.config.ts`）。一般使用者走 `http://localhost:18382`，平台管理後台走 `http://127.0.0.1:18382/platform/`（`APP__PLATFORM__ALLOWED_HOSTS` 只接受這個網域）；
+- 自架版：後端 127.0.0.1:18385、前端 `http://localhost:18384`，後端目錄放 `.dev-image` 標記檔並以 `LICENSE_TEST_PUBLIC_KEYS` 帶入這次產生的測試公鑰；老闆帳號由 `create-owner` 建立，授權檔以測試私鑰簽好；
+- 金鑰、日誌、程序編號與 `e2e.env` 都放在狀態目錄 `E2E_LAUNCH_DIR`（預設 `${TMPDIR:-/tmp}/erpcrm-launch-e2e`，權限 700）。
+
+```sh
+scripts/e2e_launch.sh up
+. "${E2E_LAUNCH_DIR:-/tmp/erpcrm-launch-e2e}/e2e.env"
+cd frontend
+npx playwright test --project=production production-launch
+npx playwright test --project=selfhosted
+cd .. && scripts/e2e_launch.sh down     # 停止本腳本啟動的程序與 Mailpit
+```
+
+搬遷情境：老闆從首頁的捷徑進入精靈 → 開帳日預設下個月 1 號並存檔 → 匯入倉庫 → 下載商品範本（檔名「商品範本.xlsx」，工作表「資料」「說明」「範例」與隱藏的 `_fields`）→ 上傳條碼重複的檔案，看到「第 3 列：條碼 4710000000000 和第 2 列重複…」並下載問題清單 → 上傳修正版 → 依序匯入客戶、供應商、期初庫存（兩個倉庫、一個批號商品）、期初應收、期初應付（範例檔在 `frontend/e2e/fixtures/migration/`）→ 委任記帳事務所，記帳士匯入科目期初餘額（依科目表的系統角色產生）並過帳開帳傳票，「完成開帳」對記帳士停用 → 老闆在核對頁看到應收、應付、商品存貨都相符 → 完成開帳，成本結算頁不再出現「還沒完成開帳」。另有 390px 寬的預檢畫面不左右捲動、試用到期轉唯讀（測試輔助把試用到期日改為昨天後以 `jobs run-once` 執行 `billing.tick`；平台管理員由命令列建立，驗證碼由測試計算）→ 平台後台改為標準方案年繳 → 營運公司開出出貨單與發票請求、收到帳單信 → 登記收款後恢復可寫、平台公司清單沒有客戶名稱與支援授權的唯讀檢視和操作紀錄、停止訂閱與匯出包（`README.pdf`、`data.json`）、個資請求（查找、匯出、停止利用並遮蔽）、條款同意（發布後註冊要勾選，重大變更後登入先看到同意畫面、可以先去匯出）。自架版：沒有授權時是試用，上傳授權後每頁頁尾顯示「授權給：…（統一編號 …），標準方案，有效至 …」；診斷包先預覽檔案清單，下載的 zip 裡沒有測試客戶的 email。
+
+條款情境會在這套環境發布服務條款與隱私權政策，之後的註冊都要帶同意的版本（共用的 `registerVerified` 會自動帶上）；自架版上傳授權後就不再是試用。要重跑時請 `down` 後再 `up` 一套新的環境。
 
 開發者備註：要在 git worktree 驗證某個分支、又不想重建正在使用的容器時，也可以在主機上直接啟動分支的程式：建立全新的資料庫並以 `./scripts/migrate.sh up` 套用 migration，用 `uv run uvicorn main:app` 與 `uv run python -m src.worker` 啟動後端與 worker（正式模式另設 `APP__*`、`MAIL__*`，寄到自己另開的 Mailpit），前端 `npm run build` 後用 `npx vite preview --config <只設定 preview.proxy 把 /api 轉到該後端的設定檔>`，再以 `E2E_BASE_URL`、`E2E_PROD_BASE_URL`、`E2E_MAILPIT_URL` 指過去。這時 uvicorn 要加 `--no-proxy-headers`：vite preview 會原樣轉送 `X-Forwarded-For`，而 uvicorn 預設信任來自 127.0.0.1 的這個標頭，偽造 IP 的測試就會失敗。電子發票情境另在主機上啟動綠界替身（見上方說明），後端與 worker 都設 `EINVOICE__ECPAY_BASE_URL_OVERRIDE`，並以 `E2E_ECPAY_STUB_URL` 指過去。通路與沙盒情境另在主機上啟動官網替身與綠界物流替身（見上方說明）。模擬模式的端對端測試照上面用 docker compose 即可；正式模式的端對端測試會寫入資料，請用這種專用環境，不要對 docker compose 的正式模式執行。
 

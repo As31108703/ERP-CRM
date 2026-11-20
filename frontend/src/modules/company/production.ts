@@ -6,13 +6,21 @@ import { routeOpen } from "../shared/production/routes";
 /** 正式模式公司、成員、委任與稽核的 API 路徑。 */
 export const COMPANY_API = {
   company: "/api/v1/company",
+  modules: "/api/v1/company/modules",
+  enableModule: "/api/v1/company/modules/enable",
   members: "/api/v1/company/members",
   invite: "/api/v1/company/members/invite",
   invitations: "/api/v1/company/invitations",
   engagements: "/api/v1/company/engagements",
   audit: "/api/v1/company/audit",
   templates: "/api/templates",
+  taxIdClaims: "/api/v1/company/tax-id-claims",
 } as const;
+
+/** 成員邀請信因對方信箱這一小時的額度延後寄出（回應的 `mail_deferred`）時的說明。 */
+export const INVITE_MAIL_DEFERRED = "邀請已建立，但對方信箱這一小時收到太多邀請信，信件會稍後寄出；對方登入後也可以在『我的邀請』直接接受";
+/** 委任邀請信延後寄出時的說明（委任邀請不在「我的邀請」，對方收到信後處理）。 */
+export const ENGAGEMENT_MAIL_DEFERRED = "委任邀請已建立，但對方信箱這一小時收到太多邀請信，信件會稍後寄出";
 
 export const FIRM_API = {
   root: "/api/v1/firm",
