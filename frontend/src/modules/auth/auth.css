@@ -60,3 +60,24 @@
   margin: 0;
   font-size: 1.05rem;
 }
+
+/* SP6 Task 23：註冊與建立公司的條款勾選 */
+.auth-consent {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.auth-consent__item {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.auth-consent__item input {
+  margin-top: 0.35em;
+  flex: none;
+}

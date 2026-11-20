@@ -123,5 +123,6 @@ sources.register_source(
     table=TABLE,
     company_column="workspace_id",
     retain=retain,
+    link="/erp/channels/orders/{id}",
 )
 mask.register_reveal("channel_order", TABLE, "channels:read", company_column="workspace_id")

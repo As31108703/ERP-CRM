@@ -285,6 +285,29 @@ def list_records(
     return {"items": items, "next_cursor": next_cursor}
 
 
+def _production_only(request: Request) -> None:
+    commands.production_only(request)
+
+
+@router.get("/records/{record_id}", dependencies=[Depends(_production_only)])
+def read_record(
+    record_id: str, ctx: CommandContext = Depends(company_read("crm:read"))
+) -> dict[str, Any]:
+    """正式模式的一筆客戶或聯絡人（含已封存，帶 `collection`；遮罩規則同清單）。個資請求的
+    「更正」連到 `/m/crm?record={id}`，畫面以這裡讀到的紀錄打開修改表單。"""
+    missing = Problem(404, "record_missing", "找不到這筆資料")
+    try:
+        rid = uuid.UUID(record_id)
+    except ValueError:
+        raise missing from None
+    row = ctx.db.get(CrmRecordRow, (ctx.require_workspace().id, rid))
+    if row is None or row.collection not in PRODUCTION_COLLECTIONS:
+        raise missing
+    extra = _RECORD_EXTRAS.get(row.collection)
+    extras = extra(ctx, [row]) if extra is not None else {}
+    return mask.mask_personal(ctx, TABLE, {**record_item(row), **extras.get(row.id, {})}, row)
+
+
 @router.post("/deals/{deal_id}/followups")
 def create_followup(
     deal_id: str, request: Request, raw: bytes = Raw, pipeline: CommandPipeline = Pipeline

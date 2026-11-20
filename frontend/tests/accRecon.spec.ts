@@ -33,7 +33,7 @@ const OPTIONS = {
   ],
   invoice_formats: [],
   payout_statuses: [
-    { value: "unconfirmed", label: "還沒入帳（後端）" },
+    { value: "unconfirmed", label: "待比對（後端）" },
     { value: "confirmed", label: "已入帳（後端）" },
   ],
 };
@@ -170,7 +170,7 @@ const PAYOUT_HEAD = {
   payout_date: "2026-11-15",
   net_amount: 42408,
   status: "unconfirmed",
-  status_label: "還沒入帳（後端）",
+  status_label: "待比對（後端）",
 };
 
 const PAYOUT_COLUMNS = [
@@ -812,7 +812,7 @@ describe("payout reconciliation", () => {
     const nav = wrapper.get("[data-testid=nav-group-accounting]").text();
     expect(nav).toContain("銀行對帳");
     expect(nav).toContain("撥款對帳");
-    expect(wrapper.get("[data-testid=payout-row-p1]").text()).toContain("還沒入帳（後端）");
+    expect(wrapper.get("[data-testid=payout-row-p1]").text()).toContain("待比對（後端）");
     expect(wrapper.get("[data-testid=payout-row-p1] a").attributes("href")).toBe("/erp/accounting/payouts/p1");
     const chans = wrapper.findAll("[data-testid=payouts-channel] option").map((o) => o.attributes("value"));
     expect(chans).toEqual(["", "ch1"]);

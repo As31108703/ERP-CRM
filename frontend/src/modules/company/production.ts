@@ -12,7 +12,13 @@ export const COMPANY_API = {
   engagements: "/api/v1/company/engagements",
   audit: "/api/v1/company/audit",
   templates: "/api/templates",
+  taxIdClaims: "/api/v1/company/tax-id-claims",
 } as const;
+
+/** 成員邀請信因對方信箱這一小時的額度延後寄出（回應的 `mail_deferred`）時的說明。 */
+export const INVITE_MAIL_DEFERRED = "邀請已建立，但對方信箱這一小時收到太多邀請信，信件會稍後寄出；對方登入後也可以在『我的邀請』直接接受";
+/** 委任邀請信延後寄出時的說明（委任邀請不在「我的邀請」，對方收到信後處理）。 */
+export const ENGAGEMENT_MAIL_DEFERRED = "委任邀請已建立，但對方信箱這一小時收到太多邀請信，信件會稍後寄出";
 
 export const FIRM_API = {
   root: "/api/v1/firm",

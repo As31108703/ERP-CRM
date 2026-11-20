@@ -5,7 +5,7 @@ import type { FirmClient } from "../../api/types";
 import { authErrorMessage } from "../../lib/authErrors";
 import { formatDateTime } from "../../lib/format";
 import EngagementInvites from "../company/EngagementInvites.vue";
-import { FIRM_API } from "../company/production";
+import { ENGAGEMENT_MAIL_DEFERRED, FIRM_API } from "../company/production";
 import PageHead from "../shared/PageHead.vue";
 import { useFirm } from "./useFirm";
 
@@ -39,19 +39,19 @@ watch(
   { immediate: true },
 );
 
-async function write(path: string, body: unknown, done: string): Promise<boolean> {
-  if (busy.value) return false;
+async function write(path: string, body: unknown, done: string): Promise<{ mail_deferred?: boolean } | null> {
+  if (busy.value) return null;
   busy.value = true;
   error.value = "";
   notice.value = "";
   try {
-    await accountPost(path, body);
+    const res = await accountPost<{ mail_deferred?: boolean } | undefined>(path, body);
     notice.value = done;
     await load();
-    return true;
+    return res ?? {};
   } catch (err) {
     error.value = authErrorMessage(err);
-    return false;
+    return null;
   } finally {
     busy.value = false;
   }
@@ -69,8 +69,11 @@ async function assign(c: FirmClient): Promise<void> {
 
 async function invite(email: string): Promise<void> {
   sent.value = "";
-  if (await write(`${base.value}/engagements/invite`, { email }, "")) {
-    sent.value = `已寄出給 ${email}。對方接受之後，那家公司才會出現在你的客戶清單。`;
+  const res = await write(`${base.value}/engagements/invite`, { email }, "");
+  if (res) {
+    sent.value = res.mail_deferred
+      ? `${ENGAGEMENT_MAIL_DEFERRED}。對方接受之後，那家公司才會出現在你的客戶清單。`
+      : `已寄出給 ${email}。對方接受之後，那家公司才會出現在你的客戶清單。`;
     invites.value?.clear();
   }
 }

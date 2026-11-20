@@ -260,9 +260,15 @@ class EinvUser(AccUser):
             i=str(invoice_id),
         )
 
-    def void_allowance(self, allowance_id: Any, reason: str = "折讓開錯") -> httpx.Response:
+    def void_allowance(
+        self, allowance_id: Any, reason: str = "折讓開錯", *, acknowledge: bool = False
+    ) -> httpx.Response:
+        """作廢折讓單；`acknowledge` 送 `acknowledge_warning: true`（系統自動開立的折讓必填）。"""
         version = self.allowance_row(allowance_id)["row_version"]
-        return self.einv_post(f"/allowances/{allowance_id}/void", version, {"reason": reason})
+        body: dict[str, Any] = {"reason": reason}
+        if acknowledge:
+            body["acknowledge_warning"] = True
+        return self.einv_post(f"/allowances/{allowance_id}/void", version, body)
 
     def voids_of(self, invoice_id: Any) -> list[dict[str, Any]]:
         return self.rows(

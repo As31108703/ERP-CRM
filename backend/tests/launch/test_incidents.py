@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Engine
 
 from src.core import clock
+from src.modules.platform_admin import incidents
 from tests.launch.helpers import LaunchUser
 from tests.launch.test_platform_admin import (  # noqa: F401  （fixture 與營運人員的輔助）
     FakeClock,
@@ -53,6 +54,15 @@ def test_deadline_and_drafts(
     assert item["deadline_at"] == clock.iso(now + timedelta(hours=62))
     assert (item["status"], item["status_label"]) == ("open", "處理中")
     assert item["data_categories"] == ["姓名", "email"]
+    # T23 修正回合 1：倒數文字與是否逾期由後端給（畫面照登）
+    assert (item["deadline_text"], item["overdue"]) == ("還剩 62 小時", False)
+    # T23：明細也帶狀態的選項（畫面照登）；匯出的 JSON 不含畫面用的選項
+    options = _ok(admin.get(f"/incidents/{incident}"))["status_options"]
+    assert [(o["value"], o["label"]) for o in options] == [
+        ("open", "處理中"),
+        ("notified", "已通知"),
+        ("closed", "已結案"),
+    ]
 
     res = admin.post(f"/incidents/{incident}/companies", {"company_ids": [company_a, company_b]})
     assert _ok(res)["result"] == {"incident_id": incident}
@@ -82,6 +92,7 @@ def test_deadline_and_drafts(
     text_ = json.dumps(exported, ensure_ascii=False)
     assert "極機密客戶王大明" not in text_
     assert {c["id"] for c in exported["incident"]["companies"]} == {company_a, company_b}
+    assert "status_options" not in exported["incident"]
     notes = [e["note"] for e in exported["incident"]["events"]]
     assert notes[0] == "建立事故紀錄" and notes[-1] == "已通報主管機關"
     assert "加入受影響公司 2 家" in notes
@@ -145,3 +156,18 @@ def test_overdue_hours_negative(
     assert detail["companies"] == [] and detail["measures"] == ""
     rows = _rows(prod_engine, "SELECT created_by FROM incident WHERE id = :i", i=incident)
     assert rows[0]["created_by"] == admin.id
+
+
+def test_deadline_text_around_the_deadline() -> None:
+    """T23 修正回合 1：`hours_left` 無條件進位，0 與 -1 已經逾期；文字以逾期的整小時數說明。"""
+    aware = clock.utcnow()
+    deadline = aware + incidents.DEADLINE
+    cases = [
+        (deadline - timedelta(minutes=30), "還剩 1 小時", False),
+        (deadline, "已逾期不到 1 小時", True),
+        (deadline + timedelta(minutes=59), "已逾期不到 1 小時", True),
+        (deadline + timedelta(hours=1, minutes=59), "已逾期 1 小時", True),
+        (deadline + timedelta(hours=5), "已逾期 5 小時", True),
+    ]
+    for now, text_, overdue in cases:
+        assert incidents.deadline_text(aware, now) == (text_, overdue), now

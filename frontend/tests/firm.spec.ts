@@ -369,3 +369,34 @@ describe("firm accounts", () => {
     void C2;
   });
 });
+
+describe("invite mail deferred (SP6 T23)", () => {
+  it("firm engagement invite explains a deferred mail", async () => {
+    stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": firmSession(),
+      [`/api/v1/firm/${F1}`]: FIRM_READ,
+      [`/api/v1/firm/${F1}/clients`]: CLIENTS,
+      [`POST /api/v1/firm/${F1}/engagements/invite`]: () => json(202, { status: "sent", mail_deferred: true }),
+    });
+    const { wrapper } = await mountApp(`/firm/${F1}/engagements`);
+    await wrapper.get("[data-testid=engagement-invite-email]").setValue("owner2@shop.tw");
+    await wrapper.get("[data-testid=engagement-invite-form]").trigger("submit");
+    await settle();
+    expect(wrapper.get("[data-testid=engagement-invite-sent]").text()).toContain("委任邀請已建立，但對方信箱這一小時收到太多邀請信，信件會稍後寄出");
+  });
+
+  it("firm staff invite explains a deferred mail", async () => {
+    stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": firmSession(),
+      [`/api/v1/firm/${F1}`]: FIRM_READ,
+      [`POST /api/v1/firm/${F1}/members/invite`]: () => json(202, { status: "sent", mail_deferred: true }),
+    });
+    const { wrapper } = await mountApp(`/firm/${F1}/members`);
+    await wrapper.get("[data-testid=firm-invite-email]").setValue("staff@ledger.tw");
+    await wrapper.get("[data-testid=firm-invite-form]").trigger("submit");
+    await settle();
+    expect(wrapper.text()).toContain("邀請已建立，但對方信箱這一小時收到太多邀請信，信件會稍後寄出；對方登入後也可以在『我的邀請』直接接受。");
+  });
+});

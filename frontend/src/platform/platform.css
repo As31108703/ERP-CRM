@@ -309,3 +309,55 @@
     margin-bottom: 6px;
   }
 }
+
+/* 子專案 6 Task 23：事故倒數、時間線、草稿 */
+.pf-countdown {
+  display: block;
+  margin: 0;
+  font-weight: 600;
+}
+.pf-countdown--over {
+  color: var(--danger);
+}
+.pf-pre {
+  white-space: pre-line;
+}
+.pf-sub {
+  display: block;
+  font-size: 0.85rem;
+  color: var(--ink-dim);
+}
+.pf-plain {
+  margin: 0;
+  padding-left: 1.2em;
+  display: grid;
+  gap: 4px;
+}
+.pf-timeline {
+  margin: 0;
+  padding-left: 1.4em;
+  display: grid;
+  gap: 8px;
+}
+.pf-timeline li {
+  display: grid;
+  gap: 2px;
+}
+.pf-timeline__at {
+  font-size: 0.85rem;
+  color: var(--ink-dim);
+}
+.pf-draft {
+  display: grid;
+  gap: 6px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+}
+.pf-draft__title {
+  margin: 0;
+  font-size: 1rem;
+}
+.pf-draft textarea {
+  width: 100%;
+  font-family: inherit;
+}

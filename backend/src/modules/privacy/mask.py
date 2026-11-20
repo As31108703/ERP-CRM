@@ -31,6 +31,8 @@ from src.platform.context import CommandContext
 FULL_VIEW = frozenset({permissions.OWNER, permissions.ACCOUNTANT, permissions.BOOKKEEPER})
 MASK = "***"
 RESTRICTED_KEY = "pii_restricted"
+# 輸出中哪些欄位是遮罩值（畫面據此在遮罩值旁顯示「顯示」按鈕；完整值的人不會有這個鍵）
+MASKED_KEY = "pii_masked"
 _NAME_TOKENS = re.compile(r"[a-z0-9]+")
 _PHONE_TOKENS = frozenset({"phone", "mobile", "tel"})
 _ADDRESS_TOKENS = frozenset({"address"})
@@ -96,12 +98,19 @@ def mask_personal(
     ctx: CommandContext, table: str, item: dict[str, Any], row: Any = None
 ) -> dict[str, Any]:
     """`should_mask` 時把 `item` 中這張表的個資欄位（`audit.personal_columns`）遮罩；
-    其他情況照原樣（同一個 dict）。"""
+    其他情況照原樣（同一個 dict）。真的改成遮罩值的欄位列在 `pii_masked`（例如 `["phone"]`、
+    訂單的 `["buyer"]`），沒有遮罩任何欄位時不加這個鍵。"""
     if not should_mask(ctx):
         return item
+    masked: list[str] = []
     for name in audit.personal_columns(table, row):
         if name in item:
-            item[name] = mask_value(name, item[name])
+            value = mask_value(name, item[name])
+            if value != item[name]:
+                masked.append(name)
+            item[name] = value
+    if masked:
+        item[MASKED_KEY] = sorted(masked)
     return item
 
 

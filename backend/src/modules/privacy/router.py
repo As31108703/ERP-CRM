@@ -55,6 +55,7 @@ STOP_USE_EXPLAIN = (
     "停止利用並遮蔽：客戶、聯絡人、會員的姓名、電話、email、地址與載具立即改成"
     f"「{retention.ERASED}」並封存；訂單、出貨單、發票等帳務單據依法保留，"
     "只有老闆、會計、記帳士查帳時看得到，保存期滿自動清除。"
+    "稽核紀錄中舊的客戶名稱不會改寫。"
 )
 
 commands.register_production(
@@ -148,6 +149,7 @@ def options(ctx: CommandContext = Manage) -> dict[str, Any]:
         "due_days": requests.DUE_DAYS,
         "explain": EXPLAIN,
         "stop_use_explain": STOP_USE_EXPLAIN,
+        "export_note": export.download_note(),
     }
 
 

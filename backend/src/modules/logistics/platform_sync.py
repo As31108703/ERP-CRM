@@ -21,7 +21,7 @@ from sqlalchemy import select
 from src.core.problem import Problem
 from src.modules.channels import api as channels_api
 from src.modules.channels.entity import ChannelOrderRow
-from src.modules.channels.unified import UnifiedOrder
+from src.modules.channels.unified import UnifiedOrder, is_pickup
 from src.modules.erp.sales import api as sales_api
 from src.modules.logistics import consignments
 from src.modules.logistics.adapters.base import StatusEvent
@@ -96,7 +96,7 @@ def sync(ctx: CommandContext, row: ChannelOrderRow, order: UnifiedOrder) -> None
             sales_order_id=row.sales_order_id,
             provider=PLATFORM,
             carrier=carrier,
-            service="cvs_c2c" if carrier.startswith("cvs_") else "home",
+            service="cvs_c2c" if is_pickup(unified, carrier) else "home",
             tracking_number=tracking,
             cvs_store=consignments.cvs_store(unified),
             cod_amount=None,
@@ -135,7 +135,7 @@ def sync(ctx: CommandContext, row: ChannelOrderRow, order: UnifiedOrder) -> None
             ctx.db.flush()
     if order.status in DELIVERED_STATES and current.status not in TERMINAL:
         # 已經是送達（或其他終結狀態）時不再寫一筆：內容有變的重送（例如 delivered → completed）
-        # 不會在時間軸多出一次「已送達」
+        # 不會在時間軸多出一次送達事件（「已送達」或「已取貨」）
         consignments.apply_status(
             ctx,
             current,

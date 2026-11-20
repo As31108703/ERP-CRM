@@ -480,6 +480,50 @@ describe("einvoice invoices", () => {
     expect(header(resolve[0], "If-Match-Record")).toBe("9");
   });
 
+  it("voiding an auto-issued allowance shows the backend warning and needs acknowledgement", async () => {
+    const AUTO = "22222222-bbbb-4bbb-8bbb-000000000020";
+    const MANUAL = "22222222-bbbb-4bbb-8bbb-000000000021";
+    const allowance = (id: string, over: Obj): Obj => ({ id, allowance_number: `AL-${id.slice(-4)}`, provider_allowance_no: null, source_kind: "sales_return", issued_at: "2026-11-06T10:00:00+08:00", period: "11512", tax_type_label: "應稅（後端）", amount: 100, tax_amount: 5, total: 105, reason: "退回", status: "issued", status_label: "已開立（後端）", last_error: null, row_version: 4, actions: { void: true, resolve_issue: false, resolve_void: false }, ...over });
+    const fetchMock = stubApi(
+      einvBase({
+        [`${API}/invoices/${INV}`]: detail({ allowance_total: 210, allowances: [allowance(AUTO, { void_warning: "庫存與銷貨不會自動調整（後端）" }), allowance(MANUAL, { source_kind: "manual", void_warning: null })] }),
+        [`POST ${API}/allowances/${AUTO}/void`]: { result: AUTO },
+      }),
+    );
+    const { wrapper } = await mountApp(`/erp/einvoice/invoices/${INV}`);
+    const submit = () => document.querySelector("[data-testid=einv-dialog-submit]") as HTMLButtonElement;
+    const reason = () => document.querySelector("[data-testid=einv-dialog-reason]") as HTMLTextAreaElement;
+
+    // 手動開的折讓：沒有提醒與勾選
+    await wrapper.get(`[data-testid=einv-allowance-void-${MANUAL}]`).trigger("click");
+    await settle();
+    expect(document.querySelector("[data-testid=einv-dialog-void-warning]")).toBeNull();
+    expect(document.querySelector("[data-testid=einv-dialog-void-ack]")).toBeNull();
+    Array.from(document.querySelectorAll("button")).find((x) => x.textContent?.trim() === "取消")!.click();
+    await settle();
+    expect(document.querySelector("[data-testid=einv-dialog]")).toBeNull();
+
+    // 自動開的折讓：提醒照登，沒勾「我了解」不能送出
+    await wrapper.get(`[data-testid=einv-allowance-void-${AUTO}]`).trigger("click");
+    await settle();
+    expect(document.querySelector("[data-testid=einv-dialog-void-warning]")?.textContent).toBe("庫存與銷貨不會自動調整（後端）");
+    reason().value = "折讓開錯";
+    reason().dispatchEvent(new Event("input"));
+    await settle();
+    expect(submit().disabled).toBe(true);
+    const ack = document.querySelector("[data-testid=einv-dialog-void-ack]") as HTMLInputElement;
+    ack.checked = true;
+    ack.dispatchEvent(new Event("change"));
+    await settle();
+    expect(submit().disabled).toBe(false);
+    submit().click();
+    await settle();
+    const calls = callsTo(fetchMock, `${API}/allowances/${AUTO}/void`);
+    expect(calls).toHaveLength(1);
+    expect(bodyOf(calls[0])).toEqual({ reason: "折讓開錯", acknowledge_warning: true });
+    expect(header(calls[0], "If-Match-Record")).toBe("4");
+  });
+
   it("shipment page shows invoice panel and platform label", async () => {
     const bySource = (kind: string, id: string) => `${API}/by-source?source_kind=${kind}&source_id=${id}`;
     const fetchMock = stubApi(
@@ -1000,6 +1044,40 @@ describe("einvoice invoices", () => {
     expect(header(al[0], "If-Match-Record")).toBe("3");
     expect(wrapper.get("[data-testid=einv-attention-notice]").text()).toBe("已重新送出作廢。");
     expect(wrapper.find("[data-testid=einv-attention-allowance_void_stuck]").exists()).toBe(false);
+  });
+
+  it("attention retry issue button follows actions and sends retry with the detail version", async () => {
+    const item = (code: string, over: Obj) => ({ code, invoice_id: INV, allowance_id: null, number: null, source_doc_no: "SH-1", title: `${code} 的原因（後端）`, next_step: `${code} 的下一步（後端）`, deadline_at: null, request_id: null, actions: {}, ...over });
+    let open = true;
+    const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+    const fetchMock = stubApi(
+      einvBase({
+        [`${API}/attention`]: () => json({ items: open ? [item("send_failed", { actions: { retry_issue: true } }), item("deadline_near", { actions: {} })] : [], count: open ? 1 : 0 }),
+        [`${API}/invoices/${INV}`]: detail({ row_version: 5 }),
+        [`POST ${API}/invoices/${INV}/retry`]: () => {
+          open = false;
+          return json({ result: INV });
+        },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/einvoice/invoices?tab=attention");
+    const failed = wrapper.get("[data-testid=einv-attention-send_failed]");
+    expect(failed.get("[data-testid=einv-attention-title]").text()).toBe("send_failed 的原因（後端）");
+    expect(wrapper.get("[data-testid=einv-attention-deadline_near]").find("button").exists()).toBe(false);
+    await failed.get("[data-testid=einv-attention-retry-issue]").trigger("click");
+    await settle();
+    const calls = callsTo(fetchMock, `${API}/invoices/${INV}/retry`);
+    expect(calls).toHaveLength(1);
+    expect(bodyOf(calls[0])).toEqual({});
+    expect(header(calls[0], "If-Match-Record")).toBe("5");
+    expect(wrapper.get("[data-testid=einv-attention-notice]").text()).toBe("已重新送出發票。");
+    expect(wrapper.find("[data-testid=einv-attention-send_failed]").exists()).toBe(false);
+  });
+
+  it("attention retry issue button hidden when the role cannot retry", async () => {
+    stubApi(einvBase({ [`${API}/attention`]: { items: [{ code: "send_failed", invoice_id: INV, allowance_id: null, number: null, source_doc_no: "SH-1", title: "送出失敗（後端）", next_step: "下一步（後端）", deadline_at: null, request_id: null, actions: { retry_issue: false } }], count: 1 } }));
+    const { wrapper } = await mountApp("/erp/einvoice/invoices?tab=attention");
+    expect(wrapper.get("[data-testid=einv-attention-send_failed]").find("button").exists()).toBe(false);
   });
 
   it("invoice panel hidden without einvoice module", async () => {

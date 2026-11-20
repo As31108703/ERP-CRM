@@ -1895,6 +1895,8 @@ export interface EinvAllowance {
   status_label: string;
   last_error: EinvError | null;
   row_version: number;
+  /** 系統依銷貨退回自動開立的折讓：作廢前要看到的提醒（作廢不會調整庫存與銷貨）；手動開的為 null。 */
+  void_warning?: string | null;
   /** `retry_void`：折讓作廢的工作已停止重試（`POST …/allowances/{id}/retry-void`）。 */
   actions: { void: boolean; resolve_issue: boolean; resolve_void: boolean; retry_void?: boolean };
 }
@@ -2795,4 +2797,146 @@ export interface SupportSessionStarted {
   company_id: string;
   company_name: string;
   expires_at: string;
+}
+
+// --- SP6 Task 22：系統授權與診斷包、個資請求、遮罩顯示 ---------------------------------------------
+
+/** `GET /api/v1/license`（自架版）：授權狀態；文字（`message`、`footer`、`state_label`）照登後端。 */
+export interface LicenseView {
+  state: string;
+  state_label: string;
+  licensee_name: string | null;
+  licensee_tax_id: string | null;
+  plan: string | null;
+  expires_at: string | null;
+  updates_until: string | null;
+  days_left: number | null;
+  clock_skew: boolean;
+  message: string;
+  /** 每個畫面頁尾的「授權給：…」；沒有可用的授權時是 null。 */
+  footer: string | null;
+  /** 目前的人看得到到期前的剩餘天數提示（老闆與會計，後端決定）。 */
+  remind?: boolean;
+}
+
+/** `GET /api/v1/ops/diagnostics/preview`：診斷包裡每個檔案與內容摘要。 */
+export interface DiagnosticsPreview {
+  explain: string;
+  files: { name: string; summary: string }[];
+}
+
+/** 個資請求的選項（`GET /api/v1/privacy/options`，R-29：查找方式與請求種類由後端給）。 */
+export interface PrivacyOptions {
+  key_kinds: LabelOption[];
+  request_kinds: LabelOption[];
+  close_statuses: LabelOption[];
+  due_days: number;
+  explain: string;
+  stop_use_explain: string;
+  /** 匯出給當事人之後的說明（含下載代碼的期限，後端給）。 */
+  export_note?: string;
+}
+
+/** `GET /api/v1/privacy/requests` 的一筆；`days_left` 結案後是 null，逾期為負數。 */
+export interface PrivacyRequest {
+  id: number;
+  kind: string;
+  kind_label: string;
+  received_on: string;
+  due_on: string;
+  days_left: number | null;
+  status: string;
+  status_label: string;
+  result_note: string | null;
+  row_version: number;
+}
+
+export interface PrivacyRequestsView {
+  explain: string;
+  items: PrivacyRequest[];
+}
+
+/** 查找到的一筆資料（`display` 含個資，只放在元件的區域狀態）。 */
+export interface PrivacyHit {
+  source: string;
+  label: string;
+  target_table: string;
+  target_id: string;
+  display: string;
+  record_class: string;
+  doc_date: string | null;
+  /** 「更正」連到原紀錄的頁面路徑；沒有可以修改的頁面時是 null。 */
+  link: string | null;
+}
+
+export interface PrivacyRetained {
+  hit: PrivacyHit;
+  clear_after: string;
+  retained_until: string;
+  /** 「依法保留至 2036/12/31」（後端的句子）。 */
+  retained_label: string;
+}
+
+/** `POST /api/v1/privacy/lookup` 的回應。 */
+export interface PrivacyLookup {
+  hits: PrivacyHit[];
+  plan: { erase: PrivacyHit[]; restrict: PrivacyRetained[]; summary: string };
+}
+
+// ── SP6 Task 23：條款與同意、我的邀請、統一編號申請 ──
+
+/**
+ * 條款文件的摘要（`GET /api/v1/legal`、409 的 `detail.documents` 與待同意清單共用）；`label` 是後端的白話名稱，
+ * `scope` 說明在哪裡同意（`account`：註冊；`company`：建立公司），`request_field` 是同意時請求要帶的欄位
+ * （`accept`：註冊的 `{種類: 版本}`；`accept_dpa`：建立公司的版本）。
+ */
+export interface LegalDocBrief {
+  kind: string;
+  label: string;
+  version: number;
+  effective_at: string;
+  scope: "account" | "company";
+  request_field: string;
+}
+
+export type LegalDocSummary = LegalDocBrief;
+
+/** `GET /api/v1/legal/{kind}`：目前生效的版本，內容是 Markdown。 */
+export interface LegalDocument extends LegalDocBrief {
+  content_md: string;
+}
+
+/** `pending_legal` 的一筆：重大變更的差異摘要；個資委託處理條款另帶代表同意的公司。 */
+export interface PendingLegal extends LegalDocBrief {
+  summary: string | null;
+  company_id?: string;
+  company_name?: string;
+}
+
+/** 雲端正式模式的登入與 `/auth/me` 另帶待同意的條款（自架版沒有這個欄位）。 */
+export interface SessionPayload {
+  pending_legal?: PendingLegal[];
+}
+
+/** 寫入的回應：邀請信因收件人這一小時的額度延後寄出時為 true（重送時沒有）。 */
+export interface MutationResult {
+  mail_deferred?: boolean;
+}
+
+/** `GET /api/v1/auth/invitations` 的一筆：寄給目前帳號、尚未接受的邀請。 */
+export interface InboxInvitation {
+  kind: string;
+  id: string;
+  inviter_name: string | null;
+  company_or_firm_name: string;
+  roles: string[];
+  role_labels: string[];
+  expires_at: string;
+}
+
+/** `POST /api/v1/company/tax-id-claims` 的回應（202）：`message` 照登。 */
+export interface TaxIdClaimReceived {
+  id: number;
+  status: string;
+  message: string;
 }

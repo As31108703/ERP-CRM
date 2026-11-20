@@ -8,6 +8,11 @@ import LoginPage from "./pages/LoginPage.vue";
 import OperatorsPage from "./pages/OperatorsPage.vue";
 import PlansPage from "./pages/PlansPage.vue";
 import SupportPage from "./pages/SupportPage.vue";
+// 子專案 6 Task 23：個資事故、條款發布、統一編號申請
+import IncidentDetailPage from "./pages/IncidentDetailPage.vue";
+import IncidentsPage from "./pages/IncidentsPage.vue";
+import LegalDocsPage from "./pages/LegalDocsPage.vue";
+import TaxIdClaimsPage from "./pages/TaxIdClaimsPage.vue";
 import { CAP, can, fetchMe, onAuthLost, operator, reauthRequest, setOperator } from "./platformApi";
 
 /**
@@ -25,6 +30,10 @@ export const NAV: { name: string; label: string; capability: string }[] = [
   { name: "operators", label: "營運人員", capability: CAP.operatorsManage },
   { name: "health", label: "平台健康", capability: CAP.healthRead },
   { name: "support", label: "支援", capability: CAP.supportView },
+  // 子專案 6 Task 23
+  { name: "incidents", label: "個資事故", capability: CAP.incidentsManage },
+  { name: "legal", label: "條款發布", capability: CAP.legalManage },
+  { name: "tax-id-claims", label: "統編申請", capability: CAP.taxIdClaimsManage },
 ];
 
 export function homeRoute(): RouteLocationRaw {
@@ -48,6 +57,11 @@ export function createPlatformRouter(history: RouterHistory = createWebHistory(P
       { path: "/operators", name: "operators", component: OperatorsPage, meta: { capability: CAP.operatorsManage, title: "營運人員" } },
       { path: "/health", name: "health", component: HealthPage, meta: { capability: CAP.healthRead, title: "平台健康" } },
       { path: "/support", name: "support", component: SupportPage, meta: { capability: CAP.supportView, title: "支援" } },
+      // 子專案 6 Task 23
+      { path: "/incidents", name: "incidents", component: IncidentsPage, meta: { capability: CAP.incidentsManage, title: "個資事故" } },
+      { path: "/incidents/:id", name: "incident", component: IncidentDetailPage, props: true, meta: { capability: CAP.incidentsManage, title: "事故明細" } },
+      { path: "/legal", name: "legal", component: LegalDocsPage, meta: { capability: CAP.legalManage, title: "條款發布" } },
+      { path: "/tax-id-claims", name: "tax-id-claims", component: TaxIdClaimsPage, meta: { capability: CAP.taxIdClaimsManage, title: "統編申請" } },
       { path: "/:pathMatch(.*)*", redirect: { name: "home" } },
     ],
   });

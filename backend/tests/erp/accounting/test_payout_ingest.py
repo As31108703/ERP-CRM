@@ -122,11 +122,11 @@ def test_unchanged_and_new_version(
         conn.execute(text("UPDATE acc_payout_line SET net = 0"))
     with pytest.raises(Exception, match="撥款資料只能新增"), prod_engine.begin() as conn:
         conn.execute(text("DELETE FROM acc_payout_statement"))
-    # 清單：舊版「已有新版本」、新版「還沒入帳」
+    # 清單：舊版「已有新版本」、新版「待比對」
     items = owner.ok(owner.get(PAYOUTS))["items"]
     by_id = {i["id"]: i for i in items}
     assert by_id[str(first.statement_id)]["status"] == "superseded"
-    assert by_id[str(newer.statement_id)]["status_label"] == "還沒入帳"
+    assert by_id[str(newer.statement_id)]["status_label"] == "待比對"
     detail = owner.payout(str(first.statement_id))
     assert detail["superseded_by"] == {"id": str(newer.statement_id)}
     assert detail["next_action"] is None

@@ -54,6 +54,10 @@ export const CAP = {
   operatorsManage: "operators.manage",
   healthRead: "health.read",
   supportView: "support.view",
+  // 子專案 6 Task 21／23：條款發布、個資事故、統一編號申請（管理員）
+  legalManage: "legal.manage",
+  incidentsManage: "incidents.manage",
+  taxIdClaimsManage: "tax_id_claims.manage",
 } as const;
 
 // ── 回應型別 ──
@@ -491,4 +495,142 @@ export function money(dollars: number | null | undefined): string {
 export function dayText(value: string | null | undefined): string {
   const m = typeof value === "string" ? /^(\d{4})-(\d{2})-(\d{2})/.exec(value) : null;
   return m ? `${m[1]}/${Number(m[2])}/${Number(m[3])}` : "—";
+}
+
+// ── 子專案 6 Task 23：個資事故、條款發布、統一編號申請 ──
+
+export const LAUNCH_API = {
+  incidents: `${PLATFORM_BASE}/incidents`,
+  incident: (id: number | string) => `${PLATFORM_BASE}/incidents/${encodeURIComponent(String(id))}`,
+  incidentAction: (id: number | string, action: "events" | "companies" | "notice-drafts" | "export") =>
+    `${PLATFORM_BASE}/incidents/${encodeURIComponent(String(id))}/${action}`,
+  legal: `${PLATFORM_BASE}/legal`,
+  legalVersion: (kind: string, version: number) => `${PLATFORM_BASE}/legal/${encodeURIComponent(kind)}/${version}`,
+  taxIdClaims: `${PLATFORM_BASE}/tax-id-claims`,
+  taxIdClaimAction: (id: number, action: "release" | "reject") => `${PLATFORM_BASE}/tax-id-claims/${id}/${action}`,
+} as const;
+
+export interface IncidentBase {
+  id: number;
+  detected_at: string;
+  aware_at: string;
+  deadline_at: string;
+  /** 距離 72 小時截止還剩幾小時（無條件進位；逾時為 0 或負數；已結案為 null）。 */
+  hours_left: number | null;
+  /** 倒數的白話說明（後端給，例如「還剩 5 小時」「已逾期 2 小時」）；已結案為 null。 */
+  deadline_text: string | null;
+  /** 已過 72 小時期限（後端判斷；已結案為 false）。 */
+  overdue: boolean;
+  discovery: string;
+  data_categories: string[];
+  estimated_records: number | null;
+  measures: string;
+  status: string;
+  status_label: string;
+  created_at: string;
+}
+
+export interface IncidentRow extends IncidentBase {
+  /** 受影響公司的家數。 */
+  companies: number;
+}
+
+export interface IncidentsView {
+  items: IncidentRow[];
+  status_options: Option[];
+}
+
+export interface IncidentDetail extends IncidentBase {
+  companies: { id: string; name: string; tax_id: string }[];
+  events: { at: string; note: string; by: string | null }[];
+  status_options: Option[];
+}
+
+export interface NoticeDraft {
+  company_id: string;
+  company_name: string;
+  to: string[];
+  subject: string;
+  body: string;
+}
+
+export interface LegalDocRow {
+  kind: string;
+  label: string;
+  version: number;
+  effective_at: string;
+  material_change: boolean;
+  summary: string | null;
+  published_at: string;
+  current: boolean;
+  acceptances: number;
+}
+
+export interface LegalDocsView {
+  documents: LegalDocRow[];
+  kinds: Option[];
+}
+
+export interface LegalDocFull {
+  kind: string;
+  label: string;
+  version: number;
+  effective_at: string;
+  content_md: string;
+  material_change: boolean;
+  summary: string | null;
+  published_at: string;
+}
+
+export interface TaxIdClaimRow {
+  id: number;
+  tax_id: string;
+  note: string;
+  status: string;
+  status_label: string;
+  created_at: string;
+  decided_at: string | null;
+  claimant_email: string;
+  holder: {
+    company_id: string;
+    name: string;
+    created_at: string;
+    subscription_status: string | null;
+    subscription_status_label: string | null;
+    paid: boolean;
+  } | null;
+  /** 還能釋出或駁回（後端判斷）。 */
+  can_decide: boolean;
+}
+
+export interface TaxIdClaimsView {
+  items: TaxIdClaimRow[];
+  status_options: Option[];
+  /** 畫面預設的篩選（後端給）。 */
+  default_status: string;
+}
+
+/**
+ * `<input type="datetime-local">` 的值一律當成臺北時間（與畫面上 `formatDateTime` 的顯示、後端通知信的
+ * 「臺北時間」一致，不受瀏覽器所在時區影響；臺灣沒有日光節約時間）→ 帶 `+08:00` 的 ISO 字串。
+ * 空值或格式不對時 null。
+ */
+export function taipeiInputToIso(value: string): string | null {
+  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(?::(\d{2}))?$/.exec(value);
+  if (!m) return null;
+  const iso = `${m[1]}T${m[2]}:${m[3] ?? "00"}+08:00`;
+  return Number.isNaN(Date.parse(iso)) ? null : iso;
+}
+
+/** 把 JSON 存成檔案下載（事故紀錄匯出）。 */
+export function downloadJson(data: unknown, filename: string): void {
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
 }

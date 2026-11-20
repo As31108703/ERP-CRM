@@ -98,6 +98,13 @@ def member_history(rid: str, ctx: CommandContext = Read) -> dict[str, Any]:
     return members.history(ctx, members.get_member(ctx, rid))
 
 
+@router.get("/members/{rid}", dependencies=[Gate])
+def read_member(rid: str, ctx: CommandContext = Read) -> dict[str, Any]:
+    """一位會員（含已封存；業務、倉管的手機是遮罩值）。個資請求的「更正」連到這裡打開的會員。"""
+    master.require_module(ctx, MODULE)
+    return members.member_out(members.get_member(ctx, rid), ctx)
+
+
 # --- 價格規則 ---------------------------------------------------------------------------
 
 _add("/price-rules", "POST", "price_rule.create", price_rules.create_rule, versioned=False)

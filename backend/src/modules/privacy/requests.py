@@ -231,22 +231,39 @@ def list_requests(ctx: CommandContext) -> list[dict[str, Any]]:
     return out
 
 
+def plan_summary(erased: int, restrict: list[date]) -> str:
+    """停止利用之前給老闆確認的一句話（畫面照登）：立即遮蔽幾筆、幾張單據依法保留到哪一天。"""
+    if erased == 0 and not restrict:
+        return "沒有找到這個人的資料"
+    head = f"會立即遮蔽 {erased} 筆客戶關係資料"
+    if not restrict:
+        return f"{head}；沒有需要依法保留的帳務單據"
+    return (
+        f"{head}；{len(restrict)} 張帳務單據{retention.retained_label(max(restrict))}，"
+        "期間只有老闆、會計、記帳士查帳時看得到，保存期滿自動清除"
+    )
+
+
 def plan(hits: list[sources.Hit], day: date) -> dict[str, Any]:
-    """停止利用並遮蔽會怎麼處理每個命中。"""
+    """停止利用並遮蔽會怎麼處理每個命中；`summary` 與每張單據的 `retained_label` 是畫面照登的
+    句子（「依法保留至 2036/12/31」，preflight R-31）。"""
     erase = [h.out() for h in hits if h.record_class == "crm"]
     restrict = []
+    clears: list[date] = []
     for hit in hits:
         if hit.record_class == "crm":
             continue
         when = retention.clear_after(hit.doc_date or day)
+        clears.append(when)
         restrict.append(
             {
                 "hit": hit.out(),
                 "clear_after": when.isoformat(),
                 "retained_until": retention.retained_until(when).isoformat(),
+                "retained_label": retention.retained_label(when),
             }
         )
-    return {"erase": erase, "restrict": restrict}
+    return {"erase": erase, "restrict": restrict, "summary": plan_summary(len(erase), clears)}
 
 
 def lookup(ctx: CommandContext, body: dict[str, Any]) -> dict[str, Any]:

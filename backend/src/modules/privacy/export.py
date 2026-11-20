@@ -36,6 +36,12 @@ SHEET_MAX = 31
 CELL_MAX = 32_000
 
 
+def download_note() -> str:
+    """匯出給當事人之後畫面上的說明（下載代碼的期限取自 `TTL`）。"""
+    hours = int(TTL.total_seconds() // 3600)
+    return f"已開始下載當事人資料檔，請交給當事人。下載代碼 {hours} 小時內有效，過期請重新匯出。"
+
+
 def token_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 

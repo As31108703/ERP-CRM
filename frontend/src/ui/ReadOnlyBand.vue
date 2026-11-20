@@ -3,6 +3,7 @@ import { computed } from "vue";
 import { RouterLink, useRoute } from "vue-router";
 import type { LimitsWarning } from "../api/types";
 import { useAuthStore } from "../stores/auth";
+import { useLicenseStore } from "../stores/license";
 import { useLimitsStore } from "../stores/limits";
 import { useWorkspaceStore } from "../stores/workspace";
 
@@ -21,7 +22,11 @@ const route = useRoute();
 
 const data = computed(() => (auth.isProduction && !auth.isSupport ? limits.data : null));
 const readOnly = computed(() => data.value?.write_allowed === false);
-const message = computed(() => (readOnly.value ? limits.readOnlyMessage : (data.value?.message ?? null)));
+// 自架版的授權到期提示由授權色帶負責（只給該看的人，寬限期用紅色），這裡不重複顯示
+const license = useLicenseStore();
+// 自架版在授權狀態讀到（或讀取失敗）之前也先不顯示，避免該只給老闆與會計看的剩餘天數先閃出來
+const licenseOwns = computed(() => auth.deployment === "self_hosted" && (!license.settled || license.ownsNotice));
+const message = computed(() => (readOnly.value ? limits.readOnlyMessage : licenseOwns.value ? null : (data.value?.message ?? null)));
 const daysLeft = computed(() => {
   const d = data.value;
   return d && readOnly.value && d.read_only_reason === "cancelled" && typeof d.days_left === "number" ? d.days_left : null;

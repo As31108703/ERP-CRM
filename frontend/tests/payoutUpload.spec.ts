@@ -31,7 +31,7 @@ const PAYOUT_HEAD = {
   payout_date: "2026-11-15",
   net_amount: 42408,
   status: "unconfirmed",
-  status_label: "還沒入帳（後端）",
+  status_label: "待比對（後端）",
 };
 
 function statement(key: string, over: Obj = {}): Obj {
