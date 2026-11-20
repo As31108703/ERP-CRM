@@ -37,6 +37,11 @@ def settings_secrets(settings: Settings | None) -> list[str]:
     values.extend(key.get_secret_value() for key in settings.app.secret_keys_previous)
     values.append(settings.mail.password.get_secret_value())
     values.append(settings.database.password)
+    # 監控指標權杖與備份加密金鑰（Task 17、18）
+    for optional in (settings.app.metrics_token, settings.app.backup.encryption_key):
+        if optional is not None:
+            values.append(optional.get_secret_value())
+    values.extend(key.get_secret_value() for key in settings.app.backup.previous_keys)
     return [v for v in values if len(v) >= _MIN_SECRET]
 
 

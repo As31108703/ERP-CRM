@@ -929,7 +929,10 @@ def test_health_has_only_aggregates(
     res = operator.get("/health")
     body = _ok(res)
     assert set(body) == {"jobs", "consumers", "restore_drill", "error_rate_5m"}
-    assert body["restore_drill"] is None
+    # 還沒有任何還原演練：沒有項目，但有提醒（Task 18）
+    drill = body["restore_drill"]
+    assert (drill["status"], drill["items"]) == ("none", [])
+    assert len(drill["warnings"]) == 1
     # 程序內最近 5 分鐘的 5xx 比例（Task 17）：前面的請求都沒有 5xx
     assert body["error_rate_5m"] == 0
     for job in body["jobs"]:
