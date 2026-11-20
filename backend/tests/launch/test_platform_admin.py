@@ -29,6 +29,7 @@ from src.modules.auth import totp
 from src.modules.billing import bills, limits_source, subscription
 from src.modules.platform_admin import auth, operators
 from src.modules.platform_admin.entity import CAPABILITIES
+from src.platform import metrics
 from tests.erp.einvoice.conftest import _einvoice_hooks, _simulated_provider  # noqa: F401
 from tests.erp.einvoice.helpers import EinvUser
 from tests.erp.helpers import ITEMS, ErpUser
@@ -864,6 +865,8 @@ def test_plans_admin(app_client: TestClient, prod_engine: Engine, fake_clock: Fa
 def test_health_has_only_aggregates(
     app_client: TestClient, prod_engine: Engine, fake_clock: FakeClock
 ) -> None:
+    # 錯誤率是程序內的計數：先清掉前面測試留下的
+    metrics.reset_for_tests()
     owner = ErpUser(app_client.app, prod_engine, "owner@example.com")
     owner.ready()
     owner.create_customer("好客商行")
@@ -871,7 +874,9 @@ def test_health_has_only_aggregates(
     res = operator.get("/health")
     body = _ok(res)
     assert set(body) == {"jobs", "consumers", "restore_drill", "error_rate_5m"}
-    assert body["restore_drill"] is None and body["error_rate_5m"] is None
+    assert body["restore_drill"] is None
+    # 程序內最近 5 分鐘的 5xx 比例（Task 17）：前面的請求都沒有 5xx
+    assert body["error_rate_5m"] == 0
     for job in body["jobs"]:
         assert set(job) == {"kind", "queued", "oldest_age_seconds"}
     names = {c["name"] for c in body["consumers"]}

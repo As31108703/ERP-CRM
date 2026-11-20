@@ -191,7 +191,7 @@ def test_logger_exception_has_no_secret_values(prod_settings: Settings):
     """程式的日誌設定關閉 diagnose：`logger.exception` 不會印出各層呼叫的變數值。"""
     hash_key = "HK_DIAG_" + "7" * 8
     buffer = io.StringIO()
-    log_setup.configure(buffer)
+    log_setup.configure(stream=buffer)
     try:
         try:
             _send_with_secret(prod_settings, hash_key)

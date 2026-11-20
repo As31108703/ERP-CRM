@@ -31,6 +31,7 @@ from src.config.settings import Settings
 from src.core import clock
 from src.core.ids import token_hex
 from src.core.problem import Problem
+from src.middleware import request_log
 from src.middleware.session import (
     auth_cookie_header,
     auth_token,
@@ -39,7 +40,7 @@ from src.middleware.session import (
 )
 from src.modules.auth import mailer, passwords, throttle, tokens, totp
 from src.modules.auth.entity import AccountRow, AuthSessionRow, AuthTokenRow, KnownDeviceRow
-from src.platform import audit
+from src.platform import audit, metrics
 
 IDLE_TIMEOUT = timedelta(hours=12)
 ABSOLUTE_TIMEOUT = timedelta(days=7)
@@ -225,6 +226,8 @@ def require_account(
         raise _auth_required()
     if touch_session:
         touch(db, found[0], found[1], now, rate_limit)
+    # 請求日誌的帳號 id（只有 id）
+    request_log.note(request, account_id=found[0].id)
     return found
 
 
@@ -632,6 +635,7 @@ def login(ctx: AuthContext, body: dict[str, Any]) -> dict[str, Any]:
     account = account_by_key(ctx.db, key, lock=True)
     ok = passwords.verify(account.password_hash if account is not None else None, password)
     if not ok or account is None or account.disabled_at is not None:
+        metrics.count_login_failure()
         # 帳號不存在時不記稽核紀錄：沒有任何公司讀得到，只會讓人灌爆只能新增的資料表
         _fail(ctx, audit_account=account)
     if account.email_verified_at is None:
@@ -641,6 +645,7 @@ def login(ctx: AuthContext, body: dict[str, Any]) -> dict[str, Any]:
         if code is None or code == "":
             raise Problem(401, "totp_required", "請輸入兩步驟驗證碼")
         if not _second_factor(ctx, account, code):
+            metrics.count_login_failure()
             _fail(ctx, "totp_invalid", "驗證碼不正確", audit_account=account)
     if passwords.needs_rehash(account.password_hash):
         account.password_hash = passwords.hash_password(password)  # type: ignore[arg-type]

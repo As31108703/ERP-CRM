@@ -124,6 +124,25 @@ class AppConfig(BaseModel):
     platform: PlatformConfig = PlatformConfig()
     # 備份目錄（`APP__BACKUP__DIR`，預設 /backups）
     backup: BackupConfig = BackupConfig()
+    # `GET /api/metrics` 的權杖（`APP__METRICS_TOKEN`，請求帶 `Authorization: Bearer …`）；
+    # 沒有設定時監控指標一律 404（預設關閉）
+    metrics_token: SecretStr | None = None
+    # 錯誤日誌的目錄（`APP__LOG_DIR`）：有值時 ERROR 以上另外寫進 `errors-YYYY-MM-DD.jsonl`，
+    # 保留 7 天；沒有設定時只寫 stdout
+    log_dir: str | None = None
+
+    @field_validator("metrics_token")
+    @classmethod
+    def _check_metrics_token(cls, value: SecretStr | None) -> SecretStr | None:
+        # 空字串（compose 的 `${X:-}`）視同沒有設定；只看是否為空，不檢查也不印出內容
+        if value is None or not value.get_secret_value().strip():
+            return None
+        return SecretStr(value.get_secret_value().strip())
+
+    @field_validator("log_dir")
+    @classmethod
+    def _check_log_dir(cls, value: str | None) -> str | None:
+        return value.strip() or None if value is not None else None
 
     @field_validator("public_url")
     @classmethod

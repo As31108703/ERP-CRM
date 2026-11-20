@@ -1,30 +1,62 @@
-"""程式的日誌設定：把 loguru 預設的 stderr 輸出換成不印變數值的版本。
+"""程式的日誌設定：每一行是一筆不含個資的 JSON（子專案 6 Task 17，preflight R-32）。
 
-loguru 預設 `diagnose=True`：`logger.exception` 會在追蹤訊息裡標出每一層呼叫的變數值，
-例如外送請求的密鑰與內容。app 與背景工作程序啟動時呼叫 `configure()`，改成
-`diagnose=False`、`backtrace=False`，只保留一般的追蹤訊息（檔案、行號與程式碼）。
-其他以 `logger.add` 加上的輸出（例如測試攔截日誌）不受影響。
+`configure(settings)`（app 與背景工作程序啟動時呼叫，可重複呼叫）：
+- 把 loguru 預設的 stderr 輸出換成 stdout 的 JSON 行；`APP__LOG_DIR` 有值時另外把 ERROR 以上
+  寫進 `errors-YYYY-MM-DD.jsonl`（每天換檔、保留 7 天）；
+- 寫出之前一律經過同一層遮蔽（`json_line`）：訊息以 `redact.scrub_pii` 依值的樣式遮蔽，結構化
+  欄位（`logger.bind(...)` 的值）另外依鍵名遮蔽（`redact.scrub_field`）；
+- 例外只記類型、遮蔽後的訊息，與只有「檔案:行號 函式」的堆疊（不含任何變數值；`diagnose=False`、
+  `backtrace=False`）；pydantic 的 `ValidationError` 只記每個錯誤的 `loc` 與 `type`，不記輸入值；
+- 標準函式庫的 logging（uvicorn、SQLAlchemy…）轉進 loguru，經過同一層遮蔽；
+- 測試以 `logger.add` 另外加上的輸出不受影響。
 
-`configure()` 也替 uvicorn 的存取日誌（`uvicorn.access`）裝上過濾器，網址中的權杖記成 `***`：
+uvicorn 的存取日誌：正式與自架版的 compose 以 `--no-access-log` 關閉，每個請求改由
+`RequestLogMiddleware` 記一行（只有路由樣板，沒有網址與查詢字串）。本機開發若開著存取日誌，
+過濾器（`HookTokenFilter`）拿掉查詢字串，網址中的權杖記成 `***`：
 - 進站通知 `/api/hooks/{來源}/{路由碼}` 的路由碼（外部服務的識別權杖）；正式模式的選店連結
   `/api/hooks/cvs-map/{權杖}`（與 `…/reply`）的一次性權杖也由同一條規則遮蔽；
 - 沙盒選店連結 `/api/open/v1/sandbox/cvs-map/{權杖}` 的一次性權杖。
+之後同樣轉進 loguru、經過同一層遮蔽。
 """
 
+import json
 import logging
 import os
 import re
 import sys
-from typing import TextIO
+import traceback
+from datetime import UTC
+from pathlib import Path
+from types import TracebackType
+from typing import TYPE_CHECKING, Any, TextIO
 
 from loguru import logger
+from pydantic import ValidationError
+
+from src.platform.redact import scrub_field, scrub_pii
+
+if TYPE_CHECKING:
+    from loguru import Record
+
+    from src.config.settings import Settings
 
 _DEFAULT_HANDLER = 0
-_handler_id: int | None = None
+_handler_ids: list[int] = []
 
 # 網址中的權杖（前綴之後到 `/`、`?` 為止）：進站通知的路由碼、沙盒選店連結的權杖
 _HOOK_TOKEN = re.compile(r"^(/api/hooks/[^/?]+/|/api/open/v1/sandbox/cvs-map/)[^/?]+")
 _ACCESS_LOGGER = "uvicorn.access"
+# uvicorn 以 dictConfig 自己裝 handler 的 logger：改成轉進 loguru
+_UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", _ACCESS_LOGGER)
+
+ERROR_FILE = "errors-{time:YYYY-MM-DD}.jsonl"
+ERROR_RETENTION = "7 days"
+# 日誌本身的欄位；結構化欄位放在 JSON 最上層，不能蓋掉這些
+_RESERVED = frozenset({"time", "level", "logger", "message", "exception"})
+_JSON_KEY = "_erpcrm_json"
+# 已經記過的例外（`mark_logged`）：伺服器之後再記一次時略過
+_LOGGED_ATTR = "_erpcrm_logged"
+_CHAIN_LIMIT = 5
 
 
 def mask_hook_path(path: str) -> str:
@@ -32,43 +64,169 @@ def mask_hook_path(path: str) -> str:
     return _HOOK_TOKEN.sub(r"\1***", path)
 
 
+def access_path(path: str) -> str:
+    """存取日誌的網址：拿掉查詢字串（可能含 email、權杖），再遮蔽網址中的權杖。"""
+    return mask_hook_path(path.split("?", 1)[0])
+
+
 class HookTokenFilter(logging.Filter):
     """uvicorn 存取日誌的過濾器：記錄的參數是 `(用戶端, 方法, 路徑, HTTP 版本, 狀態碼)`，
-    遮蔽路徑中的路由碼。只改內容，不擋任何記錄。"""
+    拿掉路徑的查詢字串並遮蔽路由碼。只改內容，不擋任何記錄。"""
 
     def filter(self, record: logging.LogRecord) -> bool:
         args = record.args
         if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str):
-            record.args = (*args[:2], mask_hook_path(args[2]), *args[3:])
+            record.args = (*args[:2], access_path(args[2]), *args[3:])
         return True
 
 
-def _install_access_filter() -> None:
+class InterceptHandler(logging.Handler):
+    """把標準函式庫 logging 的紀錄轉進 loguru（經過同一層遮蔽與 JSON 格式）。"""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        exc = record.exc_info[1] if record.exc_info else None
+        if exc is not None and getattr(exc, _LOGGED_ATTR, False):
+            # 請求日誌已經記過這個例外（uvicorn 的 "Exception in ASGI application"）
+            return
+        try:
+            level: str | int = logger.level(record.levelname).name
+        except ValueError:
+            level = record.levelno
+        logger.opt(exception=record.exc_info or None).bind(logger_name=record.name).log(
+            level, record.getMessage()
+        )
+
+
+def mark_logged(exc: BaseException) -> None:
+    """標記這個例外已經記過，伺服器再記一次時略過。"""
+    try:
+        setattr(exc, _LOGGED_ATTR, True)
+    except AttributeError:
+        pass
+
+
+def _validation_errors(exc: ValidationError) -> list[dict[str, Any]]:
+    # 只有位置與錯誤種類；位置可能是使用者送出的鍵名，一樣遮蔽
+    return [
+        {"loc": [scrub_pii(str(part)) for part in err["loc"]], "type": err["type"]}
+        for err in exc.errors(include_url=False, include_context=False, include_input=False)
+    ]
+
+
+def _exception_message(exc: BaseException) -> str | list[dict[str, Any]]:
+    if isinstance(exc, ValidationError):
+        return _validation_errors(exc)
+    return scrub_pii(str(exc))
+
+
+def _frames(tb: TracebackType | None) -> list[str]:
+    # 只有檔案、行號與函式名稱：不含原始碼行與任何變數值
+    return [f"{f.filename}:{f.lineno} {f.name}" for f in traceback.extract_tb(tb)]
+
+
+def exception_out(exc: BaseException) -> dict[str, Any]:
+    """例外的 JSON：類型、遮蔽後的訊息、堆疊，與連鎖的前因（只有類型與遮蔽後的訊息）。"""
+    out: dict[str, Any] = {
+        "type": type(exc).__name__,
+        "message": _exception_message(exc),
+        "stack": _frames(exc.__traceback__),
+    }
+    causes: list[dict[str, Any]] = []
+    seen = {id(exc)}
+    cause = exc.__cause__ or exc.__context__
+    while cause is not None and id(cause) not in seen and len(causes) < _CHAIN_LIMIT:
+        seen.add(id(cause))
+        causes.append({"type": type(cause).__name__, "message": _exception_message(cause)})
+        cause = cause.__cause__ or cause.__context__
+    if causes:
+        out["causes"] = causes
+    return out
+
+
+def json_line(record: "Record") -> str:
+    """一筆日誌的 JSON（單行）：時間（UTC）、等級、來源、遮蔽後的訊息、結構化欄位與例外。"""
+    extra = record["extra"]
+    out: dict[str, Any] = {
+        "time": record["time"].astimezone(UTC).isoformat(timespec="milliseconds"),
+        "level": record["level"].name,
+        "logger": str(extra.get("logger_name") or record["name"] or ""),
+        "message": scrub_pii(record["message"]),
+    }
+    for key, value in extra.items():
+        if key in (_JSON_KEY, "logger_name") or key in _RESERVED:
+            continue
+        out[key] = scrub_field(key, value)
+    exception = record["exception"]
+    if exception is not None and exception.value is not None:
+        out["exception"] = exception_out(exception.value)
+    elif exception is not None and exception.type is not None:
+        out["exception"] = {"type": exception.type.__name__}
+    return json.dumps(out, ensure_ascii=False, default=str)
+
+
+def _format(record: "Record") -> str:
+    # 每筆只算一次 JSON，stdout 與錯誤檔共用；回傳的樣板只引用算好的字串，不會再展開任何內容
+    extra = record["extra"]
+    if _JSON_KEY not in extra:
+        extra[_JSON_KEY] = json_line(record)
+    return "{extra[" + _JSON_KEY + "]}\n"
+
+
+def _write_stdout(message: str) -> None:
+    # 每次寫入時取當下的 sys.stdout（測試會替換它），不綁住設定當時的物件
+    sys.stdout.write(message)
+
+
+def _install_std_logging() -> None:
     # 過濾器裝在 logger 上：uvicorn 之後以 dictConfig 設定日誌時只換 handler，不會移除它
     access = logging.getLogger(_ACCESS_LOGGER)
     if not any(isinstance(f, HookTokenFilter) for f in access.filters):
         access.addFilter(HookTokenFilter())
+    root = logging.getLogger()
+    if not any(isinstance(h, InterceptHandler) for h in root.handlers):
+        root.addHandler(InterceptHandler())
+    # uvicorn 啟動時（載入 app 之前）已經裝好自己的 handler：換成轉進 loguru。
+    # 沒有 handler 的（測試、`--no-access-log` 關掉的存取日誌）不動
+    for name in _UVICORN_LOGGERS:
+        std = logging.getLogger(name)
+        if std.handlers:
+            std.handlers = [InterceptHandler()]
+            std.propagate = False
 
 
-def _write_stderr(message: str) -> None:
-    # 每次寫入時取當下的 sys.stderr（測試會替換它），不綁住設定當時的物件
-    sys.stderr.write(message)
-
-
-def configure(stream: TextIO | None = None) -> None:
-    """設定 stderr 的日誌輸出（可重複呼叫，只保留一個）。等級沿用 `LOGURU_LEVEL`，預設 DEBUG。"""
-    global _handler_id
-    _install_access_filter()
-    for handler in (_DEFAULT_HANDLER, _handler_id):
-        if handler is None:
-            continue
+def configure(settings: "Settings | None" = None, *, stream: TextIO | None = None) -> None:
+    """設定日誌輸出（可重複呼叫，只保留一份）。等級沿用 `LOGURU_LEVEL`，預設 DEBUG；
+    `stream` 只給測試攔截輸出。"""
+    _install_std_logging()
+    for handler in (_DEFAULT_HANDLER, *_handler_ids):
         try:
             logger.remove(handler)
         except ValueError:
             pass
-    _handler_id = logger.add(
-        stream if stream is not None else _write_stderr,
-        level=os.environ.get("LOGURU_LEVEL", "DEBUG"),
-        diagnose=False,
-        backtrace=False,
+    _handler_ids.clear()
+    _handler_ids.append(
+        logger.add(
+            stream if stream is not None else _write_stdout,
+            level=os.environ.get("LOGURU_LEVEL", "DEBUG"),
+            format=_format,
+            colorize=False,
+            diagnose=False,
+            backtrace=False,
+        )
     )
+    log_dir = settings.app.log_dir if settings is not None else None
+    if log_dir:
+        _handler_ids.append(
+            logger.add(
+                str(Path(log_dir) / ERROR_FILE),
+                level="ERROR",
+                format=_format,
+                rotation="00:00",
+                retention=ERROR_RETENTION,
+                encoding="utf-8",
+                delay=True,
+                colorize=False,
+                diagnose=False,
+                backtrace=False,
+            )
+        )

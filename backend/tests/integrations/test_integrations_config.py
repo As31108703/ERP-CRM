@@ -244,7 +244,8 @@ def test_access_log_masks_hook_token():
     assert access.filter(record)
     message = record.getMessage()
     assert "SECRETTOKEN" not in message
-    assert "/api/hooks/ecpay_logistics/***?x=1" in message
+    # 查詢字串一律拿掉（可能含 email、權杖；子專案 6 Task 17）
+    assert "/api/hooks/ecpay_logistics/*** " in message and "x=1" not in message
     assert logs.mask_hook_path("/api/v1/company") == "/api/v1/company"
     assert logs.mask_hook_path("/api/hooks/a/b/c") == "/api/hooks/a/***/c"
     # 沙盒選店連結的一次性權杖（GET 與 POST 同一個網址）
