@@ -8,9 +8,11 @@ from typing import Any
 from sqlalchemy import delete, text
 from sqlmodel import Session, select
 
+from src.config.settings import Settings
 from src.core import clock
 from src.core.ids import new_id, token_hex
 from src.core.problem import Problem, ensure
+from src.modules.billing.subscription import billing_active
 from src.modules.catalog.seed import seed_workspace
 from src.modules.catalog.templates import get_template, resolve_modules
 from src.modules.guide import production as guide_production
@@ -144,10 +146,13 @@ def check_workspace_limit(db: Session, workspace_id: str) -> None:
     )
 
 
-def nav_features(db: Session, company_id: uuid.UUID) -> list[str]:
+def nav_features(db: Session, company_id: uuid.UUID, settings: Settings) -> list[str]:
     """依公司資料決定要出現的選單項目（`nav_features`）：有未封存的通路帳號時含
-    `channel_accounts`（撥款對帳）。只在讀 view 時計算，新增第一個通路帳號後重新讀 view 才出現。"""
+    `channel_accounts`（撥款對帳）。只在讀 view 時計算，新增第一個通路帳號後重新讀 view 才出現。
+    雲端版的訂閱已啟用（`billing_active`，`/api/v1/billing` 有掛上）時含 `billing`。"""
     out: list[str] = []
+    if billing_active(settings):
+        out.append("billing")
     has_channel = db.execute(
         text(
             "SELECT EXISTS (SELECT 1 FROM sal_channel_account"
@@ -180,7 +185,7 @@ def production_view(ctx: CommandContext) -> dict[str, Any]:
         "permissions": sorted(permissions.permissions_of(ctx.roles)),
         # 預設展開的選單分組（依角色，見 permissions.NAV_OPEN_GROUPS）
         "nav_open_groups": permissions.nav_open_groups(ctx.roles),
-        "nav_features": nav_features(ctx.db, company.id),
+        "nav_features": nav_features(ctx.db, company.id, ctx.settings),
         "modules": [m for m in company.modules if m in ready],
         "guide": guide_production.view(ctx.db, company),
         # 平台支援人員（子專案 6 Task 12）沒有工作階段，也不能寫入：沒有 csrf

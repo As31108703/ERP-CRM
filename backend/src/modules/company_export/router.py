@@ -3,7 +3,8 @@
 - `POST /api/v1/company/export {}`：命令 `company_export.request`（「申請完整資料匯出包」，
   唯讀時也可以執行）。今天已經申請、還在產生或還能下載的匯出包直接回傳它的 id；否則新增一筆並
   排入背景工作 `company_export.build`（`dedup_key = export:{公司}:{日期}`）。結果是 export id。
-- `GET /api/v1/company/exports`：這家公司的匯出包 `[{id, status, status_label, created_at,
+- `GET /api/v1/company/exports`：`{explain, items}`；`explain` 是畫面照登的說明（內容與下載期限，
+  期限取自 `builder.TTL`），`items` 是這家公司的匯出包 `[{id, status, status_label, created_at,
   expires_at, size_bytes, error_code}]`，新的在前（最多 20 筆）。
 - `GET /api/v1/company/export/{id}`：下載 zip。別家公司或不存在的 id 404 `export_missing`；
   還在產生 409 `export_pending`；產生失敗 409 `export_failed`；超過 72 小時 410 `export_expired`
@@ -53,6 +54,13 @@ commands.register_production(
 audit.register_target(MODULE, "完整資料匯出包")
 
 router = APIRouter(prefix="/api/v1/company")
+
+# 「完整資料匯出包」區塊的說明（畫面照登；下載期限取自 builder.TTL，內容與 builder 的資料夾一致）
+EXPLAIN = (
+    "匯出包包含公司所有資料：每一種主檔與單據的 Excel、機器可讀的完整資料（JSON）、"
+    "帳簿與年度封存的 PDF，以及說明各檔用途的 README。"
+    f"產生後 {int(builder.TTL.total_seconds() // 3600)} 小時內可以下載，請下載後妥善保存。"
+)
 
 # 匯出包狀態的白話名稱（畫面照登）
 STATUS_LABELS = {
@@ -131,7 +139,7 @@ def _out(row: builder.ExportRow) -> dict[str, Any]:
 
 
 @router.get("/exports")
-def list_exports(ctx: CommandContext = Depends(company_read(PERMISSION))) -> list[dict[str, Any]]:
+def list_exports(ctx: CommandContext = Depends(company_read(PERMISSION))) -> dict[str, Any]:
     rows = ctx.db.execute(
         text(
             "SELECT id FROM company_export WHERE company_id = :c ORDER BY created_at DESC LIMIT :n"
@@ -143,7 +151,7 @@ def list_exports(ctx: CommandContext = Depends(company_read(PERMISSION))) -> lis
         row = ctx.db.get(builder.ExportRow, export_id)
         assert row is not None
         out.append(_out(row))
-    return out
+    return {"explain": EXPLAIN, "items": out}
 
 
 def _missing() -> Problem:

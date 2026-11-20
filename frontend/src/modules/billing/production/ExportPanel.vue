@@ -10,7 +10,8 @@ import { BILLING_API, EXPORT_FILENAME, fetchExports, sizeText } from "./billingA
 
 /**
  * 完整資料匯出包（`company:export`，只有老闆）：申請（同一天重複申請回同一個）、清單與下載。
- * 唯讀期間仍可申請與下載（preflight R-30 的允許清單）。狀態名稱照登後端的 `status_label`。
+ * 唯讀期間仍可申請與下載（preflight R-30 的允許清單）。說明（內容與下載期限）與狀態名稱照登後端。
+ * 開始下載（請求成功、檔案交給瀏覽器）時 emit `downloaded`。
  * `compact`：停止訂閱對話框裡的精簡版（不顯示標題）。
  */
 const props = withDefaults(defineProps<{ compact?: boolean }>(), { compact: false });
@@ -20,6 +21,8 @@ const store = useWorkspaceStore();
 const guard = useWriteGuard({ allowedWhenReadOnly: true });
 
 const items = ref<CompanyExport[]>([]);
+/** 後端的說明（內容與下載期限）；讀到之前不顯示。 */
+const explain = ref("");
 const loadError = ref("");
 const error = ref("");
 const notice = ref("");
@@ -30,8 +33,9 @@ async function load(): Promise<void> {
   loading.value = true;
   loadError.value = "";
   try {
-    const list = await fetchExports();
-    items.value = Array.isArray(list) ? list : [];
+    const view = await fetchExports();
+    items.value = Array.isArray(view?.items) ? view.items : [];
+    explain.value = typeof view?.explain === "string" ? view.explain : "";
   } catch (err) {
     loadError.value = erpErrorMessage(err);
   } finally {
@@ -80,9 +84,7 @@ defineExpose({ load });
     <div v-if="!props.compact" class="ppage__section-head">
       <h2 class="ppage__section-title">完整資料匯出包</h2>
     </div>
-    <p class="ppage__lead">
-      包含公司所有資料（Excel 與 JSON）、帳簿與報表 PDF。產生後 72 小時內可以下載，請下載後妥善保存。
-    </p>
+    <p v-if="explain" class="ppage__lead" data-testid="export-explain">{{ explain }}</p>
     <p v-if="loadError" class="ppage__error" role="alert">{{ loadError }}</p>
     <p v-if="error" class="ppage__error" role="alert" data-testid="export-error">{{ error }}</p>
     <p v-if="notice" class="ppage__ok" role="status" data-testid="export-notice">{{ notice }}</p>

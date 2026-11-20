@@ -5,6 +5,12 @@ import { json } from "./overviewHarness";
 import { roleView } from "./prodHarness";
 import FormDialog from "../src/ui/FormDialog.vue";
 import { useWriteGuard } from "../src/lib/writeGuard";
+import { createMemoryHistory } from "vue-router";
+import { createAppRouter } from "../src/router";
+import { setMode } from "../src/api/client";
+import { useLimitsStore } from "../src/stores/limits";
+import { useWorkspaceStore } from "../src/stores/workspace";
+import CommandBar from "../src/ui/CommandBar.vue";
 
 beforeEach(resetClient);
 afterEach(() => {
@@ -29,7 +35,7 @@ function limits(over: Record<string, unknown> = {}) {
 
 function ownerView(extra: string[] = []) {
   const v = roleView("owner");
-  return { ...v, permissions: [...v.permissions, ...extra] };
+  return { ...v, permissions: [...v.permissions, ...extra], nav_features: ["billing"] };
 }
 
 function stub(limitsBody: unknown, extra: Record<string, unknown> = {}) {
@@ -96,6 +102,40 @@ describe("read-only band and limits", () => {
     const guard = useWriteGuard();
     expect(guard.disabled.value).toBe(false);
     expect(guard.reason.value).toBeNull();
+  });
+
+  it("self-hosted band shows the license message without a billing link", async () => {
+    const message = "授權已過期，目前只能查詢與匯出。請老闆到『系統授權』上傳新的授權檔";
+    stubApi({
+      "/api/health": { ...PROD_HEALTH, deployment: "self_hosted" },
+      "/api/v1/auth/me": session(),
+      "/api/v1/workspace/view": ownerView(["billing:manage", "company:export"]),
+      "/api/v1/limits": limits({ write_allowed: false, read_only_reason: "license_expired", message }),
+    });
+    const { wrapper } = await mountApp("/overview");
+    const band = wrapper.get("[data-testid=read-only-band]");
+    expect(band.get("[data-testid=read-only-message]").text()).toBe(message);
+    expect(band.find("[data-testid=read-only-days]").exists()).toBe(false);
+    // 自架版沒有方案與帳單
+    expect(band.find("[data-testid=read-only-billing]").exists()).toBe(false);
+  });
+
+  it("quick create is disabled while read-only", async () => {
+    setMode("production");
+    const auth = (await import("../src/stores/auth")).useAuthStore();
+    auth.mode = "production";
+    useWorkspaceStore().view = { workspace: { company_name: "好客商行" } } as never;
+    useLimitsStore().data = limits({ write_allowed: false, read_only_reason: "trial_expired", message: TRIAL_ENDED }) as never;
+    const router = createAppRouter(createMemoryHistory());
+    const bar = mount(CommandBar, { global: { plugins: [router] }, attachTo: document.body });
+    await settle();
+    const quick = bar.findAll("button").find((b) => b.text().includes("快速新增"))!;
+    expect(quick.attributes("disabled")).toBeDefined();
+    expect(quick.attributes("title")).toBe(TRIAL_ENDED);
+    useLimitsStore().data = limits() as never;
+    await settle();
+    expect(quick.attributes("disabled")).toBeUndefined();
+    bar.unmount();
   });
 
   it("writable company without notices shows no band; 403 read_only reloads limits", async () => {

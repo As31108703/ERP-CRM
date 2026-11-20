@@ -82,9 +82,9 @@ const BILL = {
   paid_at: null,
 };
 
-function ownerView() {
+function ownerView(features: string[] = ["billing"]) {
   const v = roleView("owner");
-  return { ...v, permissions: [...v.permissions, "billing:manage", "company:export", "support:grant"] };
+  return { ...v, permissions: [...v.permissions, "billing:manage", "company:export", "support:grant"], nav_features: features };
 }
 
 function stub(extra: Record<string, unknown> = {}) {
@@ -95,10 +95,13 @@ function stub(extra: Record<string, unknown> = {}) {
     "/api/v1/limits": { write_allowed: true, read_only_reason: null, message: null, days_left: null, plan_name: null, warnings: [], seats: { used: 2, limit: 5 } },
     "/api/v1/billing": billing(),
     "/api/v1/billing/bills": [BILL],
-    "/api/v1/company/exports": [],
+    "/api/v1/company/exports": exportsOf([]),
     ...extra,
   });
 }
+
+const EXPORT_EXPLAIN = "匯出包包含公司所有資料（後端說明）。產生後 72 小時內可以下載。";
+const exportsOf = (items: unknown[]) => ({ explain: EXPORT_EXPLAIN, items });
 
 const ok = (result: unknown = "x") => () => json(200, { result, replayed: false });
 
@@ -145,9 +148,10 @@ describe("billing page", () => {
   it("cancel requires download checkbox", async () => {
     const fetchMock = stub({
       "POST /api/v1/billing/cancel": ok("cancelled"),
-      "/api/v1/company/exports": [
+      "/api/v1/company/exports": exportsOf([
         { id: "e1", status: "ready", status_label: "可以下載（後端）", created_at: "2026-11-20T01:00:00Z", expires_at: "2026-11-23T01:00:00Z", size_bytes: 2048, error_code: null },
-      ],
+      ]),
+      "/api/v1/company/export/e1": () => new Response(new Blob(["zip"]), { status: 200, headers: { "Content-Type": "application/zip" } }),
     });
     const { wrapper } = await mountApp(PAGE);
     await wrapper.get("[data-testid=billing-cancel]").trigger("click");
@@ -158,12 +162,22 @@ describe("billing page", () => {
     q<HTMLButtonElement>("cancel-next")!.click();
     await settle();
     // 第 2 段：匯出包與勾選
-    expect(q("export-e1")?.textContent).toContain("可以下載（後端）");
+    expect(document.body.querySelector(".dlg [data-testid=export-e1]")?.textContent).toContain("可以下載（後端）");
+    // 焦點移到第 2 段的標題
+    expect(document.activeElement).toBe(q("cancel-step2"));
     const submit = q<HTMLButtonElement>("cancel-submit")!;
     expect(submit.disabled).toBe(true);
     submit.click();
     await settle();
     expect(callsTo(fetchMock, "/api/v1/billing/cancel")).toHaveLength(0);
+    // 還沒在這個對話框裡下載：勾選框停用並說明
+    expect(q<HTMLInputElement>("cancel-confirm")!.disabled).toBe(true);
+    expect(q("cancel-download-hint")).not.toBeNull();
+    // 對話框裡的匯出包區塊（頁面下方也有一份）
+    document.body.querySelector<HTMLButtonElement>(".dlg [data-testid=export-download-e1]")!.click();
+    await waitFor(() => !q<HTMLInputElement>("cancel-confirm")!.disabled);
+    expect(callsTo(fetchMock, "/api/v1/company/export/e1", "GET")).toHaveLength(1);
+    expect(q("cancel-download-hint")).toBeNull();
     const box = q<HTMLInputElement>("cancel-confirm")!;
     box.checked = true;
     box.dispatchEvent(new Event("change"));
@@ -179,7 +193,7 @@ describe("billing page", () => {
   it("export request then download link", async () => {
     let exports: unknown[] = [];
     const fetchMock = stub({
-      "/api/v1/company/exports": () => json(200, exports),
+      "/api/v1/company/exports": () => json(200, exportsOf(exports)),
       "POST /api/v1/company/export": () => {
         exports = [
           { id: "e1", status: "queued", status_label: "產生中（後端）", created_at: "2026-11-20T01:00:00Z", expires_at: null, size_bytes: null, error_code: null },
@@ -189,6 +203,7 @@ describe("billing page", () => {
       "/api/v1/company/export/e1": () => new Response(new Blob(["zip"]), { status: 200, headers: { "Content-Type": "application/zip" } }),
     });
     const { wrapper } = await mountApp(PAGE);
+    expect(wrapper.get("[data-testid=export-explain]").text()).toBe(EXPORT_EXPLAIN);
     await wrapper.get("[data-testid=export-request]").trigger("click");
     await settle();
     expect(callsTo(fetchMock, "/api/v1/company/export")).toHaveLength(1);
@@ -223,12 +238,56 @@ describe("billing page", () => {
     expect(wrapper.find("[data-testid=bills-error]").exists()).toBe(false);
   });
 
+  it("plan seats below usage is shown verbatim", async () => {
+    const message = "目前有 6 位成員（記帳士不佔名額），標準方案加上加購最多 5 人。請先移除成員，或增加加購人數";
+    stub({ "POST /api/v1/billing/choose-plan": () => json(409, { error: { code: "plan_seats_below_usage", message, detail: { used: 6, seats: 5 } } }) });
+    const { wrapper } = await mountApp(PAGE);
+    await wrapper.get("[data-testid=choose-submit]").trigger("click");
+    await settle();
+    expect(wrapper.get("[data-testid=choose-error]").text()).toBe(message);
+  });
+
+  it("expired export download shows the backend message and reloads", async () => {
+    const message = "這個匯出包已經超過 72 小時，請重新申請完整資料匯出包";
+    let expired = false;
+    const fetchMock = stub({
+      "/api/v1/company/exports": () =>
+        json(
+          200,
+          exportsOf([
+            { id: "e1", status: expired ? "expired" : "ready", status_label: expired ? "已過期（後端）" : "可以下載（後端）", created_at: "2026-11-17T01:00:00Z", expires_at: "2026-11-20T01:00:00Z", size_bytes: 10, error_code: null },
+          ]),
+        ),
+      "/api/v1/company/export/e1": () => {
+        expired = true;
+        return json(410, { error: { code: "export_expired", message } });
+      },
+    });
+    const { wrapper } = await mountApp(PAGE);
+    await wrapper.get("[data-testid=export-download-e1]").trigger("click");
+    await waitFor(() => wrapper.find("[data-testid=export-error]").exists());
+    expect(wrapper.get("[data-testid=export-error]").text()).toBe(message);
+    expect(callsTo(fetchMock, "/api/v1/company/exports", "GET").length).toBeGreaterThanOrEqual(2);
+    expect(wrapper.get("[data-testid=export-e1]").text()).toContain("已過期（後端）");
+    expect(wrapper.find("[data-testid=export-download-e1]").exists()).toBe(false);
+  });
+
+  it("billing nav is hidden while billing is not active", async () => {
+    stub({ "/api/v1/workspace/view": ownerView([]), "/api/v1/billing": () => json(404, { error: { code: "not_found", message: "找不到資源" } }), "/api/v1/billing/bills": () => json(404, { error: { code: "not_found", message: "找不到資源" } }) });
+    const { wrapper } = await mountApp(PAGE);
+    expect(wrapper.find("[data-testid=billing-nav]").exists()).toBe(false);
+    // 直接打開網址：說明尚未開放，匯出包照常可用
+    expect(wrapper.get("[data-testid=billing-not-open]").text()).toBe("方案與帳單尚未開放。");
+    expect(wrapper.find("[data-testid=billing-load-error]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=export-panel]").exists()).toBe(true);
+  });
+
   it("billing page is cloud only", async () => {
     stubApi({
       "/api/health": { ...PROD_HEALTH, deployment: "self_hosted" },
       "/api/v1/auth/me": session(),
       "/api/v1/workspace/view": ownerView(),
-      "/api/v1/company/exports": [],
+      "/api/v1/company/exports": exportsOf([]),
     });
     const { wrapper, router } = await mountApp(PAGE);
     expect(router.currentRoute.value.path).not.toBe(PAGE);

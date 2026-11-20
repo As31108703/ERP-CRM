@@ -227,18 +227,18 @@ describe("audit page", () => {
       target_id: "d1",
       changes: { route: "/api/v1/sales/shipments/{doc_id}", grant_id: 3, doc_no: "SH-202701-0012" },
     };
-    expect(auditSentence(entry(viewed) as never, ctx)).toBe("平台支援人員 陳大文（依您的授權 #3）查看了出貨單 SH-202701-0012");
+    expect(auditSentence(entry(viewed) as never, ctx)).toBe("平台支援人員 陳大文（依你的授權 #3）查看了出貨單 SH-202701-0012");
     // 路由、授權與單號已寫在句子裡，不列成欄位變動
     expect(changeLines(entry(viewed) as never)).toEqual([]);
     // 清單頁（沒有單號）與沒有登記目標的路由
     expect(auditSentence(entry({ ...viewed, target_id: null, changes: { route: "/api/v1/sales/shipments", grant_id: 3 } }) as never, ctx)).toBe(
-      "平台支援人員 陳大文（依您的授權 #3）查看了出貨單",
+      "平台支援人員 陳大文（依你的授權 #3）查看了出貨單",
     );
     expect(auditSentence(entry({ ...viewed, target_kind: null, target_label: null, target_id: null, changes: { route: "/api/v1/limits", grant_id: 3 } }) as never, ctx)).toBe(
-      "平台支援人員 陳大文（依您的授權 #3）查看了資料",
+      "平台支援人員 陳大文（依你的授權 #3）查看了資料",
     );
     // 被拒絕（例如下載檔案）
     const denied = { ...viewed, event: "support.denied", event_label: "平台支援人員查看被拒絕", changes: { ...viewed.changes, code: "support_read_only" } };
-    expect(auditSentence(entry(denied) as never, ctx)).toBe("平台支援人員 陳大文（依您的授權 #3）試圖查看出貨單 SH-202701-0012，被拒絕");
+    expect(auditSentence(entry(denied) as never, ctx)).toBe("平台支援人員 陳大文（依你的授權 #3）試圖查看出貨單 SH-202701-0012，被拒絕");
   });
 });

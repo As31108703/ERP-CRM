@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, shallowRef, watch } from "vue";
+import { ApiError } from "../../../api/client";
 import type { BillingBill, BillingPlan, BillingView } from "../../../api/types";
 import { downloadFile } from "../../../lib/download";
 import { useWriteGuard } from "../../../lib/writeGuard";
@@ -28,15 +29,19 @@ const view = shallowRef<BillingView | null>(null);
 const bills = ref<BillingBill[]>([]);
 const loadError = ref("");
 const billsError = ref("");
+const notOpen = ref(false);
 
 async function load(): Promise<void> {
   loadError.value = "";
   billsError.value = "";
   const [v, b] = await Promise.allSettled([fetchBilling(), fetchBills()]);
+  // 訂閱還沒啟用（後端沒有掛上 /api/v1/billing）：說明尚未開放，匯出包照常可用
+  const closed = (r: PromiseSettledResult<unknown>) => r.status === "rejected" && r.reason instanceof ApiError && r.reason.status === 404;
+  notOpen.value = closed(v);
   if (v.status === "fulfilled") view.value = v.value;
-  else loadError.value = erpErrorMessage(v.reason);
+  else if (!notOpen.value) loadError.value = erpErrorMessage(v.reason);
   if (b.status === "fulfilled") bills.value = Array.isArray(b.value) ? b.value : [];
-  else billsError.value = erpErrorMessage(b.reason);
+  else if (!closed(b)) billsError.value = erpErrorMessage(b.reason);
 }
 onMounted(load);
 
@@ -152,6 +157,7 @@ function limitText(limit: number | null): string {
   <div class="ppage" data-testid="page-billing">
     <PageHead code="COMPANY · BILLING" title="方案與帳單" lead="查看目前的方案與用量、選擇方案、下載帳單的電子發票，或申請完整資料匯出包。" />
     <p v-if="loadError" class="ppage__error" role="alert" data-testid="billing-load-error">{{ loadError }}</p>
+    <p v-if="notOpen" class="ppage__empty" role="status" data-testid="billing-not-open">方案與帳單尚未開放。</p>
     <p v-if="guard.reason.value" class="ppage__error" role="alert">{{ guard.reason.value }}</p>
 
     <section v-if="view" class="ppage__section" data-testid="billing-current">
@@ -272,7 +278,7 @@ function limitText(limit: number | null): string {
       </div>
     </section>
 
-    <section class="ppage__section" data-testid="billing-bills">
+    <section v-if="!notOpen" class="ppage__section" data-testid="billing-bills">
       <h2 class="ppage__section-title">帳單</h2>
       <p v-if="billsError" class="ppage__error" role="alert" data-testid="bills-error">{{ billsError }}</p>
       <p v-if="bills.length === 0 && !billsError" class="ppage__empty">還沒有帳單。</p>

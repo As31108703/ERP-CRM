@@ -33,7 +33,8 @@ watch(
   () => store.companyView,
   (view) => {
     if (!auth.isProduction) return;
-    if (view) void limits.load();
+    // 支援模式不讀：色帶由支援色帶取代，而且每次讀取都會在公司的操作紀錄留下一筆支援人員查看
+    if (view && !auth.isSupport) void limits.load();
     else limits.reset();
   },
   { immediate: true },

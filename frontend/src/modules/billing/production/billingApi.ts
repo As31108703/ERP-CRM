@@ -1,5 +1,5 @@
 import { get } from "../../../api/client";
-import type { BillingBill, BillingPlan, BillingView, CompanyExport, SupportGrantsView } from "../../../api/types";
+import type { BillingBill, BillingPlan, BillingView, CompanyExportsView, SupportGrantsView } from "../../../api/types";
 import { formatTwd } from "../../../lib/twd";
 
 /**
@@ -26,7 +26,7 @@ export const EXPORT_FILENAME = "完整資料匯出包.zip";
 
 export const fetchBilling = (): Promise<BillingView> => get<BillingView>(BILLING_API.billing);
 export const fetchBills = (): Promise<BillingBill[]> => get<BillingBill[]>(BILLING_API.bills);
-export const fetchExports = (): Promise<CompanyExport[]> => get<CompanyExport[]>(BILLING_API.exports);
+export const fetchExports = (): Promise<CompanyExportsView> => get<CompanyExportsView>(BILLING_API.exports);
 export const fetchSupportGrants = (): Promise<SupportGrantsView> => get<SupportGrantsView>(BILLING_API.supportGrants);
 
 /** 方案的價格（年繳或月繳），整數元。 */

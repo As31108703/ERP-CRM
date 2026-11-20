@@ -10,7 +10,7 @@ import "../../auth/auth.css";
 /**
  * 平台支援人員的入口（`/#/support`）。平台後台「進入」產生的 `/?support_token=…` 由 main.ts 取出權杖並
  * 從網址移除後導到這裡；權杖不自動兌換，先請使用者確認（review M-7），而且這個瀏覽器已經以一般帳號
- * 登入時不兌換（以免把別人的瀏覽器變成支援身分）。確認後呼叫 `POST /api/v1/support/session/start`。
+ * 登入、或登入狀態暫時無法確認時不兌換（以免把別人的瀏覽器變成支援身分）。確認後呼叫 `POST /api/v1/support/session/start`。
  * 沒有權杖時說明支援檢視已結束或連結無效。
  */
 const auth = useAuthStore();
@@ -22,10 +22,22 @@ const error = ref("");
 
 /** 這個瀏覽器已經以一般帳號登入（`/auth/me` 有帳號）。 */
 const signedIn = computed(() => auth.isAuthenticated);
+/** 登入狀態暫時無法確認（`/auth/me` 5xx、429 或網路錯誤）：不知道是否已登入，先不兌換。 */
+const unknown = computed(() => Boolean(auth.checkError));
+const blocked = computed(() => signedIn.value || unknown.value);
+const checking = ref(false);
+async function recheck(): Promise<void> {
+  checking.value = true;
+  try {
+    await auth.retryCheck();
+  } finally {
+    checking.value = false;
+  }
+}
 
 async function enter(): Promise<void> {
   const value = token.value;
-  if (!value || working.value || signedIn.value) return;
+  if (!value || working.value || blocked.value) return;
   working.value = true;
   error.value = "";
   try {
@@ -62,12 +74,16 @@ function cancel(): void {
       <p v-if="signedIn" class="auth-error" role="alert" data-testid="support-signed-in">
         這個瀏覽器已經以 {{ auth.account?.email }} 登入。請先登出，或改用無痕視窗從平台後台重新進入。
       </p>
+      <template v-else-if="unknown">
+        <p class="auth-error" role="alert" data-testid="support-check-failed">無法確認這個瀏覽器的登入狀態，請重新讀取後再進入</p>
+        <button type="button" class="btn" :disabled="checking" data-testid="support-recheck" @click="recheck">重新讀取</button>
+      </template>
       <p v-if="error" class="auth-error" role="alert" data-testid="support-entry-error">{{ error }}</p>
       <div class="support-actions">
         <button
           type="button"
           class="btn btn--primary"
-          :disabled="working || signedIn"
+          :disabled="working || blocked"
           data-testid="support-enter"
           @click="enter"
         >

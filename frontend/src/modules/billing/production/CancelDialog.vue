@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import { useWriteGuard } from "../../../lib/writeGuard";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import Dialog from "../../../ui/Dialog.vue";
@@ -11,7 +11,9 @@ import ExportPanel from "./ExportPanel.vue";
  * 停止訂閱（兩段確認）：
  * 1. 說明（後端的 `cancel_explain`：唯讀 90 天後刪除、資料怎麼處理）；
  * 2. 申請並下載完整資料匯出包，勾選「我已下載並保存完整資料」才能送出
- *    （後端沒有勾選時回 422 `download_confirm_required`，訊息照登）。
+ *    （後端沒有勾選時回 422 `download_confirm_required`，訊息照登）。勾選框要在這個對話框裡開始
+ *    下載過匯出包之後才能勾。
+ * 換步驟時焦點移到該步驟的標題（原本的按鈕已經消失）。
  * 唯讀期間也可以停止訂閱（R-30 允許清單）。
  */
 const props = defineProps<{ open: boolean; explain: string }>();
@@ -22,7 +24,18 @@ const guard = useWriteGuard({ allowedWhenReadOnly: true });
 
 const step = ref<1 | 2>(1);
 const confirmed = ref(false);
+/** 這個對話框裡已經開始下載匯出包。 */
+const downloaded = ref(false);
 const error = ref("");
+const step1Head = ref<HTMLElement | null>(null);
+const step2Head = ref<HTMLElement | null>(null);
+const hintId = `cdlg-hint-${Math.random().toString(36).slice(2, 8)}`;
+
+async function goStep(next: 1 | 2): Promise<void> {
+  step.value = next;
+  await nextTick();
+  (next === 1 ? step1Head.value : step2Head.value)?.focus();
+}
 
 watch(
   () => props.open,
@@ -30,11 +43,12 @@ watch(
     if (!open) return;
     step.value = 1;
     confirmed.value = false;
+    downloaded.value = false;
     error.value = "";
   },
 );
 
-const canSubmit = computed(() => confirmed.value && !store.busy && !guard.disabled.value);
+const canSubmit = computed(() => downloaded.value && confirmed.value && !store.busy && !guard.disabled.value);
 
 async function submit(): Promise<void> {
   if (!canSubmit.value) return;
@@ -56,28 +70,37 @@ async function submit(): Promise<void> {
         <li :class="{ 'is-current': step === 2 }" :aria-current="step === 2 ? 'step' : undefined">2. 下載完整資料並確認</li>
       </ol>
       <template v-if="step === 1">
+        <h3 ref="step1Head" class="cdlg__head" tabindex="-1" data-testid="cancel-step1">停止訂閱後的資料處理</h3>
         <p class="cdlg__explain" data-testid="cancel-explain">{{ explain }}</p>
       </template>
       <template v-else>
-        <ExportPanel compact />
-        <label class="cdlg__check">
-          <input v-model="confirmed" type="checkbox" data-testid="cancel-confirm" />
+        <h3 ref="step2Head" class="cdlg__head" tabindex="-1" data-testid="cancel-step2">下載完整資料並確認</h3>
+        <ExportPanel compact @downloaded="downloaded = true" />
+        <label class="cdlg__check" :class="{ 'is-disabled': !downloaded }">
+          <input
+            v-model="confirmed"
+            type="checkbox"
+            :disabled="!downloaded"
+            :aria-describedby="downloaded ? undefined : hintId"
+            data-testid="cancel-confirm"
+          />
           <span>我已下載並保存完整資料</span>
         </label>
+        <p v-if="!downloaded" :id="hintId" class="cdlg__hint" data-testid="cancel-download-hint">請先在上方申請並下載完整資料匯出包，才能勾選。</p>
         <p v-if="guard.reason.value" class="cdlg__blocked" role="alert">{{ guard.reason.value }}</p>
       </template>
       <p v-if="error" class="cdlg__error" role="alert" data-testid="cancel-error">{{ error }}</p>
     </div>
     <template #footer>
       <button type="button" class="btn btn--ghost" @click="emit('close')">先不要</button>
-      <button v-if="step === 1" type="button" class="btn btn--primary" data-testid="cancel-next" @click="step = 2">下一步</button>
+      <button v-if="step === 1" type="button" class="btn btn--primary" data-testid="cancel-next" @click="goStep(2)">下一步</button>
       <template v-else>
-        <button type="button" class="btn btn--ghost" @click="step = 1">上一步</button>
+        <button type="button" class="btn btn--ghost" @click="goStep(1)">上一步</button>
         <button
           type="button"
           class="btn btn--danger"
           :disabled="!canSubmit"
-          :title="guard.reason.value ?? (confirmed ? undefined : '請先勾選「我已下載並保存完整資料」')"
+          :title="guard.reason.value ?? (canSubmit ? undefined : '請先下載匯出包並勾選「我已下載並保存完整資料」')"
           data-testid="cancel-submit"
           @click="submit"
         >
@@ -106,6 +129,23 @@ async function submit(): Promise<void> {
 .cdlg__steps .is-current {
   color: var(--ink);
   font-weight: 600;
+}
+.cdlg__head {
+  margin: 0;
+  font-size: 1rem;
+  outline: none;
+}
+.cdlg__head:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.cdlg__hint {
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--ink-dim);
+}
+.cdlg__check.is-disabled {
+  color: var(--ink-dim);
 }
 .cdlg__explain {
   margin: 0;

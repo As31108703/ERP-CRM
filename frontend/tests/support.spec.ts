@@ -73,13 +73,33 @@ describe("support grants page", () => {
     expect(wrapper.get("[data-testid=support-grant-2]").text()).toContain("已到期（後端）");
     expect(wrapper.find("[data-testid=support-revoke-2]").exists()).toBe(false);
 
+    // 指定人員收在「進階」裡，預設收合
+    const advanced = wrapper.get("[data-testid=support-advanced]");
+    expect(advanced.element.tagName).toBe("DETAILS");
+    expect((advanced.element as HTMLDetailsElement).open).toBe(false);
+    // 格式不對：不送出，就地說明
+    await wrapper.get("[data-testid=support-operator]").setValue("王小明");
+    await wrapper.get("[data-testid=support-submit]").trigger("click");
+    await settle();
+    expect(callsTo(fetchMock, "/api/v1/company/support-grants")).toHaveLength(0);
+    expect(wrapper.get("[data-testid=support-operator-error]").text()).toContain("格式不對");
+    expect(wrapper.get("[data-testid=support-operator]").attributes("aria-invalid")).toBe("true");
     await wrapper.get("[data-testid=support-operator]").setValue(" 0b6f0c1e-1111-4111-8111-111111111111 ");
+    expect(wrapper.find("[data-testid=support-operator-error]").exists()).toBe(false);
     await wrapper.get("[data-testid=support-submit]").trigger("click");
     await settle();
     expect(bodyOf(callsTo(fetchMock, "/api/v1/company/support-grants")[0])).toEqual({ hours: 72, operator_id: "0b6f0c1e-1111-4111-8111-111111111111" });
 
-    await wrapper.get("[data-testid=support-revoke-3]").trigger("click");
-    await wrapper.get("[data-testid=support-revoke-confirm-3]").trigger("click");
+    // 兩段撤銷：焦點跟著移到「確定撤銷」，「先不要」再回到「撤銷」
+    (wrapper.get("[data-testid=support-revoke-3]").element as HTMLButtonElement).click();
+    await settle();
+    expect(document.activeElement).toBe(wrapper.get("[data-testid=support-revoke-confirm-3]").element);
+    (wrapper.get("[data-testid=support-revoke-cancel-3]").element as HTMLButtonElement).click();
+    await settle();
+    expect(document.activeElement).toBe(wrapper.get("[data-testid=support-revoke-3]").element);
+    (wrapper.get("[data-testid=support-revoke-3]").element as HTMLButtonElement).click();
+    await settle();
+    (wrapper.get("[data-testid=support-revoke-confirm-3]").element as HTMLButtonElement).click();
     await settle();
     expect(bodyOf(callsTo(fetchMock, "/api/v1/company/support-grants/3/revoke")[0])).toEqual({});
   });
@@ -131,6 +151,29 @@ describe("support mode", () => {
     expect(callsTo(fetchMock, "/api/v1/support/session/start")).toHaveLength(0);
   });
 
+  it("does not redeem while the sign-in state is unknown", async () => {
+    holdSupportToken("abcdefghijklmnopqrstuvwxyz012345");
+    let failing = true;
+    const fetchMock = stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": () => (failing ? json(503, { error: { code: "unavailable", message: "忙碌" } }) : json(200, session())),
+      "/api/v1/workspace/view": ownerView(),
+    });
+    const { wrapper } = await mountApp("/support");
+    expect(wrapper.get("[data-testid=support-check-failed]").text()).toBe("無法確認這個瀏覽器的登入狀態，請重新讀取後再進入");
+    expect((wrapper.get("[data-testid=support-enter]").element as HTMLButtonElement).disabled).toBe(true);
+    await wrapper.get("[data-testid=support-enter]").trigger("click");
+    await settle();
+    expect(callsTo(fetchMock, "/api/v1/support/session/start")).toHaveLength(0);
+    // 重新讀取：其實已經登入，仍然不兌換
+    failing = false;
+    await wrapper.get("[data-testid=support-recheck]").trigger("click");
+    await settle();
+    expect(wrapper.find("[data-testid=support-check-failed]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=support-signed-in]").exists()).toBe(true);
+    expect((wrapper.get("[data-testid=support-enter]").element as HTMLButtonElement).disabled).toBe(true);
+  });
+
   it("support mode uses session endpoint and header", async () => {
     saveSupport({ grant_id: "3", company_id: C1 });
     const fetchMock = stubApi({
@@ -152,6 +195,9 @@ describe("support mode", () => {
     expect(header(view, "X-Company-Id")).toBe(C1);
     expect(router.currentRoute.value.path).toBe("/overview");
     expect(wrapper.find("[data-testid=support-band]").exists()).toBe(true);
+    // 支援模式不讀 /api/v1/limits（每次讀取都會在公司的操作紀錄留下一筆查看）
+    expect(callsTo(fetchMock, "/api/v1/limits", "GET")).toHaveLength(0);
+    expect(wrapper.find("[data-testid=read-only-band]").exists()).toBe(false);
     // 支援模式不顯示帳號與公司切換，寫入按鈕一律停用（即使唯讀期間允許的表單）
     expect(wrapper.find("[data-testid=account-link]").exists()).toBe(false);
     const dialog = mount(FormDialog, { props: { open: true, title: "x", fields: [{ name: "a", label: "A" }], allowedWhenReadOnly: true }, attachTo: document.body });

@@ -29,11 +29,12 @@ const daysLeft = computed(() => {
 const warnings = computed(() => data.value?.warnings ?? []);
 const visible = computed(() => Boolean(message.value) || warnings.value.length > 0);
 
-/** 老闆（`billing:manage`）在雲端版看得到「方案與帳單」的捷徑；已經在那一頁時不顯示。 */
+/** 老闆（`billing:manage`）在訂閱已啟用的雲端版看得到「方案與帳單」的捷徑；已經在那一頁時不顯示。 */
 const billingLink = computed(
   () =>
     auth.isCloud &&
     (store.companyView?.permissions ?? []).includes("billing:manage") &&
+    (store.companyView?.nav_features ?? []).includes("billing") &&
     route.name !== "company-billing" &&
     (readOnly.value || Boolean(message.value)),
 );

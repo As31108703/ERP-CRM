@@ -2748,6 +2748,12 @@ export interface CompanyExport {
   error_code: string | null;
 }
 
+/** `GET /api/v1/company/exports`：說明（內容與下載期限，後端給）與匯出包，新的在前。 */
+export interface CompanyExportsView {
+  explain: string;
+  items: CompanyExport[];
+}
+
 export interface SupportHoursOption {
   value: number;
   label: string;

@@ -58,7 +58,8 @@ const productionGroups = computed<NavGroup[]>(() => {
     }
     if (perms.has("audit:read")) items.push({ key: "audit", label: "操作紀錄", to: "/company/audit", icon: "audit", testid: "audit-nav" });
     // SP6：方案與帳單（含完整資料匯出包）與支援授權只在雲端版；自架版的匯出包另有一頁
-    if (auth.isCloud && perms.has("billing:manage")) items.push({ key: "billing", label: "方案與帳單", to: "/company/billing", icon: "wallets", testid: "billing-nav" });
+    // 方案與帳單只在訂閱已啟用時出現（後端的 nav_features 含 billing，雲端版設定了營運公司）
+    if (auth.isCloud && perms.has("billing:manage") && (view.nav_features ?? []).includes("billing")) items.push({ key: "billing", label: "方案與帳單", to: "/company/billing", icon: "wallets", testid: "billing-nav" });
     if (!auth.isCloud && perms.has("company:export")) items.push({ key: "export", label: "完整資料匯出包", to: "/company/export", icon: "reports", testid: "export-nav" });
     if (auth.isCloud && perms.has("support:grant")) items.push({ key: "support", label: "支援授權", to: "/company/support", icon: "members", testid: "support-nav" });
     groups.push({ title: view.company.name || "公司", code: "CO", items });

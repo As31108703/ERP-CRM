@@ -113,11 +113,11 @@ function actorText(entry: AuditEntry): string {
   return entry.actor ? entry.actor.display_name || "一位成員" : "系統";
 }
 
-/** 平台支援人員（依公司的支援授權）的主詞，例如「平台支援人員 陳大文（依您的授權 #3）」。 */
+/** 平台支援人員（依公司的支援授權）的主詞，例如「平台支援人員 陳大文（依你的授權 #3）」。 */
 function supportActor(entry: AuditEntry): string {
   const name = entry.platform_operator?.display_name;
   const grant = entry.support_grant_id ?? null;
-  return `平台支援人員${name ? ` ${name}` : ""}${grant !== null ? `（依您的授權 #${grant}）` : ""}`;
+  return `平台支援人員${name ? ` ${name}` : ""}${grant !== null ? `（依你的授權 #${grant}）` : ""}`;
 }
 
 /** 支援人員查看的單號：後端記在 `changes.doc_no`（有登記單號的單據才有）。 */
@@ -128,7 +128,7 @@ function supportDocNo(entry: AuditEntry): string | null {
 
 /**
  * 平台支援人員的查看與被拒絕（`actor_kind = platform_operator`）：
- * 「平台支援人員 陳大文（依您的授權 #3）查看了出貨單 SH-202701-0012」；被拒絕時
+ * 「平台支援人員 陳大文（依你的授權 #3）查看了出貨單 SH-202701-0012」；被拒絕時
  * 「…試圖查看出貨單 SH-202701-0012，被拒絕」。目標名詞照登後端的 `target_label`，查不到目標時寫「資料」。
  */
 function supportSentence(entry: AuditEntry): string {
