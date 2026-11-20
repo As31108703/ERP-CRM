@@ -21,6 +21,9 @@ CANCELLED = "cancelled"
 SUSPENDED = "suspended"
 CLOSED = "closed"
 STATUSES = (TRIALING, ACTIVE, PAST_DUE, READ_ONLY, CANCELLED, SUSPENDED, CLOSED)
+# 統一編號已釋出的暫停（平台釋出被先佔的統一編號，計畫裁定 17b）：`suspended_reason` 的值；
+# 與停用一樣 90 天後刪除（`billing.purge`）
+TAX_ID_RELEASED = "tax_id_released"
 # 不能寫入的狀態（`Limits.write_allowed = False`）
 READ_ONLY_STATUSES = frozenset({READ_ONLY, CANCELLED, SUSPENDED, CLOSED})
 

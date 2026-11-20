@@ -437,6 +437,12 @@ def _documents(ctx: CommandContext, fiscal_year: int) -> list[tuple[str, bytes]]
     ]
 
 
+def year_documents(ctx: CommandContext, fiscal_year: int) -> list[tuple[str, bytes]]:
+    """一個年度的帳簿與報表 PDF 及傳票 CSV（與封存包同一個產生方式，不寫檔）：給還沒年結的
+    年度用（子專案 6 Task 10 的完整資料匯出包；已年結的年度直接放封存包）。"""
+    return _documents(ctx, fiscal_year)
+
+
 def build(ctx: CommandContext, fiscal_year: int) -> ArchiveInfo:
     """產生封存包到暫存檔（提交後才改名，見模組說明）。帳簿與報表 PDF、CSV 壓縮；原始憑證本來就是
     壓縮過的照片或 PDF，不再壓縮（`ZIP_STORED`），而且每個檔案只讀一次（寫進 zip 的同時算雜湊）。"""

@@ -33,7 +33,7 @@ from src.core.problem import Problem
 from src.core.tax import add_tax
 from src.modules.billing import mails, plans, subscription
 from src.modules.billing.entity import MONTHLY, YEARLY, SubscriptionRow
-from src.platform import platform_audit
+from src.platform import events, platform_audit
 
 OPEN = "open"
 PAID = "paid"
@@ -468,6 +468,8 @@ def pay(
         )
         if moved is not None:
             db.add(row)
+            # 停用中付款恢復：事件讀取方對這家公司的暫停一併解除（Task 10）
+            events.resume_company(db, bill.company_id)
         _record_moves(db, row, moved, now, operator_id)
     db.flush()
     return True

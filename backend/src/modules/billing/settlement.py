@@ -15,6 +15,9 @@
 
 事件依 `event.id` 處理：帳單記下最後處理的事件（`settlement_event_id`），兩筆工作不依順序
 執行時，較舊的事件不會蓋掉較新的結果。沒有啟用訂閱（preflight R-6）時讀取方不做任何事。
+
+客戶公司已刪除（Task 10，訂閱 `closed`）時，已沖銷的帳單直接在平台表登記已付（不進入那家公司），
+工作照常完成，不會重試到 dead。
 """
 
 import uuid
@@ -25,9 +28,10 @@ from sqlmodel import Session
 from src.config.settings import Settings
 from src.core import clock
 from src.modules.billing import bills, subscription
+from src.modules.billing.entity import CLOSED, SubscriptionRow
 from src.platform import commands, events, jobs
 from src.platform.commands import Command
-from src.platform.context import CommandContext
+from src.platform.context import CommandContext, WorkspaceRow
 from src.platform.events import BusinessEventRow
 
 CONSUMER = "billing.settlement_watch"
@@ -91,6 +95,15 @@ def _mark_paid(bill_id: uuid.UUID, event_id: int) -> Any:
     return handler
 
 
+def _closed(db: Session, company_id: uuid.UUID) -> bool:
+    """公司已刪除（訂閱 `closed` 或公司已封存）。"""
+    row = db.get(SubscriptionRow, company_id)
+    company = db.get(WorkspaceRow, company_id)
+    return (row is not None and row.status == CLOSED) or (
+        company is None or company.archived_at is not None
+    )
+
+
 def handle(job: jobs.JobContext) -> None:
     payload = job.job.payload
     bill_id = uuid.UUID(str(payload["bill_id"]))
@@ -100,6 +113,23 @@ def handle(job: jobs.JobContext) -> None:
         if bill is None:
             return
         company_id = bill.company_id
+        if payload.get("event_type") == SETTLED and _closed(db, company_id):
+            # 已刪除的公司（Task 10）：不能再以系統身分進入那家公司（404 company_missing，
+            # 重試到 dead）。帳單是我們自己的帳務紀錄，直接在平台表登記已付（訂閱已關閉，
+            # `apply_paid` 不會改它），工作照常完成
+            locked = bills.lock(db, bill_id)
+            assert locked is not None
+            bills.refresh_invoice_no(db, locked)
+            bills.pay(
+                db,
+                locked,
+                payment_ref=f"沖帳事件 {event_id}",
+                now=job.now,
+                source="settlement",
+                event_id=event_id,
+            )
+            db.commit()
+            return
         if payload.get("event_type") != SETTLED:
             locked = bills.lock(db, bill_id)
             assert locked is not None

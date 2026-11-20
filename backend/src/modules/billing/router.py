@@ -7,6 +7,10 @@
   - `usage`：各集合的筆數與上限 `[{collection, label, count, limit}]`；`seats`：`{used, limit}`。
 - `POST /api/v1/billing/choose-plan {plan_code, cycle, extra_seats}`（命令 `billing.choose_plan`，
   唯讀時也可以執行）。
+- `POST /api/v1/billing/cancel {confirm_downloaded}`（命令 `billing.cancel`，Task 10）：停止訂閱；
+  沒有勾選「我已下載並保存完整資料」422 `download_confirm_required`。
+- `POST /api/v1/billing/resume {}`（命令 `billing.resume`，Task 10）：取消停止訂閱的申請，或停用中
+  重新訂閱（排入新帳單）。
 - `GET /api/v1/billing/bills`（`billing:manage`）→ 本公司的帳單
   `[{id, period_start, period_end, plan_name, total, status, due_date, einvoice_no, paid_at}]`，
   依期間由新到舊；發票號碼以營運公司出貨單為準（Task 9）。
@@ -21,7 +25,7 @@ from fastapi import APIRouter, Depends, Request, Response
 
 from src.core import clock
 from src.core.problem import Problem, ensure
-from src.modules.billing import bills, plans, subscription
+from src.modules.billing import bills, cancel, plans, subscription
 from src.modules.billing.entity import SubscriptionRow
 from src.modules.einvoice import api as einvoice_api
 from src.modules.einvoice import pdf as einvoice_pdf
@@ -87,6 +91,32 @@ def choose_plan(
     return pipeline.mutate(
         request, raw, action=subscription.CHOOSE_PLAN, handler=handler, module=None
     )
+
+
+@router.post("/cancel")
+def cancel_subscription(
+    request: Request,
+    raw: bytes = Depends(raw_body),
+    pipeline: CommandPipeline = Depends(get_pipeline),
+) -> MutationResponse:
+    def handler(ctx: CommandContext, body: dict[str, Any]) -> str:
+        ensure(set(body) <= {"confirm_downloaded"}, 422, "payload_invalid", "參數不符")
+        return cancel.cancel(ctx, confirm_downloaded=body.get("confirm_downloaded"))
+
+    return pipeline.mutate(request, raw, action=subscription.CANCEL, handler=handler, module=None)
+
+
+@router.post("/resume")
+def resume_subscription(
+    request: Request,
+    raw: bytes = Depends(raw_body),
+    pipeline: CommandPipeline = Depends(get_pipeline),
+) -> MutationResponse:
+    def handler(ctx: CommandContext, body: dict[str, Any]) -> str:
+        ensure(not body, 422, "payload_invalid", "參數不符")
+        return cancel.resume(ctx)
+
+    return pipeline.mutate(request, raw, action=subscription.RESUME, handler=handler, module=None)
 
 
 @router.get("/bills")

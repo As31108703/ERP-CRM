@@ -49,7 +49,7 @@ from src.modules.billing.entity import (
     SubscriptionRow,
 )
 from src.modules.company import hooks
-from src.platform import commands, jobs, limits
+from src.platform import commands, events, jobs, limits
 from src.platform.commands import Command
 from src.platform.context import CommandContext, WorkspaceRow
 
@@ -82,7 +82,7 @@ commands.register_production(
         cloud_only=True,
         allowed_when_read_only=True,
     ),
-    # 停止與恢復訂閱的實作在 Task 10；唯讀時也要能停止或恢復（`limits.READ_ONLY_REQUIRED`）
+    # 停止與恢復訂閱（實作在 `cancel.py`）；唯讀時也要能停止或恢復（`limits.READ_ONLY_REQUIRED`）
     Command(
         CANCEL, MANAGE, "update", label="停止訂閱", cloud_only=True, allowed_when_read_only=True
     ),
@@ -481,6 +481,8 @@ def unsuspend(db: Session, row: SubscriptionRow, now: datetime) -> Unsuspended:
         )
         if moved is not None:
             applied.append(str(bill.id))
+    # 停權期間事件讀取方對這家公司的暫停一併解除（Task 10）
+    events.resume_company(db, row.company_id)
     row.row_version += 1
     row.updated_at = now
     return Unsuspended(before, row.status, int(shift.total_seconds()), applied)
@@ -676,9 +678,15 @@ def step(db: Session, row: SubscriptionRow, now: datetime) -> tuple[str, str] | 
     before = row.status
     if row.status == TRIALING and reached(row.trial_ends_at, now):
         assert row.trial_ends_at is not None
+        row.purge_after = row.trial_ends_at + timedelta(days=CANCELLED_READ_ONLY_DAYS)
+        if row.cancel_requested_at is not None:
+            # 試用中申請停止訂閱（Task 10）：試用結束時停用，同樣 90 天後刪除
+            row.status = CANCELLED
+            row.read_only_reason = "cancelled"
+            row.read_only_until = row.purge_after
+            return before, row.status
         row.status = READ_ONLY
         row.read_only_reason = "trial_expired"
-        row.purge_after = row.trial_ends_at + timedelta(days=CANCELLED_READ_ONLY_DAYS)
         return before, row.status
     end = row.current_period_end
     if row.status == ACTIVE and end is not None and reached(end, now):
