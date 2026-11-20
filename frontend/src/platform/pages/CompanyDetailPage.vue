@@ -70,7 +70,8 @@ async function open(next: Action): Promise<void> {
       error.value = errorText(err);
     }
   } else if (next === "extend-trial") {
-    days.value = "7";
+    const range = detail.value?.extend_trial_days;
+    days.value = String(range ? Math.min(7, range.max) : 7);
   } else if (next === "suspend") {
     reason.value = "";
   }
@@ -89,7 +90,10 @@ function body(kind: Action): Record<string, unknown> | string {
   }
   if (kind === "extend-trial") {
     const n = Number(days.value);
-    if (!Number.isInteger(n)) return "延長天數請輸入整數。";
+    const range = detail.value?.extend_trial_days;
+    if (!Number.isInteger(n) || (range && (n < range.min || n > range.max))) {
+      return range ? `延長天數請輸入 ${range.min} 到 ${range.max} 的整數。` : "延長天數請輸入整數。";
+    }
     return { days: n };
   }
   if (kind === "suspend") {
@@ -259,8 +263,19 @@ async function submit(): Promise<void> {
         <template v-else-if="action === 'extend-trial'">
           <label class="field">
             <span class="field__label">延長幾天</span>
-            <input v-model="days" type="number" min="1" max="30" step="1" inputmode="numeric" class="num" data-testid="company-trial-days" />
-            <span class="field__hint">1 到 30 天。試用已到期而唯讀的公司會從現在起恢復試用。</span>
+            <input
+              v-model="days"
+              type="number"
+              :min="detail?.extend_trial_days.min"
+              :max="detail?.extend_trial_days.max"
+              step="1"
+              inputmode="numeric"
+              class="num"
+              data-testid="company-trial-days"
+            />
+            <span class="field__hint" data-testid="company-trial-range">
+              {{ detail ? `${detail.extend_trial_days.min} 到 ${detail.extend_trial_days.max} 天。` : "" }}試用已到期而唯讀的公司會從現在起恢復試用。
+            </span>
           </label>
         </template>
         <template v-else-if="action === 'suspend'">

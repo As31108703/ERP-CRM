@@ -204,6 +204,8 @@ def get_company(db: Session, company_id: uuid.UUID) -> dict[str, Any]:
     out["collections"] = collections()
     # 改方案時可以選的繳費週期
     out["cycle_options"] = [{"value": c, "label": CYCLE_LABELS[c]} for c in CYCLES]
+    # 延長試用可以填的天數範圍（畫面照登，與 `subscription.extend_trial` 的檢查同一個常數）
+    out["extend_trial_days"] = {"min": 1, "max": subscription.TRIAL_EXTEND_MAX_DAYS}
     return out
 
 

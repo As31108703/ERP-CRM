@@ -252,6 +252,8 @@ def _set_cookie(settings: Settings, request: Request, response: Response, token:
 def operator_out(ctx: OperatorContext) -> dict[str, Any]:
     """登入與 `GET /me` 的回應：身分、角色、依權限表的能力與 csrf（寫入時帶在 `X-CSRF-Token`）。"""
     return {
+        # 營運人員編號：前端換 csrf 後確認還是同一位；公司指定支援人員時也用它
+        "id": str(ctx.operator.id),
         "email": ctx.operator.email,
         "display_name": ctx.operator.display_name,
         "role": ctx.operator.role,

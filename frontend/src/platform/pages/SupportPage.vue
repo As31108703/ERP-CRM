@@ -2,12 +2,14 @@
 import { onMounted, ref, shallowRef } from "vue";
 import { formatDateTime } from "../../lib/format";
 import PageHead from "../../modules/shared/PageHead.vue";
-import { enterSupport, errorText, get, PLATFORM_API, type PlatformSupportGrant } from "../platformApi";
+import { enterSupport, errorText, get, PLATFORM_API, supportEntryUrl, type PlatformSupportGrant } from "../platformApi";
 
 /**
  * 支援（`support.view`：營運客服、管理員）：公司老闆在「支援授權」頁允許的、目前有效的授權
- * （不指定人員，或指定給自己）。按「進入」後以新分頁開啟後端給的一次性入口 `url`（60 秒內有效），
+ * （不指定人員，或指定給自己）。按「進入」後以新分頁開啟後端給的一次性入口（60 秒內有效），
  * 在那個分頁裡唯讀查看該公司；每一次查看都會記在該公司的稽核紀錄。
+ * 入口開在一般使用者前端的網域（後端的 `app_url`），不開在平台後台的網域：支援檢視顯示的是公司的
+ * 資料，不能與持有平台工作階段的平台後台同一個 origin。沒有 `app_url` 時才退回相對的 `url`。
  *
  * 新分頁在按下按鈕的當下先開（瀏覽器才不會當成彈出視窗擋掉），切斷與這個分頁的關聯（`opener`），
  * 拿到入口後再前往；失敗時關掉那個分頁並照登後端的訊息。
@@ -41,7 +43,7 @@ async function enter(grant: PlatformSupportGrant): Promise<void> {
   entering.value = grant.id;
   try {
     const res = await enterSupport(grant.id);
-    tab.location.href = new URL(res.url, window.location.origin).href;
+    tab.location.href = supportEntryUrl(res);
   } catch (err) {
     tab.close();
     // 授權可能剛到期或被撤銷：重新讀取清單，再顯示後端的訊息

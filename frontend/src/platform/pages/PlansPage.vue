@@ -89,7 +89,8 @@ function close(): void {
 function values(): Record<string, unknown> | string {
   const out: Record<string, unknown> = { name: form.name.trim(), active: form.active, modules: [...form.modules] };
   for (const f of INT_FIELDS) {
-    const raw = form.ints[f.name].trim();
+    // type=number 的 v-model 會給數字：一律先轉成字串
+    const raw = String(form.ints[f.name] ?? "").trim();
     if (raw === "" && f.nullable) {
       out[f.name] = null;
       continue;
@@ -101,8 +102,12 @@ function values(): Record<string, unknown> | string {
   return out;
 }
 
-function sameList(a: unknown, b: unknown): boolean {
-  return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => x === b[i]);
+/** 模組以集合比較（與儲存的順序無關）。 */
+function sameSet(a: unknown, b: unknown): boolean {
+  if (!Array.isArray(a) || !Array.isArray(b)) return false;
+  const left = new Set(a);
+  const right = new Set(b);
+  return left.size === right.size && [...left].every((x) => right.has(x));
 }
 
 async function submit(): Promise<void> {
@@ -115,13 +120,11 @@ async function submit(): Promise<void> {
   const plan = editing.value;
   let body: Record<string, unknown> = next;
   if (plan) {
-    // 只送有變更的欄位（模組依後端的登記順序比較）
-    const order = view.value?.modules.map((m) => m.code) ?? [];
-    const sorted = (list: string[]) => [...list].sort((a, b) => order.indexOf(a) - order.indexOf(b));
+    // 只送有變更的欄位；模組只在集合真的變了時才送
     body = {};
     for (const [k, v] of Object.entries(next)) {
       const before = (plan as unknown as Record<string, unknown>)[k];
-      if (k === "modules" ? !sameList(sorted(v as string[]), before) : v !== before) body[k] = v;
+      if (k === "modules" ? !sameSet(v, before) : v !== before) body[k] = v;
     }
     if (Object.keys(body).length === 0) {
       error.value = "沒有修改任何欄位。";

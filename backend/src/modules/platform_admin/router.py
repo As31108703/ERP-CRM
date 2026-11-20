@@ -509,9 +509,13 @@ def invite_operator(
     def handler(db: Session, ctx: auth.OperatorContext, body: dict[str, Any]) -> Effect:
         mails: list[tuple[str, str, str]] = []
         row, sent = operators.invite(db, settings, ctx, body, mails)
-        # 受邀人的 email 不進平台稽核，只記邀請 id 與角色
+        # 受邀人的 email 不進平台稽核，只記邀請 id 與角色；沒寄信時附上畫面照登的說明（固定文字）
         return Effect(
-            result={"invite_id": str(row.id), "mail_sent": sent},
+            result={
+                "invite_id": str(row.id),
+                "mail_sent": sent,
+                "mail_hint": None if sent else operators.MAIL_THROTTLED_HINT,
+            },
             detail={"invite_id": str(row.id), "role": row.role, "mail_sent": sent},
             mails=mails,
         )

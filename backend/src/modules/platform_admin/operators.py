@@ -41,6 +41,13 @@ ACCEPT_PATH = "/platform/accept-invite"
 # 第一位管理員與停用檢查的交易鎖（與其他交易鎖不同號）
 _ADMIN_LOCK = 7313
 
+# 邀請信這一小時已達寄送上限、沒有寄出時的說明（`POST /operators` 的 `result.mail_hint`）
+MAIL_THROTTLED_HINT = (
+    "邀請已建立，但這個 email 這一小時寄信已達上限，邀請信沒有寄出。請稍後再邀請一次。"
+)
+
+INVITE_GREETING = "你好："
+
 BOOTSTRAP = "operators.bootstrap"
 INVITED = "operators.invite"
 DISABLED = "operators.disable"
@@ -188,7 +195,8 @@ def _invite_mail(settings: Settings, token: str, role: str) -> tuple[str, str]:
     link = invite_link(settings, token)
     return (
         "【星軌 ERP】平台管理後台邀請",
-        f"{auth_service.MAIL_GREETING}\n\n"
+        # 平台後台的用語一律用「你」（地基共用的開頭是「您好」，這封信自己寫）
+        f"{INVITE_GREETING}\n\n"
         f"你受邀成為星軌 ERP 平台管理後台的營運人員（角色：{role_label(role)}）。"
         f"\n請在 72 小時內開啟以下連結，設定密碼與兩步驟驗證：\n{link}\n\n"
         "如果你不認識這個邀請，請忽略這封信。\n",

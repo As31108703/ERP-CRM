@@ -7,7 +7,7 @@ import { errorText, get, operator, PLATFORM_API, write, type OperatorRow, type O
 /**
  * 營運人員管理（`operators.manage`，管理員）：邀請新的營運人員（email 與角色，角色選項照登後端）、
  * 尚未接受的邀請、停用營運人員（兩段按鈕，換按鈕時焦點跟著移動）。
- * 邀請信這一小時已達寄送上限時（`result.mail_sent` 為 false）邀請照樣建立但沒有寄信，提醒稍後再邀請一次。
+ * 邀請信沒有寄出時（`result.mail_sent` 為 false）邀請照樣建立，照登後端的說明（`result.mail_hint`）。
  * 邀請與停用都是敏感操作，後端要求重新輸入驗證碼時開重新驗證對話框。
  */
 const view = shallowRef<OperatorsView | null>(null);
@@ -51,10 +51,13 @@ async function invite(): Promise<void> {
   }
   busy.value = true;
   try {
-    const res = await write<{ invite_id: string; mail_sent: boolean }>("POST", PLATFORM_API.operators, { email: address, role: role.value });
+    const res = await write<{ invite_id: string; mail_sent: boolean; mail_hint?: string | null }>("POST", PLATFORM_API.operators, {
+      email: address,
+      role: role.value,
+    });
     email.value = "";
     if (res.result.mail_sent) done.value = `已寄出邀請信給 ${address}，連結 72 小時內有效。`;
-    else warn.value = `已建立 ${address} 的邀請，但這個 email 這一小時寄信已達上限，邀請信沒有寄出。請稍後再邀請一次。`;
+    else warn.value = `${address}：${res.result.mail_hint ?? "邀請已建立，但邀請信沒有寄出。"}`;
     await load();
   } catch (err) {
     error.value = errorText(err);
@@ -86,7 +89,7 @@ async function disable(row: OperatorRow): Promise<void> {
   warn.value = "";
   try {
     await write("POST", PLATFORM_API.disableOperator(row.id), {});
-    done.value = `已停用 ${row.display_name}，他的登入與支援檢視立刻失效。`;
+    done.value = `已停用 ${row.display_name}，這位營運人員的登入與支援檢視立刻失效。`;
     await load();
   } catch (err) {
     error.value = errorText(err);

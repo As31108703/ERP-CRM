@@ -321,7 +321,16 @@ def test_login_requires_totp_and_separate_accounts(
     for attribute in ("Path=/api/v1/platform", "HttpOnly", "SameSite=Strict", "Secure"):
         assert attribute in header
     token = re.search(r"erpcrm_platform=([0-9a-f]{64})", header).group(1)  # type: ignore[union-attr]
-    assert set(ok.json()) == {"email", "display_name", "role", "role_label", "capabilities", "csrf"}
+    assert set(ok.json()) == {
+        "id",
+        "email",
+        "display_name",
+        "role",
+        "role_label",
+        "capabilities",
+        "csrf",
+    }
+    assert ok.json()["id"] == str(admin.id)
     assert ok.json()["capabilities"] == sorted(CAPABILITIES)
     assert ok.json()["role_label"] == "管理員"
 
@@ -519,7 +528,9 @@ def test_company_list_has_no_business_data(
         "owners",
         "collections",
         "cycle_options",
+        "extend_trial_days",
     }
+    assert detail["extend_trial_days"] == {"min": 1, "max": subscription.TRIAL_EXTEND_MAX_DAYS}
     assert detail["cycle_options"] == [
         {"value": "monthly", "label": "月繳"},
         {"value": "yearly", "label": "年繳"},
@@ -779,8 +790,14 @@ def test_operator_invite_accept_and_disable(
     admin = Operator(app_client, prod_engine, fake_clock, "admin@example.com", "admin").ready()
     invited = _ok(admin.post("/operators", {"email": "New.Staff@Example.com", "role": "billing"}))
     assert invited["result"]["mail_sent"] is True
+    assert invited["result"]["mail_hint"] is None
     [mail] = outbox
     assert mail["to"] == "new.staff@example.com"
+    # 邀請信寫角色的白話名稱，用「你」
+    assert "（角色：帳務）" in mail["body"]
+    assert "billing" not in mail["body"]
+    assert "你受邀成為" in mail["body"] and "如果你不認識" in mail["body"]
+    assert "您" not in mail["body"] and "您" not in mail["subject"]
     token = re.search(r"/platform/accept-invite#token=([0-9a-f]{64})", mail["body"]).group(1)  # type: ignore[union-attr]
     assert "otpauth" not in mail["body"]
     [audited] = _audit(prod_engine, operators.INVITED)
@@ -999,13 +1016,13 @@ def test_invite_mail_throttled_is_reported(
     outbox: list[dict[str, str]],
 ) -> None:
     admin = Operator(app_client, prod_engine, fake_clock, "admin@example.com", "admin").ready()
-    sent = [
-        _ok(admin.post("/operators", {"email": "x@example.com", "role": "operator"}))["result"][
-            "mail_sent"
-        ]
+    results = [
+        _ok(admin.post("/operators", {"email": "x@example.com", "role": "operator"}))["result"]
         for _ in range(6)
     ]
-    assert sent == [True] * 5 + [False]
+    assert [r["mail_sent"] for r in results] == [True] * 5 + [False]
+    # 沒寄出時附上畫面照登的說明
+    assert [r["mail_hint"] for r in results] == [None] * 5 + [operators.MAIL_THROTTLED_HINT]
     assert len(outbox) == 5
 
 

@@ -13,7 +13,9 @@ import { formatTwd } from "../lib/twd";
  * - 寫入：`write` 一律帶 `X-CSRF-Token` 與新的 `Idempotency-Key`；回應 `{result, replayed}`。
  *   - 401 `platform_reauth_required`（敏感操作，5 分鐘內沒有輸入過驗證碼）：開重新驗證對話框，
  *     通過後以同一把 key、同一份內容重送一次；
- *   - 403 `csrf_invalid`（另一個分頁重新登入過）：以 `GET /me` 取得新的 csrf 後重送一次。
+ *   - 403 `csrf_invalid`（另一個分頁重新登入過）：以 `GET /me` 取得新的 csrf 後重送一次；
+ *     `/me` 回來的已經是另一位營運人員時不重送（不能以別人的名義寫入），交給路由回到登入頁。
+ *   重新驗證與登出也有同樣的 csrf 補救。
  * - 已登入時任何請求回 401 `platform_auth_required`（閒置太久、被停用或登出）：交給路由回到登入頁。
  * 錯誤訊息一律照登後端（`ApiError.message`）。
  */
@@ -62,6 +64,7 @@ export interface Option {
 }
 
 export interface PlatformOperator {
+  id: string;
   email: string;
   display_name: string;
   role: string;
@@ -153,6 +156,8 @@ export interface CompanyDetail extends PlatformCompany {
   owners: { email: string }[];
   collections: CollectionLabel[];
   cycle_options: Option[];
+  /** 延長試用可以填的天數範圍（後端的檢查）。 */
+  extend_trial_days: { min: number; max: number };
 }
 
 export interface PlatformPlan {
@@ -324,6 +329,36 @@ export async function fetchMe(): Promise<PlatformOperator> {
   return operator.value as PlatformOperator;
 }
 
+/** 換 csrf 時發現這個瀏覽器已經登入成另一位營運人員（另一個分頁重新登入）。 */
+export const OPERATOR_CHANGED = "這個瀏覽器已經改用另一位營運人員登入，剛才的操作沒有送出。請重新登入。";
+
+/**
+ * 403 `csrf_invalid` 的補救：以 `GET /me` 取得新的 csrf。只有還是同一位營運人員時才採用並回傳 true；
+ * 已經換人時不採用，清掉這個分頁的營運人員並交給路由回到登入頁，回傳 false（呼叫端不重送）。
+ */
+async function refreshCsrf(): Promise<boolean> {
+  const before = operator.value?.id;
+  const me = await get<PlatformMe>(PLATFORM_API.me);
+  if (!before || me.id !== before) {
+    authLost?.(new ApiError(401, "platform_auth_required", OPERATOR_CHANGED));
+    setOperator(null);
+    return false;
+  }
+  setOperator(me);
+  return true;
+}
+
+/** 帶 csrf 的請求遇到 403 `csrf_invalid` 時換 csrf 後重送一次；換了人就丟出說明，不重送。 */
+async function withCsrfRefresh<T>(send: () => Promise<T>): Promise<T> {
+  try {
+    return await send();
+  } catch (err) {
+    if (!isCode(err, 403, "csrf_invalid")) throw err;
+    if (!(await refreshCsrf())) throw new ApiError(403, "operator_changed", OPERATOR_CHANGED);
+    return send();
+  }
+}
+
 export async function login(email: string, password: string, totp: string): Promise<PlatformOperator> {
   const me = await post<PlatformMe>(PLATFORM_API.login, { email, password, totp });
   setOperator(me);
@@ -331,12 +366,13 @@ export async function login(email: string, password: string, totp: string): Prom
 }
 
 export function reauth(totp: string): Promise<{ reauth_until: string }> {
-  return post(PLATFORM_API.reauth, { totp }, { "X-CSRF-Token": csrf });
+  return withCsrfRefresh(() => post(PLATFORM_API.reauth, { totp }, { "X-CSRF-Token": csrf }));
 }
 
+/** 登出：csrf 已經輪換時換 csrf 後再登出一次；不論結果都清掉這個分頁的營運人員。 */
 export async function logout(): Promise<void> {
   try {
-    await post(PLATFORM_API.logout, {}, { "X-CSRF-Token": csrf });
+    await withCsrfRefresh(() => post(PLATFORM_API.logout, {}, { "X-CSRF-Token": csrf }));
   } finally {
     setOperator(null);
   }
@@ -369,30 +405,26 @@ export async function write<R = Record<string, unknown>>(method: "POST" | "PATCH
       body: payload,
     });
   try {
-    return await send();
+    return await withCsrfRefresh(send);
   } catch (err) {
-    if (isCode(err, 401, "platform_reauth_required")) {
-      if (!(await askReauth(err.message))) throw err;
-      return send();
-    }
-    if (isCode(err, 403, "csrf_invalid")) {
-      await fetchMe();
-      return send();
-    }
-    throw err;
+    if (!isCode(err, 401, "platform_reauth_required")) throw err;
+    if (!(await askReauth(err.message))) throw err;
+    return send();
   }
 }
 
-/** 支援授權的進入：帶 csrf，回應 `{grant_id, company_id, url, app_url}`（一次性入口，60 秒）。 */
-export async function enterSupport(id: number): Promise<{ url: string }> {
-  const send = () => post<{ url: string }>(PLATFORM_API.enterSupport(id), {}, { "X-CSRF-Token": csrf });
-  try {
-    return await send();
-  } catch (err) {
-    if (!isCode(err, 403, "csrf_invalid")) throw err;
-    await fetchMe();
-    return send();
-  }
+/**
+ * 支援授權的進入：帶 csrf，回應 `{grant_id, company_id, url, app_url}`（一次性入口，60 秒）。
+ * `app_url` 是一般使用者前端（`APP__PUBLIC_URL`）上的絕對網址；平台後台在自己的網域，
+ * 支援檢視必須開在一般前端的網域，不能與平台後台同一個 origin。
+ */
+export function enterSupport(id: number): Promise<{ url: string; app_url: string | null }> {
+  return withCsrfRefresh(() => post<{ url: string; app_url: string | null }>(PLATFORM_API.enterSupport(id), {}, { "X-CSRF-Token": csrf }));
+}
+
+/** 支援檢視要開的網址：後端的 `app_url`；沒有時（未設定 `APP__PUBLIC_URL`）才以目前的網域開 `url`。 */
+export function supportEntryUrl(res: { url: string; app_url: string | null }, origin: string = window.location.origin): string {
+  return res.app_url ?? new URL(res.url, origin).href;
 }
 
 /** 錯誤的畫面文字：照登後端的訊息。 */

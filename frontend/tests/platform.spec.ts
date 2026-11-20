@@ -6,7 +6,7 @@ import { createMemoryHistory } from "vue-router";
 import { bodyOf, callsTo, header, settle, stubApi, waitFor } from "./authHarness";
 import { json } from "./overviewHarness";
 import PlatformApp from "../src/platform/PlatformApp.vue";
-import { captureInviteToken, holdInviteToken, peekInviteToken, reauthRequest, setOperator } from "../src/platform/platformApi";
+import { captureInviteToken, holdInviteToken, OPERATOR_CHANGED, peekInviteToken, reauthRequest, setOperator, supportEntryUrl } from "../src/platform/platformApi";
 import { createPlatformRouter } from "../src/platform/router";
 
 /**
@@ -25,7 +25,8 @@ function me(role: "admin" | "billing" | "operator" = "admin", csrf = "csrf-platf
     operator: ["companies.read", "health.read", "support.view"],
   };
   const labels = { admin: "管理員（後端）", billing: "帳務（後端）", operator: "營運客服（後端）" };
-  return { email: `${role}@example.com`, display_name: "陳大文", role, role_label: labels[role], capabilities: caps[role], csrf };
+  const ids = { admin: "op-admin", billing: "op-billing", operator: "op-operator" };
+  return { id: ids[role], email: `${role}@example.com`, display_name: "陳大文", role, role_label: labels[role], capabilities: caps[role], csrf };
 }
 
 const COMPANIES = {
@@ -85,6 +86,7 @@ function detail(status = "active") {
       { value: "monthly", label: "月繳（後端）" },
       { value: "yearly", label: "年繳（後端）" },
     ],
+    extend_trial_days: { min: 1, max: 14 },
   };
 }
 
@@ -312,12 +314,12 @@ describe("platform console", () => {
     expect(wrapper.get("[data-testid=support-grant-3]").text()).toContain("甲商行");
     click(wrapper, "[data-testid=support-enter-3]");
     await settle();
-    // 按下時先開新分頁並切斷 opener，拿到入口後前往後端給的 url
+    // 按下時先開新分頁並切斷 opener，拿到入口後前往後端給的 app_url（一般前端的網域，不是平台後台的網域）
     expect(open).toHaveBeenCalledWith("", "_blank");
     expect(tab.opener).toBeNull();
     const [call] = callsTo(fetchMock, `${P}/support/grants/3/enter`);
     expect(header(call, "X-CSRF-Token")).toBe("csrf-platform");
-    expect(tab.location.href).toBe(`${window.location.origin}/?support_token=tok_abcdefghijklmnopqrstuvwxyz`);
+    expect(tab.location.href).toBe("https://erp.example.com/?support_token=tok_abcdefghijklmnopqrstuvwxyz");
     expect(tab.close).not.toHaveBeenCalled();
     // 平台分頁本身不離開
     expect(wrapper.find("[data-testid=platform-support]").exists()).toBe(true);
@@ -337,6 +339,174 @@ describe("platform console", () => {
     expect(tab.close).toHaveBeenCalled();
     expect(tab.location.href).toBe("");
     expect(wrapper.get("[data-testid=support-error]").text()).toBe("授權已失效（後端）");
+  });
+
+  it("support entry falls back to the relative url only without app_url", () => {
+    expect(supportEntryUrl({ url: "/?support_token=t", app_url: "https://erp.example.com/?support_token=t" }, "https://admin.example.com")).toBe(
+      "https://erp.example.com/?support_token=t",
+    );
+    expect(supportEntryUrl({ url: "/?support_token=t", app_url: null }, "https://admin.example.com")).toBe("https://admin.example.com/?support_token=t");
+  });
+
+  it("csrf refresh resends once for the same operator and never loops", async () => {
+    let csrfNow = "csrf-new";
+    let calls = 0;
+    const fetchMock = stubApi({
+      [`${P}/me`]: () => json(200, me("admin", csrfNow)),
+      [`${P}/companies/${CO}`]: () => json(200, detail()),
+      [`POST ${P}/companies/${CO}/unsuspend`]: (_url: string, init: RequestInit) => {
+        calls += 1;
+        const sent = new Headers(init.headers).get("X-CSRF-Token");
+        return sent === "csrf-new" && calls === 2
+          ? json(200, { result: { company_id: CO }, replayed: false })
+          : json(403, { error: { code: "csrf_invalid", message: "工作區驗證失敗（後端）" } });
+      },
+    });
+    setOperator(me("admin", "csrf-old"));
+    const { wrapper } = await mountPlatform(`/companies/${CO}`);
+    // detail 不是 suspended：直接呼叫解除停權的路徑，用頁面的 write 送
+    const { write, PLATFORM_API } = await import("../src/platform/platformApi");
+    await write("POST", PLATFORM_API.companyAction(CO, "unsuspend"), {});
+    const sentCalls = callsTo(fetchMock, `${P}/companies/${CO}/unsuspend`);
+    expect(sentCalls).toHaveLength(2);
+    expect(header(sentCalls[0], "X-CSRF-Token")).toBe("csrf-old");
+    expect(header(sentCalls[1], "X-CSRF-Token")).toBe("csrf-new");
+    expect(header(sentCalls[1], "Idempotency-Key")).toBe(header(sentCalls[0], "Idempotency-Key"));
+    // 換了 csrf 之後仍然 403：丟出錯誤，只重送一次，不會一直重試
+    csrfNow = "csrf-other";
+    calls = 10;
+    await expect(write("POST", PLATFORM_API.companyAction(CO, "unsuspend"), {})).rejects.toMatchObject({ code: "csrf_invalid" });
+    expect(callsTo(fetchMock, `${P}/companies/${CO}/unsuspend`)).toHaveLength(4);
+    expect(wrapper.find("[data-testid=platform-company]").exists()).toBe(true);
+  });
+
+  it("csrf refresh that finds another operator does not resend and returns to login", async () => {
+    const fetchMock = stubApi({
+      [`${P}/me`]: () => json(200, { ...me("admin", "csrf-b"), id: "op-someone-else", email: "b@example.com" }),
+      [`${P}/companies/${CO}`]: () => json(200, detail()),
+      [`POST ${P}/companies/${CO}/suspend`]: () => json(403, { error: { code: "csrf_invalid", message: "工作區驗證失敗（後端）" } }),
+    });
+    setOperator(me("admin", "csrf-a"));
+    const { wrapper, router } = await mountPlatform(`/companies/${CO}`);
+    click(wrapper, "[data-testid=company-suspend]");
+    await settle();
+    await typeInto("[data-testid=company-suspend-reason]", "濫用");
+    inBody<HTMLButtonElement>("[data-testid=company-action-submit]").click();
+    await settle();
+    // 不以另一位營運人員的名義重送
+    expect(callsTo(fetchMock, `${P}/companies/${CO}/suspend`)).toHaveLength(1);
+    await waitFor(() => router.currentRoute.value.name === "login");
+    expect(router.currentRoute.value.name).toBe("login");
+    expect(wrapper.find("[data-testid=platform-operator]").exists()).toBe(false);
+    expect(OPERATOR_CHANGED).toContain("請重新登入");
+  });
+
+  it("reauth and logout recover from a rotated csrf", async () => {
+    let suspendCalls = 0;
+    const fetchMock = stubApi({
+      [`${P}/me`]: () => json(200, me("admin", "csrf-new")),
+      [`${P}/companies/${CO}`]: () => json(200, detail()),
+      [`POST ${P}/companies/${CO}/suspend`]: () => {
+        suspendCalls += 1;
+        return suspendCalls === 1
+          ? json(401, { error: { code: "platform_reauth_required", message: "需要再次輸入驗證碼（後端）" } })
+          : json(200, { result: { company_id: CO }, replayed: false });
+      },
+      [`POST ${P}/auth/reauth`]: (_url: string, init: RequestInit) =>
+        new Headers(init.headers).get("X-CSRF-Token") === "csrf-new"
+          ? json(200, { reauth_until: "2026-11-20T03:05:00Z" })
+          : json(403, { error: { code: "csrf_invalid", message: "工作區驗證失敗（後端）" } }),
+      [`POST ${P}/auth/logout`]: (_url: string, init: RequestInit) =>
+        new Headers(init.headers).get("X-CSRF-Token") === "csrf-newer"
+          ? json(200, { status: "ok" })
+          : json(403, { error: { code: "csrf_invalid", message: "工作區驗證失敗（後端）" } }),
+    });
+    setOperator(me("admin", "csrf-old"));
+    const { wrapper, router } = await mountPlatform(`/companies/${CO}`);
+    click(wrapper, "[data-testid=company-suspend]");
+    await settle();
+    await typeInto("[data-testid=company-suspend-reason]", "濫用");
+    inBody<HTMLButtonElement>("[data-testid=company-action-submit]").click();
+    await settle();
+    await typeInto("[data-testid=reauth-code]", "654321");
+    inBody<HTMLButtonElement>("[data-testid=reauth-submit]").click();
+    await settle();
+    // 重新驗證遇到 csrf_invalid：換 csrf 後再送一次，通過後原請求重送
+    const reauthCalls = callsTo(fetchMock, `${P}/auth/reauth`);
+    expect(reauthCalls.map((c) => header(c, "X-CSRF-Token"))).toEqual(["csrf-old", "csrf-new"]);
+    expect(suspendCalls).toBe(2);
+    expect(wrapper.get("[data-testid=company-done]").text()).toContain("已停權");
+
+    // 登出遇到 csrf_invalid：換 csrf 後再登出一次，不論結果都回到登入頁
+    stubApi({
+      [`${P}/me`]: () => json(200, me("admin", "csrf-newer")),
+      [`POST ${P}/auth/logout`]: (_url: string, init: RequestInit) =>
+        new Headers(init.headers).get("X-CSRF-Token") === "csrf-newer"
+          ? json(200, { status: "ok" })
+          : json(403, { error: { code: "csrf_invalid", message: "工作區驗證失敗（後端）" } }),
+    });
+    click(wrapper, "[data-testid=platform-logout]");
+    await settle();
+    await waitFor(() => router.currentRoute.value.name === "login");
+    const fetchNow = globalThis.fetch as unknown as typeof fetchMock;
+    expect(callsTo(fetchNow, `${P}/auth/logout`).map((c) => header(c, "X-CSRF-Token"))).toEqual(["csrf-new", "csrf-newer"]);
+    expect(router.currentRoute.value.name).toBe("login");
+  });
+
+  it("trial extension range comes from the backend", async () => {
+    stubApi({ [`${P}/me`]: me("admin"), [`${P}/companies/${CO}`]: () => json(200, detail()) });
+    const { wrapper } = await mountPlatform(`/companies/${CO}`);
+    click(wrapper, "[data-testid=company-extend-trial]");
+    await settle();
+    expect(inBody("[data-testid=company-trial-range]").textContent).toContain("1 到 14 天");
+    expect(inBody<HTMLInputElement>("[data-testid=company-trial-days]").max).toBe("14");
+    await typeInto("[data-testid=company-trial-days]", "20");
+    inBody<HTMLButtonElement>("[data-testid=company-action-submit]").click();
+    await settle();
+    expect(inBody("[data-testid=company-action-error]").textContent).toBe("延長天數請輸入 1 到 14 的整數。");
+  });
+
+  it("plan edit sends modules only when the set changed", async () => {
+    const plan = {
+      code: "standard",
+      name: "標準方案",
+      monthly_price: 1000,
+      yearly_price: 10000,
+      extra_seat_monthly_price: 100,
+      extra_seat_yearly_price: 1000,
+      seats: 5,
+      record_limit: null,
+      rate_limit_per_minute: 600,
+      // 儲存順序與模組登記順序不同
+      modules: ["inventory", "sales"],
+      module_labels: ["庫存（後端）", "銷售（後端）"],
+      api_keys: null,
+      active: true,
+      sort: 1,
+    };
+    const fetchMock = stubApi({
+      [`${P}/me`]: me("admin"),
+      [`${P}/plans`]: { plans: [plan], modules: [{ code: "sales", label: "銷售（後端）" }, { code: "inventory", label: "庫存（後端）" }, { code: "crm", label: "客戶（後端）" }] },
+      [`PATCH ${P}/plans/standard`]: () => json(200, { result: { code: "standard" }, replayed: false }),
+    });
+    const { wrapper } = await mountPlatform("/plans");
+    click(wrapper, "[data-testid=plan-edit-standard]");
+    await settle();
+    await typeInto("[data-testid=plan-monthly_price]", "1200");
+    inBody<HTMLButtonElement>("[data-testid=plan-submit]").click();
+    await settle();
+    expect(bodyOf(callsTo(fetchMock, `${P}/plans/standard`, "PATCH")[0])).toEqual({ monthly_price: 1200 });
+
+    click(wrapper, "[data-testid=plan-edit-standard]");
+    await settle();
+    const crm = Array.from(document.body.querySelectorAll<HTMLInputElement>("[data-testid=plan-modules] input")).find((i) => i.value === "crm");
+    crm?.click();
+    await settle();
+    inBody<HTMLButtonElement>("[data-testid=plan-submit]").click();
+    await settle();
+    const second = bodyOf(callsTo(fetchMock, `${P}/plans/standard`, "PATCH")[1]);
+    expect(Object.keys(second)).toEqual(["modules"]);
+    expect(new Set(second.modules as string[])).toEqual(new Set(["inventory", "sales", "crm"]));
   });
 
   it("role hides actions", async () => {
@@ -457,7 +627,7 @@ describe("platform console", () => {
           { value: "billing", label: "帳務（後端）" },
         ],
       },
-      [`POST ${P}/operators`]: () => json(200, { result: { invite_id: "i1", mail_sent: false }, replayed: false }),
+      [`POST ${P}/operators`]: () => json(200, { result: { invite_id: "i1", mail_sent: false, mail_hint: "邀請信沒有寄出，請稍後再邀請一次（後端）" }, replayed: false }),
     });
     const { wrapper } = await mountPlatform("/operators");
     expect(wrapper.findAll("[data-testid=operators-role] option").map((o) => o.text())).toEqual(["營運客服（後端）", "帳務（後端）"]);
@@ -471,7 +641,8 @@ describe("platform console", () => {
     expect(bodyOf(call)).toEqual({ email: "new@example.com", role: "billing" });
     expect(header(call, "X-CSRF-Token")).toBe("csrf-platform");
     expect(header(call, "Idempotency-Key")).toBeTruthy();
-    expect(wrapper.get("[data-testid=operators-mail-warning]").text()).toContain("邀請信沒有寄出");
+    // 說明照登後端的 mail_hint
+    expect(wrapper.get("[data-testid=operators-mail-warning]").text()).toBe("new@example.com：邀請信沒有寄出，請稍後再邀請一次（後端）");
     expect(wrapper.find("[data-testid=operators-done]").exists()).toBe(false);
   });
 
