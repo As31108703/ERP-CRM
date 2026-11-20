@@ -1,0 +1,148 @@
+# 自架版（單一公司、正式模式）的 docker compose（子專案 6 Task 16）。說明見 deploy/selfhosted/README.md
+#
+#   docker compose -f docker-compose.selfhosted.yaml up -d --build
+#
+# 與 docker-compose.yaml／docker-compose.production.yaml 並存：專案名稱、資料庫容器、網路、
+# 資料目錄與連接埠都分開，不共用任何資料庫，也不 DROP 任何資料庫。
+#
+# - db-self：自己的 postgres 16，資料在 ./data/selfhosted/postgres，不對主機開放連接埠；
+#   第一次啟動時建立 erpcrm_self（POSTGRES_DB）
+# - backend-self：正式模式、自架版（APP__DEPLOYMENT=self_hosted）。啟動時不自動套用資料庫更新：
+#   有尚未套用的 migration 時拒絕啟動，請先執行
+#     docker compose -f docker-compose.selfhosted.yaml run --rm backend-self python -m src.cli upgrade
+#   （先備份到 ./data/selfhosted/backups、確認備份可讀，再套用並驗證）
+# - worker-self：背景工作程序（同一個映像，同樣經過 entrypoint 的檢查）
+# - frontend-self：網頁，連接埠 FRONTEND_SELF_PORT（預設 18082）；對外請在前面加 TLS 反向代理
+#   （deploy/selfhosted/Caddyfile.example）
+#
+# 必要的設定（放在這個目錄的 .env 或環境變數，不要寫進這個檔案）：
+# - SELF_SECRET_KEY：至少 32 字元的隨機字串（沒有設定時後端拒絕啟動）
+# - SELF_DB_PASSWORD：db-self 的資料庫密碼（第一次啟動時設定，之後不要改）
+# 選用：SELF_PUBLIC_URL（對外網址，預設 http://localhost:18082）、FRONTEND_SELF_PORT、
+# SELF_RELEASE／SELF_RELEASE_DATE（建置參數，發行時由我們填入）
+#
+# 這份檔案不設定 restart：開機自動啟動請依主機的方式另外設定（README）。
+
+name: erpcrm-selfhosted
+
+# 後端與背景工作程序共用的環境變數
+x-self-env: &self-env
+  APP__MODE: production
+  APP__DEPLOYMENT: self_hosted
+  APP__SECRET_KEY: ${SELF_SECRET_KEY:-}
+  APP__PUBLIC_URL: ${SELF_PUBLIC_URL:-http://localhost:18082}
+  APP__ALLOWED_ORIGINS: "[]"
+  APP__LICENSE_FILE: /license/erpcrm.license
+  APP__BACKUP__DIR: /backups
+  APP__STORAGE_DIR: /data/storage
+  DATABASE__HOST: db-self
+  DATABASE__PORT: 5432
+  DATABASE__USER: erpcrm
+  DATABASE__PASSWORD: ${SELF_DB_PASSWORD:-}
+  DATABASE__NAME: erpcrm_self
+  # 自架版不一定有寄信設定：重設密碼與邀請改用命令列印出連結（python -m src.cli）
+  MAIL__BACKEND: ${SELF_MAIL_BACKEND:-disabled}
+
+x-self-build: &self-build
+  context: ./backend
+  args:
+    RELEASE: ${SELF_RELEASE:-dev}
+    RELEASE_DATE: ${SELF_RELEASE_DATE:-}
+
+x-self-volumes: &self-volumes
+  # 上傳的檔案（原始憑證附件）
+  - ./data/selfhosted/storage:/data/storage
+  # 升級前的備份（python -m src.cli upgrade）
+  - ./data/selfhosted/backups:/backups
+  # 授權檔：把收到的授權檔存成 ./data/selfhosted/license/erpcrm.license（也可以在網頁上傳）
+  - ./data/selfhosted/license:/license:ro
+
+x-self-network: &self-network
+  # 前端（反向代理）使用固定 IP，後端只信任它送來的 X-Forwarded-For；
+  # 與其他 docker 網路衝突時，這裡與 backend-self、frontend-self 的位址一起改
+  subnet: 172.31.182.0/24
+
+services:
+  db-self:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: erpcrm
+      POSTGRES_PASSWORD: ${SELF_DB_PASSWORD:-}
+      POSTGRES_DB: erpcrm_self
+    volumes:
+      - ./data/selfhosted/postgres:/var/lib/postgresql/data
+      # 還原升級前的備份時在這個容器裡執行 pg_restore（唯讀）
+      - ./data/selfhosted/backups:/backups:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U erpcrm -d erpcrm_self"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - self
+
+  backend-self:
+    build: *self-build
+    environment: *self-env
+    volumes: *self-volumes
+    command:
+      - python
+      - -m
+      - uvicorn
+      - main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --proxy-headers
+      - --forwarded-allow-ips
+      - 172.31.182.10
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=4)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    depends_on:
+      db-self:
+        condition: service_healthy
+    networks:
+      self:
+        aliases:
+          # frontend 的 nginx.conf 代理到 backend:8000
+          - backend
+    # 不對主機開放連接埠：只能經由 frontend-self 進入，X-Forwarded-For 才可信
+
+  worker-self:
+    build: *self-build
+    environment: *self-env
+    volumes: *self-volumes
+    command: ["python", "-m", "src.worker"]
+    depends_on:
+      db-self:
+        condition: service_healthy
+      backend-self:
+        condition: service_healthy
+    networks:
+      - self
+
+  frontend-self:
+    build:
+      context: ./frontend
+    depends_on:
+      - backend-self
+    networks:
+      self:
+        ipv4_address: 172.31.182.10
+    ports:
+      - ${FRONTEND_SELF_PORT:-18082}:80
+
+networks:
+  self:
+    ipam:
+      config:
+        - *self-network

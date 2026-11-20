@@ -24,6 +24,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
 from sqlmodel import Session
 
+from src import cli
+from src.config.settings import Settings
 from src.core import clock
 from src.modules.billing import plans
 from src.modules.einvoice import jobs as einvoice_jobs
@@ -678,3 +680,83 @@ def test_limits_from_license(lic: Env, outbox: list[dict[str, str]]) -> None:
     message = res.json()["error"]["message"]
     assert "已達授權上限 1 筆，請老闆聯絡我們增加授權筆數" in message
     assert "方案與帳單" not in message
+
+
+def test_reset_clock_cli_operator_only(
+    lic: Env, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Task 16：`python -m src.cli license reset-clock` 是主機上的維運命令，
+    沒有對應的 HTTP 路由。"""
+    app = lic.make_app()
+    owner = lic.owner(app)
+    real = lic.fake.now
+    assert owner.post(UPLOAD, {"text": lic.license()}).status_code == 200
+    future = real + timedelta(days=365)
+    state.run_daily(lic.engine, app.app.state.settings, future)
+    lic.move(owner, real + timedelta(days=1))
+    assert _status(owner)["state"] == "expired"
+
+    settings = app.app.state.settings
+    assert cli.main(["license", "reset-clock"], settings=settings) == 0
+    assert "已把授權看過的最晚時間重設為現在" in capsys.readouterr().out
+    body = _status(owner)
+    assert (body["state"], body["clock_skew"]) == ("valid", False)
+    with lic.engine.connect() as conn:
+        assert (
+            conn.execute(
+                text("SELECT count(*) FROM platform_audit_log WHERE action = :a"),
+                {"a": state.CLOCK_RESET},
+            ).scalar_one()
+            == 1
+        )
+
+    # 雲端版沒有這個命令
+    cloud = settings.model_copy(
+        update={"app": settings.app.model_copy(update={"deployment": "cloud"})}
+    )
+    assert cli.main(["license", "reset-clock"], settings=cloud) == 1
+    assert "只用於自架版" in capsys.readouterr().err
+    # 不經由 HTTP：任何路由都沒有重設時鐘
+    paths = [getattr(route, "path", "") for route in app.app.routes]
+    assert not [p for p in paths if "clock" in p or "reset-clock" in p]
+
+
+def test_license_file_read_is_capped(
+    prod_settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Task 16（T15 n-1）：APP__LICENSE_FILE 每個請求都會讀：最多讀上限加 1 位元組，目錄、具名
+    管道等不是一般檔案的視為沒有授權檔（不會卡住請求）。"""
+
+    def settings_for(path: Path) -> Settings:
+        return prod_settings.model_copy(
+            update={"app": prod_settings.app.model_copy(update={"license_file": str(path)})}
+        )
+
+    fifo = tmp_path / "fifo.license"
+    os.mkfifo(fifo)
+    directory = tmp_path / "dir.license"
+    directory.mkdir()
+    for absent in (fifo, directory, tmp_path / "missing.license"):
+        assert state._file_text(settings_for(absent)) is None
+
+    regular = tmp_path / "ok.license"
+    regular.write_text("abc.def\n", encoding="utf-8")
+    assert state._file_text(settings_for(regular)) == "abc.def\n"
+
+    reads: list[int] = []
+    real_read = os.read
+
+    def counting(fd: int, size: int) -> bytes:
+        data = real_read(fd, size)
+        reads.append(len(data))
+        return data
+
+    big = tmp_path / "big.license"
+    big.write_bytes(b"A" * (payload_module.MAX_TEXT_LENGTH * 50))
+    monkeypatch.setattr(state.os, "read", counting)
+    text_ = state._file_text(settings_for(big))
+    assert text_ is not None and len(text_) == payload_module.MAX_TEXT_LENGTH + 1
+    assert sum(reads) == payload_module.MAX_TEXT_LENGTH + 1
+    # 截斷的內容不是合格的授權：狀態 invalid
+    status = state.status_of(settings_for(big), state.StateRow(company_tax_id=TAX_ID), at(EXPIRES))
+    assert status.state == "invalid"
