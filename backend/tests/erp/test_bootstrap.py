@@ -141,7 +141,8 @@ def _snapshot(setup: str, settings: Settings) -> str:
         timeout=60,
     )
     assert done.returncode == 0, done.stderr
-    return done.stdout
+    # 建立 app 會把結構化日誌寫到 stdout，快照只取最後一行（json.dumps 的結果）
+    return done.stdout.strip().splitlines()[-1]
 
 
 def test_load_alone_equals_create_app(prod_settings: Settings):
