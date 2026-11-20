@@ -49,7 +49,7 @@ describe("migration wizard", () => {
     ]);
     // 第 1 步的狀態燈顯示目前的開帳日；其他步驟的狀態名稱照登後端的 status_label
     const opening = wrapper.get("[data-testid=mig-step-opening-date]");
-    expect(opening.text()).toContain("2026/12/1");
+    expect(opening.text()).toContain("2026/12/01");
     expect(opening.find(".signal--ok").exists()).toBe(true);
     expect(wrapper.get("[data-testid=mig-step-migration\\.warehouse]").text()).toContain("完成（後端）");
     expect(wrapper.get("[data-testid=mig-step-migration\\.item]").text()).toContain("已略過（後端）");
@@ -114,7 +114,7 @@ describe("migration wizard", () => {
     );
     const { wrapper } = await mountApp(PAGE);
     // 還沒定過開帳日：清單說明還沒設定，並附上目前存著的日期
-    expect(wrapper.get("[data-testid=mig-step-opening-date]").text()).toContain("還沒設定（目前 2026/12/1）");
+    expect(wrapper.get("[data-testid=mig-step-opening-date]").text()).toContain("還沒設定（目前 2026/12/01）");
     expect(wrapper.find("[data-testid=mig-step-opening-date] .signal--ok").exists()).toBe(false);
     expect(wrapper.get("[data-testid=mig-opening]").text()).toContain("開帳日當天起的交易在新系統做");
     expect((wrapper.get("[data-testid=mig-opening-input]").element as HTMLInputElement).value).toBe("2027-01-01");
@@ -133,7 +133,7 @@ describe("migration wizard", () => {
     await settle();
     expect(wrapper.get("[data-testid=mig-opening-reason]").text()).toBe("開帳日鎖住了（後端）");
     expect(wrapper.find("[data-testid=mig-opening-input]").exists()).toBe(false);
-    expect(wrapper.get("[data-testid=mig-opening-current]").text()).toBe("目前的開帳日：2026/12/1");
+    expect(wrapper.get("[data-testid=mig-opening-current]").text()).toBe("目前的開帳日：2026/12/01");
   });
 
   it("reconcile blocks next until clean", async () => {

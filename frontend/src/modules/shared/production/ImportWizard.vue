@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { ApiError, get } from "../../../api/client";
 import { downloadFile } from "../../../lib/download";
+import { formatDate } from "../../../lib/format";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import ItemForm from "../../inventory/production/ItemForm.vue";
 import { erpErrorMessage, staleAfter } from "./errors";
@@ -406,7 +407,7 @@ const committed = computed(() => batch.value?.status === "committed");
     <template v-else>
       <p class="ppage__meta" data-testid="import-file-name">檔案：{{ batch.file_name }}</p>
       <p v-if="batch.previous_upload" class="erp-void" role="status" data-testid="import-previous">
-        這份檔案之前已經上傳過（{{ batch.previous_upload.at.slice(0, 10) }}{{ batch.previous_upload.by_name ? `，${batch.previous_upload.by_name}` : "" }}）。如果不是要重新匯入，請不要再確認。
+        這份檔案之前已經上傳過（{{ formatDate(batch.previous_upload.at) }}{{ batch.previous_upload.by_name ? `，${batch.previous_upload.by_name}` : "" }}）。如果不是要重新匯入，請不要再確認。
       </p>
 
       <!-- 欄位設定 -->

@@ -1,5 +1,6 @@
 import { get } from "../../../api/client";
 import type { MigrationReconciliation, MigrationStatus, MigrationStep } from "../../../api/types";
+import { formatDate } from "../../../lib/format";
 
 /**
  * 「從舊系統搬資料」的 HTTP（後端 `modules/migration/router.py`）。讀取用 `get`；寫入一律經
@@ -63,8 +64,5 @@ export function nextMonthFirst(now: Date = new Date()): string {
   return `${y}-${String(m).padStart(2, "0")}-01`;
 }
 
-/** `YYYY-MM-DD` → 「YYYY/M/D」。 */
-export function dateText(iso: string | null | undefined): string {
-  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso ?? "");
-  return m ? `${m[1]}/${Number(m[2])}/${Number(m[3])}` : "—";
-}
+/** 日期的顯示（共用的 `formatDate`：「YYYY/MM/DD」）。 */
+export const dateText = formatDate;

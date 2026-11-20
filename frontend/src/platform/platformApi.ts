@@ -1,5 +1,6 @@
 import { shallowRef } from "vue";
 import { ApiError, decodeError } from "../api/errors";
+import { formatDate } from "../lib/format";
 import { formatTwd } from "../lib/twd";
 
 /**
@@ -491,11 +492,8 @@ export function money(dollars: number | null | undefined): string {
   return typeof dollars === "number" && Number.isSafeInteger(dollars) ? formatTwd(dollars) : "—";
 }
 
-/** `YYYY-MM-DD` → 「YYYY/M/D」；缺值顯示「—」。 */
-export function dayText(value: string | null | undefined): string {
-  const m = typeof value === "string" ? /^(\d{4})-(\d{2})-(\d{2})/.exec(value) : null;
-  return m ? `${m[1]}/${Number(m[2])}/${Number(m[3])}` : "—";
-}
+/** 日期的顯示（共用的 `formatDate`：「YYYY/MM/DD」，與一般前端、後端相同）。 */
+export const dayText = formatDate;
 
 // ── 子專案 6 Task 23：個資事故、條款發布、統一編號申請 ──
 

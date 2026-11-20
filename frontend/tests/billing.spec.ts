@@ -146,7 +146,7 @@ describe("billing page", () => {
     let { wrapper } = await mountApp(PAGE);
     expect(wrapper.get("[data-testid=billing-status]").text()).toBe("暫停中（後端）");
     expect(wrapper.text()).toContain("資料保留到（後端）");
-    expect(wrapper.get("[data-testid=billing-until]").text()).toBe("2027/2/19");
+    expect(wrapper.get("[data-testid=billing-until]").text()).toBe("2027/02/19");
     expect(wrapper.find("[data-testid=billing-resume]").exists()).toBe(true);
     expect(wrapper.find("[data-testid=billing-cancel]").exists()).toBe(false);
     wrapper.unmount();

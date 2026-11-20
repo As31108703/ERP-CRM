@@ -1,4 +1,5 @@
 import { get } from "../../../api/client";
+import { formatDate } from "../../../lib/format";
 import type { BillingBill, BillingPlan, BillingView, CompanyExportsView, SupportGrantsView } from "../../../api/types";
 import { formatTwd } from "../../../lib/twd";
 
@@ -44,19 +45,8 @@ export function money(dollars: number | null | undefined): string {
   return typeof dollars === "number" && Number.isSafeInteger(dollars) ? formatTwd(dollars) : "—";
 }
 
-/** `YYYY-MM-DD`（或 ISO 時間）→「YYYY/M/D」（臺北日期）。 */
-export function dayText(value: string | null | undefined): string {
-  if (!value) return "—";
-  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-    const [y, m, d] = value.split("-");
-    return `${y}/${Number(m)}/${Number(d)}`;
-  }
-  const ms = Date.parse(value);
-  if (Number.isNaN(ms)) return "—";
-  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Taipei", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(ms);
-  const pick = (t: string) => Number(parts.find((p) => p.type === t)?.value);
-  return `${pick("year")}/${pick("month")}/${pick("day")}`;
-}
+/** 日期的顯示（共用的 `formatDate`：「YYYY/MM/DD」，ISO 時間換成臺北日期）。 */
+export const dayText = formatDate;
 
 /** 檔案大小的白話寫法（KB／MB）。 */
 export function sizeText(bytes: number | null | undefined): string {
