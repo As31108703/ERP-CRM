@@ -727,6 +727,20 @@ def test_dead_commit_job_recoverable(
     assert service.SWEEP_JOB in jobs.scheduled_kinds()
 
 
+def test_live_job_check_uses_dedup_index(prod_engine: Engine):
+    """T2 n-1：「這個批次還有會執行的工作」以公司與 dedup_key（`commit:{批次}`）找，走唯一索引
+    `bg_job_company_dedup_idx`，不掃全部的匯入工作歷史。"""
+    sql = text("EXPLAIN SELECT 1 FROM imp_batch b WHERE b.id = :batch AND NOT " + service._LIVE_JOB)
+    with prod_engine.connect() as conn:
+        conn.execute(text("SET LOCAL enable_seqscan = off"))
+        plan = "\n".join(
+            conn.execute(
+                sql, {"batch": uuid.uuid4(), "kind": service.COMMIT_JOB, "now": clock.utcnow()}
+            ).scalars()
+        )
+    assert "bg_job_company_dedup_idx" in plan, plan
+
+
 def test_committing_batch_not_expired_or_purged(
     owner: ErpUser,  # noqa: F811
     bg_kind: None,
