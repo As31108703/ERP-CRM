@@ -54,6 +54,11 @@ def _module_label(module: str) -> str:
     return spec.label if spec is not None and spec.label else module
 
 
+def module_options() -> list[dict[str, str]]:
+    """正式版可以放進方案的模組與白話名稱（依登記順序；平台後台的方案設定照登）。"""
+    return [{"code": m, "label": _module_label(m)} for m in registry.PRODUCTION_MODULES]
+
+
 def plan_out(row: PlanRow) -> dict[str, Any]:
     return {
         "code": row.code,

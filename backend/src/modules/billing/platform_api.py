@@ -67,9 +67,18 @@ def _out(db: Session, rows: list[bills.BillRow]) -> list[dict[str, Any]]:
     names = bills.plan_names(db, rows)
     numbers = bills.invoice_nos(db, rows)
     return [
-        bills.bill_out(r, plan_name=names.get(r.plan_code), einvoice_no=numbers.get(r.id))
+        {
+            **bills.bill_out(r, plan_name=names.get(r.plan_code), einvoice_no=numbers.get(r.id)),
+            # 帳單狀態的白話名稱（平台後台照登，前端不另外維護對照表）
+            "status_label": bills.STATUS_LABELS.get(r.status, r.status),
+        }
         for r in rows
     ]
+
+
+def status_options() -> list[dict[str, str]]:
+    """帳單狀態篩選的選項 `[{value, label}]`。"""
+    return [{"value": s, "label": bills.STATUS_LABELS[s]} for s in bills.STATUSES]
 
 
 def request_issue(db: Session, company_id: uuid.UUID, operator_id: uuid.UUID) -> None:

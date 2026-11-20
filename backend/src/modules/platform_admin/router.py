@@ -433,8 +433,14 @@ def void_bill(
 
 
 @router.get("/plans")
-def list_plans(request: Request) -> list[dict[str, Any]]:
-    return _read(request, PLANS_MANAGE, "plans.list", lambda db, _ctx: (plans.list_plans(db), None))
+def list_plans(request: Request) -> dict[str, Any]:
+    """方案清單與可以放進方案的模組（`{plans, modules: [{code, label}]}`）。"""
+    return _read(
+        request,
+        PLANS_MANAGE,
+        "plans.list",
+        lambda db, _ctx: ({"plans": plans.list_plans(db), "modules": plans.module_options()}, None),
+    )
 
 
 @router.post("/plans")
@@ -503,9 +509,13 @@ def invite_operator(
     def handler(db: Session, ctx: auth.OperatorContext, body: dict[str, Any]) -> Effect:
         mails: list[tuple[str, str, str]] = []
         row, sent = operators.invite(db, settings, ctx, body, mails)
-        # 受邀人的 email 不進平台稽核，只記邀請 id 與角色
+        # 受邀人的 email 不進平台稽核，只記邀請 id 與角色；沒寄信時附上畫面照登的說明（固定文字）
         return Effect(
-            result={"invite_id": str(row.id), "mail_sent": sent},
+            result={
+                "invite_id": str(row.id),
+                "mail_sent": sent,
+                "mail_hint": None if sent else operators.MAIL_THROTTLED_HINT,
+            },
             detail={"invite_id": str(row.id), "role": row.role, "mail_sent": sent},
             mails=mails,
         )

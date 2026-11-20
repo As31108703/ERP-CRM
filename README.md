@@ -677,6 +677,7 @@ ECPAY_LOGISTICS_STAGE_MERCHANT_ID=<測試特店編號> ECPAY_LOGISTICS_STAGE_HAS
 - **從網際網路連得到的 HTTPS 回呼網址**：`APP__PUBLIC_URL` 要是 `https://` 開頭、公開的網域（例如 `https://erp.example.com`），綠界的貨態通知才送得進來（`/api/hooks/…`）。沒有時系統自動改為每 6 小時查詢一次貨態，物流帳號精靈會說明這件事；超商選店也需要 `APP__PUBLIC_URL`。
 - **`APP__PUBLIC_URL`**：信件連結、貨態通知網址與錯誤說明的文件連結都以它開頭，不從請求的 Host 推得。
 - **主機時間同步（NTP）**：開放 API 的事件 id 與 `/events` 的游標依主機時間的先後排序，主機（與資料庫主機）要開啟 NTP 校時；時間往回跳時，補查事件可能漏掉或重複其中幾則（接收端本來就要以 `Erp-Event-Id` 去重）。
+- **平台管理後台用自己的網域**（雲端版）：營運人員的後台（`/platform/`）要放在與一般使用者前端不同的網域，例如 `https://admin.example.com/platform/`，並設在 `APP__PLATFORM__ALLOWED_HOSTS`（`APP__PLATFORM__ALLOWED_HOSTS` 與 `APP__PLATFORM__ALLOWED_CIDRS` 都沒設定時平台路由一律 404）；這個網域不要加進 `APP__ALLOWED_ORIGINS`。支援人員按「進入」時，支援檢視開在 `APP__PUBLIC_URL`（一般前端的網域），顯示公司資料的頁面才不會與持有平台工作階段的後台同一個 origin；兩者共用同一個網域時無法隔離。
 - 測試用的變數 `INTEGRATIONS__WEBHOOK_STUB_HOST`、`INTEGRATIONS__ECPAY_LOGISTICS_BASE_URL_OVERRIDE`、`EINVOICE__ECPAY_BASE_URL_OVERRIDE` 都不要設定（上線後 `GET /api/v1/channels/environment` 的 `stubs` 要是 false；系統不會替你擋）；雲端版不要開啟 `APP__WEBHOOK_ALLOW_PRIVATE`。
 
 ### 正式模式關閉的功能

@@ -47,6 +47,10 @@ def plan_out(row: PlanRow) -> dict[str, Any]:
     return {**plans.plan_out(row), "active": row.active, "sort": row.sort}
 
 
+def module_options() -> list[dict[str, str]]:
+    return plans.module_options()
+
+
 def list_plans(db: Session) -> list[dict[str, Any]]:
     rows = db.exec(select(PlanRow).order_by(col(PlanRow.sort), col(PlanRow.code))).all()
     return [plan_out(r) for r in rows]

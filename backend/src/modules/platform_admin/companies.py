@@ -26,7 +26,7 @@ from sqlmodel import Session
 from src.core import clock
 from src.core.problem import Problem, ensure
 from src.modules.billing import platform_api, subscription
-from src.modules.billing.entity import STATUSES, SubscriptionRow
+from src.modules.billing.entity import CYCLE_LABELS, CYCLES, STATUSES, SubscriptionRow
 from src.platform import limits_counted, permissions
 
 DEFAULT_LIMIT = 50
@@ -66,9 +66,10 @@ def decode_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
 
 _LIST = """
 SELECT w.id, w.company_name, w.tax_id, w.created_at,
-       s.plan_code, s.status, s.read_only_reason
+       s.plan_code, s.status, s.read_only_reason, p.name AS plan_name
 FROM workspace w
 LEFT JOIN billing_subscription s ON s.company_id = w.id
+LEFT JOIN billing_plan p ON p.code = s.plan_code
 WHERE w.tax_id IS NOT NULL {filters}
 ORDER BY w.created_at DESC, w.id DESC
 LIMIT :limit
@@ -133,7 +134,10 @@ def _items(db: Session, rows: list[Any]) -> list[dict[str, Any]]:
                 "name": row.company_name,
                 "tax_id": row.tax_id,
                 "plan_code": row.plan_code,
+                "plan_name": row.plan_name,
                 "status": status,
+                # 訂閱狀態的白話名稱（畫面照登）；沒有訂閱（未啟用方案與帳單）時 None
+                "status_label": subscription.STATUS_LABELS.get(status, status) if status else None,
                 "read_only_reason": (
                     subscription.read_only_reason(status, row.read_only_reason) if status else None
                 ),
@@ -163,11 +167,26 @@ def list_companies(
     next_cursor = (
         encode_cursor(page[-1].created_at, page[-1].id) if len(rows) > size and page else None
     )
-    return {"items": _items(db, list(page)), "next_cursor": next_cursor}
+    return {
+        "items": _items(db, list(page)),
+        "next_cursor": next_cursor,
+        "status_options": status_options(),
+        "collections": collections(),
+    }
+
+
+def status_options() -> list[dict[str, str]]:
+    """狀態篩選的選項 `[{value, label}]`（畫面照登）。"""
+    return [{"value": s, "label": subscription.STATUS_LABELS[s]} for s in STATUSES]
+
+
+def collections() -> list[dict[str, str]]:
+    """`usage` 各集合的白話名稱 `[{name, label}]`（模組登記計數時給的名稱，畫面照登）。"""
+    return [{"name": c.name, "label": c.label} for c in limits_counted.counted_collections()]
 
 
 def get_company(db: Session, company_id: uuid.UUID) -> dict[str, Any]:
-    """`GET /companies/{id}`：清單的欄位，加上訂閱、帳單與老闆的 email。"""
+    """`GET /companies/{id}`：清單的欄位，加上訂閱、帳單、老闆的 email、集合名稱與繳費週期選項。"""
     filters, params = _filters(None, None, None, company_id)
     row = db.execute(text(_LIST.format(filters=filters)), {**params, "limit": 1}).first()
     if row is None:
@@ -182,6 +201,11 @@ def get_company(db: Session, company_id: uuid.UUID) -> dict[str, Any]:
     )
     out["bills"] = platform_api.list_bills(db, company_id=company_id)
     out["owners"] = [{"email": e} for e in permissions.owner_emails(db, company_id)]
+    out["collections"] = collections()
+    # 改方案時可以選的繳費週期
+    out["cycle_options"] = [{"value": c, "label": CYCLE_LABELS[c]} for c in CYCLES]
+    # 延長試用可以填的天數範圍（畫面照登，與 `subscription.extend_trial` 的檢查同一個常數）
+    out["extend_trial_days"] = {"min": 1, "max": subscription.TRIAL_EXTEND_MAX_DAYS}
     return out
 
 

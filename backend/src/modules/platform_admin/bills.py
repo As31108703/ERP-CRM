@@ -6,6 +6,7 @@
 import uuid
 from typing import Any
 
+from sqlalchemy import text
 from sqlmodel import Session
 
 from src.core.problem import Problem, ensure
@@ -22,7 +23,7 @@ def list_bills(
     limit: int | None,
 ) -> dict[str, Any]:
     """`GET /bills?company_id=&status=&cursor=&limit=`：開立時間新到舊，每頁 `limit`（1–100，
-    預設 50）張，分頁方式與公司清單相同。"""
+    預設 50）張，分頁方式與公司清單相同。每張另帶公司名稱與狀態的白話名稱，並回傳狀態篩選的選項。"""
     size = companies.DEFAULT_LIMIT if limit is None else limit
     ensure(
         1 <= size <= companies.MAX_LIMIT,
@@ -36,7 +37,23 @@ def list_bills(
         db, company_id=company, status=status or None, limit=size, before=before
     )
     next_cursor = companies.encode_cursor(*after) if after is not None else None
-    return {"items": items, "next_cursor": next_cursor}
+    names = _company_names(db, {i["company_id"] for i in items})
+    return {
+        "items": [{**i, "company_name": names.get(i["company_id"])} for i in items],
+        "next_cursor": next_cursor,
+        "status_options": platform_api.status_options(),
+    }
+
+
+_NAMES = text("SELECT id, company_name FROM workspace WHERE id = ANY(:ids)")
+
+
+def _company_names(db: Session, ids: set[str]) -> dict[str, str]:
+    """帳單所屬公司的名稱（公司的身分，與公司清單相同）。"""
+    if not ids:
+        return {}
+    rows = db.execute(_NAMES, {"ids": [uuid.UUID(i) for i in ids]})
+    return {str(r.id): r.company_name for r in rows}
 
 
 def issue(db: Session, body: dict[str, Any], operator_id: uuid.UUID) -> uuid.UUID:
