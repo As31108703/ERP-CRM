@@ -190,6 +190,12 @@ describe("license", () => {
     await settle();
     expect((wrapper.get("[data-testid=diagnostics-ack]").element as HTMLInputElement).checked).toBe(false);
     expect(wrapper.get("[data-testid=diagnostics-generate]").attributes("disabled")).toBeDefined();
+    // 已經有預覽、重新讀取失敗：只有錯誤列的「重新讀取」一個按鈕
+    fail = true;
+    await wrapper.get("[data-testid=diagnostics-reload]").trigger("click");
+    await settle();
+    expect(wrapper.get("[data-testid=diagnostics-load-error]").text()).toBe("暫時讀不到（後端）");
+    expect(wrapper.findAll("[data-testid=diagnostics-reload]")).toHaveLength(1);
   });
 
   it("clock skew warning", async () => {
