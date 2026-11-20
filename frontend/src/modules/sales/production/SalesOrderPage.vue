@@ -6,6 +6,8 @@ import EstimatedMargin from "../../shared/production/EstimatedMargin.vue";
 import PartyBalanceBadge from "../../crm/PartyBalanceBadge.vue";
 import { DATE_FIELD, NOTES_FIELD, PRICE_COLUMN, QTY_COLUMN } from "../../shared/production/docColumns";
 import InvoicePanel from "../../einvoice/production/InvoicePanel.vue";
+import MaskedValue from "../../../ui/MaskedValue.vue";
+import { isMasked } from "../../privacy/production/privacyApi";
 
 const cfg: DocConfig = {
   base: "/api/v1/sales/sales-orders",
@@ -28,11 +30,21 @@ const cfg: DocConfig = {
   keepKeys: ["description", "tax_type", "discount_pct", "discount_minor", "remove_rule"],
   allowFraction: true,
   priceRules: true,
+  listExport: { url: "/api/v1/sales/sales-orders/export", filename: "訂單.csv" },
   converts: (doc) =>
     doc.status === "confirmed" || doc.status === "partially_shipped"
       ? [{ key: "shipment", label: "轉出貨", base: "/api/v1/sales/shipments", path: "/erp/sales/shipments", body: (d) => ({ source_kind: "sal_order", source_id: d.id }) }]
       : [],
 };
+
+/** 訂單的買方快照（`{name, phone, email, address}`）；業務、倉管看到遮罩的電話與地址。 */
+type Buyer = { name?: string | null; phone?: string | null; email?: string | null; address?: string | null };
+function buyerOf(doc: Record<string, unknown> | null | undefined): Buyer | null {
+  const b = doc?.buyer;
+  if (!b || typeof b !== "object") return null;
+  const buyer = b as Buyer;
+  return buyer.name || buyer.phone || buyer.email || buyer.address ? buyer : null;
+}
 
 type Shortage = { item_id: string; shortfall: string; item_name?: string; warehouse_id?: string | null; warehouse_name?: string | null };
 /** 同一項商品在不同倉庫各缺一筆，以商品加倉庫區分。 */
@@ -63,6 +75,19 @@ async function setDeposit(run: (verb: string, body?: Record<string, unknown>) =>
     <template #header-extra="{ doc }">
       <PartyBalanceBadge v-if="doc && typeof doc.customer_id === 'string' && doc.customer_id" party-kind="customer" :party-id="doc.customer_id" />
       <p v-if="doc && doc.channel_order_no" class="ppage__meta" data-testid="order-channel">通路訂單 {{ doc.channel_order_no }}</p>
+      <p v-if="doc && doc.pii_restricted === true" class="ppage__meta" data-testid="order-buyer-restricted">買方個資已依當事人請求限制顯示，只有老闆、會計、記帳士看得到。</p>
+      <dl v-else-if="doc && typeof doc.id === 'string' && buyerOf(doc)" class="order-buyer" data-testid="order-buyer">
+        <template v-if="buyerOf(doc)!.name"><dt>買方</dt><dd>{{ buyerOf(doc)!.name }}</dd></template>
+        <template v-if="buyerOf(doc)!.phone">
+          <dt>電話</dt>
+          <dd><MaskedValue :value="buyerOf(doc)!.phone" target-kind="sales_order" :target-id="doc.id" field="buyer.phone" :masked="isMasked(doc, 'buyer')" label="電話" /></dd>
+        </template>
+        <template v-if="buyerOf(doc)!.email"><dt>Email</dt><dd>{{ buyerOf(doc)!.email }}</dd></template>
+        <template v-if="buyerOf(doc)!.address">
+          <dt>地址</dt>
+          <dd><MaskedValue :value="buyerOf(doc)!.address" target-kind="sales_order" :target-id="doc.id" field="buyer.address" :masked="isMasked(doc, 'buyer')" label="地址" /></dd>
+        </template>
+      </dl>
       <InvoicePanel
         v-if="doc && typeof doc.id === 'string' && doc.status !== 'draft'"
         source-kind="sales_order"
@@ -91,3 +116,19 @@ async function setDeposit(run: (verb: string, body?: Record<string, unknown>) =>
     </template>
   </DocWorkbench>
 </template>
+
+<style scoped>
+.order-buyer {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 2px 12px;
+  margin: 8px 0;
+}
+.order-buyer dt {
+  color: var(--ink-dim);
+}
+.order-buyer dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+</style>

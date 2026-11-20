@@ -34,9 +34,7 @@ _RETAINED = text(
 )
 
 
-def ymd(day: date) -> str:
-    """畫面上的日期（`2036/12/31`）。"""
-    return f"{day.year}/{day.month}/{day.day}"
+ymd = retention.ymd
 
 
 def result_sentence(erased: int, retained: int, until: date | None) -> str:

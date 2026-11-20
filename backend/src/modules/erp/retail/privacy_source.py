@@ -89,5 +89,6 @@ sources.register_source(
     table=TABLE,
     company_column="workspace_id",
     erase=erase,
+    link="/erp/retail/members?record={id}",
 )
 mask.register_reveal("member", TABLE, "retail:read", company_column="workspace_id")

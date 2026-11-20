@@ -64,6 +64,16 @@ READ_ONLY_REASON = "license_expired"
 
 StateName = Literal["trial", "valid", "warning", "grace", "expired", "missing", "invalid"]
 READ_ONLY_STATES: frozenset[str] = frozenset({"expired", "missing", "invalid"})
+# 「系統授權」頁的狀態名稱（畫面照登）
+STATE_LABELS: dict[str, str] = {
+    "trial": "試用中",
+    "valid": "有效",
+    "warning": "即將到期",
+    "grace": "已過期（寬限期）",
+    "expired": "已過期（唯讀）",
+    "missing": "沒有授權（唯讀）",
+    "invalid": "授權檔無效（唯讀）",
+}
 # 授權內容（人數、模組…）適用的狀態
 LICENSED_STATES: frozenset[str] = frozenset({"valid", "warning", "grace", "expired"})
 
@@ -341,6 +351,7 @@ def status_out(status: LicenseStatus) -> dict[str, Any]:
     p = status.payload
     return {
         "state": status.state,
+        "state_label": STATE_LABELS[status.state],
         "licensee_name": p.licensee_name if p else None,
         "licensee_tax_id": p.licensee_tax_id if p else None,
         "plan": p.plan if p else None,

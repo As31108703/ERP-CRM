@@ -158,6 +158,7 @@ sources.register_source(
     table=ORDER_TABLE,
     company_column="workspace_id",
     retain=retain_order,
+    link="/erp/sales/orders/{id}",
 )
 sources.register_source(
     f"sales.{SHIPMENT_TABLE}",
@@ -167,6 +168,7 @@ sources.register_source(
     order=45,
     table=SHIPMENT_TABLE,
     company_column="workspace_id",
+    link="/erp/sales/shipments/{id}",
 )
 sources.register_source(
     "sales.invoice_request",

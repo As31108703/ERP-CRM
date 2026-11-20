@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -276,6 +276,9 @@ def test_license_footer(lic: Env) -> None:
     body = _status(owner)
     assert body["footer"] == "授權給：好客商行（統一編號 12345675），標準方案，有效至 2027-12-31"
     assert body["state"] == "valid"
+    assert body["state_label"] == "有效"
+    # 每個狀態都有畫面用的名稱
+    assert set(state.STATE_LABELS) == set(get_args(state.StateName))
     assert (body["licensee_name"], body["licensee_tax_id"], body["plan"]) == (
         "好客商行",
         TAX_ID,
@@ -287,6 +290,12 @@ def test_license_footer(lic: Env) -> None:
     member = LaunchUser(app.app, lic.engine, "sales@example.com")
     add_member(lic.engine, member, owner.company_id or "", "sales")
     assert _status(member)["footer"] == body["footer"]
+    # 到期前的剩餘天數提示只給老闆與會計（畫面依 `remind` 顯示）
+    assert body["remind"] is True
+    assert _status(member)["remind"] is False
+    accountant = LaunchUser(app.app, lic.engine, "acc@example.com")
+    add_member(lic.engine, accountant, owner.company_id or "", "accountant")
+    assert _status(accountant)["remind"] is True
     # 只有老闆能上傳
     assert error(member.post(UPLOAD, {"text": text_})) == (403, "permission_denied")
 

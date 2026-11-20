@@ -50,6 +50,16 @@ def retained_until(when: date) -> date:
     return when - timedelta(days=1)
 
 
+def ymd(day: date) -> str:
+    """畫面上的日期（`2036/12/31`）。"""
+    return f"{day.year}/{day.month}/{day.day}"
+
+
+def retained_label(when: date) -> str:
+    """清除日 → 畫面上的「依法保留至 2036/12/31」（preflight R-31）。"""
+    return f"依法保留至 {ymd(retained_until(when))}"
+
+
 def erased_value(name: str, value: Any) -> Any:
     """一個個資值清除後的樣子：空值不動；加密欄位（名稱以 `_enc` 結尾）改成 None；
     其他字串改成刪除字樣；非字串（例如日期）不動。"""

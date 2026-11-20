@@ -2796,3 +2796,87 @@ export interface SupportSessionStarted {
   company_name: string;
   expires_at: string;
 }
+
+// --- SP6 Task 22：系統授權與診斷包、個資請求、遮罩顯示 ---------------------------------------------
+
+/** `GET /api/v1/license`（自架版）：授權狀態；文字（`message`、`footer`、`state_label`）照登後端。 */
+export interface LicenseView {
+  state: string;
+  state_label: string;
+  licensee_name: string | null;
+  licensee_tax_id: string | null;
+  plan: string | null;
+  expires_at: string | null;
+  updates_until: string | null;
+  days_left: number | null;
+  clock_skew: boolean;
+  message: string;
+  /** 每個畫面頁尾的「授權給：…」；沒有可用的授權時是 null。 */
+  footer: string | null;
+  /** 目前的人看得到到期前的剩餘天數提示（老闆與會計，後端決定）。 */
+  remind?: boolean;
+}
+
+/** `GET /api/v1/ops/diagnostics/preview`：診斷包裡每個檔案與內容摘要。 */
+export interface DiagnosticsPreview {
+  explain: string;
+  files: { name: string; summary: string }[];
+}
+
+/** 個資請求的選項（`GET /api/v1/privacy/options`，R-29：查找方式與請求種類由後端給）。 */
+export interface PrivacyOptions {
+  key_kinds: LabelOption[];
+  request_kinds: LabelOption[];
+  close_statuses: LabelOption[];
+  due_days: number;
+  explain: string;
+  stop_use_explain: string;
+  /** 匯出給當事人之後的說明（含下載代碼的期限，後端給）。 */
+  export_note?: string;
+}
+
+/** `GET /api/v1/privacy/requests` 的一筆；`days_left` 結案後是 null，逾期為負數。 */
+export interface PrivacyRequest {
+  id: number;
+  kind: string;
+  kind_label: string;
+  received_on: string;
+  due_on: string;
+  days_left: number | null;
+  status: string;
+  status_label: string;
+  result_note: string | null;
+  row_version: number;
+}
+
+export interface PrivacyRequestsView {
+  explain: string;
+  items: PrivacyRequest[];
+}
+
+/** 查找到的一筆資料（`display` 含個資，只放在元件的區域狀態）。 */
+export interface PrivacyHit {
+  source: string;
+  label: string;
+  target_table: string;
+  target_id: string;
+  display: string;
+  record_class: string;
+  doc_date: string | null;
+  /** 「更正」連到原紀錄的頁面路徑；沒有可以修改的頁面時是 null。 */
+  link: string | null;
+}
+
+export interface PrivacyRetained {
+  hit: PrivacyHit;
+  clear_after: string;
+  retained_until: string;
+  /** 「依法保留至 2036/12/31」（後端的句子）。 */
+  retained_label: string;
+}
+
+/** `POST /api/v1/privacy/lookup` 的回應。 */
+export interface PrivacyLookup {
+  hits: PrivacyHit[];
+  plan: { erase: PrivacyHit[]; restrict: PrivacyRetained[]; summary: string };
+}

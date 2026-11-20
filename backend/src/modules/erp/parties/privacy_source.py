@@ -80,5 +80,6 @@ sources.register_source(
     table=TABLE,
     id_column="party_id",
     erase=erase,
+    link="/m/crm?record={id}",
 )
 mask.register_reveal("customer_profile", TABLE, "crm:read", id_column="party_id")
