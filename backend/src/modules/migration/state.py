@@ -87,10 +87,23 @@ def opening_completed_problem() -> Problem:
     )
 
 
-def opening_completed(db: Session, company_id: uuid.UUID) -> bool:
-    """公司是否已完成開帳；沒有開帳狀態列時為 False。"""
-    row = db.get(MigSettingsRow, company_id)
+def opening_completed(db: Session, company_id: uuid.UUID, *, share_lock: bool = False) -> bool:
+    """公司是否已完成開帳；沒有開帳狀態列時為 False。`share_lock`：開帳狀態列加共享鎖
+    （成本結算與月結的前置條件用，與完成、重新開帳的 FOR UPDATE 互斥）。"""
+    if share_lock:
+        row = db.get(
+            MigSettingsRow, company_id, with_for_update={"read": True}, populate_existing=True
+        )
+    else:
+        row = db.get(MigSettingsRow, company_id)
     return row is not None and row.opening_status == COMPLETED
+
+
+def require_not_completed(ctx: CommandContext) -> None:
+    """搬遷的寫入（背景 commit）開始時：鎖住開帳狀態列再檢查，已完成開帳 409
+    `opening_completed`。與完成開帳（同一列的 FOR UPDATE）依序執行，完成後不會再寫入期初資料。"""
+    if ensure(ctx.db, ctx.require_workspace().id).opening_status == COMPLETED:
+        raise opening_completed_problem()
 
 
 def _create_settings(db: Session, company: WorkspaceRow, _now: datetime) -> None:

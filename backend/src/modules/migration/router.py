@@ -3,14 +3,17 @@
 模組 `migration` 是平台功能（沒有 ModuleSpec，不需要啟用；裁定 R-2）。
 
 - `GET /api/v1/migration/status`（`migration:read`）→ `{opening_date, opening_date_locked,
-  opening_status, completed_at, accounting_enabled, steps, row_version}`：
+  opening_status, completed_at, accounting_enabled, steps, row_version, opening_version}`：
   - `row_version` 是開帳日設定（`erp_company_setting`）的紀錄版本，`migration.set_opening_date`
-    的 `If-Match-Record` 用它；
+    的 `If-Match-Record` 用它；`opening_version` 是開帳狀態（`mig_settings`）的版本，完成開帳與
+    重新開帳的 `If-Match-Record` 用它；
   - `steps` 依精靈順序 `[{key, label, order, status, batches: [{id, status, rows, committed_at,
     voided}], skipped}]`，`status` 是 `todo`｜`done`（有寫入完成的批次）｜`skipped`（使用者略過）｜
     `locked`（這一步要的模組沒有啟用：會計步驟要會計模組、會員要門市模組）。
     `batches` 是這一步還沒過期的匯入批次（`rows` 是沒有略過的列數，`voided` 是批次建立的
-    期初資料已經作廢重匯）；確認的批次全部作廢時，這一步回到 `todo`。
+    期初資料已經作廢重匯：批次記下作廢，或它建立的期初開帳單都已作廢）；確認的批次全部作廢時，
+    這一步回到 `todo`。最後兩步 `reconcile`（核對：`reconciliation` 沒有 `blockers` 或已完成
+    開帳時 `done`）與 `complete`（完成開帳）不是搬遷種類，狀態由開帳核對與開帳狀態推得。
 - `GET /api/v1/migration/templates/{kind}.xlsx`（`migration:read`）：範本下載，檔名
   「{種類名稱}範本.xlsx」；不是搬遷種類 404 `migration_kind_missing`。
 - `POST /api/v1/migration/opening-date {opening_date}`（`migration.set_opening_date`，
@@ -24,6 +27,16 @@
   （`opening_stock.void_batch`）；批次結果記下 `voided_at`、`voided_docs`。已完成開帳 409
   `opening_completed`；開帳傳票已過帳 409 `opening_posted`（先到期初餘額沖回開帳傳票）；
   批次不存在 404 `import_batch_missing`。
+- `GET /api/v1/migration/reconciliation`（`migration:read`）：開帳核對
+  （`completion.reconciliation`）。
+- `POST /api/v1/migration/post-opening {suspense?}`（`migration.post_opening`，
+  `migration:finance`）：過帳開帳傳票（子專案 3 的 `accounting.opening.post`，不平衡 422
+  `opening_unbalanced`）。
+- `POST /api/v1/migration/complete {}`（`migration.complete`，`migration:complete`，要
+  `If-Match-Record` = `opening_version`）：還有 `blockers` 時 409 `opening_not_ready`
+  （`detail.reasons`）。
+- `POST /api/v1/migration/reopen {reason}`（`migration.reopen`，`migration:complete`，要
+  `If-Match-Record`）：開帳月已結帳或已結算成本 409 `reopen_blocked`（`detail.links`）。
 
 搬遷種類的問題說明由框架的批次輸出帶出（`rows[].message`；裁定 R-15），這裡不另給訊息清單。
 """
@@ -40,14 +53,14 @@ from sqlmodel import Session, col
 from src.core.problem import Problem, ensure
 from src.modules.erp.common import docs, settings
 from src.modules.erp.common.settings_router import parse_opening_date
-from src.modules.migration import fields, opening_stock, state, templates
+from src.modules.migration import completion, fields, opening_stock, state, templates
 from src.modules.migration import master as _master  # noqa: F401  （登記主檔的搬遷種類）
 from src.modules.migration import open_items as _open_items  # noqa: F401  （期初應收應付）
 from src.platform import commands, permissions
 from src.platform.commands import Command
 from src.platform.context import CommandContext
 from src.platform.fileimport.entity import ImpBatchRow, ImpRowRow
-from src.platform.fileimport.service import COMMITTED, COMMITTING, RETENTION
+from src.platform.fileimport.service import COMMITTED
 from src.platform.pipeline import (
     CommandPipeline,
     MutationResponse,
@@ -74,6 +87,11 @@ commands.register_production(
         "transition",
         label="作廢搬遷的期初庫存",
     ),
+    Command(
+        completion.POST_OPENING, "migration:finance", "transition", label="過帳開帳傳票（搬遷）"
+    ),
+    Command(completion.COMPLETE, "migration:complete", "transition", label="完成開帳"),
+    Command(completion.REOPEN, "migration:complete", "transition", label="重新開帳"),
 )
 
 router = APIRouter(prefix="/api/v1/migration")
@@ -82,27 +100,9 @@ TODO = "todo"
 DONE = "done"
 SKIPPED = "skipped"
 LOCKED = "locked"
-
-
-def _live(batch: ImpBatchRow, now: datetime) -> bool:
-    """與框架相同的過期規則：未確認的批次上傳 7 天後視同不存在。"""
-    return batch.status in (COMMITTED, COMMITTING) or batch.created_at + RETENTION > now
-
-
-def _batches(db: Session, company_id: uuid.UUID, now: datetime) -> dict[str, list[ImpBatchRow]]:
-    rows = db.execute(
-        select(ImpBatchRow)
-        .where(
-            col(ImpBatchRow.company_id) == company_id,
-            col(ImpBatchRow.kind).in_(list(fields.KINDS)),
-        )
-        .order_by(col(ImpBatchRow.created_at), col(ImpBatchRow.id))
-    ).scalars()
-    out: dict[str, list[ImpBatchRow]] = {}
-    for batch in rows:
-        if _live(batch, now):
-            out.setdefault(batch.kind, []).append(batch)
-    return out
+# 精靈最後兩步的 key（不是搬遷種類）
+RECONCILE = "reconcile"
+COMPLETE = "complete"
 
 
 def _row_counts(db: Session, batch_ids: list[uuid.UUID]) -> dict[uuid.UUID, int]:
@@ -117,16 +117,42 @@ def _row_counts(db: Session, batch_ids: list[uuid.UUID]) -> dict[uuid.UUID, int]
 
 
 def _step_status(
-    kdef: fields.KindDef, modules: list[str], batches: list[ImpBatchRow], skipped: list[str]
+    kdef: fields.KindDef,
+    modules: list[str],
+    batches: list[ImpBatchRow],
+    skipped: list[str],
+    voided: set[uuid.UUID],
 ) -> str:
     if kdef.requires_module is not None and kdef.requires_module not in modules:
         return LOCKED
     # 已作廢的批次（作廢重匯的期初庫存）不算完成：全部作廢時這一步回到 todo
-    if any(b.status == COMMITTED and not opening_stock.voided(b) for b in batches):
+    if any(b.status == COMMITTED and b.id not in voided for b in batches):
         return DONE
     if kdef.kind in skipped:
         return SKIPPED
     return TODO
+
+
+def _final_steps(
+    db: Session, company_id: uuid.UUID, now: datetime, opening_status: str
+) -> list[dict[str, Any]]:
+    """精靈最後兩步：核對（`reconciliation` 沒有 `blockers`）與完成開帳（`opening_status`）。"""
+    completed = opening_status == state.COMPLETED
+    ready = completed or not completion.reconciliation(db, company_id, now)["blockers"]
+    return [
+        {
+            "key": key,
+            "label": label,
+            "order": order,
+            "status": DONE if done else TODO,
+            "batches": [],
+            "skipped": False,
+        }
+        for key, label, order, done in (
+            (RECONCILE, "核對", "9", ready),
+            (COMPLETE, "完成開帳", "10", completed),
+        )
+    ]
 
 
 def status_out(ctx: CommandContext) -> dict[str, Any]:
@@ -137,8 +163,10 @@ def status_out(ctx: CommandContext) -> dict[str, Any]:
         raise RuntimeError("公司沒有正式版設定（erp_company_setting）")
     mig = state.read(db, company.id)
     skipped = list(mig.skipped) if mig is not None else []
-    by_kind = _batches(db, company.id, ctx.now)
-    counts = _row_counts(db, [b.id for batches in by_kind.values() for b in batches])
+    by_kind = completion.live_batches(db, company.id, ctx.now)
+    every = [b for batches in by_kind.values() for b in batches]
+    counts = _row_counts(db, [b.id for b in every])
+    voided = opening_stock.voided_batches(db, company.id, every)
     steps = []
     for kdef in fields.KINDS.values():
         batches = by_kind.get(kdef.kind, [])
@@ -147,28 +175,32 @@ def status_out(ctx: CommandContext) -> dict[str, Any]:
                 "key": kdef.kind,
                 "label": kdef.label,
                 "order": kdef.order,
-                "status": _step_status(kdef, company.modules, batches, skipped),
+                "status": _step_status(kdef, company.modules, batches, skipped, voided),
                 "batches": [
                     {
                         "id": str(b.id),
                         "status": b.status,
                         "rows": counts.get(b.id, 0),
                         "committed_at": b.committed_at.isoformat() if b.committed_at else None,
-                        "voided": opening_stock.voided(b),
+                        "voided": b.id in voided,
                     }
                     for b in batches
                 ],
                 "skipped": kdef.kind in skipped,
             }
         )
+    opening_status = mig.opening_status if mig is not None else state.NOT_STARTED
+    steps += _final_steps(db, company.id, ctx.now, opening_status)
     return {
         "opening_date": setting.opening_date.isoformat(),
         "opening_date_locked": docs.has_posted_docs(db, company.id),
-        "opening_status": mig.opening_status if mig is not None else state.NOT_STARTED,
+        "opening_status": opening_status,
         "completed_at": mig.completed_at.isoformat() if mig and mig.completed_at else None,
         "accounting_enabled": "accounting" in company.modules,
         "steps": steps,
         "row_version": setting.row_version,
+        # 完成與重新開帳的 If-Match-Record（開帳狀態 `mig_settings` 的版本）
+        "opening_version": mig.row_version if mig is not None else 1,
     }
 
 
@@ -273,3 +305,48 @@ def void_opening_batch(
         handler=opening_stock.void_batch,
         module=None,
     )
+
+
+@router.get("/reconciliation")
+def read_reconciliation(ctx: CommandContext = Depends(company_read(READ))) -> dict[str, Any]:
+    return completion.reconciliation(ctx.db, ctx.require_workspace().id, ctx.now)
+
+
+@router.post("/post-opening")
+def post_opening(
+    request: Request,
+    raw: bytes = Depends(raw_body),
+    pipeline: CommandPipeline = Depends(get_pipeline),
+) -> MutationResponse:
+    return pipeline.mutate(
+        request, raw, action=completion.POST_OPENING, handler=completion.post_opening, module=None
+    )
+
+
+@router.post("/complete")
+def complete(
+    request: Request,
+    raw: bytes = Depends(raw_body),
+    pipeline: CommandPipeline = Depends(get_pipeline),
+) -> MutationResponse:
+    header = request.headers.get(RECORD_VERSION_HEADER)
+
+    def handler(ctx: CommandContext, body: dict[str, Any]) -> str:
+        ensure(not body, 422, "payload_invalid", "參數不符")
+        return completion.complete(ctx, parse_record_version(header))
+
+    return pipeline.mutate(request, raw, action=completion.COMPLETE, handler=handler, module=None)
+
+
+@router.post("/reopen")
+def reopen(
+    request: Request,
+    raw: bytes = Depends(raw_body),
+    pipeline: CommandPipeline = Depends(get_pipeline),
+) -> MutationResponse:
+    header = request.headers.get(RECORD_VERSION_HEADER)
+
+    def handler(ctx: CommandContext, body: dict[str, Any]) -> str:
+        return completion.reopen(ctx, body, parse_record_version(header))
+
+    return pipeline.mutate(request, raw, action=completion.REOPEN, handler=handler, module=None)

@@ -36,8 +36,8 @@ from datetime import date
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
-from sqlmodel import col
+from sqlalchemy import func, select
+from sqlmodel import Session, col
 
 from src.core.money import INT_MAX
 from src.core.problem import Problem
@@ -341,8 +341,7 @@ def _commit(ctx: CommandContext, batch: ImpBatchRow, rows: list[ImpRowRow]) -> C
     k = fileimport.get_kind(KIND)
     assert k is not None
     company_id = ctx.require_workspace().id
-    if state.opening_completed(ctx.db, company_id):
-        raise state.opening_completed_problem()
+    state.require_not_completed(ctx)
     typed = [(r.row_no, fileimport.typed_values(k, r.values)) for r in rows]
     for row_no, v in typed:
         if kinds.is_total_row(KIND, v):
@@ -428,8 +427,30 @@ def void_batch(ctx: CommandContext, body: dict[str, Any]) -> str:
 
 
 def voided(batch: ImpBatchRow) -> bool:
-    """批次建立的期初資料是否已經作廢（`void_batch` 記在批次結果）。"""
+    """批次結果記下的作廢（`void_batch`）。精靈的狀態用 `voided_batches`（另看單據本身）。"""
     return bool((batch.result or {}).get(VOIDED_AT))
+
+
+def voided_batches(
+    db: Session, company_id: uuid.UUID, batches: list[ImpBatchRow]
+) -> set[uuid.UUID]:
+    """已作廢的期初庫存批次：批次結果記下作廢，或批次建立的期初開帳單全部已作廢（使用者在
+    期初開帳頁逐張作廢的也算）。"""
+    ids = [b.id for b in batches if b.kind == KIND and b.status == fileimport_service.COMMITTED]
+    out = {b.id for b in batches if b.id in ids and voided(b)}
+    if not ids:
+        return out
+    rows = db.execute(
+        select(OpeningRow.source_id)
+        .where(
+            col(OpeningRow.workspace_id) == company_id,
+            col(OpeningRow.source_kind) == SOURCE_KIND,
+            col(OpeningRow.source_id).in_(ids),
+        )
+        .group_by(col(OpeningRow.source_id))
+        .having(func.bool_and(col(OpeningRow.status) == docs.VOIDED))
+    ).scalars()
+    return out | {r for r in rows if r is not None}
 
 
 kinds.register(KIND, precheck=_precheck, commit=_commit, params=upload_params)

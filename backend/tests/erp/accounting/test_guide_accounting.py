@@ -40,6 +40,7 @@ def test_setup_steps_with_accounting(acc_owner: AccUser):
     assert _setup_ids(guide) == [
         "workspace",
         "company-profile",
+        "migration",
         "invite",
         "customer",
         "item",
@@ -85,7 +86,7 @@ def test_setup_steps_with_accounting(acc_owner: AccUser):
     assert res.status_code == 200, res.text
     guide = _guide(acc_owner)
     assert guide["stage"] == "choose"
-    assert (guide["setup_done"], guide["setup_total"]) == (8, 8)
+    assert (guide["setup_done"], guide["setup_total"]) == (9, 9)
     res = acc_owner.post(f"{OPENING}/reverse", {"reason": "金額填錯"})
     assert res.status_code == 200, res.text
     assert _guide(acc_owner)["current"] == "acc_opening"

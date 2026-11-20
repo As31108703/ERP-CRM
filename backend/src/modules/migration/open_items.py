@@ -55,18 +55,18 @@ def _slash(day: date) -> str:
     return day.strftime("%Y/%m/%d")
 
 
-def _not_available() -> Problem:
+def not_available() -> Problem:
     return Problem(409, "not_available_in_production", "會計模組完成後開放")
 
 
-def _upload_params(kdef: fields.KindDef) -> kinds.Params:
+def finance_params(kdef: fields.KindDef) -> kinds.Params:
     base = kinds.params_for(kdef)
 
     def check(ctx: CommandContext, body: dict[str, Any]) -> dict[str, Any]:
         out = base(ctx, body)
         company = ctx.require_workspace()
         if ACCOUNTING not in company.modules:
-            raise _not_available()
+            raise not_available()
         if state.opening_completed(ctx.db, company.id):
             raise state.opening_completed_problem()
         return out
@@ -180,8 +180,7 @@ def _commit(side: str, collection: str, kind: str) -> Callable[..., CommitResult
         k = fileimport.get_kind(kind)
         assert k is not None
         company_id = ctx.require_workspace().id
-        if state.opening_completed(ctx.db, company_id):
-            raise state.opening_completed_problem()
+        state.require_not_completed(ctx)
         typed = [(r.row_no, fileimport.typed_values(k, r.values)) for r in rows]
         for row_no, v in typed:
             if kinds.is_total_row(kind, v):
@@ -220,5 +219,5 @@ for _kdef, _side, _collection in (
         _kdef.kind,
         precheck=_precheck(_side, _collection, _kdef),
         commit=_commit(_side, _collection, _kdef.kind),
-        params=_upload_params(_kdef),
+        params=finance_params(_kdef),
     )

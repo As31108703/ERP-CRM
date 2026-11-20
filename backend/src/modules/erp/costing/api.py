@@ -4,6 +4,7 @@
   其他 `open`。
 - `close_preconditions.register(name, fn, *, code=None)`：結算前置條件，`fn(db, company_id, yyyymm)`
   回傳不通過的原因（空清單表示通過）；檢查頁以 `{code, message}` 列出（`code` 預設為 `name`）。
+  `in_close_command(db)`：是否在結算命令內執行（要加鎖的條件只在命令內加鎖）。
   內建 `prior_closed`（代碼 `prior_month_open`，「上個月份尚未結算」）與 `no_negative_stock`。
 - `closed_payload(db, company_id, yyyymm)`：已結算月份的 `cost.period_closed` payload（金額是分，
   含 `ending_inventory`、`wip_ending_minor`）；沒有結算時 None。給會計月結的數字檢查。
@@ -114,6 +115,15 @@ class Preconditions:
 
 
 close_preconditions = Preconditions()
+
+# 結算命令執行前置條件時在 `db.info` 標記（檢查頁等讀取不標記）：需要與其他命令依序執行的條件
+# （例如搬遷的「開帳月要完成開帳」）只在命令內加鎖，讀取頁不會等背景寫入的列鎖
+CLOSE_COMMAND_KEY = "costing.close_command"
+
+
+def in_close_command(db: Session) -> bool:
+    return bool(db.info.get(CLOSE_COMMAND_KEY))
+
 
 PRIOR_CLOSED = "prior_closed"
 NO_NEGATIVE_STOCK = "no_negative_stock"
