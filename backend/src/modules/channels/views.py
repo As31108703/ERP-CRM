@@ -30,7 +30,7 @@ from sqlalchemy import func, select, tuple_
 
 from src.core import clock
 from src.core.problem import Problem, ensure
-from src.modules.channels import ingest, sync
+from src.modules.channels import ingest, privacy_source, sync
 from src.modules.channels.adapters.base import find_adapter
 from src.modules.channels.attention import actions as attention_actions
 from src.modules.channels.attention import explain
@@ -43,6 +43,7 @@ from src.modules.einvoice.platforms import platform_name
 from src.modules.erp.sales import api as sales_api
 from src.modules.erp.sales.channel_entity import ChannelAccountRow
 from src.modules.erp.sales.entity import SalesOrderRow
+from src.modules.privacy import mask
 from src.platform import permissions
 from src.platform.context import CommandContext
 from src.platform.events import BusinessEventRow
@@ -331,12 +332,21 @@ def order_detail(ctx: CommandContext, channel_order_id: object) -> dict[str, Any
     shortages = accepted_shortages(ctx.db, row.workspace_id, {row.id}).get(row.id)
     out = _summary(row, account, doc_no, shortages)
     full = permissions.has(ctx.roles, FULL_PII)
+    if mask.is_restricted(ctx, row.__tablename__, row.id):
+        # 停止利用而依法保留（子專案 6 Task 20）：沒有老闆、會計、記帳士角色時買方個資為 null
+        unified = privacy_source.restricted_unified(row.unified)
+        out[mask.RESTRICTED_KEY] = True
+    elif not full:
+        unified = masked_unified(row.unified)
+    else:
+        # 有 `channels:write` 的角色（老闆、業務、倉管）要依收件人出貨：這是工作輸出，不遮罩
+        unified = row.unified
     out.update(
         {
             "status_raw": row.status_raw,
             "attention_params": row.attention_params or {},
             "covered_hint": covered_hint(row, account),
-            "unified": row.unified if full else masked_unified(row.unified),
+            "unified": unified,
             "timeline": _timeline(ctx, row),
             "row_version": row.row_version,
         }

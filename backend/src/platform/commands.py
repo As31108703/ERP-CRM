@@ -29,7 +29,8 @@ from src.config.settings import Settings
 from src.core.problem import Problem
 from src.platform import permissions, registry
 
-Kind = Literal["create", "update", "transition", "delete", "preference", "system"]
+# `pii_erase`：停止利用並遮蔽當事人的個資（子專案 6 Task 20，`privacy.erase_subject`）
+Kind = Literal["create", "update", "transition", "delete", "preference", "system", "pii_erase"]
 
 PLATFORM_PERMISSIONS = frozenset(
     {

@@ -47,6 +47,14 @@ def request_id(scope: Scope) -> str | None:
     return info.get("request_id") if isinstance(info, dict) else None
 
 
+def identity(scope: Scope) -> tuple[str | None, str | None]:
+    """這個請求記下的（公司 id, 帳號 id）；不在 `RequestLogMiddleware` 底下時都是 None。"""
+    info = scope.get(_SCOPE_KEY)
+    if not isinstance(info, dict):
+        return None, None
+    return info.get("company_id"), info.get("account_id")
+
+
 def route_template(scope: Scope, root_path: str) -> str:
     """比對到的路由樣板；子應用（`app.mount`）的路由加上掛載的前綴。沒有比對到時為 `unmatched`。"""
     route = scope.get("route")

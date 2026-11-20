@@ -7,14 +7,17 @@
 - 客戶交易資料（模組 `crm`）：`GET|PATCH /api/v1/crm/customers/{id}/profile`
   （`If-Match-Record` 是交易資料的 `row_version`）、
   `GET /api/v1/crm/customers/duplicates?email=&phone=`
+- 客戶清單匯出（模組 `crm`）：`GET /api/v1/crm/customers/export`（CSV，含個資，匯出稽核）
 """
 
 from typing import Any
 
 from fastapi import APIRouter, Depends
+from fastapi.responses import Response
 
 from src.modules.erp.common import master
 from src.modules.erp.parties import service
+from src.modules.privacy import listexport
 from src.platform import commands
 from src.platform.commands import Command
 from src.platform.context import CommandContext
@@ -116,6 +119,15 @@ def list_customers(
     return service.list_customers(
         ctx, q=q, include_archived=include_archived, cursor=cursor, limit=limit
     )
+
+
+@router.get("/crm/customers/export", dependencies=[CrmGate])
+def export_customers(ctx: CommandContext = Depends(company_read("crm:read"))) -> Response:
+    """客戶清單 CSV（未封存的客戶與交易資料；業務、倉管的電話與地址是遮罩值）。下載寫匯出稽核
+    （子專案 6 Task 20）。"""
+    master.require_module(ctx, CRM)
+    header, rows = service.customer_export_rows(ctx, listexport.LIST_EXPORT_MAX)
+    return listexport.csv_response("客戶.csv", header, rows, personal=True)
 
 
 @router.get("/crm/customers/duplicates", dependencies=[CrmGate])

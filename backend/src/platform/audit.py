@@ -145,6 +145,16 @@ def register_table(
         _TABLES[table] = TableSpec(tuple(fields), personal)
 
 
+def personal_columns(table: str, row: Any = None) -> frozenset[str]:
+    """資料表登記的個資欄位（`register_table(..., personal=…)`；依資料列決定的以 `row` 計算，
+    沒有給 `row` 時以空的資料列計算）。沒有登記的資料表為空集合。個資保護（遮罩、匯出、
+    停止利用並遮蔽，子專案 6 Task 20）以這份宣告為準，不另外維護欄位清單。"""
+    spec = _TABLES.get(table)
+    if spec is None:
+        return frozenset()
+    return spec.personal(row)
+
+
 def _spec_of(obj: Any) -> TableSpec | None:
     table = getattr(type(obj), "__tablename__", None)
     return _TABLES.get(table) if isinstance(table, str) else None
@@ -198,13 +208,17 @@ def note(
     target_kind: str | None = _UNSET,
     target_id: str | None = _UNSET,
     changes: dict | None = _UNSET,
+    event: str = _UNSET,
 ) -> None:
-    """handler 明確指定這個命令的稽核目標與變動（取代通用的推得方式）。"""
+    """handler 明確指定這個命令的稽核目標與變動（取代通用的推得方式）。`event` 改寫稽核的
+    事件名稱（預設是命令的 action；例如 `pii.reveal` 記成 `pii.revealed`），不是命令的事件
+    要以 `register_event` 登記說明。"""
     current: dict[str, Any] = ctx.db.info.setdefault(_NOTE_KEY, {})
     for key, value in (
         ("target_kind", target_kind),
         ("target_id", target_id),
         ("changes", changes),
+        ("event", event),
     ):
         if value is not _UNSET:
             current[key] = value
@@ -385,4 +399,4 @@ def command(ctx: Any, action: str, result: str | None) -> None:
     target_kind = noted.get("target_kind", action.split(".", 1)[0])
     target_id = noted["target_id"] if "target_id" in noted else _target_id(result)
     changes = noted["changes"] if "changes" in noted else _tracked_changes(db, target_id)
-    record(ctx, action, target_kind, target_id, changes)
+    record(ctx, noted.get("event", action), target_kind, target_id, changes)

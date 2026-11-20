@@ -8,7 +8,10 @@
   （`module_exempt`：略過模組閘、可以在已封存的公司執行，公司列鎖、history 與稽核照舊）：
   把 `unified` 與它所有修訂的買方、收件人改成 `privacy.mask_person`（姓名留第一個字加
   「○○」、電話只留末三碼、Email 與地址清空、超商門市保留），買家備註與發票載具號碼清空，
-  寫 `pii_masked_at`。不能還原；只動平台訂單自己的內容，銷售訂單、出貨單、發票與傳票
+  寫 `pii_masked_at`。從未結案的訂單（例如一直停在待付款）在建立 365 天後也照樣遮蔽
+  （子專案 6 Task 20，preflight R-47）：結案的候選掃完後，再依 `(created_at, id)` 由舊到新掃
+  建立超過 365 天、還沒遮蔽的訂單（不論狀態；`channel_order_pii_open_idx`），同一次排程的名額內。
+  不能還原；只動平台訂單自己的內容，銷售訂單、出貨單、發票與傳票
   （帳務與法定紀錄）一律不動。`raw_digest` 不變：平台之後再送同樣的內容只是 `unchanged`，
   不會把個資寫回來；內容真的改變而重新採用時，`ingest` 會清除 `pii_masked_at`，等結案
   180 天後再遮蔽一次。
@@ -48,6 +51,8 @@ BLOBS_KIND = "channels.purge_blobs"
 SWEEP_KIND = "channels.import_sweep"
 MASK = "channel_order.mask_pii"
 PII_AFTER = timedelta(days=180)
+# 從未結案的訂單：建立這麼久之後照樣遮蔽（preflight R-47）
+OPEN_PII_AFTER = timedelta(days=365)
 CLOSED = ("completed", "cancelled", "delivered")
 # 一次排程最多遮蔽幾張（其餘下一天繼續）
 PII_MAX = 5000
@@ -76,14 +81,18 @@ __all__ = ["mask_person", "masked_for_storage", "purge_blobs", "purge_pii", "swe
 # --- 個資遮蔽 -------------------------------------------------------------------------------
 
 
-def _expired(row: ChannelOrderRow, cutoff: datetime) -> bool:
-    return row.pii_masked_at is None and row.status in CLOSED and row.updated_at < cutoff
+def _expired(row: ChannelOrderRow, cutoff: datetime, open_cutoff: datetime) -> bool:
+    if row.pii_masked_at is not None:
+        return False
+    if row.status in CLOSED and row.updated_at < cutoff:
+        return True
+    return row.created_at < open_cutoff
 
 
 def mask_handler(channel_order_id: uuid.UUID, cutoff: datetime) -> Any:
     def handler(ctx: CommandContext, _payload: dict[str, Any]) -> str:
         row = load_order(ctx, channel_order_id, lock=True)
-        if not _expired(row, cutoff):
+        if not _expired(row, cutoff, ctx.now - OPEN_PII_AFTER):
             # 排程讀到之後狀態又改變（例如退貨）或已經遮蔽過：不動
             return str(row.id)
         row.unified = masked_for_storage(row.unified)
@@ -174,13 +183,14 @@ def _candidates(
 
 
 def purge_pii(job: jobs.JobContext) -> int:
-    """遮蔽結案超過 180 天的平台訂單，回傳遮蔽的張數。
+    """遮蔽結案超過 180 天、或建立超過 365 天的平台訂單，回傳遮蔽的張數。
 
     候選以 `(updated_at, id)` 的 keyset 分頁，從上一次停下的位置（`channel_pii_cursor`）之後
     繼續，到尾端再從頭補到起點為止；每次最多試 `PII_MAX` 張。遮蔽失敗的訂單（任何例外）只記公司
     id 與錯誤種類，下一輪再試，不會一直佔住前段的名額，讓其他公司排不到。"""
     now = clock.utcnow()
     cutoff = now - PII_AFTER
+    open_cutoff = now - OPEN_PII_AFTER
     start = _load_cursor(job)
     position = start
     # 從起點之後掃到尾端，再從頭掃到起點（含）；沒有起點時只掃一遍
@@ -202,30 +212,79 @@ def purge_pii(job: jobs.JobContext) -> int:
                 break
             attempted += 1
             position = (updated_at, order_id)
-            try:
-                job.run_system(
-                    company_id=company_id,
-                    action=MASK,
-                    handler=mask_handler(order_id, cutoff),
-                    payload={"channel_order_id": str(order_id)},
-                    key=f"mask_pii:{order_id}",
-                )
-            except Problem as exc:
-                # 只記公司 id 與錯誤碼；這一張下一輪再試，不影響其他訂單
-                logger.info("channels purge_pii: company {} skipped ({})", company_id, exc.code)
-                continue
-            except Exception as exc:
-                # 資料庫拒絕（例如修訂紀錄的遮蔽檢查）或程式錯誤：只記公司 id 與例外種類，
-                # 不記訊息（可能帶著訂單內容）；不讓一張壞資料擋住所有公司的遮蔽
-                logger.warning(
-                    "channels purge_pii: company {} failed ({})", company_id, type(exc).__name__
-                )
-                continue
-            done += 1
-            if done % 100 == 0:
-                job.extend_lease()
+            if _mask_one(job, company_id, order_id, cutoff):
+                done += 1
+                if done % 100 == 0:
+                    job.extend_lease()
         _save_cursor(job, position)
     _save_cursor(job, position)
+    return done + _purge_open(job, cutoff, open_cutoff, PII_MAX - attempted)
+
+
+def _mask_one(
+    job: jobs.JobContext, company_id: uuid.UUID, order_id: uuid.UUID, cutoff: datetime
+) -> bool:
+    try:
+        job.run_system(
+            company_id=company_id,
+            action=MASK,
+            handler=mask_handler(order_id, cutoff),
+            payload={"channel_order_id": str(order_id)},
+            key=f"mask_pii:{order_id}",
+        )
+    except Problem as exc:
+        # 只記公司 id 與錯誤碼；這一張下一輪再試，不影響其他訂單
+        logger.info("channels purge_pii: company {} skipped ({})", company_id, exc.code)
+        return False
+    except Exception as exc:
+        # 資料庫拒絕（例如修訂紀錄的遮蔽檢查）或程式錯誤：只記公司 id 與例外種類，
+        # 不記訊息（可能帶著訂單內容）；不讓一張壞資料擋住所有公司的遮蔽
+        logger.warning("channels purge_pii: company {} failed ({})", company_id, type(exc).__name__)
+        return False
+    return True
+
+
+def _open_candidates(
+    job: jobs.JobContext,
+    open_cutoff: datetime,
+    after: tuple[datetime, uuid.UUID] | None,
+    limit: int,
+) -> list[Any]:
+    """建立超過 365 天、還沒遮蔽的訂單（不論狀態），依 `(created_at, id)` 由舊到新。"""
+    key = tuple_(ChannelOrderRow.created_at, ChannelOrderRow.id)
+    stmt = select(
+        ChannelOrderRow.workspace_id, ChannelOrderRow.id, ChannelOrderRow.created_at
+    ).where(
+        ChannelOrderRow.pii_masked_at.is_(None),  # type: ignore[union-attr]
+        ChannelOrderRow.created_at < open_cutoff,  # type: ignore[operator]
+    )
+    if after is not None:
+        stmt = stmt.where(key > tuple_(*after))
+    stmt = stmt.order_by(ChannelOrderRow.created_at, ChannelOrderRow.id).limit(limit)  # type: ignore[arg-type]
+    with Session(job.engine) as db:
+        rows = list(db.execute(stmt).all())
+        db.rollback()
+    return rows
+
+
+def _purge_open(job: jobs.JobContext, cutoff: datetime, open_cutoff: datetime, budget: int) -> int:
+    """從未結案（或結案不到 180 天）、但建立超過 365 天的訂單（preflight R-47）。這一輪內由舊到新
+    往後掃，遮蔽失敗的訂單不會擋住後面的。"""
+    done = attempted = 0
+    after: tuple[datetime, uuid.UUID] | None = None
+    while attempted < budget and not job.lease_lost:
+        page = _open_candidates(job, open_cutoff, after, min(PII_PAGE, budget - attempted))
+        if not page:
+            break
+        for company_id, order_id, created_at in page:
+            if job.lease_lost:
+                break
+            attempted += 1
+            after = (created_at, order_id)
+            if _mask_one(job, company_id, order_id, cutoff):
+                done += 1
+                if done % 100 == 0:
+                    job.extend_lease()
     return done
 
 

@@ -39,10 +39,10 @@ ROLE_LABELS: dict[str, str] = {
 ROLE_HINTS: dict[str, str] = {
     OWNER: "什麼都能做，包括管理成員、電子發票設定、通路與物流設定、API 金鑰、"
     "重開已結帳的月份與年度、從舊系統搬資料、方案與帳單、完整資料匯出、支援授權、"
-    "系統授權與診斷包",
+    "系統授權與診斷包、個資請求",
     ACCOUNTANT: "記帳、收付款與對帳、月結與年結、營業稅申報與成本結算，"
     "開立、作廢與折讓電子發票、登錄外部發票，也管客戶、銷貨、進貨與記帳事務所委任，"
-    "查看通路與物流，從舊系統搬資料",
+    "查看通路與物流，從舊系統搬資料、個資請求",
     SALES: "管理客戶與聯絡人、開銷貨單與零售、手動開立發票，上傳平台報表、出貨與單號，"
     "看得到客戶欠款",
     WAREHOUSE: "進貨、管理庫存與生產工單，上傳平台報表、出貨與單號，看得到電子發票，匯入期初庫存",
@@ -134,6 +134,8 @@ _TABLE: dict[str, set[str]] = {
     "support:grant": _granted(OWNER),
     # 子專案 6 §5.4：自架版的系統授權（上傳授權檔，只有老闆）
     "license:manage": _granted(OWNER),
+    # 子專案 6 §5.7：當事人的個資請求（查找、匯出、停止利用並遮蔽）
+    "privacy:manage": _granted(OWNER, ACCOUNTANT),
 }
 
 ROLE_PERMISSIONS: dict[str, frozenset[str]] = {

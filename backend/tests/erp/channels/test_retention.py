@@ -502,6 +502,47 @@ def _age_all(user: ChnUser, days: int) -> None:
     )
 
 
+def test_purge_pii_open_order_after_365_days(shop: ChnUser):
+    """從未結案的訂單在建立 365 天後也遮蔽（子專案 6 Task 20，preflight R-47）；狀態不變。"""
+    extra = {
+        "note": "請在晚上送達",
+        "invoice_hint": {"carrier_type": "3J0002", "carrier_id": "/ABC1234"},
+        "buyer": {"email": "buyer@example.com"},
+    }
+    old = shop.unified(
+        source={"external_order_id": "ORD-OPEN-OLD"}, status="pending_payment", **extra
+    )
+    young = shop.unified(
+        source={"external_order_id": "ORD-OPEN-NEW"}, status="pending_payment", **extra
+    )
+    shop.ingest(old)
+    shop.ingest(young)
+    _age(
+        shop.engine,
+        "UPDATE channel_order SET created_at = now() - interval '366 days' "
+        "WHERE external_order_id = 'ORD-OPEN-OLD'",
+    )
+    _age(
+        shop.engine,
+        "UPDATE channel_order SET created_at = now() - interval '364 days' "
+        "WHERE external_order_id = 'ORD-OPEN-NEW'",
+    )
+
+    _run(shop, retention.PII_KIND)
+
+    [masked] = shop.rows("SELECT * FROM channel_order WHERE external_order_id = 'ORD-OPEN-OLD'")
+    assert masked["pii_masked_at"] is not None
+    assert masked["status"] == "pending_payment"
+    _assert_masked(masked["unified"])
+    for revision in _revisions(shop, str(masked["id"])):
+        _assert_masked(revision)
+    [kept] = shop.rows(
+        "SELECT unified, pii_masked_at FROM channel_order WHERE external_order_id = 'ORD-OPEN-NEW'"
+    )
+    assert kept["pii_masked_at"] is None
+    assert kept["unified"]["recipient"]["name"] == "王小明"
+
+
 def test_purge_pii_runs_with_module_off(shop: ChnUser):
     """保存期限的義務：公司關閉通路模組也照樣遮蔽並留稽核（審查 I-1）。"""
     order = _closed_order(shop, "ORD-OFF")

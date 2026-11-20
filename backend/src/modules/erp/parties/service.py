@@ -25,6 +25,7 @@ from src.modules.erp.common.sequence import next_code
 from src.modules.erp.inventory.codes import normalize_code
 from src.modules.erp.inventory.entity import WarehouseRow
 from src.modules.erp.parties.entity import BankAccountRow, ProfileRow
+from src.modules.privacy import mask
 from src.platform import audit
 from src.platform.context import CommandContext
 
@@ -353,6 +354,8 @@ def update_customer_profile(
         raise profile_missing()
     if profile.row_version != version:
         raise master.stale(profile.row_version)
+    # 業務、倉管看到的是遮罩值（子專案 6 Task 20）：原樣存回時不改
+    body = mask.keep_unmasked(body, ProfileRow.__tablename__, profile)
     fields = parse_profile(ctx, "customers", body, customer.id)
     before = _view(ctx, None, profile)
     banks = fields.pop("bank_accounts", None)
@@ -374,7 +377,7 @@ def read_customer_profile(ctx: CommandContext, customer_id: str) -> dict[str, An
     profile = find_profile(ctx.db, customer.workspace_id, customer.id)
     if profile is None:
         raise profile_missing()
-    return profile_out(ctx, profile)
+    return mask.mask_personal(ctx, ProfileRow.__tablename__, profile_out(ctx, profile))
 
 
 # --- 可能重複 ---------------------------------------------------------------------------
@@ -602,10 +605,56 @@ def list_parties(
     pairs = list(ctx.db.execute(stmt.order_by(CrmRecordRow.seq).limit(n + 1)).all())
     more = len(pairs) > n
     pairs = pairs[:n]
-    return {
-        "items": [supplier_out(ctx, r, p) for r, p in pairs],
-        "next_cursor": str(pairs[-1][0].seq) if more and pairs else None,
-    }
+    items = [supplier_out(ctx, r, p) for r, p in pairs]
+    if collection == "customers":
+        items = [masked_customer(ctx, item, r) for item, (r, _p) in zip(items, pairs, strict=True)]
+    return {"items": items, "next_cursor": str(pairs[-1][0].seq) if more and pairs else None}
+
+
+CUSTOMER_EXPORT_HEADER = ["編號", "名稱", "統一編號", "電話", "Email", "發票地址", "送貨地址"]
+
+
+def customer_export_rows(ctx: CommandContext, limit: int) -> tuple[list[str], list[list[Any]]]:
+    """客戶清單匯出的列（依建立順序，未封存的客戶），與畫面清單相同的遮罩。"""
+    stmt = (
+        select(CrmRecordRow, ProfileRow)
+        .outerjoin(
+            ProfileRow,
+            (ProfileRow.company_id == CrmRecordRow.workspace_id)
+            & (ProfileRow.party_id == CrmRecordRow.id),
+        )
+        .where(
+            CrmRecordRow.workspace_id == _company(ctx),
+            CrmRecordRow.collection == "customers",
+            CrmRecordRow.archived_at.is_(None),
+        )
+        .order_by(CrmRecordRow.seq)
+        .limit(limit)
+    )
+    rows = []
+    for record, profile in ctx.db.execute(stmt).all():
+        item = masked_customer(ctx, supplier_out(ctx, record, profile), record)
+        prof = item.get("profile") or {}
+        rows.append(
+            [
+                prof.get("code"),
+                item.get("name"),
+                prof.get("tax_id"),
+                item.get("phone"),
+                item.get("email"),
+                prof.get("billing_address"),
+                prof.get("shipping_address"),
+            ]
+        )
+    return CUSTOMER_EXPORT_HEADER, rows
+
+
+def masked_customer(ctx: CommandContext, item: dict[str, Any], row: CrmRecordRow) -> dict[str, Any]:
+    """客戶（含交易資料）的遮罩顯示（業務、倉管）：電話、地址依個資宣告遮罩（子專案 6 Task 20）。"""
+    mask.mask_personal(ctx, CrmRecordRow.__tablename__, item, row)
+    if isinstance(item.get("profile"), dict):
+        mask.mask_personal(ctx, ProfileRow.__tablename__, item["profile"])
+    return item
 
 
 def list_suppliers(ctx: CommandContext, **kw: Any) -> dict[str, Any]:

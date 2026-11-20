@@ -47,6 +47,7 @@ from src.modules.erp.sales import committed as _committed  # noqa: F401  # 登�
 from src.modules.erp.sales import deposits, quotes
 from src.modules.erp.sales import lines as sl
 from src.modules.erp.sales.entity import SalesOrderLineRow, SalesOrderRow
+from src.modules.privacy import mask
 from src.platform import audit, events, secretbox
 from src.platform.context import CommandContext
 from src.platform.records import parse_loose_instant
@@ -435,6 +436,8 @@ def update(ctx: CommandContext, body: dict[str, Any], doc_id: str, version: int)
     dl.only_keys(body, BODY_KEYS - {"source_kind", "source_id"})
     doc = docs.load(ctx, SalesOrderRow, doc_id, expect_version=version)
     docs.require_status(doc, docs.DRAFT, verb="修改")
+    # 業務、倉管看到的是遮罩值（子專案 6 Task 20）：原樣存回時不改
+    body = mask.keep_unmasked(body, KIND, doc)
     if "doc_date" in body:
         doc.doc_date = dl.doc_date(ctx, body.get("doc_date"), KIND, only=DATE_CHECKS)
     if "notes" in body:
@@ -809,9 +812,56 @@ def out(ctx: CommandContext, doc: SalesOrderRow) -> dict[str, Any]:
         ),
         **sl.money_out(t),
     }
-    return data
+    return personal_view(ctx, doc, data)
+
+
+def personal_view(ctx: CommandContext, doc: SalesOrderRow, data: dict[str, Any]) -> dict[str, Any]:
+    """個資的顯示（子專案 6 Task 20）：停止利用而依法保留的訂單，沒有老闆、會計、記帳士角色時
+    買方個資與載具為 null 並帶 `pii_restricted`；業務、倉管看到遮罩的電話與地址。"""
+    if mask.is_restricted(ctx, KIND, doc.id):
+        if "buyer" in data:
+            data["buyer"] = mask.blank_personal(data["buyer"])
+        if "carrier_id_masked" in data:
+            data["carrier_id_masked"] = None
+        if doc.customer_id is None:
+            for key in ("customer_name", "party_name"):
+                if key in data:
+                    data[key] = None
+        data[mask.RESTRICTED_KEY] = True
+        return data
+    return mask.mask_personal(ctx, KIND, data)
+
+
+EXPORT_HEADER = ["單號", "日期", "狀態", "客戶或買方", "買方電話", "買方 Email", "買方地址", "總額"]
+
+
+def export_rows(ctx: CommandContext, limit: int) -> tuple[list[str], list[list[Any]]]:
+    """訂單清單匯出的列（新的在前），與畫面相同的遮罩與限制顯示。"""
+    stmt = (
+        select(SalesOrderRow)
+        .where(SalesOrderRow.workspace_id == ctx.require_workspace().id)
+        .order_by(SalesOrderRow.doc_date.desc(), SalesOrderRow.doc_no.desc())  # type: ignore[attr-defined]
+        .limit(limit)
+    )
+    rows = []
+    for doc in ctx.db.execute(stmt).scalars():
+        head = summary(ctx, doc)
+        buyer = personal_view(ctx, doc, {"buyer": dict(doc.buyer or {})})["buyer"] or {}
+        rows.append(
+            [
+                head.get("doc_no"),
+                head.get("doc_date"),
+                head.get("status_label") or head.get("status"),
+                head.get("party_name"),
+                buyer.get("phone"),
+                buyer.get("email"),
+                buyer.get("address"),
+                head.get("total"),
+            ]
+        )
+    return EXPORT_HEADER, rows
 
 
 def summary(ctx: CommandContext, doc: SalesOrderRow) -> dict[str, Any]:
     t = sl.totals(doc, order_lines(ctx, doc))  # type: ignore[arg-type]
-    return sl.summary(doc, party_name(ctx, doc), t, doc.status)
+    return personal_view(ctx, doc, sl.summary(doc, party_name(ctx, doc), t, doc.status))
