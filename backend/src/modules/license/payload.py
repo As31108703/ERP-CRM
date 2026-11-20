@@ -25,6 +25,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 # 授權檔的長度上限（字元）：正常的授權不到 1 KB，超過就當格式錯誤，不解碼
 MAX_TEXT_LENGTH = 16_384
+# 解碼後 payload 的上限（位元組）：正常的授權不到 1 KB
+MAX_BODY_BYTES = 4096
 # 稽核紀錄的目標 id 上限（`audit.TARGET_ID_MAX`）
 LICENSE_ID_MAX = 100
 KEY_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -188,15 +190,18 @@ def parse(text: str) -> tuple[LicensePayload, bytes, bytes]:
     if len(parts) != 2:
         raise LicenseError("format")
     body, signature = _b64decode(parts[0]), _b64decode(parts[1])
-    if len(signature) != 64:
+    if len(signature) != 64 or len(body) > MAX_BODY_BYTES:
         raise LicenseError("format")
     try:
         data = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+        if not isinstance(data, dict):
+            raise LicenseError("format")
+        return from_json(data), body, signature
+    except LicenseError:
+        raise
+    except (UnicodeDecodeError, ValueError, TypeError, OverflowError, RecursionError):
+        # 不受信任的內容（例如很深的巢狀 JSON 會 RecursionError）一律當成格式錯誤，不讓它變成 500
         raise LicenseError("format") from None
-    if not isinstance(data, dict):
-        raise LicenseError("format")
-    return from_json(data), body, signature
 
 
 def verify(text: str, keys: Mapping[str, Ed25519PublicKey]) -> LicensePayload:

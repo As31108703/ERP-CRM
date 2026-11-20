@@ -28,6 +28,7 @@ from src.core import clock
 from src.modules.billing import plans
 from src.modules.einvoice import jobs as einvoice_jobs
 from src.modules.license import keys, state
+from src.modules.license import payload as payload_module
 from src.modules.license.payload import LicenseError, b64encode, parse, verify
 from src.platform import commands, limits, permissions, pipeline, registry
 from src.platform.context import CommandContext
@@ -38,6 +39,14 @@ from tests.prod_helpers import CLOUD_MAIL, COMPANY, SITE, TAX_IDS, error
 REPO = Path(__file__).resolve().parents[3]
 ISSUE = runpy.run_path(str(REPO / "scripts" / "license" / "issue_license.py"))
 GEN = runpy.run_path(str(REPO / "scripts" / "license" / "gen_keypair.py"))
+
+# 惡意的授權文字：很深的巢狀 JSON（json 會 RecursionError）、解碼後超過 4 KB 的內容
+_SIG = b64encode(bytes(64))
+HOSTILE = (
+    f"{b64encode(b'[' * 12_000)}.{_SIG}",
+    f"{b64encode(b'[' * 2000 + b']' * 2000)}.{_SIG}",
+    f"{b64encode(json.dumps({'x': 'y' * 5000}).encode())}.{_SIG}",
+)
 
 LICENSE = "/api/v1/license"
 UPLOAD = f"{LICENSE}/upload"
@@ -139,7 +148,9 @@ def _status(user: LaunchUser) -> dict[str, Any]:
 # --- 簽發與驗證 ------------------------------------------------------------------------
 
 
-def test_issue_and_verify_roundtrip(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_issue_and_verify_roundtrip(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     # 金鑰對工具：私鑰檔權限 600，印出公鑰與提醒，不印私鑰
     assert GEN["main"](["--key-id", KEY_ID, "--out-dir", str(tmp_path)]) == 0
     out = capsys.readouterr().out
@@ -162,14 +173,11 @@ def test_issue_and_verify_roundtrip(tmp_path: Path, capsys: pytest.CaptureFixtur
         modules=["inventory", "sales"],
         expires=EXPIRES,
         record_limit=1000,
+        public_keys_dir=tmp_path,
     )
     # 公鑰檔目錄（映像內嵌的公鑰）驗證
-    original = keys.PUBLIC_KEYS_DIR
-    keys.PUBLIC_KEYS_DIR = tmp_path
-    try:
-        found = keys.load_keys(None)  # type: ignore[arg-type]
-    finally:
-        keys.PUBLIC_KEYS_DIR = original
+    monkeypatch.setattr(keys, "PUBLIC_KEYS_DIR", tmp_path)
+    found = keys.load_keys(None)  # type: ignore[arg-type]
     assert set(found) == {KEY_ID}
     payload = verify(text_, found)
     assert payload == parse(text_)[0]
@@ -203,37 +211,55 @@ def test_issue_and_verify_roundtrip(tmp_path: Path, capsys: pytest.CaptureFixtur
         verify(text_, {"other": found[KEY_ID]})
     assert exc.value.code == "key_unknown"
     # 格式錯 → format
-    for bad in ("", "abc", "a.b.c", f"{body}.", "!!.??", "x" * 20_000):
+    for bad in ("", "abc", "a.b.c", f"{body}.", "!!.??", "x" * 20_000, *HOSTILE):
         with pytest.raises(LicenseError) as exc:
             verify(bad, found)
         assert exc.value.code == "format"
 
     # 命令列：私鑰路徑由環境變數提供，授權文字輸出到標準輸出
-    os.environ[ISSUE["PRIVATE_KEY_ENV"]] = str(private_path)
-    try:
-        code = ISSUE["main"](
-            [
-                "--key-id",
-                KEY_ID,
-                "--licensee-name",
-                "好客商行",
-                "--tax-id",
-                TAX_ID,
-                "--plan",
-                "標準方案",
-                "--seats",
-                "5",
-                "--modules",
-                "inventory,sales",
-                "--expires",
-                "2027-12-31",
-            ]
-        )
-    finally:
-        del os.environ[ISSUE["PRIVATE_KEY_ENV"]]
-    assert code == 0
+    monkeypatch.setenv(ISSUE["PRIVATE_KEY_ENV"], str(private_path))
+    argv = [
+        "--key-id",
+        KEY_ID,
+        "--licensee-name",
+        "好客商行",
+        "--tax-id",
+        TAX_ID,
+        "--plan",
+        "標準方案",
+        "--seats",
+        "5",
+        "--modules",
+        "inventory,sales",
+        "--expires",
+        "2027-12-31",
+    ]
+    assert ISSUE["main"](argv) == 0
     printed = capsys.readouterr().out.strip()
     assert verify(printed, found).updates_until == EXPIRES
+
+
+def test_issue_tool_validates(tmp_path: Path) -> None:
+    """簽發工具擋下客戶用不了的授權：統一編號檢查碼、模組鍵、私鑰與公鑰檔不成對。"""
+    GEN["generate"](KEY_ID, tmp_path)
+    key = ISSUE["load_private_key"](tmp_path / f"{KEY_ID}.key")
+    fields: dict[str, Any] = {
+        "key_id": KEY_ID,
+        "licensee_name": "好客商行",
+        "tax_id": TAX_ID,
+        "plan": "標準方案",
+        "seats": 5,
+        "modules": ["inventory"],
+        "expires": EXPIRES,
+        "public_keys_dir": tmp_path,
+    }
+    assert ISSUE["issue"](key, **fields)
+    with pytest.raises(ValueError, match="統一編號"):
+        ISSUE["issue"](key, **fields | {"tax_id": "12345678"})
+    with pytest.raises(ValueError, match="不認得的模組：inventroy"):
+        ISSUE["issue"](key, **fields | {"modules": ["inventory", "inventroy"]})
+    with pytest.raises(ValueError, match="不成對"):
+        ISSUE["issue"](Ed25519PrivateKey.generate(), **fields)
 
 
 # --- 上傳與頁尾 ------------------------------------------------------------------------
@@ -378,12 +404,121 @@ def test_trial_then_missing_read_only(lic: Env) -> None:
 
 
 def test_no_state_row_counts_as_trial(lic: Env) -> None:
-    owner = lic.owner(lic.make_app())
+    app = lic.make_app()
+    # 還沒有公司也沒有狀態列：試用中（R-8）
     with lic.engine.begin() as conn:
         conn.execute(text("DELETE FROM license_state"))
-    lic.move(owner, lic.fake.now + timedelta(days=100))
+    with Session(lic.engine) as db:
+        assert state.evaluate(db, app.app.state.settings, lic.fake.now).state == "trial"
+    owner = lic.owner(app)
+    with lic.engine.begin() as conn:
+        conn.execute(text("DELETE FROM license_state"))
+    lic.move(owner, lic.fake.now + timedelta(days=10))
     assert _status(owner)["state"] == "trial"
     assert owner.post(ITEMS, {"name": "商品"}).status_code == 200
+    # 刪掉狀態列不會重新開始試用：起點改以公司建立時間與最早的稽核紀錄判斷
+    lic.move(owner, lic.fake.now + timedelta(days=90))
+    with lic.engine.begin() as conn:
+        conn.execute(text("DELETE FROM license_state"))
+    assert _status(owner)["state"] == "missing"
+    assert error(owner.post(ITEMS, {"name": "商品二"})) == (403, "read_only")
+
+
+def test_audit_times_detect_rollback_without_state_row(lic: Env) -> None:
+    owner = lic.owner(lic.make_app())
+    assert owner.post(UPLOAD, {"text": lic.license()}).status_code == 200
+    # 到期後 20 天還寫入過（稽核紀錄的時間），之後狀態列被刪、時間被調回到期前
+    lic.move(owner, at(EXPIRES + timedelta(days=20)))
+    assert error(owner.post(ITEMS, {"name": "商品"})) == (403, "read_only")
+    assert owner.post(UPLOAD, {"text": lic.license()}).status_code == 200
+    with lic.engine.begin() as conn:
+        conn.execute(text("UPDATE license_state SET max_seen_at = NULL"))
+    lic.move(owner, at(EXPIRES - timedelta(days=5)))
+    body = _status(owner)
+    assert (body["state"], body["clock_skew"]) == ("expired", True)
+
+
+def test_reset_clock_after_forward_jump(lic: Env) -> None:
+    """時鐘被調到未來（例如年份打錯）又改回來：維運人員 `reset_clock` 後恢復可寫。"""
+    app = lic.make_app()
+    owner = lic.owner(app)
+    real = lic.fake.now
+    assert owner.post(UPLOAD, {"text": lic.license()}).status_code == 200
+    # 時鐘跳到一年後：每日排程與一筆寫入（稽核時間在未來）
+    future = real + timedelta(days=365)
+    state.run_daily(lic.engine, app.app.state.settings, future)
+    lic.move(owner, future)
+    assert owner.post(UPLOAD, {"text": lic.license()}).status_code == 200
+    # 改回正確時間：以未來的時間判斷，授權已過期、唯讀
+    lic.move(owner, real + timedelta(days=1))
+    body = _status(owner)
+    assert (body["state"], body["clock_skew"]) == ("expired", True)
+    assert error(owner.post(ITEMS, {"name": "商品"})) == (403, "read_only")
+
+    with Session(lic.engine) as db:
+        state.reset_clock(db)
+        db.commit()
+    body = _status(owner)
+    assert (body["state"], body["clock_skew"]) == ("valid", False)
+    assert owner.post(ITEMS, {"name": "商品"}).status_code == 200
+    assert lic.row()["max_seen_at"] == lic.fake.now
+    with lic.engine.connect() as conn:
+        audited = conn.execute(
+            text("SELECT actor_kind, company_id, detail FROM platform_audit_log WHERE action = :a"),
+            {"a": state.CLOCK_RESET},
+        ).one()
+    assert audited.actor_kind == "system"
+    assert str(audited.company_id) == owner.company_id
+    assert audited.detail == {"from": clock.iso(future), "to": clock.iso(lic.fake.now)}
+
+
+def test_parse_turns_recursion_into_format(monkeypatch: pytest.MonkeyPatch) -> None:
+    """解碼時的 RecursionError（很深的巢狀 JSON）一律是格式錯誤，不是 500。"""
+
+    def deep(_text: str) -> Any:
+        raise RecursionError
+
+    monkeypatch.setattr(payload_module.json, "loads", deep)
+    with pytest.raises(LicenseError) as exc:
+        parse(f"{b64encode(b'[[[')}.{_SIG}")
+    assert exc.value.code == "format"
+
+
+def test_hostile_license_never_500(
+    lic: Env, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    owner = lic.owner(lic.make_app())
+    for bad in HOSTILE:
+        res = owner.post(UPLOAD, {"text": bad})
+        assert error(res) == (422, "license_invalid")
+        assert res.json()["error"]["detail"] == {"code": "format"}
+    # APP__LICENSE_FILE 是惡意內容：啟動照常，授權視為無效（唯讀），不會 500
+    path = tmp_path / "erpcrm.license"
+    path.write_text(HOSTILE[0], encoding="utf-8")
+    app = lic.make_app(license_file=str(path))
+    other = LaunchUser(app.app, lic.engine, "owner@example.com", create=False)
+    other.company_id = owner.company_id
+    body = _status(other)
+    assert (body["state"], body["footer"]) == ("invalid", None)
+    assert error(other.post(ITEMS, {"name": "商品"})) == (403, "read_only")
+    assert other.get(ITEMS).status_code == 200
+
+
+def test_license_file_and_tax_filter(lic: Env, tmp_path: Path) -> None:
+    """APP__LICENSE_FILE 的授權可用；較新的檔案是別家公司的時，仍用資料庫裡本公司的授權。"""
+    path = tmp_path / "erpcrm.license"
+    path.write_text(lic.license(plan="進階方案", issued_at=at(date(2027, 5, 1))) + "\n", "utf-8")
+    app = lic.make_app(license_file=str(path))
+    owner = lic.owner(app)
+    assert _status(owner)["plan"] == "進階方案"
+    uploaded = lic.license(issued_at=at(date(2027, 5, 2)))
+    assert owner.post(UPLOAD, {"text": uploaded}).status_code == 200
+    # 上傳的較新：取上傳的
+    assert _status(owner)["plan"] == "標準方案"
+    other = lic.license(tax_id=TAX_IDS[1], plan="別家的方案", issued_at=at(date(2027, 5, 3)))
+    path.write_text(other, encoding="utf-8")
+    body = _status(owner)
+    assert (body["state"], body["plan"]) == ("valid", "標準方案")
 
 
 def test_expiry_timeline(lic: Env) -> None:
@@ -482,10 +617,12 @@ def test_read_only_keeps_einvoice_jobs(lic: Env) -> None:
     assert result.result == "ok" and ran == ["system"]
 
 
-def test_test_keys_only_in_dev_image(lic: Env, tmp_path: Path) -> None:
+def test_test_keys_only_in_dev_image(
+    lic: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     owner = lic.owner(lic.make_app())
     # 沒有開發用映像的標記檔：LICENSE_TEST_PUBLIC_KEYS 被忽略
-    keys.DEV_IMAGE_MARKER = tmp_path / "missing" / ".dev-image"
+    monkeypatch.setattr(keys, "DEV_IMAGE_MARKER", tmp_path / "missing" / ".dev-image")
     assert keys.load_keys(None) == {}  # type: ignore[arg-type]
     res = owner.post(UPLOAD, {"text": lic.license()})
     assert error(res) == (422, "license_invalid")
@@ -530,3 +667,14 @@ def test_limits_from_license(lic: Env, outbox: list[dict[str, str]]) -> None:
     described = owner.get(LIMITS).json()
     assert described["seats"] == {"used": 3, "limit": 3}
     assert described["plan_name"] == "標準方案"
+
+    # 筆數上限也來自授權，訊息不提『方案與帳單』
+    lic.fake.now += timedelta(minutes=1)
+    text_ = lic.license(seats=3, modules=modules, record_limit=1)
+    assert owner.post(UPLOAD, {"text": text_}).status_code == 200
+    results = [owner.post(ITEMS, {"name": f"商品{i}"}) for i in range(2)]
+    res = next(r for r in results if r.status_code != 200)
+    assert error(res) == (403, "plan_record_limit")
+    message = res.json()["error"]["message"]
+    assert "已達授權上限 1 筆，請老闆聯絡我們增加授權筆數" in message
+    assert "方案與帳單" not in message

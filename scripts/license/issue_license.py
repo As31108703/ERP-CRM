@@ -17,6 +17,7 @@
 """
 
 import argparse
+import base64
 import os
 import sys
 import uuid
@@ -30,6 +31,9 @@ BACKEND = Path(__file__).resolve().parents[2] / "backend"
 if str(BACKEND) not in sys.path:
     sys.path.insert(0, str(BACKEND))
 
+from src.core.problem import Problem  # noqa: E402
+from src.modules.company import tax_id as tax_ids  # noqa: E402
+from src.modules.license.keys import PUBLIC_KEYS_DIR  # noqa: E402
 from src.modules.license.payload import (  # noqa: E402
     LicenseError,
     LicensePayload,
@@ -37,6 +41,7 @@ from src.modules.license.payload import (  # noqa: E402
     dumps,
     parse,
 )
+from src.platform.registry import PRODUCTION_MODULES  # noqa: E402
 
 PRIVATE_KEY_ENV = "LICENSE_PRIVATE_KEY_FILE"
 
@@ -63,8 +68,21 @@ def issue(
     updates_until: date | None = None,
     license_id: str | None = None,
     issued_at: datetime | None = None,
+    public_keys_dir: Path = PUBLIC_KEYS_DIR,
 ) -> str:
-    """簽發一份授權，回傳授權檔文字。內容先以後端的解析規則檢查，格式不合時 ValueError。"""
+    """簽發一份授權，回傳授權檔文字。內容先以後端的解析規則檢查，格式不合時 ValueError：
+    統一編號要通過檢查碼、模組鍵要是正式版的模組；`public_keys/<key_id>.pub` 存在時，私鑰必須
+    與它成對（避免用錯私鑰簽出客戶驗不過的授權）。"""
+    try:
+        tax_ids.validate(tax_id.strip())
+    except Problem:
+        raise ValueError("統一編號不正確（8 碼數字，檢查碼不符）") from None
+    unknown = sorted({m.strip() for m in modules if m.strip()} - set(PRODUCTION_MODULES))
+    if unknown:
+        raise ValueError(
+            f"不認得的模組：{', '.join(unknown)}（可用：{', '.join(PRODUCTION_MODULES)}）"
+        )
+    _check_key_pair(private_key, key_id, public_keys_dir)
     payload = LicensePayload(
         license_id=license_id or str(uuid.uuid4()),
         licensee_name=licensee_name.strip(),
@@ -86,6 +104,18 @@ def issue(
     # 簽出來的授權要能被後端解析（欄位型別、長度、金鑰代號格式）
     parse(text)
     return text
+
+
+def _check_key_pair(private_key: Ed25519PrivateKey, key_id: str, directory: Path) -> None:
+    """`directory/<key_id>.pub` 存在時，私鑰的公鑰必須與它相同。"""
+    path = directory / f"{key_id}.pub"
+    if not path.is_file():
+        return
+    raw = private_key.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    )
+    if path.read_text(encoding="ascii").strip() != base64.b64encode(raw).decode("ascii"):
+        raise ValueError(f"私鑰與 {path.name} 的公鑰不成對，請確認金鑰代號與私鑰檔")
 
 
 def _modules(value: str) -> list[str]:
@@ -128,9 +158,12 @@ def main(argv: list[str] | None = None) -> int:
     except LicenseError as exc:
         print(f"錯誤：授權內容不符格式（{exc.code}），請檢查參數", file=sys.stderr)
         return 1
-    except (OSError, ValueError) as exc:
-        # 只印例外類型：訊息可能帶到路徑以外的內容
-        print(f"錯誤：無法簽發授權（{type(exc).__name__}）", file=sys.stderr)
+    except ValueError as exc:
+        # 參數檢查的訊息不含金鑰內容；讀私鑰失敗的 ValueError 也只是格式說明
+        print(f"錯誤：{exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"錯誤：無法讀取私鑰檔（{type(exc).__name__}）", file=sys.stderr)
         return 1
     print(text)
     return 0

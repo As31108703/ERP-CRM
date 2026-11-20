@@ -6,15 +6,18 @@
 
 `evaluate` 的判斷（以 `effective_now` 的時間、台北日曆日比較到期日）：
 - 沒有授權：啟動後 14 天內 `trial`（可寫）；之後 `missing`（唯讀，`license_expired`）。
-  沒有 `license_state` 列時視為試用中（啟動時寫入，preflight R-8）。
+  試用起點是狀態列、公司建立時間與公司最早稽核紀錄中最早的；還沒有公司也沒有狀態列時視為
+  試用中（preflight R-8）。
 - 驗證失敗，或 `licensee_tax_id` 不是自架版唯一那家公司的統一編號：`invalid`（唯讀）。
 - 到期前 30 天起 `warning`；到期後 14 天內 `grace`（可寫，「授權已過期，N 天後轉為唯讀」）；
   之後 `expired`（唯讀）。
 - 還沒有公司（`create-owner` 之前）一律可寫。
 
-時鐘倒退：`max_seen_at` 是看過的最晚時間（每日排程 `license.daily` 與啟動時更新）。目前時間比它
+時鐘倒退：`max_seen_at` 是看過的最晚時間（每日排程 `license.daily` 與啟動時更新，另外計入
+公司最晚一筆稽核紀錄的時間）。目前時間比它
 早超過 `CLOCK_SKEW`（48 小時）時，改以 `max_seen_at` 判斷，並提示「伺服器時間異常」；不鎖死、
-不刪資料。容許範圍遠大於 WSL 等環境常見的約 1 秒倒退。
+不刪資料。容許範圍遠大於 WSL 等環境常見的約 1 秒倒退。時鐘曾被調到未來又改回來時，維運人員以
+`reset_clock` 把看過的最晚時間重設為現在（寫平台稽核）。
 
 `limits_for` 是 `limits.register_source("self_hosted", …)` 的來源：試用中回 None（地基與子專案
 2–5 的自架版行為不變，preflight R-8）；`missing`／`invalid` 是地基預設值加上唯讀；有授權時人數、
@@ -32,11 +35,12 @@ from sqlalchemy import Engine, text
 from sqlmodel import Session
 
 from src.config.settings import Settings
+from src.core import clock
 from src.core.clock import TAIPEI
 from src.core.problem import Problem
 from src.modules.license.keys import load_keys
 from src.modules.license.payload import LicenseError, LicensePayload, parse, verify
-from src.platform import audit, jobs, limits
+from src.platform import audit, jobs, limits, platform_audit
 from src.platform.context import CommandContext
 
 TRIAL_DAYS = 14
@@ -78,6 +82,11 @@ class LicenseStatus:
 
 @dataclass(frozen=True)
 class StateRow:
+    """判斷用的狀態（`read_row` 已合併公司與稽核紀錄的時間）：
+    - `first_started_at`：試用起點＝狀態列、公司建立時間與公司最早一筆稽核時間中最早的；
+    - `max_seen_at`：看過的最晚時間＝狀態列與公司最晚一筆稽核時間（`reset_clock` 之後寫入的）
+      中較晚的。刪掉狀態列不會重新開始試用，也不會清掉時鐘倒退的保護。"""
+
     license_text: str | None = None
     first_started_at: datetime | None = None
     max_seen_at: datetime | None = None
@@ -85,12 +94,30 @@ class StateRow:
     company_tax_id: str | None = None
 
 
-# 一次查詢：授權狀態列（可能沒有）與自架版唯一那家公司的統一編號（可能還沒有公司）
+# 一次查詢：授權狀態列（可能沒有）、自架版唯一那家公司（可能還沒有公司）與它的稽核時間。
+# 稽核紀錄以 trigger 拒絕刪除與 TRUNCATE；兩個子查詢都走 (company_id, at, id) 索引
 _READ = text(
-    "SELECT s.license_text, s.first_started_at, s.max_seen_at, s.last_verified_at, "
-    "(SELECT w.tax_id FROM workspace w WHERE w.tax_id IS NOT NULL AND w.archived_at IS NULL "
-    " ORDER BY w.created_at LIMIT 1) AS company_tax_id "
-    "FROM (SELECT 1) AS one LEFT JOIN license_state s ON s.id = 1"
+    "WITH c AS (SELECT w.id, w.tax_id, w.created_at FROM workspace w "
+    "  WHERE w.tax_id IS NOT NULL AND w.archived_at IS NULL ORDER BY w.created_at LIMIT 1), "
+    "s AS (SELECT * FROM license_state WHERE id = 1) "
+    "SELECT s.license_text, s.last_verified_at, c.tax_id AS company_tax_id, "
+    "LEAST(s.first_started_at, c.created_at, "
+    "  (SELECT a.at FROM audit_log a WHERE a.company_id = c.id ORDER BY a.at ASC LIMIT 1)"
+    ") AS first_started_at, "
+    "GREATEST(s.max_seen_at, "
+    "  (SELECT a.at FROM audit_log a WHERE a.company_id = c.id "
+    "   AND a.id > COALESCE(s.audit_floor_id, 0) ORDER BY a.at DESC LIMIT 1)"
+    ") AS max_seen_at "
+    "FROM (SELECT 1) AS one LEFT JOIN s ON true LEFT JOIN c ON true"
+)
+
+# 時間被調到未來又改回來之後，由維運人員重設看過的最晚時間（`reset_clock`）。之前寫入的稽核
+# 紀錄（時間在未來）不再計入：`audit_floor_id` 記下重設當下最大的稽核紀錄 id
+_RESET = text(
+    "INSERT INTO license_state (id, first_started_at, max_seen_at, audit_floor_id) "
+    "VALUES (1, :now, :now, :floor) ON CONFLICT (id) DO UPDATE SET "
+    "first_started_at = COALESCE(license_state.first_started_at, :now), "
+    "max_seen_at = :now, audit_floor_id = :floor"
 )
 
 # 啟動與每日排程：第一次啟動時記下試用的起點；max_seen_at 只往後移（時鐘倒退時保留原值）
@@ -144,7 +171,8 @@ def _file_text(settings: Settings) -> str | None:
 
 
 def _chosen(settings: Settings, row: StateRow) -> tuple[LicensePayload | None, bool]:
-    """(驗證通過、`issued_at` 最晚的授權, 是否有任何授權)。"""
+    """(驗證通過、統一編號是本系統的公司（還沒有公司時不比對）、`issued_at` 最晚的授權,
+    是否有任何授權)。"""
     texts = [t for t in (row.license_text, _file_text(settings)) if t and t.strip()]
     if not texts:
         return None, False
@@ -155,6 +183,8 @@ def _chosen(settings: Settings, row: StateRow) -> tuple[LicensePayload | None, b
             verified.append(verify(candidate, keys))
         except LicenseError:
             continue
+    if row.company_tax_id is not None:
+        verified = [p for p in verified if p.licensee_tax_id == row.company_tax_id]
     if not verified:
         return None, True
     return max(verified, key=lambda p: p.issued_at), True
@@ -204,11 +234,7 @@ def status_of(settings: Settings, row: StateRow, now: datetime) -> LicenseStatus
     eff, skew = effective_now(row, now)
     payload, present = _chosen(settings, row)
     name: StateName
-    if payload is not None and (
-        row.company_tax_id is not None and payload.licensee_tax_id != row.company_tax_id
-    ):
-        name, days, message, payload = "invalid", None, INVALID_MESSAGE, None
-    elif payload is not None:
+    if payload is not None:
         name, days, message = _licensed(payload, eff)
     elif present:
         name, days, message = "invalid", None, INVALID_MESSAGE
@@ -373,6 +399,33 @@ def run_daily(engine: Engine, settings: Settings, now: datetime) -> LicenseStatu
         status = evaluate(db, settings, now)
     logger.info("自架版授權狀態：{}", status.state)
     return status
+
+
+CLOCK_RESET = "license.clock_reset"
+
+
+def reset_clock(db: Session, now: datetime | None = None) -> None:
+    """把看過的最晚時間重設為現在（伺服器時鐘曾被調到未來、已改正，系統卻以未來的時間判斷授權
+    而唯讀時，由維運人員執行；命令列由 Task 16 接上）。寫一筆平台稽核 `license.clock_reset`
+    `{from, to}`。呼叫端提交。"""
+    at = now or clock.utcnow()
+    before = read_row(db).max_seen_at
+    floor = db.execute(text("SELECT COALESCE(max(id), 0) FROM audit_log")).scalar_one()
+    db.execute(_RESET, {"now": at, "floor": floor})
+    company = db.execute(
+        text(
+            "SELECT id FROM workspace WHERE tax_id IS NOT NULL AND archived_at IS NULL "
+            "ORDER BY created_at LIMIT 1"
+        )
+    ).scalar()
+    platform_audit.record(
+        db,
+        action=CLOCK_RESET,
+        company_id=company,
+        detail={"from": clock.iso(before) if before else None, "to": clock.iso(at)},
+        at=at,
+    )
+    logger.warning("已重設自架版授權看過的最晚時間")
 
 
 def _daily(job: jobs.JobContext) -> None:

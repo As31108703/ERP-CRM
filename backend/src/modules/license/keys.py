@@ -11,6 +11,7 @@
 
 import base64
 import binascii
+import functools
 import os
 from pathlib import Path
 
@@ -35,11 +36,13 @@ def _public_key(key_id: str, encoded: str) -> Ed25519PublicKey | None:
         return None
 
 
-def _file_keys() -> dict[str, Ed25519PublicKey]:
+@functools.cache
+def _file_keys(directory: Path) -> dict[str, Ed25519PublicKey]:
+    """映像內嵌的公鑰（映像的生命週期內不變，每個程序讀一次）。"""
     out: dict[str, Ed25519PublicKey] = {}
-    if not PUBLIC_KEYS_DIR.is_dir():
+    if not directory.is_dir():
         return out
-    for path in sorted(PUBLIC_KEYS_DIR.glob("*.pub")):
+    for path in sorted(directory.glob("*.pub")):
         key_id = path.stem
         if not KEY_ID_RE.fullmatch(key_id):
             continue
@@ -49,9 +52,11 @@ def _file_keys() -> dict[str, Ed25519PublicKey]:
     return out
 
 
-def _test_keys() -> dict[str, Ed25519PublicKey]:
+@functools.cache
+def _test_keys(value: str) -> dict[str, Ed25519PublicKey]:
+    """環境變數的測試公鑰（依變數內容快取）。"""
     out: dict[str, Ed25519PublicKey] = {}
-    for entry in os.environ.get(TEST_KEYS_ENV, "").split(","):
+    for entry in value.split(","):
         key_id, sep, encoded = entry.strip().partition(":")
         if not sep or not KEY_ID_RE.fullmatch(key_id):
             continue
@@ -68,6 +73,6 @@ def is_dev_image() -> bool:
 def load_keys(settings: Settings) -> dict[str, Ed25519PublicKey]:
     """`key_id` → 公鑰。內嵌的公鑰優先：測試公鑰不能取代同名的正式公鑰。"""
     del settings  # 公鑰來源不依設定（避免以環境變數設定換掉正式公鑰）
-    keys = _test_keys() if is_dev_image() else {}
-    keys.update(_file_keys())
+    keys = dict(_test_keys(os.environ.get(TEST_KEYS_ENV, ""))) if is_dev_image() else {}
+    keys.update(_file_keys(PUBLIC_KEYS_DIR))
     return keys

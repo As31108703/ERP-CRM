@@ -103,10 +103,16 @@ def check_plan_records(ctx: CommandContext) -> None:
         if counted is None:
             continue
         if counted.count(ctx.db, workspace.id) > limit:
+            # 自架版沒有『方案與帳單』，筆數上限來自授權檔
+            message = (
+                f"{counted.label}已達授權上限 {limit} 筆，請老闆聯絡我們增加授權筆數"
+                if ctx.settings.app.deployment == "self_hosted"
+                else f"{counted.label}已達方案上限 {limit} 筆，請老闆到『方案與帳單』升級方案"
+            )
             raise Problem(
                 403,
                 "plan_record_limit",
-                f"{counted.label}已達方案上限 {limit} 筆，請老闆到『方案與帳單』升級方案",
+                message,
                 detail={"collection": name, "limit": limit},
             )
 
