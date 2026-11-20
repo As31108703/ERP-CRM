@@ -44,6 +44,18 @@ const billingLink = computed(
     (readOnly.value || Boolean(message.value)),
 );
 
+/**
+ * 自架版授權過期轉唯讀後，授權色帶不再顯示：老闆（`license:manage`）在唯讀色帶看得到
+ * 「前往系統授權」，好上傳新的授權檔；已經在那一頁時不顯示。
+ */
+const licenseLink = computed(
+  () =>
+    auth.deployment === "self_hosted" &&
+    readOnly.value &&
+    (store.companyView?.permissions ?? []).includes("license:manage") &&
+    route.name !== "company-license",
+);
+
 function percent(w: LimitsWarning): number {
   return w.limit > 0 ? Math.floor((w.count * 100) / w.limit) : 100;
 }
@@ -70,6 +82,9 @@ function percent(w: LimitsWarning): number {
     </div>
     <RouterLink v-if="billingLink" to="/company/billing" class="btn btn--sm rob__link" data-testid="read-only-billing">
       前往方案與帳單
+    </RouterLink>
+    <RouterLink v-if="licenseLink" to="/company/license" class="btn btn--sm rob__link" data-testid="read-only-license">
+      前往系統授權
     </RouterLink>
   </section>
 </template>

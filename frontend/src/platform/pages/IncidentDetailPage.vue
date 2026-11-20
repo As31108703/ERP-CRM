@@ -221,7 +221,7 @@ watch(
 
 <template>
   <div class="pf-page" data-testid="platform-incident">
-    <PageHead code="PLATFORM · INCIDENT" :title="incident ? `事故 #${incident.id}` : '事故'" lead="72 小時內通報；我們是受託者，通知各公司的老闆，由公司決定是否通知當事人。" />
+    <PageHead code="PLATFORM · INCIDENT" :title="incident ? `事故明細 #${incident.id}` : '事故明細'" lead="72 小時內通報；我們是受託者，通知各公司的老闆，由公司決定是否通知當事人。" />
     <p><RouterLink :to="{ name: 'incidents' }">回到事故清單</RouterLink></p>
     <p v-if="loadError" class="pf-error" role="alert" data-testid="incident-error">{{ loadError }}</p>
     <div ref="doneEl" tabindex="-1" class="pf-result">

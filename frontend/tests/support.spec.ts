@@ -4,7 +4,12 @@ import { bodyOf, C1, callsTo, header, mountApp, PROD_HEALTH, resetClient, sessio
 import { json } from "./overviewHarness";
 import { roleView } from "./prodHarness";
 import { setSupportGrant } from "../src/api/client";
-import { captureSupportToken, clearSupportToken, holdSupportToken, peekSupportToken, readSupport, saveSupport } from "../src/lib/supportMode";
+import { captureSupportToken, clearSupportToken, peekSupportToken, readSupport, saveSupport } from "../src/lib/supportMode";
+
+/** 以正式的入口（網址的 support_token）放入等待確認的權杖。 */
+function holdSupportToken(token: string): void {
+  captureSupportToken({ pathname: "/", search: `?support_token=${token}`, hash: "" } as Location, { replaceState: () => {} } as unknown as History);
+}
 import { SUPPORT_WRITE_BLOCKED } from "../src/lib/writeGuard";
 import FormDialog from "../src/ui/FormDialog.vue";
 import "../src/modules/support/production/SupportGrantsPage.vue";

@@ -357,8 +357,11 @@ describe("masked values", () => {
     // 沒有遮罩的值沒有「顯示」按鈕
     expect(rows[1].find("[data-testid=masked-toggle]").exists()).toBe(false);
     const button = rows[0].get("[data-testid=masked-toggle]");
-    expect(button.attributes("aria-label")).toBe("顯示完整電話");
-    expect(button.attributes("aria-pressed")).toBe("false");
+    // 無障礙名稱以看得到的文字開頭（WCAG 2.5.3）：「顯示」＋只給報讀器的「完整電話」
+    expect(button.attributes("aria-label")).toBeUndefined();
+    expect(button.text()).toBe("顯示完整電話");
+    expect(button.get(".sr-only").text()).toBe("完整電話");
+    expect(button.attributes("aria-pressed")).toBeUndefined();
     expect(rows[0].get("[data-testid=masked-phone]").attributes("aria-live")).toBe("polite");
     (button.element as HTMLButtonElement).focus();
     await button.trigger("click");
@@ -370,8 +373,8 @@ describe("masked values", () => {
     expect(wrapper.findAll("[data-testid=crm-row]")[0].get("[data-testid=masked-phone]").text()).toBe(PHONE);
     // 同一個按鈕切換成「隱藏」，焦點留在按鈕上
     const toggle = wrapper.findAll("[data-testid=crm-row]")[0].get("[data-testid=masked-toggle]");
-    expect(toggle.text()).toBe("隱藏");
-    expect(toggle.attributes("aria-pressed")).toBe("true");
+    expect(toggle.text()).toBe("隱藏完整電話");
+    expect(toggle.get(".sr-only").text()).toBe("完整電話");
     expect(document.activeElement).toBe(toggle.element);
     // 完整值不寫進瀏覽器儲存，也不進網址
     notStored(PHONE);

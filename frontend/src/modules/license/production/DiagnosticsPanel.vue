@@ -76,7 +76,8 @@ async function generate(): Promise<void> {
       <p class="ppage__lead" data-testid="diagnostics-explain">{{ preview.explain }}</p>
       <div class="diag__head">
         <h3 class="diag__title">診斷包裡有這些檔案</h3>
-        <button type="button" class="btn btn--sm btn--ghost" :disabled="loading" data-testid="diagnostics-reload" @click="load">{{ loading ? "讀取中…" : "重新讀取" }}</button>
+        <!-- 讀取失敗時錯誤列已有「重新讀取」，這裡不重複 -->
+        <button v-if="!loadError" type="button" class="btn btn--sm btn--ghost" :disabled="loading" data-testid="diagnostics-reload" @click="load">{{ loading ? "讀取中…" : "重新讀取" }}</button>
       </div>
       <ul class="ppage__list" data-testid="diagnostics-files">
         <li v-for="f in preview.files" :key="f.name" class="ppage__row">

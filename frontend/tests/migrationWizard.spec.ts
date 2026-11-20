@@ -49,7 +49,7 @@ describe("migration wizard", () => {
     ]);
     // 第 1 步的狀態燈顯示目前的開帳日；其他步驟的狀態名稱照登後端的 status_label
     const opening = wrapper.get("[data-testid=mig-step-opening-date]");
-    expect(opening.text()).toContain("2026/12/1");
+    expect(opening.text()).toContain("2026/12/01");
     expect(opening.find(".signal--ok").exists()).toBe(true);
     expect(wrapper.get("[data-testid=mig-step-migration\\.warehouse]").text()).toContain("完成（後端）");
     expect(wrapper.get("[data-testid=mig-step-migration\\.item]").text()).toContain("已略過（後端）");
@@ -113,6 +113,9 @@ describe("migration wizard", () => {
       }),
     );
     const { wrapper } = await mountApp(PAGE);
+    // 還沒定過開帳日：清單說明還沒設定，並附上目前存著的日期
+    expect(wrapper.get("[data-testid=mig-step-opening-date]").text()).toContain("還沒設定（目前 2026/12/01）");
+    expect(wrapper.find("[data-testid=mig-step-opening-date] .signal--ok").exists()).toBe(false);
     expect(wrapper.get("[data-testid=mig-opening]").text()).toContain("開帳日當天起的交易在新系統做");
     expect((wrapper.get("[data-testid=mig-opening-input]").element as HTMLInputElement).value).toBe("2027-01-01");
     await wrapper.get("[data-testid=mig-opening-save]").trigger("click");
@@ -130,7 +133,7 @@ describe("migration wizard", () => {
     await settle();
     expect(wrapper.get("[data-testid=mig-opening-reason]").text()).toBe("開帳日鎖住了（後端）");
     expect(wrapper.find("[data-testid=mig-opening-input]").exists()).toBe(false);
-    expect(wrapper.get("[data-testid=mig-opening-current]").text()).toBe("目前的開帳日：2026/12/1");
+    expect(wrapper.get("[data-testid=mig-opening-current]").text()).toBe("目前的開帳日：2026/12/01");
   });
 
   it("reconcile blocks next until clean", async () => {
@@ -261,6 +264,37 @@ describe("migration wizard", () => {
     await wrapper.get("[data-testid=mig-step-migration\\.supplier]").trigger("click");
     await settle();
     expect(wrapper.get("[data-testid=mig-locked-migration\\.member]").text()).toBe("零售模組完成後開放");
+    // 舊的回應沒有連結
+    expect(wrapper.find("[data-testid=mig-locked-link-migration\\.member]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=mig-upload-migration\\.member]").exists()).toBe(false);
+  });
+
+  it("locked step shows the backend reason and enable link when given", async () => {
+    stubApi(
+      migBase({
+        "/api/v1/migration/status": migStatus(
+          { row_version: 2 },
+          {
+            "migration.member": {
+              status: "locked",
+              writable: false,
+              reason: "你的角色不能做這一步，請找老闆、會計或倉管（後端）",
+              locked_reason: "要先啟用門市模組（後端）",
+              locked_link: { label: "前往啟用模組", to: "/company" },
+            },
+          },
+        ),
+      }),
+    );
+    const { wrapper } = await mountApp(PAGE);
+    await wrapper.get("[data-testid=mig-step-migration\\.supplier]").trigger("click");
+    await settle();
+    // 鎖住時照登後端的說明（不是角色權限的說明），並連到啟用模組
+    expect(wrapper.get("[data-testid=mig-locked-migration\\.member]").text()).toBe("要先啟用門市模組（後端）");
+    const link = wrapper.get("[data-testid=mig-locked-link-migration\\.member]");
+    expect(link.text()).toBe("前往啟用模組");
+    expect(link.attributes("href")).toBe("/company");
+    expect(wrapper.find("[data-testid=mig-reason-migration\\.member]").exists()).toBe(false);
     expect(wrapper.find("[data-testid=mig-upload-migration\\.member]").exists()).toBe(false);
   });
 

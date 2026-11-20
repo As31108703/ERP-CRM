@@ -59,6 +59,24 @@ export function localInputToIso(value: string): string | null {
   return Number.isNaN(d.valueOf()) ? null : d.toISOString();
 }
 
+const TAIPEI_DAY = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Taipei", year: "numeric", month: "2-digit", day: "2-digit" });
+
+/**
+ * 畫面上的日期一律「YYYY/MM/DD」（月與日補 0，與後端 `clock.slash_date` 相同，同一頁不會混用兩種寫法）。
+ * `YYYY-MM-DD` 照原日期；ISO 時刻換成臺北日期；缺值或無法解析時顯示「—」。
+ * 只用在顯示：送給 API 的值與 `<input type="date">` 的值仍是 `YYYY-MM-DD`。
+ */
+export function formatDate(value: string | null | undefined): string {
+  if (typeof value !== "string" || !value) return "—";
+  const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (day) return `${day[1]}/${day[2]}/${day[3]}`;
+  const ms = Date.parse(value);
+  if (Number.isNaN(ms)) return "—";
+  const parts = TAIPEI_DAY.formatToParts(ms);
+  const pick = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+  return `${pick("year")}/${pick("month")}/${pick("day")}`;
+}
+
 const DATE_TIME = new Intl.DateTimeFormat("zh-TW", {
   timeZone: "Asia/Taipei",
   year: "numeric",

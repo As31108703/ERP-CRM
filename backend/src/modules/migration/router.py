@@ -167,7 +167,9 @@ def missing_permission_reason(roles: frozenset[str], permission: str) -> str | N
         for role, granted in permissions.ROLE_PERMISSIONS.items()
         if permission in granted
     ]
-    return f"你的角色不能做這一步，請找{'或'.join(holders)}"
+    # 「老闆、會計或記帳士」：最後一個前用「或」，其餘用「、」
+    names = f"{'、'.join(holders[:-1])}或{holders[-1]}" if len(holders) > 1 else "".join(holders)
+    return f"你的角色不能做這一步，請找{names}"
 
 
 def _access(roles: frozenset[str], permission: str) -> dict[str, Any]:

@@ -331,6 +331,9 @@ describe("import wizard for migration", () => {
     await wrapper.get("[data-testid=import-confirm]").trigger("click");
     await settle();
     expect(wrapper.get("[data-testid=import-committing]").text()).toContain("匯入中，其他同仁的存檔會稍等");
+    // 同一句只報讀一次：外層不另設 aria-live，只有一個 status
+    expect(wrapper.get("[data-testid=import-committing]").attributes("aria-live")).toBeUndefined();
+    expect(wrapper.get("[data-testid=import-committing]").findAll("[role=status]")).toHaveLength(1);
     // 每 2 秒讀一次，直到寫入失敗
     await waitFor(() => wrapper.find("[data-testid=import-failed]").exists(), 5000);
     expect(gets).toBe(2);

@@ -2624,6 +2624,12 @@ export interface MigrationStep {
   /** 目前的人能不能做這一步（角色權限）；不能時 `reason` 說明要找誰。 */
   writable?: boolean;
   reason?: string | null;
+  /**
+   * 鎖住（`status === "locked"`）時的說明與連結（後端，例如「要先啟用會計模組」與
+   * `{label: "前往啟用模組", to: "/company"}`）。沒給時前端沿用「〈模組名稱〉模組完成後開放」。
+   */
+  locked_reason?: string | null;
+  locked_link?: { label: string; to: string } | null;
 }
 
 /** `GET /api/v1/migration/status` */
@@ -2719,6 +2725,11 @@ export interface BillingSubscription {
   pending_cycle: string | null;
   pending_extra_seats: number | null;
   row_version: number;
+  /** 能不能停止訂閱、恢復訂閱（後端依訂閱狀態判斷）。 */
+  can_cancel?: boolean;
+  can_resume?: boolean;
+  /** 到期日（`value` 是 ISO 時刻）與名稱（例如「試用到」「資料保留到」）；沒有日期時 null。 */
+  until?: { label: string; value: string } | null;
 }
 
 export interface UsageRow {

@@ -728,11 +728,15 @@ describe("vouchers", () => {
     await settle();
     const box = wrapper.get("[data-testid=pending-notice-backfill_dead]");
     expect(box.text()).toContain("補傳票沒有完成（後端訊息）");
+    // 有補傳票的提醒時，不說「所有單據都已經入帳」
+    expect(wrapper.find("[data-testid=pending-empty]").exists()).toBe(false);
     const button = wrapper.get("[data-testid=pending-notice-backfill_retry]");
     expect(button.text()).toBe("重新補傳票（後端）");
     await button.trigger("click");
     await settle();
     expect(callsTo(fetchMock, `${API}/posting/backfill-retry`)).toHaveLength(1);
     expect(wrapper.find("[data-testid=pending-notice-backfill_dead]").exists()).toBe(false);
+    // 提醒消失、也沒有待處理的項目：才說都已經入帳
+    expect(wrapper.find("[data-testid=pending-empty]").exists()).toBe(true);
   });
 });

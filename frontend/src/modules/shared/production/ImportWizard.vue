@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { ApiError, get } from "../../../api/client";
 import { downloadFile } from "../../../lib/download";
+import { formatDate } from "../../../lib/format";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import ItemForm from "../../inventory/production/ItemForm.vue";
 import { erpErrorMessage, staleAfter } from "./errors";
@@ -406,7 +407,7 @@ const committed = computed(() => batch.value?.status === "committed");
     <template v-else>
       <p class="ppage__meta" data-testid="import-file-name">檔案：{{ batch.file_name }}</p>
       <p v-if="batch.previous_upload" class="erp-void" role="status" data-testid="import-previous">
-        這份檔案之前已經上傳過（{{ batch.previous_upload.at.slice(0, 10) }}{{ batch.previous_upload.by_name ? `，${batch.previous_upload.by_name}` : "" }}）。如果不是要重新匯入，請不要再確認。
+        這份檔案之前已經上傳過（{{ formatDate(batch.previous_upload.at) }}{{ batch.previous_upload.by_name ? `，${batch.previous_upload.by_name}` : "" }}）。如果不是要重新匯入，請不要再確認。
       </p>
 
       <!-- 欄位設定 -->
@@ -450,8 +451,9 @@ const committed = computed(() => batch.value?.status === "committed");
       </section>
 
       <!-- 背景寫入中 -->
-      <section v-else-if="committing" class="ppage__section" data-testid="import-committing" aria-live="polite">
+      <section v-else-if="committing" class="ppage__section" data-testid="import-committing">
         <h2 class="ppage__section-title">匯入中</h2>
+        <!-- 只由這一句報讀（外層不另設 aria-live，避免同一句報讀兩次） -->
         <p class="ppage__lead" role="status">匯入中，其他同仁的存檔會稍等。完成後這裡會自動更新，可以先離開這一頁。</p>
       </section>
 

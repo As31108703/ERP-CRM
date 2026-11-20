@@ -30,7 +30,10 @@ watch(
   },
 );
 
-/** 同一個按鈕切換「顯示／隱藏」（焦點留在按鈕上，`aria-pressed` 表示目前是否顯示完整值）。 */
+/**
+ * 同一個按鈕切換「顯示／隱藏」（焦點留在按鈕上）。名稱本身就說出動作（「顯示完整電話」／「隱藏完整電話」），
+ * 所以不另用 `aria-pressed`（名稱會變的按鈕不再標示按下狀態，避免「隱藏…，已按下」的矛盾報讀）。
+ */
 function toggle(): void {
   if (revealed.value !== null) revealed.value = null;
   else void reveal();
@@ -65,12 +68,12 @@ async function reveal(): Promise<void> {
       class="mval__btn"
       :disabled="loading || (revealed === null && guard.disabled.value)"
       :title="guard.reason.value ?? undefined"
-      :aria-label="`顯示完整${label}`"
-      :aria-pressed="revealed !== null"
       data-testid="masked-toggle"
       @click="toggle"
     >
-      {{ loading ? "讀取中…" : revealed === null ? "顯示" : "隱藏" }}
+      <!-- 無障礙名稱以看得到的「顯示／隱藏」開頭（語音操作說得出來），欄位名稱只給報讀器 -->
+      <template v-if="loading">讀取中…</template>
+      <template v-else>{{ revealed === null ? "顯示" : "隱藏" }}<span class="sr-only">完整{{ label }}</span></template>
     </button>
     <span v-if="error" class="mval__error" role="alert" data-testid="masked-error">{{ error }}</span>
   </span>

@@ -12,7 +12,7 @@ from sqlalchemy import text
 from sqlmodel import Session
 
 from src.core import clock
-from src.modules.erp.accounting.closing import checks
+from src.modules.erp.accounting.closing import checks, month
 from src.modules.erp.accounting.posting import consumer as posting_consumer
 from tests.erp.accounting.helpers import consume_all, emit_test_event, posting_logs
 from tests.erp.einvoice.helpers import EINV, EinvUser
@@ -377,6 +377,15 @@ def test_reversal_after_opening_of_pre_opening_original(einv_owner: EinvUser):
         found = checks.documents(db, o.company_id, period)
     [reminder] = [r for r in found.required if "開帳日之前" in r.text]
     assert reminder.required is False and "調整傳票" in reminder.text
+    # 只有這個提醒、沒有業務草稿：摘要不說「還有業務單據草稿」，也不要求勾選「日後處理」
+    # （先選「沒有期初餘額」，讓期初這個前置條件不擋）
+    res = o.post("/api/v1/accounting/opening/skip", {})
+    assert res.status_code == 200, res.text
+    with Session(o.engine) as db:
+        step = month._documents(db, o.company_id, period)
+    assert step.status == "warn", step.reasons
+    assert step.summary == "有需要留意的提醒，不影響結帳"
+    assert step.ack is None
 
 
 def test_allowance_waits_for_its_invoice_voucher(einv_owner: EinvUser):

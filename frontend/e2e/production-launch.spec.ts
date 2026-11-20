@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { expect, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import {
+  horizontalOverflow,
   apiGet,
   chartOfAccounts,
   confirmedOrder,
@@ -164,8 +165,8 @@ test("launch › migration wizard full flow", async ({ browser }, info) => {
   const nextFirst = `${taipeiDay().slice(0, 7)}-01`.replace(/^(\d{4})-(\d{2})/, (_m, y: string, mo: string) => (mo === "12" ? `${Number(y) + 1}-01` : `${y}-${String(Number(mo) + 1).padStart(2, "0")}`));
   await expect(page.getByTestId("mig-opening-input")).toHaveValue(nextFirst);
   await page.getByTestId("mig-opening-save").click();
-  const [y, m] = nextFirst.split("-").map(Number);
-  await expect(page.getByTestId("mig-opening-current")).toHaveText(`目前的開帳日：${y}/${m}/1`);
+  // 畫面上的日期一律補 0（YYYY/MM/DD）
+  await expect(page.getByTestId("mig-opening-current")).toHaveText(`目前的開帳日：${nextFirst.replaceAll("-", "/")}`);
 
   // 2. 倉庫（第二個倉庫「中山店」）
   await step(page, "migration.warehouse");
@@ -294,7 +295,7 @@ test("launch › mobile preflight", async ({ browser }, info) => {
     await expect(wizard.getByTestId("import-review")).toBeVisible();
     await expect(wizard.getByTestId("import-problem-3")).toContainText("和第 2 列重複");
     // 390px 寬：預檢結果改成卡片，整頁不左右捲動
-    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    const overflow = await horizontalOverflow(page);
     expect(overflow).toBeLessThanOrEqual(0);
   } finally {
     await owner.context.close();

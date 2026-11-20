@@ -777,7 +777,8 @@ describe("platform entry is separate", () => {
         const spec = m[1] ?? m[2] ?? m[3] ?? "";
         if (!spec.startsWith(".")) continue;
         const target = relative(SRC, resolve(dirname(file), spec));
-        if (/^(stores|router|App|main|lib\/writeGuard|lib\/supportMode|lib\/linkToken)/.test(target) || target === "ui/FormDialog.vue") offenders.push(`${relative(SRC, file)} → ${spec}`);
+        // api/client（一般前端的請求與 pending）也不匯入：錯誤型別與解碼改從 api/errors 匯入
+        if (/^(stores|router|App|main|lib\/writeGuard|lib\/supportMode|lib\/linkToken|api\/client|api\/pending)/.test(target) || target === "ui/FormDialog.vue") offenders.push(`${relative(SRC, file)} → ${spec}`);
       }
     }
     expect(offenders).toEqual([]);
@@ -1020,6 +1021,28 @@ describe("platform launch tools (T23)", () => {
     expect(view.find("b").exists()).toBe(false);
     expect(wrapper.get("[data-testid=legal-row-terms-2]").text()).toContain("目前版本");
     expect(fetchMock.mock.calls.some((c) => ((c[1] as RequestInit | undefined)?.method ?? "GET") === "PATCH")).toBe(false);
+  });
+
+  it("tax id claims retry when the default filter load fails", async () => {
+    let fail = true;
+    const view = { items: [], status_options: [{ value: "open", label: "處理中（後端）" }], default_status: "open" };
+    const fetchMock = stubApi({
+      [`${P}/me`]: admin(),
+      [`${P}/tax-id-claims`]: () => (fail ? json(503, { error: { code: "unavailable", message: "暫時讀不到（後端）" } }) : json(200, view)),
+      [`${P}/tax-id-claims?status=open`]: view,
+    });
+    const { wrapper } = await mountPlatform("/tax-id-claims");
+    expect(wrapper.get("[data-testid=claims-error]").text()).toBe("暫時讀不到（後端）");
+    // 預設篩選還沒取得：篩選不能選，但可以重新讀取
+    expect((wrapper.get("[data-testid=claims-status]").element as HTMLSelectElement).disabled).toBe(true);
+    fail = false;
+    await wrapper.get("[data-testid=claims-retry]").trigger("click");
+    await settle();
+    expect(wrapper.find("[data-testid=claims-error]").exists()).toBe(false);
+    expect((wrapper.get("[data-testid=claims-status]").element as HTMLSelectElement).disabled).toBe(false);
+    expect((wrapper.get("[data-testid=claims-status]").element as HTMLSelectElement).value).toBe("open");
+    expect(callsTo(fetchMock, `${P}/tax-id-claims?status=open`, "GET")).toHaveLength(1);
+    expect(wrapper.find("[data-testid=claims-empty]").exists()).toBe(true);
   });
 
   it("tax id release needs reauth and the tax id again", async () => {

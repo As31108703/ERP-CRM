@@ -423,7 +423,7 @@ def test_step_access_for_warehouse_user(
     assert access["migration.item"] == (False, "你的角色不能做這一步，請找老闆或會計")
     assert access["migration.receivable"] == (
         False,
-        "你的角色不能做這一步，請找老闆或會計或記帳士",
+        "你的角色不能做這一步，請找老闆、會計或記帳士",
     )
     assert access["complete"] == (False, "你的角色不能做這一步，請找老闆或會計")
     status = keeper.ok(keeper.get(STATUS))
@@ -446,7 +446,7 @@ def test_step_access_for_bookkeeper(
     assert access["migration.customer"] == (False, "你的角色不能做這一步，請找老闆或會計")
     assert access["migration.opening_stock"] == (
         False,
-        "你的角色不能做這一步，請找老闆或會計或倉管",
+        "你的角色不能做這一步，請找老闆、會計或倉管",
     )
     assert access["complete"][0] is False
     # 被擋的步驟照樣由後端拒絕（畫面只是先說明）

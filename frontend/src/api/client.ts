@@ -1,5 +1,6 @@
 import { ref } from "vue";
-import type { AppMode, ErrorBody } from "./types";
+import { ApiError, decodeError, errorFrom } from "./errors";
+import type { AppMode } from "./types";
 import {
   clearPending,
   readPending,
@@ -9,28 +10,8 @@ import {
   type PendingOperation,
 } from "./pending";
 
-export class ApiError extends Error {
-  readonly status: number;
-  readonly code: string;
-  readonly retryAfterMs: number | null;
-  /** 後端錯誤的結構化資訊（例如 record_stale 的 `current_version`）；沒有時為 null。 */
-  readonly detail: Record<string, unknown> | null;
-
-  constructor(
-    status: number,
-    code: string,
-    message: string,
-    retryAfterMs: number | null = null,
-    detail: Record<string, unknown> | null = null,
-  ) {
-    super(message);
-    this.name = "ApiError";
-    this.status = status;
-    this.code = code;
-    this.retryAfterMs = retryAfterMs;
-    this.detail = detail;
-  }
-}
+// 錯誤型別與解碼放在 errors.ts（平台後台只匯入那兩個純函式，不帶進這支請求模組）；這裡再匯出維持相容
+export { ApiError, decodeError };
 
 /** 進行中的 API 請求數，頂部全域讀取進度條依此顯示。 */
 export const inflight = ref(0);
@@ -113,10 +94,6 @@ export function setSupportGrant(id: string | null): void {
   supportGrant = id;
 }
 
-export function getSupportGrant(): string | null {
-  return supportGrant;
-}
-
 /**
  * 正式模式以公司為範圍的標頭（模擬模式或尚未選公司時為空）。下載等自行呼叫 fetch 的地方也用它。
  * 支援模式另帶 `X-Support-Grant`。
@@ -180,45 +157,6 @@ export function dropPending(): boolean {
 
 function newKey(): string {
   return crypto.randomUUID();
-}
-
-/** 由狀態碼、回應文字與 Retry-After 標頭組出 ApiError（fetch 與 XHR 共用）。 */
-function errorFrom(status: number, text: string, retryAfter: string | null): ApiError {
-  let code = `http_${status}`;
-  let message = `請求失敗（HTTP ${status}）`;
-  let retryAfterMs: number | null = null;
-  let detail: Record<string, unknown> | null = null;
-  try {
-    const data = JSON.parse(text) as Partial<ErrorBody> & { message?: string; code?: string };
-    if (data?.error) {
-      code = data.error.code || code;
-      message = data.error.message || message;
-      if (typeof data.error.retry_after_ms === "number") retryAfterMs = data.error.retry_after_ms;
-      const d = data.error.detail;
-      if (d && typeof d === "object" && !Array.isArray(d)) detail = d as Record<string, unknown>;
-    } else {
-      code = data?.code || code;
-      message = data?.message || message;
-    }
-  } catch {
-    // 非 JSON 回應（例如 nginx 的 502 頁面），使用預設訊息
-  }
-  if (retryAfterMs === null) {
-    const seconds = retryAfter === null ? NaN : Number(retryAfter);
-    if (Number.isFinite(seconds) && seconds >= 0) retryAfterMs = seconds * 1000;
-  }
-  return new ApiError(status, code, message, retryAfterMs, detail);
-}
-
-/** 把非 2xx 的 fetch 回應解成 ApiError（下載等非 JSON 請求也共用）。 */
-export async function decodeError(res: Response): Promise<ApiError> {
-  let text = "";
-  try {
-    text = await res.text();
-  } catch {
-    // 讀不到內容時沿用預設訊息
-  }
-  return errorFrom(res.status, text, res.headers.get("Retry-After"));
 }
 
 async function request<T>(path: string, init: RequestInit): Promise<T> {

@@ -1,5 +1,6 @@
 import { shallowRef } from "vue";
-import { ApiError, decodeError } from "../api/client";
+import { ApiError, decodeError } from "../api/errors";
+import { formatDate } from "../lib/format";
 import { formatTwd } from "../lib/twd";
 
 /**
@@ -7,7 +8,7 @@ import { formatTwd } from "../lib/twd";
  *
  * 與一般使用者的前端完全分開：自己的工作階段（cookie `erpcrm_platform`，Path `/api/v1/platform`，
  * 由後端設定）、自己的 csrf 與營運人員狀態，不使用一般前端的 store、`/auth/me` 或公司標頭。
- * 只沿用 `ApiError` 與錯誤回應的解碼（純函式，不碰一般前端的工作階段）。
+ * 只沿用 `api/errors.ts` 的 `ApiError` 與錯誤回應的解碼（純函式，不碰一般前端的工作階段與請求模組）。
  *
  * - 讀取：`get`。
  * - 寫入：`write` 一律帶 `X-CSRF-Token` 與新的 `Idempotency-Key`；回應 `{result, replayed}`。
@@ -491,11 +492,8 @@ export function money(dollars: number | null | undefined): string {
   return typeof dollars === "number" && Number.isSafeInteger(dollars) ? formatTwd(dollars) : "—";
 }
 
-/** `YYYY-MM-DD` → 「YYYY/M/D」；缺值顯示「—」。 */
-export function dayText(value: string | null | undefined): string {
-  const m = typeof value === "string" ? /^(\d{4})-(\d{2})-(\d{2})/.exec(value) : null;
-  return m ? `${m[1]}/${Number(m[2])}/${Number(m[3])}` : "—";
-}
+/** 日期的顯示（共用的 `formatDate`：「YYYY/MM/DD」，與一般前端、後端相同）。 */
+export const dayText = formatDate;
 
 // ── 子專案 6 Task 23：個資事故、條款發布、統一編號申請 ──
 

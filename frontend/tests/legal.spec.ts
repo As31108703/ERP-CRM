@@ -156,6 +156,9 @@ describe("re-consent gate", () => {
     expect(gate.get("[data-testid=legal-gate-read-terms]").attributes("href")).toContain("/legal/terms");
     expect(wrapper.find("[data-testid=page-production-home]").exists()).toBe(false);
     expect(document.activeElement?.id).toBe("lgate-title");
+    expect(gate.get("[data-testid=legal-gate-lead]").text()).toContain("先匯出資料");
+    // 閘門擋住主內容時不顯示引導列
+    expect(wrapper.find("[data-testid=guide-bar]").exists()).toBe(false);
 
     // 先去匯出資料：略過同意畫面，到完整資料匯出包；上方留一行提示可以回來同意
     await wrapper.get("[data-testid=legal-gate-export]").trigger("click");
@@ -164,6 +167,12 @@ describe("re-consent gate", () => {
     expect(wrapper.find("[data-testid=legal-gate]").exists()).toBe(false);
     expect(wrapper.find("[data-testid=page-export]").exists()).toBe(true);
     expect(wrapper.get("[data-testid=legal-gate-band]").text()).toContain("服務條款（後端）");
+    // 提示列與其他狀態色帶排在一起：在引導列與通知之前
+    const bandEl = wrapper.get("[data-testid=legal-gate-band]").element;
+    const notices = wrapper.get(".shell__notices").element;
+    expect(bandEl.compareDocumentPosition(notices) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const guide = wrapper.find("[data-testid=guide-bar]");
+    if (guide.exists()) expect(bandEl.compareDocumentPosition(guide.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(callsTo(fetchMock, "/api/v1/legal/accept")).toHaveLength(0);
 
     // 回到同意畫面，逐份同意（個資委託處理條款帶公司）；全部同意後主內容恢復
@@ -226,6 +235,8 @@ describe("re-consent gate", () => {
     const { wrapper, router } = await mountApp("/overview");
     const gate = wrapper.get("[data-testid=legal-gate]");
     expect(gate.find("[data-testid=legal-gate-export]").exists()).toBe(false);
+    // 引言也不提匯出
+    expect(gate.get("[data-testid=legal-gate-lead]").text()).not.toContain("匯出");
     expect(gate.find("[data-testid=legal-gate-read-terms]").exists()).toBe(true);
     await gate.get("[data-testid=legal-gate-logout]").trigger("click");
     await settle();

@@ -1,5 +1,6 @@
 import { expect, test, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import {
+  horizontalOverflow,
   apiGet,
   createCompany,
   createCustomerId,
@@ -338,7 +339,7 @@ test("retail › count at store with loss 2 on mobile", async () => {
     await expect(tea).toContainText("實盤 3");
 
     // 不能左右捲動
-    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    const overflow = await horizontalOverflow(page);
     expect(overflow).toBeLessThanOrEqual(0);
 
     // 庫存與帳面一致
@@ -347,7 +348,7 @@ test("retail › count at store with loss 2 on mobile", async () => {
     await expect(stockCell(page, "中山店", "茉莉綠茶")).toHaveText("3");
     const store = await onHand(w.api, w.company, w.houses["中山店"]);
     expect(store[w.items[TEA]]).toBe("3");
-    const scroll = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    const scroll = await horizontalOverflow(page);
     expect(scroll).toBeLessThanOrEqual(0);
   } finally {
     await page.setViewportSize({ width: 1280, height: 720 });

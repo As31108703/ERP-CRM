@@ -96,12 +96,12 @@ export function readBase64(file: File): Promise<string> {
 
 const PARTS = (iso: string, opts: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Taipei", hour12: false, ...opts }).formatToParts(new Date(iso));
 
-/** 臺灣時間的短寫法（例如 `11/3 14:20`），用在「這份檔案在 11/3 14:20 由王小明匯入過」。 */
+/** 臺灣時間的短寫法（例如 `11/03 14:20`，月日補 0，與其他日期一致），用在「這份檔案在 11/03 14:20 由王小明匯入過」。 */
 export function shortTime(iso: string | null | undefined): string {
   if (!iso) return "";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "";
-  const parts = PARTS(iso, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  const parts = PARTS(iso, { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
   const v = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
   const hour = v("hour") === "24" ? "00" : v("hour");
   return `${v("month")}/${v("day")} ${hour}:${v("minute")}`;

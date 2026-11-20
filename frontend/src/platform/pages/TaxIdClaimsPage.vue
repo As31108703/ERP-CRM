@@ -107,7 +107,11 @@ async function submit(): Promise<void> {
         </select>
       </label>
     </div>
-    <p v-if="loadError" class="pf-error" role="alert" data-testid="claims-error">{{ loadError }}</p>
+    <!-- 讀取失敗（包括第一次取得預設篩選失敗、篩選還不能選時）：可以直接重試 -->
+    <div v-if="loadError" class="pf-actions">
+      <p class="pf-error" role="alert" data-testid="claims-error">{{ loadError }}</p>
+      <button type="button" class="btn btn--sm" :disabled="loading" data-testid="claims-retry" @click="load()">{{ loading ? "讀取中…" : "重新讀取" }}</button>
+    </div>
     <div ref="doneEl" tabindex="-1" class="pf-result">
       <p v-if="done" class="pf-ok" role="status" data-testid="claims-done">{{ done }}</p>
     </div>

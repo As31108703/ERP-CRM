@@ -69,8 +69,11 @@ interface Entry {
 }
 const entries = computed<Entry[]>(() => {
   if (!status.value) return [];
-  // 第 1 步不是後端的步驟：狀態燈直接顯示目前的開帳日（定了是綠色）
-  const first: Entry = { id: OPENING, n: 1, title: "設定開帳日", state: { tone: openingTouched.value ? "ok" : "info", label: dateText(status.value.opening_date) }, group: null };
+  // 第 1 步不是後端的步驟：狀態燈直接顯示目前的開帳日（定了是綠色）。
+  // 還沒定時說明「還沒設定」，免得把存著的預設值當成已經選好的日期（表單另外建議下個月 1 號）
+  const date = dateText(status.value.opening_date);
+  const label = openingTouched.value ? date : `還沒設定（目前 ${date}）`;
+  const first: Entry = { id: OPENING, n: 1, title: "設定開帳日", state: { tone: openingTouched.value ? "ok" : "info", label }, group: null };
   return [first, ...groups.value.map((g, i) => ({ id: g.main.key, n: i + 2, title: groupTitle(g), state: stepState(g.main), group: g }))];
 });
 const current = computed<Entry | null>(() => entries.value.find((e) => e.id === selected.value) ?? null);

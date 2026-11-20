@@ -43,11 +43,6 @@ export function clearSupportToken(): void {
   heldToken = null;
 }
 
-/** 測試用：直接放入權杖。 */
-export function holdSupportToken(token: string | null): void {
-  heldToken = token;
-}
-
 export interface SavedSupport {
   grant_id: string;
   company_id: string;

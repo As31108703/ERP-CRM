@@ -20,8 +20,8 @@ import { batchState, stepState } from "./stepState";
  * 下面列出這個種類還沒過期的匯入批次：還沒確認、寫入中或寫入失敗的批次可以打開繼續處理；
  * 寫入失敗只是提醒（整批沒有寫入，裁定 I-3）；期初庫存已寫入的批次可以作廢後重新匯入，
  * 作廢的批次標「已作廢」，全部作廢時這一步回到「還沒做」。
- * 鎖住的種類（要的模組沒有啟用）不顯示入口，說明「〈模組名稱〉模組完成後開放」（名稱是後端的
- * `requires_module_label`）。目前的人沒有這一步的權限（後端的 `writable`）時，上傳與略過停用，
+ * 鎖住的種類（要的模組沒有啟用）不顯示入口，照登後端的 `locked_reason` 與 `locked_link`（例如
+ * 「前往啟用模組」）；舊的回應沒有時說明「〈模組名稱〉模組完成後開放」（名稱是後端的 `requires_module_label`）。目前的人沒有這一步的權限（後端的 `writable`）時，上傳與略過停用，
  * 並顯示後端的 `reason`。完成開帳後不再提供上傳、略過與打開批次。
  */
 const props = defineProps<{ group: StepGroup; n: number; title: string; completed: boolean }>();
@@ -41,8 +41,14 @@ const ACCOUNT_BALANCE = "migration.account_balance";
 const key = computed(() => props.group.main.key);
 const canInvite = computed(() => auth.isCloud && can("company:manage_engagements"));
 
+/** 鎖住的說明：照登後端的 `locked_reason`；舊的回應沒有時沿用「〈模組名稱〉模組完成後開放」。 */
 function lockedText(step: MigrationStep): string {
-  return `${step.requires_module_label ?? step.requires_module ?? ""}模組完成後開放`;
+  return step.locked_reason || `${step.requires_module_label ?? step.requires_module ?? ""}模組完成後開放`;
+}
+/** 後端給的連結（例如「前往啟用模組」）；格式不對時不顯示。 */
+function lockedLink(step: MigrationStep): { label: string; to: string } | null {
+  const l = step.locked_link;
+  return l && typeof l.label === "string" && l.label && typeof l.to === "string" && l.to.startsWith("/") ? l : null;
 }
 /** 後端沒給 `writable`（舊回應）時當作可以，交給後端判斷。 */
 const writable = (step: MigrationStep): boolean => step.writable !== false;
@@ -107,7 +113,12 @@ const voidable = (step: MigrationStep, b: MigrationBatch): boolean => step.key =
         <h3 class="mig-kind__title">{{ step.label }}</h3>
         <StatusSignal :tone="stepState(step).tone" :label="stepState(step).label" />
       </header>
-      <p v-if="step.status === 'locked'" class="ppage__meta" :data-testid="`mig-locked-${step.key}`">{{ lockedText(step) }}</p>
+      <p v-if="step.status === 'locked'" class="ppage__meta mig-kind__locked">
+        <span :data-testid="`mig-locked-${step.key}`">{{ lockedText(step) }}</span>
+        <RouterLink v-if="lockedLink(step)" :to="lockedLink(step)!.to" class="btn btn--ghost btn--sm" :data-testid="`mig-locked-link-${step.key}`">
+          {{ lockedLink(step)!.label }}
+        </RouterLink>
+      </p>
       <div v-else-if="!completed" class="ppage__actions">
         <button type="button" class="btn btn--ghost btn--sm" :data-testid="`mig-template-${step.key}`" @click="template(step)">下載範本</button>
         <button type="button" class="btn btn--sm btn--primary" :disabled="!writable(step)" :aria-describedby="writable(step) ? undefined : `mig-reason-${n}-${step.key}`" :data-testid="`mig-upload-${step.key}`" @click="open(step.key)">上傳檔案</button>
@@ -176,6 +187,13 @@ const voidable = (step: MigrationStep, b: MigrationBatch): boolean => step.key =
 .mig-kind__title {
   margin: 0;
   font-size: 1rem;
+}
+.mig-kind__locked {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  overflow-wrap: anywhere;
 }
 .mig-kind__wizard {
   display: grid;
