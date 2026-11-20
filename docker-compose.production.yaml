@@ -42,8 +42,11 @@ x-prod-env: &prod-env
   MAIL__USER: ""
   MAIL__PASSWORD: ""
   MAIL__SENDER: ERP-CRM <noreply@erpcrm.localhost>
-  # 錯誤日誌（ERROR 以上，errors-YYYY-MM-DD.jsonl，保留 7 天）；一般日誌照舊在 stdout
+  # 錯誤日誌（ERROR 以上，errors-{程序}-YYYY-MM-DD.jsonl，保留 7 天）；一般日誌照舊在 stdout
   APP__LOG_DIR: /workdir/logs
+  # 營運公司（以自己名義開立訂閱費的公司 id，見 README「方案、試用與帳單」）。由根目錄 .env 帶入；
+  # 留空時訂閱與帳單不啟用，新公司不進入試用，/api/ready 的 billing_operator 是 warn
+  APP__BILLING__OPERATOR_COMPANY_ID: ${APP__BILLING__OPERATOR_COMPANY_ID:-}
 
 x-prod-network: &prod-network
   # 正式模式的前端（反向代理）使用固定 IP，後端只信任它送來的 X-Forwarded-For，

@@ -5,18 +5,23 @@ import vue from "@vitejs/plugin-vue";
 
 /**
  * 平台管理後台（`/platform/…`，子專案 6 Task 14）是另一個入口 `platform.html`。正式環境由 nginx
- * 的 `location /platform/` 送出 platform.html；開發伺服器在這裡做同樣的事（沒有副檔名的
- * `/platform` 路徑一律改送 platform.html，讓前端路由接手）。
+ * 的 `location /platform/` 送出 platform.html；開發伺服器與 `vite preview` 在這裡做同樣的事（沒有
+ * 副檔名的 `/platform` 路徑一律改送 platform.html，讓前端路由接手）。
  */
 function platformEntry(): Plugin {
+  const rewrite = (req: { url?: string }, _res: unknown, next: () => void): void => {
+    const path = (req.url ?? "").split(/[?#]/)[0];
+    if ((path === "/platform" || path.startsWith("/platform/")) && !/\.[a-z0-9]+$/i.test(path)) req.url = "/platform.html";
+    next();
+  };
   return {
     name: "erpcrm-platform-entry",
     configureServer(server) {
-      server.middlewares.use((req, _res, next) => {
-        const path = (req.url ?? "").split(/[?#]/)[0];
-        if ((path === "/platform" || path.startsWith("/platform/")) && !/\.[a-z0-9]+$/i.test(path)) req.url = "/platform.html";
-        next();
-      });
+      server.middlewares.use(rewrite);
+    },
+    // `vite preview`（端對端測試的專用環境）也照 nginx 的規則送出 platform.html
+    configurePreviewServer(server) {
+      server.middlewares.use(rewrite);
     },
   };
 }
