@@ -16,6 +16,8 @@ import ConsumerOptions from "./ConsumerOptions.vue";
  * 作廢在跨期時（`actions.void.mode = "allowance"`）改開全額折讓單：送 `POST …/allowances {reason, full: true}`，
  * 明細由後端依剩餘可折讓額組成（SP4 Task 13），標題與完成訊息也改成「開立全額折讓單」。
  * 折讓金額只收整數元（後端以元為單位）。
+ * 作廢系統自動開立的折讓單（銷貨退回產生）時，後端在折讓單帶 `void_warning`（作廢不會調整庫存與銷貨）：
+ * 照登這句提醒，多一個「我了解」的勾選，沒勾不能送出。
  * 送出失敗是 409／412（發票剛被改過）時通知頁面重新讀取（`stale`），對話框與錯誤訊息留著，再送一次就用新的版本號。
  */
 export type ActionKind = "void" | "cancel" | "allowance" | "fix" | "issue_draft" | "allowance_void" | "resolve_issue" | "resolve_void";
@@ -58,6 +60,9 @@ const needsLines = computed(() => props.kind === "allowance");
 /** 剩餘可折讓額的一句話（金額口徑：有統編是未稅、沒有統編是含稅）。 */
 const remainingText = computed(() => `這張發票還能折讓 ${yuan(inv.value.actions.allowance.remaining)} 元${isB2b.value ? "（未稅）" : "（含稅）"}。`);
 const needsReason = computed(() => props.kind !== "fix" && props.kind !== "issue_draft");
+/** 作廢自動開立的折讓單：後端的提醒（沒有就是 null）。 */
+const voidWarning = computed(() => (props.kind === "allowance_void" ? (props.allowance?.void_warning ?? null) : null));
+const acknowledged = ref(false);
 const needsContact = computed(() => isB2b.value && ((props.kind === "void" && inv.value.actions.void.mode === "void") || props.kind === "cancel"));
 
 const explanation = computed(() => {
@@ -80,6 +85,7 @@ watch(
     if ((props.kind === "cancel" || props.kind === "fix") && (!optionsLoaded.value || optionsFailed.value)) void loadOptions();
     reason.value = "";
     contacted.value = false;
+    acknowledged.value = false;
     error.value = "";
     outcome.value = "";
     providerNo.value = "";
@@ -101,6 +107,7 @@ const canSubmit = computed(() => {
   if (store.busy) return false;
   if (needsReason.value && !reason.value.trim()) return false;
   if (needsContact.value && !contacted.value) return false;
+  if (voidWarning.value && !acknowledged.value) return false;
   if ((props.kind === "resolve_issue" || props.kind === "resolve_void") && !outcome.value) return false;
   return true;
 });
@@ -197,6 +204,8 @@ async function submit(): Promise<void> {
     <form v-if="kind" class="einv-dialog" novalidate data-testid="einv-dialog" @submit.prevent="submit">
       <p v-if="explanation" class="einv-dialog__lead" data-testid="einv-dialog-explanation">{{ explanation }}</p>
 
+      <p v-if="voidWarning" class="erp-void" role="alert" data-testid="einv-dialog-void-warning">{{ voidWarning }}</p>
+
       <p v-if="fullAllowance" class="ppage__meta" data-testid="einv-dialog-remaining">{{ remainingText }}會全部折讓，明細由系統依發票內容組成。</p>
 
       <fieldset v-if="needsLines" class="einv-dialog__rows" data-testid="einv-allowance-rows">
@@ -244,6 +253,10 @@ async function submit(): Promise<void> {
       <label v-if="needsContact" class="ppage__check einv-dialog__contact">
         <input v-model="contacted" type="checkbox" data-testid="einv-dialog-contacted" />
         我已聯絡買方
+      </label>
+      <label v-if="voidWarning" class="ppage__check einv-dialog__contact">
+        <input v-model="acknowledged" type="checkbox" data-testid="einv-dialog-void-ack" />
+        我了解，庫存與銷貨要另外處理
       </label>
       <p v-if="error" class="ppage__error" role="alert" data-testid="einv-dialog-error">{{ error }}</p>
     </form>
