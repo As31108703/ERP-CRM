@@ -121,6 +121,30 @@ describe("license", () => {
     expect(band.get("[data-testid=license-band-link]").attributes("href")).toBe("/company/license");
   });
 
+  it("expired read-only band links owner to the license page", async () => {
+    const locked = "授權已過期，目前只能查詢與匯出（後端）";
+    const expired = license({ state: "expired", state_label: "已過期（後端）", days_left: 0, message: "", remind: false });
+    const lim = limits({ write_allowed: false, read_only_reason: "license_expired", message: locked });
+    stub(expired, {}, ownerView(), lim);
+    let { wrapper, router } = await mountApp("/overview");
+    // 授權色帶不再顯示；唯讀色帶帶著「前往系統授權」
+    expect(wrapper.find("[data-testid=license-band]").exists()).toBe(false);
+    const band = wrapper.get("[data-testid=read-only-band]");
+    expect(band.get("[data-testid=read-only-license]").attributes("href")).toBe("/company/license");
+    expect(band.get("[data-testid=read-only-license]").text()).toBe("前往系統授權");
+    // 已經在系統授權頁時不顯示
+    await router.push("/company/license");
+    await settle();
+    expect(wrapper.find("[data-testid=read-only-license]").exists()).toBe(false);
+    wrapper.unmount();
+
+    // 業務沒有 license:manage：不顯示
+    resetClient();
+    stub(expired, {}, roleView("sales"), lim);
+    ({ wrapper, router } = await mountApp("/overview"));
+    expect(wrapper.get("[data-testid=read-only-band]").find("[data-testid=read-only-license]").exists()).toBe(false);
+  });
+
   it("limits notice waits for the license and falls back when it fails", async () => {
     const warn = "授權還有 20 天到期（有效至 2027-12-31），請老闆聯絡我們續約並上傳新的授權檔";
     let release: (r: Response) => void = () => {};
