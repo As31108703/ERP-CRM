@@ -15,10 +15,12 @@
 - 支援工作階段存在、未過期（閒置 30 分鐘或到期）；授權存在、未撤銷、`starts_at <= now <
   expires_at`、屬於 `X-Company-Id` 的公司、未指定或指定給這位營運人員；營運人員未停用；
   公司未封存。任何一項不符一律 404 `support_grant_missing`（撤銷、到期立刻生效）；
-- 速率：每個支援工作階段每分鐘 `APP__RATE_LIMIT_PER_MINUTE` 次（超過 429，不寫稽核）；
+- 速率：每個支援授權每分鐘 `RATE_PER_GRANT` 次（不論幾位營運人員、幾個工作階段；超過 429，
+  不寫稽核）；
 - 權限：虛擬角色 `platform_support`（`permissions` 的 `:read` 權限，不含 `audit:read`），不符
   403 `permission_denied`；回應是檔案的路由（下載、匯出，回傳型別是 JSON 以外的 Response）
-  403 `support_read_only`。兩者都寫平台稽核 `support.denied`；
+  403 `support_read_only`。兩者都寫公司的 `audit_log` 與平台稽核 `support.denied`（`changes`
+  多記錯誤碼 `code`，老闆看得到支援人員試過什麼）；
 - 通過之後、**handler 執行之前**，在獨立的交易寫：公司的 `audit_log`（`support.viewed`、
   `actor_kind = platform_operator`、`platform_operator_id`、`support_grant_id`，目標由
   `audit.route_target(路由樣板)` 與路徑參數推得，`changes = {route, grant_id}`，有登記單號時加
@@ -76,6 +78,8 @@ COOKIE_PATH = "/api/v1"
 ENTRY_TTL = timedelta(seconds=60)
 IDLE_TIMEOUT = timedelta(minutes=30)
 RATE_WINDOW = timedelta(seconds=60)
+# 每個支援授權每分鐘最多幾次讀取（每次讀取寫兩筆只能新增的稽核紀錄，上限比帳號低）
+RATE_PER_GRANT = 120
 START_PATH = "/api/v1/support/session/start"
 END_PATH = "/api/v1/support/session/end"
 _TOKEN_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
@@ -91,6 +95,7 @@ SESSION_ENDED = "support.session_ended"
 GRANTS_LISTED = "support.grants.list"
 
 audit.register_event(VIEWED, "support", "平台支援人員查看")
+audit.register_event(DENIED, "support", "平台支援人員查看被拒絕")
 
 
 def grant_missing() -> Problem:
@@ -192,17 +197,27 @@ def resolve(
     return Support(session=session, grant=grant, operator=operator, company=company)
 
 
-def _hit(db: Session, session: SupportSessionRow, now: datetime, limit: int) -> None:
-    """支援工作階段的速率（每分鐘 `limit` 次）與最後存取時間；超過時 429，不計數。"""
-    start = session.rate_start
-    count = session.rate_count
-    if start is None or now - start >= RATE_WINDOW:
-        start, count = now, 0
-    if count >= limit:
-        retry = max(1, int((start + RATE_WINDOW - now).total_seconds() * 1000))
+# 以授權列計數（原子更新，同一個授權的並行讀取依序計數）；視窗過了就重新開始
+_RATE_HIT = text(
+    "UPDATE support_grant SET "
+    "rate_count = CASE WHEN rate_start IS NULL OR rate_start <= :since THEN 1 "
+    "ELSE rate_count + 1 END, "
+    "rate_start = CASE WHEN rate_start IS NULL OR rate_start <= :since THEN :now "
+    "ELSE rate_start END "
+    "WHERE id = :id RETURNING rate_start, rate_count"
+)
+
+
+def _hit(db: Session, support: Support, now: datetime) -> None:
+    """支援授權的速率（每分鐘 `RATE_PER_GRANT` 次）與工作階段的最後存取時間；超過時 429
+    （呼叫端回滾，不計數）。"""
+    row = db.execute(
+        _RATE_HIT, {"id": support.grant.id, "now": now, "since": now - RATE_WINDOW}
+    ).one()
+    if row.rate_count > RATE_PER_GRANT:
+        retry = max(1, int((row.rate_start + RATE_WINDOW - now).total_seconds() * 1000))
         raise Problem(429, "rate_limit", "操作較密集，請稍候再試", min(retry, 60_000))
-    session.rate_start = start
-    session.rate_count = count + 1
+    session = support.session
     session.last_seen_at = max(now, session.last_seen_at or now)
     db.add(session)
 
@@ -255,12 +270,25 @@ def _target(db: Session, request: Request, path: str | None, company_id: uuid.UU
     return target.kind, target_id, label
 
 
-def _record_view(db: Session, request: Request, support: Support, path: str | None, now) -> None:
+def _record(
+    db: Session,
+    request: Request,
+    support: Support,
+    path: str | None,
+    now: datetime,
+    *,
+    event: str = VIEWED,
+    code: str | None = None,
+) -> None:
+    """公司的 `audit_log` 與平台稽核各一筆：查看（`support.viewed`）或被拒絕
+    （`support.denied`，另記錯誤碼）。"""
     company_id = support.company.id
     kind, target_id, label = _target(db, request, path, company_id)
     changes: dict[str, Any] = {"route": path, "grant_id": support.grant.id}
     if label is not None:
         changes["doc_no"] = label
+    if code is not None:
+        changes["code"] = code
     actor = _Actor(
         db=db,
         now=now,
@@ -270,7 +298,7 @@ def _record_view(db: Session, request: Request, support: Support, path: str | No
     )
     audit.record(
         actor,
-        VIEWED,
+        event,
         kind,
         target_id,
         changes,
@@ -278,17 +306,20 @@ def _record_view(db: Session, request: Request, support: Support, path: str | No
         account_id=None,
         firm_id=None,
     )
+    detail: dict[str, Any] = {
+        "grant_id": support.grant.id,
+        "route": path,
+        "target_kind": kind,
+        "target_id": target_id,
+    }
+    if code is not None:
+        detail["code"] = code
     platform_audit.record(
         db,
-        action=VIEWED,
+        action=event,
         operator_id=support.operator.id,
         company_id=company_id,
-        detail={
-            "grant_id": support.grant.id,
-            "route": path,
-            "target_kind": kind,
-            "target_id": target_id,
-        },
+        detail=detail,
         at=now,
     )
 
@@ -309,23 +340,16 @@ def support_read(request: Request, settings: Settings, permission: str) -> Itera
         try:
             now = clock.utcnow()
             support = resolve(db, request, now, grant_id=grant_id, company_id=company_id, lock=True)
-            _hit(db, support.session, now, settings.app.rate_limit_per_minute)
+            _hit(db, support, now)
             roles = frozenset({permissions.PLATFORM_SUPPORT})
             if not permissions.has(roles, permission):
                 denied = Problem(403, "permission_denied", "平台支援人員不能查看這項資料")
             elif _file_route(request):
                 denied = file_blocked()
             if denied is not None:
-                platform_audit.record(
-                    db,
-                    action=DENIED,
-                    operator_id=support.operator.id,
-                    company_id=support.company.id,
-                    detail={"grant_id": support.grant.id, "route": path, "code": denied.code},
-                    at=now,
-                )
+                _record(db, request, support, path, now, event=DENIED, code=denied.code)
             else:
-                _record_view(db, request, support, path, now)
+                _record(db, request, support, path, now)
             db.commit()
         except BaseException:
             db.rollback()

@@ -5,10 +5,12 @@
 控制（`clock.utcnow`）。
 """
 
+import re
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -407,13 +409,56 @@ def test_every_support_read_audited(
     assert created[0]["platform_operator"] is None and created[0]["support_grant_id"] is None
     assert created[0]["event_label"] == "允許平台支援人員查看"
 
-    # 被拒絕的讀取不算查看，只寫平台稽核
+    # 被拒絕的讀取不算查看，但公司與平台的稽核都記下（老闆看得到支援人員試過什麼）
     assert error(op.get(AUDIT)) == (403, "permission_denied")
+    assert error(op.get("/api/v1/migration/templates/item.xlsx")) == (403, "support_read_only")
     assert len(_viewed(prod_engine, company)) == 2
     denied = _rows(
         prod_engine, "SELECT detail FROM platform_audit_log WHERE action = :a", a=identity.DENIED
     )
-    assert denied[0]["detail"]["code"] == "permission_denied"
+    assert [d["detail"]["code"] for d in denied] == ["permission_denied", "support_read_only"]
+    rows = _rows(
+        prod_engine,
+        "SELECT * FROM audit_log WHERE company_id = :c AND event = :e ORDER BY id",
+        c=company,
+        e=identity.DENIED,
+    )
+    assert [(r["actor_kind"], r["platform_operator_id"], r["support_grant_id"]) for r in rows] == [
+        ("platform_operator", op.id, grant)
+    ] * 2
+    assert rows[0]["changes"] == {"route": AUDIT, "grant_id": grant, "code": "permission_denied"}
+    owner.login()
+    shown = _ok(owner.get(f"{AUDIT}?event={identity.DENIED}"))["items"]
+    assert shown[0]["event_label"] == "平台支援人員查看被拒絕"
+    assert shown[0]["platform_operator"]["display_name"] == op.name
+
+
+def test_support_rate_is_per_grant(
+    app_client: TestClient,
+    prod_engine: Engine,
+    owner: LaunchUser,
+    fake_clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """速率以授權計：換一個工作階段、換一位營運人員都共用同一個計數。"""
+    company = owner.ready()
+    grant = _grant(owner)
+    monkeypatch.setattr(identity, "RATE_PER_GRANT", 3)
+    first = Operator(app_client, prod_engine, fake_clock, "a@example.com")
+    second = Operator(app_client, prod_engine, fake_clock, "b@example.com")
+    first.join(grant)
+    second.join(grant)
+    assert first.get(SHIPMENTS).status_code == 200
+    assert second.get(SHIPMENTS).status_code == 200
+    first.join(grant)  # 新的工作階段
+    assert first.get(SHIPMENTS).status_code == 200
+    res = second.get(SHIPMENTS)
+    assert error(res) == (429, "rate_limit")
+    assert error(first.get(SHIPMENTS)) == (429, "rate_limit")
+    # 超過上限的請求不計數、不寫稽核
+    assert len(_viewed(prod_engine, company)) == 3
+    fake_clock.advance(seconds=61)
+    assert second.get(SHIPMENTS).status_code == 200
 
 
 # --- 寫入一律拒絕 -----------------------------------------------------------------------------
@@ -538,14 +583,24 @@ def test_grant_lifecycle_mails(
     assert "已允許平台支援人員查看公司資料" in created["subject"]
     assert f"#{grant}" in created["body"]
     assert service.EXPLAIN.format(hours=24) in created["body"]
+    # 說明句講清楚支援人員看得到成本與會計資料（M-1）
+    assert "成本" in service.EXPLAIN and "會計" in service.EXPLAIN
     [job] = _rows(
         prod_engine, "SELECT run_after, payload FROM bg_job WHERE kind = :k", k=service.EXPIRED_KIND
     )
     assert job["payload"] == {"grant_id": grant}
+    # 一個已兌換的工作階段與一個沒有兌換的入口
+    early = Operator(app_client, prod_engine, fake_clock, "z@example.com")
+    early.join(grant)
+    assert early.enter(grant).status_code == 200
+    sessions = "SELECT count(*) AS n FROM support_session WHERE grant_id = :g"
+    assert _rows(prod_engine, sessions, g=grant)[0]["n"] == 2
     # 到期前不執行
     assert run_due_once(prod_engine, settings, service.EXPIRED_KIND) == 0
     fake_clock.advance(hours=24, seconds=1)
     assert run_due_once(prod_engine, settings, service.EXPIRED_KIND) == 1
+    # 到期工作刪除依這個授權的所有支援工作階段
+    assert _rows(prod_engine, sessions, g=grant)[0]["n"] == 0
     expired = outbox[1]
     assert "支援授權已到期" in expired["subject"] and f"#{grant}" in expired["body"]
 
@@ -600,3 +655,48 @@ def test_support_only_in_cloud(make_prod_client: Callable[..., TestClient]) -> N
     assert client.post("/api/v1/support/session/start", json={}).status_code == 404
     res = client.get(SHIPMENTS, headers={"X-Support-Grant": "1", "X-Company-Id": str(uuid.uuid4())})
     assert error(res) == (404, "support_grant_missing")
+
+
+# --- 入口權杖不進存取日誌（nginx） ------------------------------------------------------------
+
+NGINX = Path(__file__).resolve().parents[3] / "frontend" / "nginx.conf"
+
+
+def _nginx_map(conf: str, variable: str) -> Callable[[str], str]:
+    """nginx `map … $variable` 的正規表示式規則（依序，第一個符合的生效），換成 Python 語法。"""
+    match = re.search(r"map \S+ \$" + variable + r" \{(.*?)\n\}", conf, re.DOTALL)
+    assert match is not None, variable
+    rules = re.findall(r'"~(.+?)" "(.+?)";', match.group(1))
+    assert rules
+
+    def apply(value: str) -> str:
+        for pattern, replacement in rules:
+            found = re.match(pattern.replace("(?<", "(?P<"), value)
+            if found is not None:
+                return re.sub(r"\$\{(\w+)\}", lambda g: found.group(g.group(1)), replacement)
+        return value
+
+    return apply
+
+
+def test_support_token_not_logged_by_nginx() -> None:
+    conf = NGINX.read_text(encoding="utf-8")
+    request_uri = _nginx_map(conf, "log_request_uri")
+    referer = _nginx_map(conf, "log_referer")
+    token = "ab" * 32
+    for raw, masked in (
+        (f"/?support_token={token}", "/?support_token=***"),
+        (f"/?support_token={token}&x=1", "/?support_token=***&x=1"),
+        (f"/index.html?a=1&support_token={token}", "/index.html?a=1&support_token=***"),
+    ):
+        assert request_uri(raw) == masked
+        assert referer(f"https://app.example{raw}") == f"https://app.example{masked}"
+    # 既有的遮蔽照舊，其他網址不變
+    assert request_uri("/api/hooks/ecpay/abc?x=1") == "/api/hooks/ecpay/***?x=1"
+    assert request_uri("/?a=support_token") == "/?a=support_token"
+    # 日誌格式記遮蔽後的 Referer；SPA 頁面不送 Referer
+    [log_format] = re.findall(r"log_format masked_hooks (.*?);", conf, re.DOTALL)
+    assert "$log_referer" in log_format and "$http_referer" not in log_format
+    spa = re.search(r"location / \{(.*?)\n    \}", conf, re.DOTALL)
+    assert spa is not None
+    assert 'add_header Referrer-Policy "no-referrer" always;' in spa.group(1)

@@ -9,7 +9,8 @@
 - 兩個命令在公司唯讀時都可以執行（`limits.READ_ONLY_REQUIRED` 的 `support_grant.*`）。
 - `grants_view(ctx)`：`GET /api/v1/company/support-grants` 的內容（preflight R-29：說明句與時長選項
   也由後端給）。
-- 到期工作 `support.grant_expired`：授權沒有被撤銷時寄「已到期」給所有 owner（撤銷時已寄過）。
+- 到期工作 `support.grant_expired`：刪除依這個授權的支援工作階段（含沒有兌換的入口），授權沒有
+  被撤銷時寄「已到期」給所有 owner（撤銷時已寄過）。
 
 信件只寄給公司自己的 owner，內容不含營運人員的 email。
 """
@@ -45,8 +46,9 @@ LIST_MAX = 50
 SUBJECT_PREFIX = "【星軌 ERP】"
 # 畫面說明句（給前端；`{hours}` 換成時長）
 EXPLAIN = (
-    "平台支援人員可以查看您公司的資料畫面，不能新增、修改或刪除任何資料；每一次查看都會記在"
-    "操作紀錄；{hours} 小時後自動失效，您也可以隨時撤銷。"
+    "平台支援人員可以查看您公司的資料畫面，包括成本、毛利與會計帳務，不能新增、修改或刪除任何"
+    "資料，也不能下載或匯出檔案；每一次查看都會記在操作紀錄；{hours} 小時後自動失效，"
+    "您也可以隨時撤銷。"
 )
 STATUS_LABELS = {"active": "有效", "expired": "已到期", "revoked": "已撤銷"}
 
@@ -230,7 +232,9 @@ _COMPANY_NAME = text("SELECT company_name FROM workspace WHERE id = :c")
 
 
 def expired_mails(db: Session, grant_id: int) -> list[tuple]:
-    """到期通知：授權存在、沒有被撤銷時寄給所有 owner。"""
+    """到期通知：授權存在、沒有被撤銷時寄給所有 owner。依這個授權的支援工作階段（含沒有兌換的
+    入口）一併刪除（呼叫端提交）。"""
+    db.execute(delete(SupportSessionRow).where(col(SupportSessionRow.grant_id) == grant_id))
     row = db.get(SupportGrantRow, grant_id)
     if row is None or row.revoked_at is not None:
         return []
@@ -245,15 +249,18 @@ def expired_mails(db: Session, grant_id: int) -> list[tuple]:
 
 
 def run_expired(job: jobs.JobContext) -> None:
-    """背景工作 `support.grant_expired`：在授權到期時寄信給 owner（只讀取，不寫業務資料）。"""
+    """背景工作 `support.grant_expired`：在授權到期時刪除依它的支援工作階段，提交後寄信給 owner
+    （不寫業務資料）。"""
     grant_id = job.job.payload.get("grant_id")
     if not isinstance(grant_id, int) or isinstance(grant_id, bool):
         return
     with Session(job.engine) as db:
         try:
             mails = expired_mails(db, grant_id)
-        finally:
+            db.commit()
+        except BaseException:
             db.rollback()
+            raise
     for to, subject, body in mails:
         auth_service.deliver(job.settings, to, subject, body)
 

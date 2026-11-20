@@ -9,7 +9,8 @@
 --    主網站兌換一次），兌換後成為支援工作階段（cookie `erpcrm_support` 的權杖只存 sha256，
 --    `session_hash`）。到期時間是授權到期與營運人員工作階段 8 小時上限的較早者；每個讀取請求都
 --    重新檢查授權（撤銷立刻生效）。以外鍵掛在 support_grant 下面（停用刪除與匯出包由外鍵推得）。
---    `platform_session_id` 不設外鍵：營運人員登出或被停用時由應用程式一併刪除支援工作階段。
+--    `platform_session_id` 不設外鍵：營運人員登出或被停用時由應用程式一併刪除支援工作階段；
+--    授權撤銷或到期（到期工作）時刪除依這個授權的所有列（含沒有兌換的入口）。
 -- 3. audit_log：`platform_operator_id`（`actor_kind = 'platform_operator'` 的營運人員）與
 --    `support_grant_id`（依哪一個授權）。`actor_kind` 沒有 CHECK（preflight R-27），不必修改。
 --    稽核紀錄只能新增，兩個欄位都不設外鍵。
@@ -23,6 +24,9 @@ CREATE TABLE support_grant (
     expires_at TIMESTAMPTZ NOT NULL,
     revoked_at TIMESTAMPTZ,
     revoked_by UUID,
+    -- 支援讀取的速率（每個授權每分鐘，不論幾位營運人員、幾個工作階段）
+    rate_start TIMESTAMPTZ,
+    rate_count INT NOT NULL DEFAULT 0,
     CHECK (expires_at > starts_at AND expires_at - starts_at <= INTERVAL '72 hours'),
     CHECK ((revoked_at IS NULL) = (revoked_by IS NULL))
 );
@@ -41,8 +45,6 @@ CREATE TABLE support_session (
     started_at TIMESTAMPTZ,
     last_seen_at TIMESTAMPTZ,
     expires_at TIMESTAMPTZ NOT NULL,
-    rate_start TIMESTAMPTZ,
-    rate_count INT NOT NULL DEFAULT 0,
     created_at TIMESTAMPTZ NOT NULL,
     -- 還沒兌換：只有入口權杖；兌換後：只有工作階段權杖
     CHECK ((started_at IS NULL) = (session_hash IS NULL)),

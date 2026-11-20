@@ -38,6 +38,8 @@ class SupportGrantRow(SQLModel, table=True):
     expires_at: datetime = Field(sa_column=_tz())
     revoked_at: datetime | None = Field(default=None, sa_column=_tz(nullable=True))
     revoked_by: uuid.UUID | None = None
+    rate_start: datetime | None = Field(default=None, sa_column=_tz(nullable=True))
+    rate_count: int = 0
 
     def status(self, now: datetime) -> str:
         if self.revoked_at is not None:
@@ -68,6 +70,4 @@ class SupportSessionRow(SQLModel, table=True):
     started_at: datetime | None = Field(default=None, sa_column=_tz(nullable=True))
     last_seen_at: datetime | None = Field(default=None, sa_column=_tz(nullable=True))
     expires_at: datetime = Field(sa_column=_tz())
-    rate_start: datetime | None = Field(default=None, sa_column=_tz(nullable=True))
-    rate_count: int = 0
     created_at: datetime = Field(sa_column=_tz())
