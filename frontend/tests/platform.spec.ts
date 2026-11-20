@@ -1042,7 +1042,7 @@ describe("platform launch tools (T23)", () => {
     expect((wrapper.get("[data-testid=claims-status]").element as HTMLSelectElement).disabled).toBe(false);
     expect((wrapper.get("[data-testid=claims-status]").element as HTMLSelectElement).value).toBe("open");
     expect(callsTo(fetchMock, `${P}/tax-id-claims?status=open`, "GET")).toHaveLength(1);
-    expect(wrapper.get("[data-testid=claims-empty]").exists()).toBe(true);
+    expect(wrapper.find("[data-testid=claims-empty]").exists()).toBe(true);
   });
 
   it("tax id release needs reauth and the tax id again", async () => {
