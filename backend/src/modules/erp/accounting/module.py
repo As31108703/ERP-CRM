@@ -38,6 +38,7 @@ from datetime import date, datetime
 
 from sqlmodel import Session
 
+from src.core import clock
 from src.core.problem import Problem
 from src.modules.company import hooks
 from src.modules.erp import date_guard
@@ -49,7 +50,6 @@ from src.modules.erp.accounting.posting import consumer as posting_consumer
 from src.modules.erp.accounting.posting import engine as posting_engine
 from src.modules.erp.accounting.voucher import balance as _balance  # noqa: F401  (登記掛鉤)
 from src.modules.erp.accounting.voucher import periods
-from src.modules.erp.accounting.voucher.messages import slash_date
 from src.modules.erp.common import docs
 from src.modules.erp.common.settings import opening_date, register_opening_changed
 from src.modules.erp.costing import hooks as costing_hooks
@@ -83,7 +83,7 @@ def _on_enabled(db: Session, company: WorkspaceRow, now: datetime) -> None:
 
 
 def _enable_notice(db: Session, company_id: uuid.UUID) -> str:
-    day = slash_date(opening_date(db, company_id))
+    day = clock.slash_date(opening_date(db, company_id))
     return (
         f"會計從開帳日 {day} 開始記帳。啟用後，開帳日以來已經過帳的單據（進貨、出貨、門市銷售、"
         "成本結算、手動開立的發票等）會在背景自動補上傳票，記在單據當天；開帳日之前的交易不補傳票，"
@@ -95,7 +95,7 @@ def _enable_setup(db: Session, company_id: uuid.UUID) -> dict[str, str] | None:
     state, _voucher = opening_service.state_of(db, company_id)
     if state != opening_service.DRAFT:
         return None
-    day = slash_date(opening_date(db, company_id))
+    day = clock.slash_date(opening_date(db, company_id))
     if migration_state.opening_completed(db, company_id):
         return {
             "label": "填寫期初餘額",

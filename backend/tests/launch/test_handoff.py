@@ -3,6 +3,8 @@
 統一編號申請與釋出、事務所上限、邀請信額度用完時延後寄出與受邀人收件匣。"""
 
 import re
+import threading
+import time
 import uuid
 from datetime import date, timedelta
 from typing import Any
@@ -35,7 +37,7 @@ CLAIMS = "/api/v1/company/tax-id-claims"
 TAKEN = "12345675"
 FIRM = "/api/v1/firm"
 INBOX = "/api/v1/auth/invitations"
-INVITE_SUBJECT = "邀請您加入公司"
+INVITE_SUBJECT = "邀請你加入公司"
 
 
 def _admin(client: TestClient, engine: Engine, fake: FakeClock) -> Operator:
@@ -181,6 +183,46 @@ def test_release_blocked_for_paid_company(
     assert row["status"] == "open"
     [failed] = _audit(prod_engine, "tax_id_claims.release.failed")
     assert failed["detail"]["code"] == "tax_id_release_blocked"
+
+
+def test_release_waits_for_bill_being_paid(
+    app_client: TestClient, prod_engine: Engine, fake_clock: FakeClock, outbox: list
+) -> None:
+    """最終審查 m-2：沖帳正在把帳單改成已付、還沒提交時按下釋出，釋出先鎖住公司的全部帳單，
+    等付款提交後看到已付 → 409，公司不會被暫停刪除。"""
+    a = LaunchUser(app_client.app, prod_engine, "paying@example.com")
+    company_a = a.ready(tax_id=TAKEN)
+    bill = _insert_bill(prod_engine, company_a, "open")
+    b = LaunchUser(app_client.app, prod_engine, "claimant@example.com")
+    claim = _claim(b, TAKEN)
+    admin = _admin(app_client, prod_engine, fake_clock)
+    out: dict[str, Any] = {}
+
+    def release() -> None:
+        out["res"] = admin.post(f"/tax-id-claims/{claim}/release", {"confirm_tax_id": TAKEN})
+
+    with prod_engine.connect() as paying:
+        paying.execute(
+            text("UPDATE billing_bill SET status = 'paid', paid_at = now() WHERE id = :i"),
+            {"i": bill},
+        )
+        thread = threading.Thread(target=release)
+        thread.start()
+        deadline = time.monotonic() + 20
+        waiting = 0
+        while time.monotonic() < deadline and not waiting:
+            with prod_engine.connect() as conn:
+                waiting = conn.execute(
+                    text("SELECT count(*) FROM pg_locks WHERE NOT granted")
+                ).scalar_one()
+            time.sleep(0.05)
+        assert waiting, "釋出應該等正在付款的帳單"
+        paying.commit()
+    thread.join(60)
+    assert error(out["res"]) == (409, "tax_id_release_blocked")
+    assert _sub(prod_engine, company_a)["status"] == "trialing"
+    [row] = _rows(prod_engine, "SELECT status FROM billing_bill WHERE id = :i", i=bill)
+    assert row["status"] == "paid"
 
 
 def test_claim_daily_limit_and_reject(

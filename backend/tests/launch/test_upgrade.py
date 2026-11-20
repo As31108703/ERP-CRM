@@ -366,7 +366,7 @@ def test_updates_until_refused(
     settings = upg.with_app(license_file=str(license_file))
     code, out = _upgrade(settings, capsys, "--yes")
     assert code == 2, out
-    assert "您的授權包含 2027/12/31 以前發行的版本" in out
+    assert "你的授權包含 2027/12/31 以前發行的版本" in out
     assert upg.dumps() == []
     assert upg.version() == BASELINE_VERSION
 

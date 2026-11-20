@@ -24,6 +24,7 @@ from sqlmodel import Session
 from src.config.settings import Settings
 from src.core import clock
 from src.core.problem import Problem, ensure
+from src.modules.auth import service as auth_service
 from src.modules.billing import bills, subscription
 from src.platform import permissions
 
@@ -34,8 +35,6 @@ STATUSES = (OPEN, RELEASED, REJECTED)
 STATUS_LABELS = {OPEN: "處理中", RELEASED: "已釋出", REJECTED: "已駁回"}
 BLOCKED_MESSAGE = "這家公司已付費，不能直接釋出，請依事故流程處理"
 VOID_REASON = "統一編號已釋出"
-# 這個模組自己的信一律用「你」（共用的 `auth.service.MAIL_GREETING` 留給全面改用語時一起改）
-GREETING = "你好："
 LIST_LIMIT = 200
 
 _LIST = """
@@ -143,7 +142,7 @@ def _holder_mail(name: str, tax_id: str, purge_after: datetime | None) -> tuple[
     )
     return (
         "公司的統一編號已釋出，公司已暫停使用",
-        f"{GREETING}\n\n"
+        f"{auth_service.MAIL_GREETING}\n\n"
         f"「{name}」（統一編號 {tax_id}）的統一編號，經我們核對公司登記資料後，已釋出給登記的"
         f"公司使用。這家公司已暫停使用，目前只能登入查詢與匯出資料；{until}"
         "請盡快下載完整資料匯出包並妥善保存。\n\n如有疑問，請直接回覆這封信與我們聯絡。\n",
@@ -154,12 +153,12 @@ def _claimant_mail(tax_id: str, released: bool) -> tuple[str, str]:
     if released:
         return (
             "統一編號申請結果：已釋出",
-            f"{GREETING}\n\n你申請的統一編號 {tax_id} 已經釋出，"
+            f"{auth_service.MAIL_GREETING}\n\n你申請的統一編號 {tax_id} 已經釋出，"
             "現在可以登入並用這個統一編號建立公司。\n",
         )
     return (
         "統一編號申請結果",
-        f"{GREETING}\n\n你申請的統一編號 {tax_id} 經我們核對後，目前無法釋出。"
+        f"{auth_service.MAIL_GREETING}\n\n你申請的統一編號 {tax_id} 經我們核對後，目前無法釋出。"
         "如有疑問，請直接回覆這封信與我們聯絡。\n",
     )
 
@@ -174,7 +173,7 @@ def release(
     mails: list[tuple[str, str, str]],
 ) -> tuple[dict[str, Any], uuid.UUID | None]:
     """釋出統一編號（見模組說明），回傳 (平台稽核的 detail, 受影響的公司)。鎖的順序：申請 →
-    公司列 → 訂閱列。"""
+    公司列 → 公司的全部帳單 → 訂閱列。"""
     ensure(set(body) <= {"confirm_tax_id"}, 422, "payload_invalid", "參數不符")
     claim = _lock(db, raw_id)
     if body.get("confirm_tax_id") != claim.tax_id:
@@ -194,19 +193,17 @@ def release(
     company_id: uuid.UUID | None = None
     if holder is not None:
         company_id = holder.id
-        paid = db.execute(
-            text("SELECT 1 FROM billing_bill WHERE company_id = :c AND status = 'paid' LIMIT 1"),
-            {"c": holder.id},
-        ).first()
-        if paid is not None or subscription.is_operator(settings, holder.id):
+        # 先鎖住這家公司的全部帳單再判斷有沒有已付：正在沖帳的帳單要等付款提交後才看得到
+        # 「已付」（最終審查 m-2）。鎖序與收款相同：帳單 → 訂閱
+        paid = any(b.status == bills.PAID for b in bills.lock_all(db, holder.id))
+        if paid or subscription.is_operator(settings, holder.id):
             raise Problem(409, "tax_id_release_blocked", BLOCKED_MESSAGE)
         db.execute(
             text("UPDATE workspace SET tax_id_released_at = :now WHERE id = :c"),
             {"now": now, "c": holder.id},
         )
         # 未付的帳單一併系統作廢（與退訂相同的路徑：作廢帳單並排入營運公司沖回出貨單，已開的
-        # 發票依一般流程作廢或折讓），免得之後收到一家即將刪除的公司的款項。鎖的順序與收款相同：
-        # 帳單 → 訂閱
+        # 發票依一般流程作廢或折讓），免得之後收到一家即將刪除的公司的款項
         voided = bills.withdraw_open(db, holder.id, reason=VOID_REASON, now=now)
         if voided:
             detail["voided_bills"] = [str(b) for b in voided]

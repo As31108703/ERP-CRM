@@ -12,7 +12,8 @@
   - 已停用、暫停或已刪除：409 `subscription_status`；已經申請過：409 `cancel_requested`。
 - `resume(ctx)`：
   - 尚未生效（付費中或試用中、已申請停止）：取消申請，照常續用；
-  - 停用中（`cancelled`）：期間在今天之前的未付帳單已經過期，由系統作廢（同上），再排入今天開始的
+  - 停用中（`cancelled`）：繳費期限已過 `RESUME_GRACE_DAYS` 天的未付帳單已經過期，由系統作廢
+    （同上；期限內的沿用，重複恢復不會每天作廢重開，T10 n-1），沒有未付帳單時再排入今天開始的
     新帳單（Task 9 的 `billing.issue_bill`，與選擇方案相同的期間與去重），付款後由 `apply_paid`
     恢復為付費中；今天的帳單已經有了時不重複開立。刪除日期在 `RESUME_GRACE_DAYS` 天內時延到
     現在起 `RESUME_GRACE_DAYS` 天（刪除日當天恢復也不會被刪，m-2），請在新的刪除日前付款。
@@ -29,6 +30,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlmodel import Session
 
+from src.core import clock
 from src.core.problem import Problem
 from src.modules.billing import bills, subscription
 from src.modules.billing.entity import (
@@ -51,7 +53,7 @@ RESUME_REQUESTED = "billing.resume_requested"
 DEFERRED_STATUSES = (ACTIVE, TRIALING)
 # 沒有可以等的已付期間，立即停用
 IMMEDIATE_STATUSES = (PAST_DUE, READ_ONLY)
-# 停用中恢復訂閱時，刪除日期至少留這幾天付款
+# 停用中恢復訂閱時，刪除日期至少留這幾天付款；繳費期限過了這麼多天的未付帳單才算過期
 RESUME_GRACE_DAYS = 7
 CANCEL_VOID_REASON = "停止訂閱：作廢尚未開始的期間的帳單"
 STALE_VOID_REASON = "恢復訂閱：帳單的期間已過，改開新的帳單"
@@ -59,8 +61,43 @@ STALE_VOID_REASON = "恢復訂閱：帳單的期間已過，改開新的帳單"
 _OPEN_BILL = text("SELECT 1 FROM billing_bill WHERE company_id = :c AND status = 'open' LIMIT 1")
 
 
+def can_cancel(row: SubscriptionRow) -> bool:
+    """`cancel` 會接受的狀態：付費中、試用中（還沒申請過），或逾期、唯讀。"""
+    if row.status in DEFERRED_STATUSES:
+        return row.cancel_requested_at is None
+    return row.status in IMMEDIATE_STATUSES
+
+
+def can_resume(row: SubscriptionRow) -> bool:
+    """`resume` 會接受的狀態：已申請停止、尚未生效，或停用中。"""
+    if row.status in DEFERRED_STATUSES:
+        return row.cancel_requested_at is not None
+    return row.status == CANCELLED
+
+
+def until(row: SubscriptionRow) -> dict[str, str] | None:
+    """「方案與帳單」顯示的到期日 `{label, value}`（value 是 ISO 時刻）：試用中是試用結束、
+    停止訂閱或唯讀是資料保留到（刪除日）、其他是這一期結束；沒有日期時 None。"""
+    if row.status == TRIALING:
+        label, value = "試用到", row.trial_ends_at
+    elif row.status in (CANCELLED, READ_ONLY):
+        label, value = "資料保留到", row.purge_after
+    else:
+        label, value = "這一期到", row.current_period_end
+    return {"label": label, "value": clock.iso(value)} if value is not None else None
+
+
+def flags(row: SubscriptionRow) -> dict[str, Any]:
+    """`GET /billing` 的 `subscription` 另帶的欄位：可以停止、恢復訂閱與到期日（畫面照用，不自己
+    依狀態推導，final wave B5）。"""
+    return {"can_cancel": can_cancel(row), "can_resume": can_resume(row), "until": until(row)}
+
+
 def _locked(ctx: CommandContext) -> SubscriptionRow:
-    row = subscription.lock(ctx.db, ctx.require_workspace().id)
+    company_id = ctx.require_workspace().id
+    # 鎖序「帳單 → 訂閱」，與付款相同（最終審查 m-1）
+    bills.lock_open(ctx.db, company_id)
+    row = subscription.lock(ctx.db, company_id)
     if row is None:
         raise subscription.no_subscription()
     return row
@@ -130,8 +167,14 @@ def resume(ctx: CommandContext) -> str:
         return str(company_id)
     if row.status == CANCELLED:
         today = subscription.taipei_date(ctx.now)
+        # 繳費期限（`due_date = period_start`）過了 `RESUME_GRACE_DAYS` 天的未付帳單才算過期：
+        # 恢復訂閱後沒付款、隔天又按一次，沿用同一張帳單，不會每天作廢再重開（T10 n-1）
         stale = bills.withdraw_open(
-            ctx.db, company_id, reason=STALE_VOID_REASON, now=ctx.now, before=today
+            ctx.db,
+            company_id,
+            reason=STALE_VOID_REASON,
+            now=ctx.now,
+            before=today - timedelta(days=RESUME_GRACE_DAYS),
         )
         ctx.db.flush()
         if ctx.db.execute(_OPEN_BILL, {"c": company_id}).first() is None:

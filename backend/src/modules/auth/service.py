@@ -54,7 +54,7 @@ DEVICE_COOKIE_PATH = "/api/v1/auth"
 _HEX64_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 # 信件不放使用者自填的名稱：任何人都能用別人的 email 註冊，名稱可被拿來塞釣魚內容
-MAIL_GREETING = "您好："
+MAIL_GREETING = "你好："
 # 邀請信（由其他使用者觸發）的結尾：寄件者名稱只以純文字呈現
 INVITE_FOOTER = "\n本信由平台代寄，若不認識寄件者請忽略。\n"
 # 只做最基本的形狀檢查（有 @、兩邊非空、沒有空白），能不能收信由驗證信決定
@@ -422,17 +422,17 @@ def deliver(settings: Settings, to: str, subject: str, body: str) -> None:
 def _verify_mail(ctx: AuthContext, token: str) -> tuple[str, str]:
     link = tokens.link(public_origin(ctx.settings), "verify_email", token)
     return (
-        "請驗證您的 email",
+        "請驗證你的 email",
         f"{MAIL_GREETING}\n\n請在 48 小時內開啟以下連結，完成 email 驗證：\n{link}\n\n"
-        "如果您沒有申請帳號，請忽略這封信。\n",
+        "如果你沒有申請帳號，請忽略這封信。\n",
     )
 
 
 def _exists_mail() -> tuple[str, str]:
     return (
-        "有人以您的 email 申請帳號",
-        "這個 email 已經有帳號。如果是您本人，請直接登入；忘記密碼時可以在登入頁申請重設。\n"
-        "如果不是您本人，請忽略這封信，您的帳號不受影響。\n",
+        "有人以你的 email 申請帳號",
+        "這個 email 已經有帳號。如果是你本人，請直接登入；忘記密碼時可以在登入頁申請重設。\n"
+        "如果不是你本人，請忽略這封信，你的帳號不受影響。\n",
     )
 
 
@@ -441,7 +441,7 @@ def _reset_mail(ctx: AuthContext, token: str) -> tuple[str, str]:
     return (
         "重設密碼",
         f"{MAIL_GREETING}\n\n請在 1 小時內開啟以下連結重設密碼：\n{link}\n\n"
-        "如果您沒有申請重設密碼，請忽略這封信，原本的密碼仍然有效。\n",
+        "如果你沒有申請重設密碼，請忽略這封信，原本的密碼仍然有效。\n",
     )
 
 

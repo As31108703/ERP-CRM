@@ -25,10 +25,10 @@ invoice_no)`，`created_ref` 是期初未沖項目 id。開帳傳票已過帳時
 
 import uuid
 from collections.abc import Callable
-from datetime import date
 from decimal import Decimal
 from typing import Any
 
+from src.core import clock
 from src.core.problem import Problem
 from src.modules.erp.accounting.opening import service as acc_opening
 from src.modules.erp.accounting.voucher.service import AMOUNT_MAX
@@ -49,10 +49,6 @@ from src.platform.fileimport.kinds import (
 
 ACCOUNTING = "accounting"
 AMOUNTS = ("original_amount", "open_amount")
-
-
-def _slash(day: date) -> str:
-    return day.strftime("%Y/%m/%d")
 
 
 def not_available() -> Problem:
@@ -136,16 +132,16 @@ def _precheck(side: str, collection: str, kdef: fields.KindDef) -> Callable[...,
                     r.row_no,
                     "doc_after_opening",
                     field="doc_date",
-                    value=_slash(v["doc_date"]),
-                    opening_date=_slash(day),
+                    value=clock.slash_date(v["doc_date"]),
+                    opening_date=clock.slash_date(day),
                 )
             elif v.get("due_date") is not None and v["due_date"] < v["doc_date"]:
                 checks.error(
                     r.row_no,
                     "due_before_doc",
                     field="due_date",
-                    value=_slash(v["due_date"]),
-                    doc_date=_slash(v["doc_date"]),
+                    value=clock.slash_date(v["due_date"]),
+                    doc_date=clock.slash_date(v["doc_date"]),
                 )
         dup = rules.dups(
             rows,

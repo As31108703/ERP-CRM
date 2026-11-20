@@ -70,6 +70,9 @@ RECORD_KEYS = ("name", "phone", "email", "notes")
 audit.register_table(ProfileRow.__tablename__, PROFILE_AUDIT, personal=PERSONAL)
 audit.register_target("supplier", "供應商")
 audit.register_target("customer_profile", "客戶交易資料")
+# 客戶的統一編號已由另一家公司使用（例如訂閱帳單的客戶公司刪除後，統一編號被重新註冊）
+TAX_ID_DETACHED = "customer_profile.tax_id_detached"
+audit.register_event(TAX_ID_DETACHED, "customer_profile", "移除客戶的統一編號")
 
 
 def profile_missing() -> Problem:
@@ -370,6 +373,29 @@ def update_customer_profile(
         _replace_banks(ctx, customer.id, banks)
     _note(ctx, before, None, profile)
     return str(customer.id)
+
+
+def detach_tax_id(ctx: CommandContext, party_id: uuid.UUID, reason: str) -> bool:
+    """清掉這位客戶交易資料的統一編號（統一編號改由另一家公司使用；封存的客戶也可以），版本加 1，
+    並寫一筆公司稽核（`customer_profile.tax_id_detached`，記原本的統一編號與原因），會計看得到
+    客戶為什麼沒有統一編號了。已經沒有統一編號時不改，回傳 False。"""
+    profile = ctx.db.get(
+        ProfileRow,
+        {"company_id": _company(ctx), "party_id": party_id},
+        with_for_update=True,
+        populate_existing=True,
+    )
+    if profile is None or profile.tax_id is None:
+        return False
+    before = profile.tax_id
+    profile.tax_id = None
+    profile.row_version += 1
+    profile.updated_at = ctx.now
+    ctx.db.add(profile)
+    ctx.db.flush()
+    changes = {"tax_id": {"from": before, "to": None}, "reason": reason}
+    audit.record(ctx, TAX_ID_DETACHED, "customer_profile", str(party_id), changes)
+    return True
 
 
 def read_customer_profile(ctx: CommandContext, customer_id: str) -> dict[str, Any]:

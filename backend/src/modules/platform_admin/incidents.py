@@ -331,7 +331,7 @@ def add_companies(
 
 def _taipei(value: datetime) -> str:
     # 通知信給臺灣的收件人看：一律以臺北時間顯示（不是 UTC 的 ISO 字串）
-    return value.astimezone(clock.TAIPEI).strftime("%Y/%m/%d %H:%M") + "（臺北時間）"
+    return clock.slash_datetime_taipei(value) + "（臺北時間）"
 
 
 def _facts(row: Any) -> str:

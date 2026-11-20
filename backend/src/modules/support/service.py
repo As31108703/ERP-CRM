@@ -46,9 +46,9 @@ LIST_MAX = 50
 SUBJECT_PREFIX = "【星軌 ERP】"
 # 畫面說明句（給前端；`{hours}` 換成時長）
 EXPLAIN = (
-    "平台支援人員可以查看您公司的資料畫面，包括成本、毛利與會計帳務，不能新增、修改或刪除任何"
+    "平台支援人員可以查看你公司的資料畫面，包括成本、毛利與會計帳務，不能新增、修改或刪除任何"
     "資料，也不能下載或匯出檔案；每一次查看都會記在操作紀錄；{hours} 小時後自動失效，"
-    "您也可以隨時撤銷。"
+    "你也可以隨時撤銷。"
 )
 STATUS_LABELS = {"active": "有效", "expired": "已到期", "revoked": "已撤銷"}
 
@@ -83,10 +83,6 @@ def _operator(db: Session, value: object) -> OperatorRow | None:
     return row
 
 
-def _taipei(value: datetime) -> str:
-    return value.astimezone(clock.TAIPEI).strftime("%Y/%m/%d %H:%M")
-
-
 def _mail(ctx_db: Session, company_id: uuid.UUID, subject: str, body: str) -> list[tuple]:
     return [
         (email, f"{SUBJECT_PREFIX}{subject}", body)
@@ -100,8 +96,8 @@ def _created_mail(company: str, row: SupportGrantRow, operator: OperatorRow | No
         f"{auth_service.MAIL_GREETING}\n\n"
         f"「{company}」已允許平台支援人員查看公司資料{who}，支援授權 #{row.id}。\n\n"
         f"{EXPLAIN.format(hours=row.hours)}\n"
-        f"授權到 {_taipei(row.expires_at)} 自動失效。\n\n"
-        "如果這不是您公司的人建立的，請登入後到『支援授權』撤銷。\n"
+        f"授權到 {clock.slash_datetime_taipei(row.expires_at)} 自動失效。\n\n"
+        "如果這不是你公司的人建立的，請登入後到『支援授權』撤銷。\n"
     )
 
 
@@ -113,7 +109,7 @@ def create(ctx: CommandContext, body: dict[str, Any]) -> str:
     company = ctx.require_workspace()
     operator = _operator(ctx.db, body.get("operator_id"))
     if ctx.account is None:
-        raise Problem(403, "permission_denied", "您的角色沒有這項操作的權限")
+        raise Problem(403, "permission_denied", "你的角色沒有這項操作的權限")
     row = SupportGrantRow(
         company_id=company.id,
         created_by=ctx.account.id,
@@ -165,7 +161,7 @@ def revoke(ctx: CommandContext, grant_id: str) -> str:
     if row.status(ctx.now) != ACTIVE:
         raise Problem(409, "support_grant_closed", "這個支援授權已經到期或撤銷")
     if ctx.account is None:
-        raise Problem(403, "permission_denied", "您的角色沒有這項操作的權限")
+        raise Problem(403, "permission_denied", "你的角色沒有這項操作的權限")
     row.revoked_at = ctx.now
     row.revoked_by = ctx.account.id
     ctx.db.add(row)
@@ -178,7 +174,7 @@ def revoke(ctx: CommandContext, grant_id: str) -> str:
             company.id,
             "支援授權已撤銷",
             f"{auth_service.MAIL_GREETING}\n\n「{company.company_name}」的支援授權 #{row.id} "
-            f"已在 {_taipei(ctx.now)} 撤銷，平台支援人員不能再查看公司資料。\n",
+            f"已在 {clock.slash_datetime_taipei(ctx.now)} 撤銷，平台支援人員不能再查看公司資料。\n",
         )
     )
     return str(row.id)
@@ -244,7 +240,7 @@ def close_expired(db: Session, grant_id: int) -> list[tuple]:
         row.company_id,
         "支援授權已到期",
         f"{auth_service.MAIL_GREETING}\n\n「{name}」的支援授權 #{row.id} 已在 "
-        f"{_taipei(row.expires_at)} 到期，平台支援人員不能再查看公司資料。\n",
+        f"{clock.slash_datetime_taipei(row.expires_at)} 到期，平台支援人員不能再查看公司資料。\n",
     )
 
 

@@ -914,10 +914,12 @@ def run_commit_job(job: jobs.JobContext) -> None:
 
 
 # 這個批次還有會執行的背景寫入工作：排隊中、等重試，或執行中而租期未過（租期過了但次數還沒用完
-# 的會被再取走）。租期過了而次數用完的，下一次取工作時就會標成 dead，這裡先視同不會再執行
+# 的會被再取走）。租期過了而次數用完的，下一次取工作時就會標成 dead，這裡先視同不會再執行。
+# 還會執行的工作一定留著 dedup_key（`commit:{批次}`，只有失敗收尾或清掃時才放掉），所以以公司與
+# dedup_key 找，走唯一索引 `bg_job_company_dedup_idx`，不掃全部的匯入工作歷史（T2 n-1）
 _LIVE_JOB = (
-    "EXISTS (SELECT 1 FROM bg_job j WHERE j.kind = :kind "
-    "AND j.payload ->> 'batch_id' = b.id::text "
+    "EXISTS (SELECT 1 FROM bg_job j WHERE j.company_id = b.company_id "
+    "AND j.dedup_key = 'commit:' || b.id::text AND j.kind = :kind "
     "AND (j.status IN ('queued', 'failed') OR (j.status = 'running' "
     "AND (j.locked_until >= :now OR j.attempts < j.max_attempts))))"
 )
@@ -931,7 +933,10 @@ _LOCK_STALLED = sql_text(
     "SELECT b.id FROM imp_batch b "
     f"WHERE b.id = :batch AND b.status = 'committing' AND NOT {_LIVE_JOB} FOR UPDATE"
 )
-_RELEASE = sql_text("UPDATE bg_job SET dedup_key = NULL WHERE kind = :kind AND dedup_key = :key")
+_RELEASE = sql_text(
+    "UPDATE bg_job SET dedup_key = NULL WHERE kind = :kind AND dedup_key = :key "
+    "AND company_id = (SELECT company_id FROM imp_batch WHERE id = :batch)"
+)
 
 
 def _abandoned(db: Session, batch_id: uuid.UUID, now: datetime) -> bool:
@@ -941,7 +946,7 @@ def _abandoned(db: Session, batch_id: uuid.UUID, now: datetime) -> bool:
 
 def _release_dedup(db: Session, batch_id: uuid.UUID) -> None:
     """放掉這個批次舊工作的 dedup_key，重新確認時才排得進新的工作。"""
-    db.execute(_RELEASE, {"kind": COMMIT_JOB, "key": f"commit:{batch_id}"})
+    db.execute(_RELEASE, {"kind": COMMIT_JOB, "key": f"commit:{batch_id}", "batch": batch_id})
 
 
 def sweep_stalled(job: jobs.JobContext) -> int:
@@ -1110,11 +1115,13 @@ def problems_file(ctx: CommandContext, k: ImportKind, batch: ImpBatchRow) -> tup
             writer.writerow([*safe, *[""] * (width - len(cells)), note])
         return buf.getvalue().encode("utf-8-sig"), "text/csv; charset=utf-8", name
     # .xls 的問題清單也寫成 .xlsx（才能標紅）
-    return (
-        _problems_xlsx(table, header_no, notes),
-        XLSX_MEDIA_TYPE,
-        _download_name(batch.file_name, "xlsx"),
+    base = k.problem_template(ctx, table, header_no) if k.problem_template is not None else None
+    content = (
+        _problems_xlsx(table, header_no, notes)
+        if base is None
+        else _problems_on_template(base, table, header_no, notes)
     )
+    return content, XLSX_MEDIA_TYPE, _download_name(batch.file_name, "xlsx")
 
 
 def _cell_value(text: str, numeric: bool) -> Any:
@@ -1160,6 +1167,39 @@ def _problems_xlsx(
         hidden.append(table.field_keys)
         if table.template_id is not None:
             hidden.append([table.template_id])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _problems_on_template(
+    base: bytes, table: reader.Table, header_no: int, notes: dict[int, tuple[str, int | None]]
+) -> bytes:
+    """以種類的空白範本為底的問題清單：原檔的列寫進範本的資料頁（第一個工作表），多一欄
+    「問題說明」，問題格子標紅；範本的下拉選單、必填標色、說明與範例頁、隱藏頁照樣保留。
+    範本很小（只有表頭與設定），資料列數有種類的上限，以完整模式載入。"""
+    from openpyxl import load_workbook
+    from openpyxl.styles import PatternFill
+
+    fill = PatternFill(fill_type="solid", fgColor=PROBLEM_FILL)
+    wb = load_workbook(io.BytesIO(base))
+    ws = wb.worksheets[0]
+    width = _width(table.rows)
+    for index, cells in enumerate(table.rows):
+        row_no = index + 1
+        numeric = table.numeric_cols(index)
+        note, column = notes.get(row_no, ("", None))
+        if row_no == header_no:
+            note = PROBLEM_COLUMN
+        mark = column if column is not None else width if row_no in notes else None
+        for i, text in enumerate([*cells, *[""] * (width - len(cells)), note]):
+            # 只改值，範本格子的樣式（表頭粗體、必填標色）保留；以 = + - @ 開頭的存成純文字
+            cell = ws.cell(row=row_no, column=i + 1)
+            cell.value = _cell_value(text, i in numeric)
+            xlsx_text.guard(cell)
+            if i == mark:
+                cell.fill = fill
+    wb.active = 0
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()

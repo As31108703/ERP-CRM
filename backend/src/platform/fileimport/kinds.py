@@ -48,6 +48,10 @@ register_kind(ImportKind(
 - `retain_rows=True`：確認後的列不隨 7 天清除（`created_ref` 可以追溯每一列寫出的資料）。
 - `commit` 拋出 `RowCommitError(row_no, problem)` 表示某一列寫不進去；`set_created_ref` 記下
   每一列寫出的資料 id。
+- `problem_template(ctx, table, header_no) -> bytes | None`（選用）：問題清單（XLSX）以種類自己的
+  空白範本為底。回傳範本的 XLSX（第一個工作表是資料頁）時，框架把原檔的列寫進資料頁、加上
+  「問題說明」欄並把問題格子標紅，範本的其他內容（下拉選單、必填標色、文字格式、說明與範例頁、
+  隱藏頁）照樣保留；回傳 None（例如原檔不是這一版的範本）時照一般寫法只寫原檔的值。
 """
 
 import uuid
@@ -161,6 +165,7 @@ class ImportKind:
     notices: Callable[[CommandContext, "ImpBatchRow", list["ImpRowRow"]], list[str]] | None = None
     field_labels: Callable[[Mapping[str, Any]], Mapping[str, str]] | None = None
     extensions: tuple[str, ...] = (".csv", ".xlsx")
+    problem_template: Callable[[CommandContext, reader.Table, int], bytes | None] | None = None
 
     def field_def(self, key: str) -> FieldDef | None:
         return next((f for f in self.fields if f.key == key), None)

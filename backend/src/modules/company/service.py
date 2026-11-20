@@ -559,11 +559,11 @@ def _invite_mail(settings: Settings, company: WorkspaceRow, token: str) -> tuple
     link = tokens.link(auth_service.public_origin(settings), "invite", token)
     days = INVITE_TTL // timedelta(days=1)
     return (
-        "邀請您加入公司",
+        "邀請你加入公司",
         f"{auth_service.MAIL_GREETING}\n\n"
-        f"您受邀加入「{company.company_name}」（統一編號 {company.tax_id}）。"
+        f"你受邀加入「{company.company_name}」（統一編號 {company.tax_id}）。"
         f"請在 {days} 天內開啟以下連結接受邀請：\n{link}\n\n"
-        "如果您不認識這家公司，請忽略這封信。\n" + auth_service.INVITE_FOOTER,
+        "如果你不認識這家公司，請忽略這封信。\n" + auth_service.INVITE_FOOTER,
     )
 
 

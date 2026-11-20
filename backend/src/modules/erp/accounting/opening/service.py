@@ -40,6 +40,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session
 
+from src.core import clock
 from src.core.problem import Problem
 from src.core.twd import round_dollars
 from src.modules.erp.accounting import settings as acc_settings
@@ -447,7 +448,7 @@ def _steps(
 
 
 def _state_label(db: Session, company_id: uuid.UUID, state: str, voucher: VoucherRow | None) -> str:
-    day = messages.slash_date(opening_date(db, company_id))
+    day = clock.slash_date(opening_date(db, company_id))
     if voucher is not None:
         return f"開帳傳票 {voucher.doc_no} 已過帳（開帳日 {day}）。要修改期初餘額，請先沖回開帳傳票"
     if state == SKIPPED:
@@ -713,7 +714,7 @@ def post(ctx: CommandContext, *, suspense: bool = False) -> uuid.UUID:
             409,
             "opening_item_after_opening",
             f"有 {len(late)} 筆期初未沖項目（{numbers}）的單據日期晚於開帳日"
-            f"（{messages.slash_date(day)}），請把日期改成開帳日或之前，或移除這些項目再過帳",
+            f"（{clock.slash_date(day)}），請把日期改成開帳日或之前，或移除這些項目再過帳",
         )
     plan = _plan(ctx.db, company_id, _draft_lines(row))
     lines = plan.lines
@@ -725,7 +726,7 @@ def post(ctx: CommandContext, *, suspense: bool = False) -> uuid.UUID:
             "還沒有輸入任何期初餘額。公司剛成立、沒有期初餘額的話，請選「從今天開始，沒有期初餘額」",
         )
     y = messages.yuan
-    summary = f"開帳傳票（開帳日 {messages.slash_date(day)}）"
+    summary = f"開帳傳票（開帳日 {clock.slash_date(day)}）"
     if debit != credit:
         diff = abs(debit - credit)
         if not suspense:
@@ -834,7 +835,7 @@ def _item_values(
     invoice = _text(invoice_no, "發票號碼", required=False)
     day = opening_date(ctx.db, company_id)
     if not isinstance(doc_date, date) or doc_date > day:
-        raise _invalid(f"期初未沖項目的日期要在開帳日（{messages.slash_date(day)}）或之前")
+        raise _invalid(f"期初未沖項目的日期要在開帳日（{clock.slash_date(day)}）或之前")
     if due_date is not None and due_date < doc_date:
         raise _invalid("到期日不能早於單據日期")
     original = _amount(original_amount, "原始金額")

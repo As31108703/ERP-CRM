@@ -653,6 +653,29 @@ def test_template_roundtrip_with_problem_file(owner: ErpUser):  # noqa: F811
     problems = owner.get(f"{BATCHES}/{batch_id}/problems")
     sheet = load_workbook(io.BytesIO(problems.content))
     assert sheet["_fields"]["A2"].value == "migration.item@1"
+    # 問題清單以範本為底（T3 m4）：下拉選單、必填標色、說明與範例頁照樣保留
+    assert sheet.sheetnames == ["資料", "說明", "範例", "_fields"]
+    template = wb["資料"]
+    data = sheet["資料"]
+    assert (
+        len(data.data_validations.dataValidation)
+        == len(template.data_validations.dataValidation)
+        > 0
+    )
+    header = [c.value for c in data[1]]
+    note = header.index("問題說明")
+    assert header[:note] == [c.value for c in template[1]]
+    assert data.cell(row=1, column=1).fill.fgColor.rgb == template.cell(1, 1).fill.fgColor.rgb
+    assert data.cell(row=2, column=note + 1).value  # 這一列的問題說明
+    price = header.index("零售含稅價") + 1
+    assert data.cell(row=2, column=price).fill.fgColor.rgb.endswith(service.PROBLEM_FILL)
+    assert data.cell(row=2, column=1).value == "A-1"
+    # 修正後直接重傳問題清單
+    data.cell(row=2, column=price, value="1.23")
+    buf = io.BytesIO()
+    sheet.save(buf)
+    fixed = owner.upload_import("migration.item", buf.getvalue(), {}, "商品範本-問題.xlsx")
+    assert _batch(owner, fixed)["summary"]["error"] == 0
 
 
 # --- 修正第 1 輪 ------------------------------------------------------------------------

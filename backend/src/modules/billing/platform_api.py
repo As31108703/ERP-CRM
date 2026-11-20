@@ -93,7 +93,7 @@ def request_issue(db: Session, company_id: uuid.UUID, operator_id: uuid.UUID) ->
         raise Problem(
             409,
             "bill_exists",
-            f"{start:%Y/%m/%d} 開始的這一期已經有帳單了；要重開請先作廢原本的帳單",
+            f"{clock.slash_date(start)} 開始的這一期已經有帳單了；要重開請先作廢原本的帳單",
         )
     subscription.enqueue_bill(db, company_id, start, now, operator_id=operator_id, dedup=False)
     platform_audit.record(

@@ -153,8 +153,8 @@ def _precheck(
     release_date = version.RELEASE_DATE
     if release_date is not None and until is not None and release_date > until:
         raise Refused(
-            f"您的授權包含 {until:%Y/%m/%d} 以前發行的版本，這一版發行於 "
-            f"{release_date:%Y/%m/%d}。請聯絡我們更新授權後再升級，或繼續使用目前的版本"
+            f"你的授權包含 {clock.slash_date(until)} 以前發行的版本，這一版發行於 "
+            f"{clock.slash_date(release_date)}。請聯絡我們更新授權後再升級，或繼續使用目前的版本"
         )
     backup_dir = Path(settings.app.backup.dir)
     try:

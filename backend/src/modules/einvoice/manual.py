@@ -30,6 +30,7 @@ from typing import Any
 
 from sqlmodel import select
 
+from src.core import clock
 from src.core.problem import Problem
 from src.core.tax import TaxType
 from src.modules.einvoice import issuing
@@ -177,7 +178,7 @@ def manual_notes(ctx: CommandContext) -> list[str]:
     return [
         "這張發票開出後會自動記銷貨收入與銷項稅額（應收記在統編相同的客戶）。"
         "出貨單已經記過的銷售請不要再手動開立，以免重複記收入。",
-        f"發票的傳票過帳後，開帳日（{day.year}/{day.month}/{day.day}）就不能再改。"
+        f"發票的傳票過帳後，開帳日（{clock.slash_date(day)}）就不能再改。"
         "還在搬資料、開帳日還沒確定時，請先在「從舊系統搬資料」設定開帳日。",
     ]
 

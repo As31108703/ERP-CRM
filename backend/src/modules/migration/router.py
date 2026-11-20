@@ -12,12 +12,16 @@
     重新開帳的 `If-Match-Record` 用它；
   - `steps` 依精靈順序 `[{key, label, order, status, status_label, batches: [{id, status,
     status_label, rows, committed_at, voided}], skipped, requires_module, requires_module_label,
-    writable, reason}]`，`status` 是 `todo`｜`done`（有寫入完成的批次）｜
+    locked_reason, locked_link, writable, reason}]`，
+    `status` 是 `todo`｜`done`（有寫入完成的批次）｜
     `skipped`（使用者略過）｜
     `locked`（這一步要的模組沒有啟用：會計步驟要會計模組、會員要門市模組）；`status_label` 是
     狀態的白話名稱（批次的取自框架的 `STATUS_LABELS`，作廢的批次是「已作廢」）；
     `requires_module` 是這一步要啟用的模組、`requires_module_label` 是它的名稱（模組自己宣告的
-    `ModuleSpec.label`；沒有限制時都是 null）。`writable` 是目前的人的角色有沒有這一步的權限
+    `ModuleSpec.label`；沒有限制時都是 null）。`locked` 的步驟另帶 `locked_reason`（「啟用『會計』
+    模組後開放」，不能直接啟用時接著寫原因）與 `locked_link`（`{label: "前往啟用模組", to:
+    "/company"}`，目前的人可以啟用時才有），由 `company.modules.locked` 給；其他步驟都是 null。
+    `writable` 是目前的人的角色有沒有這一步的權限
     （搬遷種類是 `KindDef.permission`；核對是過帳開帳傳票的 `migration:finance`；完成開帳是
     `migration:complete`），沒有時 `reason` 說明要找誰（依權限表推得的角色名稱）。
     `batches` 是這一步還沒過期的匯入批次（`rows` 是沒有略過的列數，`voided` 是批次建立的
@@ -60,6 +64,7 @@ from sqlalchemy import func, select
 from sqlmodel import Session, col
 
 from src.core.problem import Problem, ensure
+from src.modules.company import modules as company_modules
 from src.modules.erp.common import docs, settings
 from src.modules.erp.common.settings_router import parse_opening_date
 from src.modules.migration import completion, fields, opening_stock, state, templates
@@ -179,6 +184,15 @@ def _module_label(module: str | None) -> str | None:
     return spec.label if spec is not None and spec.label else module
 
 
+def _locked_fields(ctx: CommandContext, module: str | None, status: str) -> dict[str, Any]:
+    """鎖住的步驟（要啟用的模組還沒啟用）的說明與連結（`company.modules.locked`）；
+    其他步驟都是 None。"""
+    if status != LOCKED or module is None:
+        return {"locked_reason": None, "locked_link": None}
+    reason, link = company_modules.locked(ctx, module)
+    return {"locked_reason": reason, "locked_link": link}
+
+
 def _final_steps(
     ctx: CommandContext, company_id: uuid.UUID, opening_status: str
 ) -> list[dict[str, Any]]:
@@ -196,6 +210,8 @@ def _final_steps(
             "skipped": False,
             "requires_module": None,
             "requires_module_label": None,
+            "locked_reason": None,
+            "locked_link": None,
             **_access(ctx.roles, permission),
         }
         for key, label, order, done, permission in (
@@ -254,6 +270,7 @@ def status_out(ctx: CommandContext) -> dict[str, Any]:
                 "skipped": kdef.kind in skipped,
                 "requires_module": kdef.requires_module,
                 "requires_module_label": _module_label(kdef.requires_module),
+                **_locked_fields(ctx, kdef.requires_module, status),
                 **_access(ctx.roles, kdef.permission),
             }
         )

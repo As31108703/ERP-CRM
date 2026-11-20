@@ -254,7 +254,7 @@ def test_add_open_item_after_post_and_reverse(acc_owner: AccUser, prod_engine: E
     acc_owner.lock_period("202611")
     res = acc_owner.post(f"{OPENING}/reverse", {"reason": "再改"})
     assert _error(res) == (409, "period_locked")
-    assert "開帳日 2026/11/1" in _message(res)
+    assert "開帳日 2026/11/01" in _message(res)
 
 
 def test_opening_date_after_reverse(acc_owner: AccUser):
@@ -502,7 +502,7 @@ def test_open_item_edit_and_delete(acc_owner: AccUser, erp_app: TestClient, prod
     # 日期不能晚於開帳日（後端訊息）
     late = acc_owner.patch(path, {**body, "doc_date": "2026-11-02"})
     assert _error(late) == (422, "payload_invalid")
-    assert "開帳日（2026/11/1）或之前" in _message(late)
+    assert "開帳日（2026/11/01）或之前" in _message(late)
     # 其他公司的人看不到這筆
     other = AccUser(erp_app.app, prod_engine, "other@example.com")
     other.ready_books(tax_id=TAX_IDS[1])
@@ -624,7 +624,7 @@ def test_post_checks_item_dates_against_opening_date(acc_owner: AccUser):
     assert acc_owner.save_opening([("3111", 0, 1000)]).status_code == 200
     res = acc_owner.post_opening()
     assert _error(res) == (409, "opening_item_after_opening")
-    assert "SO-1020" in _message(res) and "2026/10/1" in _message(res)
+    assert "SO-1020" in _message(res) and "2026/10/01" in _message(res)
     fixed = _item_body("receivable", customer, 1000, doc_no="SO-1020", doc_date="2026-09-30")
     assert acc_owner.patch(f"{OPENING_ITEMS}/{item['result']}", fixed).status_code == 200
     assert acc_owner.post_opening().status_code == 200

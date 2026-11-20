@@ -265,7 +265,7 @@ def test_control_mismatch_message(scene: AccUser):
         8: "duplicate_in_file",
     }
     assert by_row[3]["message"] == (
-        "應收帳款：您填 44,400，期初應收明細合計 39,900，差 4,500。請檢查是否漏了某張發票"
+        "應收帳款：你填 44,400，期初應收明細合計 39,900，差 4,500。請檢查是否漏了某張發票"
     )
     assert by_row[7]["message"] == (
         "『科目代碼』9999 不在公司的科目表。請先到會計的科目表新增，或用『新增科目』範本一起匯入"
