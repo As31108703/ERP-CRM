@@ -1,5 +1,5 @@
 import { shallowRef } from "vue";
-import { ApiError, decodeError } from "../api/client";
+import { ApiError, decodeError } from "../api/errors";
 import { formatTwd } from "../lib/twd";
 
 /**
@@ -7,7 +7,7 @@ import { formatTwd } from "../lib/twd";
  *
  * 與一般使用者的前端完全分開：自己的工作階段（cookie `erpcrm_platform`，Path `/api/v1/platform`，
  * 由後端設定）、自己的 csrf 與營運人員狀態，不使用一般前端的 store、`/auth/me` 或公司標頭。
- * 只沿用 `ApiError` 與錯誤回應的解碼（純函式，不碰一般前端的工作階段）。
+ * 只沿用 `api/errors.ts` 的 `ApiError` 與錯誤回應的解碼（純函式，不碰一般前端的工作階段與請求模組）。
  *
  * - 讀取：`get`。
  * - 寫入：`write` 一律帶 `X-CSRF-Token` 與新的 `Idempotency-Key`；回應 `{result, replayed}`。

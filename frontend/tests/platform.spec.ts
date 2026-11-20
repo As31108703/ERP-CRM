@@ -777,7 +777,8 @@ describe("platform entry is separate", () => {
         const spec = m[1] ?? m[2] ?? m[3] ?? "";
         if (!spec.startsWith(".")) continue;
         const target = relative(SRC, resolve(dirname(file), spec));
-        if (/^(stores|router|App|main|lib\/writeGuard|lib\/supportMode|lib\/linkToken)/.test(target) || target === "ui/FormDialog.vue") offenders.push(`${relative(SRC, file)} → ${spec}`);
+        // api/client（一般前端的請求與 pending）也不匯入：錯誤型別與解碼改從 api/errors 匯入
+        if (/^(stores|router|App|main|lib\/writeGuard|lib\/supportMode|lib\/linkToken|api\/client|api\/pending)/.test(target) || target === "ui/FormDialog.vue") offenders.push(`${relative(SRC, file)} → ${spec}`);
       }
     }
     expect(offenders).toEqual([]);

@@ -2,7 +2,7 @@
 import { toString as qrSvg } from "qrcode";
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { RouterLink } from "vue-router";
-import { ApiError } from "../../api/client";
+import { ApiError } from "../../api/errors";
 import "../../modules/auth/auth.css";
 import { acceptInvite, acceptSetup, clearInviteToken, errorText, peekInviteToken } from "../platformApi";
 

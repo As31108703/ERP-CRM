@@ -33,7 +33,7 @@ export const NAV: { name: string; label: string; capability: string }[] = [
   // 子專案 6 Task 23
   { name: "incidents", label: "個資事故", capability: CAP.incidentsManage },
   { name: "legal", label: "條款發布", capability: CAP.legalManage },
-  { name: "tax-id-claims", label: "統編申請", capability: CAP.taxIdClaimsManage },
+  { name: "tax-id-claims", label: "統一編號申請", capability: CAP.taxIdClaimsManage },
 ];
 
 export function homeRoute(): RouteLocationRaw {
@@ -61,7 +61,7 @@ export function createPlatformRouter(history: RouterHistory = createWebHistory(P
       { path: "/incidents", name: "incidents", component: IncidentsPage, meta: { capability: CAP.incidentsManage, title: "個資事故" } },
       { path: "/incidents/:id", name: "incident", component: IncidentDetailPage, props: true, meta: { capability: CAP.incidentsManage, title: "事故明細" } },
       { path: "/legal", name: "legal", component: LegalDocsPage, meta: { capability: CAP.legalManage, title: "條款發布" } },
-      { path: "/tax-id-claims", name: "tax-id-claims", component: TaxIdClaimsPage, meta: { capability: CAP.taxIdClaimsManage, title: "統編申請" } },
+      { path: "/tax-id-claims", name: "tax-id-claims", component: TaxIdClaimsPage, meta: { capability: CAP.taxIdClaimsManage, title: "統一編號申請" } },
       { path: "/:pathMatch(.*)*", redirect: { name: "home" } },
     ],
   });
