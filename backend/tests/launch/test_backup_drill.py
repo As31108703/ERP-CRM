@@ -643,6 +643,16 @@ def test_tool_errors_drop_data_lines() -> None:
     assert "invalid input syntax for type integer" in message and "value too long" in message
     for leaked in ("王小明", "A123456789"):
         assert leaked not in message, leaked
+    # 任何一行都遮蔽：WARNING／FATAL、值裡有換行、值裡有引號（引號不成對時遮到行尾）
+    odd = pgtools.ToolError(
+        "pg_restore",
+        'pg_restore: warning: skipped value "陳大文\n臺中市測試路 2 號"\n'
+        'FATAL:  bad value "林"小美" here\n'
+        "ERROR:  unterminated 'B987654321",
+    )
+    message = pgtools.safe_message(odd, Settings())
+    for leaked in ("陳大文", "臺中市", "小美", "B987654321"):
+        assert leaked not in message, leaked
 
 
 def test_ready_and_health_warn_on_unencrypted_backups(

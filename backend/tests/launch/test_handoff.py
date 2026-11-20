@@ -213,7 +213,10 @@ def test_release_waits_for_bill_being_paid(
         while time.monotonic() < deadline and not waiting:
             with prod_engine.connect() as conn:
                 waiting = conn.execute(
-                    text("SELECT count(*) FROM pg_locks WHERE NOT granted")
+                    text(
+                        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                        "AND cardinality(pg_blocking_pids(pid)) > 0"
+                    )
                 ).scalar_one()
             time.sleep(0.05)
         assert waiting, "釋出應該等正在付款的帳單"

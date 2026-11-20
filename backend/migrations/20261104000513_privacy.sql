@@ -97,12 +97,14 @@ RETURNS timestamptz
 LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE
 SET timezone = 'UTC'
 SET datestyle = 'ISO, YMD'
+SET timezone_abbreviations = 'Default'
 AS $$
 DECLARE
     raw text := unified ->> 'placed_at';
     placed timestamptz;
 BEGIN
-    IF raw ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}' THEN
+    -- 只接受完整的 ISO 8601（日期，或日期加時間與 Z／±hh:mm），不吃縮寫時區與 BC
+    IF raw ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}([T ][0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]+)?)?(Z|[+-][0-9]{2}(:?[0-9]{2})?)?)?$' THEN
         BEGIN
             placed := raw::timestamptz;
         EXCEPTION WHEN others THEN

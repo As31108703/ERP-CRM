@@ -329,7 +329,12 @@ def _wait_for_lock_waiter(engine: Engine) -> None:
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
         with engine.connect() as conn:
-            if conn.execute(text("SELECT count(*) FROM pg_locks WHERE NOT granted")).scalar_one():
+            if conn.execute(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                    "AND cardinality(pg_blocking_pids(pid)) > 0"
+                )
+            ).scalar_one():
                 return
         time.sleep(0.05)
     raise AssertionError("另一個交易應該在等帳單的鎖")

@@ -43,20 +43,45 @@ def _data_line(line: str) -> bool:
     return bare.upper().startswith(_DATA_LINE_PREFIXES)
 
 
-# 引號裡的值（`invalid input syntax for type integer: "王小明"`）；`ERROR:` 行一律遮蔽
-_QUOTED = re.compile(r'"[^"]*"|\'[^\']*\'')
+# 引號裡的值（`invalid input syntax for type integer: "王小明"`）：任何一行都遮蔽。
+# 值裡可能有換行或引號，所以一行裡某種引號是奇數個時，從第一個引號遮到行尾，
+# 並把下一行到對應引號為止也遮掉（寧可多遮）
 _MASKED = '"…"'
+_HOLE = "\x00"
 
 
-def _mask_error_line(line: str) -> str:
-    """`ERROR:` 行的引號內容換成 `"…"`：COPY 的型別錯誤會帶出一個欄位值。"""
-    return _QUOTED.sub(_MASKED, line) if "ERROR:" in line.upper() else line
+def _mask_quote(lines: list[str], quote: str) -> list[str]:
+    pair = re.compile(f"{quote}[^{quote}]*{quote}")
+    out: list[str] = []
+    still_open = False
+    for line in lines:
+        if still_open:
+            end = line.find(quote)
+            if end < 0:
+                out.append(_HOLE)
+                continue
+            line = _HOLE + line[end + 1 :]
+            still_open = False
+        if line.count(quote) % 2:
+            line = pair.sub(_HOLE, line[: line.index(quote)]) + _HOLE
+            still_open = True
+        else:
+            line = pair.sub(_HOLE, line)
+        out.append(line)
+    return out
+
+
+def _mask_quoted(detail: str) -> list[str]:
+    """遮蔽引號內容（COPY 的型別錯誤、警告都可能帶出欄位值），回傳逐行結果。"""
+    lines = detail.replace(_HOLE, "").splitlines()
+    lines = _mask_quote(_mask_quote(lines, '"'), "'")
+    return [line.replace(_HOLE, _MASKED) for line in lines]
 
 
 def safe_message(exc: "ToolError", settings: Settings) -> str:
-    """給紀錄與畫面的工具錯誤：去掉可能帶資料內容的行、遮蔽 `ERROR:` 行引號裡的值，再經
+    """給紀錄與畫面的工具錯誤：遮蔽引號裡的值、去掉可能帶資料內容的行，再經
     `scrub_pii` 與密鑰遮蔽。"""
-    lines = [_mask_error_line(line) for line in exc.detail.splitlines() if not _data_line(line)]
+    lines = [line for line in _mask_quoted(exc.detail) if not _data_line(line)]
     text_value = f"{exc.tool} 執行失敗：" + " / ".join(
         line.strip() for line in lines if line.strip()
     )
