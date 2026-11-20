@@ -10,11 +10,15 @@
 1. 狀態轉換（`subscription.advance`）：以系統身分執行命令 `billing.status_change`（公司列鎖內
    重新計算，與使用者的選擇方案依序執行），每一步寫一筆平台稽核 `billing.status_changed`
    （`detail = {"from", "to"}`；換期是 `billing.period_renewed`），公司的稽核紀錄另有一筆
-   「方案狀態變更」。收據 key 帶日期：同一天重跑不會重複轉換。
+   「方案狀態變更」。收據 key 帶日期：同一天重跑不會重複轉換。轉為停用（申請停止訂閱的本期或
+   試用期結束）時，同一個交易作廢期間從結束日開始的未付帳單（`cancel.void_future_bills`，I-2）。
 2. 停用、試用到期唯讀或統一編號已釋出的暫停滿 90 天（`purge_after`）：排入 Task 10 的平台工作
    `billing.purge`（`dedup_key = billing.purge:{公司}:{purge_after 的台北日期}`：同一個刪除日期
    只排一次；恢復訂閱後再停用時刪除日期不同，可以再排入）。暫停的公司不做狀態轉換與提醒，
-   只有統一編號已釋出的會排入刪除。
+   只有統一編號已釋出的會排入刪除。停在 `dead` 的刪除工作（重試用完）：公司仍可刪除、或資料庫
+   已刪除但還沒有 `purge.finished`（檔案沒刪完）時，以新的去重鍵
+   `billing.purge:{公司}:retry:{今天的台北日期}` 重新排入（一天一次），平台稽核 `purge.requeued`
+   （修正回合 1 I-1）。
 3. 付費中與逾期（沒有申請停止訂閱）在本期結束前 7 天內：下一期還沒有帳單時排入 Task 9 的
    平台工作 `billing.issue_bill`（計畫裁定 22；`dedup_key = bill:{公司}:{下一期開始日}`）。
 4. 提醒信（`mails.due` → `mails.send`，以 `billing_reminder_log` 去重）。
@@ -29,14 +33,18 @@ from datetime import datetime, time
 from typing import Any
 
 from loguru import logger
+from sqlalchemy import text
 from sqlmodel import Session, col, select
 
 from src.core.problem import Problem
-from src.modules.billing import bills, mails, purge, subscription
+from src.modules.billing import bills, cancel, mails, purge, subscription
 from src.modules.billing.entity import (
+    ACTIVE,
+    CANCELLED,
     CLOSED,
     SUSPENDED,
     TAX_ID_RELEASED,
+    TRIALING,
     SubscriptionRow,
 )
 from src.platform import jobs, platform_audit
@@ -48,6 +56,7 @@ PURGE = purge.KIND
 STATUS_CHANGED = "billing.status_changed"
 PERIOD_RENEWED = "billing.period_renewed"
 BACKFILLED = "billing.subscription_backfilled"
+PURGE_REQUEUED = "purge.requeued"
 # 下一期的帳單在本期結束前幾天開立（計畫裁定 22）
 BILL_LEAD_DAYS = 7
 
@@ -84,11 +93,17 @@ def _status_change(now: datetime) -> Callable[[CommandContext, dict[str, Any]], 
         row = subscription.lock(ctx.db, company_id)
         if row is None:
             raise _Unchanged()
+        # 停用的生效日：付費中是本期結束、試用中是試用結束（轉換前的值）
+        effective = {ACTIVE: row.current_period_end, TRIALING: row.trial_ends_at}.get(row.status)
         moves = subscription.advance(ctx.db, row, now)
         if not moves:
             raise _Unchanged()
         ctx.db.add(row)
         ctx.db.flush()
+        if any(after == CANCELLED for _before, after in moves):
+            cancel.void_future_bills(
+                ctx.db, company_id, subscription.taipei_date(effective or now), now
+            )
         for before, after in moves:
             if after == subscription.RENEWED:
                 platform_audit.record(
@@ -152,6 +167,46 @@ def _purge_due(db: Session, row: SubscriptionRow, now: datetime) -> None:
         dedup_key=purge_dedup_key(row),
         now=now,
     )
+
+
+# 停在 dead 的刪除工作：同一家公司沒有還會再執行的刪除工作、也還沒有 `purge.finished`
+_DEAD_PURGES = text(
+    "SELECT DISTINCT CAST(j.payload ->> 'company_id' AS uuid) AS company_id FROM bg_job j "
+    "WHERE j.kind = :kind AND j.company_id IS NULL AND j.status = 'dead' "
+    "AND NOT EXISTS (SELECT 1 FROM bg_job o WHERE o.kind = :kind AND o.company_id IS NULL "
+    "  AND o.payload ->> 'company_id' = j.payload ->> 'company_id' "
+    "  AND o.status IN ('queued', 'running', 'failed')) "
+    "AND NOT EXISTS (SELECT 1 FROM platform_audit_log a WHERE a.action = :finished "
+    "  AND CAST(a.company_id AS text) = j.payload ->> 'company_id') "
+    "ORDER BY 1"
+)
+
+
+def _requeue_dead_purges(db: Session, now: datetime) -> list[uuid.UUID]:
+    """重試用完（`dead`）的刪除工作：公司仍可刪除、或資料庫已刪除但檔案還沒刪完時，以帶今天
+    日期的去重鍵重新排入（一天一次），平台稽核 `purge.requeued`（I-1）。回傳重新排入的公司。"""
+    day = subscription.taipei_date(now).isoformat()
+    done: list[uuid.UUID] = []
+    for company_id in db.execute(
+        _DEAD_PURGES, {"kind": PURGE, "finished": purge.FINISHED}
+    ).scalars():
+        row = db.get(SubscriptionRow, company_id)
+        if not (purge.eligible(row, now) or purge.closed(db, company_id)):
+            continue
+        job_id = jobs.insert_job(
+            db,
+            PURGE,
+            {"company_id": str(company_id)},
+            company_id=None,
+            dedup_key=f"{PURGE}:{company_id}:retry:{day}",
+            now=now,
+        )
+        if job_id is not None:
+            platform_audit.record(
+                db, action=PURGE_REQUEUED, company_id=company_id, detail={"job_id": job_id}, at=now
+            )
+            done.append(company_id)
+    return done
 
 
 def _bill_due(db: Session, row: SubscriptionRow, now: datetime) -> None:
@@ -237,6 +292,12 @@ def run(job: jobs.JobContext, now: datetime) -> int:
                     db.commit()
         except Exception as exc:
             logger.warning("訂閱排程處理公司 {} 失敗：{}", company_id, type(exc).__name__)
+    try:
+        with Session(job.engine) as db:
+            _requeue_dead_purges(db, now)
+            db.commit()
+    except Exception as exc:
+        logger.warning("訂閱排程重新排入刪除工作失敗：{}", type(exc).__name__)
     return changed
 
 

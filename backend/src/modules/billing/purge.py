@@ -18,7 +18,12 @@
    寫 `billing_company_record`（名稱、統一編號、各表筆數）。登入中指向這家公司的工作階段改為
    沒有目前公司。
 4. 提交後刪除上傳檔與匯出檔（`{storage_dir}/*/{company_id}` 底下的資料夾），寫平台稽核
-   `purge.finished`（各表筆數）。
+   `purge.finished`（各表筆數）。刪不掉的檔案讓工作失敗（重試，最後 `dead`），不當作已刪除。
+
+可以接續（修正回合 1 I-1）：資料庫已提交、檔案還沒刪完（工作程序當掉、刪檔失敗）時，公司已是
+`closed`，重跑的工作（`handle`）看到已刪除的公司就只重新刪檔（`finish_files`，可重複執行），
+還沒有 `purge.finished` 時補寫（筆數取自 `billing_company_record`）。每日排程對停在 `dead` 的
+刪除工作以新的去重鍵重新排入（`tick`，平台稽核 `purge.requeued`）。
 
 日誌與平台稽核只記公司 id、表名與筆數，不記任何資料內容。
 """
@@ -99,18 +104,15 @@ def _delete_rows(db: Session, company_id: uuid.UUID) -> dict[str, int]:
 
 
 def remove_files(storage_dir: str | None, company_id: uuid.UUID) -> int:
-    """刪除 `{storage_dir}/*/{company_id}` 底下的資料夾（附件、封存包、匯出檔），回傳資料夾數。"""
+    """刪除 `{storage_dir}/*/{company_id}` 底下的資料夾（附件、封存包、匯出檔），回傳資料夾數。
+    可以重複執行（已刪的不存在）；刪不掉時拋出 OSError（不忽略，工作重試）。"""
     if not storage_dir:
         return 0
     root = Path(storage_dir)
     removed = 0
-    try:
-        candidates = sorted(root.glob(f"*/{company_id}"))
-    except OSError:
-        return 0
-    for path in candidates:
+    for path in sorted(root.glob(f"*/{company_id}")):
         if path.is_dir() and not path.is_symlink():
-            shutil.rmtree(path, ignore_errors=True)
+            shutil.rmtree(path)
             removed += 1
     return removed
 
@@ -127,8 +129,10 @@ def purge_company(
         try:
             db.execute(text(f"SET LOCAL erpcrm.purge_company = '{uuid.UUID(str(company_id))}'"))
             company = db.get(WorkspaceRow, company_id, with_for_update=True)
-            if company is None or company.tax_id is None:
+            if company is None:
                 raise RuntimeError(f"公司 {company_id} 不存在")
+            if company.tax_id is None:
+                raise RuntimeError(f"公司 {company_id} 沒有統一編號（不是正式模式的公司）")
             row = subscription.lock(db, company_id)
             _require(row, company_id, now)
             assert row is not None
@@ -157,8 +161,38 @@ def purge_company(
         except BaseException:
             db.rollback()
             raise
+    finish_files(engine, company_id, storage_dir)
+    logger.info("公司 {} 已刪除：{} 張表、{} 筆", company_id, len(counts), sum(counts.values()))
+    return counts
+
+
+_FINISHED = text("SELECT 1 FROM platform_audit_log WHERE action = :a AND company_id = :c LIMIT 1")
+_RECORDED = text("SELECT purged_counts FROM billing_company_record WHERE company_id = :c")
+
+
+def closed(db: Session, company_id: uuid.UUID) -> bool:
+    """資料庫的刪除已提交：訂閱 `closed`、公司已封存而且統一編號已釋出。"""
+    row = db.get(SubscriptionRow, company_id)
+    company = db.get(WorkspaceRow, company_id)
+    return (
+        row is not None
+        and row.status == CLOSED
+        and company is not None
+        and company.archived_at is not None
+        and company.tax_id_released_at is not None
+    )
+
+
+def finish_files(engine: Engine, company_id: uuid.UUID, storage_dir: str | None) -> bool:
+    """資料庫刪除提交之後：刪上傳檔與匯出檔（可重複執行，刪不掉時拋出），還沒有 `purge.finished`
+    時寫入（筆數取自 `billing_company_record`）。回傳這次是否寫了 `purge.finished`。"""
     folders = remove_files(storage_dir, company_id)
     with Session(engine) as db:
+        if db.execute(_FINISHED, {"a": FINISHED, "c": company_id}).first() is not None:
+            if folders:
+                logger.info("公司 {} 補刪了 {} 個資料夾", company_id, folders)
+            return False
+        counts = dict(db.execute(_RECORDED, {"c": company_id}).scalar() or {})
         platform_audit.record(
             db,
             action=FINISHED,
@@ -167,8 +201,7 @@ def purge_company(
             at=clock.utcnow(),
         )
         db.commit()
-    logger.info("公司 {} 已刪除：{} 張表、{} 筆", company_id, len(counts), sum(counts.values()))
-    return counts
+    return True
 
 
 def _json(value: Any) -> str:
@@ -176,12 +209,15 @@ def _json(value: Any) -> str:
 
 
 def handle(job: jobs.JobContext) -> None:
-    """平台工作 `billing.purge`（`company_id` 為空，R-21）。已刪除、恢復訂閱或日期改了的公司
-    不刪，只記平台稽核 `purge.skipped`（工作結束為完成，不重試）。"""
+    """平台工作 `billing.purge`（`company_id` 為空，R-21）。資料庫已刪除的公司只接續刪檔與補寫
+    `purge.finished`（I-1）；恢復訂閱或日期改了的公司不刪，只記平台稽核 `purge.skipped`
+    （工作結束為完成，不重試）。"""
     company_id = uuid.UUID(str(job.job.payload["company_id"]))
+    storage_dir = job.settings.app.storage_dir
     with Session(job.engine) as db:
+        already = closed(db, company_id)
         row = db.get(SubscriptionRow, company_id)
-        if not eligible(row, job.now):
+        if not already and not eligible(row, job.now):
             platform_audit.record(
                 db,
                 action=SKIPPED,
@@ -191,7 +227,10 @@ def handle(job: jobs.JobContext) -> None:
             )
             db.commit()
             return
-    purge_company(job.engine, company_id, job.now, storage_dir=job.settings.app.storage_dir)
+    if already:
+        finish_files(job.engine, company_id, storage_dir)
+        return
+    purge_company(job.engine, company_id, job.now, storage_dir=storage_dir)
 
 
 jobs.register_kind(KIND, handle)

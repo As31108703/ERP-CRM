@@ -18,8 +18,12 @@ payload `{company_id, operator_id | None, period_start}`；自動排入（選擇
 3. 在營運公司（`app.billing.operator_company_id`；沒有設定時工作失敗 `operator_company_missing`）
    以系統身分執行命令 `billing.issue_operator_doc`（收據 key `bill:{bill_id}`）：
    - 訂單的買方快照是客戶公司的名稱與老闆的 email（B2B 發票不列印，以 email 寄送）；
-   - 以客戶公司的統一編號找 crm 客戶（`parties.api.match_parties`，統一編號是權威鍵，不比名稱），
-     找不到時建立（名稱與發票抬頭是客戶公司的名稱）；
+   - 找營運公司的 crm 客戶（`_customer`，不比名稱）：先以客戶公司 id 推得的編號
+     （`customer_code`：`WS` + 公司 id，建立時寫入，是權威鍵），再以統一編號（Task 9 建立、沒有
+     這個編號的舊客戶）。統一編號曾被刪除的公司使用過（`workspace.tax_id_released_at`，重新註冊）
+     時，統一編號對到的是舊公司的客戶：不沿用，把舊客戶的統一編號移除（交易單據保留當時的
+     買方資料），為新公司建立新的客戶（修正回合 1 m-7）。找不到時建立（編號、名稱與發票抬頭
+     是客戶公司的）；
    - 服務類商品 `PLAN-{plan}-{cycle}`、`SEAT-{cycle}` 不存在時建立（`item_type=service`、應稅）；
    - `sales.api.create_order(..., price_includes_tax=False, confirm=True)`，再以 `ship_order`
      過帳出貨：
@@ -33,6 +37,15 @@ payload `{company_id, operator_id | None, period_start}`；自動排入（選擇
    公司列鎖讓同時執行的兩筆工作依序進行，第二筆看到已有帳單就直接回傳。
 4. 寄帳單信給客戶公司所有 owner（`mails.send`，種類 `bill_issued`，每張帳單一次），再交給收款
    轉接器（`collector.current().charge`；人工收款一律 pending）。
+
+系統作廢的帳單（`bills.withdraw`：停止訂閱、恢復訂閱時過期的帳單，Task 10 修正回合 1 I-2）由
+平台工作 `billing.reverse_operator_doc` 在營運公司以系統身分執行命令
+`billing.reverse_operator_doc`（收據 key `reverse:{bill_id}`）沖回出貨單
+（`sales.api.reverse_shipment`：還沒開發票時作廢出貨單與訂單、撤回發票請求；已開發票時開銷貨
+退回單，子專案 4 依一般流程作廢發票或開折讓），平台稽核 `billing.operator_doc_reversed`
+`{bill_id, result}`。發票正在開立時稍後重試；其他不會因重試而改變的失敗（409／422，例如期間
+已鎖帳）結束工作並記平台稽核 `billing.operator_doc_reverse_failed {bill_id, code}`，由我們的
+會計在營運公司處理。
 """
 
 import uuid
@@ -40,7 +53,7 @@ from datetime import date
 from typing import Any
 
 from loguru import logger
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlmodel import Session
 
 from src.core.problem import Problem
@@ -57,6 +70,8 @@ from src.platform.commands import Command
 from src.platform.context import CommandContext, WorkspaceRow
 
 ISSUE_OPERATOR_DOC = "billing.issue_operator_doc"
+REVERSE_OPERATOR_DOC = bills.REVERSE_OPERATOR_DOC
+CUSTOMER_DETACHED = "billing.operator_customer_detached"
 
 commands.register_production(
     subscription.MODULE,
@@ -71,6 +86,19 @@ commands.register_production(
 )
 
 
+commands.register_production(
+    subscription.MODULE,
+    Command(
+        REVERSE_OPERATOR_DOC,
+        "sales:write",
+        "system",
+        label="沖回訂閱費帳單的出貨單",
+        cloud_only=True,
+        allow_system=True,
+    ),
+)
+
+
 def operator_missing() -> Problem:
     return Problem(409, "operator_company_missing", "沒有設定營運公司，不能開立訂閱費帳單")
 
@@ -78,23 +106,68 @@ def operator_missing() -> Problem:
 # --- 營運公司的單據 --------------------------------------------------------------------
 
 
+def customer_code(company_id: uuid.UUID) -> str:
+    """營運公司裡代表這家客戶公司的客戶編號（由公司 id 推得，不會與別家公司相同）。"""
+    return f"WS{company_id.hex}"
+
+
+_REREGISTERED = text(
+    "SELECT 1 FROM workspace WHERE tax_id = :t AND id <> :c AND tax_id_released_at IS NOT NULL "
+    "LIMIT 1"
+)
+_DETACH_TAX_ID = text(
+    "UPDATE party_trade_profile SET tax_id = NULL, row_version = row_version + 1, "
+    "updated_at = :now WHERE company_id = :op AND party_id = :p"
+)
+
+
+def _archived(company: WorkspaceRow) -> Problem:
+    return Problem(
+        409,
+        "operator_customer_archived",
+        f"營運公司裡統一編號 {company.tax_id} 的客戶已封存，請先取消封存再開立帳單",
+    )
+
+
 def _customer(ctx: CommandContext, company: WorkspaceRow) -> uuid.UUID:
-    """以統一編號找營運公司的 crm 客戶，找不到時建立（名稱與發票抬頭＝客戶公司名稱）。"""
+    """營運公司裡這家客戶公司的 crm 客戶（見模組說明第 3 點），找不到時建立。"""
     assert company.tax_id is not None
-    found = parties_api.match_parties(
-        ctx.db, ctx.require_workspace().id, "customers", codes=(), tax_ids=(company.tax_id,)
-    ).by_tax_id.get(company.tax_id)
+    operator = ctx.require_workspace().id
+    code = customer_code(company.id)
+    matches = parties_api.match_parties(
+        ctx.db, operator, "customers", codes=(code,), tax_ids=(company.tax_id,)
+    )
+    mine = next(iter(matches.by_code.values()), None)
+    if mine is not None:
+        if mine.archived:
+            raise _archived(company)
+        return mine.party_id
+    found = matches.by_tax_id.get(company.tax_id)
     if found is not None:
-        if found.archived:
-            raise Problem(
-                409,
-                "operator_customer_archived",
-                f"營運公司裡統一編號 {company.tax_id} 的客戶已封存，請先取消封存再開立帳單",
-            )
-        return found.party_id
+        reregistered = (
+            ctx.db.execute(_REREGISTERED, {"t": company.tax_id, "c": company.id}).first()
+            is not None
+        )
+        if not reregistered:
+            if found.archived:
+                raise _archived(company)
+            return found.party_id
+        # 統一編號屬於重新註冊的新公司：舊公司的客戶不再帶這個統一編號
+        ctx.db.execute(_DETACH_TAX_ID, {"now": ctx.now, "op": operator, "p": found.party_id})
+        platform_audit.record(
+            ctx.db,
+            action=CUSTOMER_DETACHED,
+            company_id=company.id,
+            detail={"party_id": str(found.party_id)},
+            at=ctx.now,
+        )
     body = {
         "name": company.company_name,
-        "profile": {"tax_id": company.tax_id, "invoice_title": company.company_name},
+        "profile": {
+            "code": code,
+            "tax_id": company.tax_id,
+            "invoice_title": company.company_name,
+        },
     }
     return uuid.UUID(parties_service.create_customer(ctx, body))
 
@@ -350,6 +423,62 @@ def handle(job: jobs.JobContext) -> None:
     _charge(job, bill_id)
 
 
+def _reverse_handler(bill_id: uuid.UUID) -> Any:
+    def handler(ctx: CommandContext, _payload: dict[str, Any]) -> str:
+        bill = bills.lock(ctx.db, bill_id)
+        if bill is None or bill.status != bills.VOID or bill.operator_sales_doc_id is None:
+            return "none"
+        return sales_api.reverse_shipment(
+            ctx,
+            bill.operator_sales_doc_id,
+            bill.voided_reason or "訂閱費帳單作廢",
+            subscription.taipei_date(ctx.now),
+        )
+
+    return handler
+
+
+def reverse_handle(job: jobs.JobContext) -> None:
+    """平台工作 `billing.reverse_operator_doc`：見模組說明最後一段。"""
+    bill_id = uuid.UUID(str(job.job.payload["bill_id"]))
+    with Session(job.engine) as db:
+        bill = db.get(bills.BillRow, bill_id)
+        if bill is None or bill.status != bills.VOID or bill.operator_sales_doc_id is None:
+            return
+        company_id, operator = bill.company_id, bill.operator_company_id
+    try:
+        result = job.run_system(
+            company_id=operator,
+            action=REVERSE_OPERATOR_DOC,
+            handler=_reverse_handler(bill_id),
+            payload={"bill_id": str(bill_id)},
+            key=f"reverse:{bill_id}",
+        )
+    except Problem as exc:
+        # 發票正在開立：稍後重試（開好之後改開銷貨退回單）
+        if exc.code == "invoice_in_progress" or exc.status not in DETERMINISTIC_STATUSES:
+            raise
+        with Session(job.engine) as db:
+            platform_audit.record(
+                db,
+                action=bills.OPERATOR_DOC_REVERSE_FAILED,
+                company_id=company_id,
+                detail={"bill_id": str(bill_id), "code": exc.code},
+                at=job.now,
+            )
+            db.commit()
+        return
+    with Session(job.engine) as db:
+        platform_audit.record(
+            db,
+            action=bills.OPERATOR_DOC_REVERSED,
+            company_id=company_id,
+            detail={"bill_id": str(bill_id), "result": result.result},
+            at=job.now,
+        )
+        db.commit()
+
+
 def invoice_lookup(
     db: Session, operator_company_id: uuid.UUID, shipment_ids: list[uuid.UUID]
 ) -> dict[uuid.UUID, str | None]:
@@ -357,4 +486,5 @@ def invoice_lookup(
 
 
 jobs.register_kind(subscription.ISSUE_BILL, handle)
+jobs.register_kind(REVERSE_OPERATOR_DOC, reverse_handle)
 bills.register_invoice_lookup(invoice_lookup)

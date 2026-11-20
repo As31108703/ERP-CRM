@@ -10,8 +10,8 @@
   - `README.pdf`：匯出時間、內容清單、各檔用途、保存提醒（`RETENTION_NOTICE` 原文）；
   - `data.json`：`{"schema_version": 1, "company": {...}, "tables": {表名: [列]}}`。表由資料庫
     結構推得（`platform.company_data`：有 `company_id`／`workspace_id` 欄位的表與掛在下面的
-    明細表），排除 `SKIP_TABLES`；欄位依機械規則去掉密鑰類（`secret_column`）。以串流寫入
-    zip，不把整份資料載入記憶體；
+    明細表），排除 `SKIP_TABLES`；不輸出欄位說明標為密鑰（`[secret]`，`company_data.SECRET_MARK`）
+    的欄位。`company.members` 是成員的名稱、email 與角色。以串流寫入 zip，不把整份資料載入記憶體；
   - `audit_log.csv`：這家公司的稽核紀錄；
   - `excel/`：每一種主檔與單據（方案筆數上限登記的集合，含明細表與狀態名稱）、`LEDGERS`
     （庫存異動、應收應付、傳票、電子發票與折讓）各一個 xlsx，以及存貨明細帳（子專案 2 的
@@ -19,6 +19,9 @@
   - `pdf/`：已年結的年度放子專案 3 的年度封存包，還沒年結的年度放同一個方式產生的帳簿與
     報表 PDF（日記簿、總分類帳、明細分類帳、試算表、損益表、資產負債表、權益變動表）。
   做不出來的部分（例如啟用會計前沒有帳簿、存貨帳超過筆數上限）列在 README 的「未包含」。
+- 大小上限：寫入過程中每 `CHECK_EVERY` 列（與複製檔案的每 `COPY_CHUNK × CHECK_EVERY_CHUNKS`）
+  檢查一次暫存檔的大小，超過就停止（不會先寫滿共用的存放空間才發現）。xlsx 以 openpyxl 的
+  write-only 模式產生、存到系統暫存檔，再分段複製進 zip，不把整個檔案放在記憶體。
 
 日誌只記匯出 id、檔案數與筆數，不記任何資料內容。
 """
@@ -89,13 +92,10 @@ LEDGERS = (
     ("einvoice", "電子發票"),
     ("einvoice_allowance", "電子發票折讓"),
 )
-_SECRET_PARTS = frozenset({"token", "secret", "ciphertext"})
-
-
-def secret_column(name: str) -> bool:
-    """密鑰類欄位（機械規則，preflight R-24）：`_enc`、`_hash` 結尾，或名稱的任一段是
-    `token`、`secret`、`ciphertext`（例如 `token_hash`、`route_token`、`secret_enc`）。"""
-    return name.endswith(("_enc", "_hash")) or bool(_SECRET_PARTS & set(name.split("_")))
+# 寫入過程中多久檢查一次大小：每幾列、複製檔案時每幾段
+CHECK_EVERY = 1000
+COPY_CHUNK = 1024 * 1024
+CHECK_EVERY_CHUNKS = 16
 
 
 class ExportRow(SQLModel, table=True):
@@ -135,15 +135,33 @@ class _Package:
     missing: list[str] = field(default_factory=list)
     rows: int = 0
 
-    def check_size(self) -> None:
-        """寫完一個檔案後檢查暫存檔的大小（壓縮後），超過上限就停止。"""
+    def check_size(self, pending: int = 0) -> None:
+        """檢查暫存檔的大小（壓縮後；`pending` 是接著要寫入的位元組數），超過上限就停止。"""
         if self.zf.fp is not None:
             self.zf.fp.flush()
-        if self.tmp.stat().st_size > MAX_BYTES:
+        if self.tmp.stat().st_size + pending > MAX_BYTES:
             raise TooLarge()
 
+    def counted(self) -> None:
+        """寫了一列：每 `CHECK_EVERY` 列檢查一次大小。"""
+        self.rows += 1
+        if self.rows % CHECK_EVERY == 0:
+            self.check_size()
+
     def add(self, path: str, data: bytes, purpose: str) -> None:
+        self.check_size(len(data))
         self.zf.writestr(path, data)
+        self.files.append((path, purpose))
+        self.check_size()
+
+    def add_file(self, path: str, source: Path, purpose: str) -> None:
+        """把磁碟上的檔案分段複製進 zip，複製中途也檢查大小。"""
+        self.check_size()
+        with source.open("rb") as src, self.zf.open(path, "w", force_zip64=True) as dst:
+            for i, chunk in enumerate(iter(lambda: src.read(COPY_CHUNK), b""), start=1):
+                dst.write(chunk)
+                if i % CHECK_EVERY_CHUNKS == 0:
+                    self.check_size()
         self.files.append((path, purpose))
         self.check_size()
 
@@ -162,7 +180,9 @@ def _json_default(value: Any) -> Any:
 
 
 def _columns(schema: company_data.CompanySchema, table: str) -> list[str]:
-    return [c for c in schema.tables[table].columns if not secret_column(c)]
+    """匯出的欄位：不含欄位說明標為密鑰的欄位（`[secret]`）。"""
+    info = schema.tables[table]
+    return [c for c in info.columns if c not in info.secret]
 
 
 def _stream(db: Session, sql: str, params: dict[str, Any]) -> Iterator[Any]:
@@ -198,7 +218,9 @@ def _write_json(
                     ("," if j else "")
                     + json.dumps(record, default=_json_default, ensure_ascii=False)
                 )
-                pkg.rows += 1
+                if (pkg.rows + 1) % CHECK_EVERY == 0:
+                    out.flush()
+                pkg.counted()
             out.write("]")
         out.write("}}")
         out.flush()
@@ -233,7 +255,10 @@ def _write_audit(pkg: _Package, db: Session, company_id: uuid.UUID) -> None:
         out = io.TextIOWrapper(raw, encoding="utf-8-sig", newline="")
         writer = csv.writer(out, lineterminator="\r\n")
         writer.writerow(AUDIT_HEADER)
-        for r in _stream(db, _AUDIT, {"company": company_id}):
+        for i, r in enumerate(_stream(db, _AUDIT, {"company": company_id}), start=1):
+            if i % CHECK_EVERY == 0:
+                out.flush()
+                pkg.check_size()
             writer.writerow(
                 [
                     r.at.astimezone(clock.TAIPEI).strftime("%Y-%m-%d %H:%M:%S"),
@@ -292,6 +317,7 @@ def _status_labels(table: str) -> dict[str, str] | None:
 
 
 def _sheet(
+    pkg: _Package,
     book: Workbook,
     db: Session,
     schema: company_data.CompanySchema,
@@ -313,21 +339,28 @@ def _sheet(
             values.append(labels.get(status, status))
         _append(sheet, values)
         count += 1
+        if count % CHECK_EVERY == 0:
+            pkg.check_size()
     return count
 
 
 def _workbook(
+    pkg: _Package,
+    path: str,
+    purpose: str,
     db: Session,
     schema: company_data.CompanySchema,
     table: str,
     company_id: uuid.UUID,
     extra: str = "",
     params: dict[str, Any] | None = None,
-) -> bytes:
-    """一張表（與以外鍵掛在下面的明細表，各一個工作表）的 xlsx。"""
+) -> None:
+    """一張表（與以外鍵掛在下面的明細表，各一個工作表）的 xlsx，加進匯出包的 `path`。
+    write-only 模式（工作表逐列寫到暫存檔），存成系統暫存檔後再分段複製進 zip。"""
     book = Workbook(write_only=True)
     base = {"company": company_id, **(params or {})}
     _sheet(
+        pkg,
         book,
         db,
         schema,
@@ -350,6 +383,7 @@ def _workbook(
         )
         for child in children:
             _sheet(
+                pkg,
                 book,
                 db,
                 schema,
@@ -359,9 +393,15 @@ def _workbook(
                 _columns(schema, child),
                 None,
             )
-    buf = io.BytesIO()
-    book.save(buf)
-    return buf.getvalue()
+    fd, name = tempfile.mkstemp(prefix="erpcrm-export-", suffix=".xlsx")
+    os.close(fd)
+    tmp = Path(name)
+    try:
+        book.save(tmp)
+        pkg.check_size(tmp.stat().st_size)
+        pkg.add_file(path, tmp, purpose)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _safe_name(label: str) -> str:
@@ -378,13 +418,22 @@ def _write_excel(pkg: _Package, ctx: CommandContext, schema: company_data.Compan
             continue
         extra = " AND t.collection = :collection" if collection else ""
         params = {"collection": collection} if collection else None
-        data = _workbook(db, schema, table, company_id, extra, params)
-        pkg.add(f"excel/{_safe_name(counted.label)}.xlsx", data, f"{counted.label}（含明細與狀態）")
+        _workbook(
+            pkg,
+            f"excel/{_safe_name(counted.label)}.xlsx",
+            f"{counted.label}（含明細與狀態）",
+            db,
+            schema,
+            table,
+            company_id,
+            extra,
+            params,
+        )
         done.add(table)
     for table, label in LEDGERS:
         if table not in schema.tables or table in done:
             continue
-        pkg.add(f"excel/{_safe_name(label)}.xlsx", _workbook(db, schema, table, company_id), label)
+        _workbook(pkg, f"excel/{_safe_name(label)}.xlsx", label, db, schema, table, company_id)
     _inventory_ledger(pkg, ctx)
 
 
@@ -428,9 +477,7 @@ def _write_books(pkg: _Package, ctx: CommandContext) -> None:
             if package.archive_ok(root, company_id, fy, row.manifest_sha256):
                 path = package.archive_path(root, company_id, fy)
                 name = f"pdf/{fy}_年度封存包.zip"
-                pkg.zf.write(path, name)
-                pkg.files.append((name, f"{fy} 年度封存包（已年結：帳簿、報表、傳票與原始憑證）"))
-                pkg.check_size()
+                pkg.add_file(name, path, f"{fy} 年度封存包（已年結：帳簿、報表、傳票與原始憑證）")
                 continue
             pkg.missing.append(f"{fy} 年度封存包（檔案不見了，請重新產生封存包）")
             continue
@@ -499,6 +546,21 @@ class Built:
     rows: int
 
 
+_MEMBERS = text(
+    "SELECT m.account_id, a.display_name, a.email, m.status, m.joined_at, m.removed_at, "
+    "  ARRAY(SELECT r.role FROM membership_role r "
+    "        WHERE r.company_id = m.company_id AND r.account_id = m.account_id "
+    "        ORDER BY r.role)::text[] AS roles "
+    "FROM membership m JOIN account a ON a.id = m.account_id "
+    "WHERE m.company_id = :company ORDER BY m.joined_at, m.account_id"
+)
+
+
+def _members(db: Session, company_id: uuid.UUID) -> list[dict[str, Any]]:
+    """成員的名稱、email 與角色（`membership` 只存帳號 id，帳號不屬於公司，m-8）。"""
+    return [dict(r._mapping) for r in db.execute(_MEMBERS, {"company": company_id})]
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as f:
@@ -545,6 +607,7 @@ def build(
                 "created_at": company.created_at,
                 "modules": list(company.modules),
                 "exported_at": now,
+                "members": _members(db, company_id),
             }
             with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                 pkg = _Package(zf, tmp)
@@ -651,17 +714,21 @@ def handle(job: jobs.JobContext) -> None:
         )
 
 
-def expire(engine: Engine, settings: Settings, now: datetime) -> int:
-    """過期的匯出包改為 `expired` 並刪除檔案，回傳筆數。"""
+def expire(
+    engine: Engine, settings: Settings, now: datetime, *, export_id: uuid.UUID | None = None
+) -> int:
+    """過期的匯出包改為 `expired` 並刪除檔案，回傳筆數；`export_id` 時只處理那一筆（下載時，
+    m-8：請求裡不處理別的匯出包）。"""
     root = Path(settings.app.storage_dir)
+    only = " AND id = :id" if export_id is not None else ""
     with Session(engine) as db:
         rows = list(
             db.execute(
                 text(
-                    "SELECT id FROM company_export WHERE status = 'ready' AND expires_at <= :now "
-                    "FOR UPDATE SKIP LOCKED"
+                    "SELECT id FROM company_export WHERE status = 'ready' AND expires_at <= :now"
+                    f"{only} FOR UPDATE SKIP LOCKED"
                 ),
-                {"now": now},
+                {"now": now, "id": export_id},
             ).scalars()
         )
         for export_id in rows:

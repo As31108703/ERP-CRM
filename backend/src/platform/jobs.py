@@ -16,8 +16,10 @@
   （`last_error = "租期逾時"`），讓當掉工作程序的工作不會無限重試。
 - `JobContext.run_system` 遇到公司唯讀（403 read_only）或降級後方案不含命令的模組
   （403 plan_module）時拋 `Deferred`：工作改回 `queued`、1 小時後再試（停用或停權的公司
-  6 小時），不計執行次數（子專案 6，計畫裁定 9、Task 10）。公司已不存在或已刪除
-  （404 company_missing）時拋 `Stopped`：工作標為完成，不再重試。
+  6 小時），不計執行次數（子專案 6，計畫裁定 9、Task 10），並記下 `deferred_at`；公司恢復可寫時
+  `release_deferred` 把這些工作提前到現在。404 company_missing 而且公司真的不存在或已封存
+  （停用期滿刪除）時拋 `Stopped`：工作標為完成，不再重試；代為執行的帳號已不是成員的 404 照一般
+  失敗處理。
 - 失敗依 `backoff` 重試（1、2、4…分鐘，上限 30 分鐘），第 `max_attempts` 次失敗標為 `dead`；
   `last_error` 先遮蔽密鑰再截斷到 512 字。
 - 模擬模式只執行宣告 `simulation=True` 的種類，也只排程這些種類。
@@ -219,8 +221,9 @@ class JobContext:
                 delay = pause_delay(exc)
                 if delay is not None:
                     raise Deferred(delay) from None
-                # 公司已刪除（停用期滿）：不會再存在，工作直接結束
-                if is_company_missing(exc):
+                # 公司已刪除（停用期滿）：不會再存在，工作直接結束。同一個 404 也用在代為執行的
+                # 帳號已不是成員（`permissions.effective_roles`），那種照一般失敗重試到 dead（m-5）
+                if is_company_missing(exc) and _company_gone(self.engine, company_id):
                     raise Stopped() from None
             raise
 
@@ -473,18 +476,40 @@ def _defer(engine: Engine, job: JobRow, delay: timedelta, now: datetime) -> None
     with Session(engine) as db:
         db.execute(
             text(
-                "UPDATE bg_job SET status = 'queued', run_after = :run_after, "
+                "UPDATE bg_job SET status = 'queued', run_after = :run_after, deferred_at = :now, "
                 "attempts = attempts - 1, locked_by = NULL, locked_until = NULL "
                 "WHERE id = :id AND locked_by = :worker AND attempts = :attempts"
             ),
             {
                 "run_after": now + delay,
+                "now": now,
                 "id": job.id,
                 "worker": job.locked_by,
                 "attempts": job.attempts,
             },
         )
         db.commit()
+
+
+_RELEASE_DEFERRED = text(
+    "UPDATE bg_job SET run_after = :now, deferred_at = NULL "
+    "WHERE company_id = :c AND status = 'queued' AND deferred_at IS NOT NULL AND run_after > :now"
+)
+
+
+def release_deferred(db: Session, company_id: uuid.UUID, now: datetime) -> int:
+    """公司恢復可寫（付款恢復訂閱、解除停權）：因方案狀態延後（`Deferred`）的工作改為現在就能
+    執行（修正回合 1 m-6）；本來就排在以後的工作不動。與 `db` 目前的交易一起提交。"""
+    return int(db.execute(_RELEASE_DEFERRED, {"c": company_id, "now": now}).rowcount or 0)
+
+
+def _company_gone(engine: Engine, company_id: uuid.UUID) -> bool:
+    """公司真的不存在或已封存（停用期滿刪除）；成員被移除等其他 404 不算（m-5）。"""
+    with engine.connect() as conn:
+        row = conn.execute(
+            text("SELECT archived_at FROM workspace WHERE id = :c"), {"c": company_id}
+        ).first()
+    return row is None or row.archived_at is not None
 
 
 def _finish(engine: Engine, job: JobRow, error: str | None, now: datetime) -> None:

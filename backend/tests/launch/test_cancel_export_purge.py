@@ -9,6 +9,7 @@ import hashlib
 import inspect
 import io
 import json
+import re
 import uuid
 import zipfile
 from collections.abc import Callable, Iterator
@@ -312,9 +313,15 @@ def test_export_package_contents(
     # 排除的表與密鑰類欄位
     for skipped in ("imp_row", "receipt", "bg_job", "api_key", "integration_credential"):
         assert skipped not in tables
-    for rows in tables.values():
+    with Session(prod_engine) as db:
+        schema = company_data.discover(db)
+    assert "carrier_id_enc" in schema.tables["einvoice"].secret
+    for table, rows in tables.items():
         for row in rows:
-            assert not any(k.endswith(("_enc", "_hash")) or "token" in k.split("_") for k in row)
+            assert not set(row) & schema.tables[table].secret, table
+    # 成員的名稱、email 與角色（m-8）
+    [member] = data["company"]["members"]
+    assert member["email"] == "a@example.com" and "owner" in member["roles"]
     # 另一家公司的資料不在其中
     assert company_b not in raw
     assert not any(name in raw for name in b_items)
@@ -525,6 +532,14 @@ def test_purge_flag_scoped(cloud: TestClient, prod_engine: Engine) -> None:
     company_b = b.ready(tax_id=TAX_IDS[1])
     b.ok(b.post(ITEMS, {"name": "乙的商品"}))
     delete = "DELETE FROM audit_log WHERE company_id = :c"
+    # m-1：旗標符合、但公司還在使用中（訂閱不是可刪除的狀態）：照樣拒絕
+    with prod_engine.connect() as conn:
+        conn.execute(text(f"SET LOCAL erpcrm.purge_company = '{company_a}'"))
+        with pytest.raises(DBAPIError, match="稽核紀錄只能新增"):
+            conn.execute(text(delete), {"c": company_a})
+        conn.rollback()
+    _purge_due(prod_engine, company_a)
+    _purge_due(prod_engine, company_b)
     with prod_engine.connect() as conn:
         conn.execute(text(f"SET LOCAL erpcrm.purge_company = '{company_a}'"))
         with pytest.raises(DBAPIError, match="稽核紀錄只能新增"):
@@ -547,6 +562,19 @@ def test_purge_flag_scoped(cloud: TestClient, prod_engine: Engine) -> None:
             conn.execute(text(delete), {"c": company_a})
         conn.rollback()
     assert _scalar(prod_engine, "SELECT count(*) FROM audit_log WHERE company_id = :c", c=company_a)
+
+
+def test_only_purge_module_sets_purge_flag() -> None:
+    """m-1：整個 src 只有 `billing/purge.py` 提到刪除旗標 `erpcrm.purge_company`（唯一設定它的
+    地方）。"""
+    src = Path(purge.__file__).parents[2]
+    assert src.name == "src"
+    found = sorted(
+        str(path.relative_to(src))
+        for path in src.rglob("*.py")
+        if "erpcrm.purge_company" in path.read_text(encoding="utf-8")
+    )
+    assert found == ["modules/billing/purge.py"]
 
 
 _ROW_TRIGGERS = text(
@@ -620,6 +648,8 @@ def test_every_append_only_trigger_supports_purge(
     沒有任何 trigger 擋下。之後新增的只能新增表沒有支援放行時，這個測試會失敗。"""
     a = RichUser(cloud.app, prod_engine, "a@example.com")
     company = a.build(TAX_IDS[0])
+    # 旗標只放行可以刪除的公司（m-1）
+    _purge_due(prod_engine, company)
     with Session(prod_engine) as db:
         schema = company_data.discover(db)
         triggers = [dict(r._mapping) for r in db.execute(_ROW_TRIGGERS)]
@@ -804,6 +834,12 @@ def test_jobs_and_consumers_stop_for_cancelled_and_purged(
         [job] = _rows(prod_engine, "SELECT * FROM bg_job WHERE id = :i", i=job_id)
         assert (job["status"], job["attempts"]) == ("queued", 0)
         assert job["run_after"] >= clock.utcnow() + timedelta(hours=5)
+        assert job["deferred_at"] is not None
+        # 本來就排在以後的工作（不是延後的）：恢復時不動（m-6）
+        later = clock.utcnow() + timedelta(days=2)
+        with Session(prod_engine) as db:
+            scheduled = jobs.insert_job(db, JOB_KIND, {}, company_id=company, run_after=later)
+            db.commit()
 
         assert events.consume(prod_engine, CONSUMER, settings=settings) == 0
         paused = "SELECT paused_until FROM evt_consumer_cursor WHERE consumer = :n"
@@ -815,10 +851,17 @@ def test_jobs_and_consumers_stop_for_cancelled_and_purged(
         assert processed == []
         # 付款恢復時解除暫停（`bills.pay` → `events.resume_company`）
         with Session(prod_engine) as db:
-            events.resume_company(db, company)
+            events.resume_company(db, company, clock.utcnow())
             db.commit()
         assert events.consume(prod_engine, CONSUMER, settings=settings) == 1
         assert len(processed) == 1
+        # 延後的工作提前到現在（m-6），排在以後的工作不動
+        [job] = _rows(prod_engine, "SELECT * FROM bg_job WHERE id = :i", i=job_id)
+        assert job["run_after"] <= clock.utcnow() and job["deferred_at"] is None
+        [other] = _rows(prod_engine, "SELECT * FROM bg_job WHERE id = :i", i=scheduled)
+        assert other["run_after"] == later
+        with prod_engine.begin() as conn:
+            conn.execute(text("DELETE FROM bg_job WHERE id = :i"), {"i": scheduled})
 
         # 公司刪除（封存）：讀取方不處理、公司的工作結束為完成
         pipeline.run_system(
@@ -884,3 +927,195 @@ def test_mark_paid_for_purged_company_ends_cleanly(
     [bill] = _rows(prod_engine, "SELECT * FROM billing_bill WHERE id = :i", i=bill_id)
     assert bill["status"] == "paid"
     assert _sub(prod_engine, company)["status"] == "closed"
+
+
+# --- 修正回合 1 -------------------------------------------------------------------------
+
+# 名稱像密鑰的欄位（比原本的機械規則寬）：每一個都必須在欄位說明標明是或不是密鑰（m-4）
+SECRET_LIKE = re.compile(
+    r"(_enc|_hash|_key)$|(^|_)(token|secret|ciphertext|password|passwd|private|signing|otp|totp"
+    r"|pin)(_|$)"
+)
+
+
+def test_secret_like_columns_are_marked(cloud: TestClient, prod_engine: Engine) -> None:
+    """m-4：公司表（匯出包的範圍）裡名稱像密鑰的欄位，欄位說明一定標了 `[secret]` 或
+    `[not secret]`；標為密鑰的欄位不輸出。新增這種欄位時要在 migration 加上 COMMENT ON COLUMN。"""
+    from src.modules.company_export import builder
+
+    with Session(prod_engine) as db:
+        schema = company_data.discover(db)
+    unmarked = sorted(
+        f"{table}.{column}"
+        for table, info in schema.tables.items()
+        for column in info.columns
+        if SECRET_LIKE.search(column) and column not in info.secret | info.plain
+    )
+    assert unmarked == []
+    secret = {f"{t}.{c}" for t, info in schema.tables.items() for c in info.secret}
+    assert {
+        "einvoice.carrier_id_enc",
+        "sal_order.carrier_id_enc",
+        "webhook_endpoint.secret_enc",
+        "logistics_account.route_token",
+    } <= secret
+    assert "secret_enc" not in builder._columns(schema, "webhook_endpoint")
+    assert "url" in builder._columns(schema, "webhook_endpoint")
+
+
+def test_purge_resumes_after_crash_after_commit(
+    cloud: TestClient,
+    prod_engine: Engine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """I-1：資料庫刪除已提交、刪檔失敗（例如沒有權限，或工作程序當掉）：工作失敗而不是當作刪掉；
+    重試用完變成 dead 後，每日排程以新的去重鍵重新排入，重跑的工作看到已刪除的公司只接續刪檔，
+    補寫 `purge.finished`（筆數取自刪除紀錄）。"""
+    a = LaunchUser(cloud.app, prod_engine, "a@example.com")
+    company = a.ready(tax_id=TAX_IDS[0])
+    a.ok(a.post(ITEMS, {"name": "甲的商品"}))
+    folder = tmp_path / "attachments" / company
+    folder.mkdir(parents=True)
+    (folder / "receipt.jpg").write_bytes(JPG)
+    _purge_due(prod_engine, company)
+    _tick(cloud, prod_engine, clock.utcnow())
+
+    def denied(path: Any, *args: Any, **kwargs: Any) -> None:
+        raise PermissionError("denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(purge.shutil, "rmtree", denied)
+        assert _run_kind(cloud, prod_engine, purge.KIND) == 1
+    [job] = _rows(prod_engine, "SELECT * FROM bg_job WHERE kind = 'billing.purge'")
+    assert job["status"] == "failed" and "PermissionError" in job["last_error"]
+    assert _sub(prod_engine, company)["status"] == "closed"
+    assert folder.is_dir()
+    finished = "SELECT detail FROM platform_audit_log WHERE action = 'purge.finished'"
+    assert _rows(prod_engine, finished) == []
+
+    # 重試用完（dead）：已刪除的公司不在一般的候選名單，由排程的 dead 檢查重新排入（一天一次）
+    with prod_engine.begin() as conn:
+        conn.execute(text("UPDATE bg_job SET status = 'dead' WHERE id = :i"), {"i": job["id"]})
+    _tick(cloud, prod_engine, clock.utcnow())
+    _tick(cloud, prod_engine, clock.utcnow())
+    jobs_ = _rows(prod_engine, "SELECT * FROM bg_job WHERE kind = 'billing.purge' ORDER BY id")
+    assert len(jobs_) == 2
+    day = subscription.taipei_date(clock.utcnow()).isoformat()
+    assert jobs_[1]["dedup_key"] == f"billing.purge:{company}:retry:{day}"
+    requeued = "SELECT count(*) FROM platform_audit_log WHERE action = 'purge.requeued'"
+    assert _scalar(prod_engine, requeued) == 1
+    assert _run_kind(cloud, prod_engine, purge.KIND) == 1
+    assert not folder.exists()
+    [record] = _rows(
+        prod_engine,
+        "SELECT purged_counts FROM billing_company_record WHERE company_id = :c",
+        c=company,
+    )
+    [detail] = [r["detail"] for r in _rows(prod_engine, finished)]
+    assert detail["counts"] == record["purged_counts"] and detail["counts"]["inv_item"] >= 1
+    assert detail["folders"] == 1
+    # 已完成：不再重新排入；再跑一次也不重寫
+    _tick(cloud, prod_engine, clock.utcnow() + timedelta(days=1))
+    assert _scalar(prod_engine, "SELECT count(*) FROM bg_job WHERE kind = 'billing.purge'") == 2
+    assert purge.finish_files(prod_engine, uuid.UUID(company), str(tmp_path)) is False
+
+
+def test_dead_purge_job_requeued(
+    boss: LaunchUser, cloud: TestClient, prod_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """I-1：刪除的交易一直失敗、工作停在 dead（同一個刪除日期的去重鍵已被占用）：每日排程以帶
+    今天日期的去重鍵重新排入並記平台稽核；恢復付費的公司不再排入。"""
+    company = boss.ready()
+    _purge_due(prod_engine, company)
+    _tick(cloud, prod_engine, clock.utcnow())
+
+    def broken(*_args: Any) -> dict[str, int]:
+        raise RuntimeError("broken")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(purge, "_delete_rows", broken)
+        assert _run_kind(cloud, prod_engine, purge.KIND) == 1
+    assert _sub(prod_engine, company)["status"] == "cancelled"
+    with prod_engine.begin() as conn:
+        conn.execute(text("UPDATE bg_job SET status = 'dead' WHERE kind = 'billing.purge'"))
+    # 一般的排入照樣被 dead 工作的去重鍵擋住；dead 檢查以新的鍵排入
+    _tick(cloud, prod_engine, clock.utcnow())
+    count = "SELECT count(*) FROM bg_job WHERE kind = 'billing.purge'"
+    assert _scalar(prod_engine, count) == 2
+    [alert] = _rows(prod_engine, "SELECT * FROM platform_audit_log WHERE action = 'purge.requeued'")
+    assert str(alert["company_id"]) == company and alert["detail"]["job_id"]
+    assert _run_kind(cloud, prod_engine, purge.KIND) == 1
+    assert _sub(prod_engine, company)["status"] == "closed"
+
+    # 另一家：dead 之後恢復付費，不再排入
+    other = LaunchUser(cloud.app, prod_engine, "other@example.com")
+    second = other.ready(tax_id=TAX_IDS[1])
+    _purge_due(prod_engine, second)
+    _tick(cloud, prod_engine, clock.utcnow())
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE bg_job SET status = 'dead' WHERE kind = 'billing.purge' "
+                "AND payload ->> 'company_id' = :c"
+            ),
+            {"c": second},
+        )
+    _set(prod_engine, second, status="active", read_only_reason=None, purge_after=None)
+    _tick(cloud, prod_engine, clock.utcnow())
+    assert _scalar(prod_engine, count) == 3
+
+
+def test_resume_on_purge_day_stops_purge(
+    boss: LaunchUser, cloud: TestClient, prod_engine: Engine
+) -> None:
+    """m-2：刪除日當天（排程已排入刪除工作）恢復訂閱：刪除日期延到現在起 7 天，排入的刪除
+    工作不刪（`purge.skipped`），開出新的帳單。"""
+    company = boss.ready()
+    _purge_due(prod_engine, company)
+    _tick(cloud, prod_engine, clock.utcnow())
+    assert _scalar(prod_engine, "SELECT count(*) FROM bg_job WHERE kind = 'billing.purge'") == 1
+    boss.ok(boss.post(RESUME, {}))
+    row = _sub(prod_engine, company)
+    assert row["status"] == "cancelled"
+    assert subscription.days_until(row["purge_after"], clock.utcnow()) == 7
+    assert row["read_only_until"] == row["purge_after"]
+    assert _run_kind(cloud, prod_engine, purge.KIND) == 1
+    assert _sub(prod_engine, company)["status"] == "cancelled"
+    skipped = "SELECT count(*) FROM platform_audit_log WHERE action = 'purge.skipped'"
+    assert _scalar(prod_engine, skipped) == 1
+    bill_jobs = "SELECT count(*) FROM bg_job WHERE kind = :k"
+    assert _scalar(prod_engine, bill_jobs, k=subscription.ISSUE_BILL) == 1
+
+
+def test_company_missing_stops_only_when_company_gone(
+    boss: LaunchUser, cloud: TestClient, prod_engine: Engine
+) -> None:
+    """m-5：404 company_missing 只有在公司真的不存在或已封存時才結束工作（`Stopped`）；代為執行的
+    帳號已不是成員（同一個 404）時照一般失敗處理。"""
+    from src.core.problem import Problem
+
+    company = uuid.UUID(boss.ready())
+    now = clock.utcnow()
+
+    def missing(_ctx: CommandContext, _payload: dict[str, Any]) -> str:
+        raise Problem(404, "company_missing", "找不到公司")
+
+    context = jobs.JobContext(
+        engine=prod_engine,
+        settings=_settings(cloud),
+        job=jobs.JobRow(
+            id=0, kind=JOB_KIND, company_id=company, payload={}, run_after=now, created_at=now
+        ),
+        now=now,
+    )
+    with pytest.raises(Problem):
+        context.run_system(
+            company_id=company, action=system_helpers.EMIT, handler=missing, payload={}, key="m5-1"
+        )
+    with prod_engine.begin() as conn:
+        conn.execute(text("UPDATE workspace SET archived_at = now() WHERE id = :c"), {"c": company})
+    with pytest.raises(jobs.Stopped):
+        context.run_system(
+            company_id=company, action=system_helpers.EMIT, handler=missing, payload={}, key="m5-2"
+        )

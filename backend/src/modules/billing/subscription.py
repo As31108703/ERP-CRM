@@ -481,8 +481,8 @@ def unsuspend(db: Session, row: SubscriptionRow, now: datetime) -> Unsuspended:
         )
         if moved is not None:
             applied.append(str(bill.id))
-    # 停權期間事件讀取方對這家公司的暫停一併解除（Task 10）
-    events.resume_company(db, row.company_id)
+    # 停權期間事件讀取方的暫停與延後的工作一併解除（Task 10、m-6）
+    events.resume_company(db, row.company_id, now)
     row.row_version += 1
     row.updated_at = now
     return Unsuspended(before, row.status, int(shift.total_seconds()), applied)

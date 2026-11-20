@@ -32,11 +32,23 @@
 --    唯一索引改為只看未釋出的公司（計畫裁定 17）。
 -- 6. `evt_consumer_cursor.paused_until`：讀取方對停用（`cancelled`）或停權的公司暫停到這個時間，
 --    不每 5 秒重試（Task 1 的轉交事項）。
+-- 7. `bg_job.deferred_at`：延後的工作（修正回合 1 m-6）；欄位說明的 `[secret]`／`[not secret]`
+--    標記（修正回合 1 m-4），見檔案最後。
 
+-- 旗標之外再看訂閱（修正回合 1 m-1）：只有停用、試用到期唯讀或統一編號已釋出的暫停、而且有
+-- 刪除日期的公司可以被刪，誤設的旗標碰不到使用中的公司。刪除日期是否已到由 `billing.purge` 以
+-- 應用程式的時鐘在鎖內判斷（與每日排程同一個時鐘），這裡不重複比對資料庫的時間。
 CREATE FUNCTION erpcrm_purge_allowed(company UUID) RETURNS BOOLEAN
 LANGUAGE sql STABLE AS $$
     SELECT company IS NOT NULL
        AND COALESCE(current_setting('erpcrm.purge_company', true), '') = company::text
+       AND EXISTS (
+           SELECT 1 FROM billing_subscription s
+           WHERE s.company_id = company AND s.purge_after IS NOT NULL
+             AND (s.status = 'cancelled'
+                  OR (s.status = 'read_only' AND s.read_only_reason = 'trial_expired')
+                  OR (s.status = 'suspended' AND s.suspended_reason = 'tax_id_released'))
+       )
 $$;
 
 CREATE FUNCTION erpcrm_purge_row_allowed(tbl_schema NAME, tbl NAME, old JSONB) RETURNS BOOLEAN
@@ -698,10 +710,47 @@ CREATE UNIQUE INDEX workspace_tax_id_idx ON workspace (tax_id)
     WHERE tax_id IS NOT NULL AND tax_id_released_at IS NULL;
 
 ALTER TABLE evt_consumer_cursor ADD COLUMN paused_until TIMESTAMPTZ;
+
+-- 因公司唯讀、停用或停權而延後的工作（`jobs.Deferred`）記下延後的時間；付款恢復或解除停權時
+-- 只把這些工作提前（`jobs.release_deferred`，修正回合 1 m-6），本來就排在以後的工作不動。
+ALTER TABLE bg_job ADD COLUMN deferred_at TIMESTAMPTZ;
+
+-- 欄位是否為密鑰（修正回合 1 m-4）：完整資料匯出包不輸出欄位說明以 `[secret]` 開頭的欄位；
+-- 名稱看起來像密鑰、其實不是的欄位以 `[not secret]` 標明。新增的欄位名稱像密鑰時必須二選一，
+-- `tests/launch/test_cancel_export_purge.py::test_secret_like_columns_are_marked` 會檢查。
+COMMENT ON COLUMN api_key.secret_hash IS '[secret] API 金鑰的雜湊';
+COMMENT ON COLUMN cvs_map_session.token_hash IS '[secret] 超商地圖選店的一次性憑證雜湊';
+COMMENT ON COLUMN dev_sandbox_cvs_session.token_hash IS '[secret] 沙盒超商地圖選店的一次性憑證雜湊';
+COMMENT ON COLUMN einvoice.carrier_id_enc IS '[secret] 加密的載具號碼';
+COMMENT ON COLUMN sal_order.carrier_id_enc IS '[secret] 加密的載具號碼';
+COMMENT ON COLUMN integration_credential.ciphertext IS '[secret] 加密的外部服務金鑰';
+COMMENT ON COLUMN invitation.token_hash IS '[secret] 邀請連結憑證的雜湊';
+COMMENT ON COLUMN logistics_account.route_token IS '[secret] 物流回呼網址的路由憑證';
+COMMENT ON COLUMN webhook_endpoint.secret_enc IS '[secret] 加密的 webhook 簽章密鑰';
+COMMENT ON COLUMN webhook_endpoint.previous_secret_enc IS '[secret] 加密的前一把 webhook 簽章密鑰';
+COMMENT ON COLUMN acc_bank_line.line_key IS '[not secret] 銀行明細的去重鍵';
+COMMENT ON COLUMN acc_channel_settlement.statement_key IS '[not secret] 撥款報表的去重鍵';
+COMMENT ON COLUMN acc_payout_statement.statement_key IS '[not secret] 撥款報表的去重鍵';
+COMMENT ON COLUMN acc_payout_statement.content_hash IS '[not secret] 報表檔案內容的雜湊（比對重複上傳）';
+COMMENT ON COLUMN bg_job.dedup_key IS '[not secret] 背景工作的去重鍵';
+COMMENT ON COLUMN billing_reminder_log.period_key IS '[not secret] 提醒信的期間鍵';
+COMMENT ON COLUMN engagement_invite.invitee_key IS '[not secret] 受邀者的比對鍵';
+COMMENT ON COLUMN imp_format.header_hash IS '[not secret] 匯入檔表頭的雜湊（辨識格式）';
+COMMENT ON COLUMN inbound_event.dedup_key IS '[not secret] 進站事件的去重鍵';
+COMMENT ON COLUMN outbound_event.dedup_key IS '[not secret] 出站事件的去重鍵';
+COMMENT ON COLUMN inv_balance.lot_key IS '[not secret] 批號的比對鍵';
+COMMENT ON COLUMN inv_item.code_key IS '[not secret] 編號的比對鍵';
+COMMENT ON COLUMN inv_lot.lot_no_key IS '[not secret] 批號的比對鍵';
+COMMENT ON COLUMN inv_warehouse.code_key IS '[not secret] 編號的比對鍵';
+COMMENT ON COLUMN invitation.email_key IS '[not secret] email 的比對鍵';
+COMMENT ON COLUMN party_trade_profile.code_key IS '[not secret] 編號的比對鍵';
+COMMENT ON COLUMN rtl_member.member_no_key IS '[not secret] 會員編號的比對鍵';
+COMMENT ON COLUMN rtl_member.phone_key IS '[not secret] 電話的比對鍵';
 -- +goose StatementEnd
 
 -- +goose Down
 -- +goose StatementBegin
+ALTER TABLE bg_job DROP COLUMN IF EXISTS deferred_at;
 ALTER TABLE evt_consumer_cursor DROP COLUMN IF EXISTS paused_until;
 DROP INDEX IF EXISTS workspace_tax_id_idx;
 CREATE UNIQUE INDEX workspace_tax_id_idx ON workspace (tax_id) WHERE tax_id IS NOT NULL;

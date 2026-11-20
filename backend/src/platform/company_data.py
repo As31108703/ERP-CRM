@@ -10,6 +10,10 @@
   拋 RuntimeError：之後有人加了這種結構，刪除的測試就會失敗，而不是刪到一半。
 
 新增的業務資料表只要有公司欄位（或以外鍵掛在有公司欄位的表下面），刪除與匯出就自動涵蓋。
+
+欄位是否為密鑰標在欄位說明（`COMMENT ON COLUMN`）上：以 `SECRET_MARK`（`[secret]`）開頭的是
+密鑰（匯出包不輸出），以 `PLAIN_MARK`（`[not secret]`）開頭的是名稱像密鑰、其實不是的欄位
+（migration 507，修正回合 1 m-4）。
 `workspace` 本身不在其中（它的主鍵是 `id`），由呼叫端自己處理。
 """
 
@@ -21,9 +25,12 @@ from sqlmodel import Session
 
 COMPANY_COLUMNS = ("company_id", "workspace_id")
 SCHEMA = "public"
+SECRET_MARK = "[secret]"
+PLAIN_MARK = "[not secret]"
 
 _COLUMNS = text(
-    "SELECT c.relname AS table_name, a.attname AS column_name "
+    "SELECT c.relname AS table_name, a.attname AS column_name, "
+    "col_description(c.oid, a.attnum) AS comment "
     "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
     "JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped "
     "WHERE n.nspname = :schema AND c.relkind IN ('r', 'p') "
@@ -61,6 +68,9 @@ class CompanyTable:
     columns: tuple[str, ...]
     # 明細表：指向公司資料的外鍵（任一條的上層列屬於這家公司就算）
     via: list[ForeignKey] = field(default_factory=list)
+    # 欄位說明標為密鑰（`[secret]`）與標明不是密鑰（`[not secret]`）的欄位
+    secret: frozenset[str] = frozenset()
+    plain: frozenset[str] = frozenset()
 
 
 def quote(name: str) -> str:
@@ -122,8 +132,17 @@ class CompanySchema:
 def discover(db: Session) -> CompanySchema:
     """讀取系統目錄，找出所有公司表與明細表。"""
     columns: dict[str, list[str]] = {}
+    marks: dict[str, dict[str, set[str]]] = {}
     for row in db.execute(_COLUMNS, {"schema": SCHEMA}):
         columns.setdefault(row.table_name, []).append(row.column_name)
+        comment = row.comment or ""
+        for mark in (SECRET_MARK, PLAIN_MARK):
+            if comment.startswith(mark):
+                marks.setdefault(row.table_name, {}).setdefault(mark, set()).add(row.column_name)
+
+    def marked(name: str, mark: str) -> frozenset[str]:
+        return frozenset(marks.get(name, {}).get(mark, ()))
+
     fks = [
         ForeignKey(r.child, r.parent, tuple(r.cols), tuple(r.refs))
         for r in db.execute(_FOREIGN_KEYS, {"schema": SCHEMA})
@@ -132,7 +151,13 @@ def discover(db: Session) -> CompanySchema:
     for name, cols in columns.items():
         company = next((c for c in COMPANY_COLUMNS if c in cols), None)
         if company is not None:
-            tables[name] = CompanyTable(name, company, tuple(cols))
+            tables[name] = CompanyTable(
+                name,
+                company,
+                tuple(cols),
+                secret=marked(name, SECRET_MARK),
+                plain=marked(name, PLAIN_MARK),
+            )
     # 明細表：反覆找「以外鍵指向範圍內的表、自己沒有公司欄位」的表，直到沒有新的
     changed = True
     while changed:
@@ -144,7 +169,13 @@ def discover(db: Session) -> CompanySchema:
                 continue
             info = tables.get(fk.child)
             if info is None:
-                info = CompanyTable(fk.child, None, tuple(columns.get(fk.child, ())))
+                info = CompanyTable(
+                    fk.child,
+                    None,
+                    tuple(columns.get(fk.child, ())),
+                    secret=marked(fk.child, SECRET_MARK),
+                    plain=marked(fk.child, PLAIN_MARK),
+                )
                 tables[fk.child] = info
                 changed = True
             if fk not in info.via:

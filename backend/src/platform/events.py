@@ -268,9 +268,11 @@ _RESUME = text(
 )
 
 
-def resume_company(db: Session, company_id: uuid.UUID) -> None:
-    """公司恢復可寫（付款恢復訂閱、解除停權）：清掉讀取方的暫停，下一輪就接續處理。"""
+def resume_company(db: Session, company_id: uuid.UUID, now: datetime) -> None:
+    """公司恢復可寫（付款恢復訂閱、解除停權）：清掉讀取方的暫停、延後的工作提前到現在
+    （`jobs.release_deferred`），下一輪就接續處理。"""
     db.execute(_RESUME, {"c": company_id})
+    jobs.release_deferred(db, company_id, now)
 
 
 def unregister_consumer(name: str) -> None:

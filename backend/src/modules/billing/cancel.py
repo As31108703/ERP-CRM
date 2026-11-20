@@ -6,24 +6,31 @@
     `billing.tick` 轉為 `cancelled`（唯讀 90 天後刪除）；這段期間照常使用。
   - 逾期、唯讀（沒有可以等的已付期間）：立即轉為 `cancelled`，唯讀到 `purge_after`（已有
     刪除日期時沿用，否則從現在起 90 天）。
+  - 轉為 `cancelled` 時（這裡立即轉換，或每日排程在本期結束時轉換），尚未開始的期間（`period_start`
+    在生效日當天或之後）未付的帳單由系統作廢（`void_future_bills` → `bills.withdraw`：營運公司的
+    出貨單與電子發票依一般流程沖回，修正回合 1 I-2）。
   - 已停用、暫停或已刪除：409 `subscription_status`；已經申請過：409 `cancel_requested`。
 - `resume(ctx)`：
   - 尚未生效（付費中或試用中、已申請停止）：取消申請，照常續用；
-  - 停用中（`cancelled`）：排入新帳單（Task 9 的 `billing.issue_bill`，與選擇方案相同的期間與
-    去重），付款後由 `apply_paid` 恢復為付費中；已有待付款的帳單時不重複開立。
+  - 停用中（`cancelled`）：期間在今天之前的未付帳單已經過期，由系統作廢（同上），再排入今天開始的
+    新帳單（Task 9 的 `billing.issue_bill`，與選擇方案相同的期間與去重），付款後由 `apply_paid`
+    恢復為付費中；今天的帳單已經有了時不重複開立。刪除日期在 `RESUME_GRACE_DAYS` 天內時延到
+    現在起 `RESUME_GRACE_DAYS` 天（刪除日當天恢復也不會被刪，m-2），請在新的刪除日前付款。
   - 其他狀態：409 `subscription_status`。
 
 訂閱的變動寫入公司稽核（`billing_subscription` 的前後值），狀態轉換另寫平台稽核
 `billing.status_changed`（與每日排程相同）。
 """
 
-from datetime import timedelta
+import uuid
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import text
+from sqlmodel import Session
 
 from src.core.problem import Problem
-from src.modules.billing import subscription
+from src.modules.billing import bills, subscription
 from src.modules.billing.entity import (
     ACTIVE,
     CANCELLED,
@@ -44,6 +51,10 @@ RESUME_REQUESTED = "billing.resume_requested"
 DEFERRED_STATUSES = (ACTIVE, TRIALING)
 # 沒有可以等的已付期間，立即停用
 IMMEDIATE_STATUSES = (PAST_DUE, READ_ONLY)
+# 停用中恢復訂閱時，刪除日期至少留這幾天付款
+RESUME_GRACE_DAYS = 7
+CANCEL_VOID_REASON = "停止訂閱：作廢尚未開始的期間的帳單"
+STALE_VOID_REASON = "恢復訂閱：帳單的期間已過，改開新的帳單"
 
 _OPEN_BILL = text("SELECT 1 FROM billing_bill WHERE company_id = :c AND status = 'open' LIMIT 1")
 
@@ -60,6 +71,13 @@ def _touch(ctx: CommandContext, row: SubscriptionRow) -> None:
     row.updated_at = ctx.now
     ctx.db.add(row)
     ctx.db.flush()
+
+
+def void_future_bills(
+    db: Session, company_id: uuid.UUID, effective: date, now: datetime
+) -> list[uuid.UUID]:
+    """轉為停用時：作廢期間在生效日 `effective`（台北日期）當天或之後的未付帳單（I-2）。"""
+    return bills.withdraw_open(db, company_id, reason=CANCEL_VOID_REASON, now=now, since=effective)
 
 
 def cancel(ctx: CommandContext, *, confirm_downloaded: Any) -> str:
@@ -87,6 +105,7 @@ def cancel(ctx: CommandContext, *, confirm_downloaded: Any) -> str:
         )
         row.read_only_until = row.purge_after = deadline
         _touch(ctx, row)
+        void_future_bills(ctx.db, company_id, subscription.taipei_date(ctx.now), ctx.now)
         platform_audit.record(
             ctx.db,
             action=STATUS_CHANGED,
@@ -110,12 +129,23 @@ def resume(ctx: CommandContext) -> str:
         )
         return str(company_id)
     if row.status == CANCELLED:
+        today = subscription.taipei_date(ctx.now)
+        stale = bills.withdraw_open(
+            ctx.db, company_id, reason=STALE_VOID_REASON, now=ctx.now, before=today
+        )
+        ctx.db.flush()
         if ctx.db.execute(_OPEN_BILL, {"c": company_id}).first() is None:
-            subscription.enqueue_bill(
-                ctx.db, company_id, subscription.taipei_date(ctx.now), ctx.now
-            )
+            subscription.enqueue_bill(ctx.db, company_id, today, ctx.now)
+        grace = ctx.now + timedelta(days=RESUME_GRACE_DAYS)
+        if row.purge_after is not None and row.purge_after < grace:
+            row.read_only_until = row.purge_after = grace
+            _touch(ctx, row)
         platform_audit.record(
-            ctx.db, action=RESUME_REQUESTED, company_id=company_id, detail={}, at=ctx.now
+            ctx.db,
+            action=RESUME_REQUESTED,
+            company_id=company_id,
+            detail={"voided_bills": [str(b) for b in stale]},
+            at=ctx.now,
         )
         return str(company_id)
     raise Problem(409, "subscription_status", "目前沒有可以恢復的停止訂閱")

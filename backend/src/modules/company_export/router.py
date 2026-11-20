@@ -189,7 +189,7 @@ def download(
     root = Path(ctx.settings.app.storage_dir)
     now = clock.utcnow()
     if row.status == builder.EXPIRED or row.expires_at is None or row.expires_at <= now:
-        builder.expire(request.app.state.engine, ctx.settings, now)
+        builder.expire(request.app.state.engine, ctx.settings, now, export_id=row.id)
         raise _expired()
     path = root / (row.file_path or "")
     if not row.file_path or not path.is_file():
