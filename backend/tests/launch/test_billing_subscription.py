@@ -21,6 +21,7 @@ from src.config.settings import Settings
 from src.core import clock
 from src.core.problem import Problem
 from src.modules.billing import limits_source, plans, subscription, tick
+from src.modules.billing.entity import SubscriptionRow
 from src.modules.company import service as company_service
 from src.platform import commands, events, jobs, limits, registry
 from src.platform.commands import Command
@@ -108,6 +109,16 @@ def _tick(client: TestClient, engine: Engine, now: datetime) -> int:
         now=now,
     )
     return tick.run(job, now)
+
+
+def _billed_terms(db: Session, company_id: uuid.UUID, start: datetime) -> subscription.PaidTerms:
+    """測試用的「已付帳單」：照開帳單當下（`pending_*` 與計費日）算出的條件，與 Task 9
+    開帳單相同。"""
+    row = db.get(SubscriptionRow, company_id)
+    assert row is not None
+    day = subscription.taipei_date(start)
+    plan_code, cycle, seats, end = subscription.bill_terms(row, day)
+    return subscription.PaidTerms(day, end, plan_code, cycle, seats)
 
 
 def _trial_end(engine: Engine, company: str) -> datetime:
@@ -368,11 +379,12 @@ def test_renewal_keeps_anchor_day(boss: LaunchUser, cloud: TestClient, prod_engi
         current_period_start=jan31,
         current_period_end=feb28,
     )
-    subscription.register_paid_check(lambda _db, _c, _start: True)
+    subscription.register_paid_check(_billed_terms)
     assert _tick(cloud, prod_engine, feb28) == 1
     row = _sub(prod_engine, company)
-    assert row.current_period_start == feb28
-    assert row.current_period_end.astimezone(TAIPEI) == datetime(2027, 3, 31, 9, 0, tzinfo=TAIPEI)
+    # 帳單的期間從台北午夜開始（Task 9 m-11），計費日 31 保留：02-28 → 03-31
+    assert row.current_period_start == datetime(2027, 2, 28, tzinfo=TAIPEI)
+    assert row.current_period_end.astimezone(TAIPEI) == datetime(2027, 3, 31, tzinfo=TAIPEI)
 
 
 def test_trial_expiry_to_read_only_and_back(
@@ -450,9 +462,9 @@ def test_paid_renewal_applies_pending_plan(
     boss.ok(boss.post(CHOOSE, {"plan_code": "advanced", "cycle": "yearly", "extra_seats": 2}))
     paid: list[tuple[uuid.UUID, datetime]] = []
 
-    def check(_db: Session, company_id: uuid.UUID, start: datetime) -> bool:
+    def check(db: Session, company_id: uuid.UUID, start: datetime) -> subscription.PaidTerms | None:
         paid.append((company_id, start))
-        return start == end
+        return _billed_terms(db, company_id, start) if start == end else None
 
     subscription.register_paid_check(check)
     assert _tick(cloud, prod_engine, end + timedelta(hours=1)) == 1
@@ -460,8 +472,9 @@ def test_paid_renewal_applies_pending_plan(
     assert row.status == "active"
     assert (row.plan_code, row.cycle, row.extra_seats) == ("advanced", "yearly", 2)
     assert row.pending_plan_code is None and row.pending_cycle is None
-    assert row.current_period_start == end
-    assert row.current_period_end == datetime(2028, 1, 31, tzinfo=UTC)
+    # 換期照已付帳單（開帳單時的 pending_*），期間從台北午夜開始
+    assert row.current_period_start == datetime(2027, 1, 31, tzinfo=TAIPEI)
+    assert row.current_period_end == datetime(2028, 1, 31, tzinfo=TAIPEI)
     assert (uuid.UUID(company), end) in paid
     detail = _scalar(
         prod_engine,

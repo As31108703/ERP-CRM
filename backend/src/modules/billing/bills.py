@@ -13,8 +13,8 @@
   取消沖帳或出貨單沖回（`reopen`）時改回 `open`，訂閱由下一次每日排程依 Task 8 的規則判斷。
 - 發票號碼：讀取時以營運公司出貨單的 `invoice_no` 為準（`invoice_nos`；查詢由 `issue.py` 以
   `register_invoice_lookup` 登記）；`einvoice_no` 欄位只是快取（計畫裁定 27）。
-- `register_paid_check`：「從 `period_start` 開始的那一期已付」給 Task 8 的換期判斷（`install`，
-  匯入時登記）。
+- `register_paid_check`：「從 `period_start` 開始的那一期已付帳單」的條件（`PaidTerms`）給 Task 8 的
+  換期判斷（`install`，匯入時登記）：換期照帳單凍結的方案、週期、人數與期間套用。
 """
 
 import uuid
@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import BigInteger, Column, DateTime, text
+from sqlalchemy import BigInteger, Column, DateTime
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlmodel import Field, Session, SQLModel, col, select
 
@@ -49,6 +49,7 @@ BILL_PAID = "billing.bill_paid"
 BILL_REOPENED = "billing.bill_reopened"
 BILL_VOIDED = "billing.bill_voided"
 PLAN_PRICE_MISSING = "billing.plan_price_missing"
+ISSUE_FAILED = "billing.issue_failed"
 STATUS_CHANGED = "billing.status_changed"
 PERIOD_RENEWED = "billing.period_renewed"
 
@@ -258,15 +259,32 @@ def parse_id(value: object) -> uuid.UUID:
         raise missing() from None
 
 
-# 已付的那一期（Task 8 的換期判斷；subscription.register_paid_check）
-_PAID_FOR = text(
-    "SELECT 1 FROM billing_bill WHERE company_id = :c AND period_start = :d AND status = 'paid'"
-)
+def paid_for(
+    db: Session, company_id: uuid.UUID, period_start: datetime
+) -> subscription.PaidTerms | None:
+    """從 `period_start`（台北日期）開始的那一期已付帳單凍結的條件（Task 8 的換期判斷；
+    `subscription.register_paid_check`）。"""
+    row = db.exec(
+        select(BillRow).where(
+            BillRow.company_id == company_id,
+            BillRow.period_start == subscription.taipei_date(period_start),
+            BillRow.status == PAID,
+        )
+    ).first()
+    if row is None:
+        return None
+    return subscription.PaidTerms(
+        row.period_start, row.period_end, row.plan_code, row.cycle, row.extra_seats
+    )
 
 
-def paid_for(db: Session, company_id: uuid.UUID, period_start: datetime) -> bool:
-    day = subscription.taipei_date(period_start)
-    return db.execute(_PAID_FOR, {"c": company_id, "d": day}).first() is not None
+def open_bill(db: Session, company_id: uuid.UUID) -> BillRow | None:
+    """公司待付款（未付、未作廢）的帳單；一家公司同時最多一張（Task 9 I-1）。"""
+    return db.exec(
+        select(BillRow)
+        .where(BillRow.company_id == company_id, BillRow.status == OPEN)
+        .order_by(col(BillRow.period_start))
+    ).first()
 
 
 # --- 發票號碼 --------------------------------------------------------------------------

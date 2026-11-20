@@ -184,6 +184,37 @@ def _settle(operator: EinvUser, engine: Engine, settings: Settings, bill: dict[s
         )
 
 
+def _tick_at(cloud: TestClient, engine: Engine, now: datetime) -> None:
+    job = jobs.JobContext(
+        engine=engine,
+        settings=_settings(cloud),
+        job=jobs.JobRow(
+            id=0, kind=tick.TICK_KIND, company_id=None, payload={}, run_after=now, created_at=now
+        ),
+        now=now,
+    )
+    tick.run(job, now)
+
+
+def _midnight(day: date) -> datetime:
+    return datetime.combine(day, datetime.min.time(), TAIPEI)
+
+
+def _active_until(engine: Engine, company: str, end_day: date, **fields: Any) -> datetime:
+    """付費中、本期到 `end_day`（台北午夜）的訂閱，回傳本期結束的時刻。"""
+    end = _midnight(end_day).astimezone(UTC)
+    fields = {"plan_code": "standard", "cycle": "monthly", **fields}
+    _set_sub(
+        engine,
+        company,
+        status="active",
+        current_period_start=None,
+        current_period_end=end,
+        **fields,
+    )
+    return end
+
+
 def _watch(cloud: TestClient, engine: Engine) -> int:
     """沖帳讀取方處理完所有事件，再執行排入的 `billing.mark_paid`，回傳執行的工作數。"""
     settings = _settings(cloud)
@@ -283,9 +314,11 @@ def test_issue_bill_creates_operator_order_shipment_and_invoice_request(
     assert "合計 12,600 元" in mail["body"] and BANK in mail["body"]
     assert f"繳費期限：{today:%Y/%m/%d}" in mail["body"]
 
-    # 試用中付款之前仍是試用；同一期不會重複開立
+    # 試用中付款之前仍是試用；有待付款的帳單時不能再選方案（I-1）
     assert _sub(prod_engine, company)["status"] == "trialing"
-    boss.ok(boss.post(CHOOSE, STANDARD_YEARLY))
+    res = boss.post(CHOOSE, STANDARD_YEARLY)
+    assert error(res) == (409, "bill_open")
+    assert res.json()["error"]["message"] == subscription.BILL_OPEN_MESSAGE
     assert _issue(cloud, prod_engine) == 0
     assert len(_bills(prod_engine, company)) == 1
 
@@ -371,15 +404,29 @@ def test_price_zero_refused(
         "cycle": "yearly",
         "period_start": _today().isoformat(),
     }
-    # 工作結束、不重試（不會一直寫稽核）
+    # 工作結束、不重試；同一期再排入（例如每日續期重排）也只記一次（M-4）
     status = "SELECT status FROM bg_job WHERE kind = 'billing.issue_bill'"
     assert _scalar(prod_engine, status) == "done"
+    with Session(prod_engine) as db:
+        subscription.enqueue_bill(db, uuid.UUID(company), _today(), clock.utcnow(), dedup=False)
+        db.commit()
+    assert _issue(cloud, prod_engine) == 1
+    missing = "SELECT count(*) FROM platform_audit_log WHERE action = 'billing.plan_price_missing'"
+    assert _scalar(prod_engine, missing) == 1
+    # 營運人員設定價格後重新開立
+    with prod_engine.begin() as conn:
+        conn.execute(text("UPDATE billing_plan SET yearly_price = 12000 WHERE code = 'standard'"))
+    with platform_session(prod_engine) as db:
+        platform_api.request_issue(db, uuid.UUID(company), uuid.uuid4())
+    assert _issue(cloud, prod_engine) == 1
+    assert [b["total"] for b in _bills(prod_engine, company)] == [12600]
 
 
 def test_operator_missing_fails_job(
     make_prod_client: Callable[..., TestClient], prod_engine: Engine
 ) -> None:
-    """沒有設定營運公司時工作失敗 `operator_company_missing`（不會開出任何單據）。"""
+    """沒有設定營運公司：工作結束（不重試到 dead 佔住去重鍵），平台稽核記
+    `billing.issue_failed {code: operator_company_missing}`（M-3）。"""
     client = make_prod_client(deployment="cloud", mail=CLOUD_MAIL, public_url=SITE)
     owner = LaunchUser(client.app, prod_engine, "nobody@example.com")
     company = owner.ready()
@@ -395,12 +442,54 @@ def test_operator_missing_fails_job(
         subscription.enqueue_bill(db, uuid.UUID(company), _today(), clock.utcnow())
         db.commit()
     assert run_due_once(prod_engine, _settings(client), kind=subscription.ISSUE_BILL) == 1
-    [job] = _rows(
+    status = "SELECT status FROM bg_job WHERE kind = :k"
+    assert _scalar(prod_engine, status, k=subscription.ISSUE_BILL) == "done"
+    [audit] = _rows(
         prod_engine,
-        "SELECT status, last_error FROM bg_job WHERE kind = :k",
-        k=subscription.ISSUE_BILL,
+        "SELECT company_id, detail FROM platform_audit_log WHERE action = 'billing.issue_failed'",
     )
-    assert job["status"] == "failed" and "營運公司" in job["last_error"]
+    assert str(audit["company_id"]) == company
+    assert audit["detail"] == {
+        "code": "operator_company_missing",
+        "period_start": _today().isoformat(),
+    }
+    assert _scalar(prod_engine, "SELECT count(*) FROM billing_bill") == 0
+
+
+def test_deterministic_failures_end_done_with_audit(
+    boss: LaunchUser, operator: EinvUser, cloud: TestClient, prod_engine: Engine
+) -> None:
+    """營運公司裡同統編的客戶已封存：工作結束並記平台稽核（同一期只記一次），解除後可重新開立
+    （去重鍵沒有被 dead 的工作永遠佔住，M-3）。"""
+    company = _customer_company(boss)
+    boss.ok(boss.post(CHOOSE, STANDARD_YEARLY))
+    assert _issue(cloud, prod_engine) == 1
+    [bill] = _bills(prod_engine, company)
+    with platform_session(prod_engine) as db:
+        platform_api.void_bill(db, bill["id"], "重開", uuid.uuid4())
+    with prod_engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE crm_record SET archived_at = now() "
+                "WHERE workspace_id = :c AND collection = 'customers'"
+            ),
+            {"c": operator.company_id},
+        )
+    for _ in range(2):
+        with Session(prod_engine) as db:
+            subscription.enqueue_bill(db, uuid.UUID(company), _today(), clock.utcnow(), dedup=False)
+            db.commit()
+        assert _issue(cloud, prod_engine) == 1
+    failed = _rows(
+        prod_engine,
+        "SELECT detail FROM platform_audit_log WHERE action = 'billing.issue_failed'",
+    )
+    assert [f["detail"]["code"] for f in failed] == ["operator_customer_archived"]
+    statuses = _rows(
+        prod_engine, "SELECT status FROM bg_job WHERE kind = :k", k=subscription.ISSUE_BILL
+    )
+    assert {r["status"] for r in statuses} == {"done"}
+    assert [b["status"] for b in _bills(prod_engine, company)] == ["void"]
 
 
 # --- 收款沖銷 --------------------------------------------------------------------------
@@ -607,33 +696,15 @@ def test_renewal_bill_7_days_before_and_paid_renewal(
         pending_plan_code="advanced",
         pending_cycle="yearly",
     )
-    settings = _settings(cloud)
-
-    def tick_at(now: datetime) -> None:
-        job = jobs.JobContext(
-            engine=prod_engine,
-            settings=settings,
-            job=jobs.JobRow(
-                id=0,
-                kind=tick.TICK_KIND,
-                company_id=None,
-                payload={},
-                run_after=now,
-                created_at=now,
-            ),
-            now=now,
-        )
-        tick.run(job, now)
-
-    tick_at(end - timedelta(days=8))
+    _tick_at(cloud, prod_engine, end - timedelta(days=8))
     assert (
         _scalar(
             prod_engine, "SELECT count(*) FROM bg_job WHERE kind = :k", k=subscription.ISSUE_BILL
         )
         == 0
     )
-    tick_at(end - timedelta(days=7))
-    tick_at(end - timedelta(days=6))
+    _tick_at(cloud, prod_engine, end - timedelta(days=7))
+    _tick_at(cloud, prod_engine, end - timedelta(days=6))
     jobs_ = _rows(
         prod_engine,
         "SELECT dedup_key, payload FROM bg_job WHERE kind = :k",
@@ -655,7 +726,7 @@ def test_renewal_bill_7_days_before_and_paid_renewal(
         platform_api.mark_paid_manual(db, bill["id"], "匯款", uuid.uuid4())
     sub = _sub(prod_engine, company)
     assert (sub["plan_code"], sub["current_period_end"]) == ("standard", end)
-    tick_at(end + timedelta(hours=2))
+    _tick_at(cloud, prod_engine, end + timedelta(hours=2))
     sub = _sub(prod_engine, company)
     assert (sub["status"], sub["plan_code"], sub["cycle"]) == ("active", "advanced", "yearly")
     assert sub["current_period_start"] == end
@@ -676,6 +747,97 @@ def test_choose_plan_clicks_dedup(
     [bill] = _bills(prod_engine, company)
     assert (bill["plan_code"], bill["cycle"], bill["extra_seats"]) == ("advanced", "monthly", 1)
     assert (bill["amount_net"], bill["tax"], bill["total"]) == (1100, 55, 1155)
+
+
+def test_paid_renewal_keeps_billed_terms_after_plan_change(
+    boss: LaunchUser, operator: EinvUser, cloud: TestClient, prod_engine: Engine
+) -> None:
+    """C-1：付了標準月繳的續期帳單後才改選進階年繳 → 換期照已付帳單（標準月繳、到帳單的結束日），
+    進階年繳留在 pending_*，下一張帳單才用它。"""
+    company = _customer_company(boss)
+    end_day = _today() + timedelta(days=7)
+    end = _active_until(prod_engine, company, end_day)
+    _tick_at(cloud, prod_engine, end - timedelta(days=7))
+    assert _issue(cloud, prod_engine) == 1
+    [bill] = _bills(prod_engine, company)
+    assert (bill["plan_code"], bill["cycle"], bill["total"]) == ("standard", "monthly", 1050)
+    with platform_session(prod_engine) as db:
+        platform_api.mark_paid_manual(db, bill["id"], "匯款", uuid.uuid4())
+
+    boss.ok(boss.post(CHOOSE, {"plan_code": "advanced", "cycle": "yearly", "extra_seats": 0}))
+    _tick_at(cloud, prod_engine, end + timedelta(hours=2))
+    sub = _sub(prod_engine, company)
+    assert (sub["status"], sub["plan_code"], sub["cycle"]) == ("active", "standard", "monthly")
+    assert sub["current_period_start"] == _midnight(end_day)
+    assert sub["current_period_end"] == _midnight(bill["period_end"])
+    assert (sub["pending_plan_code"], sub["pending_cycle"]) == ("advanced", "yearly")
+    renewed = _rows(
+        prod_engine,
+        "SELECT detail FROM platform_audit_log WHERE action = 'billing.period_renewed'",
+    )
+    assert [r["detail"] for r in renewed] == [{"plan_code": "standard", "cycle": "monthly"}]
+
+    # 下一張帳單用 pending_*（進階年繳），從已付帳單的結束日開始
+    next_end = sub["current_period_end"]
+    _tick_at(cloud, prod_engine, next_end - timedelta(days=7))
+    # 排程以未來的時刻排入（run_after = 那次排程的時刻）：測試改成現在就執行
+    with prod_engine.begin() as conn:
+        conn.execute(text("UPDATE bg_job SET run_after = now() WHERE status = 'queued'"))
+    assert _issue(cloud, prod_engine) == 1
+    second = _bills(prod_engine, company)[-1]
+    assert (second["plan_code"], second["cycle"]) == ("advanced", "yearly")
+    assert second["period_start"] == bill["period_end"]
+    assert second["period_end"] == _one_year(bill["period_end"])
+
+
+def test_choose_plan_refused_while_bill_open_on_next_day(
+    boss: LaunchUser, operator: EinvUser, cloud: TestClient, prod_engine: Engine
+) -> None:
+    """I-1：試用中第一天選方案開出帳單，第二天再選 → 409 bill_open；已排入的隔天工作
+    也不開第二張。"""
+    company = _customer_company(boss)
+    boss.ok(boss.post(CHOOSE, STANDARD_YEARLY))
+    assert _issue(cloud, prod_engine) == 1
+    [bill] = _bills(prod_engine, company)
+    res = boss.post(CHOOSE, {"plan_code": "advanced", "cycle": "yearly", "extra_seats": 0})
+    assert error(res) == (409, "bill_open")
+    # 隔天的工作（例如前一天排入、隔天才執行）：不開第二張待付款帳單
+    tomorrow = _today() + timedelta(days=1)
+    with Session(prod_engine) as db:
+        subscription.enqueue_bill(db, uuid.UUID(company), tomorrow, clock.utcnow())
+        db.commit()
+    assert _issue(cloud, prod_engine) == 1
+    assert [b["id"] for b in _bills(prod_engine, company)] == [bill["id"]]
+    orders = "SELECT count(*) FROM sal_order WHERE workspace_id = :c"
+    assert _scalar(prod_engine, orders, c=operator.company_id) == 1
+    detail = _scalar(
+        prod_engine, "SELECT detail FROM platform_audit_log WHERE action = 'billing.issue_failed'"
+    )
+    assert detail == {
+        "code": "bill_open",
+        "bill_id": str(bill["id"]),
+        "period_start": tomorrow.isoformat(),
+    }
+    # 付款後就可以改方案
+    with platform_session(prod_engine) as db:
+        platform_api.mark_paid_manual(db, bill["id"], "匯款", uuid.uuid4())
+    boss.ok(boss.post(CHOOSE, {"plan_code": "advanced", "cycle": "yearly", "extra_seats": 0}))
+
+
+def test_read_only_company_with_open_renewal_bill_cannot_choose(
+    boss: LaunchUser, operator: EinvUser, cloud: TestClient, prod_engine: Engine
+) -> None:
+    """I-1：逾期轉唯讀的公司已有待付款的續期帳單 → 選方案 409 bill_open（不重複開立）。"""
+    company = _customer_company(boss)
+    end = _active_until(prod_engine, company, _today() + timedelta(days=7))
+    _tick_at(cloud, prod_engine, end - timedelta(days=7))
+    assert _issue(cloud, prod_engine) == 1
+    _set_sub(prod_engine, company, status="read_only", read_only_reason="past_due")
+    res = boss.post(CHOOSE, STANDARD_YEARLY)
+    assert error(res) == (409, "bill_open")
+    count = "SELECT count(*) FROM bg_job WHERE kind = :k AND status = 'queued'"
+    assert _scalar(prod_engine, count, k=subscription.ISSUE_BILL) == 0
+    assert len(_bills(prod_engine, company)) == 1
 
 
 # --- 公司端 ----------------------------------------------------------------------------
@@ -728,19 +890,28 @@ def test_company_sees_only_own_bills(
 # --- 匯入關係 --------------------------------------------------------------------------
 
 
+def _imported_names(source: str) -> set[str]:
+    """原始碼匯入的模組：`from 套件 import 名稱` 同時列入套件與「套件.名稱」（M-2：
+    `from src.modules.billing import settlement`、`from src.modules import erp` 也抓得到）。"""
+    import ast
+
+    names: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            names.add(node.module)
+            names.update(f"{node.module}.{a.name}" for a in node.names)
+        elif isinstance(node, ast.Import):
+            names.update(a.name for a in node.names)
+    return names
+
+
 def test_issue_module_is_the_only_sp2_import() -> None:
     """計畫裁定 23：`billing` 只有 `issue.py` import 子專案 2；平台後台介面不 import 業務模組。"""
-    import ast
     import pathlib
 
     root = pathlib.Path(issue.__file__).parent
     for path in root.glob("*.py"):
-        names: set[str] = set()
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.ImportFrom) and node.module:
-                names.add(node.module)
-            elif isinstance(node, ast.Import):
-                names.update(a.name for a in node.names)
+        names = _imported_names(path.read_text(encoding="utf-8"))
         erp = {n for n in names if n.startswith("src.modules.erp")}
         if path.name == "issue.py":
             assert erp
@@ -752,4 +923,11 @@ def test_issue_module_is_the_only_sp2_import() -> None:
                 for n in names
                 if n.startswith("src.modules.") and not n.startswith("src.modules.billing")
             }
-            assert "src.modules.billing.settlement" not in names
+            assert not {"src.modules.billing.settlement", "src.modules.billing.issue"} & names
+
+
+def test_import_check_sees_from_imports() -> None:
+    """M-2：AST 檢查要抓到 `from 套件 import 模組` 的寫法。"""
+    source = "from src.modules.billing import settlement\nfrom src.modules import erp\n"
+    names = _imported_names(source)
+    assert {"src.modules.billing.settlement", "src.modules.erp"} <= names

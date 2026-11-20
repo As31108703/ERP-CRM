@@ -63,3 +63,18 @@ def record(
             "detail": json.dumps(detail, ensure_ascii=False) if detail is not None else None,
         },
     )
+
+
+_EXISTS = text(
+    "SELECT 1 FROM platform_audit_log WHERE action = :action AND company_id = :company "
+    "AND detail @> CAST(:detail AS jsonb) LIMIT 1"
+)
+
+
+def exists(db: Session, *, action: str, company_id: uuid.UUID, detail: dict[str, Any]) -> bool:
+    """已有同一動作、同一家公司、`detail` 包含這些鍵值的紀錄（例如每期只記一次的失敗）。"""
+    found = db.execute(
+        _EXISTS,
+        {"action": action, "company": company_id, "detail": json.dumps(detail, ensure_ascii=False)},
+    ).first()
+    return found is not None

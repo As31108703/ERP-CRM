@@ -7,9 +7,14 @@ payload `{company_id, operator_id | None, period_start}`；自動排入（選擇
 
 1. 讀訂閱：暫停或已刪除的公司、或排入後已不適用的期間（例如已經換期）不開，工作照樣完成。
    同一期已有未作廢的帳單時只補寄帳單信（寄過的不重寄）。
+   公司已有另一期待付款的帳單時不開第二張（一家公司同時最多一張待付款帳單，I-1）。
 2. 金額（`bills.quote`）：方案價（依週期）＋加購人數 × 加購單價，稅額 `add_tax` 5%。方案價格為 0
-   時不建立任何單據，平台稽核記 `billing.plan_price_missing`（後台顯示），工作結束不重試（同期的
-   工作仍在佇列時不會被重複排入；營運人員設定價格後以後台「開立帳單」重新排入）。
+   時不建立任何單據，平台稽核記 `billing.plan_price_missing`（後台顯示），工作結束不重試（營運
+   人員設定價格後以後台「開立帳單」重新排入）。
+   不會因重試而改變的失敗（409／422：沒有設定營運公司、營運公司的客戶已封存、金額與出貨單不符、
+   公司沒有統一編號、已有待付款帳單）一律結束工作並記平台稽核 `billing.issue_failed {code}`，
+   不會重試到 `dead` 而永遠佔住去重鍵（M-3）。排程排入的工作，同一家公司、同一期、同一原因
+   只記一次（M-4）。
 3. 在營運公司（`app.billing.operator_company_id`；沒有設定時工作失敗 `operator_company_missing`）
    以系統身分執行命令 `billing.issue_operator_doc`（收據 key `bill:{bill_id}`）：
    - 訂單的買方快照是客戶公司的名稱與老闆的 email（B2B 發票不列印，以 email 寄送）；
@@ -131,6 +136,8 @@ def _issue_handler(
         existing = bills.current(ctx.db, q.company_id, q.period_start)
         if existing is not None:
             return str(existing.id)
+        if bills.open_bill(ctx.db, q.company_id) is not None:
+            raise Problem(409, "bill_open", subscription.BILL_OPEN_MESSAGE)
         operator = ctx.require_workspace().id
         customer_id = _customer(ctx, company)
         lines = [
@@ -232,62 +239,112 @@ def _charge(job: jobs.JobContext, bill_id: uuid.UUID) -> None:
         db.commit()
 
 
+# 不會因重試而改變結果的失敗（設定或資料要先有人處理）：工作結束（`done`）並寫平台稽核，
+# 不重試到 `dead`（dead 的工作永遠佔著 `bill:{公司}:{期間}` 去重鍵，續期就排不進來，Task 9 M-3）
+DETERMINISTIC_STATUSES = (409, 422)
+
+
+def _audit_failure(
+    db: Session,
+    action: str,
+    company_id: uuid.UUID,
+    period_start: date | None,
+    detail: dict[str, Any],
+    *,
+    operator_id: uuid.UUID | None,
+    now: Any,
+) -> None:
+    """寫一筆開立失敗的平台稽核。排程自動排入的工作同一家公司、同一期、同一種原因只記一次
+    （每日續期重排時不會每天多一筆，M-4）；營運人員手動開立的每次都記。"""
+    full = {**detail, "period_start": period_start.isoformat() if period_start else None}
+    if operator_id is None and platform_audit.exists(
+        db, action=action, company_id=company_id, detail=full
+    ):
+        return
+    platform_audit.record(
+        db, action=action, company_id=company_id, operator_id=operator_id, detail=full, at=now
+    )
+
+
 def handle(job: jobs.JobContext) -> None:
     payload = job.job.payload
     company_id = uuid.UUID(str(payload["company_id"]))
     operator_id = _uuid(payload.get("operator_id"))
     operator = job.settings.app.billing.operator_company_id
-    if operator is None:
-        raise operator_missing()
     now = job.now
+    raw_start = payload.get("period_start")
+    start: date | None = date.fromisoformat(str(raw_start)) if raw_start else None
+
+    def fail(db: Session, code: str, **detail: Any) -> None:
+        _audit_failure(
+            db,
+            bills.ISSUE_FAILED,
+            company_id,
+            start,
+            {"code": code, **detail},
+            operator_id=operator_id,
+            now=now,
+        )
+        db.commit()
+
     with Session(job.engine) as db:
+        if operator is None:
+            fail(db, operator_missing().code)
+            return
         row = db.get(SubscriptionRow, company_id)
         if row is None:
             return
-        raw_start = payload.get("period_start")
-        if raw_start:
-            start: date | None = date.fromisoformat(str(raw_start))
-        else:
+        if start is None:
             start = subscription.next_bill_start(row, now)
         if start is None or not subscription.bill_matches(row, start, now):
             # 排入後狀態已變（例如已換期、被暫停）：這筆工作不再適用
             logger.info("訂閱費帳單工作不適用，略過（公司 {}）", company_id)
             return
         existing = bills.current(db, company_id, start)
+        q: bills.Quote | None = None
         if existing is not None:
             bill_id = existing.id
-            q = None
         else:
+            other = bills.open_bill(db, company_id)
+            if other is not None:
+                # 已有另一期待付款的帳單：不再開第二張（不重複開出電子發票，I-1）
+                fail(db, "bill_open", bill_id=str(other.id))
+                return
             q = bills.quote(db, row, start)
             if q is None:
                 plan_code, cycle, _seats, _end = subscription.bill_terms(row, start)
-                platform_audit.record(
+                _audit_failure(
                     db,
-                    action=bills.PLAN_PRICE_MISSING,
-                    company_id=company_id,
+                    bills.PLAN_PRICE_MISSING,
+                    company_id,
+                    start,
+                    {"plan_code": plan_code, "cycle": cycle},
                     operator_id=operator_id,
-                    detail={
-                        "plan_code": plan_code,
-                        "cycle": cycle,
-                        "period_start": start.isoformat(),
-                    },
-                    at=now,
+                    now=now,
                 )
                 db.commit()
                 return
             company = db.get(WorkspaceRow, company_id)
             if company is None or company.tax_id is None:
+                fail(db, "company_tax_id_missing")
                 return
             db.expunge(company)
     if q is not None:
         new_id = uuid.uuid4()
-        result = job.run_system(
-            company_id=operator,
-            action=ISSUE_OPERATOR_DOC,
-            handler=_issue_handler(q, company, new_id, operator_id),
-            payload={"company_id": str(company_id), "period_start": start.isoformat()},
-            key=f"bill:{new_id}",
-        )
+        try:
+            result = job.run_system(
+                company_id=operator,  # type: ignore[arg-type]
+                action=ISSUE_OPERATOR_DOC,
+                handler=_issue_handler(q, company, new_id, operator_id),
+                payload={"company_id": str(company_id), "period_start": start.isoformat()},
+                key=f"bill:{new_id}",
+            )
+        except Problem as exc:
+            if exc.status not in DETERMINISTIC_STATUSES:
+                raise
+            with Session(job.engine) as db:
+                fail(db, exc.code)
+            return
         bill_id = uuid.UUID(str(result.result))
     _send_mail(job, bill_id)
     _charge(job, bill_id)
