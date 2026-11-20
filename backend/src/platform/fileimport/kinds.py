@@ -295,13 +295,15 @@ def retained_kinds() -> list[str]:
 
 def info_out(k: ImportKind) -> dict[str, Any]:
     """匯入精靈選檔前要知道的：接受的副檔名與白話說明
-    （例如「CSV、Excel（.xlsx） 或 文字檔（.txt）」）。"""
+    （例如「CSV、Excel（.xlsx） 或 文字檔（.txt）」），以及上傳後能不能修改匯入選項
+    （`params_editable`：搬遷主檔的「已存在的資料：略過／用檔案內容更新」）。"""
     text = reader.formats_label(k.extensions)
     return {
         "kind": k.kind,
         "label": k.label,
         "extensions": list(k.extensions),
         "formats_label": text,
+        "params_editable": k.params_editable,
     }
 
 

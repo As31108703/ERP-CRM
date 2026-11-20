@@ -9,7 +9,8 @@
   `params_editable` 的種類宣告這個命令，其他種類 404 `not_available_in_production`）
 - `GET /api/v1/imports/batches/{id}/problems`：問題清單下載
 - `GET /api/v1/imports/{kind}/info`（種類的 `read_permission`）→ `{kind, label, extensions,
-  formats_label}`：選檔前要知道的接受副檔名（匯入精靈不寫死）
+  formats_label, params_editable}`：選檔前要知道的接受副檔名（匯入精靈不寫死）與能不能修改
+  匯入選項
 
 批次的路由先以 id 查出種類，才知道是哪個命令（`import.{kind}.{verb}`）與權限；
 查不到時 404 `import_batch_missing`，與別家公司的批次相同。

@@ -1,19 +1,30 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { ApiError, get } from "../../../api/client";
 import { downloadFile } from "../../../lib/download";
 import { useWorkspaceStore } from "../../../stores/workspace";
 import ItemForm from "../../inventory/production/ItemForm.vue";
-import { erpErrorMessage } from "./errors";
+import { erpErrorMessage, staleAfter } from "./errors";
 import { problemText } from "./importProblems";
 import "./erp.css";
 
 /**
  * 檔案匯入精靈：選檔 → （第一次）指定每一欄是什麼 → 預檢結果與逐列處理 → 確認匯入。
  * 後端的批次輸出見 platform/fileimport/service.batch_out；欄位定義與選項名稱全部來自批次輸出的 `fields`。
+ *
+ * 選用的 props（「從舊系統搬資料」精靈用）：
+ * - `templateUrl`：選檔前多一個「下載範本」。
+ * - `existingPolicy`：顯示「已存在的資料：略過（預設）／用檔案內容更新」（只在種類的
+ *   `info.params_editable` 為 true 時；期初資料不提供更新），選項放進上傳參數 `existing_policy`；
+ *   上傳後再改時呼叫批次的 `params` 並重跑預檢。
+ * - `background`：背景寫入的種類，確認前提示匯入期間其他同仁的存檔會稍等。
+ * - `resumeId`：打開既有的批次（例如還在寫入中或寫入失敗的批次），不從選檔開始。
+ * 確認後批次是 `committing`（背景寫入）時每 2 秒讀一次，直到 `committed`（完成，事件 `done`）或
+ * `failed`（顯示 `commit_error` 的訊息與「重新檢查」，事件 `failed`）。批次 `allow_partial === false` 時不提供略過列
+ * （只匯入沒有問題的列）。問題說明一律是後端的 `message`（裁定 R-15），前端只加列與欄。
  */
-const props = defineProps<{ kind: string; params: Record<string, unknown> }>();
-const emit = defineEmits<{ done: [batch: Batch] }>();
+const props = defineProps<{ kind: string; params: Record<string, unknown>; templateUrl?: string; templateName?: string; existingPolicy?: boolean; background?: boolean; resumeId?: string }>();
+const emit = defineEmits<{ done: [batch: Batch]; failed: [batch: Batch] }>();
 
 interface Row { row_no: number; level: string | null; code: string | null; params: Record<string, unknown>; skipped: boolean; message?: string | null }
 export interface ImportField { key: string; label: string; required: boolean; type: string; options: { value: string; label: string }[] | null }
@@ -37,9 +48,16 @@ export interface Batch {
   previous_upload: { at: string; by_name: string | null } | null;
   result?: Record<string, unknown> | null;
   commit_result?: unknown;
+  params?: Record<string, unknown>;
+  /** 背景寫入失敗的原因（`failed` 時；`row_no` 是失敗的列）。 */
+  commit_error?: { code?: string; message?: string; row_no?: number | null } | null;
+  /** 這一類資料能不能只匯入沒有問題的列（略過有問題的列）。 */
+  allow_partial?: boolean;
 }
 
 const API = "/api/v1/imports";
+/** 背景寫入時重新讀取批次的間隔。 */
+const POLL_MS = 2000;
 const MAX_BYTES = 20 * 1024 * 1024;
 const LIST_CAP = 50;
 const store = useWorkspaceStore();
@@ -51,9 +69,14 @@ const notice = ref("");
 const dragging = ref(false);
 const draft = reactive<{ columns: Record<string, number>; enums: Record<string, Record<string, string>> }>({ columns: {}, enums: {} });
 const itemForm = ref<{ row: number; prefill: { code?: string; barcode?: string } } | null>(null);
+/** 已存在的資料怎麼處理（`existingPolicy` 時）：略過或用檔案內容更新。 */
+const policy = ref<"skip" | "update">("skip");
+/** 顯示「已存在的資料」選項：頁面要（`existingPolicy`），而且後端說這個種類可以修改匯入選項。 */
+const policyShown = computed(() => props.existingPolicy === true && kindInfo.value?.params_editable === true);
+const uploadParams = computed<Record<string, unknown>>(() => (policyShown.value ? { ...props.params, existing_policy: policy.value } : props.params));
 
 /** 這個種類接受的副檔名與白話說明（`GET /imports/{kind}/info`，後端是唯一來源；讀不到時不在前端擋，交給後端判斷）。 */
-interface KindInfo { extensions: string[]; formats_label: string }
+interface KindInfo { extensions: string[]; formats_label: string; params_editable?: boolean }
 const kindInfo = ref<KindInfo | null>(null);
 const accept = computed(() => (kindInfo.value?.extensions ?? []).join(","));
 const formatsText = computed(() => (kindInfo.value ? `可以匯入 ${kindInfo.value.formats_label}` : "可以匯入試算表匯出的檔案"));
@@ -63,6 +86,13 @@ function acceptedName(name: string): boolean {
   return !exts.length || exts.some((e) => lower.endsWith(e.toLowerCase()));
 }
 onMounted(async () => {
+  if (props.resumeId) {
+    try {
+      await load(props.resumeId);
+    } catch (err) {
+      error.value = erpErrorMessage(err);
+    }
+  }
   try {
     const info = await get<KindInfo>(`${API}/${encodeURIComponent(props.kind)}/info`);
     if (Array.isArray(info.extensions) && info.extensions.length && typeof info.formats_label === "string") kindInfo.value = info;
@@ -94,6 +124,9 @@ const isMissingItem = (r: Row): boolean => r.code === "item_not_found";
 
 function adopt(b: Batch): void {
   batch.value = b;
+  const p = b.params?.existing_policy;
+  if (p === "skip" || p === "update") policy.value = p;
+  schedulePoll();
   draft.columns = { ...b.mapping };
   draft.enums = Object.fromEntries(Object.entries(b.enum_values ?? {}).map(([k, v]) => [k, { ...v }]));
 }
@@ -135,7 +168,7 @@ async function pick(file: File | undefined): Promise<void> {
     error.value = "讀不到這個檔案，請重新選擇。";
     return;
   }
-  const res = await store.upload<{ result: string | null }>(`${API}/${encodeURIComponent(props.kind)}/upload`, { file_name: file.name, content_base64: content, params: props.params }, {}, "檔案已上傳。");
+  const res = await store.upload<{ result: string | null }>(`${API}/${encodeURIComponent(props.kind)}/upload`, { file_name: file.name, content_base64: content, params: uploadParams.value }, {}, "檔案已上傳。");
   if (res === null || !res.result) {
     fail();
     return;
@@ -247,6 +280,64 @@ async function applyEnums(): Promise<void> {
   await saveMapping();
 }
 
+// ── 已存在的資料 ──
+async function setPolicy(value: "skip" | "update"): Promise<void> {
+  const before = policy.value;
+  policy.value = value;
+  const b = batch.value;
+  if (!b || committed.value || committing.value) return;
+  if (!(await verb("params", { params: { ...props.params, existing_policy: value } }))) policy.value = before;
+}
+
+// ── 背景寫入 ──
+let pollTimer: ReturnType<typeof setTimeout> | null = null;
+let disposed = false;
+function stopPoll(): void {
+  if (pollTimer !== null) clearTimeout(pollTimer);
+  pollTimer = null;
+}
+/** 批次寫入中時，過 `POLL_MS` 再讀一次（讀到完成就通知頁面）。 */
+function schedulePoll(): void {
+  stopPoll();
+  if (disposed || batch.value?.status !== "committing") return;
+  pollTimer = setTimeout(() => void poll(), POLL_MS);
+}
+async function poll(): Promise<void> {
+  pollTimer = null;
+  const b = batch.value;
+  if (!b || disposed) return;
+  try {
+    await load(b.id);
+  } catch (err) {
+    error.value = erpErrorMessage(err);
+    // 網路或伺服器一時讀不到就稍後再試；批次不見了（4xx）就停
+    if (!staleAfter(err)) pollTimer = setTimeout(() => void poll(), POLL_MS);
+    return;
+  }
+  if (batch.value?.status === "committed") emit("done", batch.value);
+  else if (batch.value?.status === "failed") emit("failed", batch.value);
+}
+onBeforeUnmount(() => {
+  disposed = true;
+  stopPoll();
+});
+const committing = computed(() => batch.value?.status === "committing");
+const failed = computed(() => batch.value?.status === "failed");
+const failedText = computed(() => {
+  const e = batch.value?.commit_error;
+  const message = e?.message ?? "";
+  return typeof e?.row_no === "number" ? problemText(e.row_no, null, message) : message.trim() || "背景寫入沒有成功，這批資料沒有寫入。";
+});
+/** 這一類資料能不能略過有問題的列（只匯入沒有問題的列）。 */
+const partialAllowed = computed(() => batch.value?.allow_partial !== false);
+const recheck = (): Promise<boolean> => verb("recheck");
+
+async function downloadTemplate(): Promise<void> {
+  if (!props.templateUrl) return;
+  const msg = await downloadFile(props.templateUrl, props.templateName ?? "範本.xlsx");
+  if (msg) error.value = msg;
+}
+
 // ── 確認 ──
 async function confirm(): Promise<void> {
   const b = batch.value;
@@ -264,7 +355,7 @@ async function confirm(): Promise<void> {
     return fail();
   }
   await reload();
-  if (batch.value) emit("done", batch.value);
+  if (batch.value?.status === "committed") emit("done", batch.value);
 }
 
 async function downloadProblems(): Promise<void> {
@@ -288,6 +379,15 @@ const committed = computed(() => batch.value?.status === "committed");
     <section v-if="!batch" class="ppage__section" data-testid="import-pick">
       <h2 class="ppage__section-title">第 1 步：選擇檔案</h2>
       <p class="ppage__lead" data-testid="import-formats">{{ formatsText }}，單一檔案最多 20 MB。把檔案拖到這裡，或按下面的按鈕選檔。</p>
+      <p v-if="templateUrl" class="ppage__actions">
+        <button type="button" class="btn btn--ghost btn--sm" data-testid="import-template" @click="downloadTemplate">下載範本</button>
+        <span class="ppage__meta">照範本的欄位填好再上傳，最不容易出錯。</span>
+      </p>
+      <fieldset v-if="policyShown" class="import-policy" data-testid="import-policy">
+        <legend class="field__label">已存在的資料</legend>
+        <label class="ppage__check"><input type="radio" name="import-policy" value="skip" :checked="policy === 'skip'" :disabled="store.busy" data-testid="import-policy-skip" @change="setPolicy('skip')" /> 略過（預設）</label>
+        <label class="ppage__check"><input type="radio" name="import-policy" value="update" :checked="policy === 'update'" :disabled="store.busy" data-testid="import-policy-update" @change="setPolicy('update')" /> 用檔案內容更新</label>
+      </fieldset>
       <div class="import-drop" :class="{ 'is-over': dragging }" data-testid="import-drop" @dragover.prevent="dragging = true" @dragleave="dragging = false" @drop.prevent="onDrop">
         <label class="btn btn--primary">
           選擇檔案
@@ -342,6 +442,22 @@ const committed = computed(() => batch.value?.status === "committed");
         </div>
       </section>
 
+      <!-- 背景寫入中 -->
+      <section v-else-if="committing" class="ppage__section" data-testid="import-committing" aria-live="polite">
+        <h2 class="ppage__section-title">匯入中</h2>
+        <p class="ppage__lead" role="status">匯入中，其他同仁的存檔會稍等。完成後這裡會自動更新，可以先離開這一頁。</p>
+      </section>
+
+      <!-- 背景寫入失敗：整批沒有寫入 -->
+      <section v-else-if="failed" class="ppage__section" data-testid="import-failed">
+        <h2 class="ppage__section-title">這批資料沒有寫入</h2>
+        <p class="erp-void" role="alert" data-testid="import-failed-message">{{ failedText }}</p>
+        <p class="ppage__meta">寫入失敗時整批都不會寫入。修正資料後按「重新檢查」，確定沒問題再確認一次。</p>
+        <div class="ppage__actions">
+          <button type="button" class="btn btn--primary" :disabled="store.busy" data-testid="import-recheck" @click="recheck">重新檢查</button>
+        </div>
+      </section>
+
       <!-- 預檢結果 -->
       <section v-else-if="!committed" class="ppage__section" data-testid="import-review">
         <h2 class="ppage__section-title">第 3 步：檢查結果</h2>
@@ -349,6 +465,11 @@ const committed = computed(() => batch.value?.status === "committed");
         <p v-if="batch.summary.existing" class="ppage__meta" data-testid="import-existing">另有 {{ batch.summary.existing }} 列之前已經匯入過，這次會自動略過。</p>
         <p v-if="batch.counts.skipped" class="ppage__meta">已略過 {{ batch.counts.skipped }} 列。</p>
         <p v-for="n in notices" :key="n" class="erp-void" role="status" data-testid="import-file-notice">{{ n }}</p>
+        <fieldset v-if="policyShown" class="import-policy" data-testid="import-policy">
+          <legend class="field__label">已存在的資料</legend>
+          <label class="ppage__check"><input type="radio" name="import-policy" value="skip" :checked="policy === 'skip'" :disabled="store.busy" data-testid="import-policy-skip" @change="setPolicy('skip')" /> 略過（預設）</label>
+          <label class="ppage__check"><input type="radio" name="import-policy" value="update" :checked="policy === 'update'" :disabled="store.busy" data-testid="import-policy-update" @change="setPolicy('update')" /> 用檔案內容更新</label>
+        </fieldset>
 
         <div v-for="[key, values] in enumPending" :key="key" class="import-enum" :data-testid="`enum-pending-${key}`">
           <h3>「{{ fieldLabel(key) }}」有 {{ values.length }} 種寫法還沒設定，請選好各算哪一種</h3>
@@ -369,13 +490,14 @@ const committed = computed(() => batch.value?.status === "committed");
               <span class="ppage__main">{{ textOf(r) }}</span>
               <span class="ppage__actions">
                 <button v-if="isMissingItem(r)" type="button" class="btn btn--sm" :disabled="store.busy" :data-testid="`import-create-item-${r.row_no}`" @click="openItemForm(r)">建立商品</button>
-                <button type="button" class="btn btn--sm" :disabled="store.busy" :data-testid="`import-skip-${r.row_no}`" @click="skip([r.row_no])">略過這一列</button>
+                <button v-if="partialAllowed" type="button" class="btn btn--sm" :disabled="store.busy" :data-testid="`import-skip-${r.row_no}`" @click="skip([r.row_no])">略過這一列</button>
               </span>
             </li>
           </ul>
           <p v-if="problems.length > LIST_CAP" class="ppage__meta">還有 {{ problems.length - LIST_CAP }} 列有問題沒有列出，可以下載完整的問題清單。</p>
+          <p v-if="!partialAllowed" class="ppage__meta" data-testid="import-no-partial">這一類資料不能只匯入沒有問題的列，請修正檔案後重新上傳。</p>
           <div class="ppage__actions">
-            <button type="button" class="btn" :disabled="store.busy" data-testid="import-skip-all" @click="skipAll">略過全部有問題的列</button>
+            <button v-if="partialAllowed" type="button" class="btn" :disabled="store.busy" data-testid="import-skip-all" @click="skipAll">略過全部有問題的列，只匯入沒有問題的列</button>
             <button type="button" class="btn btn--ghost" data-testid="import-problems-download" @click="downloadProblems">下載問題清單</button>
           </div>
         </template>
@@ -387,7 +509,7 @@ const committed = computed(() => batch.value?.status === "committed");
 
         <template v-if="warnings.length">
           <h3>提醒（不影響匯入）</h3>
-          <ul class="ppage__list" data-testid="import-warnings">
+          <ul class="ppage__list import-warnings" data-testid="import-warnings">
             <li v-for="r in warnings.slice(0, LIST_CAP)" :key="r.row_no" class="ppage__row">{{ textOf(r) }}</li>
           </ul>
           <p v-if="warnings.length > LIST_CAP" class="ppage__meta">還有 {{ warnings.length - LIST_CAP }} 則提醒沒有列出。</p>
@@ -403,6 +525,7 @@ const committed = computed(() => batch.value?.status === "committed");
           </ul>
         </template>
 
+        <p v-if="background" class="ppage__meta" data-testid="import-confirm-hint">匯入期間（約 1 分鐘），其他同仁的存檔會稍等。</p>
         <div class="ppage__actions">
           <button type="button" class="btn btn--primary" :disabled="store.busy || batch.summary.error > 0 || importable === 0" data-testid="import-confirm" @click="confirm">確認匯入</button>
           <button type="button" class="btn btn--ghost" :disabled="store.busy" data-testid="import-remap" @click="remap = true">重新設定欄位</button>
@@ -435,6 +558,37 @@ const committed = computed(() => batch.value?.status === "committed");
 .import-enum {
   display: grid;
   gap: 8px;
+}
+.import-policy {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.import-policy legend {
+  flex-basis: 100%;
+  padding: 0;
+}
+/* 預檢結果在窄螢幕（390px）以卡片呈現，不左右捲動 */
+.import-wizard [data-testid="import-review"] .ppage__row {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.import-warnings .ppage__row {
+  border-left: 3px solid var(--warn, var(--line));
+  padding-left: 8px;
+}
+@media (max-width: 759.98px) {
+  .import-wizard [data-testid="import-review"] .ppage__row {
+    display: grid;
+    gap: 8px;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    margin-bottom: 8px;
+  }
 }
 .import-summary {
   margin: 0;

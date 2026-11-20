@@ -79,6 +79,7 @@ const shortcuts = computed<Shortcut[]>(() => {
   if (store.companyView?.modules.includes("crm") && can("crm:read")) {
     out.push({ to: "/m/crm", title: "客戶管理", text: can("crm:write") ? "新增、修改客戶與聯絡人" : "查看客戶與聯絡人" });
   }
+  if (can("migration:read")) out.push({ to: "/erp/migration", title: "從舊系統搬資料", text: "匯入舊系統的資料、核對後完成開帳" });
   if (can("company:read")) out.push({ to: "/company/members", title: "成員與權限", text: can("company:manage_members") ? "邀請同事、調整角色" : "看看誰在這家公司" });
   if (auth.isCloud && can("company:manage_engagements")) out.push({ to: "/company/engagements", title: "委任記帳", text: "邀請記帳事務所幫你記帳" });
   if (can("audit:read")) out.push({ to: "/company/audit", title: "操作紀錄", text: "誰在什麼時候改了什麼" });

@@ -205,6 +205,7 @@ def test_status_and_opening_date(erp_app: TestClient, prod_engine: Engine, owner
         "status": "todo",
         "batches": [],
         "skipped": False,
+        "requires_module": None,
     }
     today = clock.utcnow().astimezone(clock.TAIPEI).date()
     nxt = _next_month(today)
@@ -338,3 +339,18 @@ def test_existing_companies_backfilled_completed(owner: ErpUser, prod_engine: En
         ).one()
     assert row[0] == "completed" and row[1] is not None and row[2] is None
     assert owner.ok(owner.get(STATUS))["opening_status"] == "completed"
+
+
+def test_status_and_info_tell_the_wizard(owner: ErpUser):  # noqa: F811
+    """精靈不另存對照：鎖住的原因看 `requires_module`，能不能選「用檔案內容更新」看種類的
+    `params_editable`（`GET /imports/{kind}/info`）。"""
+    owner.ready()
+    steps = {s["key"]: s for s in owner.ok(owner.get(STATUS))["steps"]}
+    assert steps["migration.account_balance"]["requires_module"] == "accounting"
+    assert steps["migration.member"]["requires_module"] == "retail"
+    assert steps["migration.item"]["requires_module"] is None
+    assert steps["reconcile"]["requires_module"] is None
+    info = owner.ok(owner.get(f"/api/v1/imports/{ITEM_KIND}/info"))
+    assert info["params_editable"] is True
+    info = owner.ok(owner.get("/api/v1/imports/migration.opening_stock/info"))
+    assert info["params_editable"] is False

@@ -8,8 +8,10 @@
     的 `If-Match-Record` 用它；`opening_version` 是開帳狀態（`mig_settings`）的版本，完成開帳與
     重新開帳的 `If-Match-Record` 用它；
   - `steps` 依精靈順序 `[{key, label, order, status, batches: [{id, status, rows, committed_at,
-    voided}], skipped}]`，`status` 是 `todo`｜`done`（有寫入完成的批次）｜`skipped`（使用者略過）｜
-    `locked`（這一步要的模組沒有啟用：會計步驟要會計模組、會員要門市模組）。
+    voided}], skipped, requires_module}]`，`status` 是 `todo`｜`done`（有寫入完成的批次）｜
+    `skipped`（使用者略過）｜
+    `locked`（這一步要的模組沒有啟用：會計步驟要會計模組、會員要門市模組）；`requires_module`
+    是這一步要啟用的模組（沒有限制時 null；精靈依它說明鎖住的原因）。
     `batches` 是這一步還沒過期的匯入批次（`rows` 是沒有略過的列數，`voided` 是批次建立的
     期初資料已經作廢重匯：批次記下作廢，或它建立的期初開帳單都已作廢）；確認的批次全部作廢時，
     這一步回到 `todo`。最後兩步 `reconcile`（核對：`reconciliation` 沒有 `blockers` 或已完成
@@ -147,6 +149,7 @@ def _final_steps(
             "status": DONE if done else TODO,
             "batches": [],
             "skipped": False,
+            "requires_module": None,
         }
         for key, label, order, done in (
             (RECONCILE, "核對", "9", ready),
@@ -187,6 +190,7 @@ def status_out(ctx: CommandContext) -> dict[str, Any]:
                     for b in batches
                 ],
                 "skipped": kdef.kind in skipped,
+                "requires_module": kdef.requires_module,
             }
         )
     opening_status = mig.opening_status if mig is not None else state.NOT_STARTED

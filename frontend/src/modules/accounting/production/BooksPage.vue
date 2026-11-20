@@ -42,7 +42,7 @@ const needsAccount = computed(() => KINDS[kind.value].needsAccount);
 
 const others = computed(() =>
   OTHER_BOOKS.map((name) => ERP_ROUTES.find((r) => r.name === name)).filter(
-    (r): r is (typeof ERP_ROUTES)[number] => !!r && (store.companyView?.modules ?? []).includes(r.module) && can(r.permission),
+    (r): r is (typeof ERP_ROUTES)[number] => !!r && (r.module === undefined || (store.companyView?.modules ?? []).includes(r.module)) && can(r.permission),
   ),
 );
 
