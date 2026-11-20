@@ -2,8 +2,9 @@
 import { nextTick, onMounted, ref, shallowRef } from "vue";
 import { formatDateTime } from "../../lib/format";
 import PageHead from "../../modules/shared/PageHead.vue";
+import Dialog from "../../ui/Dialog.vue";
 import MarkdownText from "../../ui/MarkdownText.vue";
-import { errorText, get, LAUNCH_API, localInputToIso, write, type LegalDocFull, type LegalDocRow, type Option } from "../platformApi";
+import { errorText, get, LAUNCH_API, taipeiInputToIso, write, type LegalDocFull, type LegalDocRow, type Option } from "../platformApi";
 
 /**
  * 條款發布（`legal.manage`：管理員）：服務條款、隱私權政策、個資委託處理條款的所有版本
@@ -55,8 +56,10 @@ const form = ref({ kind: "", content: "", effective: "", material: false, summar
 const preview = ref(false);
 const busy = ref(false);
 const error = ref("");
+/** 發布前的確認：發布後不能修改，先重述種類、是否重大變更與生效時間。 */
+const confirming = shallowRef<{ body: Record<string, unknown>; label: string; material: boolean; effective: string } | null>(null);
 
-async function publish(): Promise<void> {
+function publish(): void {
   if (busy.value) return;
   error.value = "";
   done.value = "";
@@ -67,7 +70,7 @@ async function publish(): Promise<void> {
   }
   const body: Record<string, unknown> = { kind: f.kind, content_md: f.content, material_change: f.material };
   if (f.effective) {
-    const at = localInputToIso(f.effective);
+    const at = taipeiInputToIso(f.effective);
     if (!at) {
       error.value = "請填正確的生效時間。";
       return;
@@ -75,6 +78,17 @@ async function publish(): Promise<void> {
     body.effective_at = at;
   }
   if (f.summary.trim()) body.summary = f.summary.trim();
+  const label = kinds.value.find((k) => k.value === f.kind)?.label ?? f.kind;
+  confirming.value = { body, label, material: f.material, effective: typeof body.effective_at === "string" ? formatDateTime(body.effective_at) : "" };
+}
+
+async function confirmPublish(): Promise<void> {
+  const pending = confirming.value;
+  if (!pending || busy.value) return;
+  // 先關掉確認框，後端要求重新驗證時只會有重新驗證的對話框
+  confirming.value = null;
+  const body = pending.body;
+  const f = form.value;
   busy.value = true;
   try {
     const res = await write<{ kind: string; version: number }>("POST", LAUNCH_API.legal, body);
@@ -174,7 +188,7 @@ async function publish(): Promise<void> {
           <MarkdownText :source="form.content" />
         </div>
         <label class="field">
-          <span class="field__label">生效時間（選填，不填就是發布當下）</span>
+          <span class="field__label">生效時間（臺北時間；選填，不填就是發布當下）</span>
           <input v-model="form.effective" type="datetime-local" data-testid="legal-effective" />
         </label>
         <label class="pf-check">
@@ -192,6 +206,21 @@ async function publish(): Promise<void> {
         </div>
       </form>
     </section>
+
+    <Dialog :open="confirming !== null" title="確認發布" @close="confirming = null">
+      <div v-if="confirming" class="pf-form" data-testid="legal-confirm">
+        <p class="pf-lead">
+          要發布新版的「{{ confirming.label }}」，{{ confirming.effective ? `${confirming.effective}（臺北時間）起生效` : "發布後立即生效" }}。
+        </p>
+        <p v-if="confirming.material" class="pf-warn" data-testid="legal-confirm-material">這是重大變更：生效後，已同意的人要看過差異摘要再重新同意。</p>
+        <p v-else class="pf-lead">這是一般修訂：已同意的人不需要重新同意。</p>
+        <p class="pf-lead">發布後不能修改或刪除，要改只能再發布新版本。</p>
+      </div>
+      <template #footer>
+        <button type="button" class="btn btn--ghost" data-testid="legal-confirm-cancel" @click="confirming = null">取消</button>
+        <button type="button" class="btn btn--primary" :disabled="busy" data-testid="legal-confirm-submit" @click="confirmPublish">確認發布</button>
+      </template>
+    </Dialog>
   </div>
 </template>
 

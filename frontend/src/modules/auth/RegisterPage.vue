@@ -48,7 +48,11 @@ async function submit(): Promise<void> {
       password: password.value,
       display_name: displayName.value.trim(),
     };
-    if (legal.documents.value.length) body.accept = Object.fromEntries(legal.documents.value.map((d) => [d.kind, d.version]));
+    // 註冊的文件都放在後端指定的欄位（`request_field: accept`）底下，以種類對應版本
+    for (const d of legal.documents.value) {
+      const field = (body[d.request_field] ??= {}) as Record<string, number>;
+      field[d.kind] = d.version;
+    }
     await accountPost(AUTH_API.register, body);
     sentTo.value = email.value.trim();
     password.value = "";

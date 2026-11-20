@@ -50,6 +50,8 @@ describe("create company", () => {
     await wrapper.get("[data-testid=company-create-form]").trigger("submit");
     await settle();
     expect(wrapper.find("[data-testid=tax-id-taken]").exists()).toBe(true);
+    // 錯誤照登後端（不再另外說「請公司負責人寄邀請」，與下方的申請說明不衝突）
+    expect(wrapper.get("[data-testid=company-create-error]").text()).toBe("這個統一編號已經建立過公司");
 
     await wrapper.get("[data-testid=tax-id-claim-open]").trigger("click");
     await settle();
@@ -92,8 +94,8 @@ describe("create company", () => {
       "/api/templates": TEMPLATES,
       "/api/v1/legal": {
         documents: [
-          { kind: "terms", label: "服務條款（後端）", version: 3, effective_at: "2026-11-01T00:00:00Z", scope: "account" },
-          { kind: "dpa", label: "個資委託處理條款（後端）", version: 2, effective_at: "2026-11-01T00:00:00Z", scope: "company" },
+          { kind: "terms", label: "服務條款（後端）", version: 3, effective_at: "2026-11-01T00:00:00Z", scope: "account", request_field: "accept" },
+          { kind: "dpa", label: "個資委託處理條款（後端）", version: 2, effective_at: "2026-11-01T00:00:00Z", scope: "company", request_field: "accept_dpa" },
         ],
       },
       "POST /api/v1/company": () => {

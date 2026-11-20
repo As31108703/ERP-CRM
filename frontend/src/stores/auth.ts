@@ -123,9 +123,9 @@ export const useAuthStore = defineStore("auth", () => {
   const activeCompany = computed(() => companies.value.find((c) => c.id === activeCompanyId.value) ?? null);
   /** 雲端版才有記帳事務所。 */
   const isCloud = computed(() => isProduction.value && deployment.value === "cloud");
-  /** 目前公司不是自己的公司：以記帳士身分進入事務所的客戶公司。 */
   /** 有待同意的條款而且還沒按「先去匯出資料」：主畫面先顯示同意畫面（LegalAcceptGate）。 */
   const legalBlocking = computed(() => isProduction.value && !isSupport.value && pendingLegal.value.length > 0 && !legalDeferred.value);
+  /** 目前公司不是自己的公司：以記帳士身分進入事務所的客戶公司。 */
   const inClientCompany = computed(() => !isSupport.value && activeCompanyId.value !== null && activeCompany.value === null);
 
   // api client 的模式、帳號與公司是模組層級的狀態；store 建立時與預設值同步

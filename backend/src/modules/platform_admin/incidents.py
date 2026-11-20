@@ -150,13 +150,28 @@ def hours_left(aware_at: datetime, now: datetime) -> int:
     return math.ceil((aware_at + DEADLINE - now) / timedelta(hours=1))
 
 
+def deadline_text(aware_at: datetime, now: datetime) -> tuple[str, bool]:
+    """72 小時期限的白話說明與是否已逾期：還剩 N 小時（無條件進位）；過了期限是「已逾期 N 小時」
+    （逾期的整小時數，未滿 1 小時是「已逾期不到 1 小時」）。"""
+    left = aware_at + DEADLINE - now
+    if left > timedelta(0):
+        return f"還剩 {hours_left(aware_at, now)} 小時", False
+    over = int((-left) // timedelta(hours=1))
+    return ("已逾期不到 1 小時" if over == 0 else f"已逾期 {over} 小時"), True
+
+
 def _out(row: Any, now: datetime) -> dict[str, Any]:
+    closed = row.status == CLOSED
+    text, overdue = deadline_text(row.aware_at, now)
     return {
         "id": row.id,
         "detected_at": clock.iso(row.detected_at),
         "aware_at": clock.iso(row.aware_at),
         "deadline_at": clock.iso(row.aware_at + DEADLINE),
-        "hours_left": hours_left(row.aware_at, now) if row.status != CLOSED else None,
+        "hours_left": hours_left(row.aware_at, now) if not closed else None,
+        # 畫面照登的倒數文字與是否逾期（已結案不計算）
+        "deadline_text": text if not closed else None,
+        "overdue": overdue and not closed,
         "discovery": row.discovery,
         "data_categories": list(row.data_categories),
         "estimated_records": row.estimated_records,

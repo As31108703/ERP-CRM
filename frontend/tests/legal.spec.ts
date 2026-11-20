@@ -19,9 +19,9 @@ afterEach(() => {
 
 const DOCS = {
   documents: [
-    { kind: "terms", label: "服務條款（後端）", version: 3, effective_at: "2026-11-01T00:00:00Z", scope: "account" },
-    { kind: "privacy", label: "隱私權政策（後端）", version: 2, effective_at: "2026-11-01T00:00:00Z", scope: "account" },
-    { kind: "dpa", label: "個資委託處理條款（後端）", version: 1, effective_at: "2026-11-01T00:00:00Z", scope: "company" },
+    { kind: "terms", label: "服務條款（後端）", version: 3, effective_at: "2026-11-01T00:00:00Z", scope: "account", request_field: "accept" },
+    { kind: "privacy", label: "隱私權政策（後端）", version: 2, effective_at: "2026-11-01T00:00:00Z", scope: "account", request_field: "accept" },
+    { kind: "dpa", label: "個資委託處理條款（後端）", version: 1, effective_at: "2026-11-01T00:00:00Z", scope: "company", request_field: "accept_dpa" },
   ],
 };
 
@@ -97,7 +97,7 @@ describe("register consent", () => {
               error: {
                 code: "legal_acceptance_required",
                 message: "請先閱讀並同意「服務條款（後端）」目前的版本",
-                detail: { documents: [{ kind: "terms", label: "服務條款（後端）", version: 4, effective_at: "2026-11-20T00:00:00Z" }] },
+                detail: { documents: [{ kind: "terms", label: "服務條款（後端）", version: 4, effective_at: "2026-11-20T00:00:00Z", scope: "account", request_field: "accept" }] },
               },
             }),
     });
@@ -174,8 +174,12 @@ describe("re-consent gate", () => {
     await settle();
     expect(wrapper.find("[data-testid=legal-gate-item-terms]").exists()).toBe(false);
     expect(wrapper.find("[data-testid=legal-gate]").exists()).toBe(true);
+    // 焦點移到下一份的「同意」
+    expect(document.activeElement?.getAttribute("data-testid")).toBe("legal-gate-accept-dpa");
     await wrapper.get("[data-testid=legal-gate-accept-dpa]").trigger("click");
     await settle();
+    // 全部同意後焦點移到主內容
+    expect(document.activeElement?.id).toBe("main");
     const bodies = callsTo(fetchMock, "/api/v1/legal/accept").map(bodyOf);
     expect(bodies).toEqual([
       { kind: "terms", version: 3 },
@@ -210,6 +214,23 @@ describe("re-consent gate", () => {
     await settle();
     expect(wrapper.get("[data-testid=legal-gate-error]").text()).toBe("請先閱讀並同意「服務條款（後端）」目前的版本");
     expect(wrapper.get("[data-testid=legal-gate]").text()).toContain("第 4 版摘要（後端）");
+  });
+
+  it("without export permission the gate offers only reading, agreeing and logout", async () => {
+    const fetchMock = stubApi({
+      "/api/health": PROD_HEALTH,
+      "/api/v1/auth/me": session({ pending_legal: [PENDING[0]] }),
+      "/api/v1/workspace/view": roleView("sales"),
+      "POST /api/v1/auth/logout": { status: "ok" },
+    });
+    const { wrapper, router } = await mountApp("/overview");
+    const gate = wrapper.get("[data-testid=legal-gate]");
+    expect(gate.find("[data-testid=legal-gate-export]").exists()).toBe(false);
+    expect(gate.find("[data-testid=legal-gate-read-terms]").exists()).toBe(true);
+    await gate.get("[data-testid=legal-gate-logout]").trigger("click");
+    await settle();
+    expect(callsTo(fetchMock, "/api/v1/auth/logout")).toHaveLength(1);
+    expect(router.currentRoute.value.name).toBe("login");
   });
 
   it("no pending documents shows no gate", async () => {
@@ -271,6 +292,16 @@ describe("legal page", () => {
 });
 
 describe("markdown blocks", () => {
+  it("long whitespace and brackets finish quickly", () => {
+    const started = performance.now();
+    const spaces = " ".repeat(50_000);
+    const blocks = markdownBlocks([`# a${spaces}x`, `## 標題 ${spaces}##`, "[".repeat(50_000), `- ${spaces}y`, `${spaces}1)${spaces}`].join("\n\n"));
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(blocks[0]).toEqual({ type: "heading", level: 2, parts: [{ text: `a${spaces}x`, strong: false }] });
+    expect(blocks[1]).toEqual({ type: "heading", level: 3, parts: [{ text: "標題", strong: false }] });
+  });
+
+
   it("keeps line breaks, numbered lists and unpaired markers as text", () => {
     expect(markdownBlocks("第一行\n第二行\n\n1. 甲\n2. 乙\n\n**未閉合 [網站](https://example.com)")).toEqual([
       { type: "paragraph", parts: [{ text: "第一行\n第二行", strong: false }] },

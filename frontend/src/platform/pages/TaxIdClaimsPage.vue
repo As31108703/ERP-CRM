@@ -15,7 +15,8 @@ import { errorText, get, LAUNCH_API, write, type Option, type TaxIdClaimRow, typ
  */
 const items = shallowRef<TaxIdClaimRow[]>([]);
 const statusOptions = shallowRef<Option[]>([]);
-const status = ref("open");
+/** 篩選：第一次讀取時採用後端給的預設（處理中）。 */
+const status = ref<string | null>(null);
 const loading = ref(false);
 const loadError = ref("");
 const done = ref("");
@@ -27,8 +28,13 @@ async function load(): Promise<void> {
   loading.value = true;
   loadError.value = "";
   try {
-    const res = await get<TaxIdClaimsView>(LAUNCH_API.taxIdClaims, { status: status.value });
+    let res = await get<TaxIdClaimsView>(LAUNCH_API.taxIdClaims, { status: status.value });
     if (mine !== seq) return;
+    if (status.value === null) {
+      status.value = res.default_status;
+      if (res.default_status) res = await get<TaxIdClaimsView>(LAUNCH_API.taxIdClaims, { status: res.default_status });
+      if (mine !== seq) return;
+    }
     items.value = res.items;
     statusOptions.value = res.status_options;
   } catch (err) {
@@ -95,7 +101,7 @@ async function submit(): Promise<void> {
     <div class="pf-filters">
       <label class="field">
         <span class="field__label">狀態</span>
-        <select v-model="status" data-testid="claims-status" @change="load()">
+        <select v-model="status" data-testid="claims-status" :disabled="status === null" @change="load()">
           <option value="">全部</option>
           <option v-for="o in statusOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
         </select>
@@ -142,7 +148,7 @@ async function submit(): Promise<void> {
               <span v-if="c.decided_at" class="pf-sub">{{ formatDateTime(c.decided_at) }}</span>
             </td>
             <td data-label="操作">
-              <div v-if="c.status === 'open'" class="pf-actions">
+              <div v-if="c.can_decide" class="pf-actions">
                 <button type="button" class="btn btn--sm btn--danger" :data-testid="`claim-release-${c.id}`" @click="open(c, 'release')">釋出</button>
                 <button type="button" class="btn btn--sm btn--ghost" :data-testid="`claim-reject-${c.id}`" @click="open(c, 'reject')">駁回</button>
               </div>

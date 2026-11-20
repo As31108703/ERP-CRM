@@ -10,8 +10,9 @@ import { LEGAL_ROUTE, requiredDocuments } from "./legal";
 
 /**
  * 重新同意條款（雲端正式模式的 `pending_legal`）：主畫面之前先顯示每份文件的差異摘要（後端給）與
- * 「同意」。沒有同意照樣可以查詢與匯出（後端不鎖資料）：按「先去匯出資料」先略過，這個分頁改在
- * 上方顯示一行提示，隨時可以回來同意。個資委託處理條款由老闆代表各自的公司同意。
+ * 「同意」。沒有同意照樣可以查詢與匯出（後端不鎖資料）：有匯出權限時可以按「先去匯出資料」先略過，
+ * 這個分頁改在上方顯示一行提示，隨時可以回來同意；沒有匯出權限時只能閱讀全文、同意或登出。
+ * 個資委託處理條款由老闆代表各自的公司同意。同意一份之後焦點移到下一份的「同意」，全部同意後移到主內容。
  */
 const auth = useAuthStore();
 const store = useWorkspaceStore();
@@ -22,6 +23,10 @@ const error = ref("");
 const heading = ref<HTMLElement | null>(null);
 
 const items = computed(() => auth.pendingLegal);
+/** 目前公司有完整資料匯出包的權限（`company:export`）；沒有公司或沒有權限時不提供略過。 */
+const canExport = computed(() => (store.companyView?.permissions ?? []).includes("company:export"));
+const root = ref<HTMLElement | null>(null);
+const leaving = ref(false);
 const names = computed(() => [...new Set(items.value.map((d) => `「${d.label}」`))].join("、"));
 
 function itemKey(d: PendingLegal): string {
@@ -52,6 +57,12 @@ async function accept(d: PendingLegal): Promise<void> {
   error.value = "";
   try {
     await auth.acceptLegal(d);
+    busy.value = null;
+    await nextTick();
+    // 還有其他文件：移到下一份的「同意」（按鈕恢復可按之後）；全部同意後畫面換回主內容，焦點移到主內容
+    const next = root.value?.querySelector<HTMLButtonElement>("[data-legal-accept]");
+    if (next) next.focus();
+    else document.getElementById("main")?.focus();
   } catch (err) {
     error.value = err instanceof ApiError ? err.message : "同意沒有送出，請再試一次。";
     // 版本剛換新：重新讀取待同意的清單（顯示新版本的摘要）
@@ -64,13 +75,29 @@ async function accept(d: PendingLegal): Promise<void> {
 /** 先不同意：這個分頁可以照常查詢；有匯出權限時直接前往完整資料匯出包。 */
 async function exportFirst(): Promise<void> {
   error.value = "";
+  if (!canExport.value) return;
   auth.deferLegal(true);
-  if ((store.companyView?.permissions ?? []).includes("company:export")) await router.push({ name: "company-export" });
+  await router.push({ name: "company-export" });
+}
+
+/** 不同意也不匯出：登出這個瀏覽器。 */
+async function signOut(): Promise<void> {
+  if (leaving.value) return;
+  leaving.value = true;
+  try {
+    await auth.logout();
+    store.reset();
+    await router.replace("/login");
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.message : "登出失敗，請再試一次。";
+  } finally {
+    leaving.value = false;
+  }
 }
 </script>
 
 <template>
-  <section v-if="auth.legalBlocking" class="lgate" aria-labelledby="lgate-title" data-testid="legal-gate">
+  <section v-if="auth.legalBlocking" ref="root" class="lgate" aria-labelledby="lgate-title" data-testid="legal-gate">
     <h1 id="lgate-title" ref="heading" class="lgate__title" tabindex="-1">條款有更新，請先看過再繼續</h1>
     <p class="lgate__lead">以下文件有新版本。請看過改了什麼，同意後就能繼續使用；需要的話也可以先匯出資料。</p>
     <p v-if="error" class="lgate__error" role="alert" data-testid="legal-gate-error">{{ error }}</p>
@@ -91,6 +118,7 @@ async function exportFirst(): Promise<void> {
             :disabled="busy !== null"
             :aria-label="d.company_name ? `代表「${d.company_name}」同意${d.label}` : `同意${d.label}`"
             :data-testid="`legal-gate-accept-${d.kind}`"
+            data-legal-accept
             @click="accept(d)"
           >
             {{ busy === itemKey(d) ? "送出中…" : "同意" }}
@@ -99,8 +127,12 @@ async function exportFirst(): Promise<void> {
       </li>
     </ul>
     <div class="lgate__skip">
-      <p class="lgate__lead">還沒同意之前，你照樣可以登入、查詢與匯出資料。</p>
-      <button type="button" class="btn btn--sm" :disabled="busy !== null" data-testid="legal-gate-export" @click="exportFirst">先去匯出資料</button>
+      <template v-if="canExport">
+        <p class="lgate__lead">還沒同意之前，你照樣可以查詢與匯出資料。</p>
+        <button type="button" class="btn btn--sm" :disabled="busy !== null" data-testid="legal-gate-export" @click="exportFirst">先去匯出資料</button>
+      </template>
+      <p v-else class="lgate__lead">還不想同意的話，可以先閱讀全文，或登出。</p>
+      <button type="button" class="btn btn--sm btn--ghost" :disabled="busy !== null || leaving" data-testid="legal-gate-logout" @click="signOut">登出</button>
     </div>
   </section>
   <section v-else-if="auth.isProduction && auth.pendingLegal.length" class="lgate-band" role="status" data-testid="legal-gate-band">

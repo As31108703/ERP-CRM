@@ -72,8 +72,8 @@ async function submit(): Promise<void> {
   busy.value = true;
   try {
     const body: Record<string, unknown> = { name: name.value.trim(), tax_id: tax, industry: industry.value };
-    const dpa = legal.documents.value[0];
-    if (dpa) body.accept_dpa = dpa.version;
+    // 每份文件要帶的欄位由後端給（`request_field`，例如 `accept_dpa`）
+    for (const d of legal.documents.value) body[d.request_field] = d.version;
     const res = await accountPost<{ company: CompanySummary; roles: string[]; csrf: string }>(COMPANY_API.company, body);
     // 換上新的 csrf 並切到新公司，再重新讀取公司清單
     auth.applyRotation(res);

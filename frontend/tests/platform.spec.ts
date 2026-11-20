@@ -795,6 +795,9 @@ describe("platform launch tools (T23)", () => {
       aware_at: "2026-11-20T02:00:00Z",
       deadline_at: "2026-11-23T02:00:00Z",
       hours_left: hoursLeft,
+      // 倒數文字與是否逾期照登後端（測試用的假文字，確認前端不自己組）
+      deadline_text: hoursLeft === null ? null : hoursLeft > 0 ? `還剩 ${hoursLeft} 小時（後端）` : `已逾期 ${-hoursLeft} 小時（後端）`,
+      overdue: hoursLeft !== null && hoursLeft <= 0,
       discovery: `監控發現異常大量匯出 ${id}`,
       data_categories: ["姓名", "email"],
       estimated_records: 120,
@@ -830,6 +833,7 @@ describe("platform launch tools (T23)", () => {
         items: [
           { ...incident(1, 62), companies: 2 },
           { ...incident(2, -3), companies: 0 },
+          { ...incident(4, 0), companies: 0 },
           { ...incident(3, null, "closed", "已結案（後端）"), companies: 1 },
         ],
         status_options: STATUS_OPTIONS,
@@ -851,17 +855,20 @@ describe("platform launch tools (T23)", () => {
     });
     const { wrapper, router } = await mountPlatform("/incidents");
     // 72 小時倒數照後端的 hours_left；逾時標紅；已結案不顯示倒數；狀態名稱照登
-    expect(wrapper.get("[data-testid=incident-hours-1]").text()).toBe("還剩 62 小時");
+    expect(wrapper.get("[data-testid=incident-hours-1]").text()).toBe("還剩 62 小時（後端）");
+    expect(wrapper.get("[data-testid=incident-hours-1]").classes()).not.toContain("pf-countdown--over");
     const over = wrapper.get("[data-testid=incident-hours-2]");
-    expect(over.text()).toBe("已超過期限 3 小時");
+    expect(over.text()).toBe("已逾期 3 小時（後端）");
     expect(over.classes()).toContain("pf-countdown--over");
+    // hours_left 0：期限已過（後端的 overdue）
+    expect(wrapper.get("[data-testid=incident-hours-4]").classes()).toContain("pf-countdown--over");
     expect(wrapper.find("[data-testid=incident-hours-3]").exists()).toBe(false);
     expect(wrapper.get("[data-testid=incident-row-3]").text()).toContain("已結案（後端）");
 
     await wrapper.get("[data-testid=incident-link-1]").trigger("click");
     await settle();
     expect(router.currentRoute.value.name).toBe("incident");
-    expect(wrapper.get("[data-testid=incident-countdown]").text()).toContain("還剩 62 小時");
+    expect(wrapper.get("[data-testid=incident-countdown]").text()).toContain("還剩 62 小時（後端）");
     expect(wrapper.findAll("[data-testid=incident-event]").map((e) => e.text())).toEqual([
       expect.stringContaining("建立事故紀錄"),
       expect.stringContaining("加入受影響公司 1 家"),
@@ -884,7 +891,12 @@ describe("platform launch tools (T23)", () => {
     expect(header(patch, "Idempotency-Key")).toBeTruthy();
   });
 
-  it("incident create sends times with time zone", async () => {
+  it("incident create sends Taipei times regardless of the browser time zone", async () => {
+    const zone = process.env.TZ;
+    // 瀏覽器在紐約：輸入的時間照樣是臺北時間
+    process.env.TZ = "America/New_York";
+    try {
+      expect(new Date("2026-11-20T10:00").getTimezoneOffset()).not.toBe(-480);
     const fetchMock = stubApi({
       [`${P}/me`]: admin(),
       [`${P}/incidents`]: { items: [], status_options: STATUS_OPTIONS },
@@ -902,9 +914,14 @@ describe("platform launch tools (T23)", () => {
     inBody<HTMLButtonElement>("[data-testid=incident-submit]").click();
     await settle();
     const body = bodyOf(callsTo(fetchMock, `${P}/incidents`)[0]);
-    expect(body.aware_at).toBe(new Date("2026-11-20T10:00").toISOString());
+    expect(body.detected_at).toBe("2026-11-20T09:00:00+08:00");
+    expect(body.aware_at).toBe("2026-11-20T10:00:00+08:00");
     expect(body).toMatchObject({ discovery: "客服回報收到可疑信件", data_categories: ["姓名", "email"], estimated_records: 30 });
     expect(router.currentRoute.value.fullPath).toBe("/incidents/9");
+    } finally {
+      if (zone === undefined) delete process.env.TZ;
+      else process.env.TZ = zone;
+    }
   });
 
   it("legal publish is immutable after publish", async () => {
@@ -953,12 +970,26 @@ describe("platform launch tools (T23)", () => {
     expect(preview.text()).toContain("<b>不是標籤</b>");
 
     await wrapper.get("[data-testid=legal-material]").setValue(true);
+    await wrapper.get("[data-testid=legal-effective]").setValue("2026-12-01T00:00");
     await wrapper.get("[data-testid=legal-form]").trigger("submit");
+    await settle();
+    // 發布前先確認（重述種類、生效時間與重大變更）；取消不送出
+    expect(inBody("[data-testid=legal-confirm]").textContent).toContain("服務條款（後端）");
+    expect(inBody("[data-testid=legal-confirm]").textContent).toContain("2026/12/01 00:00（臺北時間）起生效");
+    expect(inBody("[data-testid=legal-confirm-material]").textContent).toContain("重大變更");
+    inBody<HTMLButtonElement>("[data-testid=legal-confirm-cancel]").click();
+    await settle();
+    expect(callsTo(fetchMock, `${P}/legal`)).toHaveLength(0);
+    await wrapper.get("[data-testid=legal-form]").trigger("submit");
+    await settle();
+    inBody<HTMLButtonElement>("[data-testid=legal-confirm-submit]").click();
     await settle();
     expect(wrapper.get("[data-testid=legal-form-error]").text()).toBe("重大變更要附差異摘要（後端）");
 
     await wrapper.get("[data-testid=legal-summary]").setValue("新增保存期限（後端）");
     await wrapper.get("[data-testid=legal-form]").trigger("submit");
+    await settle();
+    inBody<HTMLButtonElement>("[data-testid=legal-confirm-submit]").click();
     await settle();
     // 發布需要重新驗證：通過後以同一把 key 重送
     await typeInto("[data-testid=reauth-code]", "654321");
@@ -967,7 +998,13 @@ describe("platform launch tools (T23)", () => {
     await waitFor(() => wrapper.find("[data-testid=legal-done]").exists());
     const posts = callsTo(fetchMock, `${P}/legal`);
     expect(posts).toHaveLength(3);
-    expect(bodyOf(posts[2])).toEqual({ kind: "terms", content_md: "# 第一條\n\n**新內容** <b>不是標籤</b>", material_change: true, summary: "新增保存期限（後端）" });
+    expect(bodyOf(posts[2])).toEqual({
+      kind: "terms",
+      content_md: "# 第一條\n\n**新內容** <b>不是標籤</b>",
+      material_change: true,
+      effective_at: "2026-12-01T00:00:00+08:00",
+      summary: "新增保存期限（後端）",
+    });
     expect(header(posts[2], "Idempotency-Key")).toBe(header(posts[1], "Idempotency-Key"));
     expect(wrapper.get("[data-testid=legal-done]").text()).toContain("服務條款（後端）第 2 版");
 
@@ -997,11 +1034,16 @@ describe("platform launch tools (T23)", () => {
       decided_at: null,
       claimant_email: "real@example.com",
       holder: { company_id: CO, name: "甲商行", created_at: "2026-11-01T00:00:00Z", subscription_status: "trialing", subscription_status_label: "試用中（後端）", paid: false },
+      can_decide: true,
     };
+    const decided = { ...claim, id: 6, status: "released", status_label: "已釋出（後端）", can_decide: false };
     let releaseCalls = 0;
     const fetchMock = stubApi({
       [`${P}/me`]: admin(),
-      [`${P}/tax-id-claims?status=open`]: () => json(200, { items: released ? [] : [claim], status_options: [{ value: "open", label: "處理中（後端）" }] }),
+      [`${P}/tax-id-claims`]: { items: [claim, decided], status_options: [{ value: "open", label: "處理中（後端）" }], default_status: "open" },
+      // 預設篩選由後端給（default_status），操作依 can_decide 顯示
+      [`${P}/tax-id-claims?status=open`]: () =>
+        json(200, { items: released ? [decided] : [claim, decided], status_options: [{ value: "open", label: "處理中（後端）" }], default_status: "open" }),
       [`POST ${P}/tax-id-claims/5/release`]: () => {
         releaseCalls += 1;
         if (releaseCalls === 1) return json(401, { error: { code: "platform_reauth_required", message: "這項操作需要再次輸入兩步驟驗證碼（後端）" } });
@@ -1016,6 +1058,7 @@ describe("platform launch tools (T23)", () => {
     expect(row.text()).toContain("real@example.com");
     // 預設只看處理中的申請（狀態放在查詢字串）
     expect(callsTo(fetchMock, `${P}/tax-id-claims?status=open`, "GET")).toHaveLength(1);
+    expect(wrapper.find("[data-testid=claim-release-6]").exists()).toBe(false);
 
     click(wrapper, "[data-testid=claim-release-5]");
     await settle();

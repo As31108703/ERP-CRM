@@ -515,8 +515,12 @@ export interface IncidentBase {
   detected_at: string;
   aware_at: string;
   deadline_at: string;
-  /** 距離 72 小時截止還剩幾小時（無條件進位；逾時為負數；已結案為 null）。 */
+  /** 距離 72 小時截止還剩幾小時（無條件進位；逾時為 0 或負數；已結案為 null）。 */
   hours_left: number | null;
+  /** 倒數的白話說明（後端給，例如「還剩 5 小時」「已逾期 2 小時」）；已結案為 null。 */
+  deadline_text: string | null;
+  /** 已過 72 小時期限（後端判斷；已結案為 false）。 */
+  overdue: boolean;
   discovery: string;
   data_categories: string[];
   estimated_records: number | null;
@@ -595,27 +599,27 @@ export interface TaxIdClaimRow {
     subscription_status_label: string | null;
     paid: boolean;
   } | null;
+  /** 還能釋出或駁回（後端判斷）。 */
+  can_decide: boolean;
 }
 
 export interface TaxIdClaimsView {
   items: TaxIdClaimRow[];
   status_options: Option[];
+  /** 畫面預設的篩選（後端給）。 */
+  default_status: string;
 }
 
 /**
- * 72 小時通報期限的倒數文字（`hours_left` 由後端算好）：還剩 N 小時、已超過 N 小時；已結案（null）時 null。
+ * `<input type="datetime-local">` 的值一律當成臺北時間（與畫面上 `formatDateTime` 的顯示、後端通知信的
+ * 「臺北時間」一致，不受瀏覽器所在時區影響；臺灣沒有日光節約時間）→ 帶 `+08:00` 的 ISO 字串。
+ * 空值或格式不對時 null。
  */
-export function hoursLeftText(hours: number | null): { text: string; overdue: boolean } | null {
-  if (hours === null) return null;
-  if (hours < 0) return { text: `已超過期限 ${-hours} 小時`, overdue: true };
-  return { text: `還剩 ${hours} 小時`, overdue: hours === 0 };
-}
-
-/** `<input type="datetime-local">` 的值（瀏覽器的當地時間）→ 含時區的 ISO 字串；空值或格式不對時 null。 */
-export function localInputToIso(value: string): string | null {
-  if (!value) return null;
-  const at = new Date(value);
-  return Number.isNaN(at.getTime()) ? null : at.toISOString();
+export function taipeiInputToIso(value: string): string | null {
+  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(?::(\d{2}))?$/.exec(value);
+  if (!m) return null;
+  const iso = `${m[1]}T${m[2]}:${m[3] ?? "00"}+08:00`;
+  return Number.isNaN(Date.parse(iso)) ? null : iso;
 }
 
 /** 把 JSON 存成檔案下載（事故紀錄匯出）。 */

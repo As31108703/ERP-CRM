@@ -3,6 +3,7 @@ import { ref, watch } from "vue";
 import { accountPost, ApiError } from "../../api/client";
 import type { TaxIdClaimReceived } from "../../api/types";
 import Dialog from "../../ui/Dialog.vue";
+import { COMPANY_API } from "./production";
 
 /**
  * 統一編號申請（雲端版；`POST /api/v1/company/tax-id-claims {tax_id, note?}`，回 202）：統一編號被別人先
@@ -44,7 +45,7 @@ async function submit(): Promise<void> {
   try {
     const body: Record<string, string> = { tax_id: value };
     if (note.value.trim()) body.note = note.value.trim();
-    const res = await accountPost<TaxIdClaimReceived>("/api/v1/company/tax-id-claims", body);
+    const res = await accountPost<TaxIdClaimReceived>(COMPANY_API.taxIdClaims, body);
     received.value = res.message;
   } catch (err) {
     error.value = err instanceof ApiError ? err.message : "送出失敗，請再試一次。";

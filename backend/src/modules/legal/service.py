@@ -73,12 +73,29 @@ def current(db: Session, kind: str, now: datetime) -> LegalDocumentRow | None:
     ).first()
 
 
+SCOPE_ACCOUNT = "account"
+SCOPE_COMPANY = "company"
+# 同意這份文件時請求要帶的欄位：帳號的文件放在註冊的 `accept: {種類: 版本}`，
+# 公司的文件是建立公司的 `accept_dpa: 版本`
+FIELD_ACCOUNT = "accept"
+FIELD_COMPANY = "accept_dpa"
+
+
+def _scope(kind: str) -> str:
+    return SCOPE_COMPANY if kind in COMPANY_KINDS else SCOPE_ACCOUNT
+
+
 def _brief(doc: LegalDocumentRow) -> dict[str, Any]:
+    """文件摘要。`scope` 說明在哪裡同意（`account`：註冊時帳號同意；`company`：建立公司時老闆代表
+    公司同意），`request_field` 是同意時請求要帶的欄位（畫面照用，不另記哪份文件對應哪個欄位）。"""
+    scope = _scope(doc.kind)
     return {
         "kind": doc.kind,
         "label": _label(doc.kind),
         "version": doc.version,
         "effective_at": clock.iso(doc.effective_at),
+        "scope": scope,
+        "request_field": FIELD_COMPANY if scope == SCOPE_COMPANY else FIELD_ACCOUNT,
     }
 
 
@@ -90,20 +107,12 @@ def public(db: Session, kind: str, now: datetime) -> dict[str, Any]:
     return {**_brief(doc), "content_md": doc.content_md}
 
 
-SCOPE_ACCOUNT = "account"
-SCOPE_COMPANY = "company"
-
-
-def _scope(kind: str) -> str:
-    return SCOPE_COMPANY if kind in COMPANY_KINDS else SCOPE_ACCOUNT
-
-
 def summary(db: Session, now: datetime) -> dict[str, Any]:
     """`GET /api/v1/legal`：每種文件目前生效的版本（沒有的不列），給註冊與建立公司的畫面。
-    `scope` 說明在哪裡同意（`account`：註冊時帳號同意；`company`：建立公司時老闆代表公司同意），
-    畫面依此顯示勾選框，不另外記哪些文件屬於哪個畫面。"""
+    畫面依 `scope` 與 `request_field`（見 `_brief`）顯示勾選框與送出，
+    不另外記哪些文件屬於哪個畫面。"""
     docs = [doc for kind in KINDS if (doc := current(db, kind, now)) is not None]
-    return {"documents": [{**_brief(d), "scope": _scope(d.kind)} for d in docs]}
+    return {"documents": [_brief(d) for d in docs]}
 
 
 # --- 註冊與建立公司 ---------------------------------------------------------------------

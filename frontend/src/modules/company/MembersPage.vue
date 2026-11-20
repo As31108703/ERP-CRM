@@ -8,7 +8,7 @@ import { useAuthStore } from "../../stores/auth";
 import { useWorkspaceStore } from "../../stores/workspace";
 import PageHead from "../shared/PageHead.vue";
 import { fieldOf, MEMBER_FIELDS } from "./fields";
-import { COMPANY_API, rolesText, usePermissions } from "./production";
+import { COMPANY_API, INVITE_MAIL_DEFERRED, rolesText, usePermissions } from "./production";
 
 /**
  * 成員與權限：所有成員都看得到名單；老闆可以邀請、調整角色、移除成員與撤回邀請。
@@ -49,9 +49,6 @@ async function load(): Promise<void> {
   }
 }
 onMounted(load);
-
-/** 邀請信因對方信箱這一小時的額度延後寄出（回應的 `mail_deferred`）時的說明。 */
-const INVITE_MAIL_DEFERRED = "邀請已建立，但對方信箱這一小時收到太多邀請信，信件會稍後寄出；對方登入後也可以在『我的邀請』直接接受";
 
 /** 寫入：失敗時在頁面上說明原因，成功後重新讀取名單。`done` 可以依回應決定說明。 */
 async function write(method: "POST" | "PATCH" | "DELETE", path: string, body: unknown, done: string | ((res: MutationResult) => string)): Promise<boolean> {

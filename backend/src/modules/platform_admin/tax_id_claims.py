@@ -74,6 +74,8 @@ def list_claims(db: Session, status: str | None) -> dict[str, Any]:
             "status_label": STATUS_LABELS[r.status],
             "created_at": clock.iso(r.created_at),
             "decided_at": clock.iso(r.decided_at) if r.decided_at is not None else None,
+            # 還能釋出或駁回（處理中）；畫面依此顯示操作，不比對狀態代碼
+            "can_decide": r.status == OPEN,
             "claimant_email": r.claimant_email,
             "holder": (
                 {
@@ -97,6 +99,8 @@ def list_claims(db: Session, status: str | None) -> dict[str, Any]:
     return {
         "items": items,
         "status_options": [{"value": s, "label": STATUS_LABELS[s]} for s in STATUSES],
+        # 畫面預設的篩選：處理中的申請
+        "default_status": OPEN,
     }
 
 

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, shallowRef, watch } from "vue";
+import { nextTick, ref, shallowRef, watch } from "vue";
 import { RouterLink } from "vue-router";
 import { formatDateTime } from "../../lib/format";
 import PageHead from "../../modules/shared/PageHead.vue";
@@ -7,7 +7,6 @@ import {
   downloadJson,
   errorText,
   get,
-  hoursLeftText,
   LAUNCH_API,
   PLATFORM_API,
   write,
@@ -46,7 +45,6 @@ async function announce(text: string): Promise<void> {
   doneEl.value?.focus();
 }
 
-const countdown = computed(() => hoursLeftText(incident.value?.hours_left ?? null));
 
 // ── 更新狀態與措施 ──
 const edit = ref({ status: "", measures: "", records: "" });
@@ -236,13 +234,13 @@ watch(
           <h2 id="inc-facts" class="pf-section__title">事故內容</h2>
           <span class="badge" data-testid="incident-status">{{ incident.status_label }}</span>
         </div>
-        <p v-if="countdown" class="pf-countdown" :class="{ 'pf-countdown--over': countdown.overdue }" data-testid="incident-countdown">
-          72 小時通報期限 {{ formatDateTime(incident.deadline_at) }}，{{ countdown.text }}
+        <p v-if="incident.deadline_text" class="pf-countdown" :class="{ 'pf-countdown--over': incident.overdue }" data-testid="incident-countdown">
+          72 小時通報期限 {{ formatDateTime(incident.deadline_at) }}（臺北時間），{{ incident.deadline_text }}
         </p>
         <dl class="pf-dl">
-          <dt>發現時間</dt>
+          <dt>發現時間（臺北時間）</dt>
           <dd>{{ formatDateTime(incident.detected_at) }}</dd>
-          <dt>知悉時間</dt>
+          <dt>知悉時間（臺北時間）</dt>
           <dd>{{ formatDateTime(incident.aware_at) }}</dd>
           <dt>發現方式與經過</dt>
           <dd class="pf-pre">{{ incident.discovery }}</dd>

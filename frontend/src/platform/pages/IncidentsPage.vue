@@ -4,7 +4,7 @@ import { RouterLink, useRouter } from "vue-router";
 import { formatDateTime } from "../../lib/format";
 import PageHead from "../../modules/shared/PageHead.vue";
 import Dialog from "../../ui/Dialog.vue";
-import { errorText, get, hoursLeftText, LAUNCH_API, localInputToIso, write, type IncidentRow } from "../platformApi";
+import { errorText, get, LAUNCH_API, taipeiInputToIso, write, type IncidentRow } from "../platformApi";
 
 /**
  * 個資事故（`incidents.manage`：管理員；流程見 deploy/runbooks/privacy-incident.md）：事故清單（新的在前）、
@@ -50,8 +50,8 @@ async function submit(): Promise<void> {
   if (busy.value) return;
   error.value = "";
   const f = form.value;
-  const detected = localInputToIso(f.detected);
-  const aware = localInputToIso(f.aware);
+  const detected = taipeiInputToIso(f.detected);
+  const aware = taipeiInputToIso(f.aware);
   if (!detected || !aware || !f.discovery.trim()) {
     error.value = "請填發現時間、知悉時間與發現方式。";
     return;
@@ -100,7 +100,7 @@ async function submit(): Promise<void> {
           <tr>
             <th scope="col">事故</th>
             <th scope="col">狀態</th>
-            <th scope="col">知悉時間</th>
+            <th scope="col">知悉時間（臺北時間）</th>
             <th scope="col">72 小時期限</th>
             <th scope="col">受影響公司</th>
           </tr>
@@ -113,16 +113,11 @@ async function submit(): Promise<void> {
               </RouterLink>
             </td>
             <td data-label="狀態">{{ i.status_label }}</td>
-            <td data-label="知悉時間">{{ formatDateTime(i.aware_at) }}</td>
+            <td data-label="知悉時間（臺北時間）">{{ formatDateTime(i.aware_at) }}</td>
             <td data-label="72 小時期限">
               <span>{{ formatDateTime(i.deadline_at) }}</span>
-              <strong
-                v-if="hoursLeftText(i.hours_left)"
-                class="pf-countdown"
-                :class="{ 'pf-countdown--over': hoursLeftText(i.hours_left)?.overdue }"
-                :data-testid="`incident-hours-${i.id}`"
-              >
-                {{ hoursLeftText(i.hours_left)?.text }}
+              <strong v-if="i.deadline_text" class="pf-countdown" :class="{ 'pf-countdown--over': i.overdue }" :data-testid="`incident-hours-${i.id}`">
+                {{ i.deadline_text }}
               </strong>
             </td>
             <td data-label="受影響公司">{{ i.companies }} 家</td>
@@ -134,11 +129,11 @@ async function submit(): Promise<void> {
     <Dialog :open="creating" title="新增事故" wide @close="close">
       <form :id="formId" class="pf-form" novalidate data-testid="incident-form" @submit.prevent="submit">
         <label class="field">
-          <span class="field__label">發現時間</span>
+          <span class="field__label">發現時間（臺北時間）</span>
           <input v-model="form.detected" type="datetime-local" required data-testid="incident-detected" />
         </label>
         <label class="field">
-          <span class="field__label">知悉時間</span>
+          <span class="field__label">知悉時間（臺北時間）</span>
           <input v-model="form.aware" type="datetime-local" required data-testid="incident-aware" />
           <span class="field__hint">72 小時通報期限從知悉時間起算。</span>
         </label>

@@ -17,10 +17,20 @@ export type MarkdownBlock =
   | { type: "paragraph"; parts: InlinePart[] }
   | { type: "list"; ordered: boolean; items: InlinePart[][] };
 
-const HEADING = /^(#{1,6})\s+(.*?)\s*#*\s*$/;
+// 所有樣式都是線性時間（沒有可以互相重疊的量詞），很長的空白或括號也不會讓頁面卡住
+const HEADING = /^(#{1,6})[ \t]+(.*)$/;
 const BULLET = /^\s*[-*+]\s+(.*)$/;
 const NUMBERED = /^\s*\d{1,3}[.)]\s+(.*)$/;
-const LINK = /\[([^\]\n]*)\]\(([^)\s]*)\)/g;
+const LINK = /\[([^[\]\n]*)\]\(([^()\s]*)\)/g;
+
+/** 標題文字去掉結尾的 `#`（前面要有空白才算結尾標記）與空白；以迴圈處理，不用回溯的樣式。 */
+function headingText(raw: string): string {
+  let text = raw.trimEnd();
+  let end = text.length;
+  while (end > 0 && text[end - 1] === "#") end--;
+  if (end < text.length && (end === 0 || text[end - 1] === " " || text[end - 1] === "\t")) text = text.slice(0, end).trimEnd();
+  return text;
+}
 
 /** 行內：連結改成「文字（網址）」，`**粗體**` 分段；其餘照原樣。 */
 export function inlineParts(source: string): InlinePart[] {
@@ -61,7 +71,7 @@ export function markdownBlocks(source: string, shift = 1): MarkdownBlock[] {
     const heading = HEADING.exec(line);
     if (heading) {
       flush();
-      blocks.push({ type: "heading", level: Math.min(6, heading[1].length + shift), parts: inlineParts(heading[2]) });
+      blocks.push({ type: "heading", level: Math.min(6, heading[1].length + shift), parts: inlineParts(headingText(heading[2])) });
       continue;
     }
     const bullet = BULLET.exec(line);

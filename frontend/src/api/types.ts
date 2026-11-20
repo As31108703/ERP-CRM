@@ -2799,18 +2799,21 @@ export interface SupportSessionStarted {
 
 // ── SP6 Task 23：條款與同意、我的邀請、統一編號申請 ──
 
-/** 條款文件的摘要（`GET /api/v1/legal` 與待同意清單共用）；`label` 是後端的白話名稱。 */
+/**
+ * 條款文件的摘要（`GET /api/v1/legal`、409 的 `detail.documents` 與待同意清單共用）；`label` 是後端的白話名稱，
+ * `scope` 說明在哪裡同意（`account`：註冊；`company`：建立公司），`request_field` 是同意時請求要帶的欄位
+ * （`accept`：註冊的 `{種類: 版本}`；`accept_dpa`：建立公司的版本）。
+ */
 export interface LegalDocBrief {
   kind: string;
   label: string;
   version: number;
   effective_at: string;
+  scope: "account" | "company";
+  request_field: string;
 }
 
-/** `GET /api/v1/legal` 的一筆：`scope` 說明在哪裡同意（`account`：註冊；`company`：建立公司）。 */
-export interface LegalDocSummary extends LegalDocBrief {
-  scope: "account" | "company";
-}
+export type LegalDocSummary = LegalDocBrief;
 
 /** `GET /api/v1/legal/{kind}`：目前生效的版本，內容是 Markdown。 */
 export interface LegalDocument extends LegalDocBrief {

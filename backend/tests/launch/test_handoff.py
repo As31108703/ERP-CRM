@@ -103,7 +103,10 @@ def test_tax_id_claim_and_release(
     assert created["detail"] == {"claim_id": claim}
 
     admin = _admin(app_client, prod_engine, fake_clock)
-    [listed] = _ok(admin.get("/tax-id-claims", status="open"))["items"]
+    page = _ok(admin.get("/tax-id-claims", status="open"))
+    [listed] = page["items"]
+    # T23 修正回合 1：預設篩選與能不能處理由後端給
+    assert page["default_status"] == "open" and listed["can_decide"] is True
     assert (listed["id"], listed["claimant_email"], listed["note"]) == (claim, b.email, note)
     assert listed["holder"]["company_id"] == company_a and listed["holder"]["paid"] is False
     # T23：訂閱狀態的白話名稱由後端給（畫面照登）
@@ -120,6 +123,8 @@ def test_tax_id_claim_and_release(
     assert error(res) == (422, "confirmation_required")
     sent_before = len(outbox)
     _ok(admin.post(f"/tax-id-claims/{claim}/release", {"confirm_tax_id": TAKEN}))
+    [decided] = _ok(admin.get("/tax-id-claims", status="released"))["items"]
+    assert decided["can_decide"] is False
 
     sub = _sub(prod_engine, company_a)
     assert (sub["status"], sub["suspended_reason"]) == ("suspended", "tax_id_released")
