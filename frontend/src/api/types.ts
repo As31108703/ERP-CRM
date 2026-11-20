@@ -2624,6 +2624,12 @@ export interface MigrationStep {
   /** 目前的人能不能做這一步（角色權限）；不能時 `reason` 說明要找誰。 */
   writable?: boolean;
   reason?: string | null;
+  /**
+   * 鎖住（`status === "locked"`）時的說明與連結（後端，例如「要先啟用會計模組」與
+   * `{label: "前往啟用模組", to: "/company"}`）。沒給時前端沿用「〈模組名稱〉模組完成後開放」。
+   */
+  locked_reason?: string | null;
+  locked_link?: { label: string; to: string } | null;
 }
 
 /** `GET /api/v1/migration/status` */

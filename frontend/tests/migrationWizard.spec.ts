@@ -264,6 +264,37 @@ describe("migration wizard", () => {
     await wrapper.get("[data-testid=mig-step-migration\\.supplier]").trigger("click");
     await settle();
     expect(wrapper.get("[data-testid=mig-locked-migration\\.member]").text()).toBe("零售模組完成後開放");
+    // 舊的回應沒有連結
+    expect(wrapper.find("[data-testid=mig-locked-link-migration\\.member]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=mig-upload-migration\\.member]").exists()).toBe(false);
+  });
+
+  it("locked step shows the backend reason and enable link when given", async () => {
+    stubApi(
+      migBase({
+        "/api/v1/migration/status": migStatus(
+          { row_version: 2 },
+          {
+            "migration.member": {
+              status: "locked",
+              writable: false,
+              reason: "你的角色不能做這一步，請找老闆、會計或倉管（後端）",
+              locked_reason: "要先啟用門市模組（後端）",
+              locked_link: { label: "前往啟用模組", to: "/company" },
+            },
+          },
+        ),
+      }),
+    );
+    const { wrapper } = await mountApp(PAGE);
+    await wrapper.get("[data-testid=mig-step-migration\\.supplier]").trigger("click");
+    await settle();
+    // 鎖住時照登後端的說明（不是角色權限的說明），並連到啟用模組
+    expect(wrapper.get("[data-testid=mig-locked-migration\\.member]").text()).toBe("要先啟用門市模組（後端）");
+    const link = wrapper.get("[data-testid=mig-locked-link-migration\\.member]");
+    expect(link.text()).toBe("前往啟用模組");
+    expect(link.attributes("href")).toBe("/company");
+    expect(wrapper.find("[data-testid=mig-reason-migration\\.member]").exists()).toBe(false);
     expect(wrapper.find("[data-testid=mig-upload-migration\\.member]").exists()).toBe(false);
   });
 
