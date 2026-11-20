@@ -42,6 +42,8 @@ from src.modules.firm.router import router as firm_router
 from src.modules.guide.router import router as guide_router
 from src.modules.inventory.router import router as inventory_router
 from src.modules.learning.router import router as learning_router
+from src.modules.license import state as license_state
+from src.modules.license.router import router as license_router
 from src.modules.logistics.map_sessions import map_router as cvs_map_router
 from src.modules.manufacturing.router import router as manufacturing_router
 from src.modules.migration.router import router as migration_router
@@ -149,6 +151,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except Exception:
             engine.dispose()
             raise
+        # 自架版的授權：第一次啟動記下試用起點，並更新看過的最晚時間（每日排程另外執行）
+        license_state.run_daily(engine, settings, clock.utcnow())
         # 兩種模式都清除從未寫入的 session；72 小時保留只在公開展示模式
         app.state.scheduler = start_scheduler(
             engine,
@@ -197,6 +201,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # 其他情況的 `/api/v1/billing` 一律 404
         if billing_subscription.billing_active(settings):
             app.include_router(billing_router)
+        # 系統授權（子專案 6 §5.4）：只在自架版；雲端版的 `/api/v1/license` 一律 404
+        if settings.app.deployment == "self_hosted":
+            app.include_router(license_router)
     # 開放 API（子專案 5，API 金鑰身分）：自己的子應用，兩種模式都掛（模擬模式是沙盒）；
     # 子應用有自己的 state 與錯誤處理器（裁定 R-22），安全標頭 middleware 照樣套用
     app.mount(OPEN_API_PREFIX, create_open_api(settings, engine))

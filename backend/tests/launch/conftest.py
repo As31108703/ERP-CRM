@@ -22,7 +22,7 @@ from tests.launch.helpers import LaunchUser, clear_limits, test_source
 def _limits_source() -> Iterator[None]:
     saved = (
         dict(limits._SOURCES),
-        list(limits._PLAN_LOOKUP),
+        dict(limits._PLAN_LOOKUP),
         list(apikeys._LIMITS),
         dict(limits._DESCRIBERS),
     )
@@ -35,7 +35,8 @@ def _limits_source() -> Iterator[None]:
     clear_limits()
     limits._SOURCES.clear()
     limits._SOURCES.update(saved[0])
-    limits._PLAN_LOOKUP[:] = saved[1]
+    limits._PLAN_LOOKUP.clear()
+    limits._PLAN_LOOKUP.update(saved[1])
     apikeys._LIMITS[:] = saved[2]
     limits._DESCRIBERS.clear()
     limits._DESCRIBERS.update(saved[3])

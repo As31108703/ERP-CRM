@@ -59,6 +59,8 @@ READ_ONLY_MESSAGES: dict[ReadOnlyReason, str] = {
     "suspended": "這家公司已暫停使用，目前只能查詢與匯出。請聯絡客服",
 }
 PLAN_MODULE_GENERIC = "這個功能不在目前的方案內，請老闆到『方案與帳單』升級"
+# 自架版沒有『方案與帳單』（雲端的方案也不適用），模組與人數來自授權檔
+PLAN_MODULE_SELF_HOSTED = "這個功能不在目前的授權內，請老闆聯絡我們更新授權檔"
 
 # 唯讀時必須放行的命令（`*` 為萬用字元）。清單是產品規則：法定義務（發票、入帳、個資）與
 # 取回資料（匯出、授權、方案選擇）不能因為欠費而停
@@ -109,7 +111,8 @@ class Description:
 Describer = Callable[[Session, Settings, uuid.UUID, datetime, Limits], Description | None]
 
 _SOURCES: dict[str, Source] = {}
-_PLAN_LOOKUP: list[PlanLookup] = []
+# 部署 → 方案查詢：雲端版的方案名稱不能出現在自架版的訊息裡（自架版只有授權檔）
+_PLAN_LOOKUP: dict[str, PlanLookup] = {}
 _DESCRIBERS: dict[str, Describer] = {}
 
 
@@ -122,13 +125,18 @@ def unregister_source(deployment: Deployment) -> None:
     _SOURCES.pop(deployment, None)
 
 
-def register_plan_lookup(fn: PlanLookup) -> None:
-    """登記「最便宜且含此模組的有效方案名稱」的查詢（`billing` 登記）；再次登記時取代。"""
-    _PLAN_LOOKUP[:] = [fn]
+def register_plan_lookup(fn: PlanLookup, deployment: Deployment = "cloud") -> None:
+    """登記部署的「最便宜且含此模組的有效方案名稱」查詢（雲端版由 `billing` 登記；自架版沒有，
+    訊息改說授權）；同一部署再次登記時取代。"""
+    _PLAN_LOOKUP[deployment] = fn
 
 
-def unregister_plan_lookup() -> None:
-    _PLAN_LOOKUP.clear()
+def unregister_plan_lookup(deployment: Deployment | None = None) -> None:
+    """移除部署的方案查詢；不指定部署時全部移除。"""
+    if deployment is None:
+        _PLAN_LOOKUP.clear()
+    else:
+        _PLAN_LOOKUP.pop(deployment, None)
 
 
 def register_describer(deployment: Deployment, fn: Describer) -> None:
@@ -227,10 +235,13 @@ def read_only_problem(reason: str | None) -> Problem:
     return Problem(403, "read_only", READ_ONLY_MESSAGES[key], detail={"reason": key})
 
 
-def _plan_module_message(db: Session, module: str) -> str:
+def _plan_module_message(db: Session, settings: Settings, module: str) -> str:
+    if settings.app.deployment == "self_hosted":
+        return PLAN_MODULE_SELF_HOSTED
     spec = registry.get_spec(module, registry.PRODUCTION)
     label = spec.label if spec is not None else ""
-    plan = _PLAN_LOOKUP[0](db, module) if _PLAN_LOOKUP else None
+    lookup = _PLAN_LOOKUP.get(settings.app.deployment)
+    plan = lookup(db, module) if lookup is not None else None
     if not label or not plan:
         return PLAN_MODULE_GENERIC
     return f"{label}模組包含在{plan}"
@@ -292,7 +303,7 @@ def check_command(
         raise Problem(
             403,
             "plan_module",
-            _plan_module_message(ctx.db, owner_module),
+            _plan_module_message(ctx.db, ctx.settings, owner_module),
             detail={"module": owner_module},
         )
     if count_rate and has and ctx.actor_kind in ("account", "api_key"):
@@ -335,12 +346,12 @@ def check_seats(
     if seats is None:
         return
     if seats_used(db, company_id) + adding > seats:
-        raise Problem(
-            403,
-            "plan_seats",
-            f"成員已達方案上限 {seats} 人（記帳士不佔名額），請老闆到『方案與帳單』加購人數",
-            detail={"seats": seats},
+        message = (
+            f"成員已達授權上限 {seats} 人（記帳士不佔名額），請老闆聯絡我們增加授權人數"
+            if settings.app.deployment == "self_hosted"
+            else f"成員已達方案上限 {seats} 人（記帳士不佔名額），請老闆到『方案與帳單』加購人數"
         )
+        raise Problem(403, "plan_seats", message, detail={"seats": seats})
 
 
 # --- 啟動檢查 --------------------------------------------------------------------------

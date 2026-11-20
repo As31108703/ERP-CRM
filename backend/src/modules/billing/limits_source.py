@@ -11,7 +11,7 @@ from src.platform import limits
 
 def install() -> None:
     limits.register_source("cloud", subscription.limits_for)
-    limits.register_plan_lookup(plans.plan_for_module)
+    limits.register_plan_lookup(plans.plan_for_module, "cloud")
     limits.register_describer("cloud", subscription.describe)
 
 

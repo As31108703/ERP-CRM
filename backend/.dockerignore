@@ -11,3 +11,4 @@ Dockerfile
 Makefile
 *.md
 .git
+.dev-image
