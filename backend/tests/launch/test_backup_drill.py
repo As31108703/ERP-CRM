@@ -347,7 +347,7 @@ def test_drill_records_unreachable_maintenance_db(
         assert leaked not in row["message"], leaked
     code, out = _cli(ops.settings, capsys, "backup", "drill")
     assert code == 1 and "drill_failed" in out and "Traceback" not in out
-    assert ops.settings.database.user not in out and len(ops.drills()) == 2
+    assert "OperationalError" in out and "127.0.0.1" not in out and len(ops.drills()) == 2
 
 
 def test_drill_refuses_other_databases(ops: Ops, monkeypatch: pytest.MonkeyPatch) -> None:

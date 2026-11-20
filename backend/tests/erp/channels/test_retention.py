@@ -570,10 +570,12 @@ def test_ordered_at_function_ignores_non_iso_and_session_settings(shop: ChnUser)
         conn.execute(text("SET timezone = 'America/New_York'"))
 
         def ordered(placed: object) -> datetime:
-            return conn.execute(
-                text("SELECT erpcrm_channel_ordered_at(CAST(:u AS jsonb), :c)"),
+            # 以 epoch 取回：連線的 DateStyle 改成 SQL 時驅動程式讀不了時間字串
+            epoch = conn.execute(
+                text("SELECT extract(epoch FROM erpcrm_channel_ordered_at(CAST(:u AS jsonb), :c))"),
                 {"u": json.dumps({"placed_at": placed}), "c": created},
             ).scalar_one()
+            return datetime.fromtimestamp(float(epoch), UTC)
 
         assert ordered("2026-01-02T03:04:05+08:00") == datetime(2026, 1, 1, 19, 4, 5, tzinfo=UTC)
         assert ordered("2026-01-02 03:04:05") == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
