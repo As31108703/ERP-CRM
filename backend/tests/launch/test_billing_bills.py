@@ -872,6 +872,7 @@ def test_company_sees_only_own_bills(
         "plan_name": "標準方案",
         "total": 12600,
         "status": "open",
+        "status_label": "待付款",
         "due_date": today.isoformat(),
         "einvoice_no": number,
         "paid_at": None,

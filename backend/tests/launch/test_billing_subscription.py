@@ -702,6 +702,16 @@ def test_billing_owner_only(boss: LaunchUser, cloud: TestClient, prod_engine: En
     assert body["subscription"]["status"] == "trialing"
     assert body["plan"]["code"] == "trial"
     assert [p["code"] for p in body["plans"]] == ["standard", "advanced"]
+    # 畫面照登的名稱（Task 13）：狀態、週期、模組與停止訂閱的說明都由後端給
+    assert body["subscription"]["status_label"] == "試用中"
+    assert body["cycles"] == [
+        {"value": "monthly", "label": "月繳"},
+        {"value": "yearly", "label": "年繳"},
+    ]
+    advanced = body["plans"][1]
+    assert len(advanced["module_labels"]) == len(advanced["modules"])
+    assert "製造" in advanced["module_labels"]
+    assert "90 天" in body["cancel_explain"]
     assert body["seats"] == {"used": 2, "limit": 5}
 
     for permission in ("billing:manage", "company:export", "support:grant"):

@@ -38,6 +38,7 @@ from src.modules.billing.entity import (
     ACTIVE,
     CANCELLED,
     CLOSED,
+    CYCLE_LABELS,
     CYCLES,
     MONTHLY,
     PAST_DUE,
@@ -739,6 +740,18 @@ def advance(db: Session, row: SubscriptionRow, now: datetime) -> list[tuple[str,
     return done
 
 
+# 訂閱狀態與繳費週期的白話名稱（畫面照登，前端不另外維護對照表）
+STATUS_LABELS = {
+    TRIALING: "試用中",
+    ACTIVE: "使用中",
+    PAST_DUE: "帳單逾期",
+    READ_ONLY: "唯讀中",
+    CANCELLED: "已停止訂閱",
+    SUSPENDED: "已暫停",
+    CLOSED: "已結束",
+}
+
+
 def subscription_out(row: SubscriptionRow) -> dict[str, Any]:
     def ts(value: datetime | None) -> str | None:
         return clock.iso(value) if value is not None else None
@@ -748,6 +761,8 @@ def subscription_out(row: SubscriptionRow) -> dict[str, Any]:
         "cycle": row.cycle,
         "extra_seats": row.extra_seats,
         "status": row.status,
+        "status_label": STATUS_LABELS.get(row.status, row.status),
+        "cycle_label": CYCLE_LABELS.get(row.cycle, row.cycle),
         "read_only_reason": read_only_reason(row.status, row.read_only_reason),
         "trial_ends_at": ts(row.trial_ends_at),
         "current_period_start": ts(row.current_period_start),

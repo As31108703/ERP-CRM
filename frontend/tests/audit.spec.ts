@@ -211,4 +211,34 @@ describe("audit page", () => {
     // 帳號本人的紀錄不受影響，即使帶了 on_behalf_of 以外的欄位
     expect(auditSentence(entry({ actor_kind: "account", on_behalf_of: null }), ctx)).toBe("王小明修改了客戶");
   });
+
+  it("platform support viewed sentence", () => {
+    const ctx = { firmName: () => null, targetName: () => "不該出現" };
+    const viewed = {
+      actor: null,
+      actor_kind: "platform_operator",
+      platform_operator: { id: "op1", display_name: "陳大文" },
+      support_grant_id: 3,
+      event: "support.viewed",
+      event_kind: "support",
+      event_label: "平台支援人員查看",
+      target_kind: "shipment",
+      target_label: "出貨單",
+      target_id: "d1",
+      changes: { route: "/api/v1/sales/shipments/{doc_id}", grant_id: 3, doc_no: "SH-202701-0012" },
+    };
+    expect(auditSentence(entry(viewed) as never, ctx)).toBe("平台支援人員 陳大文（依您的授權 #3）查看了出貨單 SH-202701-0012");
+    // 路由、授權與單號已寫在句子裡，不列成欄位變動
+    expect(changeLines(entry(viewed) as never)).toEqual([]);
+    // 清單頁（沒有單號）與沒有登記目標的路由
+    expect(auditSentence(entry({ ...viewed, target_id: null, changes: { route: "/api/v1/sales/shipments", grant_id: 3 } }) as never, ctx)).toBe(
+      "平台支援人員 陳大文（依您的授權 #3）查看了出貨單",
+    );
+    expect(auditSentence(entry({ ...viewed, target_kind: null, target_label: null, target_id: null, changes: { route: "/api/v1/limits", grant_id: 3 } }) as never, ctx)).toBe(
+      "平台支援人員 陳大文（依您的授權 #3）查看了資料",
+    );
+    // 被拒絕（例如下載檔案）
+    const denied = { ...viewed, event: "support.denied", event_label: "平台支援人員查看被拒絕", changes: { ...viewed.changes, code: "support_read_only" } };
+    expect(auditSentence(entry(denied) as never, ctx)).toBe("平台支援人員 陳大文（依您的授權 #3）試圖查看出貨單 SH-202701-0012，被拒絕");
+  });
 });

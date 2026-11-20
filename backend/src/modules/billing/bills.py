@@ -35,15 +35,16 @@ from src.core import clock
 from src.core.problem import Problem
 from src.core.tax import add_tax
 from src.modules.billing import mails, plans, subscription
-from src.modules.billing.entity import MONTHLY, YEARLY, SubscriptionRow
+from src.modules.billing.entity import CYCLE_LABELS, YEARLY, SubscriptionRow
 from src.platform import events, jobs, platform_audit
 
 OPEN = "open"
 PAID = "paid"
 VOID = "void"
 STATUSES = (OPEN, PAID, VOID)
+# 帳單狀態的白話名稱（「方案與帳單」的帳單清單照登）
+STATUS_LABELS = {OPEN: "待付款", PAID: "已付款", VOID: "已作廢"}
 
-CYCLE_LABELS = {MONTHLY: "月繳", YEARLY: "年繳"}
 NO_BANK_INSTRUCTIONS = "請洽客服取得匯款資訊"
 
 # 平台稽核的動作

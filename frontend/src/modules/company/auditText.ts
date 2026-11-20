@@ -113,7 +113,38 @@ function actorText(entry: AuditEntry): string {
   return entry.actor ? entry.actor.display_name || "一位成員" : "系統";
 }
 
+/** 平台支援人員（依公司的支援授權）的主詞，例如「平台支援人員 陳大文（依您的授權 #3）」。 */
+function supportActor(entry: AuditEntry): string {
+  const name = entry.platform_operator?.display_name;
+  const grant = entry.support_grant_id ?? null;
+  return `平台支援人員${name ? ` ${name}` : ""}${grant !== null ? `（依您的授權 #${grant}）` : ""}`;
+}
+
+/** 支援人員查看的單號：後端記在 `changes.doc_no`（有登記單號的單據才有）。 */
+function supportDocNo(entry: AuditEntry): string | null {
+  const no = entry.changes && typeof entry.changes === "object" ? (entry.changes as Record<string, unknown>).doc_no : null;
+  return typeof no === "string" && no ? no : null;
+}
+
+/**
+ * 平台支援人員的查看與被拒絕（`actor_kind = platform_operator`）：
+ * 「平台支援人員 陳大文（依您的授權 #3）查看了出貨單 SH-202701-0012」；被拒絕時
+ * 「…試圖查看出貨單 SH-202701-0012，被拒絕」。目標名詞照登後端的 `target_label`，查不到目標時寫「資料」。
+ */
+function supportSentence(entry: AuditEntry): string {
+  const no = supportDocNo(entry);
+  const target = `${targetNoun(entry.target_kind, entry.target_label)}${no ? ` ${no}` : ""}`;
+  const denied = entry.event === "support.denied";
+  return `${supportActor(entry)}${denied ? `試圖查看${target}，被拒絕` : `查看了${target}`}`;
+}
+
+/** 平台支援人員的紀錄（查看、被拒絕）。 */
+export function isSupportEntry(entry: AuditEntry): boolean {
+  return entry.actor_kind === "platform_operator";
+}
+
 export function auditSentence(entry: AuditEntry, ctx: AuditContext): string {
+  if (isSupportEntry(entry)) return supportSentence(entry);
   const actor = actorText(entry);
   const firm = entry.firm ? `（代表 ${entry.firm.name || ctx.firmName(entry.firm.id) || "記帳事務所"}）` : "";
   const name = entry.target_kind && entry.target_id ? ctx.targetName(entry.target_kind, entry.target_id) : null;
@@ -158,6 +189,8 @@ function formatValue(value: unknown, labels: Record<string, string>): string {
 
 /** 變動明細，每個欄位一行：「電話：已變更」「備註：舊 → 新」。 */
 export function changeLines(entry: AuditEntry): string[] {
+  // 支援人員的紀錄只記路由、授權與單號（句子已經說明），不列成欄位變動
+  if (isSupportEntry(entry)) return [];
   const changes = entry.changes;
   if (!changes || typeof changes !== "object") return [];
   return Object.entries(changes).map(([key, value]) => {

@@ -3,8 +3,8 @@
 - `POST /api/v1/company/export {}`：命令 `company_export.request`（「申請完整資料匯出包」，
   唯讀時也可以執行）。今天已經申請、還在產生或還能下載的匯出包直接回傳它的 id；否則新增一筆並
   排入背景工作 `company_export.build`（`dedup_key = export:{公司}:{日期}`）。結果是 export id。
-- `GET /api/v1/company/exports`：這家公司的匯出包 `[{id, status, created_at, expires_at,
-  size_bytes, error_code}]`，新的在前（最多 20 筆）。
+- `GET /api/v1/company/exports`：這家公司的匯出包 `[{id, status, status_label, created_at,
+  expires_at, size_bytes, error_code}]`，新的在前（最多 20 筆）。
 - `GET /api/v1/company/export/{id}`：下載 zip。別家公司或不存在的 id 404 `export_missing`；
   還在產生 409 `export_pending`；產生失敗 409 `export_failed`；超過 72 小時 410 `export_expired`
   （檔案同時刪除）。每次下載寫一筆公司稽核 `company_export.downloaded`（`changes` 記筆數）。
@@ -53,6 +53,14 @@ commands.register_production(
 audit.register_target(MODULE, "完整資料匯出包")
 
 router = APIRouter(prefix="/api/v1/company")
+
+# 匯出包狀態的白話名稱（畫面照登）
+STATUS_LABELS = {
+    builder.QUEUED: "產生中",
+    builder.READY: "可以下載",
+    builder.EXPIRED: "已過期",
+    builder.FAILED: "產生失敗",
+}
 
 # 今天（台北日期）申請、還在產生或還能下載的匯出包
 _TODAY = text(
@@ -114,6 +122,7 @@ def _out(row: builder.ExportRow) -> dict[str, Any]:
     return {
         "id": str(row.id),
         "status": row.status,
+        "status_label": STATUS_LABELS.get(row.status, row.status),
         "created_at": clock.iso(row.created_at),
         "expires_at": clock.iso(row.expires_at) if row.expires_at is not None else None,
         "size_bytes": row.size_bytes,

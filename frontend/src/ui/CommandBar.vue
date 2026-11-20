@@ -5,6 +5,7 @@ import { useAuthStore } from "../stores/auth";
 import { useGuideStore } from "../stores/guide";
 import { usePreferencesStore, type Density, type FontScale, type SchemePref } from "../stores/preferences";
 import { useWorkspaceStore } from "../stores/workspace";
+import { useWriteGuard } from "../lib/writeGuard";
 import CompanySwitcher from "../modules/company/CompanySwitcher.vue";
 import { ICONS } from "./icons";
 import ProductionBadge from "./ProductionBadge.vue";
@@ -24,10 +25,14 @@ const router = useRouter();
 const auth = useAuthStore();
 
 const company = computed(() =>
-  auth.isProduction ? (auth.activeCompany?.name ?? "") : (store.view?.workspace?.company_name ?? ""),
+  auth.isProduction
+    ? (auth.activeCompany?.name ?? auth.support?.company_name ?? "")
+    : (store.view?.workspace?.company_name ?? ""),
 );
 const revision = computed(() => String(store.view?.version ?? 0).padStart(4, "0"));
-const quickBlocked = computed(() => store.busy || Boolean(store.pending) || prefs.previewing);
+const writeGuard = useWriteGuard();
+const quickBlocked = computed(() => store.busy || Boolean(store.pending) || prefs.previewing || writeGuard.disabled.value);
+const quickTitle = computed(() => (prefs.previewing ? "外觀試看中，請先套用或取消試看" : (writeGuard.reason.value ?? undefined)));
 const signal = computed(() =>
   store.error
     ? { tone: "danger" as const, label: "需要處理" }
@@ -124,7 +129,7 @@ function browseThemes(): void {
         type="button"
         class="btn btn--primary"
         :disabled="quickBlocked"
-        :title="prefs.previewing ? '外觀試看中，請先套用或取消試看' : undefined"
+        :title="quickTitle"
         @click="emit('quick-create')"
       >
         <svg viewBox="0 0 24 24" class="cbar__icon" aria-hidden="true"><path :d="ICONS.plus" /></svg>

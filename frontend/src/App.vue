@@ -21,11 +21,13 @@ const auth = useAuthStore();
 /** 公開串接文件（`meta.docs`）：兩種模式都不用工作台外殼，也不等登入狀態與公司資料。 */
 const docs = computed(() => route.meta.docs === true);
 /** 正式模式的登入、註冊與信件連結頁：不用工作台外殼。 */
-const bare = computed(() => auth.isProduction && (route.meta.auth === "guest" || route.meta.auth === "public"));
+const bare = computed(
+  () => auth.isProduction && (route.meta.auth === "guest" || route.meta.auth === "public" || route.meta.auth === "support"),
+);
 /** 帳號設定、建立公司：需要登入但不需要公司資料，不等 view。 */
 const accountPage = computed(() => auth.isProduction && route.meta.auth === "account");
 /** 登入狀態無法確認時蓋掉畫面；信件連結頁（驗證信箱、重設密碼、接受邀請）不需要登入狀態，照常顯示。 */
-const checkBlocked = computed(() => Boolean(auth.checkError) && route.meta.auth !== "public");
+const checkBlocked = computed(() => Boolean(auth.checkError) && route.meta.auth !== "public" && route.meta.auth !== "support");
 
 // 登入狀態無法確認時的「重新讀取」：再確認一次，成功後以目前路由重新導覽讓守衛決定去處
 const checking = ref(false);
