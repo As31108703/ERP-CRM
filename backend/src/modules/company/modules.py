@@ -12,10 +12,12 @@
   從開帳日起補傳票；電子發票補上設定）。
 
 `catalog(ctx)` → `GET /api/v1/company/modules`（`company:read`）：
-`{items: [{key, label, description, enabled, status_label, can_enable, reason, notice, next}]}`。
+`{items: [{key, label, description, enabled, status_label, can_enable, reason, notice, confirm,
+next}]}`。
 - `can_enable`：還沒啟用、相依的模組都已啟用、方案開放，而且目前的人有 `company:manage`；
 - `reason`：不能啟用的原因（白話；已啟用或可以啟用時 None）；
 - `notice`：模組登記的啟用前說明（例如會計從哪一天開始記帳），還沒啟用時才有；
+- `confirm`：確定啟用旁邊的提醒（啟用後不能關閉），可以啟用時才有；
 - `next`：已啟用、還沒完成的下一步 `{label, to, explanation}`（例如期初餘額）。
 
 `enable(ctx, body {module})`（`company.module_enable`，`company:manage`，transition「啟用模組」）：
@@ -37,6 +39,7 @@ MSG_PERMISSION = "只有老闆可以啟用模組"
 MSG_INVALID = "沒有這個模組，或這個模組還不能在正式版使用"
 MSG_ENABLED = "這個模組已經啟用了"
 STATUS_LABELS = {True: "已啟用", False: "還沒啟用"}
+MSG_CONFIRM = "啟用後不能關閉，確定要啟用嗎？"
 
 audit.register_target("company_module", "模組")
 
@@ -114,6 +117,7 @@ def catalog(ctx: CommandContext) -> dict[str, Any]:
                 "can_enable": not on and reason is None,
                 "reason": reason,
                 "notice": notice,
+                "confirm": MSG_CONFIRM if not on and reason is None else None,
                 "next": next_step,
             }
         )

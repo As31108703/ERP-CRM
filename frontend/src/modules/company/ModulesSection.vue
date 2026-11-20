@@ -69,6 +69,7 @@ async function enable(key: string): Promise<void> {
           <template v-if="m.can_enable">
             <button v-if="confirming !== m.key" type="button" class="btn" :data-testid="`module-enable-${m.key}`" @click="ask(m.key)">啟用</button>
             <template v-else>
+              <span v-if="m.confirm" class="module__confirm" :data-testid="`module-confirm-text-${m.key}`">{{ m.confirm }}</span>
               <button type="button" class="btn btn--primary" :disabled="store.busy" :data-testid="`module-confirm-${m.key}`" @click="enable(m.key)">確定啟用{{ m.label }}</button>
               <button type="button" class="btn btn--ghost" :disabled="store.busy" @click="confirming = null">取消</button>
             </template>
@@ -88,6 +89,11 @@ async function enable(key: string): Promise<void> {
   border-left: 3px solid var(--warn);
   background: var(--surface-2, transparent);
   font-size: 0.88rem;
+  overflow-wrap: anywhere;
+}
+.module__confirm {
+  font-size: 0.85rem;
+  color: var(--warn);
   overflow-wrap: anywhere;
 }
 .module__explain {

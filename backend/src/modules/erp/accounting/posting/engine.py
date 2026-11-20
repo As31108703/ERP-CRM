@@ -11,6 +11,10 @@
   - `rules.REVERSAL_OF` 的型別（電子發票的作廢、註銷重開、折讓作廢）沒有 `reverses_event_id`：
     原事件是同一張單據（`doc_kind`、`doc_id`）最近一筆指定型別的事件，之後與反向事件相同；
     找不到原事件時記 `skipped`。
+  - **開帳日之前**的事件（任何型別，含反向事件）一律記 `skipped`「開帳日之前的交易由期初餘額
+    涵蓋」；開帳日之後沖回開帳日之前原單據的反向事件也記 `skipped` 並說明以調整傳票處理。開帳日
+    改晚時，開帳日之前已失敗的入帳紀錄由 `skip_before_opening` 改為 `skipped`（`erp.settings`
+    的開帳日變更掛鉤）；「重新入帳」也會得到同樣的結果。
   - 一般事件：`HANDLED` 的型別執行 `register_after` 的處理、記 `handled`；沒有規則的型別記
     `skipped`；規則拋 `rules.NotPosted`（例如不是手動開立的發票）記 `skipped`；其他：
     查名稱 → 規則 → 在 SAVEPOINT 內 `create_and_post`（`kind="auto"`、
@@ -66,6 +70,7 @@ from src.modules.erp.accounting.voucher import corrections, messages, open_items
 from src.modules.erp.accounting.voucher.entity import OpenItemRow, VoucherRow
 from src.modules.erp.accounting.voucher.messages import yuan
 from src.modules.erp.accounting.voucher.service import VoucherIn
+from src.modules.erp.common.settings import opening_date
 from src.platform import audit
 from src.platform.context import CommandContext
 from src.platform.events import BusinessEventRow
@@ -388,6 +393,12 @@ def _mirror(
 ) -> _Result:
     original = _event(ctx, original_id)
     log = _lock_log(ctx, original)
+    if log.status != POSTED and _before_opening(ctx, original):
+        # 原單據在開帳日之前（由期初餘額涵蓋）：沒有傳票可以沖回
+        if log.status not in DONE:
+            log.status, log.code, log.message = SKIPPED, None, BEFORE_OPENING
+            _touch(ctx, log)
+        return _Result(SKIPPED, message=ORIGINAL_BEFORE_OPENING)
     if log.status == POSTED:
         assert log.voucher_id is not None
         target = _live_voucher(ctx, log.voucher_id)
@@ -421,9 +432,24 @@ def _mirror(
 # --- 入帳 -------------------------------------------------------------------------------------
 
 
+BEFORE_OPENING = "開帳日之前的交易由期初餘額涵蓋，不需要入帳"
+ORIGINAL_BEFORE_OPENING = (
+    "原單據在開帳日之前，金額已包含在期初餘額，系統不自動沖回；"
+    "作廢或折讓影響的期初金額請以調整傳票處理"
+)
+
+
+def _before_opening(ctx: CommandContext, event: BusinessEventRow) -> bool:
+    return event.occurred_on < opening_date(ctx.db, ctx.require_workspace().id)
+
+
 def _process(
     ctx: CommandContext, event: BusinessEventRow, post_to: str, original_actor: uuid.UUID | None
 ) -> _Result:
+    # 會計從開帳日開始記帳（SP3 裁定 T6-M5、SP6 使用者決定 (c)）：任何型別的事件都一樣，
+    # 開帳日之前的交易由期初餘額涵蓋，記為不需要入帳（不會變成永遠失敗、卡住月結）
+    if _before_opening(ctx, event):
+        return _Result(SKIPPED, message=BEFORE_OPENING)
     if event.reverses_event_id is not None or event.event_type in rules.REVERSAL_OF:
         original_id = _original_id(ctx, event)
         result = (
@@ -533,6 +559,25 @@ def post_event(
             },
         )
     return _outcome(log, problem)
+
+
+_SKIP_BEFORE_OPENING = text(
+    "UPDATE acc_posting_log l SET status = 'skipped', code = NULL, message = :m,"
+    " row_version = l.row_version + 1, updated_at = :now"
+    " FROM evt_business_event e"
+    " WHERE e.id = l.event_id AND l.company_id = :c AND l.status = 'failed'"
+    " AND e.occurred_on < :d"
+)
+
+
+def skip_before_opening(ctx: CommandContext, day: date) -> int:
+    """開帳日改到 `day` 之後：開帳日之前、入帳失敗的事件改為不需要入帳（由期初餘額涵蓋），
+    不留在入帳待處理、不擋月結。回傳改了幾筆。"""
+    result = ctx.db.execute(
+        _SKIP_BEFORE_OPENING,
+        {"m": BEFORE_OPENING, "now": ctx.now, "c": ctx.require_workspace().id, "d": day},
+    )
+    return int(result.rowcount or 0)  # type: ignore[attr-defined]
 
 
 UNEXPECTED_CODE = "posting_error"

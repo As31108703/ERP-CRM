@@ -656,6 +656,7 @@ export interface CompanyModule {
   can_enable: boolean;
   reason: string | null;
   notice: string | null;
+  confirm: string | null;
   next: { label: string; to: string; explanation: string } | null;
 }
 

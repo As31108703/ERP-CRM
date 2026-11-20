@@ -11,6 +11,7 @@ const BASE = "/api/v1/einvoice";
 const seg = (id: string) => encodeURIComponent(id);
 export const EINV_API = {
   invoices: `${BASE}/invoices`,
+  manualNotes: `${BASE}/manual-notes`,
   invoice: (id: string) => `${BASE}/invoices/${seg(id)}`,
   invoiceVerb: (id: string, verb: string) => `${BASE}/invoices/${seg(id)}/${verb}`,
   allowanceVerb: (id: string, verb: string) => `${BASE}/allowances/${seg(id)}/${verb}`,

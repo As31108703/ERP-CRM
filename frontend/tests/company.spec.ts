@@ -191,6 +191,7 @@ describe("enable modules", () => {
     can_enable: !enabled,
     reason: null,
     notice: enabled ? null : "會計從開帳日 2026/10/1 開始記帳（後端說明）",
+    confirm: enabled ? null : "啟用後不能關閉（後端）",
     next: enabled ? { label: "填寫期初餘額（後端）", to: "/erp/accounting/opening", explanation: "填好才完整（後端）" } : null,
   });
   const INBOX = {
@@ -202,6 +203,7 @@ describe("enable modules", () => {
     can_enable: false,
     reason: "要先啟用會計模組（後端）",
     notice: null,
+    confirm: null,
     next: null,
   };
 
@@ -233,6 +235,8 @@ describe("enable modules", () => {
     expect(wrapper.find("[data-testid=module-notice-accounting]").exists()).toBe(false);
     await wrapper.get("[data-testid=module-enable-accounting]").trigger("click");
     expect(wrapper.get("[data-testid=module-notice-accounting]").text()).toBe("會計從開帳日 2026/10/1 開始記帳（後端說明）");
+    // 確定啟用旁邊重申不能關閉（後端文字）
+    expect(wrapper.get("[data-testid=module-confirm-text-accounting]").text()).toBe("啟用後不能關閉（後端）");
     await wrapper.get("[data-testid=module-confirm-accounting]").trigger("click");
     await settle();
     const [call] = callsTo(fetchMock, "/api/v1/company/modules/enable");

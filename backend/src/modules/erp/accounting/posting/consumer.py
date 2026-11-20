@@ -23,7 +23,8 @@ payload**、`on_behalf_of_account_id=None` 重試一次，以純系統身分入�
 再讀一次公司所有的事件，經過同一個 `engine.post_event` 補上傳票（每筆記在單據當天；已入帳或
 不需要入帳的事件直接略過，同一把收據 key，重複處理不會重複入帳）。退回游標不在啟用命令的
 交易裡做：讀取方處理事件時先鎖游標、再進命令管線鎖公司列，啟用命令已持有公司列鎖，在命令裡
-等游標鎖會互相等待。
+等游標鎖會互相等待。工作還沒執行完（`queued|running|failed`）時，讀取方對這家公司暫停
+（`events.Paused`，不推進游標），所以啟用之後的新事件不會比它們的原單據先入帳。
 """
 
 import uuid
@@ -80,10 +81,24 @@ def _accounting_enabled(db: Session, company_id: uuid.UUID) -> bool:
     return isinstance(modules, list) and MODULE in modules
 
 
+_BACKFILL_PENDING = text(
+    "SELECT 1 FROM bg_job WHERE kind = :k AND company_id = :c"
+    " AND status IN ('queued', 'running', 'failed') LIMIT 1"
+)
+
+
+def _backfill_pending(db: Session, company_id: uuid.UUID) -> bool:
+    return db.execute(_BACKFILL_PENDING, {"k": BACKFILL, "c": company_id}).first() is not None
+
+
 def handle(db: Session, event: BusinessEventRow, settings: Settings) -> None:
     # 沒有啟用會計的公司：事件不入帳（游標照常前進，不記失敗）
     if not _accounting_enabled(db, event.company_id):
         return
+    # 剛啟用會計、補傳票的工作還沒把游標退回：停在這個事件，等退回後從頭依序處理（原單據一定
+    # 先於作廢、折讓入帳）；不記失敗、下一輪再試
+    if _backfill_pending(db, event.company_id):
+        raise events.Paused()
     actor = event.actor_account_id
     payload = {
         "event_id": event.id,

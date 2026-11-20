@@ -5,11 +5,16 @@
 銷貨折讓與銷項稅額、貸應收並與發票的應收沖帳；鎖定月份照一般規則列在入帳待處理。
 """
 
+import uuid
+from datetime import date
+
 from sqlalchemy import text
 
 from src.core import clock
-from tests.erp.accounting.helpers import consume_all, posting_logs
+from src.modules.erp.accounting.posting import consumer as posting_consumer
+from tests.erp.accounting.helpers import consume_all, emit_test_event, posting_logs
 from tests.erp.einvoice.helpers import EINV, EinvUser
+from tests.job_helpers import run_due_once
 from tests.prod_helpers import CUSTOMERS, TAX_IDS
 
 INVOICES = f"{EINV}/invoices"
@@ -288,3 +293,197 @@ def test_no_voucher_without_accounting(einv_owner: EinvUser):
     assert o.invoice(invoice_id)["status"] == "issued"
     _post(o)
     assert posting_logs(o.engine) == []
+
+
+# --- 開帳日之前（I-1）、原發票沒有傳票的折讓（m-2）、啟用會計後補傳票（m-4、m-7） --------
+
+
+def _failed_before(o: EinvUser, day: str) -> int:
+    [row] = o.rows(
+        "SELECT count(*) AS n FROM acc_posting_log l JOIN evt_business_event e ON e.id = l.event_id"
+        " WHERE l.status = 'failed' AND e.occurred_on < CAST(:d AS date)",
+        d=day,
+    )
+    return int(row["n"])
+
+
+def test_invoice_before_opening_date_is_skipped(einv_owner: EinvUser):
+    """電子發票不受單據日期檢查：開帳日訂在之後時，開帳日之前開的發票由期初餘額涵蓋，不入帳、
+    不進入帳待處理；它的作廢也一樣。"""
+    o = einv_owner
+    o.ready_einvoice()
+    _customer(o)
+    o.set_opening("2027-01-01")
+    invoice_id = _issue(o)
+    _post(o)
+    log = _log(o, "invoice.issued")
+    assert (log["status"], log["voucher_id"]) == ("skipped", None)
+    assert log["message"] == "開帳日之前的交易由期初餘額涵蓋，不需要入帳"
+    assert o.posting_pending() == []
+    res = o.void_invoice(invoice_id, {"reason": "開錯", "buyer_contacted": True})
+    assert res.status_code == 200, res.text
+    o.run_jobs()
+    _post(o)
+    assert _log(o, "invoice.voided")["status"] == "skipped"
+    assert o.posting_pending() == []
+
+
+def test_opening_date_moved_later_clears_failed_items(einv_owner: EinvUser):
+    """入帳失敗（找不到客戶）的發票，開帳日改到它之後：改為不需要入帳，不擋月結。"""
+    o = einv_owner
+    o.ready_einvoice()
+    _issue(o)
+    _post(o)
+    assert _log(o, "invoice.issued")["status"] == "failed"
+    assert _failed_before(o, "2027-01-01") == 1
+    o.set_opening("2027-01-01")
+    log = _log(o, "invoice.issued")
+    assert (log["status"], log["message"]) == (
+        "skipped",
+        "開帳日之前的交易由期初餘額涵蓋，不需要入帳",
+    )
+    assert o.posting_pending() == []
+    assert _failed_before(o, "2027-01-01") == 0
+
+
+def test_reversal_after_opening_of_pre_opening_original(einv_owner: EinvUser):
+    """開帳日之後作廢開帳日之前的發票：沒有傳票可以沖回，記為不需要入帳並說明以調整傳票處理。"""
+    o = einv_owner
+    o.ready_einvoice()
+    settings = o.app_settings
+    doc = ("einvoice", str(uuid.uuid4()), "AB12345678")
+    first = emit_test_event(
+        o.engine,
+        settings,
+        o.company_id,
+        "invoice.issued",
+        {"source_kind": "manual"},
+        doc=doc,
+        occurred_on=date(2026, 10, 20),
+    )
+    second = emit_test_event(o.engine, settings, o.company_id, "invoice.voided", {}, doc=doc)
+    _post(o)
+    [issued] = posting_logs(o.engine, first)
+    [voided] = posting_logs(o.engine, second)
+    assert issued["status"] == voided["status"] == "skipped"
+    assert "調整傳票" in voided["message"]
+    assert o.posting_pending() == []
+
+
+def test_allowance_waits_for_its_invoice_voucher(einv_owner: EinvUser):
+    o = einv_owner
+    o.ready_einvoice()
+    invoice_id = _issue(o)
+    assert o.manual_allowance(invoice_id, 2000).status_code == 200
+    o.run_jobs()
+    _post(o)
+    # 原發票還在入帳待處理：折讓也列入（不會記一筆對不上的應收貸方）
+    allowance = _log(o, "allowance.issued")
+    assert (allowance["status"], allowance["code"]) == ("failed", "invoice_not_posted")
+    customer = _customer(o)
+    for event_type in ("invoice.issued", "allowance.issued"):
+        res = o.post(
+            "/api/v1/accounting/posting/retry", {"event_id": _log(o, event_type)["event_id"]}
+        )
+        assert res.status_code == 200, res.text
+    allowance = _log(o, "allowance.issued")
+    assert allowance["status"] == "posted"
+    [credit] = [x for x in _voucher_lines(o, str(allowance["voucher_id"])) if x["credit"]]
+    assert credit["party"]["id"] == customer
+    [item] = o.rows(
+        "SELECT * FROM acc_open_item WHERE doc_kind = 'einvoice' AND doc_id = :i", i=invoice_id
+    )
+    assert item["amount"] - item["settled_amount"] == 8400
+
+
+def test_allowance_on_invoice_without_voucher_is_skipped(einv_owner: EinvUser):
+    """原發票不需要入帳（例如功能上線前已記為 skipped）：折讓也不自動入帳，並說明原因。"""
+    o = einv_owner
+    o.ready_einvoice()
+    _customer(o)
+    invoice_id = _issue(o)
+    [event] = o.events_of("invoice.issued")
+    with o.engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO acc_posting_log (company_id, event_id, seq, event_type, status,"
+                " message, created_at, updated_at) VALUES (:c, :e, :s, 'invoice.issued',"
+                " 'skipped', '這種事件不需要入帳', now(), now())"
+            ),
+            {"c": o.company_id, "e": event["id"], "s": event["seq"]},
+        )
+    assert o.manual_allowance(invoice_id, 2000).status_code == 200
+    o.run_jobs()
+    _post(o)
+    log = _log(o, "allowance.issued")
+    assert (log["status"], log["voucher_id"]) == ("skipped", None)
+    assert "原發票沒有傳票" in log["message"]
+
+
+def test_enable_accounting_backfills_einvoice_events_in_order(einv_owner: EinvUser):
+    """會計還沒啟用時開的手動發票、折讓與折讓作廢：啟用會計後依序補上傳票；補傳票的工作執行前
+    讀取方先暫停，不會讓新事件比原發票先入帳。"""
+    o = einv_owner
+    company = o.ready_einvoice()
+    _customer(o)
+    with o.engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE workspace SET modules = array_remove(modules, 'accounting') WHERE id = :c"
+            ),
+            {"c": company},
+        )
+    invoice_id = _issue(o)
+    assert o.manual_allowance(invoice_id, 2000).status_code == 200
+    o.run_jobs()
+    [allowance] = o.allowances_of(invoice_id)
+    assert o.void_allowance(allowance["id"]).status_code == 200
+    o.run_jobs()
+    _post(o)
+    assert posting_logs(o.engine) == []
+
+    res = o.post("/api/v1/company/modules/enable", {"module": "accounting"})
+    assert res.status_code == 200, res.text
+    # 補傳票的工作還沒執行：讀取方暫停在這家公司
+    _post(o)
+    assert posting_logs(o.engine) == []
+    assert run_due_once(o.engine, o.app_settings, kind=posting_consumer.BACKFILL) == 1
+    _post(o)
+    issued = _log(o, "invoice.issued")
+    posted = _log(o, "allowance.issued")
+    voided = _log(o, "allowance.voided")
+    assert (issued["status"], posted["status"], voided["status"]) == ("posted",) * 3
+    assert o.voucher(str(voided["voucher_id"]))["reverses"]["id"] == str(posted["voucher_id"])
+
+
+def test_manual_notes_and_opening_date_lock(einv_owner: EinvUser):
+    """手動開立頁的提醒來自後端；第一張發票的傳票過帳後開帳日鎖住，訊息是既有的那一句。"""
+    o = einv_owner
+    o.ready_einvoice()
+    _customer(o)
+    notes = o.ok(o.get(f"{EINV}/manual-notes"))["notes"]
+    assert len(notes) == 2
+    assert "銷貨收入與銷項稅額" in notes[0]
+    assert "開帳日" in notes[1] and "不能再改" in notes[1]
+    _issue(o)
+    _post(o)
+    assert _log(o, "invoice.issued")["status"] == "posted"
+    version = o.settings()["row_version"]
+    assert o.settings()["opening_date_locked"] is True
+    res = o.patch("/api/v1/erp/settings", {"opening_date": "2027-01-01"}, record_version=version)
+    assert res.status_code == 409
+    assert res.json()["error"]["code"] == "opening_date_locked"
+    assert "開帳日不能再改" in res.json()["error"]["message"]
+
+
+def test_manual_notes_empty_without_accounting(einv_owner: EinvUser):
+    o = einv_owner
+    company = o.ready_einvoice()
+    with o.engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE workspace SET modules = array_remove(modules, 'accounting') WHERE id = :c"
+            ),
+            {"c": company},
+        )
+    assert o.ok(o.get(f"{EINV}/manual-notes"))["notes"] == []

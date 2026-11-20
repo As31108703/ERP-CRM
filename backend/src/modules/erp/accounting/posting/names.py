@@ -9,7 +9,9 @@
   發生額與科目名稱）；電子發票的開立與折讓（`rules.INVOICE_EVENTS`）的 `invoice_source_kind`
   （發票的 `source_kind`）、`buyer_has_tax_id`，以及買方統編等於客戶統編（交易資料
   `party_trade_profile.tax_id`，同一家公司的客戶統編不重複）時的 `customer_id`、`customer_name`、
-  `customer_terms`（`{kind, terms_days}`，算到期日）。以統編這個權威鍵查，不比對名稱。
+  `customer_terms`（`{kind, terms_days}`，算到期日）。以統編這個權威鍵查，不比對名稱。折讓另外帶
+  `invoice_posting`：那張發票最近一筆 `invoice.issued` 的入帳狀態（`posted|skipped|failed`；
+  還沒有入帳紀錄時 `missing`，沒有開立事件時 None）。
 """
 
 import uuid
@@ -82,7 +84,30 @@ def extra(db: Session, company_id: uuid.UUID, event: BusinessEventRow) -> dict[s
     invoice_id = _uuid(payload.get("invoice_id"))
     if event.event_type in rules.INVOICE_EVENTS and invoice_id is not None:
         out.update(_invoice_extra(db, company_id, invoice_id))
+        if event.event_type == rules.ALLOWANCE_ISSUED:
+            out["invoice_posting"] = _issued_posting(db, company_id, invoice_id)
     return out
+
+
+_ISSUED_POSTING = text(
+    "SELECT COALESCE(l.status, 'missing') FROM evt_business_event e"
+    " LEFT JOIN acc_posting_log l ON l.event_id = e.id"
+    " WHERE e.company_id = :c AND e.event_type = :t AND e.doc_kind = :k AND e.doc_id = :i"
+    " ORDER BY e.id DESC LIMIT 1"
+)
+
+
+def _issued_posting(db: Session, company_id: uuid.UUID, invoice_id: uuid.UUID) -> str | None:
+    value = db.execute(
+        _ISSUED_POSTING,
+        {
+            "c": company_id,
+            "t": rules.INVOICE_ISSUED,
+            "k": rules.INVOICE_DOC_KIND,
+            "i": invoice_id,
+        },
+    ).scalar()
+    return value if isinstance(value, str) else None
 
 
 _INVOICE = text("SELECT source_kind, buyer_tax_id FROM einvoice WHERE company_id = :c AND id = :i")

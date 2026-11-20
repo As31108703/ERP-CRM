@@ -612,7 +612,7 @@ def _require_manual(inp: RuleInput) -> None:
         raise NotPosted(NOT_MANUAL)
 
 
-def _invoice_customer(inp: RuleInput, number: str | None) -> Party:
+def _invoice_customer(inp: RuleInput, number: str | None, *, refund: bool = False) -> Party:
     """發票買方的客戶（`names.extra` 以買方統編查到的客戶）；找不到時 422
     `invoice_customer_missing`（手動完成時不帶往來對象，由使用者補）。"""
     customer = _uuid(inp.extra.get("customer_id"))
@@ -627,6 +627,11 @@ def _invoice_customer(inp: RuleInput, number: str | None) -> Party:
             "請到客戶資料新增這個統編的客戶後按「重新入帳」，或按「手動完成這張傳票」自己選擇"
             "往來對象"
         )
+    elif refund:
+        message = (
+            f"發票{no}開給消費者（沒有買方統編），系統不知道這筆折讓的錢是怎麼退的。請按「手動完成"
+            "這張傳票」，把應收帳款那一列改成實際退款的科目（例如現金或銀行存款）"
+        )
     else:
         message = (
             f"發票{no}開給消費者（沒有買方統編），系統不知道這筆錢是怎麼收的。請按「手動完成這張"
@@ -638,6 +643,32 @@ def _invoice_customer(inp: RuleInput, number: str | None) -> Party:
 def _invoice_who(inp: RuleInput) -> str:
     name = inp.extra.get("customer_name")
     return name if isinstance(name, str) and name else "買方"
+
+
+INVOICE_NOT_POSTED = "invoice_not_posted"
+ALLOWANCE_INVOICE_SKIPPED = (
+    "原發票沒有傳票（開帳日之前開立，或在發票入帳功能之前開立，金額在期初餘額或當時的帳上），"
+    "折讓不自動入帳；需要時請以調整傳票處理"
+)
+
+
+def _require_invoice_posted(inp: RuleInput, number: str | None) -> None:
+    """折讓只在原發票的開立事件已入帳時入帳：原發票不需要入帳（開帳日之前、功能上線前）時
+    `NotPosted`；原發票還在入帳待處理時 409 `invoice_not_posted`（先處理原發票再重新入帳）。
+    手動完成（partial）時不檢查。"""
+    if is_partial(inp):
+        return
+    status = inp.extra.get("invoice_posting")
+    if status == "posted":
+        return
+    if status in ("skipped", "handled", None):
+        raise NotPosted(ALLOWANCE_INVOICE_SKIPPED)
+    no = f" {number}" if number else ""
+    raise Problem(
+        409,
+        INVOICE_NOT_POSTED,
+        f"原發票{no}還沒有傳票（在入帳待處理），請先處理原發票，再按「重新入帳」",
+    )
 
 
 def manual_invoice(inp: RuleInput) -> RuleOutput:
@@ -672,10 +703,11 @@ def manual_allowance(inp: RuleInput) -> RuleOutput:
     """手動開立的發票開出折讓：借銷貨折讓未稅額、銷項稅額，貸應收帳款（與那張發票的應收沖帳）。"""
     _require_manual(inp)
     p = inp.payload
+    number = _text(p.get("invoice_number"))
+    _require_invoice_posted(inp, number)
     net = _key(inp, p, "amount", "折讓金額")
     tax = _key(inp, p, "tax_amount", "折讓稅額")
-    number = _text(p.get("invoice_number"))
-    customer = _invoice_customer(inp, number)
+    customer = _invoice_customer(inp, number, refund=True)
     out = _Lines(inp)
     out.dr("sales_allowance", net)
     out.dr("output_vat", tax, invoice_no=number)

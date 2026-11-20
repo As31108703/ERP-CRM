@@ -18,6 +18,8 @@
 - 自動入帳的事件讀取方 `accounting.posting`（`posting.consumer.handle`，`with_settings=True`）：
   子專案 2 的業務事件 → 自動傳票（週期工作 `events.consume:accounting.posting`）。
 - 模組 `accounting` 的 ModuleSpec 在 `erp.modules` 登錄（與其他正式版模組相同）。
+- 開帳日變更的掛鉤（`erp.common.settings.register_opening_changed`）：開帳日之前入帳失敗的事件
+  改為不需要入帳（`posting.engine.skip_before_opening`）。
 - 建立公司之後才啟用會計（`company.hooks.register_enable`，SP6 使用者決定 (c)）：
   - **規則**：會計從公司唯一的開帳日（`erp_company_setting.opening_date`，同時是庫存、成本與搬遷
     精靈的開帳日）開始記帳。開帳日以來的業務事件全部經同一個入帳讀取方補上傳票（記在單據當天，
@@ -43,11 +45,12 @@ from src.modules.erp.accounting.coa import bootstrap
 from src.modules.erp.accounting.coa import service as coa_service
 from src.modules.erp.accounting.opening import service as opening_service
 from src.modules.erp.accounting.posting import consumer as posting_consumer
+from src.modules.erp.accounting.posting import engine as posting_engine
 from src.modules.erp.accounting.voucher import balance as _balance  # noqa: F401  (登記掛鉤)
 from src.modules.erp.accounting.voucher import periods
 from src.modules.erp.accounting.voucher.messages import slash_date
 from src.modules.erp.common import docs
-from src.modules.erp.common.settings import opening_date
+from src.modules.erp.common.settings import opening_date, register_opening_changed
 from src.modules.erp.costing import hooks as costing_hooks
 from src.modules.erp.inventory import opening as inventory_opening
 from src.modules.migration import state as migration_state
@@ -141,6 +144,8 @@ costing_hooks.set_locked_contact(api.reopen_contact)
 costing_hooks.set_conversion_costs(api.conversion_costs)
 # 開帳傳票已過帳或選了「沒有期初餘額」時，庫存期初開帳單不能過帳或作廢（庫存不 import 會計）
 inventory_opening.register_value_guard(opening_service.guard_inventory_opening)
+# 開帳日改晚：開帳日之前入帳失敗的事件改為不需要入帳（由期初餘額涵蓋，不擋月結）
+register_opening_changed(lambda ctx, day: posting_engine.skip_before_opening(ctx, day))
 events.register_consumer(posting_consumer.NAME, posting_consumer.handle, with_settings=True)
 
 if not coa_service.ledger_registered():

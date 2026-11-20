@@ -77,6 +77,8 @@ def test_catalog_from_module_specs(boss: AccUser, erp_app: TestClient):
         None,
     )
     assert "開帳日" in accounting["notice"] and "補上傳票" in accounting["notice"]
+    assert accounting["confirm"] == "啟用後不能關閉，確定要啟用嗎？"
+    assert items["settlement_inbox"]["confirm"] is None
     assert accounting["next"] is None
     # 相依：撥款報表要先有會計；電子發票只要銷售（已啟用）
     assert items["settlement_inbox"]["can_enable"] is False
@@ -112,6 +114,25 @@ def test_enable_accounting_backfills_events_since_opening(boss: AccUser, erp_app
         doc=("sal_order", order, "SO-202610-0001"),
         occurred_on=date(2026, 10, 15),
     )
+    # 開帳日之前的事件（例如不受單據日期檢查的資料）：補傳票時記為不需要入帳
+    early = emit_test_event(
+        boss.engine,
+        settings,
+        boss.company_id,
+        "sales.deposit_invoiced",
+        {
+            "order_id": order,
+            "customer_id": customer,
+            "request_id": 2,
+            "invoice_no": "AB12345670",
+            "invoice_date": "2026-09-20",
+            "net": 100,
+            "tax": 5,
+            "total": 105,
+        },
+        doc=("sal_order", order, "SO-202610-0001"),
+        occurred_on=date(2026, 9, 20),
+    )
     consume_all(boss.engine, settings)
     assert posting_logs(boss.engine) == []
     assert _rows(boss.engine, "SELECT * FROM acc_company_setting") == []
@@ -132,10 +153,16 @@ def test_enable_accounting_backfills_events_since_opening(boss: AccUser, erp_app
     assert "accounting" not in audit["changes"]["modules"]["from"]
 
     # 補傳票：背景工作把游標退回，讀取方從頭再讀，記在單據當天
+    # 補傳票的工作執行前，讀取方對這家公司暫停（不會先處理啟用之後的新事件）
+    consume_all(boss.engine, settings)
+    assert posting_logs(boss.engine) == []
     assert run_due_once(boss.engine, settings, kind=posting_consumer.BACKFILL) == 1
     consume_all(boss.engine, settings)
     [log] = posting_logs(boss.engine, event_id)
     assert log["status"] == "posted", log
+    [skipped] = posting_logs(boss.engine, early)
+    assert (skipped["status"], skipped["voucher_id"]) == ("skipped", None)
+    assert skipped["message"] == "開帳日之前的交易由期初餘額涵蓋，不需要入帳"
     voucher = boss.voucher(str(log["voucher_id"]))
     assert voucher["voucher_date"] == "2026-10-15"
     # 再處理一次不會重複入帳
