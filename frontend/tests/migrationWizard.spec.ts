@@ -113,6 +113,9 @@ describe("migration wizard", () => {
       }),
     );
     const { wrapper } = await mountApp(PAGE);
+    // 還沒定過開帳日：清單說明還沒設定，並附上目前存著的日期
+    expect(wrapper.get("[data-testid=mig-step-opening-date]").text()).toContain("還沒設定（目前 2026/12/1）");
+    expect(wrapper.find("[data-testid=mig-step-opening-date] .signal--ok").exists()).toBe(false);
     expect(wrapper.get("[data-testid=mig-opening]").text()).toContain("開帳日當天起的交易在新系統做");
     expect((wrapper.get("[data-testid=mig-opening-input]").element as HTMLInputElement).value).toBe("2027-01-01");
     await wrapper.get("[data-testid=mig-opening-save]").trigger("click");
