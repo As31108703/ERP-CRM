@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { expect, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import {
+  horizontalOverflow,
   apiGet,
   chartOfAccounts,
   confirmedOrder,
@@ -294,7 +295,7 @@ test("launch › mobile preflight", async ({ browser }, info) => {
     await expect(wizard.getByTestId("import-review")).toBeVisible();
     await expect(wizard.getByTestId("import-problem-3")).toContainText("和第 2 列重複");
     // 390px 寬：預檢結果改成卡片，整頁不左右捲動
-    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    const overflow = await horizontalOverflow(page);
     expect(overflow).toBeLessThanOrEqual(0);
   } finally {
     await owner.context.close();

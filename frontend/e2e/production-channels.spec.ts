@@ -1,5 +1,6 @@
 import { expect, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import {
+  horizontalOverflow,
   apiGet,
   channelFixture,
   channelOrders,
@@ -340,7 +341,7 @@ test("channels › hct tracking file and scan on mobile", async ({ request }) =>
   await page.getByTestId("scan-tracking").fill("6800000002");
   await page.getByTestId("scan-tracking").press("Enter");
   await expect(page.getByTestId("scan-ok")).toBeVisible({ timeout: 30_000 });
-  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  const overflow = await horizontalOverflow(page);
   expect(overflow).toBeLessThanOrEqual(0);
   await expect.poll(async () => (await channelOrder(ids[1])).status, { timeout: 60_000 }).toBe("shipped");
   await page.setViewportSize({ width: 1280, height: 720 });

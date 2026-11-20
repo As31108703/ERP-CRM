@@ -285,6 +285,21 @@ export async function acceptPendingLegal(api: ProdApi): Promise<void> {
   }
 }
 
+/**
+ * 畫面左右可以捲動的距離（px）：同時量整頁（`documentElement`）與主區 `#main`，取較大值。
+ * 外殼的主區自己捲動（`overflow-y: auto` 讓 `overflow-x` 也變成 `auto`），內容太寬時是 `#main`
+ * 左右捲動、整頁的寬度不變，只量整頁會漏掉。
+ */
+export async function horizontalOverflow(page: Page): Promise<number> {
+  return page.evaluate(() => {
+    const doc = document.documentElement;
+    const main = document.getElementById("main");
+    const pageOverflow = doc.scrollWidth - doc.clientWidth;
+    const mainOverflow = main ? main.scrollWidth - main.clientWidth : 0;
+    return Math.max(pageOverflow, mainOverflow);
+  });
+}
+
 /** 以介面登入。 */
 export async function uiLogin(page: Page, account: Account): Promise<void> {
   await page.goto("/#/login");

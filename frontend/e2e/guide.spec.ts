@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
+import { horizontalOverflow } from "./production";
 import { buildWorkspace, skipGuide } from "./workspace";
 
 /**
@@ -188,7 +189,7 @@ test("guided home and guide bar on a 390px phone", async ({ page }, testInfo) =>
   const box = (await bar.boundingBox())!;
   expect(box.x).toBeGreaterThanOrEqual(0);
   expect(box.x + box.width).toBeLessThanOrEqual(390);
-  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  const overflow = await horizontalOverflow(page);
   expect(overflow).toBeLessThanOrEqual(0);
   await page.getByTestId("guide-toggle").click();
   await expect(page.getByTestId("guide-body")).toBeVisible();
