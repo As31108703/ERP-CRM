@@ -119,6 +119,8 @@ describe("billing page", () => {
     // 導覽列有「方案與帳單」與「支援授權」（雲端版的老闆）
     expect(wrapper.find("[data-testid=billing-nav]").exists()).toBe(true);
     expect(wrapper.find("[data-testid=support-nav]").exists()).toBe(true);
+    // 匯出包在方案與帳單裡，不另列
+    expect(wrapper.find("[data-testid=export-nav]").exists()).toBe(false);
   });
 
   it("choose plan sends cycle and seats", async () => {
@@ -276,6 +278,8 @@ describe("billing page", () => {
     stub({ "/api/v1/workspace/view": ownerView([]), "/api/v1/billing": () => json(404, { error: { code: "not_found", message: "找不到資源" } }), "/api/v1/billing/bills": () => json(404, { error: { code: "not_found", message: "找不到資源" } }) });
     const { wrapper } = await mountApp(PAGE);
     expect(wrapper.find("[data-testid=billing-nav]").exists()).toBe(false);
+    // 沒有方案與帳單的入口時，導覽列另列完整資料匯出包
+    expect(wrapper.get("[data-testid=export-nav]").attributes("href")).toBe("/company/export");
     // 直接打開網址：說明尚未開放，匯出包照常可用
     expect(wrapper.get("[data-testid=billing-not-open]").text()).toBe("方案與帳單尚未開放。");
     expect(wrapper.find("[data-testid=billing-load-error]").exists()).toBe(false);

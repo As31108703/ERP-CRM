@@ -59,8 +59,10 @@ const productionGroups = computed<NavGroup[]>(() => {
     if (perms.has("audit:read")) items.push({ key: "audit", label: "操作紀錄", to: "/company/audit", icon: "audit", testid: "audit-nav" });
     // SP6：方案與帳單（含完整資料匯出包）與支援授權只在雲端版；自架版的匯出包另有一頁
     // 方案與帳單只在訂閱已啟用時出現（後端的 nav_features 含 billing，雲端版設定了營運公司）
-    if (auth.isCloud && perms.has("billing:manage") && (view.nav_features ?? []).includes("billing")) items.push({ key: "billing", label: "方案與帳單", to: "/company/billing", icon: "wallets", testid: "billing-nav" });
-    if (!auth.isCloud && perms.has("company:export")) items.push({ key: "export", label: "完整資料匯出包", to: "/company/export", icon: "reports", testid: "export-nav" });
+    // 完整資料匯出包放在方案與帳單裡；沒有方案與帳單的入口（自架版，或雲端版還沒開放訂閱）時另列一項
+    const billingNav = auth.isCloud && perms.has("billing:manage") && (view.nav_features ?? []).includes("billing");
+    if (billingNav) items.push({ key: "billing", label: "方案與帳單", to: "/company/billing", icon: "wallets", testid: "billing-nav" });
+    if (!billingNav && perms.has("company:export")) items.push({ key: "export", label: "完整資料匯出包", to: "/company/export", icon: "reports", testid: "export-nav" });
     if (auth.isCloud && perms.has("support:grant")) items.push({ key: "support", label: "支援授權", to: "/company/support", icon: "members", testid: "support-nav" });
     // SP6 Task 22：系統授權（自架版、老闆）與個資請求（老闆與會計）
     if (auth.deployment === "self_hosted" && perms.has("license:manage")) items.push({ key: "license", label: "系統授權", to: "/company/license", icon: "settings", testid: "license-nav" });
