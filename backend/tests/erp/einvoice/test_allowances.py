@@ -332,3 +332,38 @@ def test_auto_allowance_void_warning(einv_owner: EinvUser):
         "庫存與銷貨不會自動調整（退回單仍然有效）；需要調整時請另外處理退回單"
     )
     assert manual["source_kind"] == "manual" and manual["void_warning"] is None
+
+
+def test_auto_allowance_void_requires_acknowledge(einv_owner: EinvUser):
+    """作廢系統自動開立的折讓要帶 `acknowledge_warning: true`；沒帶 409 `allowance_void_warning`，
+    訊息與 `detail.warning` 是明細上的同一句提醒。使用者自己開的折讓不需要。"""
+    o = einv_owner
+    o.ready_einvoice()
+    shipment, rid = o.sell_qty(10500, "10")
+    o.run_jobs()
+    inv = o.invoice_of(rid)
+    o.return_shipment(shipment, "3")
+    o.run_jobs()
+    res = o.manual_allowance(inv["id"], 100)
+    assert res.status_code == 200, res.text
+    manual_id = res.json()["result"]
+    o.run_jobs()
+    detail = o.ok(o.get(f"/api/v1/einvoice/invoices/{inv['id']}"))
+    auto = next(a for a in detail["allowances"] if a["source_kind"] == "sales_return")
+    warning = auto["void_warning"]
+    assert warning
+
+    res = o.void_allowance(auto["id"])
+    assert error(res) == (409, "allowance_void_warning")
+    body = res.json()["error"]
+    assert body["message"] == warning and body["detail"] == {"warning": warning}
+    assert o.allowance_row(auto["id"])["status"] == "issued"
+    version = o.allowance_row(auto["id"])["row_version"]
+    bad = o.einv_post(
+        f"/allowances/{auto['id']}/void", version, {"reason": "x", "acknowledge_warning": "yes"}
+    )
+    assert error(bad) == (422, "payload_invalid")
+    assert o.void_allowance(auto["id"], acknowledge=True).status_code == 200
+    assert o.allowance_row(auto["id"])["status"] == "void_pending"
+    # 手動開的折讓：不帶也可以
+    assert o.void_allowance(manual_id).status_code == 200

@@ -24,7 +24,8 @@
     `source_label` 與退回單號 `source_doc_no`；有統編的發票被退回自動作廢時 `warnings` 加
     `{code: "b2b_contact_buyer", label}`（手動作廢不加，Task 13）。
   - 折讓的 `void_warning`：系統依銷貨退回自動開立的折讓（紀錄帶調整請求 `request_id`）作廢前要
-    看到的提醒（作廢折讓不會調整庫存與銷貨，SP6 使用者決定）；使用者自己開的折讓是 None。
+    看到的提醒（作廢折讓不會調整庫存與銷貨，SP6 使用者決定，`allowances.void_warning`）；
+    使用者自己開的折讓是 None。作廢這種折讓要帶 `acknowledge_warning: true`。
   - 折讓的 `actions`：`void`（作廢折讓）、`resolve_issue`（送出沒有確定結果，等人確認是否已
     開立）、`resolve_void`（作廢沒有確定結果，等人確認是否已作廢）、`retry_void`（作廢工作已
     停止重試，`allowances.retry_void`）。
@@ -109,10 +110,6 @@ MSG_VOID = "這張發票會作廢，作廢後不能復原"
 MSG_VOID_B2B = "這張發票會作廢，作廢後不能復原。作廢 B2B 發票前，請先聯絡買方取回或確認作廢"
 MSG_CANCEL = "這張發票會註銷，系統會用更正後的資料重開一張新號碼的發票"
 MSG_FULLY_ALLOWED = "這張發票已經全額折讓，沒有可以作廢或折讓的金額"
-MSG_AUTO_ALLOWANCE_VOID = (
-    "這張折讓單是系統依{doc}自動開立的。作廢折讓單只會作廢電子發票上的折讓，"
-    "庫存與銷貨不會自動調整（退回單仍然有效）；需要調整時請另外處理退回單"
-)
 MSG_REFRESH = "撥款資料已經更新，這張彙總發票草稿可以依最新確認的撥款資料更新"
 MSG_MOBILE_FORMAT = "手機條碼是 8 碼、以 / 開頭"
 MSG_LOVE_FORMAT = "捐贈碼是 3 到 7 位數字"
@@ -433,22 +430,6 @@ def _refreshable(ctx: CommandContext, inv: EinvoiceRow) -> bool:
     return drafts.refreshable(ctx, inv)
 
 
-def _request_doc_no(db: Session, request_id: int) -> str | None:
-    """調整請求（銷貨退回）的來源單號。"""
-    from src.modules.erp.invoice_requests import InvoiceRequestRow
-
-    request = db.get(InvoiceRequestRow, request_id)
-    return request.source_doc_no if request is not None else None
-
-
-def _allowance_void_warning(db: Session, row: EinvoiceAllowanceRow) -> str | None:
-    """自動開立的折讓（由銷貨退回的調整請求產生）作廢前的提醒；手動開的回 None。"""
-    if row.request_id is None:
-        return None
-    doc_no = _request_doc_no(db, row.request_id)
-    return MSG_AUTO_ALLOWANCE_VOID.format(doc=f"銷貨退回 {doc_no} " if doc_no else "銷貨退回")
-
-
 def _allowance_out(ctx: CommandContext, row: EinvoiceAllowanceRow) -> dict[str, Any]:
     may = routes.may_run
     return {
@@ -467,7 +448,7 @@ def _allowance_out(ctx: CommandContext, row: EinvoiceAllowanceRow) -> dict[str, 
         "status_label": api.STATUS_LABELS.get(row.status, row.status),
         "last_error": _error(row.last_error_code, row.last_error_message),
         "row_version": row.row_version,
-        "void_warning": _allowance_void_warning(ctx.db, row),
+        "void_warning": allowances.void_warning(ctx.db, row),
         "actions": {
             "void": may(ctx, "einvoice.allowance.void")
             and row.status in ISSUED_STATUSES
@@ -485,7 +466,7 @@ def _void_source(db: Session, row: EinvoiceVoidRow) -> tuple[str, str | None]:
     回（來源, 退回單號）。"""
     if row.request_id is None:
         return VOID_SOURCE_MANUAL, None
-    return VOID_SOURCE_RETURN, _request_doc_no(db, row.request_id)
+    return VOID_SOURCE_RETURN, allowances.request_doc_no(db, row.request_id)
 
 
 def _void_out(db: Session, row: EinvoiceVoidRow) -> dict[str, Any]:

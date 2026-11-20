@@ -14,7 +14,7 @@ from typing import Any, get_args
 
 from src.modules.channels.adapters.cvs import CVS_LABELS
 from src.modules.channels.unified import Carrier
-from src.modules.logistics.entity import STATUS_LABELS, ConsignmentRow
+from src.modules.logistics.entity import HOME_DELIVERED_LABEL, STATUS_LABELS, ConsignmentRow
 
 CARRIERS: tuple[str, ...] = get_args(Carrier)
 
@@ -92,6 +92,13 @@ def _store(c: ConsignmentRow) -> str | None:
     return text or None
 
 
+def status_label(status: str, service: str | None) -> str:
+    """託運單狀態的白話：送達時宅配是「已送達」、超商是「已取貨」（依託運單自己的服務種類）。"""
+    if status == "delivered" and service == "home":
+        return HOME_DELIVERED_LABEL
+    return STATUS_LABELS.get(status, status)
+
+
 def consignment_label(c: ConsignmentRow) -> str:
     """託運單目前狀態的一句話。"""
     carrier = carrier_label(c.carrier)
@@ -103,7 +110,9 @@ def consignment_label(c: ConsignmentRow) -> str:
     if status == "in_transit":
         return f"已出貨（{ref}）"
     if status == "delivered":
-        return f"已取貨（{store}）" if store and c.service != "home" else f"已取貨（{ref}）"
+        if c.service == "home":
+            return f"已送達（{ref}）"
+        return f"已取貨（{store}）" if store else f"已取貨（{ref}）"
     if status == "created":
         return f"已建立寄件單（{ref}）"
     if status == "returning":

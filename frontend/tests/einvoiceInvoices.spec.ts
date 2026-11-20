@@ -520,7 +520,7 @@ describe("einvoice invoices", () => {
     await settle();
     const calls = callsTo(fetchMock, `${API}/allowances/${AUTO}/void`);
     expect(calls).toHaveLength(1);
-    expect(bodyOf(calls[0])).toEqual({ reason: "折讓開錯" });
+    expect(bodyOf(calls[0])).toEqual({ reason: "折讓開錯", acknowledge_warning: true });
     expect(header(calls[0], "If-Match-Record")).toBe("4");
   });
 
