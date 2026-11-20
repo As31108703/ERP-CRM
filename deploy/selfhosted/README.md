@@ -8,7 +8,7 @@
 | `db-self` | PostgreSQL 16，資料在 `./data/selfhosted/postgres`，不對主機開放連接埠 |
 | `backend-self` | 後端（`APP__MODE=production`、`APP__DEPLOYMENT=self_hosted`） |
 | `worker-self` | 背景工作程序（排程、電子發票、通路同步） |
-| `frontend-self` | 網頁，預設 `http://localhost:18082`（`FRONTEND_SELF_PORT`） |
+| `frontend-self` | 網頁，預設只綁本機 `http://127.0.0.1:18082`（`FRONTEND_SELF_BIND`、`FRONTEND_SELF_PORT`） |
 
 這份 compose 有自己的專案名稱（`erpcrm-selfhosted`）、資料庫、網路與資料目錄，可以和模擬模式、
 雲端正式模式的 compose 並存，不共用也不刪除任何資料庫。
@@ -47,11 +47,30 @@ docker compose -f docker-compose.selfhosted.yaml up -d
 這份 compose 沒有設定 `restart`：要開機自動啟動，請在主機上以 systemd 或排程執行
 `docker compose -f docker-compose.selfhosted.yaml up -d`。
 
-## 3. 對外連線（TLS）
+## 3. 對外連線（TLS）與用戶端 IP
 
-`frontend-self` 只提供 http。對外開放時請在前面加上 TLS 反向代理，例如
-`deploy/selfhosted/Caddyfile.example`（Caddy 會自動申請憑證），並把 `FRONTEND_SELF_PORT` 設成
-`127.0.0.1:18082`，讓外部只能經由反向代理連線。
+`frontend-self` 只提供 http，預設只綁本機（`127.0.0.1:18082`）。對外開放時請在前面加上 TLS 反向代理，
+例如 `deploy/selfhosted/Caddyfile.example`（Caddy 會自動申請憑證）。
+
+**`SELF_TRUSTED_PROXIES`：可信任的前一層代理。** 用戶端 IP 會用在登入節流（每個 IP 每分鐘的上限、
+失敗後的等待）與稽核紀錄，必須是使用者真正的 IP。前面有反向代理時，`frontend-self` 收到的連線
+來源是代理，不是使用者；把代理連進來的位址列在 `SELF_TRUSTED_PROXIES`（IP 或網段，逗號分隔），
+nginx 才會採用它送來的 `X-Forwarded-For`、`X-Forwarded-Proto`、`X-Forwarded-Host`：
+
+| 反向代理的位置 | `SELF_TRUSTED_PROXIES` |
+|---|---|
+| 同一台主機上的 Caddy（連到 `127.0.0.1:18082`） | `172.31.182.1`（這個 compose 網路的閘道；改過 `SELF_SUBNET` 時是新網段的 `.1`） |
+| 另一台主機上的代理 | 那台主機的 IP |
+| 沒有反向代理（區域網路直接連線） | 空白（預設） |
+
+- 預設空白＝不信任任何一層：這些標頭一律不採用，用戶端就是連線來源。
+- 不能設成 `*` 或 `0.0.0.0/0`（任何人都能偽造 IP），格式不對時 `frontend-self` 不會啟動。
+- 沒有設定而前面有代理時，所有使用者看起來都是同一個 IP：一個人輸錯密碼太多次，全公司都要等。
+- 要讓區域網路直接連線（不經過代理）時，設 `FRONTEND_SELF_BIND=0.0.0.0`。
+- 這個 compose 網路是 `172.31.182.0/24`、前端固定在 `172.31.182.10`；和主機上其他 docker 網路衝突時，
+  一起改 `SELF_SUBNET` 與 `SELF_FRONTEND_IP`。
+
+雲端正式模式（`docker-compose.production.yaml`）前面也有代理時，同樣設定 `PROD_TRUSTED_PROXIES`。
 
 ## 4. 升級
 
@@ -87,12 +106,17 @@ docker compose -f docker-compose.selfhosted.yaml up -d
 ```sh
 docker compose -f docker-compose.selfhosted.yaml stop backend-self worker-self
 docker compose -f docker-compose.selfhosted.yaml exec db-self \
-    pg_restore --clean --if-exists --create -U erpcrm -d postgres /backups/<備份檔名>
+    pg_restore --clean --if-exists --create --exit-on-error -U erpcrm -d postgres /backups/<備份檔名>
 docker compose -f docker-compose.selfhosted.yaml run --rm backend-self python -m src.cli upgrade --mark-restored
 ```
 
 `--create` 會先刪除再重建 `erpcrm_self`，還原成升級前的狀態（升級時新增的資料表不在備份裡，
-只用 `--clean` 會留下它們，下一次升級會失敗）。還原之後請先換回舊版本的映像再啟動，並把升級時
+只用 `--clean` 會留下它們，下一次升級會失敗）。`--exit-on-error`：還有程式連著資料庫而刪不掉時
+立刻停止，不會在升級後的資料庫上做一半的還原；請確認後端與背景工作程序都已停止再重試。
+`--mark-restored` 會確認資料庫已經回到升級前的版本，還原沒有完成時拒絕標記。
+
+資料庫更新在建立升級紀錄表之前就失敗時（例如第一次升級到這一版），不會留下升級紀錄；這時資料庫
+還有尚未套用的更新，系統同樣不會啟動，用同樣的方式還原即可。還原之後請先換回舊版本的映像再啟動，並把升級時
 印出的訊息與診斷包交給我們。
 
 ## 6. 其他命令

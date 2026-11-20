@@ -1,8 +1,12 @@
 """已發行的 migration 不可修改（子專案 6 Task 16）。
 
 用法（在 repo 根目錄）：
-    python scripts/release_migrations.py check  [--dir backend/migrations]
+    python scripts/release_migrations.py check  [--dir backend/migrations] [--repo .]
     python scripts/release_migrations.py freeze [--dir backend/migrations] [--until VERSION]
+
+`RELEASED.sha256` 本身的雜湊也釘在 `backend/tests/launch/test_migrations_frozen.py`：發行時
+`freeze` 之後要一併（刻意地）更新那個值，改清單卻沒改測試就會失敗。這個檢查目前只在後端測試裡
+執行，上線檢查表（Task 24）另列一步 `check`。
 
 - `check`：
   1. `RELEASED.sha256`（與 migration 同目錄，格式同 `sha256sum`：「雜湊  檔名」）列出的每個檔案
@@ -70,34 +74,42 @@ def migrations(directory: Path) -> dict[str, int]:
     return out
 
 
-def _git(*args: str) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(["git", "-C", str(REPO), *args], capture_output=True, check=False)
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, check=False)
 
 
-def tagged_files() -> dict[str, dict[str, bytes]]:
-    """每個 `v*` tag → {migration 檔名: 內容}；不是 git repo 或沒有 git 時是空的。"""
+def git_blob_sha(data: bytes) -> str:
+    """與 `git hash-object` 相同的 blob 雜湊（不必讀出 tag 裡的內容就能比對）。"""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def tagged_files(repo: Path = REPO) -> dict[str, dict[str, str]]:
+    """每個 `v*` tag → {migration 檔名: git blob 雜湊}；不是 git repo 或沒有 git 時是空的。
+
+    每個 tag 只執行一次 `git ls-tree`（不逐檔讀出內容）。"""
     try:
-        listed = _git("tag", "--list", "v*")
+        listed = _git(repo, "tag", "--list", "v*")
     except OSError:
         return {}
     if listed.returncode != 0:
         return {}
-    out: dict[str, dict[str, bytes]] = {}
+    out: dict[str, dict[str, str]] = {}
     for tag in listed.stdout.decode().split():
-        tree = _git("ls-tree", "--name-only", f"{tag}:{TAG_PREFIX}")
+        tree = _git(repo, "ls-tree", "-r", tag, "--", TAG_PREFIX)
         if tree.returncode != 0:
             continue
-        files: dict[str, bytes] = {}
-        for name in tree.stdout.decode().split():
-            if _MIGRATION_RE.match(name):
-                blob = _git("show", f"{tag}:{TAG_PREFIX}{name}")
-                if blob.returncode == 0:
-                    files[name] = blob.stdout
+        files: dict[str, str] = {}
+        for line in tree.stdout.decode().splitlines():
+            meta, _tab, path = line.partition("\t")
+            parts = meta.split()
+            name = path.removeprefix(TAG_PREFIX)
+            if len(parts) == 3 and parts[1] == "blob" and _MIGRATION_RE.match(name):
+                files[name] = parts[2]
         out[tag] = files
     return out
 
 
-def problems(directory: Path) -> list[str]:
+def problems(directory: Path, repo: Path = REPO) -> list[str]:
     """不符合的項目（每項含檔名）；全部通過時是空的。"""
     found: list[str] = []
     for name, digest in sorted(read_manifest(directory).items()):
@@ -106,18 +118,18 @@ def problems(directory: Path) -> list[str]:
             found.append(f"{name}：已發行的 migration 被刪除")
         elif sha256(path.read_bytes()) != digest:
             found.append(f"{name}：已發行的 migration 內容被修改")
-    for tag, files in sorted(tagged_files().items()):
-        for name, content in sorted(files.items()):
+    for tag, files in sorted(tagged_files(repo).items()):
+        for name, blob in sorted(files.items()):
             path = directory / name
             if not path.exists():
                 found.append(f"{name}：發行版 {tag} 裡的 migration 被刪除")
-            elif path.read_bytes() != content:
+            elif git_blob_sha(path.read_bytes()) != blob:
                 found.append(f"{name}：與發行版 {tag} 裡的內容不同")
     return found
 
 
-def check(directory: Path) -> int:
-    found = problems(directory)
+def check(directory: Path, repo: Path = REPO) -> int:
+    found = problems(directory, repo)
     for line in found:
         print(line)
     if found:
@@ -127,8 +139,8 @@ def check(directory: Path) -> int:
     return 0
 
 
-def freeze(directory: Path, until: int | None) -> int:
-    found = problems(directory)
+def freeze(directory: Path, until: int | None, repo: Path = REPO) -> int:
+    found = problems(directory, repo)
     if found:
         for line in found:
             print(line)
@@ -151,10 +163,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("command", choices=("check", "freeze"))
     parser.add_argument("--dir", type=Path, default=DEFAULT_DIR, help="migration 目錄")
     parser.add_argument("--until", type=int, default=None, help="freeze 只加到這個版本號")
+    parser.add_argument(
+        "--repo", type=Path, default=REPO, help="比對 v* tag 的 git repo（預設本 repo）"
+    )
     args = parser.parse_args(argv)
     if args.command == "check":
-        return check(args.dir)
-    return freeze(args.dir, args.until)
+        return check(args.dir, args.repo)
+    return freeze(args.dir, args.until, args.repo)
 
 
 if __name__ == "__main__":

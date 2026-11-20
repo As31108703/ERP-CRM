@@ -53,6 +53,11 @@ RUN if [ "${DEV_IMAGE}" = "1" ]; then touch /workdir/.dev-image; fi
 # 不改寫原始碼）。沒有指定時是 dev，不比對期限
 ARG RELEASE=dev
 ARG RELEASE_DATE=
+# 發行日期打錯時建置失敗（否則升級時無法比對授權的可升級期限）
+RUN if [ -n "${RELEASE_DATE}" ]; then \
+        python -c "import datetime, sys; datetime.date.fromisoformat(sys.argv[1])" "${RELEASE_DATE}" \
+        || { echo "RELEASE_DATE 必須是 YYYY-MM-DD" >&2; exit 1; }; \
+    fi
 ENV ERPCRM_RELEASE=${RELEASE} \
     ERPCRM_RELEASE_DATE=${RELEASE_DATE}
 

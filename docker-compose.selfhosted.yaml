@@ -12,13 +12,17 @@
 #     docker compose -f docker-compose.selfhosted.yaml run --rm backend-self python -m src.cli upgrade
 #   （先備份到 ./data/selfhosted/backups、確認備份可讀，再套用並驗證）
 # - worker-self：背景工作程序（同一個映像，同樣經過 entrypoint 的檢查）
-# - frontend-self：網頁，連接埠 FRONTEND_SELF_PORT（預設 18082）；對外請在前面加 TLS 反向代理
-#   （deploy/selfhosted/Caddyfile.example）
+# - frontend-self：網頁，預設只綁本機 127.0.0.1:18082（FRONTEND_SELF_BIND、FRONTEND_SELF_PORT）；
+#   對外請在前面加 TLS 反向代理（deploy/selfhosted/Caddyfile.example），並把那一層的位址設在
+#   SELF_TRUSTED_PROXIES（同一台主機上的 Caddy 是這個網路的閘道 172.31.182.1），用戶端 IP、
+#   https 與網址才會正確傳到後端
 #
 # 必要的設定（放在這個目錄的 .env 或環境變數，不要寫進這個檔案）：
 # - SELF_SECRET_KEY：至少 32 字元的隨機字串（沒有設定時後端拒絕啟動）
 # - SELF_DB_PASSWORD：db-self 的資料庫密碼（第一次啟動時設定，之後不要改）
-# 選用：SELF_PUBLIC_URL（對外網址，預設 http://localhost:18082）、FRONTEND_SELF_PORT、
+# 選用：SELF_PUBLIC_URL（對外網址，預設 http://localhost:18082）、FRONTEND_SELF_BIND、
+# FRONTEND_SELF_PORT、SELF_TRUSTED_PROXIES（可信任的前一層代理，預設不信任任何一層）、
+# SELF_SUBNET／SELF_FRONTEND_IP（與其他 docker 網路衝突時一起改）、
 # SELF_RELEASE／SELF_RELEASE_DATE（建置參數，發行時由我們填入）
 #
 # 這份檔案不設定 restart：開機自動啟動請依主機的方式另外設定（README）。
@@ -58,9 +62,12 @@ x-self-volumes: &self-volumes
   - ./data/selfhosted/license:/license:ro
 
 x-self-network: &self-network
-  # 前端（反向代理）使用固定 IP，後端只信任它送來的 X-Forwarded-For；
-  # 與其他 docker 網路衝突時，這裡與 backend-self、frontend-self 的位址一起改
-  subnet: 172.31.182.0/24
+  # 與其他 docker 網路衝突時改 SELF_SUBNET，SELF_FRONTEND_IP 要在這個網段內
+  subnet: ${SELF_SUBNET:-172.31.182.0/24}
+
+# 前端（nginx）的固定 IP：後端只信任它送來的 X-Forwarded-For（uvicorn 只信任這一層）；
+# 前面再有一層代理時，由 nginx 依 SELF_TRUSTED_PROXIES 判斷用戶端
+x-self-frontend-ip: &self-frontend-ip ${SELF_FRONTEND_IP:-172.31.182.10}
 
 services:
   db-self:
@@ -96,7 +103,7 @@ services:
       - "8000"
       - --proxy-headers
       - --forwarded-allow-ips
-      - 172.31.182.10
+      - *self-frontend-ip
     healthcheck:
       test:
         - CMD
@@ -133,13 +140,17 @@ services:
   frontend-self:
     build:
       context: ./frontend
+    environment:
+      # 可信任的前一層代理（IP 或網段，逗號分隔；預設空白＝不信任任何一層，不能用 *）
+      TRUSTED_PROXIES: ${SELF_TRUSTED_PROXIES:-}
     depends_on:
       - backend-self
     networks:
       self:
-        ipv4_address: 172.31.182.10
+        ipv4_address: *self-frontend-ip
     ports:
-      - ${FRONTEND_SELF_PORT:-18082}:80
+      # 預設只綁本機（純 http）；要讓區域網路直接連線時設 FRONTEND_SELF_BIND=0.0.0.0
+      - ${FRONTEND_SELF_BIND:-127.0.0.1}:${FRONTEND_SELF_PORT:-18082}:80
 
 networks:
   self:

@@ -21,6 +21,7 @@ python -m src.cli upgrade --mark-restored」，結束碼 1；最後一筆紀錄�
 
 import json
 import re
+import shlex
 import shutil
 from collections.abc import Callable
 from datetime import date, datetime
@@ -59,9 +60,13 @@ _INSERT_LOG = text(
     "backup_file, status, checks, message) VALUES (:started, :finished, :from_v, :to_v, "
     ":release, :backup, :status, CAST(:checks AS jsonb), :message)"
 )
-_MARK = text(
-    "UPDATE app_upgrade_log SET status = 'restored' "
-    "WHERE id = (SELECT max(id) FROM app_upgrade_log) AND status = 'failed' RETURNING id"
+_LAST_ROW = text(
+    "SELECT id, status, from_version, backup_file FROM app_upgrade_log ORDER BY id DESC LIMIT 1"
+)
+_MARK = text("UPDATE app_upgrade_log SET status = 'restored' WHERE id = :id AND status = 'failed'")
+# public schema 裡 goose 版本表以外的表數（判斷是不是全新的空資料庫）
+_OTHER_TABLES = text(
+    "SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename <> 'goose_db_version'"
 )
 _COMPANY_TAX_ID = text(
     "SELECT tax_id FROM workspace WHERE tax_id IS NOT NULL AND archived_at IS NULL "
@@ -119,10 +124,21 @@ def _precheck(
 ) -> tuple[int, Path | None]:
     """前置檢查；回傳 (目前的 goose 版本, 備份檔路徑)。不通過時拋 Refused。
 
-    全新的資料庫（還沒有套用任何 migration，第一次安裝）沒有資料需要備份：備份檔路徑是 None，
-    模式標記在套用 migration 之後才寫入。"""
+    全新的資料庫（還沒有套用任何 migration，而且 public schema 除了 goose 的版本表以外沒有任何表，
+    第一次安裝）沒有資料需要備份：備份檔路徑是 None，模式標記在套用 migration 之後才寫入。
+    沒有版本紀錄卻已經有表（連錯資料庫、還原沒有完成）時拒絕，不會在上面建立結構。"""
+    if version.RELEASE_DATE_INVALID:
+        raise Refused(
+            f"這個映像的發行日期設定不正確（{version.RELEASE_DATE_ENV}），無法比對授權的可升級期限；"
+            "請聯絡我們取得正確的版本"
+        )
     with Session(engine) as db:
         if verify.current_version(db) == 0:
+            if int(db.execute(_OTHER_TABLES).scalar_one()) > 0:
+                raise Refused(
+                    "資料庫裡已經有資料表，卻沒有任何資料庫版本紀錄：可能連到了別的資料庫"
+                    "（DATABASE__NAME），或還原沒有完成。為了安全，不會在這個資料庫上建立結構"
+                )
             out(f"新安裝：建立資料庫結構（發行版本 {version.RELEASE}），沒有資料需要備份")
             return 0, None
     try:
@@ -162,21 +178,46 @@ def restore_instructions(settings: Settings, backup: Path) -> list[str]:
     """用備份還原的指令（含備份檔的實際路徑；不含密碼）。
 
     `--create` 讓 pg_restore 先刪除再重建整個資料庫：升級時新增的表不在備份裡，只用 `--clean`
-    還原會留下它們，下一次升級套用同一批 migration 時會因為表已存在而失敗。"""
+    還原會留下它們，下一次升級套用同一批 migration 時會因為表已存在而失敗。`--exit-on-error`：
+    還有連線而刪不掉資料庫時立刻停止，不會在升級後的資料庫上做一半的還原。每個值都以 shell
+    的規則加上引號（路徑有空白也能直接複製執行）。"""
     db = settings.database
     lines = [
         f"請先停止後端與背景工作程序，再用升級前的備份還原資料庫 {db.name}（備份檔：{backup}）：",
-        f"  pg_restore --clean --if-exists --create -h {db.host} -p {db.port} -U {db.user} "
-        f"-d postgres {backup}",
+        "  " + restore_command(settings, backup),
     ]
     if settings.app.deployment == "self_hosted":
+        inner = shlex.join(
+            [*_RESTORE_FLAGS, "-U", db.user, "-d", "postgres", f"/backups/{backup.name}"]
+        )
         lines.append(
             f"  使用 docker-compose.selfhosted.yaml 時：{SELF_HOSTED_COMPOSE} stop backend-self "
-            f"worker-self，再執行 {SELF_HOSTED_COMPOSE} exec db-self pg_restore --clean "
-            f"--if-exists --create -U {db.user} -d postgres /backups/{backup.name}"
+            f"worker-self，再執行 {SELF_HOSTED_COMPOSE} exec db-self {inner}"
         )
     lines.append(f"還原後執行 {MARK_RESTORED}")
     return lines
+
+
+_RESTORE_FLAGS = ("pg_restore", "--clean", "--if-exists", "--create", "--exit-on-error")
+
+
+def restore_command(settings: Settings, backup: Path) -> str:
+    """還原升級前備份的指令（不含密碼；連線到 postgres 維護資料庫，由 --create 重建原資料庫）。"""
+    db = settings.database
+    return shlex.join(
+        [
+            *_RESTORE_FLAGS,
+            "-h",
+            db.host,
+            "-p",
+            str(db.port),
+            "-U",
+            db.user,
+            "-d",
+            "postgres",
+            str(backup),
+        ]
+    )
 
 
 def _write_log(
@@ -283,7 +324,7 @@ def _run(engine: Engine, settings: Settings, out: Out) -> int:
         return EXIT_OK
 
     try:
-        _write_log(
+        logged = _write_log(
             engine,
             started=started,
             from_version=from_version,
@@ -293,7 +334,12 @@ def _run(engine: Engine, settings: Settings, out: Out) -> int:
             message=reason,
         )
     except SQLAlchemyError:
-        out("（無法寫入升級紀錄）")
+        logged = False
+    if not logged:
+        out(
+            "（升級紀錄表還沒有建立或無法寫入，這次失敗沒有留下紀錄；資料庫還有尚未套用的更新，"
+            "系統在完成升級或還原之前不會啟動）"
+        )
     out(f"升級失敗。{reason}")
     if backup is None:
         out(
@@ -307,17 +353,29 @@ def _run(engine: Engine, settings: Settings, out: Out) -> int:
 
 
 def mark_restored(settings: Settings, *, out: Out = print) -> int:
-    """維運人員用備份還原後：把最後一筆 failed 的升級紀錄改成 restored。"""
+    """維運人員用備份還原後：把最後一筆 failed 的升級紀錄改成 restored。
+
+    有備份的升級失敗後，真正的還原會把資料庫版本帶回那筆紀錄的 `from_version`（或更早）。目前
+    版本仍比它新時表示還原沒有發生（例如還有連線而刪不掉資料庫），拒絕標記（結束碼 1），
+    不讓系統在驗證沒有通過的狀態上啟動。新安裝失敗（沒有備份）時照常標記。"""
     engine = make_engine(settings)
     try:
         check_instance(engine, settings)
         with Session(engine) as db:
-            marked = db.execute(_MARK).scalar() if _has_log(db) else None
+            row = db.execute(_LAST_ROW).one_or_none() if _has_log(db) else None
+            if row is None or row.status != "failed":
+                out("沒有需要標記的升級紀錄（最後一次升級不是失敗狀態），可以直接啟動")
+                return EXIT_OK
+            current = verify.current_version(db)
+            if row.backup_file is not None and current > row.from_version:
+                out(
+                    f"資料庫仍是升級後的版本（{current}，升級前是 {row.from_version}），"
+                    "看起來還沒有用備份還原。請先停止後端與背景工作程序，照升級時印出的指令還原後再標記"
+                )
+                return EXIT_FAILED
+            db.execute(_MARK, {"id": row.id})
             db.commit()
     finally:
         engine.dispose()
-    if marked is None:
-        out("沒有需要標記的升級紀錄（最後一次升級不是失敗狀態），可以直接啟動")
-    else:
-        out("已標記為「已用備份還原」，可以重新啟動系統")
+    out("已標記為「已用備份還原」，可以重新啟動系統")
     return EXIT_OK

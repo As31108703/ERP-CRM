@@ -10,6 +10,7 @@ migration 並驗證；失敗時印出還原指令並拒絕啟動；授權的可�
 import base64
 import os
 import runpy
+import secrets
 import shutil
 import subprocess
 import sys
@@ -210,11 +211,11 @@ def test_failed_checks_print_restore_and_block_start(
     monkeypatch.setattr(
         verify, "run_checks", lambda _db: [verify.CheckResult(verify.VOUCHER, False, 1)]
     )
-    code, out = _upgrade(upg.settings, capsys, "--yes")
+    code, upgrade_out = _upgrade(upg.settings, capsys, "--yes")
     assert code == 1
     [dump] = upg.dumps()
-    assert "pg_restore" in out and str(dump) in out
-    assert upgrade.MARK_RESTORED in out
+    assert "pg_restore" in upgrade_out and str(dump) in upgrade_out
+    assert upgrade.MARK_RESTORED in upgrade_out
     [log] = upg.logs()
     assert log["status"] == "failed"
     assert log["checks"] == [{"code": verify.VOUCHER, "ok": False, "count": 1}]
@@ -223,14 +224,104 @@ def test_failed_checks_print_restore_and_block_start(
         pass
     assert "上一次升級沒有完成" in str(exc.value)
 
+    # 還沒有還原就標記：資料庫仍是升級後的版本，拒絕（不讓系統在驗證沒通過的狀態上啟動）
     code, out = _upgrade(upg.settings, capsys, "--mark-restored")
-    assert code == 0, out
-    assert [log["status"] for log in upg.logs()] == ["restored"]
-    with TestClient(create_app(upg.settings)) as client:
-        assert client.get("/api/health").status_code == 200
-    # 再標記一次不會出錯
+    assert code == 1 and "還沒有用備份還原" in out
+    assert [log["status"] for log in upg.logs()] == ["failed"]
+
+    # 照印出的指令真的還原（指令以 shell 規則加上引號；密碼只從 PGPASSWORD 來）
+    [command] = [
+        line.strip() for line in upgrade_out.splitlines() if line.strip().startswith("pg_restore")
+    ]
+    assert "--exit-on-error" in command and "--create" in command
+    upg.engine.dispose()
+    subprocess.run(
+        ["sh", "-c", command], env=pgtools.pg_env(upg.settings), check=True, capture_output=True
+    )
+    assert upg.version() == BASELINE_VERSION
+    assert upg.logs() == []
+    with upg.engine.connect() as conn:
+        assert conn.execute(text("SELECT to_regclass('public.license_state')")).scalar() is None
+    # 還原後失敗紀錄跟著消失：標記是空操作；換回新版本後可以再升級一次
     code, out = _upgrade(upg.settings, capsys, "--mark-restored")
     assert code == 0 and "沒有需要標記" in out
+    monkeypatch.undo()
+    monkeypatch.setattr(version, "RELEASE", "1.2.3")
+    monkeypatch.setattr(version, "RELEASE_DATE", None)
+    code, out = _upgrade(upg.settings, capsys, "--yes")
+    assert code == 0, out
+    with TestClient(create_app(upg.settings)) as client:
+        assert client.get("/api/health").status_code == 200
+
+
+def test_restore_command_quotes_values(upg: Upg) -> None:
+    settings = upg.with_app()
+    backup = Path("/srv/my backups/erpcrm-1-to-2.dump")
+    command = upgrade.restore_command(settings, backup)
+    assert "'/srv/my backups/erpcrm-1-to-2.dump'" in command
+    assert command.startswith("pg_restore --clean --if-exists --create --exit-on-error ")
+
+
+def test_fresh_install_failure_can_be_marked(
+    fresh: Upg, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """新安裝失敗（沒有備份）：不印還原指令，確認後可以標記並啟動。"""
+    monkeypatch.setattr(
+        verify, "run_checks", lambda _db: [verify.CheckResult(verify.VOUCHER, False, 1)]
+    )
+    code, out = _upgrade(fresh.settings, capsys, "--yes")
+    assert code == 1
+    assert "pg_restore" not in out and "新安裝" in out
+    with pytest.raises(RuntimeError), TestClient(create_app(fresh.settings)):
+        pass
+    code, out = _upgrade(fresh.settings, capsys, "--mark-restored")
+    assert code == 0, out
+    assert [log["status"] for log in fresh.logs()] == ["restored"]
+    with TestClient(create_app(fresh.settings)) as client:
+        assert client.get("/api/health").status_code == 200
+
+
+def test_fresh_path_requires_empty_schema(fresh: Upg, capsys: pytest.CaptureFixture[str]) -> None:
+    """沒有版本紀錄卻有資料表（連錯資料庫、還原沒完成）：不當成新安裝，拒絕。"""
+    with fresh.engine.begin() as conn:
+        conn.execute(text("CREATE TABLE other_app (id int)"))
+    code, out = _upgrade(fresh.settings, capsys, "--yes")
+    assert code == 2, out
+    assert "沒有任何資料庫版本紀錄" in out
+    with fresh.engine.connect() as conn:
+        assert conn.execute(text("SELECT to_regclass('public.app_instance')")).scalar() is None
+
+
+def _broken_migrations(tmp_path: Path, version_id: int) -> Path:
+    """複製 migration 目錄，加上一個會失敗的 migration。"""
+    copy = tmp_path / "migrations"
+    shutil.copytree(verify.MIGRATIONS_DIR, copy)
+    (copy / f"{version_id}_broken.sql").write_text(
+        "-- +goose Up\nSELECT * FROM table_that_does_not_exist;\n", encoding="utf-8"
+    )
+    return copy
+
+
+def test_goose_failure_before_log_table(
+    upg: Upg, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """migration 在建立升級紀錄表之前就失敗：沒有紀錄，但明白告訴維運人員，並印出還原指令。"""
+    monkeypatch.setattr(verify, "MIGRATIONS_DIR", _broken_migrations(tmp_path, 20261104000413))
+    code, out = _upgrade(upg.settings, capsys, "--yes")
+    assert code == 1
+    assert "資料庫更新失敗" in out and "table_that_does_not_exist" in out
+    assert "這次失敗沒有留下紀錄" in out
+    assert "pg_restore" in out and str(upg.dumps()[0]) in out
+    assert upg.logs() == []
+
+
+def test_invalid_release_date_refused(
+    upg: Upg, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(version, "RELEASE_DATE_INVALID", True)
+    code, out = _upgrade(upg.settings, capsys, "--yes")
+    assert code == 2 and "發行日期設定不正確" in out
+    assert upg.dumps() == []
 
 
 def _company_tax_id(engine: Engine) -> str:
@@ -308,11 +399,50 @@ def test_upgrade_requires_yes_without_terminal(
     assert upg.dumps() == []
 
 
+@pytest.fixture
+def secret_role(upg: Upg) -> Iterator[Upg]:
+    """測試伺服器上暫時的登入角色，密碼是隨機的哨兵值（與帳號、資料庫名稱、檔名都不同），
+    `upg` 改用它連線。結束時先 DROP `…_upg` 再 DROP 這個角色。"""
+    name = f"t16_secret_{secrets.token_hex(6)}"
+    password = f"Pw-{secrets.token_hex(16)}"
+    url = _upg_url()
+    with psycopg.connect(_admin(url), autocommit=True) as conn:
+        conn.execute(
+            sql.SQL("CREATE ROLE {} LOGIN SUPERUSER PASSWORD {}").format(
+                sql.Identifier(name), sql.Literal(password)
+            )
+        )
+    upg.settings = upg.settings.model_copy(
+        update={
+            "database": upg.settings.database.model_copy(
+                update={"user": name, "password": password}
+            )
+        }
+    )
+    try:
+        yield upg
+    finally:
+        upg.engine.dispose()
+        with psycopg.connect(_admin(url), autocommit=True) as conn:
+            db_name = urlsplit(url).path.lstrip("/")
+            conn.execute(
+                sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(db_name))
+            )
+            conn.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(name)))
+
+
+@pytest.mark.parametrize("path", ["verify", "goose", "pg_dump"])
 def test_no_secrets_in_output(
-    upg: Upg, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    secret_role: Upg,
+    path: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
-    """密碼只經由環境變數 PGPASSWORD 交給 pg_dump、pg_restore 與 goose：不在命令列、輸出或升級
-    紀錄。（測試資料庫的密碼與帳號名稱相同，所以比對的是含密碼的寫法，而不是密碼字串本身。）"""
+    """密碼（隨機的哨兵值）只經由環境變數 PGPASSWORD 交給 pg_dump、pg_restore 與 goose：不在
+    命令列、輸出、錯誤訊息、升級紀錄或備份檔名裡。三條失敗路徑：驗證不通過、migration 失敗
+    （goose 的錯誤訊息）、備份失敗（pg_dump 的錯誤訊息）。"""
+    upg = secret_role
     password = upg.settings.database.password
     real_run = subprocess.run
     calls: list[tuple[list[str], dict[str, str] | None]] = []
@@ -322,24 +452,36 @@ def test_no_secrets_in_output(
         return real_run(argv, *args, **kwargs)
 
     monkeypatch.setattr(pgtools.subprocess, "run", recording)
-    # 檢查失敗的路徑：會印出還原指令
-    monkeypatch.setattr(
-        verify, "run_checks", lambda _db: [verify.CheckResult(verify.INVENTORY, False, 2)]
-    )
-    code, out = _upgrade(upg.settings, capsys, "--yes")
-    assert code == 1
-    tools = {argv[0] for argv, _env in calls}
-    assert {"pg_dump", "pg_restore", "goose"} <= tools
-    leaks = (f"password={password}", f"password='{password}'", f":{password}@", "PGPASSWORD")
+    if path == "verify":
+        monkeypatch.setattr(
+            verify, "run_checks", lambda _db: [verify.CheckResult(verify.INVENTORY, False, 2)]
+        )
+    elif path == "goose":
+        monkeypatch.setattr(verify, "MIGRATIONS_DIR", _broken_migrations(tmp_path, 20991231000000))
+    else:
+        upg.backups.mkdir()
+        upg.backups.chmod(0o500)
+    try:
+        code, out = _upgrade(upg.settings, capsys, "--yes")
+    finally:
+        if upg.backups.exists():
+            upg.backups.chmod(0o700)
+    assert code == 1, out
+    assert calls
     for argv, env in calls:
-        assert password not in argv
-        assert not any(leak in arg for arg in argv for leak in leaks)
+        assert not any(password in arg for arg in argv)
         if argv[0] != "pg_restore":
             assert env is not None and env["PGPASSWORD"] == password
-    assert not any(leak in out for leak in leaks)
-    [log] = upg.logs()
-    stored = " ".join(str(log[k]) for k in ("message", "backup_file", "checks", "release"))
-    assert not any(leak in stored for leak in leaks)
+    assert password not in out
+    assert not any(password in p.name for p in upg.dumps())
+    for log in upg.logs():
+        assert password not in " ".join(str(v) for v in log.values())
+    if path == "goose":
+        assert "table_that_does_not_exist" in out
+        [log] = upg.logs()
+        assert log["status"] == "failed" and "table_that_does_not_exist" in log["message"]
+    if path == "pg_dump":
+        assert "備份失敗" in out and upg.logs() == []
 
 
 # --- 資料驗證 --------------------------------------------------------------------------
@@ -390,6 +532,10 @@ def test_verify_command(
 
 FAKE_GOOSE = """#!/bin/sh
 echo "$@" >> "$GOOSE_LOG"
+if [ -n "$GOOSE_FAIL" ]; then
+  echo "failed to connect to host=db user=erpcrm: connection refused" >&2
+  exit 1
+fi
 case "$*" in
   *status*)
     echo "    Applied At                  Migration" >&2
@@ -405,7 +551,9 @@ echo "fake python $*"
 """
 
 
-def _entrypoint(tmp_path: Path, deployment: str, *command: str, pending: bool = True):
+def _entrypoint(
+    tmp_path: Path, deployment: str, *command: str, pending: bool = True, fail: bool = False
+):
     work = tmp_path / "work"
     if not work.exists():
         (work / "scripts").mkdir(parents=True)
@@ -431,6 +579,8 @@ def _entrypoint(tmp_path: Path, deployment: str, *command: str, pending: bool = 
     }
     if pending:
         env["GOOSE_PENDING"] = "1"
+    if fail:
+        env["GOOSE_FAIL"] = "1"
     result = subprocess.run(
         ["sh", "docker-entrypoint.sh", *command],
         cwd=work,
@@ -453,12 +603,23 @@ def test_entrypoint_refuses_pending_self_hosted(tmp_path: Path) -> None:
     assert code == 0, out
     assert "up" not in goose_calls.split()
 
-    # 命令列工具（包括 upgrade 本身）不受限制
-    code, out, goose_calls = _entrypoint(
-        tmp_path, "self_hosted", "python", "-m", "src.cli", "upgrade"
-    )
-    assert code == 0, out
-    assert "fake python -m src.cli upgrade" in out and goose_calls == ""
+    # 只有升級命令本身與唯讀的資料驗證不受限制
+    for sub in ("upgrade", "verify"):
+        code, out, goose_calls = _entrypoint(
+            tmp_path, "self_hosted", "python", "-m", "src.cli", sub
+        )
+        assert code == 0, out
+        assert f"fake python -m src.cli {sub}" in out and goose_calls == ""
+    # 其他命令要等資料庫更新完成
+    for sub in ("create-owner", "jobs"):
+        code, out, _calls = _entrypoint(tmp_path, "self_hosted", "python", "-m", "src.cli", sub)
+        assert code == 1 and "fake python" not in out
+        assert "python -m src.cli upgrade" in out
+
+    # goose status 失敗（連不上資料庫）：印出 goose 的訊息，不啟動
+    code, out, _calls = _entrypoint(tmp_path, "self_hosted", "true", fail=True)
+    assert code == 1
+    assert "connection refused" in out and "無法讀取資料庫更新狀態" in out
 
     # 雲端版維持 migrate.sh up
     code, out, goose_calls = _entrypoint(tmp_path, "cloud", "true")
@@ -470,7 +631,10 @@ def test_entrypoint_refuses_pending_self_hosted(tmp_path: Path) -> None:
 
 
 def test_version_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    probe = "from src import version; print(version.RELEASE, version.RELEASE_DATE)"
+    probe = (
+        "from src import version; print(version.RELEASE, version.RELEASE_DATE, "
+        "*(['True'] if version.RELEASE_DATE_INVALID else []))"
+    )
 
     def run(**env: str) -> str:
         clean = {k: v for k, v in os.environ.items() if not k.startswith("ERPCRM_RELEASE")}
@@ -486,4 +650,4 @@ def test_version_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert run() == "dev None"
     assert run(ERPCRM_RELEASE="1.4.0", ERPCRM_RELEASE_DATE="2027-03-01") == "1.4.0 2027-03-01"
-    assert run(ERPCRM_RELEASE_DATE="not-a-date") == "dev None"
+    assert run(ERPCRM_RELEASE_DATE="not-a-date") == "dev None True"

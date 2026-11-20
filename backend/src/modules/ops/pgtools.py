@@ -44,6 +44,8 @@ def pg_env(settings: Settings, database: str | None = None) -> dict[str, str]:
             "PGDATABASE": database or db.name,
         }
     )
+    # 連不上資料庫時 10 秒內失敗，不會一直卡住（可以用環境變數覆寫）
+    env.setdefault("PGCONNECT_TIMEOUT", "10")
     return env
 
 
