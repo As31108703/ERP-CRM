@@ -55,6 +55,10 @@ function billing(over: Record<string, unknown> = {}) {
       pending_cycle: null,
       pending_extra_seats: null,
       row_version: 1,
+      // 可以做的操作與到期日由後端給（final wave B5）
+      can_cancel: true,
+      can_resume: false,
+      until: { label: "試用到", value: "2026-12-19T16:00:00Z" },
     },
     plan: plan("trial", "試用"),
     plans: [plan("standard", "標準方案"), plan("advanced", "進階方案", { modules: ["manufacturing"], module_labels: ["製造（後端）"] })],
@@ -121,6 +125,39 @@ describe("billing page", () => {
     expect(wrapper.find("[data-testid=support-nav]").exists()).toBe(true);
     // 匯出包在方案與帳單裡，不另列
     expect(wrapper.find("[data-testid=export-nav]").exists()).toBe(false);
+  });
+
+  it("cancel, resume and the end date follow the backend flags", async () => {
+    // 前端不認得的狀態：照後端的旗標與到期日顯示，不自己依狀態碼推導
+    const sub = billing().subscription;
+    stub({
+      "/api/v1/billing": billing({
+        subscription: {
+          ...sub,
+          status: "suspended",
+          status_label: "暫停中（後端）",
+          trial_ends_at: null,
+          can_cancel: false,
+          can_resume: true,
+          until: { label: "資料保留到（後端）", value: "2027-02-18T16:00:00Z" },
+        },
+      }),
+    });
+    let { wrapper } = await mountApp(PAGE);
+    expect(wrapper.get("[data-testid=billing-status]").text()).toBe("暫停中（後端）");
+    expect(wrapper.text()).toContain("資料保留到（後端）");
+    expect(wrapper.get("[data-testid=billing-until]").text()).toBe("2027/2/19");
+    expect(wrapper.find("[data-testid=billing-resume]").exists()).toBe(true);
+    expect(wrapper.find("[data-testid=billing-cancel]").exists()).toBe(false);
+    wrapper.unmount();
+
+    // 沒有到期日、兩個操作都不行
+    resetClient();
+    stub({ "/api/v1/billing": billing({ subscription: { ...sub, status: "active", can_cancel: false, can_resume: false, until: null } }) });
+    ({ wrapper } = await mountApp(PAGE));
+    expect(wrapper.find("[data-testid=billing-until]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=billing-resume]").exists()).toBe(false);
+    expect(wrapper.find("[data-testid=billing-cancel]").exists()).toBe(false);
   });
 
   it("choose plan sends cycle and seats", async () => {

@@ -2725,6 +2725,11 @@ export interface BillingSubscription {
   pending_cycle: string | null;
   pending_extra_seats: number | null;
   row_version: number;
+  /** 能不能停止訂閱、恢復訂閱（後端依訂閱狀態判斷）。 */
+  can_cancel?: boolean;
+  can_resume?: boolean;
+  /** 到期日（`value` 是 ISO 時刻）與名稱（例如「試用到」「資料保留到」）；沒有日期時 null。 */
+  until?: { label: string; value: string } | null;
 }
 
 export interface UsageRow {

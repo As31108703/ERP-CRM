@@ -49,13 +49,10 @@ const sub = computed(() => view.value?.subscription ?? null);
 const plan = computed(() => view.value?.plan ?? null);
 const cycles = computed(() => view.value?.cycles ?? []);
 
-/** 目前這一期（或試用）到哪一天。 */
+/** 到期日與它的名稱（試用到、這一期到、資料保留到）由後端給；沒有日期時 null。 */
 const until = computed(() => {
-  const s = sub.value;
-  if (!s) return null;
-  if (s.status === "trialing") return { label: "試用到", value: s.trial_ends_at };
-  if (s.status === "cancelled" || s.status === "read_only") return s.purge_after ? { label: "資料保留到", value: s.purge_after } : null;
-  return s.current_period_end ? { label: "這一期到", value: s.current_period_end } : null;
+  const u = sub.value?.until;
+  return u && typeof u.label === "string" && typeof u.value === "string" ? u : null;
 });
 const pendingPlanName = computed(() => {
   const code = sub.value?.pending_plan_code;
@@ -64,11 +61,9 @@ const pendingPlanName = computed(() => {
 });
 const pendingCycleLabel = computed(() => cycles.value.find((c) => c.value === sub.value?.pending_cycle)?.label ?? "");
 const cancelRequested = computed(() => Boolean(sub.value?.cancel_requested_at));
-const canResume = computed(() => cancelRequested.value || sub.value?.status === "cancelled");
-const canCancel = computed(() => {
-  const s = sub.value;
-  return Boolean(s) && !cancelRequested.value && ["trialing", "active", "past_due", "read_only"].includes(s?.status ?? "");
-});
+/** 能不能停止、恢復訂閱由後端判斷（`can_cancel`、`can_resume`），不依狀態碼自己推導。 */
+const canResume = computed(() => sub.value?.can_resume === true);
+const canCancel = computed(() => sub.value?.can_cancel === true);
 
 /* ── 選擇方案 ─────────────────────────── */
 const choice = ref("");
