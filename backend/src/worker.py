@@ -29,6 +29,7 @@ from src.config.settings import (
 )
 from src.core import clock, logs
 from src.core.db import make_engine
+from src.modules.license import state as license_state
 from src.platform import events, jobs, limits, redact
 from src.platform.instance import check_instance
 
@@ -147,6 +148,8 @@ def main() -> None:
     try:
         if not _wait_for_database(engine, settings, stop):
             return
+        # 自架版的授權：啟動時也做一次每日驗證（記下試用起點、更新看過的最晚時間）
+        license_state.run_daily(engine, settings, clock.utcnow())
         logger.info("背景工作程序已啟動（{}）", settings.app.mode)
         while not stop.is_set():
             try:

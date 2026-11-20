@@ -61,6 +61,9 @@ class AppConfig(BaseModel):
     webhook_allow_private: bool = False
     # 雲端版的訂閱與帳單（`APP__BILLING__OPERATOR_COMPANY_ID`、`APP__BILLING__BANK_INSTRUCTIONS`）
     billing: BillingConfig = BillingConfig()
+    # 自架版的授權檔路徑（`APP__LICENSE_FILE`，子專案 6 §5.4.1）；也可以由老闆在「系統授權」頁
+    # 上傳（存進資料庫）。兩者都有時取簽發時間較晚的一份
+    license_file: str | None = None
 
     @field_validator("public_url")
     @classmethod

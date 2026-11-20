@@ -31,6 +31,12 @@ COPY --from=builder /workdir/.venv/lib/python3.12/site-packages /usr/local/lib/p
 COPY --from=builder /usr/local/bin/goose /usr/local/bin/goose
 COPY . .
 
+# 開發用映像（DEV_IMAGE=1）才建立標記檔：自架版授權另外接受環境變數 LICENSE_TEST_PUBLIC_KEYS 的
+# 測試公鑰。正式發行的映像不帶這個建置參數；`.dev-image` 列在 .dockerignore，主機上的標記檔
+# 不會被複製進映像（preflight R-34）
+ARG DEV_IMAGE=0
+RUN if [ "${DEV_IMAGE}" = "1" ]; then touch /workdir/.dev-image; fi
+
 ENTRYPOINT [ "/workdir/docker-entrypoint.sh" ]
 
 CMD ["python", "main.py"]

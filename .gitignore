@@ -35,3 +35,6 @@ test-results/
 .idea/
 .DS_Store
 *.swp
+
+# 開發用映像的標記檔（自架版接受測試公鑰）；主機上建立的不能進版控或映像
+.dev-image
