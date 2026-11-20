@@ -99,7 +99,8 @@ async function run(it: PostingPendingItem, a: AccAction): Promise<void> {
     </section>
     <section class="ppage__section">
       <PlainError :error="loadError" testid="pending-load-error" />
-      <p v-if="!loading && !loadError && items.length === 0" class="ppage__empty" data-testid="pending-empty">目前沒有待處理的項目，所有單據都已經入帳。</p>
+      <!-- 有後端的提醒（例如補傳票沒有完成）時，不說「所有單據都已經入帳」 -->
+      <p v-if="!loading && !loadError && items.length === 0 && notices.length === 0" class="ppage__empty" data-testid="pending-empty">目前沒有待處理的項目，所有單據都已經入帳。</p>
       <ul class="ppage__list">
         <li v-for="it in items" :key="it.event_id" class="ppage__row acc-pend" :data-testid="`pending-${it.event_id}`">
           <div class="ppage__main">
