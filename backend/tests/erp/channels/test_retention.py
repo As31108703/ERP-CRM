@@ -4,7 +4,7 @@
 import json
 import os
 import uuid
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -558,6 +558,27 @@ def test_purge_pii_open_order_counts_from_placed_at(shop: ChnUser):
         "SELECT pii_masked_at, status FROM channel_order WHERE external_order_id = 'ORD-PLACED-OLD'"
     )
     assert row["pii_masked_at"] is not None and row["status"] == "pending_payment"
+
+
+def test_ordered_at_function_ignores_non_iso_and_session_settings(shop: ChnUser):
+    """T20 n-1：`erpcrm_channel_ordered_at` 是 IMMUTABLE（索引用），只轉換 `YYYY-MM-DD` 開頭的
+    下單時間；`today`、`now` 這類特殊值與 `01/02/2026` 一律當成解析不了，結果也不受連線的
+    DateStyle 與時區影響。"""
+    created = datetime(2027, 1, 1, tzinfo=UTC)
+    with shop.engine.connect() as conn:
+        conn.execute(text("SET datestyle = 'SQL, DMY'"))
+        conn.execute(text("SET timezone = 'America/New_York'"))
+
+        def ordered(placed: object) -> datetime:
+            return conn.execute(
+                text("SELECT erpcrm_channel_ordered_at(CAST(:u AS jsonb), :c)"),
+                {"u": json.dumps({"placed_at": placed}), "c": created},
+            ).scalar_one()
+
+        assert ordered("2026-01-02T03:04:05+08:00") == datetime(2026, 1, 1, 19, 4, 5, tzinfo=UTC)
+        assert ordered("2026-01-02 03:04:05") == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+        for placed in ("today", "now", "epoch", "yesterday", "01/02/2026", "2026-13-45", None):
+            assert ordered(placed) == created, placed
 
 
 def test_purge_pii_open_pass_has_cursor(shop: ChnUser, monkeypatch: pytest.MonkeyPatch):
