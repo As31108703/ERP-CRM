@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { inflateRawSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { expect, type APIRequestContext, type APIResponse, type Download, type Page } from "@playwright/test";
+import { launchTargetProblem } from "./launchGuard";
 
 /**
  * 正式模式端對端測試的共用工具：Mailpit 收信、帳號與公司的 API 準備步驟、統一編號產生。
@@ -786,14 +787,9 @@ export const PROD_CLI = process.env.E2E_PROD_CLI?.trim() ?? "";
 export const PROD_TOOL = process.env.E2E_PROD_TOOL?.trim() ?? "";
 export const PLATFORM_BASE_URL = process.env.E2E_PLATFORM_BASE_URL?.trim().replace(/\/+$/, "") ?? "";
 
-/** 子專案 6 的情境需要的環境變數沒設定或指向平常使用的環境時，回傳略過的原因。 */
+/** 子專案 6 的情境需要的環境變數沒設定或指向平常使用的環境時，回傳略過的原因（檢查在 launchGuard.ts）。 */
 export function launchEnvProblem(): string | null {
-  if (!PROD_CLI || !PROD_TOOL || !PLATFORM_BASE_URL) {
-    return "子專案 6 的情境需要專用的 e2e 環境（scripts/e2e_launch.sh up 後載入它產生的 e2e.env）：E2E_PROD_CLI、E2E_PROD_TOOL、E2E_PLATFORM_BASE_URL";
-  }
-  const port = new URL(PLATFORM_BASE_URL).port;
-  if (RESERVED_PORTS.has(port)) return `E2E_PLATFORM_BASE_URL 不能指向 ${port}（你平常使用的 docker compose 環境）`;
-  return null;
+  return launchTargetProblem(process.env);
 }
 
 function runPrefix(prefix: string, args: string[], input?: string): string {

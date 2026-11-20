@@ -29,7 +29,7 @@
 
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 BACKEND="$ROOT/backend"
 FRONTEND="$ROOT/frontend"
 DIR="${E2E_LAUNCH_DIR:-${TMPDIR:-/tmp}/erpcrm-launch-e2e}"
@@ -40,6 +40,7 @@ APP_PORT=18382
 API_PORT=18383
 SELF_APP_PORT=18384
 SELF_API_PORT=18385
+# 與 docker-compose.launch-e2e.yaml 的埠相同（要改時兩邊一起改）
 MAILPIT_PORT=18325
 SMTP_PORT=18326
 
@@ -130,10 +131,31 @@ with_env() { # with_env cloud|self <命令…>：在後端目錄以那個環境�
   )
 }
 
+owned_pid() { # owned_pid 名稱 程序編號：確認程序仍是本腳本啟動的那一個（命令列與工作目錄都對）
+  local name="$1" pid="$2" pattern dir cmdline cwd
+  case "$name" in
+    backend-*) pattern="uvicorn main:app" dir="$BACKEND" ;;
+    worker-*) pattern="src.worker" dir="$BACKEND" ;;
+    frontend-*) pattern="vite preview" dir="$FRONTEND" ;;
+    *) return 1 ;;
+  esac
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  [ -r "/proc/$pid/cmdline" ] || return 1
+  cmdline="$(tr '\0' ' ' <"/proc/$pid/cmdline")"
+  cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
+  [[ "$cmdline" == *"$pattern"* ]] && [ "$cwd" = "$dir" ]
+}
+
 stop_bg() {
   local name="$1" pid
   [ -f "$DIR/$name.pid" ] || return 0
   pid="$(cat "$DIR/$name.pid")"
+  rm -f "$DIR/$name.pid"
+  # 程序編號可能已被系統重複使用：不是本腳本啟動的程序就不送訊號
+  if ! owned_pid "$name" "$pid"; then
+    echo "略過 $name（程序 $pid 已結束或不是本腳本啟動的）" >&2
+    return 0
+  fi
   # setsid 讓每個程序自成一個程序群組，連同子程序一起結束
   kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
   for _ in $(seq 1 20); do
@@ -141,7 +163,6 @@ stop_bg() {
     sleep 0.5
   done
   kill -KILL -- "-$pid" 2>/dev/null || true
-  rm -f "$DIR/$name.pid"
 }
 
 wait_http() { # wait_http 網址 說明
@@ -201,6 +222,9 @@ cmd_up() {
   for port in $APP_PORT $API_PORT $SELF_APP_PORT $SELF_API_PORT $MAILPIT_PORT $SMTP_PORT; do
     if ss -ltn "sport = :$port" | grep -q LISTEN; then die "連接埠 $port 已被使用（先執行 $0 down？）"; fi
   done
+  # 埠都空著才開始（上面失敗時不清理：可能是另一套正在使用的 e2e 環境）
+  # 中途失敗：停掉已啟動的程序與 Mailpit、移除本腳本建立的標記檔（資料庫保留）
+  trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "啟動失敗，清理已啟動的部分…" >&2; cmd_down || true; fi' EXIT
   mkdir -p "$DIR"
   chmod 700 "$DIR"
   [ -f "$DIR/secret_key" ] || (umask 077 && python3 -c 'import secrets; print(secrets.token_urlsafe(48))' >"$DIR/secret_key")
@@ -221,7 +245,11 @@ cmd_up() {
   if [ ! -f "$DIR/license/e2e-test.pub" ]; then
     (cd "$BACKEND" && uv run python ../scripts/license/gen_keypair.py --key-id e2e-test --out-dir "$DIR/license" >/dev/null)
   fi
-  touch "$BACKEND/.dev-image"
+  # 標記檔只在本腳本建立時才由 down 移除（你自己放的標記檔不動）
+  if [ ! -e "$BACKEND/.dev-image" ]; then
+    touch "$BACKEND/.dev-image"
+    touch "$DIR/dev_image_created"
+  fi
   write_envs ""
 
   "${COMPOSE[@]}" up -d
@@ -270,6 +298,7 @@ export E2E_SELF_LICENSE_FILE=$DIR/license.txt
 export E2E_LAUNCH_DIR=$DIR
 EOF
   chmod 600 "$DIR/e2e.env"
+  trap - EXIT
   echo "e2e 環境已啟動。執行端對端測試前：. $DIR/e2e.env"
 }
 
@@ -277,8 +306,10 @@ cmd_down() {
   for name in frontend-cloud frontend-self backend-cloud worker-cloud backend-self worker-self; do
     stop_bg "$name"
   done
-  "${COMPOSE[@]}" down
-  rm -f "$BACKEND/.dev-image"
+  "${COMPOSE[@]}" down || true
+  if [ -f "$DIR/dev_image_created" ]; then
+    rm -f "$BACKEND/.dev-image" "$DIR/dev_image_created"
+  fi
   echo "已停止。資料庫 $(cat "$DIR/db_cloud" 2>/dev/null || echo '-')、$(cat "$DIR/db_self" 2>/dev/null || echo '-') 保留，用完請自行移除。"
 }
 

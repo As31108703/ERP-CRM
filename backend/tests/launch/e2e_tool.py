@@ -2,7 +2,7 @@
 
 只給專用的 e2e 環境用（`scripts/e2e_launch.sh` 啟動的主機上的後端），不在正式的命令列工具裡，
 也不在發行映像的功能裡。為了不碰到平常使用的資料庫，資料庫名稱必須以 `erpcrm_e2e_` 或
-`erpcrm_test_` 開頭，否則一律拒絕（結束碼 2），不連線。
+`erpcrm_test_` 開頭、且不能在 5436（平常使用的資料庫），否則一律拒絕（結束碼 2），不連線。
 
 - `operator-company --email E --name N --company C --tax-id T`：建立已驗證的帳號與一家公司，
   印出公司 id（給 `APP__BILLING__OPERATOR_COMPANY_ID`）。密碼從標準輸入讀一行；
@@ -34,6 +34,8 @@ from src.platform import jobs
 from src.platform.instance import check_instance
 
 _SAFE_DB = re.compile(r"erpcrm_(e2e|test)_[a-z0-9_]+")
+# 平常使用的 docker compose 資料庫（與 scripts/e2e_launch.sh 的 E2E_LAUNCH_PG 檢查相同）
+_USER_STACK_PORT = 5436
 
 
 def _settings() -> Settings:
@@ -41,6 +43,12 @@ def _settings() -> Settings:
     if not _SAFE_DB.fullmatch(settings.database.name):
         print(
             "拒絕執行：這個工具只給專用的 e2e 資料庫（名稱以 erpcrm_e2e_ 或 erpcrm_test_ 開頭）",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    if settings.database.port == _USER_STACK_PORT:
+        print(
+            f"拒絕執行：埠 {_USER_STACK_PORT} 是你平常使用的資料庫，請改用快速測試資料庫（5437）",
             file=sys.stderr,
         )
         raise SystemExit(2)
@@ -98,6 +106,7 @@ def _shift(args: argparse.Namespace, settings: Settings, field: str) -> None:
 def _tick(_args: argparse.Namespace, settings: Settings) -> None:
     engine = make_engine(settings)
     try:
+        check_instance(engine, settings)
         with Session(engine) as db:
             _queue_tick(db)
             db.commit()

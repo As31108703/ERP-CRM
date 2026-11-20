@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { expect, test, type Page } from "@playwright/test";
+import { selfHostedTargetProblem } from "./launchGuard";
 import { downloaded, ProdApi, uiLogin, uniqueEmail, uniqueName, unzip } from "./production";
 
 /**
@@ -18,11 +19,7 @@ const OWNER = { email: process.env.E2E_SELF_OWNER_EMAIL?.trim() ?? "", password:
 const LICENSE_FILE = process.env.E2E_SELF_LICENSE_FILE?.trim() ?? "";
 
 function problem(): string | null {
-  if (!BASE || !OWNER.email || !OWNER.password || !LICENSE_FILE) {
-    return "自架版的端對端測試需要 scripts/e2e_launch.sh up 產生的 e2e.env（E2E_SELF_BASE_URL、E2E_SELF_OWNER_EMAIL、E2E_SELF_OWNER_PASSWORD、E2E_SELF_LICENSE_FILE）";
-  }
-  if (["18080", "18081"].includes(new URL(BASE).port)) return "E2E_SELF_BASE_URL 不能指向你平常使用的 docker compose 環境";
-  return null;
+  return selfHostedTargetProblem(process.env);
 }
 
 test.describe.configure({ mode: "serial", timeout: 180_000 });

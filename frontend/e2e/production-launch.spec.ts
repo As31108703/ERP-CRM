@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { expect, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
@@ -315,13 +316,21 @@ test("launch › trial expiry read only and paid back", async ({ browser, reques
     await open(page, "/", "page-production-home");
     const band = page.getByTestId("read-only-band");
     await expect(band.getByTestId("read-only-message")).toHaveText("試用已結束，目前只能查詢與匯出。請老闆到『方案與帳單』選擇方案");
-    // 儲存被拒絕並說明原因。正式模式的頁面目前沒有用到共用的 FormDialog 與快速新增（裁定 U-1 只停用
-    // 共用元件），所以按鈕本身不會停用，由後端回 403 `read_only` 並顯示同一句話
+    // 儲存被拒絕並說明原因（裁定 U-1）：正式模式的頁面按鈕不會停用，由後端回 403 `read_only`，
+    // 頁面顯示同一句話，而且資料沒有寫入
     await open(page, "/m/crm", "page-crm-production");
     await page.getByTestId("crm-create").click();
-    await page.getByTestId("crm-field-name").fill(uniqueName("唯讀客戶"));
-    await page.getByTestId("crm-save").click();
+    const rejectedName = uniqueName("唯讀客戶");
+    await page.getByTestId("crm-field-name").fill(rejectedName);
+    const [saveRes] = await Promise.all([
+      page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === "/api/v1/crm/customers"),
+      page.getByTestId("crm-save").click(),
+    ]);
+    expect(saveRes.status()).toBe(403);
+    expect(((await saveRes.json()) as { error: { code: string } }).error.code).toBe("read_only");
     await expect(page.getByTestId("crm-error")).toContainText("試用已結束，目前只能查詢與匯出");
+    const found = await apiGet<{ items: { name: string }[] }>(owner.api, `/api/v1/crm/customers?q=${encodeURIComponent(rejectedName)}&include_archived=true`, company);
+    expect(found.items.map((c) => c.name)).not.toContain(rejectedName);
 
     // 營運人員：標準方案的年繳價格（種子是 0，0 元不能開帳單），再把這家公司改為標準方案年繳
     const pp = platform.page;
@@ -440,6 +449,18 @@ test("launch › platform list hides business data and support grant", async ({ 
     await expect(tab.getByText(shipment.docNo).first()).toBeVisible();
     // 支援身分只有查看的權限：出貨單上沒有可以按的寫入按鈕（過帳、作廢、修改、新增、儲存）
     await expect(writeButtons(tab)).toHaveCount(0);
+    // 就算繞過畫面直接送出寫入，後端也一律拒絕（403 `support_read_only`），資料沒有寫入
+    const support = (await (await tab.request.get(`${baseURL}/api/v1/support/session`)).json()) as { grant_id: number; company_id: string };
+    expect(support.company_id).toBe(company);
+    const supportName = uniqueName("支援寫入");
+    const attempt = await tab.request.post(`${baseURL}/api/v1/crm/customers`, {
+      headers: { Origin: new URL(baseURL).origin, "Content-Type": "application/json", "X-Company-Id": company, "X-Support-Grant": String(support.grant_id), "Idempotency-Key": randomUUID() },
+      data: JSON.stringify({ name: supportName }),
+    });
+    expect(attempt.status()).toBe(403);
+    expect(((await attempt.json()) as { error: { code: string } }).error.code).toBe("support_read_only");
+    const after = await apiGet<{ items: { name: string }[] }>(owner.api, `/api/v1/crm/customers?q=${encodeURIComponent(supportName)}&include_archived=true`, company);
+    expect(after.items.map((c) => c.name)).not.toContain(supportName);
     await tab.close();
 
     // 老闆的操作紀錄：平台支援人員查看了這張出貨單
@@ -570,7 +591,7 @@ test("launch › legal acceptance", async ({ browser }, info) => {
   const baseURL = info.project.use.baseURL as string;
   // 先有一個既有帳號（條款發布前註冊）
   const existing = await actor(browser, baseURL, "launch-legal-old", "老帳號");
-  const company = await createCompany(existing.api, uniqueName("老店"));
+  await createCompany(existing.api, uniqueName("老店"));
   await existing.context.clearCookies();
   const platform = await platformPage(browser);
   const fresh = await browser.newContext({ baseURL, locale: "zh-TW", timezoneId: "Asia/Taipei" });
@@ -590,12 +611,19 @@ test("launch › legal acceptance", async ({ browser }, info) => {
     const privacy = page.getByTestId("register-accept-privacy");
     await expect(terms).toBeVisible();
     await expect(privacy).toBeVisible();
+    // 沒勾選就送出：畫面先擋下並說明，不會送出註冊請求
+    let registerCalls = 0;
+    page.on("request", (r) => {
+      if (r.method() === "POST" && new URL(r.url()).pathname === "/api/v1/auth/register") registerCalls += 1;
+    });
     await page.getByTestId("register-submit").click();
-    await expect(page.getByTestId("register-sent")).toHaveCount(0);
+    await expect(page.getByTestId("register-error")).toHaveText("請先閱讀並勾選同意「服務條款」、「隱私權政策」。");
+    expect(registerCalls).toBe(0);
     await terms.check();
     await privacy.check();
     await page.getByTestId("register-submit").click();
     await expect(page.getByTestId("register-sent")).toBeVisible();
+    expect(registerCalls).toBe(1);
 
     // 重大變更 v2：既有帳號登入先看到同意畫面（差異摘要），可以先去匯出資料
     await platformWrite(platform.page, "POST", "/api/v1/platform/legal", {
@@ -617,14 +645,14 @@ test("launch › legal acceptance", async ({ browser }, info) => {
     // 頂端仍提醒還沒同意，可以回去檢視並同意
     await expect(ep.getByTestId("legal-gate-band")).toBeVisible();
     await ep.getByTestId("legal-gate-resume").click();
-    // 服務條款 v2 一定要同意；這個帳號若在隱私權政策發布前註冊，畫面也會列出隱私權政策，一併同意
+    // 這個帳號在本情境發布條款之前註冊（新的一套環境，見 README）：服務條款 v2 與隱私權政策 v1 都要同意
+    await expect(gate.locator('[data-testid^="legal-gate-item-"]')).toHaveCount(2);
     await ep.getByTestId("legal-gate-accept-terms").click();
     await expect(ep.getByTestId("legal-gate-item-terms")).toHaveCount(0);
-    const privacyItem = ep.getByTestId("legal-gate-accept-privacy");
-    if (await privacyItem.isVisible()) await privacyItem.click();
+    await expect(ep.getByTestId("legal-gate-item-privacy")).toBeVisible();
+    await ep.getByTestId("legal-gate-accept-privacy").click();
     await expect(ep.getByTestId("legal-gate")).toHaveCount(0);
     await expect(ep.getByTestId("legal-gate-band")).toHaveCount(0);
-    void company;
   } finally {
     await fresh.close();
     await platform.context.close();
