@@ -8,7 +8,8 @@
   - `erpcrm_commands_total{action,outcome}`：命令管線（`pipeline`）每個命令記一次，`outcome` 是
     `ok`、`replayed`、`rejected`（Problem）或 `error`（其他例外）；背景工作程序的系統命令記在它
     自己的程序裡，不會出現在 API 程序的輸出；
-  - `erpcrm_login_failures_total`：帳號登入失敗（密碼、驗證碼）。
+  - `erpcrm_login_failures_total`：帳號登入失敗（密碼、驗證碼）；
+  - `erpcrm_log_write_failures_total`：錯誤日誌檔寫入失敗而丟掉的行數。
 - 讀取時才查資料庫的數值（`render`）：
   - `erpcrm_jobs_queued{kind}`、`erpcrm_jobs_oldest_age_seconds{kind}`（`job_stats`）；
   - `erpcrm_consumer_failures_total{consumer}`：事件讀取方的處理失敗紀錄數（preflight R-45）；
@@ -66,6 +67,9 @@ COMMANDS = Counter(
     "erpcrm_commands", "命令管線執行的命令數", ["action", "outcome"], registry=REGISTRY
 )
 LOGIN_FAILURES = Counter("erpcrm_login_failures", "帳號登入失敗次數", registry=REGISTRY)
+LOG_WRITE_FAILURES = Counter(
+    "erpcrm_log_write_failures", "錯誤日誌檔寫入失敗次數（丟掉的行數）", registry=REGISTRY
+)
 
 # 最近 5 分鐘的回應數與 5xx 數：每秒一格（秒, 全部, 5xx），只保留視窗內的格子
 _window: deque[list[int]] = deque()
@@ -123,14 +127,20 @@ def count_login_failure() -> None:
     LOGIN_FAILURES.inc()
 
 
+def count_log_write_failure() -> None:
+    LOG_WRITE_FAILURES.inc()
+
+
 # --- 資料庫的數值（平台健康頁、/api/ready 與 /api/metrics 共用）--------------------------
 
 # 未完成的工作（`bg_job_due_idx` 的範圍）：`queued` 是排隊中（含等待重試的 failed）的件數；
-# `oldest_age` 是可以被領取的工作（排隊中、等待重試、執行中但租期已過）中最早到期的等了幾秒
+# `oldest_age` 是可以被領取的工作（條件與 `jobs._CLAIM` 相同：排隊中、等待重試、執行中但租期
+# 已過且還有重試次數）中最早到期的等了幾秒
 _JOBS = text(
     "SELECT kind, count(*) FILTER (WHERE status IN ('queued', 'failed')) AS queued, "
     "COALESCE(EXTRACT(EPOCH FROM (:now - min(run_after) FILTER ("
-    "  WHERE run_after <= :now AND (status IN ('queued', 'failed') OR locked_until < :now)"
+    "  WHERE run_after <= :now AND (status IN ('queued', 'failed') "
+    "  OR (status = 'running' AND locked_until < :now AND attempts < max_attempts))"
     "))), 0) AS oldest_age "
     "FROM bg_job WHERE status IN ('queued', 'failed', 'running') GROUP BY kind ORDER BY kind"
 )

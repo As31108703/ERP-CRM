@@ -103,9 +103,20 @@ class InterceptHandler(logging.Handler):
             level: str | int = logger.level(record.levelname).name
         except ValueError:
             level = record.levelno
-        logger.opt(exception=record.exc_info or None).bind(logger_name=record.name).log(
-            level, record.getMessage()
-        )
+        try:
+            message = record.getMessage()
+            logger.opt(exception=record.exc_info or None).bind(logger_name=record.name).log(
+                level, message
+            )
+        except Exception as error:
+            # 不能拋回呼叫的函式庫，也不呼叫 handleError（它會把紀錄的參數印到 stderr）：
+            # 改寫一行固定訊息，只帶錯誤類型
+            try:
+                logger.bind(logger_name=record.name, error_type=type(error).__name__).log(
+                    level, FORMAT_FAILED
+                )
+            except Exception:
+                pass
 
 
 def mark_logged(exc: BaseException) -> None:
@@ -223,9 +234,33 @@ class _GuardedStream:
             pass
 
 
+WRITE_FAILED = "erpcrm：錯誤日誌檔寫不進去（請檢查 APP__LOG_DIR 的掛載與磁碟空間），之後不再提示\n"
+_write_failure_reported = False
+
+
+def _report_write_failure() -> None:
+    """錯誤檔寫入失敗：計數（`erpcrm_log_write_failures_total`），每個程序第一次另外在 stderr
+    印一行固定訊息（不含紀錄的任何內容）。本身不拋出。"""
+    global _write_failure_reported
+    try:
+        from src.platform import metrics
+
+        metrics.count_log_write_failure()
+    except Exception:
+        pass
+    if _write_failure_reported:
+        return
+    _write_failure_reported = True
+    try:
+        sys.stderr.write(WRITE_FAILED)
+    except Exception:
+        pass
+
+
 class DailyErrorFile:
     """錯誤檔：`{dir}/errors-{process}-{YYYY-MM-DD}.jsonl`（UTC 日期），換日時刪掉超過保留天數的
-    同種程序的檔。寫入出錯（磁碟滿、權限）時丟掉這一行，不拋出。"""
+    同種程序的檔。寫入出錯（磁碟滿、權限、掛載錯誤）時丟掉這一行並回報（`_report_write_failure`），
+    不拋出。"""
 
     def __init__(self, directory: str, process: str) -> None:
         self.directory = Path(directory)
@@ -246,7 +281,7 @@ class DailyErrorFile:
                 with self.path_for(today).open("a", encoding="utf-8") as fh:
                     fh.write(str(message))
         except Exception:
-            pass
+            _report_write_failure()
 
     def _purge(self, today: date) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)

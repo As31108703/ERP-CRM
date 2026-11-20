@@ -226,6 +226,45 @@ def test_formatter_failure_fails_closed(
     }
 
 
+def test_stdlib_format_error_fails_closed(capsys: pytest.CaptureFixture[str]) -> None:
+    """標準 logging 的參數與格式不符：不拋回呼叫端、不印 `--- Logging error ---`，只寫固定訊息。"""
+    stream = io.StringIO()
+    try:
+        logs.configure(stream=stream)
+        capsys.readouterr()
+        # 直接交給轉接的 handler（pytest 自己的擷取 handler 遇到格式錯誤會拋出，與這裡無關）
+        record = logging.LogRecord(
+            "tests.bad_args", logging.WARNING, __file__, 1, "寄給 %s 電話 %s", (CANARY_EMAIL,), None
+        )
+        logs.InterceptHandler().handle(record)
+        err = capsys.readouterr().err
+    finally:
+        logs.configure()
+    assert err == ""
+    line = json.loads(stream.getvalue().splitlines()[-1])
+    assert line["logger"] == "tests.bad_args" and line["message"] == logs.FORMAT_FAILED
+    assert line["error_type"] == "TypeError"
+    assert CANARY_EMAIL not in stream.getvalue()
+
+
+def test_error_file_write_failure_reported_once(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(logs, "_write_failure_reported", False)
+    blocked = tmp_path / "not-a-dir"
+    blocked.write_text("", encoding="utf-8")
+    sink = logs.DailyErrorFile(str(blocked), "api")
+    before = metrics.LOG_WRITE_FAILURES._value.get()
+    capsys.readouterr()
+    for _ in range(2):
+        sink(f'{{"message": "寄給 {CANARY_EMAIL}"}}\n')
+    err = capsys.readouterr().err
+    # 每個程序只提示一次、固定訊息、不含紀錄內容；每一行都計數
+    assert err == logs.WRITE_FAILED
+    assert CANARY_EMAIL not in err
+    assert metrics.LOG_WRITE_FAILURES._value.get() == before + 2
+
+
 def test_warnings_and_error_files(tmp_path: Path) -> None:
     stream = io.StringIO()
     try:
@@ -402,12 +441,22 @@ def test_ready_ok_and_degraded(
             ),
             {"at": now - timedelta(minutes=40), "until": now - timedelta(minutes=1)},
         )
+        # 租期已過、重試次數也用完：工作程序不會再領取（下一輪標為 dead），不算
+        conn.execute(
+            text(
+                "INSERT INTO bg_job (kind, run_after, max_attempts, attempts, created_at, status, "
+                "locked_by, locked_until) "
+                "VALUES ('billing.exhausted', :at, 3, 3, :at, 'running', 'w1', :until)"
+            ),
+            {"at": now - timedelta(minutes=50), "until": now - timedelta(minutes=1)},
+        )
     with Session(prod_engine) as db:
         stats = {j["kind"]: j for j in metrics.job_stats(db, clock.utcnow())}
     assert stats["channels.sync"]["queued"] == 1
     assert stats["channels.sync"]["oldest_age_seconds"] >= 30 * 60
     assert stats["billing.tick"]["queued"] == 0
     assert stats["billing.tick"]["oldest_age_seconds"] >= 40 * 60
+    assert stats["billing.exhausted"]["oldest_age_seconds"] == 0
     _status, body, _raw = _ready(client)
     assert {c["code"]: c for c in body["checks"]}["jobs_oldest_age"]["value"] >= 40 * 60
 
