@@ -311,21 +311,38 @@ _OPEN_BILL = text("SELECT 1 FROM billing_bill WHERE company_id = :c AND status =
 
 def choose_plan(ctx: CommandContext, plan_code: object, cycle: object, extra_seats: object) -> str:
     """命令 `billing.choose_plan`（唯讀時也可以執行）。"""
-    code, chosen_cycle, seats = _parse_choice(plan_code, cycle, extra_seats)
     company_id = ctx.require_workspace().id
-    row = lock(ctx.db, company_id)
+    choose(ctx.db, company_id, plan_code, cycle, extra_seats, ctx.now)
+    return str(company_id)
+
+
+def choose(
+    db: Session,
+    company_id: uuid.UUID,
+    plan_code: object,
+    cycle: object,
+    extra_seats: object,
+    now: datetime,
+    *,
+    operator_id: uuid.UUID | None = None,
+) -> SubscriptionRow:
+    """選擇方案的效果（公司端的 `billing.choose_plan` 與平台後台改方案共用）：寫入 `pending_*`；
+    試用、唯讀、停用中立即排入開帳單。`operator_id` 是平台後台操作的營運人員（帶進開帳單工作，
+    失敗時一律寫平台稽核）。呼叫端提交。"""
+    code, chosen_cycle, seats = _parse_choice(plan_code, cycle, extra_seats)
+    row = lock(db, company_id)
     if row is None:
         raise no_subscription()
-    plan = plans.get(ctx.db, code)
+    plan = plans.get(db, code)
     if plan is None or not plan.active or plan.code == plans.TRIAL:
         raise Problem(422, "payload_invalid", "沒有這個方案，請重新選擇")
     if row.status in (SUSPENDED, CLOSED):
         raise Problem(409, "subscription_status", "這家公司目前暫停使用，不能變更方案。請聯絡客服")
-    if ctx.db.execute(_OPEN_BILL, {"c": company_id}).first() is not None:
+    if db.execute(_OPEN_BILL, {"c": company_id}).first() is not None:
         # 一家公司同時只有一張待付款的帳單（不重複開出電子發票，Task 9 I-1）
         raise Problem(409, "bill_open", BILL_OPEN_MESSAGE)
     if plan.seats is not None:
-        used = limits.seats_used(ctx.db, company_id)
+        used = limits.seats_used(db, company_id)
         allowed = plan.seats + seats
         if used > allowed:
             raise Problem(
@@ -339,14 +356,89 @@ def choose_plan(ctx: CommandContext, plan_code: object, cycle: object, extra_sea
     row.pending_cycle = chosen_cycle
     row.pending_extra_seats = seats
     row.row_version += 1
-    row.updated_at = ctx.now
-    ctx.db.add(row)
-    ctx.db.flush()
+    row.updated_at = now
+    db.add(row)
+    db.flush()
     if row.status in (TRIALING, READ_ONLY, CANCELLED):
         # 立即開帳單（Task 9）：平台工作，不屬於任何公司（R-21）。同一天重複選方案只排一筆
         # （去重鍵是公司與本期開始日）；工作執行時才讀 `pending_*`，所以開出的是最後的選擇
-        enqueue_bill(ctx.db, company_id, taipei_date(ctx.now), ctx.now)
-    return str(company_id)
+        enqueue_bill(db, company_id, taipei_date(now), now, operator_id=operator_id)
+    return row
+
+
+# --- 平台後台的訂閱操作（Task 11）：延長試用、停權與解除 ------------------------------------
+
+TRIAL_EXTEND_MAX_DAYS = 30
+
+
+def extend_trial(row: SubscriptionRow, days: object, now: datetime) -> tuple[str, str]:
+    """延長試用 `days`（1–30）天，直接改 `row`（呼叫端已鎖住並提交），回傳 `(原狀態, 新狀態)`。
+
+    - 試用中：`trial_ends_at` 往後延；
+    - 試用到期轉唯讀（`trial_expired`）：回到試用中，從現在起算 `days` 天，清掉刪除日期。
+    其他狀態 409 `subscription_status`。"""
+    ensure(
+        isinstance(days, int) and not isinstance(days, bool) and 1 <= days <= TRIAL_EXTEND_MAX_DAYS,
+        422,
+        "payload_invalid",
+        f"延長天數需為 1 到 {TRIAL_EXTEND_MAX_DAYS} 的整數",
+    )
+    assert isinstance(days, int)
+    before = row.status
+    if row.status == TRIALING and row.trial_ends_at is not None:
+        row.trial_ends_at = max(row.trial_ends_at, now) + timedelta(days=days)
+    elif row.status == READ_ONLY and row.read_only_reason == "trial_expired":
+        row.status = TRIALING
+        row.trial_ends_at = now + timedelta(days=days)
+        row.read_only_reason = None
+        row.purge_after = None
+    else:
+        raise Problem(
+            409, "subscription_status", "只有試用中或試用到期的公司可以延長試用，請改用改方案"
+        )
+    row.row_version += 1
+    row.updated_at = now
+    return before, row.status
+
+
+SUSPEND_REASON_MAX = 200
+
+
+def suspend(row: SubscriptionRow, reason: object, now: datetime) -> tuple[str, str]:
+    """平台停權（濫用等）：轉為 `suspended`（唯讀，需人工解除），記下原本的狀態與唯讀原因。
+    已停權或已刪除 409 `subscription_status`。呼叫端已鎖住並提交。"""
+    ensure(
+        isinstance(reason, str) and 0 < len(reason.strip()) <= SUSPEND_REASON_MAX,
+        422,
+        "payload_invalid",
+        f"請填停權原因，{SUSPEND_REASON_MAX} 字以內",
+    )
+    assert isinstance(reason, str)
+    if row.status in (SUSPENDED, CLOSED):
+        raise Problem(409, "subscription_status", "這家公司已經暫停使用或已刪除")
+    before = row.status
+    row.suspended_from_status = row.status
+    row.suspended_from_reason = row.read_only_reason
+    row.status = SUSPENDED
+    row.suspended_reason = reason.strip()
+    row.row_version += 1
+    row.updated_at = now
+    return before, row.status
+
+
+def unsuspend(row: SubscriptionRow, now: datetime) -> tuple[str, str]:
+    """解除平台停權：還原停權前的狀態與唯讀原因（之後的到期轉換由每日排程照常計算）。
+    不是平台停權的公司（例如統一編號已釋出）409 `subscription_status`。"""
+    if row.status != SUSPENDED or row.suspended_from_status is None:
+        raise Problem(409, "subscription_status", "這家公司不是由平台停權，不能在這裡解除")
+    before = row.status
+    row.status = row.suspended_from_status
+    row.read_only_reason = row.suspended_from_reason
+    row.suspended_from_status = row.suspended_from_reason = None
+    row.suspended_reason = None
+    row.row_version += 1
+    row.updated_at = now
+    return before, row.status
 
 
 # --- 帳單（Task 9）的期間與排入 ------------------------------------------------------------

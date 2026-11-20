@@ -7,6 +7,9 @@
 - `reset-password EMAIL`：沒有寄信設定時，印出一次性重設密碼連結（1 小時內有效）；
 - `invite-link EMAIL --role R [--role R ...]`：沒有寄信設定時，印出加入公司的邀請連結
   （7 天內有效）；自架版只有一家公司，邀請一律加入這家公司；
+- `platform-operator create --email E --name N`：雲端版建立第一位平台管理員（只能在還沒有任何
+  有效的平台管理員時執行，之後由管理員在平台後台邀請）。密碼同樣從標準輸入讀取；印出兩步驟驗證的
+  設定網址（只印這一次，不寫進日誌）；
 - `jobs run-once [--kind K]`：執行一筆到期的背景工作（自架版與除錯用，子專案 2 §5.18），
   印出執行數；兩種模式都可以用，模擬模式只執行宣告 `simulation=True` 的種類。
 
@@ -31,6 +34,7 @@ from src.core.problem import Problem
 from src.modules.auth import passwords, service, tokens
 from src.modules.auth.entity import AccountRow
 from src.modules.company import service as company_service
+from src.modules.platform_admin import operators as platform_operators
 from src.platform import audit, jobs
 from src.platform.context import WorkspaceRow
 from src.platform.instance import check_instance
@@ -186,6 +190,24 @@ def _invite_link(args: argparse.Namespace, settings: Settings) -> None:
     _print_link(settings, "invite", token, "邀請連結（7 天內有效，只能使用一次）：")
 
 
+def _platform_operator_create(args: argparse.Namespace, settings: Settings) -> None:
+    if settings.app.deployment != "cloud":
+        raise CliError("not_available", "平台管理後台只用於雲端版")
+    password = _read_password()
+    with session_for(settings) as db:
+        # 已有平台管理員時 409 admin_exists（結束碼 1「已有平台管理員，請由管理員邀請」）
+        _operator, uri = platform_operators.create_first_admin(
+            db, settings, email=args.email, name=args.name, password=password
+        )
+        db.commit()
+    print("已建立平台管理員。請用驗證器 App（例如 Google Authenticator）掃描或手動輸入以下網址：")
+    print(uri)
+    print(
+        "這個網址只顯示這一次，請不要轉傳或截圖保存。手機遺失時無法自行重設，"
+        "請由另一位平台管理員邀請新帳號，再停用原本的帳號。"
+    )
+
+
 def _jobs_run_once(args: argparse.Namespace, settings: Settings) -> None:
     engine = make_engine(settings)
     try:
@@ -225,6 +247,13 @@ def _parser() -> argparse.ArgumentParser:
         help="角色，可重複：owner、accountant、sales、warehouse、bookkeeper",
     )
     invite.set_defaults(run=_invite_link)
+
+    platform = sub.add_parser("platform-operator", help="雲端版：平台管理後台的營運人員")
+    platform_sub = platform.add_subparsers(dest="platform_command", required=True)
+    first = platform_sub.add_parser("create", help="建立第一位平台管理員")
+    first.add_argument("--email", required=True)
+    first.add_argument("--name", required=True, help="顯示名稱")
+    first.set_defaults(run=_platform_operator_create)
 
     jobs_parser = sub.add_parser("jobs", help="背景工作")
     jobs_sub = jobs_parser.add_subparsers(dest="jobs_command", required=True)

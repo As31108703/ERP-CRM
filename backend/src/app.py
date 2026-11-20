@@ -47,6 +47,7 @@ from src.modules.license.router import router as license_router
 from src.modules.logistics.map_sessions import map_router as cvs_map_router
 from src.modules.manufacturing.router import router as manufacturing_router
 from src.modules.migration.router import router as migration_router
+from src.modules.platform_admin.router import router as platform_admin_router
 from src.modules.projects.router import router as projects_router
 from src.modules.reports.router import router as reports_router
 from src.modules.sales.router import router as sales_router
@@ -204,6 +205,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # 系統授權（子專案 6 §5.4）：只在自架版；雲端版的 `/api/v1/license` 一律 404
         if settings.app.deployment == "self_hosted":
             app.include_router(license_router)
+        # 平台管理後台（子專案 6 §5.5.7）：只在雲端版；網域與 IP 白名單由 `platform_guard` 檢查，
+        # 自架版與模擬模式的 `/api/v1/platform/` 一律 404
+        if settings.app.deployment == "cloud":
+            app.include_router(platform_admin_router)
     # 開放 API（子專案 5，API 金鑰身分）：自己的子應用，兩種模式都掛（模擬模式是沙盒）；
     # 子應用有自己的 state 與錯誤處理器（裁定 R-22），安全標頭 middleware 照樣套用
     app.mount(OPEN_API_PREFIX, create_open_api(settings, engine))

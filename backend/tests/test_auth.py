@@ -834,18 +834,32 @@ def _routes(app) -> list[tuple[str, str]]:
     return sorted(out)
 
 
+PLATFORM = "/api/v1/platform"
+
+
 def test_production_routes_require_auth(prod: TestClient, outbox: list):
     """沒有登入時，正式模式的每個 /api/v1 路由不是 401 就是 404，且不建立任何 session。"""
     routes = _routes(prod.app)
     assert ("GET", f"{AUTH}/me") in routes
     assert len(routes) > 50
+    # 平台管理後台（子專案 6 Task 11）的帳號另外一套：沒有平台工作階段一律 401
+    # platform_auth_required；不需要工作階段的登入與接受邀請，空的內容一律被拒、不發 cookie
+    platform_public = {
+        f"{PLATFORM}/auth/login": (422, "payload_invalid"),
+        f"{PLATFORM}/auth/accept": (410, "token_invalid"),
+        f"{PLATFORM}/auth/accept/setup": (410, "token_invalid"),
+    }
     for method, path in routes:
         res = prod.request(method, path, content=b"{}", headers=ORIGIN)
-        assert error(res) in {(401, "auth_required"), (404, "not_available_in_production")}, (
-            method,
-            path,
-            res.text,
-        )
+        if path.startswith(f"{PLATFORM}/"):
+            expected = platform_public.get(path, (401, "platform_auth_required"))
+            assert error(res) == expected, (method, path, res.text)
+            assert "erpcrm_platform=" not in res.headers.get("set-cookie", "")
+        else:
+            assert error(res) in {
+                (401, "auth_required"),
+                (404, "not_available_in_production"),
+            }, (method, path, res.text)
         assert "erpcrm_session" not in res.headers.get("set-cookie", "")
     assert count(prod.app.state.engine, "workspace_session") == 0
 

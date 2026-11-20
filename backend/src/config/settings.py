@@ -26,6 +26,51 @@ class BillingConfig(BaseModel):
     bank_instructions: str = ""
 
 
+class PlatformConfig(BaseModel):
+    """平台管理後台（子專案 6 §5.5.7，只在雲端正式模式掛載）的存取限制。
+
+    - `allowed_hosts`：非空時只接受這些網域（`Host` 標頭，不分大小寫；可帶埠號），其他一律
+      404 `not_found`。建議用和客戶不同的子網域
+      （`APP__PLATFORM__ALLOWED_HOSTS='["ops.example.com"]'`）；
+    - `allowed_cidrs`：非空時只接受這些網段的用戶端 IP（`APP__PLATFORM__ALLOWED_CIDRS`），IP 取
+      連線來源（反向代理後面由 uvicorn 的 `--proxy-headers --forwarded-allow-ips` 處理，不直接讀
+      X-Forwarded-For）；
+    - 兩者都空時不限制（啟動時記一筆提醒，見 `integration_warnings`）。
+    格式不符時拒絕啟動，訊息不帶入輸入值。"""
+
+    model_config = _HIDE_INPUT
+
+    allowed_hosts: list[str] = []
+    allowed_cidrs: list[str] = []
+
+    @field_validator("allowed_hosts")
+    @classmethod
+    def _check_hosts(cls, value: list[str]) -> list[str]:
+        out: list[str] = []
+        for raw in value:
+            host = raw.strip().casefold() if isinstance(raw, str) else ""
+            if not host or any(c in host for c in "/@?#* \t"):
+                # 不帶入輸入值
+                raise ValueError(
+                    "APP__PLATFORM__ALLOWED_HOSTS 只能列網域名稱（可帶埠號），不含網址開頭或路徑"
+                )
+            out.append(host)
+        return out
+
+    @field_validator("allowed_cidrs")
+    @classmethod
+    def _check_cidrs(cls, value: list[str]) -> list[str]:
+        out: list[str] = []
+        for raw in value:
+            try:
+                out.append(str(ipaddress.ip_network(raw.strip(), strict=False)))
+            except (ValueError, AttributeError):
+                raise ValueError(
+                    "APP__PLATFORM__ALLOWED_CIDRS 必須是 IP 網段（例如 10.0.0.0/8）"
+                ) from None
+        return out
+
+
 class AppConfig(BaseModel):
     model_config = _HIDE_INPUT
 
@@ -64,6 +109,9 @@ class AppConfig(BaseModel):
     # 自架版的授權檔路徑（`APP__LICENSE_FILE`，子專案 6 §5.4.1）；也可以由老闆在「系統授權」頁
     # 上傳（存進資料庫）。兩者都有時取簽發時間較晚的一份
     license_file: str | None = None
+    # 平台管理後台的網域與 IP 白名單
+    # （`APP__PLATFORM__ALLOWED_HOSTS`、`APP__PLATFORM__ALLOWED_CIDRS`）
+    platform: PlatformConfig = PlatformConfig()
 
     @field_validator("public_url")
     @classmethod
@@ -302,6 +350,17 @@ def integration_warnings(settings: "Settings") -> list[str]:
         warnings.append(
             "已設定 INTEGRATIONS__WEBHOOK_STUB_HOST：送往測試替身主機的 webhook 不受內部位址限制，"
             "只能用在測試環境"
+        )
+    app = settings.app
+    if (
+        app.mode == "production"
+        and app.deployment == "cloud"
+        and not app.platform.allowed_hosts
+        and not app.platform.allowed_cidrs
+    ):
+        warnings.append(
+            "平台管理後台沒有限制網域與 IP（APP__PLATFORM__ALLOWED_HOSTS、"
+            "APP__PLATFORM__ALLOWED_CIDRS 都是空的），上線前請設定"
         )
     return warnings
 
