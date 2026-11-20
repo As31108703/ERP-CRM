@@ -38,7 +38,7 @@ from src.config.settings import Settings
 from src.core import clock
 from src.core.ids import token_hex
 from src.core.problem import Problem
-from src.middleware.session import hash_token, request_scheme
+from src.middleware.session import cookie_secure, hash_token
 from src.modules.auth import passwords, throttle, totp
 from src.modules.auth import service as auth_service
 from src.modules.platform_admin.entity import (
@@ -238,10 +238,7 @@ def check_csrf(request: Request, ctx: OperatorContext) -> None:
 
 
 def _secure(settings: Settings, request: Request) -> bool:
-    public = settings.app.public_url or ""
-    return public.startswith("https://") or request_scheme(request.scope, request.headers) == (
-        "https"
-    )
+    return cookie_secure(settings, request.scope, request.headers)
 
 
 def _set_cookie(settings: Settings, request: Request, response: Response, token: str, age: int):

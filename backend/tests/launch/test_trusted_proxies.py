@@ -25,7 +25,7 @@ from sqlalchemy import Engine, text
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from src.modules.auth import throttle
-from tests.prod_helpers import CLOUD_MAIL, SITE, error
+from tests.prod_helpers import CLOUD_MAIL, PASSWORD, SITE, error, make_account
 
 REPO = Path(__file__).resolve().parents[3]
 SCRIPT = REPO / "frontend" / "trusted-proxies.sh"
@@ -34,13 +34,13 @@ NGINX_IP = "172.31.182.10"
 P = "/api/v1/platform"
 
 
-def _generate(tmp_path: Path, value: str | None) -> tuple[int, str, str]:
+def _generate(tmp_path: Path, value: str | None, cwd: Path | None = None) -> tuple[int, str, str]:
     out = tmp_path / "trusted_proxies.conf"
     env = {"PATH": os.environ["PATH"], "TRUSTED_PROXIES_CONF": str(out)}
     if value is not None:
         env["TRUSTED_PROXIES"] = value
     result = subprocess.run(
-        ["sh", str(SCRIPT)], env=env, capture_output=True, text=True, check=False
+        ["sh", str(SCRIPT)], env=env, capture_output=True, text=True, check=False, cwd=cwd
     )
     content = out.read_text(encoding="utf-8") if out.exists() else ""
     return result.returncode, result.stderr, content
@@ -56,27 +56,70 @@ def test_generator_default_trusts_nobody(tmp_path: Path) -> None:
 
 
 def test_generator_lists_trusted_hops(tmp_path: Path) -> None:
-    code, err, conf = _generate(tmp_path, "172.31.182.1, 10.0.0.0/8;fd00::/8")
+    code, err, conf = _generate(tmp_path, "172.31.182.1, 10.0.0.0/8;fd00::/16")
     assert code == 0, err
     assert re.findall(r"set_real_ip_from (\S+);", conf) == [
         "172.31.182.1",
         "10.0.0.0/8",
-        "fd00::/8",
+        "fd00::/16",
     ]
     assert "real_ip_recursive on;" in conf and "real_ip_header X-Forwarded-For;" in conf
-    for entry in ("172.31.182.1", "10.0.0.0/8", "fd00::/8"):
+    for entry in ("172.31.182.1", "10.0.0.0/8", "fd00::/16"):
         assert f"    {entry} 1;" in conf
 
 
 @pytest.mark.parametrize(
     "value",
-    ["*", "0.0.0.0/0", "::/0", "1.2.3.4;include /etc/passwd", "host.example", "/8", "1.2.3.4/"],
+    [
+        "*",
+        "0.0.0.0/0",
+        "::/0",
+        "1.2.3.4;include /etc/passwd",
+        "host.example",
+        "/8",
+        "1.2.3.4/",
+        # 網段長度以數字判斷：/00 也是 0；拆成兩半的「全部」也不行（IPv4 至少 /8、IPv6 至少 /16）
+        "0.0.0.0/00",
+        "0.0.0.0/1,128.0.0.0/1",
+        "10.0.0.0/7",
+        "fd00::/8",
+        "::/015",
+        "1.2.3.4/33",
+        "fd00::/129",
+        "1.2.3.4/x8",
+    ],
 )
 def test_generator_refuses_trust_all_and_garbage(tmp_path: Path, value: str) -> None:
     code, err, conf = _generate(tmp_path, value)
     assert code == 1
     assert "TRUSTED_PROXIES" in err
     assert conf == ""
+
+
+def test_generator_prefix_boundaries(tmp_path: Path) -> None:
+    for value in (
+        "10.0.0.0/8",
+        "10.0.0.0/08",
+        "10.0.0.0/00000008",
+        "1.2.3.4/32",
+        "fd00::/16",
+        "2001:db8::1/128",
+    ):
+        code, err, conf = _generate(tmp_path, value)
+        assert code == 0, (value, err)
+        assert f"set_real_ip_from {value};" in conf
+
+
+def test_generator_does_not_glob(tmp_path: Path) -> None:
+    """清單以空白切開時不做檔名展開（set -f）：目前目錄有 `10.0.0.1` 這個檔案時，`10.0.0.?`
+    與 `*` 不會被展開成它。"""
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    (cwd / "10.0.0.1").write_text("")
+    for value in ("10.0.0.?", "*", "10.0.0.[0-9]"):
+        code, err, conf = _generate(tmp_path, value, cwd=cwd)
+        assert code == 1, (value, conf)
+        assert "10.0.0.1" not in conf
 
 
 def _map_rules(conf: str, variable: str) -> tuple[list[tuple[str, str]], str]:
@@ -213,3 +256,47 @@ def test_client_ip_through_trusted_nginx(
     )
     assert res.status_code == 401, res.text
     assert _login_ip_counted(prod_engine, "5.6.7.8")
+
+
+# --- cookie 的 Secure：對外網址是 https 時一律加上（N-3） ------------------------------------
+
+
+def _set_cookies(res: Any) -> list[str]:
+    return res.headers.get_list("set-cookie")
+
+
+@pytest.mark.parametrize(
+    ("public_url", "base", "secure"),
+    [
+        # 從對外網址進來，但前面的代理沒有設定成可信任（請求看起來是 http）：仍然 Secure
+        ("https://erp.example.test", "http://erp.example.test", True),
+        ("https://erp.example.test", "http://ERP.example.test:80", True),
+        # 直接以 http 連本機或內網位址：不加，才能在 http 上登入
+        ("https://erp.example.test", "http://localhost:18082", False),
+        ("http://localhost:18082", "http://localhost:18082", False),
+        (None, "http://erp.example.test", False),
+    ],
+)
+def test_cookie_secure_follows_public_url(
+    make_prod_client: Callable[..., TestClient],
+    prod_engine: Engine,
+    public_url: str | None,
+    base: str,
+    secure: bool,
+) -> None:
+    """N-3：對外網址是 https、請求的主機就是它時，cookie 一律 Secure（不依賴 X-Forwarded-Proto）；
+    本機 http 的設定照舊，而且登入後下一個請求帶得回 cookie。"""
+    app = make_prod_client(public_url=public_url).app
+    client = TestClient(app, base_url=base)
+    make_account(prod_engine, "owner@example.com")
+    res = client.post(
+        "/api/v1/auth/login",
+        json={"email": "owner@example.com", "password": PASSWORD},
+        headers={"Origin": base.lower().replace(":80", "")},
+    )
+    assert res.status_code == 200, res.text
+    [auth] = [c for c in _set_cookies(res) if c.startswith("erpcrm_auth=")]
+    assert ("; Secure" in auth) is secure
+    if not secure:
+        # http 上登入後可以繼續使用
+        assert client.get("/api/v1/auth/me").status_code == 200

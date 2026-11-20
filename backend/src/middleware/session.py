@@ -16,6 +16,7 @@
 
 import hashlib
 import re
+from urllib.parse import urlsplit
 
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.requests import Request, cookie_parser
@@ -71,6 +72,25 @@ def request_scheme(scope: Scope, headers: Headers) -> str:
     return (_first(headers.get("x-forwarded-proto")) or scope.get("scheme", "http")).lower()
 
 
+def cookie_secure(settings: Settings, scope: Scope, headers: Headers) -> bool:
+    """cookie 是否加上 Secure：這個請求是 https（前端 nginx 只在前一層是可信任的代理時轉送
+    X-Forwarded-Proto），或 `APP__PUBLIC_URL` 是 https 而且請求的主機就是那個網址的主機（使用者
+    從對外網址進來；前面的代理沒有設定成可信任、標頭不被採用時也一樣 Secure）。
+
+    直接以 http 連本機或內網位址（主機不是對外網址的，例如 localhost:18082）的設定照舊不加，
+    才能在 http 上登入。"""
+    if request_scheme(scope, headers) == "https":
+        return True
+    public = settings.app.public_url or ""
+    if not public.startswith("https://"):
+        return False
+    public_host = (urlsplit(public).hostname or "").casefold()
+    host = (_first(headers.get("host")) or "").casefold()
+    # Host 標頭可能帶埠號（IPv6 位址以方括號包住）
+    request_host = urlsplit(f"//{host}").hostname or ""
+    return bool(public_host) and request_host == public_host
+
+
 def cookie_header(token: str, settings: Settings, secure: bool) -> str:
     max_age = MAX_AGE_PUBLIC_DEMO if settings.app.public_demo else MAX_AGE_PRIVATE
     value = f"{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}"
@@ -104,7 +124,7 @@ class SessionCookieMiddleware:
 
         token = _read_token(headers) or token_hex(32)
         scope.setdefault("state", {})["session_token"] = token
-        cookie = cookie_header(token, settings, request_scheme(scope, headers) == "https")
+        cookie = cookie_header(token, settings, cookie_secure(settings, scope, headers))
 
         async def send_with_cookie(message: Message) -> None:
             if message["type"] == "http.response.start":

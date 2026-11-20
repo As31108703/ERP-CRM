@@ -12,10 +12,13 @@
 # - 後端（uvicorn --forwarded-allow-ips）只信任這個 nginx 一層，收到的 X-Forwarded-For 最右邊
 #   就是 nginx 判斷出的用戶端。
 #
-# 只接受 IPv4／IPv6 位址或網段；不接受 `*`、`0.0.0.0/0`、`::/0` 這類「全部信任」的寫法，
-# 格式不對時結束碼 1（nginx 不啟動），訊息只列出不合格的那一項。
+# 只接受 IPv4／IPv6 位址或網段；不接受 `*`、`0.0.0.0/0`、`::/0` 這類「全部信任」的寫法：
+# 網段長度以數字判斷（`/00` 也是 0），IPv4 至少 /8、IPv6 至少 /16（`0.0.0.0/1,128.0.0.0/1` 這種
+# 拆開的寫法也不行）。格式不對時結束碼 1（nginx 不啟動），訊息只列出不合格的那一項。
 
 set -eu
+# 清單以空白切開時不做檔名展開（`*`、`?` 不會變成目前目錄裡的檔名）
+set -f
 
 out="${TRUSTED_PROXIES_CONF:-/etc/nginx/trusted_proxies.conf}"
 list=$(printf '%s' "${TRUSTED_PROXIES:-}" | tr ',;' '  ')
@@ -32,6 +35,32 @@ for entry in $list; do
         *)
             echo "TRUSTED_PROXIES 只能列 IP 位址或網段：$entry" >&2
             exit 1
+            ;;
+    esac
+    case "$entry" in
+        */*)
+            prefix=${entry#*/}
+            case "$prefix" in
+                "" | *[!0-9]*)
+                    echo "TRUSTED_PROXIES 的網段長度必須是數字：$entry" >&2
+                    exit 1
+                    ;;
+            esac
+            # 去掉開頭的 0 再當十進位比較（`/08` 不是八進位，`/00` 是 0）
+            digits=$(printf '%s' "$prefix" | sed 's/^0*//')
+            if [ "${#digits}" -gt 3 ]; then
+                echo "TRUSTED_PROXIES 的網段長度不正確：$entry" >&2
+                exit 1
+            fi
+            length=$((${digits:-0} + 0))
+            case "$entry" in
+                *:*) min=16 max=128 ;;
+                *) min=8 max=32 ;;
+            esac
+            if [ "$length" -lt "$min" ] || [ "$length" -gt "$max" ]; then
+                echo "TRUSTED_PROXIES 的網段太大或不正確（IPv4 至少 /8、IPv6 至少 /16）：$entry" >&2
+                exit 1
+            fi
             ;;
     esac
 done
