@@ -9,8 +9,11 @@
 - `rejected`：被加值中心退回（發票，或退回產生而沒有開出的折讓）：`title` 是錯誤訊息，下一步
   「修改後按『重送』」。已人工確認「沒有開出」的折讓不再列。
 - `duplicate_number`：加值中心回傳的號碼已用在另一張發票。
-- `retry_exceeded`：還沒開出、已經送出超過 3 次（`attempts > 3`）：「已經重試 {n} 次仍然失敗：
-  {錯誤}。系統會繼續重試，也可以按『重試』」。
+- `send_failed`：還沒開出、送出失敗過（`last_error_code` 有值）：**第一次失敗就列**（SP6 使用者
+  決定，原本要失敗 4 次以上）。第一次「送出加值中心失敗：{錯誤}」，之後「已經送出 {n} 次仍然
+  失敗：{錯誤}」；下一步「系統會自動重試，你也可以按『重試』立刻重新送出」。可以重新送出時
+  （`manual.may_retry`）帶動作 `retry_issue`（`einvoice.retry`，新的世代重新排入；上一次可能
+  已開出時先查詢，不會重複開立）。
 - `deadline_near`：距離存證期限不到 24 小時、還沒存證；`store_overdue`：過了存證期限仍未存證（
   已開出的：「加值中心還沒把這張發票上傳到財政部，已超過存證期限。請聯絡綠界客服確認」）。
   發票與折讓都看；暫停中（`held_reason`）的發票還沒開立，不看期限（開出時重算）；已確認存證
@@ -49,7 +52,7 @@
   時間晚於變動）不再列出。
 
 每一項另有 `request_id`（只有通路彙總的兩項有值）與 `actions`（`{動作: 目前角色能不能執行}`，
-大部分是空的；`rebuild_draft`、`retry_void`、`retry_allowance_void` 見 `ACTIONS`）。
+大部分是空的；`retry_issue`、`rebuild_draft`、`retry_void`、`retry_allowance_void` 見 `ACTIONS`）。
 
 `count(db, company_id)`（記帳士待辦 `extra` 的「發票異常」，裁定 R-2）與 `summary(db, company_id,
 now)`（`GET /summary`：`{status, status_label, headline, attention_count, held_count,
@@ -70,7 +73,7 @@ from sqlmodel import Session, select
 
 from src.core import clock
 from src.modules.einvoice import allowances as alw
-from src.modules.einvoice import api, drafts, issuing, tracks, voiding
+from src.modules.einvoice import api, drafts, issuing, manual, tracks, voiding
 from src.modules.einvoice.entity import (
     TRACK_ABSENT,
     EinvoiceAllowanceRow,
@@ -85,12 +88,11 @@ from src.modules.einvoice.periods import TAIPEI, invoice_period, period_label, t
 from src.modules.einvoice.store_handler import NEGATIVE_SUM
 
 NEAR = timedelta(hours=24)
-RETRY_LIMIT = 3
 ANOMALY_CODES = frozenset(
     {
         "rejected",
         "duplicate_number",
-        "retry_exceeded",
+        "send_failed",
         "deadline_near",
         "store_overdue",
         "needs_manual_check",
@@ -116,8 +118,9 @@ HEADLINE_ANOMALIES = "發票異常 {n} 張"
 HEADLINE_OK = "沒有發票異常"
 NEXT_REJECTED = "修改後按『重送』"
 NEXT_DUPLICATE = "請向加值中心確認這張發票的號碼，確認後按『重試』，系統會先查詢再記下結果"
-RETRY_TITLE = "已經重試 {n} 次仍然失敗：{message}"
-RETRY_NEXT = "系統會繼續重試，也可以按『重試』"
+SEND_FAILED_FIRST = "送出加值中心失敗：{message}"
+SEND_FAILED_TITLE = "已經送出 {n} 次仍然失敗：{message}"
+SEND_FAILED_NEXT = "系統會自動重試，你也可以按『重試』立刻重新送出"
 NEAR_TITLE_UNISSUED = "這張發票還沒開出，距離存證期限不到 24 小時"
 NEAR_NEXT_UNISSUED = "加值中心恢復後系統會自動送出，也可以按『重試』；有錯誤的請先修正"
 NEAR_TITLE_ISSUED = "這張發票距離存證期限不到 24 小時，加值中心還沒確認上傳到財政部"
@@ -204,6 +207,7 @@ VOID_STUCK_NEXT = (
 ALLOWANCE_VOID_STUCK = "作廢一直沒有確定結果，系統已經停止重試，折讓單停在作廢中"
 # 項目上的動作 → 命令（`item_out` 依角色算 True／False）
 ACTIONS = {
+    "retry_issue": manual.RETRY_ACTION,
     "rebuild_draft": drafts.REBUILD_ACTION,
     "retry_void": voiding.RETRY_ACTION,
     "retry_allowance_void": alw.RETRY_VOID_ACTION,
@@ -295,7 +299,7 @@ def _invoice_anomalies(db: Session, company_id: uuid.UUID, now: datetime) -> lis
                     and_(
                         e.status.in_(_UNISSUED),  # type: ignore[attr-defined]
                         e.number.is_(None),  # type: ignore[union-attr]
-                        e.attempts > RETRY_LIMIT,
+                        e.last_error_code.is_not(None),  # type: ignore[union-attr]
                     ),
                     and_(
                         e.held_reason.is_(None),  # type: ignore[union-attr]
@@ -321,9 +325,13 @@ def _invoice_anomalies(db: Session, company_id: uuid.UUID, now: datetime) -> lis
                 deadline = inv.store_deadline_at
                 out.append(AttentionItem("rejected", *base, message, NEXT_REJECTED, deadline))
         unissued = inv.number is None
-        if inv.status in _UNISSUED and unissued and inv.attempts > RETRY_LIMIT:
-            title = RETRY_TITLE.format(n=inv.attempts, message=message or "加值中心沒有回應")
-            out.append(AttentionItem("retry_exceeded", *base, title, RETRY_NEXT, None))
+        if inv.status in _UNISSUED and unissued and inv.last_error_code is not None:
+            template = SEND_FAILED_TITLE if inv.attempts > 1 else SEND_FAILED_FIRST
+            title = template.format(n=inv.attempts, message=message or "加值中心沒有回應")
+            actions = ("retry_issue",) if manual.may_retry(inv) else ()
+            out.append(
+                AttentionItem("send_failed", *base, title, SEND_FAILED_NEXT, None, actions=actions)
+            )
         if str(inv.id) in stuck:
             out.append(AttentionItem("needs_manual_check", *base, MANUAL_TITLE, MANUAL_NEXT, None))
         if inv.held_reason is None and inv.stored_at is None:

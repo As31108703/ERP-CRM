@@ -91,6 +91,7 @@ NOT_FIXABLE = frozenset({"negative_lines", "mixed_zero_rated"})
 ZERO_REASONS = tuple(f"7{n}" for n in range(1, 10))
 CLEARANCE_MARKS = ("1", "2")
 MSG_NOT_LIVE = "電子發票還沒啟用，請先完成『電子發票設定』"
+RETRY_ACTION = "einvoice.retry"
 MSG_RETRY = "只有等待重新送出、而且送出失敗過的發票可以重新送出"
 MSG_FIX = "只有被退回的發票可以修正"
 MSG_NOT_FIXABLE = "這張發票的問題在來源單據的金額，請回到來源單據修改"

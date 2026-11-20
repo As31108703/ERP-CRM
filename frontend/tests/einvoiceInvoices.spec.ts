@@ -1002,6 +1002,40 @@ describe("einvoice invoices", () => {
     expect(wrapper.find("[data-testid=einv-attention-allowance_void_stuck]").exists()).toBe(false);
   });
 
+  it("attention retry issue button follows actions and sends retry with the detail version", async () => {
+    const item = (code: string, over: Obj) => ({ code, invoice_id: INV, allowance_id: null, number: null, source_doc_no: "SH-1", title: `${code} 的原因（後端）`, next_step: `${code} 的下一步（後端）`, deadline_at: null, request_id: null, actions: {}, ...over });
+    let open = true;
+    const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+    const fetchMock = stubApi(
+      einvBase({
+        [`${API}/attention`]: () => json({ items: open ? [item("send_failed", { actions: { retry_issue: true } }), item("deadline_near", { actions: {} })] : [], count: open ? 1 : 0 }),
+        [`${API}/invoices/${INV}`]: detail({ row_version: 5 }),
+        [`POST ${API}/invoices/${INV}/retry`]: () => {
+          open = false;
+          return json({ result: INV });
+        },
+      }),
+    );
+    const { wrapper } = await mountApp("/erp/einvoice/invoices?tab=attention");
+    const failed = wrapper.get("[data-testid=einv-attention-send_failed]");
+    expect(failed.get("[data-testid=einv-attention-title]").text()).toBe("send_failed 的原因（後端）");
+    expect(wrapper.get("[data-testid=einv-attention-deadline_near]").find("button").exists()).toBe(false);
+    await failed.get("[data-testid=einv-attention-retry-issue]").trigger("click");
+    await settle();
+    const calls = callsTo(fetchMock, `${API}/invoices/${INV}/retry`);
+    expect(calls).toHaveLength(1);
+    expect(bodyOf(calls[0])).toEqual({});
+    expect(header(calls[0], "If-Match-Record")).toBe("5");
+    expect(wrapper.get("[data-testid=einv-attention-notice]").text()).toBe("已重新送出發票。");
+    expect(wrapper.find("[data-testid=einv-attention-send_failed]").exists()).toBe(false);
+  });
+
+  it("attention retry issue button hidden when the role cannot retry", async () => {
+    stubApi(einvBase({ [`${API}/attention`]: { items: [{ code: "send_failed", invoice_id: INV, allowance_id: null, number: null, source_doc_no: "SH-1", title: "送出失敗（後端）", next_step: "下一步（後端）", deadline_at: null, request_id: null, actions: { retry_issue: false } }], count: 1 } }));
+    const { wrapper } = await mountApp("/erp/einvoice/invoices?tab=attention");
+    expect(wrapper.get("[data-testid=einv-attention-send_failed]").find("button").exists()).toBe(false);
+  });
+
   it("invoice panel hidden without einvoice module", async () => {
     const fetchMock = stubApi(
       einvBase({
