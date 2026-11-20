@@ -1,8 +1,12 @@
 """程式的日誌設定：每一行是一筆不含個資的 JSON（子專案 6 Task 17，preflight R-32）。
 
 `configure(settings)`（app 與背景工作程序啟動時呼叫，可重複呼叫）：
-- 把 loguru 預設的 stderr 輸出換成 stdout 的 JSON 行；`APP__LOG_DIR` 有值時另外把 ERROR 以上
-  寫進 `errors-YYYY-MM-DD.jsonl`（每天換檔、保留 7 天）；
+- 把 loguru 預設的 stderr 輸出換成 stdout 的 JSON 行，每行帶 `process`（api／worker）與 `pid`；
+  `APP__LOG_DIR` 有值時另外把 ERROR 以上寫進 `errors-{process}-YYYY-MM-DD.jsonl`（每種程序各一個
+  檔、每天換檔、保留 7 天）；
+- 失敗一律關閉：格式化出錯時只寫一行固定訊息（等級、來源、錯誤類型），寫入出錯時丟掉這一行；
+  不讓 loguru 把原始紀錄印到 stderr（`catch=False`，而格式化與寫入本身不會拋出）；
+- Python 的 warnings 也轉進 logging（`captureWarnings`），經過同一層；
 - 寫出之前一律經過同一層遮蔽（`json_line`）：訊息以 `redact.scrub_pii` 依值的樣式遮蔽，結構化
   欄位（`logger.bind(...)` 的值）另外依鍵名遮蔽（`redact.scrub_field`）；
 - 例外只記類型、遮蔽後的訊息，與只有「檔案:行號 函式」的堆疊（不含任何變數值；`diagnose=False`、
@@ -24,8 +28,10 @@ import logging
 import os
 import re
 import sys
+import threading
 import traceback
-from datetime import UTC
+import warnings
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, TextIO
@@ -42,6 +48,8 @@ if TYPE_CHECKING:
 
 _DEFAULT_HANDLER = 0
 _handler_ids: list[int] = []
+# 這個程序的種類（`configure(process=…)`），寫進每一行與錯誤檔名
+_process = "api"
 
 # 網址中的權杖（前綴之後到 `/`、`?` 為止）：進站通知的路由碼、沙盒選店連結的權杖
 _HOOK_TOKEN = re.compile(r"^(/api/hooks/[^/?]+/|/api/open/v1/sandbox/cvs-map/)[^/?]+")
@@ -49,10 +57,13 @@ _ACCESS_LOGGER = "uvicorn.access"
 # uvicorn 以 dictConfig 自己裝 handler 的 logger：改成轉進 loguru
 _UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", _ACCESS_LOGGER)
 
-ERROR_FILE = "errors-{time:YYYY-MM-DD}.jsonl"
-ERROR_RETENTION = "7 days"
+# 錯誤檔：每種程序（api、worker）各自一個檔，每天（UTC）一個，保留 7 天
+ERROR_FILE = "errors-{process}-{day}.jsonl"
+ERROR_RETENTION_DAYS = 7
+PROCESSES = ("api", "worker")
+FORMAT_FAILED = "［日誌格式化失敗］"
 # 日誌本身的欄位；結構化欄位放在 JSON 最上層，不能蓋掉這些
-_RESERVED = frozenset({"time", "level", "logger", "message", "exception"})
+_RESERVED = frozenset({"time", "level", "logger", "process", "pid", "message", "exception"})
 _JSON_KEY = "_erpcrm_json"
 # 已經記過的例外（`mark_logged`）：伺服器之後再記一次時略過
 _LOGGED_ATTR = "_erpcrm_logged"
@@ -144,12 +155,14 @@ def exception_out(exc: BaseException) -> dict[str, Any]:
 
 
 def json_line(record: "Record") -> str:
-    """一筆日誌的 JSON（單行）：時間（UTC）、等級、來源、遮蔽後的訊息、結構化欄位與例外。"""
+    """一筆日誌的 JSON（單行）：時間（UTC）、等級、來源、程序、遮蔽後的訊息、結構化欄位與例外。"""
     extra = record["extra"]
     out: dict[str, Any] = {
         "time": record["time"].astimezone(UTC).isoformat(timespec="milliseconds"),
         "level": record["level"].name,
-        "logger": str(extra.get("logger_name") or record["name"] or ""),
+        "logger": scrub_pii(str(extra.get("logger_name") or record["name"] or "")),
+        "process": _process,
+        "pid": os.getpid(),
         "message": scrub_pii(record["message"]),
     }
     for key, value in extra.items():
@@ -164,17 +177,88 @@ def json_line(record: "Record") -> str:
     return json.dumps(out, ensure_ascii=False, default=str)
 
 
+def _fallback_line(record: "Record", error: BaseException) -> str:
+    """格式化失敗時的一行：只有時間、等級、程式模組名稱、固定訊息與錯誤類型，不含紀錄的任何內容。"""
+    try:
+        return json.dumps(
+            {
+                "time": record["time"].astimezone(UTC).isoformat(timespec="milliseconds"),
+                "level": record["level"].name,
+                "logger": str(record["name"] or ""),
+                "process": _process,
+                "pid": os.getpid(),
+                "message": FORMAT_FAILED,
+                "error_type": type(error).__name__,
+            },
+            ensure_ascii=False,
+        )
+    except Exception:
+        return json.dumps({"message": FORMAT_FAILED}, ensure_ascii=False)
+
+
 def _format(record: "Record") -> str:
-    # 每筆只算一次 JSON，stdout 與錯誤檔共用；回傳的樣板只引用算好的字串，不會再展開任何內容
+    # 每筆只算一次 JSON，stdout 與錯誤檔共用；回傳的樣板只引用算好的字串，不會再展開任何內容。
+    # 格式化不能拋出：拋出時 loguru 會把原始紀錄印到 stderr
     extra = record["extra"]
     if _JSON_KEY not in extra:
-        extra[_JSON_KEY] = json_line(record)
+        try:
+            line = json_line(record)
+        except Exception as exc:
+            line = _fallback_line(record, exc)
+        extra[_JSON_KEY] = line
     return "{extra[" + _JSON_KEY + "]}\n"
 
 
-def _write_stdout(message: str) -> None:
-    # 每次寫入時取當下的 sys.stdout（測試會替換它），不綁住設定當時的物件
-    sys.stdout.write(message)
+class _GuardedStream:
+    """stdout（或測試的 stream）：寫入出錯時丟掉這一行，不拋出。"""
+
+    def __init__(self, stream: TextIO | None) -> None:
+        self.stream = stream
+
+    def __call__(self, message: str) -> None:
+        try:
+            # 沒有指定 stream 時每次取當下的 sys.stdout（測試會替換它）
+            (self.stream or sys.stdout).write(str(message))
+        except Exception:
+            pass
+
+
+class DailyErrorFile:
+    """錯誤檔：`{dir}/errors-{process}-{YYYY-MM-DD}.jsonl`（UTC 日期），換日時刪掉超過保留天數的
+    同種程序的檔。寫入出錯（磁碟滿、權限）時丟掉這一行，不拋出。"""
+
+    def __init__(self, directory: str, process: str) -> None:
+        self.directory = Path(directory)
+        self.process = process
+        self._day: date | None = None
+        self._lock = threading.Lock()
+
+    def path_for(self, day: date) -> Path:
+        return self.directory / ERROR_FILE.format(process=self.process, day=day.isoformat())
+
+    def __call__(self, message: str) -> None:
+        try:
+            today = datetime.now(UTC).date()
+            with self._lock:
+                if self._day != today:
+                    self._day = today
+                    self._purge(today)
+                with self.path_for(today).open("a", encoding="utf-8") as fh:
+                    fh.write(str(message))
+        except Exception:
+            pass
+
+    def _purge(self, today: date) -> None:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        oldest = today - timedelta(days=ERROR_RETENTION_DAYS - 1)
+        prefix = f"errors-{self.process}-"
+        for path in self.directory.glob(f"{prefix}*.jsonl"):
+            try:
+                day = date.fromisoformat(path.name[len(prefix) : -len(".jsonl")])
+            except ValueError:
+                continue
+            if day < oldest:
+                path.unlink(missing_ok=True)
 
 
 def _install_std_logging() -> None:
@@ -185,6 +269,11 @@ def _install_std_logging() -> None:
     root = logging.getLogger()
     if not any(isinstance(h, InterceptHandler) for h in root.handlers):
         root.addHandler(InterceptHandler())
+    # Python 的 warnings 改記到 logging（`py.warnings`），經過同一層遮蔽。別處（例如測試框架的
+    # catch_warnings）換回原本的 showwarning 之後 captureWarnings(True) 不會重裝，先關再開
+    if getattr(warnings.showwarning, "__module__", "") != "logging":
+        logging.captureWarnings(False)
+        logging.captureWarnings(True)
     # uvicorn 啟動時（載入 app 之前）已經裝好自己的 handler：換成轉進 loguru。
     # 沒有 handler 的（測試、`--no-access-log` 關掉的存取日誌）不動
     for name in _UVICORN_LOGGERS:
@@ -194,9 +283,18 @@ def _install_std_logging() -> None:
             std.propagate = False
 
 
-def configure(settings: "Settings | None" = None, *, stream: TextIO | None = None) -> None:
-    """設定日誌輸出（可重複呼叫，只保留一份）。等級沿用 `LOGURU_LEVEL`，預設 DEBUG；
-    `stream` 只給測試攔截輸出。"""
+def configure(
+    settings: "Settings | None" = None,
+    *,
+    process: str = "api",
+    stream: TextIO | None = None,
+) -> None:
+    """設定日誌輸出（可重複呼叫，只保留一份）。`process` 是程序種類（api 或 worker）。
+    等級沿用 `LOGURU_LEVEL`，預設 DEBUG；`stream` 只給測試攔截輸出。"""
+    global _process
+    if process not in PROCESSES:
+        raise ValueError("process 只能是 api 或 worker")
+    _process = process
     _install_std_logging()
     for handler in (_DEFAULT_HANDLER, *_handler_ids):
         try:
@@ -204,29 +302,17 @@ def configure(settings: "Settings | None" = None, *, stream: TextIO | None = Non
         except ValueError:
             pass
     _handler_ids.clear()
+    common: dict[str, Any] = {
+        "format": _format,
+        "colorize": False,
+        "diagnose": False,
+        "backtrace": False,
+        # 格式化與寫入都不會拋出；萬一拋出，寧可讓呼叫端看到例外，也不讓 loguru 印出原始紀錄
+        "catch": False,
+    }
     _handler_ids.append(
-        logger.add(
-            stream if stream is not None else _write_stdout,
-            level=os.environ.get("LOGURU_LEVEL", "DEBUG"),
-            format=_format,
-            colorize=False,
-            diagnose=False,
-            backtrace=False,
-        )
+        logger.add(_GuardedStream(stream), level=os.environ.get("LOGURU_LEVEL", "DEBUG"), **common)
     )
     log_dir = settings.app.log_dir if settings is not None else None
     if log_dir:
-        _handler_ids.append(
-            logger.add(
-                str(Path(log_dir) / ERROR_FILE),
-                level="ERROR",
-                format=_format,
-                rotation="00:00",
-                retention=ERROR_RETENTION,
-                encoding="utf-8",
-                delay=True,
-                colorize=False,
-                diagnose=False,
-                backtrace=False,
-            )
-        )
+        _handler_ids.append(logger.add(DailyErrorFile(log_dir, process), level="ERROR", **common))

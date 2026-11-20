@@ -11,16 +11,21 @@
 - `billing_operator`（只有雲端版，preflight R-6）：設定了營運公司為 1，沒有為 0（`warn`，訂閱功能
   不會啟用）；
 - `worker`：背景工作程序最近一次心跳距今的秒數，超過 5 分鐘或沒有心跳為 `warn`；
-- `jobs_oldest_age`：各種類（含 `einvoice.*`、`channels.*`、`billing.tick`）最早一筆已到期、
-  還在排隊的背景工作等了幾秒（取最大值），超過 15 分鐘為 `warn`；
+- `jobs_oldest_age`：各種類（含 `einvoice.*`、`channels.*`、`billing.tick`）最早一筆可以領取
+  （排隊中、等待重試、執行中但租期已過）的背景工作到期後等了幾秒（取最大值），
+  超過 15 分鐘為 `warn`；
 - `consumer_lag`：事件讀取方落後的事件數（取最大值），超過 1,000 為 `warn`；
 - `consumer_failures`：最近 24 小時事件讀取方的處理失敗數，大於 0 為 `warn`（preflight R-45）；
 - `restore_drill`：Task 18 加上（演練紀錄的表建立之前省略）。
+
+結果在每個程序快取 `CACHE_SECONDS` 秒（公開網址，不讓頻繁的探測打滿資料庫）。
 
 一項檢查的查詢出錯時只有那一項記為 `fail`（值為 null），不影響其他項，也不把錯誤訊息回給客戶端
 （日誌只記例外類型）。
 """
 
+import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -43,6 +48,7 @@ from src.platform import jobs, metrics
 Status = Literal["ok", "warn", "fail"]
 Value = int | str | None
 
+CACHE_SECONDS = 5.0
 JOBS_AGE_WARN = timedelta(minutes=15)
 CONSUMER_LAG_WARN = 1_000
 FAILURE_WINDOW = timedelta(hours=24)
@@ -164,9 +170,26 @@ def overall(checks: list[Check]) -> Status:
     return max((c.status for c in checks), key=_SEVERITY.__getitem__, default="ok")
 
 
+_cache_lock = threading.Lock()
+
+
+def cached_checks(app: Any) -> list[Check]:
+    """`run_checks` 的結果，在這個 app 快取 `CACHE_SECONDS` 秒（換了資料庫引擎時重新檢查）。"""
+    engine = app.state.engine
+    now = time.monotonic()
+    with _cache_lock:
+        hit = getattr(app.state, "ready_cache", None)
+        if hit is not None and hit[0] is engine and now - hit[1] < CACHE_SECONDS:
+            return list(hit[2])
+    checks = run_checks(engine, app.state.settings, clock.utcnow())
+    with _cache_lock:
+        app.state.ready_cache = (engine, now, checks)
+    return checks
+
+
 @router.get("/api/ready")
 def ready(request: Request) -> JSONResponse:
-    checks = run_checks(request.app.state.engine, request.app.state.settings, clock.utcnow())
+    checks = cached_checks(request.app)
     status = overall(checks)
     return JSONResponse(
         {"status": status, "checks": [c.out() for c in checks]},

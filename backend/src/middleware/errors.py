@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from src.core.problem import Problem
+from src.middleware import request_log
 from src.middleware.headers import SECURITY_HEADERS
 
 INTERNAL_ERROR_MESSAGE = "無法完成模擬操作，請確認原操作結果"
@@ -56,13 +57,18 @@ async def _handle_validation_error(_request: Request, _exc: Exception) -> JSONRe
     )
 
 
-async def _handle_unexpected(_request: Request, _exc: Exception) -> JSONResponse:
-    # Exception 處理器在最外層的 ServerErrorMiddleware 執行，不會經過安全標頭 middleware，
-    # 因此在這裡直接帶上。例外細節不回給客戶端；Starlette 回應後會再拋出，由伺服器記錄堆疊。
+async def _handle_unexpected(request: Request, _exc: Exception) -> JSONResponse:
+    # Exception 處理器在最外層的 ServerErrorMiddleware 執行，不會經過安全標頭與請求日誌的
+    # middleware，因此在這裡直接帶上安全標頭與 X-Request-Id（對照日誌那一行）。
+    # 例外細節不回給客戶端；請求日誌已記下例外（類型、遮蔽後的訊息與堆疊）
+    headers = dict(SECURITY_HEADERS)
+    rid = request_log.request_id(request.scope)
+    if rid is not None:
+        headers[request_log.REQUEST_ID_HEADER] = rid
     return JSONResponse(
         {"error": {"code": "internal_error", "message": INTERNAL_ERROR_MESSAGE}},
         status_code=500,
-        headers=SECURITY_HEADERS,
+        headers=headers,
     )
 
 

@@ -3,9 +3,10 @@
 日誌一行：`{method, route, status, duration_ms, company_id, account_id, request_id}`。
 - `route` 是比對到的路由樣板（例如 `/api/v1/crm/customers/{record_id}`），沒有比對到時為
   `unmatched`；不記實際網址、查詢字串、body、cookie 或任何標頭的值；
-- `company_id`、`account_id` 由身分檢查通過的地方以 `note(...)` 填入（帳號工作階段、
-  `X-Company-Id`、API 金鑰），沒有時為 null；
-- `request_id` 每個請求新產生一個，也放在回應標頭 `X-Request-Id`，方便對照客戶回報的問題。
+- `company_id`、`account_id` 由身分檢查通過的地方以 `note(...)` 填入（帳號工作階段、確認是成員
+  之後的公司、API 金鑰所屬的公司），沒有時為 null；不記 `X-Company-Id` 標頭的原文；
+- `request_id` 每個請求新產生一個（標準寫法的 UUID），也放在回應標頭 `X-Request-Id`（含未預期
+  錯誤的 500，見 `errors._handle_unexpected`），方便對照客戶回報的問題。
 
 處理中拋出例外（沒有送出回應）時記為 500，並以 error 等級記下例外（類型、遮蔽後的訊息與堆疊，
 見 `core/logs`），之後伺服器再記同一個例外時略過。
@@ -40,6 +41,12 @@ def note(request: Request, *, company_id: object = None, account_id: object = No
         info["account_id"] = str(account_id)
 
 
+def request_id(scope: Scope) -> str | None:
+    """這個請求的 request_id（不在 `RequestLogMiddleware` 底下時為 None）。"""
+    info = scope.get(_SCOPE_KEY)
+    return info.get("request_id") if isinstance(info, dict) else None
+
+
 def route_template(scope: Scope, root_path: str) -> str:
     """比對到的路由樣板；子應用（`app.mount`）的路由加上掛載的前綴。沒有比對到時為 `unmatched`。"""
     route = scope.get("route")
@@ -64,8 +71,8 @@ class RequestLogMiddleware:
             await self.app(scope, receive, send)
             return
         started = time.perf_counter()
-        request_id = uuid.uuid4().hex
-        info: dict[str, Any] = {"company_id": None, "account_id": None}
+        request_id = str(uuid.uuid4())
+        info: dict[str, Any] = {"company_id": None, "account_id": None, "request_id": request_id}
         scope[_SCOPE_KEY] = info
         root_path = str(scope.get("root_path", ""))
         status = 500

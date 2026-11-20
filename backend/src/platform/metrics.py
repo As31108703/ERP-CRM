@@ -17,7 +17,8 @@
   - `erpcrm_companies`：未封存的正式公司數。
   標籤一律不含公司 id 或名稱。
 - `GET /api/metrics`（只在正式模式掛載）：沒有設定 `APP__METRICS_TOKEN`，或請求的
-  `Authorization: Bearer …` 不符時一律 404（與不存在的網址相同，預設關閉）。
+  `Authorization: Bearer …` 不符時一律 404（與不存在的網址相同，預設關閉）；GET 以外的方法
+  也一律 404。
 - `error_rate_5m()`：最近 5 分鐘 5xx 回應占全部回應的比例（程序內，平台健康頁使用）。
 
 這個模組只用 SQL 讀平台的資料表，不匯入任何業務模組。
@@ -124,11 +125,14 @@ def count_login_failure() -> None:
 
 # --- 資料庫的數值（平台健康頁、/api/ready 與 /api/metrics 共用）--------------------------
 
+# 未完成的工作（`bg_job_due_idx` 的範圍）：`queued` 是排隊中（含等待重試的 failed）的件數；
+# `oldest_age` 是可以被領取的工作（排隊中、等待重試、執行中但租期已過）中最早到期的等了幾秒
 _JOBS = text(
-    "SELECT kind, count(*) AS queued, "
-    "COALESCE(EXTRACT(EPOCH FROM (:now - min(run_after) FILTER (WHERE run_after <= :now))), 0) "
-    "AS oldest_age "
-    "FROM bg_job WHERE status = 'queued' GROUP BY kind ORDER BY kind"
+    "SELECT kind, count(*) FILTER (WHERE status IN ('queued', 'failed')) AS queued, "
+    "COALESCE(EXTRACT(EPOCH FROM (:now - min(run_after) FILTER ("
+    "  WHERE run_after <= :now AND (status IN ('queued', 'failed') OR locked_until < :now)"
+    "))), 0) AS oldest_age "
+    "FROM bg_job WHERE status IN ('queued', 'failed', 'running') GROUP BY kind ORDER BY kind"
 )
 _LAG = text(
     "SELECT n.name, COALESCE(max(s.last_seq - COALESCE(c.last_seq, 0)), 0) AS max_lag "
@@ -156,7 +160,8 @@ _COMPANIES = text("SELECT count(*) FROM workspace WHERE tax_id IS NOT NULL AND a
 
 
 def job_stats(db: Session, now: datetime) -> list[dict[str, Any]]:
-    """每個種類排隊中的背景工作數，與最早一筆已到期工作等待了多久（秒；沒有到期的為 0）。"""
+    """每個種類排隊中（含等待重試）的背景工作數，與最早一筆可以領取的工作（排隊中、等待重試、
+    執行中但租期已過）到期後等了多久（秒；沒有的為 0）。"""
     return [
         {"kind": r.kind, "queued": int(r.queued), "oldest_age_seconds": max(0, int(r.oldest_age))}
         for r in db.execute(_JOBS, {"now": now})
@@ -241,9 +246,16 @@ def authorized(settings: Settings, authorization: str | None) -> bool:
     return hmac.compare_digest(value.strip().encode("utf-8"), expected)
 
 
-@router.get("/api/metrics", include_in_schema=False)
+@router.api_route(
+    "/api/metrics",
+    methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    include_in_schema=False,
+)
 def metrics_endpoint(request: Request) -> Response:
-    if not authorized(request.app.state.settings, request.headers.get("authorization")):
+    # 只有 GET 而且權杖相符才回應；其他方法與權杖不符都回與不存在的網址相同的 404（不是 405）
+    if request.method != "GET" or not authorized(
+        request.app.state.settings, request.headers.get("authorization")
+    ):
         # 與不存在的網址相同的 404，不透露這裡有監控指標
         raise HTTPException(404)
     body = render(request.app.state.engine, clock.utcnow())

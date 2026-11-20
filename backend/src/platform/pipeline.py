@@ -372,10 +372,7 @@ def company_header(request: Request) -> uuid.UUID:
     raw = request.headers.get(COMPANY_HEADER, "").strip()
     if _UUID_RE.fullmatch(raw) is None:
         raise Problem(422, "company_required", "請先選擇公司")
-    company_id = uuid.UUID(raw)
-    # 請求日誌的公司 id（只有 id，不記公司名稱）
-    request_log.note(request, company_id=company_id)
-    return company_id
+    return uuid.UUID(raw)
 
 
 def _production_account(request: Request, settings: Settings) -> tuple[AccountRow, AuthSessionRow]:
@@ -423,6 +420,7 @@ def company_context(
     company_id: uuid.UUID,
     *,
     lock: bool,
+    request: Request | None = None,
 ) -> CommandContext:
     """正式模式第 6–7 步：有效角色（不是成員時 404 company_missing），寫入時鎖住公司列。
 
@@ -448,6 +446,9 @@ def company_context(
         firm_id=firm_id,
     )
     production_limits(ctx)
+    if request is not None:
+        # 請求日誌的公司 id：確認是成員之後才記（只有 id，不記標頭原文或公司名稱）
+        request_log.note(request, company_id=workspace.id)
     return ctx
 
 
@@ -501,7 +502,9 @@ def _production_read(request: Request, permission: str) -> Iterator[CommandConte
     company_id = company_header(request)
     with Session(request.app.state.engine, expire_on_commit=False) as db:
         db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
-        ctx = company_context(db, settings, account, auth_session, company_id, lock=False)
+        ctx = company_context(
+            db, settings, account, auth_session, company_id, lock=False, request=request
+        )
         permissions.check(ctx, permission)
         yield ctx
 
@@ -558,7 +561,9 @@ def _precheck_access(
     任何資料，鎖內直接回原本的結果（preflight R-3）。"""
     with Session(request.app.state.engine, expire_on_commit=False) as db:
         try:
-            ctx = company_context(db, settings, account, auth_session, company_id, lock=False)
+            ctx = company_context(
+                db, settings, account, auth_session, company_id, lock=False, request=request
+            )
             command = commands.get(action)
             permissions.check(ctx, command.permission)
             if limits_check:
@@ -747,7 +752,9 @@ class CommandPipeline:
             Session(request.app.state.engine, expire_on_commit=False) as db,
         ):
             try:
-                ctx = company_context(db, settings, account, auth_session, company_id, lock=True)
+                ctx = company_context(
+                    db, settings, account, auth_session, company_id, lock=True, request=request
+                )
                 recheck_session(db, request, auth_session)
                 permissions.check(ctx, commands.get(action).permission)
                 body = parse_body(raw, body_limit)
@@ -809,7 +816,9 @@ class CommandPipeline:
         ):
             try:
                 # 6–7：有效角色與公司列鎖
-                ctx = company_context(db, settings, account, auth_session, company_id, lock=True)
+                ctx = company_context(
+                    db, settings, account, auth_session, company_id, lock=True, request=request
+                )
                 # 7 之後：工作階段仍有效、csrf 仍相符（並行的登出或輪換）
                 recheck_session(db, request, auth_session)
                 workspace = ctx.require_workspace()
