@@ -6,6 +6,22 @@
 
 後端使用 Python 3.12＋FastAPI＋PostgreSQL，前端使用 Vue 3＋TypeScript＋Vite，兩者放在不同資料夾，用 docker compose 一鍵啟動。
 
+## 畫面展示
+
+以下是正式模式（雲端版）的畫面，資料是示範用的假公司（零售「晨光生活選物」、製造「宏達精密五金」與記帳事務所），期間 2026 年 10–11 月。
+
+![操作示範：首頁、商品、庫存、訂單、通路、傳票、損益表與月結](assets/screenshots/demo.gif)
+
+| | |
+| --- | --- |
+| <img src="assets/screenshots/01-overview.webp" alt="首頁：提醒、電子發票狀態與老闆看板" width="420"><br>首頁：提醒、電子發票狀態與老闆看板 | <img src="assets/screenshots/06-money.webp" alt="老闆看板：營收、毛利、現金、應收應付" width="420"><br>老闆看板：營收、毛利、現金、應收應付 |
+| <img src="assets/screenshots/02-items.webp" alt="商品" width="420"><br>商品 | <img src="assets/screenshots/03-stock.webp" alt="庫存現況（依倉別）" width="420"><br>庫存現況（依倉別） |
+| <img src="assets/screenshots/04-sales-orders.webp" alt="銷售訂單" width="420"><br>銷售訂單 | <img src="assets/screenshots/05-channels.webp" alt="通路：上傳蝦皮、momo、PChome 報表自動建單" width="420"><br>通路：上傳蝦皮、momo、PChome 報表自動建單 |
+| <img src="assets/screenshots/07-vouchers.webp" alt="傳票：單據過帳自動產生，白話摘要" width="420"><br>傳票：單據過帳自動產生，白話摘要 | <img src="assets/screenshots/08-income.webp" alt="損益表：每個數字都能點開看組成的傳票" width="420"><br>損益表：每個數字都能點開看組成的傳票 |
+| <img src="assets/screenshots/09-closing.webp" alt="月結：逐步檢查後結帳" width="420"><br>月結：逐步檢查後結帳 | <img src="assets/screenshots/12-balance-sheet.webp" alt="資產負債表" width="420"><br>資產負債表 |
+| <img src="assets/screenshots/10-work-orders.webp" alt="製造工單" width="420"><br>製造工單 | <img src="assets/screenshots/11-boms.webp" alt="物料清單（BOM）" width="420"><br>物料清單（BOM） |
+| <img src="assets/screenshots/13-firm-clients.webp" alt="記帳事務所：客戶公司清單與待處理事項" width="420"><br>記帳事務所：客戶公司清單與待處理事項 | <img src="assets/screenshots/14-mobile-overview.webp" alt="手機版首頁" width="420"><br>手機版首頁 |
+
 ## SIM 模擬的限制（請先讀）
 
 - **只有 SIM 測試幣**：幣別固定為 `SIM`，金額以整數最小單位儲存（100 minor = 1 SIM），單一數值上限 1,000,000,000。不連接任何銀行、金流、物流或電子發票。
