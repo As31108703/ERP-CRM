@@ -1,8 +1,8 @@
 # 星軌 ERP-CRM
 
-星軌 ERP-CRM 是一套「SIM 模擬」用的 ERP／CRM 工作台，介面採科幻艦橋風格。商品、訂單、錢包、客戶、報價、製造工單與行政排班都可以實際操作，資料也會照規則串在一起。但所有金額都是 SIM 測試幣，所有人物與公司都是假資料，用途是練習與展示業務流程。
+星軌 ERP-CRM 是給臺灣中小企業（以零售與製造為主）用的後台 ERP：進銷存與門市、製造、會計總帳、電子發票、蝦皮／momo／PChome 與官網訂單、物流、記帳事務所協作，以及從 Excel 或舊系統搬資料。有兩種部署方式：雲端版（多家公司共用一套服務，含訂閱與帳單）與自架版（客戶自己的主機，一套一家公司，用授權檔開通）。詳見[正式模式](#正式模式)。
 
-另有開發中的「正式模式」（`APP__MODE=production`）：真實帳號、公司、成員權限、記帳事務所與操作紀錄，幣別為新臺幣，目前只開放客戶管理，見[正式模式](#正式模式)。以下沒有特別註明的內容都是模擬模式。
+同一套程式另有「SIM 模擬」模式（`APP__MODE=simulation`，預設）：不用登入、介面採科幻艦橋風格、金額都是 SIM 測試幣、人物與公司都是假資料，用來練習與展示業務流程。兩種模式使用不同的資料庫，資料不會互通。以下「SIM 模擬的限制」與「功能總覽」說的是模擬模式；正式模式的功能從[正式模式](#正式模式)開始。
 
 後端使用 Python 3.12＋FastAPI＋PostgreSQL，前端使用 Vue 3＋TypeScript＋Vite，兩者放在不同資料夾，用 docker compose 一鍵啟動。
 
@@ -22,7 +22,7 @@
   - 冪等收據最多 500 筆。超過時只允許建立、清除與匯入三種操作，這三種操作會把收據修剪到最近 100 筆。
 - **禁止輸入真實金融資訊**：欄位名稱含 bank、payer、finance、legal、payment_url 的資料一律拒收（`simulation_required`）。
 
-## 功能總覽
+## 功能總覽（模擬模式）
 
 ### 共用工作台
 
@@ -114,42 +114,65 @@
 
 ## 架構
 
+docker compose 依使用的 compose 檔啟動不同的服務。模擬模式與正式模式可以同時啟動，共用同一個 PostgreSQL，但各用自己的資料庫；正式模式的前端與後端在獨立的 `prod` 網路。
+
+```mermaid
+flowchart TB
+  user["瀏覽器（Vue 3 SPA）"]
+
+  subgraph sim["模擬模式：docker-compose.yaml"]
+    fe_sim["frontend<br/>nginx，:18080"]
+    be_sim["backend<br/>FastAPI，uvicorn :8000"]
+    wk_sim["worker<br/>背景工作"]
+  end
+
+  subgraph prod["正式模式（雲端版）：加上 docker-compose.production.yaml"]
+    fe_prod["frontend-prod<br/>nginx，:18081"]
+    be_prod["backend-prod<br/>FastAPI"]
+    wk_prod["worker-prod<br/>背景工作、排程、事件讀取方"]
+    mail["mailpit<br/>本機收信 :8025"]
+    ops["backup／restore-drill<br/>每日備份與還原演練（--profile ops）"]
+  end
+
+  subgraph data["資料"]
+    db[("db：postgres:16<br/>erpcrm（模擬）<br/>erpcrm_prod（正式）")]
+    files[("./data/storage-prod<br/>附件")]
+    bak[("./data/backups<br/>備份檔")]
+  end
+
+  ext["外部服務（正式模式）<br/>綠界電子發票與物流<br/>官網 webhook"]
+
+  user --> fe_sim --> be_sim
+  user --> fe_prod --> be_prod
+  be_sim --> db
+  wk_sim --> db
+  be_prod --> db
+  wk_prod --> db
+  be_prod --> files
+  be_prod --> mail
+  wk_prod --> mail
+  wk_prod --> ext
+  ops --> db
+  ops --> bak
 ```
-        瀏覽器（Vue 3 SPA，hash 路由）
-                 │  http://localhost:8080
-                 ▼
-┌─────────────────────────────────────────┐
-│ frontend（nginx 1.27）                  │
-│  ・靜態檔 /usr/share/nginx/html          │
-│  ・/api/ 反向代理 → backend:8000        │
-│  ・client_max_body_size 4m              │
-└─────────────────────────────────────────┘
-                 │
-                 ▼
-┌─────────────────────────────────────────┐
-│ backend（FastAPI，uvicorn :8000）       │
-│  middleware：錯誤格式、session cookie   │
-│  platform：命令管線（寫入請求）         │
-│    速率限制 → Origin → CSRF → 冪等鍵    │
-│    → 版本標頭 → body 上限 → JSON        │
-│    → 重播 → 版本鎖 → 收據上限 → 工作區  │
-│    → 模組閘 → handler → 一致性檢查      │
-│    → 版本 +1 → 歷史 → 收據              │
-│  modules：inventory sales wallets crm   │
-│    services projects manufacturing      │
-│    administration learning guide backup │
-│    reports workbench workspace catalog  │
-│  APScheduler：每 10 分鐘清理 session    │
-└─────────────────────────────────────────┘
-                 │  psycopg 3／SQLAlchemy 2
-                 ▼
-┌─────────────────────────────────────────┐
-│ db（postgres:16-alpine）                │
-│  資料在 ./data/postgres                 │
-│  主機埠 127.0.0.1:5436                  │
-│  schema 由 goose migration 管理         │
-└─────────────────────────────────────────┘
+
+自架版（`docker-compose.selfhosted.yaml`）的組成與正式模式相同，部署設定是 `self_hosted`，前端預設在 :18082，用授權檔開通，一套只有一家公司。
+
+後端的請求處理：
+
+```mermaid
+flowchart LR
+  req["HTTP 請求"] --> mw["middleware<br/>請求日誌、安全標頭、工作階段、<br/>平台後台與支援工作階段的限制"]
+  mw --> read["讀取路由<br/>依權限與模組回傳資料"]
+  mw --> cmd["寫入：命令管線<br/>Origin、CSRF、身分、權限、<br/>唯讀與方案檢查、冪等鍵、版本"]
+  cmd --> handler["模組 handler<br/>（backend/src/modules）"]
+  handler --> check["一致性檢查<br/>稽核紀錄、事件"]
+  check --> pg[("PostgreSQL")]
+  read --> pg
+  check -. 事件 .-> worker["worker：事件讀取方<br/>自動入帳、發票、通路同步、webhook"]
 ```
+
+正式模式的命令與權限都在命令表中宣告（`backend/src/platform/commands.py`），啟動時會檢查每個命令都有權限，沒有通過就拒絕啟動。模擬模式的命令管線（`backend/src/platform/pipeline.py`）如下。
 
 每個寫入請求先鎖住所屬 session 列，再依序經過命令管線（`backend/src/platform/pipeline.py`）：速率限制 → Origin → CSRF → `Idempotency-Key` 格式 → `If-Match-Version` 格式 → body 大小上限 → JSON 解析 → 同一識別的重播 → 版本鎖 → 收據上限 → 工作區是否存在 → 模組閘 → 模組 handler → 版本號 +1 → 寫入 history → 一致性檢查（各模組檢查，最後是預留量與工作區大小的最終檢查）→ 寫入收據。速率計數在 SAVEPOINT 之外先寫入；之後任何一步失敗都只回滾 SAVEPOINT，業務資料、版本號、history 與收據完全不變。
 
@@ -160,7 +183,10 @@
 ```
 ERP-CRM/
 ├── .env.example              # 環境變數範本
-├── docker-compose.yaml       # db、backend、frontend 三個服務
+├── docker-compose.yaml       # 模擬模式：db、backend、worker、frontend
+├── docker-compose.production.yaml  # 正式模式（雲端版）：backend-prod、worker-prod、frontend-prod、mailpit、備份
+├── docker-compose.selfhosted.yaml  # 自架版
+├── deploy/                   # 自架版說明、上線檢查清單與維運手冊
 ├── LICENSE
 ├── README.md
 ├── scripts/
@@ -1088,7 +1114,8 @@ docker compose exec -T db sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB
 
 ## 已知限制
 
-- 只做 SIM 模擬：沒有真實金流、稅務、發票、會計、物流或薪資，也不提供任何串接。正式模式目前也只有客戶管理，其他模組在後續子專案開放。
+- 模擬模式只做 SIM 模擬：沒有真實金流、稅務、發票、會計、物流或薪資，也不提供任何串接。這些功能在正式模式提供。
+- 正式模式不做門市收銀（POS），也不代收款項，只做對帳與沖帳；蝦皮、momo、PChome 目前以匯入平台報表為主。
 - 模擬模式沒有使用者帳號、角色與權限（這些只在正式模式提供）。工作區綁在瀏覽器 cookie 上，換瀏覽器或清除 cookie 就無法回到原工作區，請用 SIM JSON 備份搬移資料。
 - 公開試用模式下，資料 72 小時沒有存取會自動刪除，無法復原。
 - 每個集合最多 500 筆、每個工作區每分鐘最多 120 個請求、備份最大 3 MiB，不適合當作大量資料或正式營運使用。
